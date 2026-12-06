@@ -152,6 +152,24 @@ enum AutomationRunKind {
     Scheduled,
 }
 
+impl AutomationRunKind {
+    fn marker(self) -> &'static str {
+        match self {
+            Self::Manual => "manual",
+            Self::Scheduled => "scheduled",
+        }
+    }
+}
+
+fn active_marker(text: &str) -> Option<(u32, bool)> {
+    let mut lines = text.lines();
+    let pid = lines.next()?.trim().parse().ok()?;
+    let manual = lines
+        .next()
+        .is_some_and(|kind| kind.trim() == AutomationRunKind::Manual.marker());
+    Some((pid, !manual))
+}
+
 #[derive(Debug)]
 struct RunOutcome {
     name: String,
@@ -431,7 +449,7 @@ impl Drop for StoreLock {
 struct ActiveRun(PathBuf);
 
 impl ActiveRun {
-    fn acquire(paths: &Paths, name: &str) -> Option<Self> {
+    fn acquire(paths: &Paths, name: &str, kind: AutomationRunKind) -> Option<Self> {
         let path = paths
             .data
             .join("automation-active")
@@ -442,14 +460,14 @@ impl ActiveRun {
             match options.create_new(true).write(true).open(&path) {
                 Ok(mut file) => {
                     use std::io::Write as _;
-                    writeln!(file, "{}", std::process::id()).ok()?;
+                    writeln!(file, "{}\n{}", std::process::id(), kind.marker()).ok()?;
                     return Some(Self(path));
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                     let live = std::fs::read_to_string(&path)
                         .ok()
-                        .and_then(|text| text.trim().parse::<u32>().ok())
-                        .is_some_and(pid_alive);
+                        .and_then(|text| active_marker(&text))
+                        .is_some_and(|(pid, _)| pid_alive(pid));
                     if live {
                         return None;
                     }
@@ -463,8 +481,8 @@ impl ActiveRun {
 }
 
 impl ActiveRun {
-    fn update_pid(&self, pid: u32) {
-        let _ = write_private(&self.0, format!("{pid}\n").as_bytes());
+    fn update_pid(&self, pid: u32, kind: AutomationRunKind) {
+        let _ = write_private(&self.0, format!("{pid}\n{}\n", kind.marker()).as_bytes());
     }
 }
 
@@ -657,10 +675,10 @@ fn stop_active_runs(paths: &Paths) {
         return;
     };
     for entry in entries.flatten() {
-        let pid = std::fs::read_to_string(entry.path())
+        let active = std::fs::read_to_string(entry.path())
             .ok()
-            .and_then(|text| text.trim().parse::<u32>().ok());
-        if let Some(pid) = pid {
+            .and_then(|text| active_marker(&text));
+        if let Some((pid, true)) = active {
             let _ = stop_process_tree(pid);
         }
     }
@@ -799,7 +817,7 @@ async fn execute_automation(
     let finished_at = started_at;
     let log_dir = automation_log_dir(paths);
     let _ = std::fs::create_dir_all(&log_dir);
-    let active = ActiveRun::acquire(paths, &name);
+    let active = ActiveRun::acquire(paths, &name, kind);
     if active.is_none() {
         let log = log_dir.join(format!(
             "{}-{}-overlap.jsonl",
@@ -871,7 +889,7 @@ async fn execute_automation(
             if let Some(pid) = child.id()
                 && let Some(active) = &active
             {
-                active.update_pid(pid);
+                active.update_pid(pid, kind);
             }
             let prompt = automation.prompt.clone();
             if let Some(mut stdin) = child.stdin.take() {
@@ -1057,5 +1075,12 @@ mod tests {
             custom_path_args_for(&paths, false, Some(&defaults)),
             vec![("--config-dir", paths.config.clone())]
         );
+    }
+
+    #[test]
+    fn active_markers_distinguish_manual_and_legacy_runs() {
+        assert_eq!(active_marker("123\nmanual\n"), Some((123, false)));
+        assert_eq!(active_marker("123\nscheduled\n"), Some((123, true)));
+        assert_eq!(active_marker("123\n"), Some((123, true)));
     }
 }
