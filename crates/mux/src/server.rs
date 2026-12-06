@@ -45,6 +45,19 @@ pub fn read_server_file(root: &Path) -> Option<ServerFile> {
 }
 
 pub async fn run_server(root: PathBuf, scrollback: usize) -> Result<()> {
+    run_server_with_budget(
+        root,
+        scrollback,
+        scrollback.saturating_mul(crate::model::DEFAULT_SCROLLBACK_BUDGET_FACTOR),
+    )
+    .await
+}
+
+pub async fn run_server_with_budget(
+    root: PathBuf,
+    scrollback: usize,
+    scrollback_budget: usize,
+) -> Result<()> {
     std::fs::create_dir_all(&root)
         .with_context(|| format!("could not create {}", root.display()))?;
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
@@ -61,6 +74,7 @@ pub async fn run_server(root: PathBuf, scrollback: usize) -> Result<()> {
         endpoint,
         file.token.clone(),
         scrollback,
+        scrollback_budget,
         file.started,
     ));
     let shutdown = Arc::clone(&state.shutdown);
@@ -247,6 +261,8 @@ impl PaneHandle {
             rows: core.rows,
             cols: core.cols,
             output_bytes: core.output_bytes,
+            scrollback: core.parser.screen().scrollback_capacity(),
+            scrollback_rows: core.parser.screen().scrollback_rows(),
             cwd: self.cwd.clone(),
             command: self.argv.clone(),
             title: core.title.clone(),
@@ -317,6 +333,7 @@ pub struct ServerState {
     endpoint: String,
     token: String,
     scrollback: usize,
+    scrollback_budget: usize,
     started: chrono::DateTime<chrono::Utc>,
 }
 
@@ -325,6 +342,7 @@ impl ServerState {
         endpoint: String,
         token: String,
         scrollback: usize,
+        scrollback_budget: usize,
         started: chrono::DateTime<chrono::Utc>,
     ) -> Self {
         let (events, _) = broadcast::channel(1024);
@@ -339,8 +357,16 @@ impl ServerState {
             endpoint,
             token,
             scrollback,
+            scrollback_budget,
             started,
         }
+    }
+
+    fn scrollback_per_pane(&self, panes: usize) -> usize {
+        if panes == 0 {
+            return self.scrollback;
+        }
+        (self.scrollback_budget / panes).min(self.scrollback)
     }
 
     fn event_for(
@@ -851,6 +877,7 @@ fn new_session(
         inner.panes.insert(pane_id.clone(), pane);
         inner.sessions.insert(session_id.clone(), session);
     }
+    rebalance_scrollback(state);
     state.event_for(
         "session_created",
         Some(&session_id),
@@ -1158,6 +1185,7 @@ fn create_pane(
         inner.panes.insert(pane_id.clone(), pane);
         (window_id, revision)
     };
+    rebalance_scrollback(state);
     resize_window_panes(state, &session_id, &window_id);
     state.event_for(
         "pane_created",
@@ -1284,6 +1312,25 @@ fn close_window(
     Ok(())
 }
 
+fn rebalance_scrollback(state: &Arc<ServerState>) {
+    let (panes, scrollback) = {
+        let inner = state.inner.read().unwrap();
+        let scrollback = state.scrollback_per_pane(inner.panes.len());
+        (
+            inner.panes.values().cloned().collect::<Vec<_>>(),
+            scrollback,
+        )
+    };
+    for pane in panes {
+        pane.core
+            .lock()
+            .unwrap()
+            .parser
+            .screen_mut()
+            .set_scrollback_len(scrollback);
+    }
+}
+
 fn close_pane_by_id(state: &Arc<ServerState>, pane_id: &PaneId, explicit: bool) {
     let handle = {
         let inner = state.inner.read().unwrap();
@@ -1359,6 +1406,7 @@ fn close_pane_by_id(state: &Arc<ServerState>, pane_id: &PaneId, explicit: bool) 
     if let Some(window_id) = window_id.as_ref() {
         resize_window_panes(state, &session_id, window_id);
     }
+    rebalance_scrollback(state);
     handle.close();
     state.event_for(
         if explicit {

@@ -5,6 +5,7 @@ pub const PROTOCOL_VERSION: u16 = 1;
 pub const DEFAULT_ROWS: u16 = 24;
 pub const DEFAULT_COLS: u16 = 80;
 pub const DEFAULT_SCROLLBACK: usize = 2_000;
+pub const DEFAULT_SCROLLBACK_BUDGET_FACTOR: usize = 8;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SessionId(String);
@@ -444,6 +445,10 @@ pub struct PaneInfo {
     pub rows: u16,
     pub cols: u16,
     pub output_bytes: u64,
+    #[serde(default)]
+    pub scrollback: usize,
+    #[serde(default)]
+    pub scrollback_rows: usize,
     pub cwd: Option<String>,
     pub command: Vec<String>,
     pub title: Option<String>,

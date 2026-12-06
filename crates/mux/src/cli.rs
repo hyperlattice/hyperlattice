@@ -2,7 +2,8 @@ use crate::attach;
 use crate::client::MuxClient;
 use crate::model::{CaptureFormat, PaneStatus, SplitDirection};
 use crate::server::{
-    read_server_file, run_server, server_executable, server_executable_is_companion, start_detached,
+    read_server_file, run_server, run_server_with_budget, server_executable,
+    server_executable_is_companion, start_detached,
 };
 use crate::wire::{Request, Response, SpawnRequest};
 use base64::Engine as _;
@@ -306,6 +307,11 @@ pub enum ServerCommand {
         root: Option<PathBuf>,
         #[arg(long, default_value_t = crate::model::DEFAULT_SCROLLBACK)]
         scrollback: usize,
+        #[arg(
+            long,
+            help = "Total scrollback rows shared across panes (defaults to 8 times --scrollback)"
+        )]
+        scrollback_budget: Option<usize>,
     },
     Start,
     Status {
@@ -321,6 +327,7 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
             ServerCommand::Run {
                 root: server_root,
                 scrollback,
+                scrollback_budget,
             },
     } = command
     {
@@ -328,15 +335,22 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
         #[cfg(unix)]
         if server_executable_is_companion() {
             use std::os::unix::process::CommandExt as _;
-            let error = std::process::Command::new(server_executable())
+            let mut command = std::process::Command::new(server_executable());
+            command
                 .arg("--root")
                 .arg(&root)
                 .arg("--scrollback")
-                .arg(scrollback.to_string())
-                .exec();
+                .arg(scrollback.to_string());
+            if let Some(budget) = scrollback_budget {
+                command.arg("--scrollback-budget").arg(budget.to_string());
+            }
+            let error = command.exec();
             return Err(error.into());
         }
-        return run_server(root, scrollback).await;
+        return match scrollback_budget {
+            Some(budget) => run_server_with_budget(root, scrollback, budget).await,
+            None => run_server(root, scrollback).await,
+        };
     }
     if matches!(
         command,
@@ -891,6 +905,8 @@ async fn pane_command(client: &Arc<MuxClient>, command: PaneCommand) -> Result<(
                 println!("status: {}", status_text(&pane.status));
                 println!("size: {}x{}", pane.cols, pane.rows);
                 println!("output-bytes: {}", pane.output_bytes);
+                println!("scrollback-limit: {}", pane.scrollback);
+                println!("scrollback-rows: {}", pane.scrollback_rows);
                 println!("title: {}", pane.title.unwrap_or_else(|| "-".into()));
                 println!("cwd: {}", pane.cwd.unwrap_or_else(|| "-".into()));
                 println!("command: {}", pane.command.join(" "));

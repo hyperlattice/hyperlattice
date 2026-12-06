@@ -205,3 +205,88 @@ async fn wait_reports_command_exit_status() {
     assert_eq!(result.exit_status, Some(23));
     assert!(!result.timed_out);
 }
+
+#[tokio::test]
+async fn scrollback_capacity_rebalances_across_panes() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().to_path_buf();
+    tokio::spawn(hl_mux::server::run_server_with_budget(
+        root.clone(),
+        100,
+        400,
+    ));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let client = loop {
+        if let Ok(client) = MuxClient::connect_root(&root, false).await {
+            break client;
+        }
+        assert!(Instant::now() < deadline, "server did not start");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("budget".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let first = created.pane_ids[0].to_string();
+    client
+        .request(Request::Input {
+            pane: first.clone(),
+            session: Some(session.clone()),
+            data_base64: base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                b"for i in {1..120}; do echo scrollback-fill-$i; done\n",
+            ),
+        })
+        .await
+        .unwrap();
+    for _ in 0..4 {
+        let Response::CreatedPane(_) = client
+            .request(Request::CreatePane {
+                session: Some(session.clone()),
+                window: None,
+                anchor: None,
+                direction: None,
+                ratio: 50,
+                new_window: true,
+                focus: false,
+                spawn: shell_spawn(),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected response");
+        };
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let Response::Pane(pane) = client
+            .request(Request::InspectPane {
+                target: first.clone(),
+                session: Some(session.clone()),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        if pane.scrollback == 80 && pane.scrollback_rows <= 80 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "scrollback did not rebalance: limit={} rows={}",
+            pane.scrollback,
+            pane.scrollback_rows
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
