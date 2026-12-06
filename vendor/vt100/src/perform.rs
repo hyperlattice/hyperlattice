@@ -271,7 +271,7 @@ impl<CB: crate::callbacks::Callbacks> vte::Perform for WrappedScreen<CB> {
         }
     }
 
-    fn osc_dispatch(&mut self, params: &[&[u8]], _bel_terminated: bool) {
+    fn osc_dispatch(&mut self, params: &[&[u8]], bel_terminated: bool) {
         self.flush_printable();
         match params {
             [b"8", _, uri] => self.screen.set_hyperlink(uri),
@@ -285,6 +285,28 @@ impl<CB: crate::callbacks::Callbacks> vte::Perform for WrappedScreen<CB> {
             }
             [b"2", s] => {
                 self.callbacks.set_window_title(&mut self.screen, s);
+            }
+            [b"4", rest @ ..] => {
+                let mut recognized = false;
+                for pair in rest.chunks(2) {
+                    let [index, color] = pair else {
+                        continue;
+                    };
+                    let Some(index) = parse_palette_index(index) else {
+                        continue;
+                    };
+                    recognized = true;
+                    if *color == b"?" {
+                        self.callbacks.color_palette_query(
+                            &mut self.screen,
+                            index,
+                            bel_terminated,
+                        );
+                    }
+                }
+                if !recognized {
+                    self.callbacks.unhandled_osc(&mut self.screen, params);
+                }
             }
             [b"52", ty, data] => {
                 match (
@@ -315,6 +337,17 @@ impl<CB: crate::callbacks::Callbacks> vte::Perform for WrappedScreen<CB> {
             }
         }
     }
+}
+
+fn parse_palette_index(bytes: &[u8]) -> Option<u8> {
+    if bytes.is_empty() || bytes.len() > 3 || !bytes.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    bytes
+        .iter()
+        .fold(0_u16, |value, digit| value * 10 + u16::from(digit - b'0'))
+        .try_into()
+        .ok()
 }
 
 fn canonicalize_params_1(params: &vte::Params, default: u16) -> u16 {
