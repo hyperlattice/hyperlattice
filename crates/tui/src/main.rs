@@ -123,6 +123,12 @@ enum CliCommand {
     Sessions {
         #[arg(long, help = "Print newline-delimited JSON")]
         json: bool,
+        #[arg(
+            long,
+            conflicts_with = "json",
+            help = "Print only session ids, newest first"
+        )]
+        ids: bool,
         #[arg(long, help = "Include archived sessions")]
         archived: bool,
         #[arg(long, help = "Only list sessions for an account or provider")]
@@ -516,6 +522,7 @@ async fn run_cli(args: Args) -> Result<()> {
         }
         Some(CliCommand::Sessions {
             json,
+            ids,
             archived,
             account,
             project,
@@ -728,7 +735,9 @@ async fn run_cli(args: Args) -> Result<()> {
                     .accounts
                     .iter()
                     .find(|account| account.id == session.account);
-                if json {
+                if ids {
+                    writeln!(out, "{}", session.id)?;
+                } else if json {
                     let project = snapshot
                         .projects
                         .iter()

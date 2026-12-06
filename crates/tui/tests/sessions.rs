@@ -336,3 +336,14 @@ fn session_notes_filter_and_appear_in_session_json() {
     let output = sessions(dir.path(), &["--json", "--note", "retry"]);
     assert!(output.stdout.is_empty());
 }
+
+#[test]
+fn sessions_can_print_only_ids_for_scripts() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = sessions(dir.path(), &["--ids", "--limit", "2"]);
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let rows: Vec<_> = stdout.lines().collect();
+    assert_eq!(rows.len(), 2, "{stdout}");
+    assert!(rows.iter().all(|row| uuid::Uuid::parse_str(row).is_ok()));
+}
