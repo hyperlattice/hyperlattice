@@ -820,3 +820,35 @@ command = "true"
     let output = automation(dir.path(), &["reports", "--limit", "0"]);
     assert_eq!(output.status.code(), Some(1));
 }
+
+#[test]
+fn serve_max_runs_exits_after_bounded_recurring_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let installed = dir.path().join("config/automations");
+    std::fs::create_dir_all(&installed).unwrap();
+    std::fs::write(
+        installed.join("scheduled.toml"),
+        r##"
+name = "scheduled"
+every = "10s"
+[[step]]
+name = "write"
+command = "printf ran > bounded-output.txt"
+"##,
+    )
+    .unwrap();
+    let started = std::time::Instant::now();
+    let run = automation(dir.path(), &["serve", "--max-runs", "1"]);
+    assert_eq!(
+        run.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    assert!(
+        dir.path()
+            .join("config/automations/bounded-output.txt")
+            .exists()
+    );
+}
