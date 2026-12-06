@@ -421,32 +421,35 @@ fn render_vt_row<'a>(out: &mut Vec<u8>, cells: impl Iterator<Item = &'a vt100::C
 
 pub fn capture_vt(screen: &vt100::Screen, trim: bool, unwrap: bool) -> Vec<u8> {
     let (rows, cols) = screen.size();
-    let mut rendered = Vec::new();
-    for row in 0..screen.scrollback_rows() {
-        let mut bytes = Vec::new();
-        if let Some(cells) = screen.scrollback_row_cells(row) {
-            render_vt_row(&mut bytes, cells, cols);
-        }
-        rendered.push((bytes, screen.scrollback_row_wrapped(row)));
-    }
-    for row in 0..rows {
-        let mut bytes = Vec::new();
-        if let Some(cells) = screen.row_cells(row) {
-            render_vt_row(&mut bytes, cells, cols);
-        }
-        rendered.push((bytes, screen.row_wrapped(row)));
-    }
-    if trim {
-        while rendered.last().is_some_and(|(row, _)| row.is_empty()) {
-            rendered.pop();
-        }
-    }
     let mut out = Vec::new();
-    for (row, wrapped) in rendered {
+    let mut row = Vec::new();
+    let mut trimmed_len = 0;
+    for (cells, wrapped) in screen.scrollback_rows_cells() {
+        row.clear();
+        render_vt_row(&mut row, cells, cols);
         out.extend_from_slice(&row);
         if !(unwrap && wrapped) {
             out.extend_from_slice(b"\r\n");
         }
+        if !row.is_empty() {
+            trimmed_len = out.len();
+        }
+    }
+    for index in 0..rows {
+        row.clear();
+        if let Some(cells) = screen.row_cells(index) {
+            render_vt_row(&mut row, cells, cols);
+        }
+        out.extend_from_slice(&row);
+        if !(unwrap && screen.row_wrapped(index)) {
+            out.extend_from_slice(b"\r\n");
+        }
+        if !row.is_empty() {
+            trimmed_len = out.len();
+        }
+    }
+    if trim {
+        out.truncate(trimmed_len);
     }
     if !out.ends_with(b"\n") {
         out.extend_from_slice(b"\r\n");
@@ -457,11 +460,9 @@ pub fn capture_vt(screen: &vt100::Screen, trim: bool, unwrap: bool) -> Vec<u8> {
 pub fn capture_html(screen: &vt100::Screen, trim: bool, unwrap: bool) -> String {
     let (rows, cols) = screen.size();
     let mut body = String::new();
-    for row in 0..screen.scrollback_rows() {
-        if let Some(cells) = screen.scrollback_row_cells(row) {
-            render_html_row(&mut body, cells, cols);
-        }
-        if !(unwrap && screen.scrollback_row_wrapped(row)) {
+    for (cells, wrapped) in screen.scrollback_rows_cells() {
+        render_html_row(&mut body, cells, cols);
+        if !(unwrap && wrapped) {
             body.push('\n');
         }
     }
@@ -590,6 +591,56 @@ mod tests {
                 capture_text(actual.screen(), false, false),
                 capture_text(expected.screen(), false, false)
             );
+        }
+    }
+
+    fn legacy_capture_vt(screen: &vt100::Screen, trim: bool, unwrap: bool) -> Vec<u8> {
+        let (rows, cols) = screen.size();
+        let mut rendered = Vec::new();
+        for row in 0..screen.scrollback_rows() {
+            let mut bytes = Vec::new();
+            if let Some(cells) = screen.scrollback_row_cells(row) {
+                render_vt_row(&mut bytes, cells, cols);
+            }
+            rendered.push((bytes, screen.scrollback_row_wrapped(row)));
+        }
+        for row in 0..rows {
+            let mut bytes = Vec::new();
+            if let Some(cells) = screen.row_cells(row) {
+                render_vt_row(&mut bytes, cells, cols);
+            }
+            rendered.push((bytes, screen.row_wrapped(row)));
+        }
+        if trim {
+            while rendered.last().is_some_and(|(row, _)| row.is_empty()) {
+                rendered.pop();
+            }
+        }
+        let mut out = Vec::new();
+        for (row, wrapped) in rendered {
+            out.extend_from_slice(&row);
+            if !(unwrap && wrapped) {
+                out.extend_from_slice(b"\r\n");
+            }
+        }
+        if !out.ends_with(b"\n") {
+            out.extend_from_slice(b"\r\n");
+        }
+        out
+    }
+
+    #[test]
+    fn streaming_capture_vt_matches_indexed_capture() {
+        let mut parser = vt100::Parser::new(4, 12, 30);
+        parser.process(b"one\r\n\x1b[31mred\x1b[m\r\n\r\nwrap-me sideway");
+        for trim in [false, true] {
+            for unwrap in [false, true] {
+                assert_eq!(
+                    capture_vt(parser.screen(), trim, unwrap),
+                    legacy_capture_vt(parser.screen(), trim, unwrap),
+                    "trim={trim} unwrap={unwrap}"
+                );
+            }
         }
     }
 

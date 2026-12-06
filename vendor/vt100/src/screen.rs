@@ -193,6 +193,16 @@ impl Screen {
         })
     }
 
+    /// Returns cell iterators and soft-wrap markers for retained scrollback
+    /// rows, oldest first, without reindexing compressed scrollback runs.
+    pub fn scrollback_rows_cells(
+        &self,
+    ) -> impl Iterator<Item = (impl Iterator<Item = &crate::Cell> + '_, bool)> + '_ {
+        self.grid()
+            .scrollback_row_iter()
+            .map(|row| (row.cells(), row.wrapped()))
+    }
+
     /// Returns the maximum number of scrollback rows retained by this screen.
     #[must_use]
     pub fn scrollback_capacity(&self) -> usize {
