@@ -681,6 +681,83 @@ pub struct RunOptions<'a> {
     pub excludes: &'a [String],
     pub env: &'a [String],
     pub timeout_seconds: Option<u64>,
+    pub background: bool,
+}
+
+fn valid_job_id(job: &str) -> bool {
+    valid_name(job) && job != "." && job != ".."
+}
+
+fn new_job_id() -> String {
+    let uuid = uuid::Uuid::new_v4().simple().to_string();
+    format!(
+        "{}-{}",
+        chrono::Utc::now().format("%Y%m%dT%H%M%SZ"),
+        &uuid[..8]
+    )
+}
+
+fn job_relative_path(job: &str, file: &str) -> String {
+    format!(".hyperlattice/jobs/{job}/{file}")
+}
+
+fn job_remote_path(remote: &Remote, job: &str, file: &str) -> String {
+    format!(
+        "{}/{}",
+        remote_path(&remote.path),
+        shell_quote(&job_relative_path(job, file))
+    )
+}
+
+fn validate_job_id(job: &str) -> Result<()> {
+    if valid_job_id(job) {
+        Ok(())
+    } else {
+        bail!("remote job ids may contain only letters, numbers, dots, dashes, and underscores")
+    }
+}
+
+pub fn job_log(remote: &Remote, job: &str) -> Result<i32> {
+    validate_job_id(job)?;
+    let mut command = ssh_command(remote);
+    command.arg(format!(
+        "cat {}",
+        job_remote_path(remote, job, "output.log")
+    ));
+    run_status(&mut command, "ssh")
+}
+
+pub fn job_status(remote: &Remote, job: &str) -> Result<(i32, String)> {
+    validate_job_id(job)?;
+    let pid = job_remote_path(remote, job, "pid");
+    let status = job_remote_path(remote, job, "status");
+    let script = format!(
+        "if test -f {pid} && kill -0 \"$(cat {pid})\" 2>/dev/null; then echo running; elif test -f {status}; then printf 'finished\\t'; cat {status}; elif test -f {pid}; then echo 'finished\\tunknown'; else echo missing; exit 1; fi"
+    );
+    let (code, output) = ssh_output(remote, &script)?;
+    Ok((code, output))
+}
+
+pub fn job_wait(remote: &Remote, job: &str) -> Result<i32> {
+    validate_job_id(job)?;
+    let pid = job_remote_path(remote, job, "pid");
+    let status = job_remote_path(remote, job, "status");
+    let script = format!(
+        "while test -f {pid} && kill -0 \"$(cat {pid})\" 2>/dev/null; do sleep 1; done; if test -f {status}; then code=\"$(cat {status})\"; printf 'finished\\t%s\\n' \"$code\"; exit \"$code\"; fi; echo 'finished\\tunknown'; exit 1"
+    );
+    let mut command = ssh_command(remote);
+    command.arg(script);
+    run_status(&mut command, "ssh")
+}
+
+pub fn job_stop(remote: &Remote, job: &str) -> Result<i32> {
+    validate_job_id(job)?;
+    let pid = job_remote_path(remote, job, "pid");
+    let mut command = ssh_command(remote);
+    command.arg(format!(
+        "test -f {pid} && kill \"$(cat {pid})\" 2>/dev/null"
+    ));
+    run_status(&mut command, "ssh")
 }
 
 pub fn run(remote: &Remote, options: RunOptions<'_>, args: &[String]) -> Result<i32> {
@@ -724,6 +801,39 @@ pub fn run(remote: &Remote, options: RunOptions<'_>, args: &[String]) -> Result<
     } else {
         format!("{env} ")
     };
+    if options.background {
+        let job = new_job_id();
+        let job_dir = shell_quote(&format!(".hyperlattice/jobs/{job}"));
+        let log = shell_quote(&job_relative_path(&job, "output.log"));
+        let pid_file = shell_quote(&job_relative_path(&job, "pid"));
+        let shell_command = format!("{env}{joined}");
+        let status_file = shell_quote(&job_relative_path(&job, "status"));
+        let job_command = format!(
+            "{shell_command}\ncode=$?\nprintf '%s\\n' \"$code\" > {status_file}\nexit \"$code\""
+        );
+        let script = format!(
+            "cd {workspace} || exit 1\nmkdir -p {job_dir} || exit 1\nnohup sh -c {job_command} > {log} 2>&1 < /dev/null &\npid=$!\nprintf '%s\\n' \"$pid\" | tee {pid_file}\n",
+            workspace = remote_path(&remote.path),
+            job_command = shell_quote(&job_command),
+        );
+        let mut command = ssh_command(remote);
+        command.arg(script);
+        let output = command.output().with_context(|| "could not start ssh")?;
+        if !output.status.success() {
+            eprint!("{}", String::from_utf8_lossy(&output.stderr));
+            return Ok(output.status.code().unwrap_or(1));
+        }
+        let pid = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        if pid.is_empty() || !pid.chars().all(|c| c.is_ascii_digit()) {
+            bail!("remote job did not report a numeric process id");
+        }
+        println!("Started remote job {job} with pid {pid}");
+        println!(
+            "log\t{}/.hyperlattice/jobs/{job}/output.log",
+            remote.path.trim_end_matches('/')
+        );
+        return Ok(0);
+    }
     let remote_command = format!("cd {} && {env}{joined}", remote_path(&remote.path));
     let mut command = ssh_command(remote);
     command.arg(remote_command);

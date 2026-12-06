@@ -1120,3 +1120,108 @@ fn doctor_all_checks_every_configured_workspace() {
     assert!(rows.iter().any(|row| row["workspace"] == "one"));
     assert!(rows.iter().any(|row| row["workspace"] == "two"));
 }
+
+#[test]
+fn remote_background_jobs_start_report_logs_status_and_stop() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let log = dir.path().join("job-ssh-log");
+    std::fs::write(
+        bin.join("ssh"),
+        format!(
+            "#!/bin/sh\necho ssh \"$@\" >> {}\ncase \"$*\" in\n  *'nohup sh -c'*) printf '12345\\n' ;;\n  *'kill -0'*) printf 'running\\n' ;;\nesac\n",
+            log.display()
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(bin.join("ssh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    assert_eq!(
+        remote(
+            dir.path(),
+            &["add", "builder", "example.com", "--path", "cloud/project"]
+        )
+        .status
+        .code(),
+        Some(0)
+    );
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_hyperlattice"))
+            .current_dir(dir.path())
+            .env(
+                "PATH",
+                format!("{}:{}", bin.display(), path.to_string_lossy()),
+            )
+            .arg("--config-dir")
+            .arg(dir.path().join("config"))
+            .arg("--data-dir")
+            .arg(dir.path().join("data"))
+            .arg("remote")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let output = run(&[
+        "run",
+        "builder",
+        "--background",
+        "--env",
+        "MODE=it's fine",
+        "--",
+        "cargo",
+        "test",
+    ]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("Started remote job"), "{stdout}");
+    assert!(stdout.contains("pid 12345"), "{stdout}");
+    assert!(stdout.contains("output.log"), "{stdout}");
+    let job = stdout
+        .split_whitespace()
+        .nth(3)
+        .expect("job id in output")
+        .to_owned();
+
+    let output = run(&["job-status", "builder", &job]);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(String::from_utf8(output.stdout).unwrap(), "running\n");
+    assert_eq!(run(&["job-log", "builder", &job]).status.code(), Some(0));
+    assert_eq!(run(&["job-wait", "builder", &job]).status.code(), Some(0));
+    assert_eq!(run(&["job-stop", "builder", &job]).status.code(), Some(0));
+
+    let ssh_log = std::fs::read_to_string(&log).unwrap();
+    assert!(ssh_log.contains("nohup sh -c"), "{ssh_log}");
+    assert!(ssh_log.contains(".hyperlattice/jobs/"), "{ssh_log}");
+    assert!(ssh_log.contains("output.log"), "{ssh_log}");
+    assert!(ssh_log.contains("kill -0"), "{ssh_log}");
+    assert!(ssh_log.contains("code=$?"), "{ssh_log}");
+    assert!(ssh_log.contains("status"), "{ssh_log}");
+    assert!(
+        ssh_log.contains("cat 'cloud/project'/'.hyperlattice/jobs/"),
+        "{ssh_log}"
+    );
+    assert!(
+        ssh_log.contains("kill \"$(cat 'cloud/project'/'.hyperlattice/jobs/"),
+        "{ssh_log}"
+    );
+
+    for invalid_job in ["../escape", ".", ".."] {
+        let invalid = run(&["job-log", "builder", invalid_job]);
+        assert_eq!(invalid.status.code(), Some(1), "{invalid_job}");
+        assert!(
+            String::from_utf8(invalid.stderr)
+                .unwrap()
+                .contains("remote job ids")
+        );
+    }
+}

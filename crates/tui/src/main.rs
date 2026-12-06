@@ -447,9 +447,23 @@ enum RemoteCommand {
         env_file: Vec<PathBuf>,
         #[arg(long, help = "Maximum remote command runtime in seconds")]
         timeout: Option<u64>,
+        #[arg(
+            long,
+            conflicts_with_all = ["download", "timeout"],
+            help = "Run detached and print a remote job id"
+        )]
+        background: bool,
         #[arg(last = true, required = true)]
         command: Vec<String>,
     },
+    #[command(about = "Print a detached remote job log")]
+    JobLog { name: String, job: String },
+    #[command(about = "Check whether a detached remote job is running")]
+    JobStatus { name: String, job: String },
+    #[command(about = "Wait for a detached remote job and return its exit status")]
+    JobWait { name: String, job: String },
+    #[command(about = "Stop a detached remote job")]
+    JobStop { name: String, job: String },
 }
 
 fn main() -> Result<()> {
@@ -780,6 +794,7 @@ async fn run_cli(args: Args) -> Result<()> {
                             excludes: &exclude,
                             env: &load_remote_env(&env_file, env)?,
                             timeout_seconds: timeout,
+                            background: false,
                         },
                         &prompt,
                         &exec_args,
@@ -822,6 +837,7 @@ async fn run_cli(args: Args) -> Result<()> {
                                 excludes: &[],
                                 env: &env,
                                 timeout_seconds: timeout,
+                                background: false,
                             },
                             &command,
                         )
@@ -884,6 +900,7 @@ async fn run_cli(args: Args) -> Result<()> {
                     env,
                     env_file,
                     timeout,
+                    background,
                     command,
                 } => {
                     if timeout == Some(0) {
@@ -900,9 +917,31 @@ async fn run_cli(args: Args) -> Result<()> {
                             excludes: &exclude,
                             env: &load_remote_env(&env_file, env)?,
                             timeout_seconds: timeout,
+                            background,
                         },
                         &command,
                     )?;
+                    std::process::exit(code);
+                }
+                RemoteCommand::JobLog { name, job } => {
+                    let item = remote::get(&paths.config, &name)?;
+                    let code = remote::job_log(&item, &job)?;
+                    std::process::exit(code);
+                }
+                RemoteCommand::JobStatus { name, job } => {
+                    let item = remote::get(&paths.config, &name)?;
+                    let (code, status) = remote::job_status(&item, &job)?;
+                    print!("{status}");
+                    std::process::exit(code);
+                }
+                RemoteCommand::JobWait { name, job } => {
+                    let item = remote::get(&paths.config, &name)?;
+                    let code = remote::job_wait(&item, &job)?;
+                    std::process::exit(code);
+                }
+                RemoteCommand::JobStop { name, job } => {
+                    let item = remote::get(&paths.config, &name)?;
+                    let code = remote::job_stop(&item, &job)?;
                     std::process::exit(code);
                 }
             }
