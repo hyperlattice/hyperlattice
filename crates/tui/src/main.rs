@@ -2224,6 +2224,13 @@ fn clipboard_file_label(path: &Path) -> String {
     }
 }
 
+fn lowercase_eq(value: &str, lowercase: &str) -> bool {
+    value
+        .chars()
+        .flat_map(char::to_lowercase)
+        .eq(lowercase.chars())
+}
+
 fn run_clipboard(data: PathBuf, command: ClipboardCommand) -> Result<()> {
     match command {
         ClipboardCommand::Copy {
@@ -2427,7 +2434,7 @@ fn run_clipboard(data: PathBuf, command: ClipboardCommand) -> Result<()> {
                         entry
                             .label
                             .as_deref()
-                            .is_some_and(|label| label.to_lowercase() == *wanted)
+                            .is_some_and(|label| lowercase_eq(label, wanted))
                     })
                 })
                 .filter(|entry| {
