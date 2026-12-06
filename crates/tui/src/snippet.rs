@@ -63,6 +63,46 @@ pub fn get(config: &Path, name: &str) -> Result<String> {
         .ok_or_else(|| eyre::eyre!("no snippet named {name}"))
 }
 
+pub fn parse_variable(value: &str) -> Result<(String, String)> {
+    let Some((name, text)) = value.split_once('=') else {
+        bail!("snippet variables use name=value");
+    };
+    if !valid_name(name) {
+        bail!("invalid snippet variable name {name}");
+    }
+    Ok((name.to_owned(), text.to_owned()))
+}
+
+pub fn render(text: &str, variables: &[(String, String)]) -> Result<String> {
+    let mut output = String::with_capacity(text.len());
+    let mut copied = 0;
+    while let Some(relative) = text[copied..].find("{{") {
+        let start = copied + relative;
+        output.push_str(&text[copied..start]);
+        let content_start = start + 2;
+        let Some(end) = text[content_start..]
+            .find("}}")
+            .map(|end| content_start + end)
+        else {
+            output.push_str(&text[start..]);
+            copied = text.len();
+            break;
+        };
+        let name = text[content_start..end].trim();
+        if valid_name(name) {
+            let Some((_, value)) = variables.iter().find(|(key, _)| key == name) else {
+                bail!("missing snippet variable {name}");
+            };
+            output.push_str(value);
+        } else {
+            output.push_str(&text[start..end + 2]);
+        }
+        copied = end + 2;
+    }
+    output.push_str(&text[copied..]);
+    Ok(output)
+}
+
 pub fn remove(config: &Path, name: &str) -> Result<bool> {
     let mut snippets = load(config)?;
     let removed = snippets.snippets.remove(name).is_some();
@@ -88,5 +128,20 @@ mod tests {
         assert!(!valid_name("bad/name"));
         assert!(remove(dir.path(), "review").unwrap());
         assert!(!remove(dir.path(), "review").unwrap());
+    }
+    #[test]
+    fn renders_variables_and_rejects_missing_values() {
+        let variables = vec![("scope".to_owned(), "crates/tui".to_owned())];
+        assert_eq!(
+            render("audit {{scope}} in {{ scope }}", &variables).unwrap(),
+            "audit crates/tui in crates/tui"
+        );
+        assert_eq!(
+            render("literal {{not valid braces}}", &variables).unwrap(),
+            "literal {{not valid braces}}"
+        );
+        assert!(render("audit {{missing}}", &variables).is_err());
+        assert!(parse_variable("scope=crates").is_ok());
+        assert!(parse_variable("scope").is_err());
     }
 }

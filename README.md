@@ -187,12 +187,12 @@ Named prompt snippets keep repeatable instructions available to scripts and head
 ```sh
 hyperlattice snippet add release-check "audit the release diff and report risks"
 hyperlattice snippet list --json
-hyperlattice exec --json --snippet release-check
+hyperlattice exec --json --snippet release-check --var scope=crates/tui
 printf 'review this patch' | hyperlattice snippet add review --force
 hyperlattice snippet show review
 ```
 
-`exec --snippet` expands the saved text before starting the run, so it can be combined with session, account, model, worktree, attachment, and output options.
+`exec --snippet` expands the saved text before starting the run, so it can be combined with session, account, model, worktree, attachment, and output options. Snippets can contain `{{name}}` placeholders; pass repeatable `--var name=value` options to substitute them, and a missing value stops the run before anything starts.
 
 ## Connect usage accounts
 
