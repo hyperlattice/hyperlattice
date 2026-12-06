@@ -472,6 +472,30 @@ enum RemoteVmCommand {
         #[arg(long, default_value_t = 90, help = "Seconds to wait for SSH readiness")]
         timeout: u64,
     },
+    #[command(about = "Clone a stopped registered VM into a new cloud workspace")]
+    Clone {
+        source: String,
+        name: String,
+        #[arg(long, help = "Replace an existing workspace registration")]
+        force: bool,
+        #[arg(long, default_value_t = 90, help = "Seconds to wait for SSH readiness")]
+        timeout: u64,
+    },
+    #[command(about = "Take a Multipass VM snapshot while the VM is stopped")]
+    Snapshot {
+        name: String,
+        #[arg(long, help = "Snapshot name using Multipass instance-name rules")]
+        snapshot: Option<String>,
+        #[arg(long)]
+        comment: Option<String>,
+    },
+    #[command(about = "Restore a Multipass VM snapshot")]
+    Restore {
+        name: String,
+        snapshot: String,
+        #[arg(long, help = "Confirm discarding the current VM state")]
+        destructive: bool,
+    },
     #[command(about = "Delete a Multipass VM and remove its workspace registration")]
     Delete {
         name: String,
@@ -606,6 +630,35 @@ async fn run_cli(args: Args) -> Result<()> {
                                 "Created VM {name} at {}; added remote workspace {name}.",
                                 info.ipv4.join(", ")
                             );
+                        }
+                        RemoteVmCommand::Clone {
+                            source,
+                            name,
+                            force,
+                            timeout,
+                        } => {
+                            let info =
+                                remote_vm::clone(&paths.config, &source, &name, force, timeout)?;
+                            println!(
+                                "Cloned VM {source} to {name} at {}; added remote workspace {name}.",
+                                info.ipv4.join(", ")
+                            );
+                        }
+                        RemoteVmCommand::Snapshot {
+                            name,
+                            snapshot,
+                            comment,
+                        } => {
+                            remote_vm::snapshot(&name, snapshot.as_deref(), comment.as_deref())?;
+                            println!("Snapshotted VM {name}.");
+                        }
+                        RemoteVmCommand::Restore {
+                            name,
+                            snapshot,
+                            destructive,
+                        } => {
+                            remote_vm::restore(&name, &snapshot, destructive)?;
+                            println!("Restored VM {name} snapshot {snapshot}.");
                         }
                         RemoteVmCommand::Delete { name, purge } => {
                             let removed = remote_vm::delete(&paths.config, &name, purge)?;

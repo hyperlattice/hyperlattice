@@ -7,7 +7,6 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 const MULTIPASS: &str = "multipass";
-const SSH: &str = "ssh";
 const SSH_KEYGEN: &str = "ssh-keygen";
 const VM_USER: &str = "ubuntu";
 
@@ -103,7 +102,17 @@ pub fn create(config: &Path, options: &CreateOptions) -> Result<VmInfo> {
         )?;
     }
 
-    let info = wait_ready(&options.name, &identity, options.timeout_seconds)?;
+    let probe_profile = remote::Remote {
+        host: String::new(),
+        user: Some(VM_USER.to_owned()),
+        port: Some(22),
+        path: options.workspace_path.clone(),
+        identity: Some(identity.clone()),
+        jump: None,
+        keepalive: Some(30),
+        control_persist: Some(300),
+    };
+    let info = wait_ready(&options.name, &probe_profile, options.timeout_seconds)?;
     let host = info
         .ipv4
         .first()
@@ -125,6 +134,71 @@ pub fn create(config: &Path, options: &CreateOptions) -> Result<VmInfo> {
         options.force,
     )?;
     Ok(info)
+}
+
+pub fn clone(
+    config: &Path,
+    source: &str,
+    name: &str,
+    force: bool,
+    timeout_seconds: u64,
+) -> Result<VmInfo> {
+    validate_name(source)?;
+    validate_name(name)?;
+    if timeout_seconds == 0 {
+        bail!("--timeout must be at least 1 second");
+    }
+    if remote::load(config)?.remotes.contains_key(name) && !force {
+        bail!("remote {name} already exists; pass --force to replace its registration");
+    }
+    let source_remote = remote::get(config, source)
+        .with_context(|| format!("clone registration requires a cloud workspace named {source}"))?;
+    multipass_status(&["clone", source, "--name", name], "clone VM")?;
+    multipass_status(&["start", name], "start cloned VM")?;
+    let info = wait_ready(name, &source_remote, timeout_seconds)?;
+    let host = info
+        .ipv4
+        .first()
+        .cloned()
+        .ok_or_else(|| eyre::eyre!("cloned VM {name} did not report an IPv4 address"))?;
+    let mut cloned_remote = source_remote;
+    cloned_remote.host = host;
+    remote::add(config, name, cloned_remote, force)?;
+    Ok(info)
+}
+
+pub fn snapshot(name: &str, snapshot: Option<&str>, comment: Option<&str>) -> Result<()> {
+    validate_name(name)?;
+    if let Some(snapshot) = snapshot {
+        validate_name(snapshot)?;
+    }
+    let mut args = vec!["snapshot"];
+    if let Some(snapshot) = snapshot {
+        args.push("--name");
+        args.push(snapshot);
+    }
+    if let Some(comment) = comment {
+        if comment.trim().is_empty() {
+            bail!("--comment cannot be empty");
+        }
+        args.push("--comment");
+        args.push(comment);
+    }
+    args.push(name);
+    multipass_status(&args, "snapshot VM")
+}
+
+pub fn restore(name: &str, snapshot: &str, destructive: bool) -> Result<()> {
+    validate_name(name)?;
+    validate_name(snapshot)?;
+    if !destructive {
+        bail!("pass --destructive to discard the current VM state and restore the snapshot");
+    }
+    let target = format!("{name}.{snapshot}");
+    multipass_status(
+        &["restore", "--destructive", &target],
+        "restore VM snapshot",
+    )
 }
 
 pub fn delete(config: &Path, name: &str, purge: bool) -> Result<bool> {
@@ -398,13 +472,13 @@ fn info(name: &str) -> Result<VmInfo> {
     parse_info(name, &text)
 }
 
-fn wait_ready(name: &str, identity: &Path, timeout_seconds: u64) -> Result<VmInfo> {
+fn wait_ready(name: &str, profile: &remote::Remote, timeout_seconds: u64) -> Result<VmInfo> {
     let deadline = Instant::now() + Duration::from_secs(timeout_seconds);
     let mut last_error = "VM is not running yet".to_owned();
     while Instant::now() < deadline {
         match info(name) {
             Ok(info) if info.state == "Running" && !info.ipv4.is_empty() => {
-                if probe_ssh(&info, identity) {
+                if probe_ssh(&info, profile) {
                     return Ok(info);
                 }
                 last_error = "VM is running but SSH is not ready yet".to_owned();
@@ -421,25 +495,27 @@ fn wait_ready(name: &str, identity: &Path, timeout_seconds: u64) -> Result<VmInf
     bail!("timed out waiting for VM {name}: {last_error}")
 }
 
-fn probe_ssh(info: &VmInfo, identity: &Path) -> bool {
-    let Some(host) = info.ipv4.first() else {
-        return false;
-    };
-    Command::new(SSH)
-        .arg("-i")
-        .arg(identity)
-        .arg("-p")
-        .arg("22")
-        .arg("-o")
-        .arg("BatchMode=yes")
-        .arg("-o")
-        .arg("ConnectTimeout=3")
-        .arg("-o")
-        .arg("StrictHostKeyChecking=accept-new")
-        .arg(format!("{VM_USER}@{host}"))
-        .arg("true")
-        .output()
-        .is_ok_and(|output| output.status.success())
+fn ssh_probe_command(info: &VmInfo, profile: &remote::Remote) -> Option<Command> {
+    let host = info.ipv4.first()?;
+    let mut probe = profile.clone();
+    probe.host = host.clone();
+    let mut command = remote::ssh_command_with_options(
+        &probe,
+        &[
+            "-o",
+            "ConnectTimeout=3",
+            "-o",
+            "StrictHostKeyChecking=accept-new",
+        ],
+    );
+    command.arg("true");
+    Some(command)
+}
+
+fn probe_ssh(info: &VmInfo, profile: &remote::Remote) -> bool {
+    ssh_probe_command(info, profile)
+        .and_then(|mut command| command.output().ok())
+        .is_some_and(|output| output.status.success())
 }
 
 #[cfg(test)]
@@ -451,6 +527,39 @@ mod tests {
         let cloud_init = cloud_init_user_data("ssh-ed25519 AAA\\\" test key");
         assert!(cloud_init.starts_with("#cloud-config\n"));
         assert!(cloud_init.contains("ssh-ed25519 AAA\\\\\\\" test key"));
+    }
+
+    #[test]
+    fn ssh_probe_uses_the_saved_connection_profile() {
+        let info = VmInfo {
+            name: "copy".into(),
+            state: "Running".into(),
+            ipv4: vec!["10.0.0.8".into()],
+        };
+        let profile = remote::Remote {
+            host: "source".into(),
+            user: None,
+            port: Some(2222),
+            path: "workspace".into(),
+            identity: Some(Path::new("id_test").to_path_buf()),
+            jump: Some("bastion.example".into()),
+            keepalive: Some(15),
+            control_persist: None,
+        };
+        let command = ssh_probe_command(&info, &profile).unwrap();
+        let args: Vec<_> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert!(args.windows(2).any(|pair| pair == ["-p", "2222"]));
+        assert!(args.windows(2).any(|pair| pair == ["-i", "id_test"]));
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["-J", "bastion.example"])
+        );
+        assert!(args.iter().any(|arg| arg == "10.0.0.8"));
+        assert!(!args.iter().any(|arg| arg == "ubuntu@10.0.0.8"));
+        assert_eq!(args.last().map(String::as_str), Some("true"));
     }
 
     #[test]
