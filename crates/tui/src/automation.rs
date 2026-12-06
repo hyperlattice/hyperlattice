@@ -1,9 +1,11 @@
 use chrono::Utc;
 use eyre::{Context as _, Result, bail, eyre};
+use futures_util::StreamExt as _;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+use tokio::io::AsyncReadExt as _;
 use tokio::process::Command;
 
 const OUTPUT_TAIL_BYTES: usize = 8 * 1024;
@@ -21,6 +23,7 @@ pub struct Runner {
 pub struct Automation {
     pub name: Option<String>,
     pub every: Option<String>,
+    pub parallel_limit: Option<usize>,
     #[serde(default)]
     pub defaults: StepDefaults,
     #[serde(rename = "step")]
@@ -37,6 +40,7 @@ pub struct StepDefaults {
     pub timeout: Option<u64>,
     pub retries: Option<u32>,
     pub retry_delay: Option<u64>,
+    pub retry_backoff: Option<bool>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -56,6 +60,7 @@ pub struct Step {
     pub timeout: Option<u64>,
     pub retries: Option<u32>,
     pub retry_delay: Option<u64>,
+    pub retry_backoff: Option<bool>,
     #[serde(default)]
     pub parallel: bool,
     pub env: Option<std::collections::BTreeMap<String, String>>,
@@ -262,6 +267,12 @@ pub fn validate(automation: &Automation) -> Result<()> {
     }
     if let Some(every) = &automation.every {
         parse_interval(every)?;
+    }
+    if automation
+        .parallel_limit
+        .is_some_and(|limit| !(1..=32).contains(&limit))
+    {
+        bail!("parallel_limit must be between 1 and 32");
     }
     if let Some(permission) = &automation.defaults.permission {
         validate_permission(permission)?;
@@ -613,6 +624,7 @@ fn merged<'a>(step: &'a Step, defaults: &'a StepDefaults) -> MergedStep<'a> {
         timeout: step.timeout.or(defaults.timeout),
         retries: step.retries.or(defaults.retries),
         retry_delay: step.retry_delay.or(defaults.retry_delay),
+        retry_backoff: step.retry_backoff.or(defaults.retry_backoff),
     }
 }
 
@@ -625,6 +637,7 @@ struct MergedStep<'a> {
     timeout: Option<u64>,
     retries: Option<u32>,
     retry_delay: Option<u64>,
+    retry_backoff: Option<bool>,
 }
 
 fn step_cwd(step: &Step, merged: &MergedStep, base: &Path) -> Result<PathBuf> {
@@ -666,18 +679,85 @@ fn human_step_finished(result: &StepResult) {
     );
 }
 
-async fn command_output(
-    mut command: Command,
+async fn wait_with_timeout(
+    output: impl std::future::Future<Output = std::io::Result<std::process::ExitStatus>>,
     timeout_seconds: Option<u64>,
-) -> Result<std::process::Output> {
-    let output = command.output();
+) -> Result<std::process::ExitStatus> {
     match timeout_seconds {
         Some(seconds) => match tokio::time::timeout(Duration::from_secs(seconds), output).await {
-            Ok(output) => Ok(output?),
+            Ok(status) => Ok(status?),
             Err(_) => bail!("step timed out after {seconds}s"),
         },
         None => Ok(output.await?),
     }
+}
+
+fn tail_reader<R>(mut reader: R) -> tokio::task::JoinHandle<std::io::Result<Vec<u8>>>
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+{
+    tokio::spawn(async move {
+        let mut tail = Vec::with_capacity(OUTPUT_TAIL_BYTES);
+        let mut buffer = [0u8; 8192];
+        loop {
+            let count = reader.read(&mut buffer).await?;
+            if count == 0 {
+                return Ok(tail);
+            }
+            if count >= OUTPUT_TAIL_BYTES {
+                tail.clear();
+                tail.extend_from_slice(&buffer[count - OUTPUT_TAIL_BYTES..count]);
+                continue;
+            }
+            let overflow = (tail.len() + count).saturating_sub(OUTPUT_TAIL_BYTES);
+            if overflow > 0 {
+                tail.drain(..overflow);
+            }
+            tail.extend_from_slice(&buffer[..count]);
+        }
+    })
+}
+
+async fn command_output(
+    mut command: Command,
+    timeout_seconds: Option<u64>,
+    bounded: bool,
+) -> Result<std::process::Output> {
+    if !bounded {
+        let output = command.output();
+        return match timeout_seconds {
+            Some(seconds) => {
+                match tokio::time::timeout(Duration::from_secs(seconds), output).await {
+                    Ok(output) => Ok(output?),
+                    Err(_) => bail!("step timed out after {seconds}s"),
+                }
+            }
+            None => Ok(output.await?),
+        };
+    }
+    command.stdout(std::process::Stdio::piped());
+    command.stderr(std::process::Stdio::piped());
+    let mut child = command.spawn()?;
+    let stdout = tail_reader(
+        child
+            .stdout
+            .take()
+            .ok_or_else(|| eyre!("could not capture step stdout"))?,
+    );
+    let stderr = tail_reader(
+        child
+            .stderr
+            .take()
+            .ok_or_else(|| eyre!("could not capture step stderr"))?,
+    );
+    let status = wait_with_timeout(child.wait(), timeout_seconds).await?;
+    let stdout = stdout.await??;
+    let stderr = stderr.await??;
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -787,7 +867,12 @@ async fn execute_step_once(
         }
         command.current_dir(&cwd);
         command.kill_on_drop(true);
-        let output = command_output(command, merged.timeout).await?;
+        let output = command_output(
+            command,
+            merged.timeout,
+            step.command.is_some() && artifact_dir.is_none(),
+        )
+        .await?;
         Ok::<_, eyre::Report>((output, step.command.is_none()))
     }
     .await;
@@ -884,17 +969,27 @@ async fn execute_step_once(
     }
 }
 
+fn retry_delay_for(base: u64, backoff: bool, attempt: u32) -> u64 {
+    if !backoff {
+        return base;
+    }
+    let shift = attempt.saturating_sub(2).min(20);
+    base.saturating_mul(1u64 << shift).min(300)
+}
+
 async fn execute_step(context: StepExecution<'_>, step: &Step, ordinal: usize) -> StepResult {
     let defaults = context.defaults;
     let merged = merged(step, defaults);
     let retries = merged.retries.unwrap_or(0).min(10);
     let retry_delay = merged.retry_delay.unwrap_or(0).min(300);
+    let retry_backoff = merged.retry_backoff.unwrap_or(false);
     let mut result = execute_step_once(context, step, ordinal, 1).await;
     let mut attempts = 1;
     while result.status == StepStatus::Failed && attempts <= retries {
         attempts += 1;
-        if retry_delay > 0 {
-            tokio::time::sleep(Duration::from_secs(retry_delay)).await;
+        let delay = retry_delay_for(retry_delay, retry_backoff, attempts);
+        if delay > 0 {
+            tokio::time::sleep(Duration::from_secs(delay)).await;
         }
         let next = execute_step_once(context, step, ordinal, attempts).await;
         result.status = next.status;
@@ -1239,28 +1334,34 @@ pub async fn run_file_with_variables(
         let defaults = &automation.defaults;
         let runtime_variables = &runtime_variables;
         let artifact_dir = artifact_dir.as_deref();
-        let tasks = rendered_steps.iter().map(|(offset, rendered)| {
-            let offset = *offset;
-            async move {
-                (
-                    offset,
-                    execute_step(
-                        StepExecution {
-                            runner,
-                            base,
-                            defaults,
-                            env,
-                            variables: runtime_variables,
-                            artifact_dir,
-                        },
-                        rendered,
-                        group_start + offset,
+        let parallel_limit = automation.parallel_limit.unwrap_or(usize::MAX);
+        let tasks: Vec<_> = rendered_steps
+            .iter()
+            .map(|(offset, rendered)| {
+                let offset = *offset;
+                async move {
+                    (
+                        offset,
+                        execute_step(
+                            StepExecution {
+                                runner,
+                                base,
+                                defaults,
+                                env,
+                                variables: runtime_variables,
+                                artifact_dir,
+                            },
+                            rendered,
+                            group_start + offset,
+                        )
+                        .await,
                     )
-                    .await,
-                )
-            }
-        });
-        for (offset, result) in futures_util::future::join_all(tasks).await {
+                }
+            })
+            .collect();
+        let tasks = futures_util::stream::iter(tasks).buffer_unordered(parallel_limit);
+        futures_util::pin_mut!(tasks);
+        while let Some((offset, result)) = tasks.next().await {
             group_results[offset] = Some(result);
         }
         for result in group_results {
@@ -1487,5 +1588,29 @@ when = "failure"
         assert_eq!(parse_interval("2h").unwrap(), Duration::from_secs(7200));
         assert!(parse_interval("1s").is_err());
         assert!(parse_interval("forever").is_err());
+    }
+
+    #[test]
+    fn parses_and_calculates_retry_backoff() {
+        let automation: Automation = toml::from_str(
+            r##"
+name = "backoff"
+[defaults]
+retry_backoff = true
+[[step]]
+name = "flaky"
+command = "test -f ready"
+retries = 3
+retry_delay = 5
+"##,
+        )
+        .unwrap();
+        validate(&automation).unwrap();
+        assert_eq!(automation.defaults.retry_backoff, Some(true));
+        assert_eq!(retry_delay_for(5, false, 4), 5);
+        assert_eq!(retry_delay_for(5, true, 2), 5);
+        assert_eq!(retry_delay_for(5, true, 3), 10);
+        assert_eq!(retry_delay_for(5, true, 4), 20);
+        assert_eq!(retry_delay_for(200, true, 3), 300);
     }
 }
