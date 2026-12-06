@@ -257,17 +257,23 @@ fn matches(state: &State, registry: &Registry, model: &Model) -> MatchList {
                 let search_prefix = format!("Session / {} ", project.name);
                 sessions.into_iter().map(move |session| {
                     let tags = model.session_tags(session.id);
-                    let (detail, search) = if tags.is_empty() {
-                        (
-                            Arc::clone(&detail),
-                            Arc::from(format!("{}{}", search_prefix, session.title)),
-                        )
+                    let mut meta = Vec::new();
+                    if !tags.is_empty() {
+                        meta.push(crate::model::format_tags(tags));
+                    }
+                    if let Some(note) = model.session_note(session.id) {
+                        meta.push(note.to_owned());
+                    }
+                    let meta = meta.join("  ·  ");
+                    let detail = if meta.is_empty() {
+                        Arc::clone(&detail)
                     } else {
-                        let tag_text = crate::model::format_tags(tags);
-                        (
-                            Arc::from(format!("{detail}  {tag_text}")),
-                            Arc::from(format!("{}{} {}", search_prefix, session.title, tag_text)),
-                        )
+                        Arc::from(format!("{detail}  {meta}"))
+                    };
+                    let search = if meta.is_empty() {
+                        Arc::from(format!("{}{}", search_prefix, session.title))
+                    } else {
+                        Arc::from(format!("{}{} {}", search_prefix, session.title, meta))
                     };
                     Entry {
                         search: Some(search),
@@ -701,7 +707,7 @@ mod tests {
                 keymap,
                 theme,
                 themes,
-                prefs,
+                prefs: Box::new(prefs),
             },
         );
         assert!(first_result(&mut reloaded, "").contains(VERSION));
@@ -1032,12 +1038,7 @@ mod tests {
     fn reopening_the_palette_reflects_new_use_and_session_changes() {
         let mut state = booted(100, 30);
         assert!(first_result(&mut state, "").contains("Quit Hyperlattice"));
-        press(&mut state, "ctrl+p");
-        let _ = render(&state);
-        press(&mut state, "down");
-        press(&mut state, "down");
-        press(&mut state, "enter");
-        press(&mut state, "esc");
+        run_from_palette(&mut state, VERSION);
         assert!(first_result(&mut state, "").contains(VERSION));
 
         let session = state.model.sessions().next().unwrap().id;
