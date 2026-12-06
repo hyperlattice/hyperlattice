@@ -20,6 +20,7 @@ use ratatui::layout::{Margin, Rect};
 use ratatui::style::Style;
 use ratatui::widgets::{Block, BorderType, Borders, Widget};
 use ratatui_textarea::{CursorMove, TextArea, WrapMode};
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
@@ -455,15 +456,21 @@ fn history(state: &mut State, cx: &UpdateCx, older: bool) {
             return;
         }
     };
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::<String>::new();
     let text = cx
         .active_transcript()
         .into_iter()
         .flat_map(|transcript| transcript.user_messages())
-        .chain(state.saved_prompts.iter().rev().map(String::as_str))
-        .filter(|text| seen.insert(*text))
+        .chain(
+            state
+                .saved_prompts
+                .iter()
+                .rev()
+                .map(|text| Cow::Borrowed(text.as_str())),
+        )
+        .filter(|text| !seen.contains(text.as_ref()) && seen.insert(text.as_ref().to_owned()))
         .nth(next)
-        .map(str::to_owned);
+        .map(Cow::into_owned);
     if let Some(text) = text {
         let mut recalled = TextArea::default();
         recalled.insert_str(text);
@@ -915,20 +922,28 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 })];
             }
             "composer.searchHistory" => {
-                let mut unique = HashSet::new();
+                let mut unique = HashSet::<String>::new();
                 let seen: Vec<String> = cx
                     .active_transcript()
                     .into_iter()
                     .flat_map(|transcript| transcript.user_messages())
-                    .chain(state.saved_prompts.iter().rev().map(String::as_str))
+                    .chain(
+                        state
+                            .saved_prompts
+                            .iter()
+                            .rev()
+                            .map(|text| Cow::Borrowed(text.as_str())),
+                    )
                     .chain(
                         cx.model
                             .transcripts
                             .values()
                             .flat_map(|transcript| transcript.user_messages()),
                     )
-                    .filter(|text| unique.insert(*text))
-                    .map(str::to_owned)
+                    .filter(|text| {
+                        !unique.contains(text.as_ref()) && unique.insert(text.as_ref().to_owned())
+                    })
+                    .map(Cow::into_owned)
                     .collect();
                 if seen.is_empty() {
                     return vec![Action::Notify(Notice {
@@ -5810,7 +5825,7 @@ mod tests {
         let expected = state.model.transcripts[&other]
             .user_messages()
             .next()
-            .map(str::to_owned);
+            .map(|text| text.into_owned());
         let saved = templates(&state)
             .into_iter()
             .find(|(name, _)| name == "background")
