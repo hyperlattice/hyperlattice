@@ -217,6 +217,8 @@ pub struct ServerStatus {
     pub endpoint: String,
     pub sessions: usize,
     pub panes: usize,
+    #[serde(default)]
+    pub scrollback: usize,
     pub started: chrono::DateTime<chrono::Utc>,
 }
 

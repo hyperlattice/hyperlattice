@@ -427,6 +427,7 @@ impl ServerState {
             endpoint: self.endpoint.clone(),
             sessions: inner.sessions.len(),
             panes: inner.panes.len(),
+            scrollback: self.scrollback,
             started: self.started,
         }
     }

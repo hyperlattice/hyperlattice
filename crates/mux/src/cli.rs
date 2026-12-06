@@ -1040,6 +1040,7 @@ async fn server_command(
                         println!("version: {}", status.version);
                         println!("sessions: {}", status.sessions);
                         println!("panes: {}", status.panes);
+                        println!("scrollback: {}", status.scrollback);
                     }
                 }
                 (_, Some(file)) => {
