@@ -7,7 +7,6 @@ use std::hash::{DefaultHasher, Hasher};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
-const CHECK_WINDOW: u64 = 4096;
 const PARALLEL_SEARCH_BYTES: usize = 1024 * 1024;
 const SNIPPET_CONTEXT: usize = 48;
 
@@ -32,8 +31,7 @@ enum Revision {
     File {
         fingerprint: FileFingerprint,
         offset: u64,
-        head: u64,
-        boundary: u64,
+        prefix_hash: u64,
     },
     Activity(DateTime<Utc>),
     Missing,
@@ -268,12 +266,7 @@ fn build(found: &Found, stats: &mut RefreshStats) -> Doc {
                     doc.revision = Revision::File {
                         fingerprint,
                         offset,
-                        head: window_hash(&bytes[..consumed], 0, offset.min(CHECK_WINDOW)),
-                        boundary: window_hash(
-                            &bytes[..consumed],
-                            offset.saturating_sub(CHECK_WINDOW),
-                            offset,
-                        ),
+                        prefix_hash: hash_parts(&[&bytes[..consumed]]),
                     };
                 }
                 None => doc.revision = Revision::Missing,
@@ -294,8 +287,7 @@ fn append(
     };
     let Revision::File {
         offset,
-        head,
-        boundary,
+        prefix_hash,
         ..
     } = doc.revision
     else {
@@ -304,65 +296,24 @@ fn append(
     if fingerprint.len < offset {
         return None;
     }
-    let head_end = offset.min(CHECK_WINDOW);
-    let boundary_start = offset.saturating_sub(CHECK_WINDOW);
-    let mut file = std::fs::File::open(path).ok()?;
-    let mut window = vec![0; head_end as usize];
-    file.read_exact(&mut window).ok()?;
-    stats.bytes_read += head_end;
-    if window_hash(&window, 0, head_end) != head {
+    // A rewrite can leave the first and last few kilobytes unchanged, so the
+    // whole committed prefix must be validated before its indexed text is reused.
+    let prefix = read_from(path, 0, offset)?;
+    stats.bytes_read += prefix.len() as u64;
+    if hash_parts(&[&prefix]) != prefix_hash {
         return None;
     }
-    if offset > head_end {
-        let mut window = vec![0; (offset - boundary_start) as usize];
-        file.seek(SeekFrom::Start(boundary_start)).ok()?;
-        file.read_exact(&mut window).ok()?;
-        stats.bytes_read += window.len() as u64;
-        if window_hash(&window, 0, window.len() as u64) != boundary {
-            return None;
-        }
-    }
-    let mut tail = Vec::with_capacity((fingerprint.len - offset) as usize);
-    file.seek(SeekFrom::Start(offset)).ok()?;
-    file.take(fingerprint.len - offset)
-        .read_to_end(&mut tail)
-        .ok()?;
+    let tail = read_from(path, offset, fingerprint.len)?;
     stats.bytes_read += tail.len() as u64;
     let (committed, pending, consumed) = index_lines(&found.source, &tail);
     let mut next = retitle(doc.clone(), found);
     next.committed.extend(committed);
     next.pending = pending;
     let new_offset = offset + consumed as u64;
-    let boundary = if consumed as u64 >= CHECK_WINDOW {
-        window_hash(
-            &tail[..consumed],
-            consumed as u64 - CHECK_WINDOW,
-            consumed as u64,
-        )
-    } else {
-        let start = new_offset.saturating_sub(CHECK_WINDOW);
-        let mut window = vec![0; (new_offset - start) as usize];
-        let mut reader = std::fs::File::open(path).ok()?;
-        reader.seek(SeekFrom::Start(start)).ok()?;
-        reader.read_exact(&mut window).ok()?;
-        stats.bytes_read += window.len() as u64;
-        window_hash(&window, 0, window.len() as u64)
-    };
-    let head = if new_offset == offset || offset >= CHECK_WINDOW {
-        head
-    } else {
-        let end = new_offset.min(CHECK_WINDOW);
-        let mut window = vec![0; end as usize];
-        let mut reader = std::fs::File::open(path).ok()?;
-        reader.read_exact(&mut window).ok()?;
-        stats.bytes_read += end;
-        window_hash(&window, 0, end)
-    };
     next.revision = Revision::File {
         fingerprint,
         offset: new_offset,
-        head,
-        boundary,
+        prefix_hash: hash_parts(&[&prefix, &tail[..consumed]]),
     };
     Some(next)
 }
@@ -377,10 +328,14 @@ fn read_from(path: &Path, start: u64, end: u64) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-fn window_hash(bytes: &[u8], start: u64, end: u64) -> u64 {
+fn hash_parts(parts: &[&[u8]]) -> u64 {
     let mut hasher = DefaultHasher::new();
-    hasher.write(&bytes[start as usize..end as usize]);
-    hasher.write_u64(end - start);
+    let mut len = 0u64;
+    for part in parts {
+        hasher.write(part);
+        len += part.len() as u64;
+    }
+    hasher.write_u64(len);
     hasher.finish()
 }
 
@@ -782,6 +737,34 @@ mod tests {
             &index,
             &found,
             &["swapped line", "filler line 0199", "appended"],
+        );
+    }
+
+    #[test]
+    fn a_middle_only_rewrite_with_an_append_is_rebuilt() {
+        let fixture = fixture(1);
+        let path = &fixture.paths[0];
+        let mut text = String::new();
+        for line in 0..120 {
+            text.push_str(&codex_line("assistant", &format!("filler line {line:04}")));
+        }
+        text.push_str(&codex_line("user", "middle monday"));
+        for line in 120..240 {
+            text.push_str(&codex_line("assistant", &format!("filler line {line:04}")));
+        }
+        std::fs::write(path, &text).unwrap();
+        let mut index = SearchIndex::new();
+        index.refresh(&refound(&fixture.found));
+        let rewritten = text.replacen("middle monday", "middle friday", 1)
+            + &codex_line("user", "appended tail");
+        std::fs::write(path, &rewritten).unwrap();
+        let found = refound(&fixture.found);
+        let stats = index.refresh(&found);
+        assert_eq!(stats.rebuilt, 1);
+        assert_matches_uncached(
+            &index,
+            &found,
+            &["middle monday", "middle friday", "appended tail"],
         );
     }
 

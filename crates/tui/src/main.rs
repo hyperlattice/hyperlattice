@@ -1290,6 +1290,11 @@ async fn run_cli(args: Args) -> Result<()> {
                             session: id,
                             events,
                         })) if id == meta.id => break events,
+                        Ok(Some(EngineEvent::HistoryError { session: id, error }))
+                            if id == meta.id =>
+                        {
+                            bail!("failed to load history for {id}: {error}");
+                        }
                         Ok(Some(_)) => {}
                         Ok(None) => bail!("engine stopped while loading the session"),
                         Err(_) => bail!("loading the session timed out"),
@@ -1569,7 +1574,7 @@ fn write_session_search_cache(
 
 fn export_cache_key(meta: &SessionMeta, format: &str) -> String {
     let mut hash = Sha256::new();
-    hash.update(b"hyperlattice-export-v1\0");
+    hash.update(b"hyperlattice-export-v2\0");
     hash.update(meta.id.to_string().as_bytes());
     hash.update([0]);
     hash.update(meta.updated_at.timestamp().to_le_bytes());
@@ -1632,7 +1637,10 @@ fn parse_since(value: &str) -> std::result::Result<DateTime<Utc>, String> {
     if let Ok(time) = DateTime::parse_from_rfc3339(value) {
         return Ok(time.with_timezone(&Utc));
     }
-    let (number, unit) = value.split_at(value.len().saturating_sub(1));
+    let Some(unit) = value.chars().next_back() else {
+        return Err("value cannot be empty".into());
+    };
+    let number = &value[..value.len() - unit.len_utf8()];
     let amount: i64 = number
         .parse()
         .map_err(|_| "use an RFC3339 time or a relative age like 30m, 24h, or 7d".to_owned())?;
@@ -1640,13 +1648,16 @@ fn parse_since(value: &str) -> std::result::Result<DateTime<Utc>, String> {
         return Err("relative age cannot be negative".into());
     }
     let duration = match unit {
-        "s" => chrono::Duration::seconds(amount),
-        "m" => chrono::Duration::minutes(amount),
-        "h" => chrono::Duration::hours(amount),
-        "d" => chrono::Duration::days(amount),
+        's' => chrono::Duration::try_seconds(amount),
+        'm' => chrono::Duration::try_minutes(amount),
+        'h' => chrono::Duration::try_hours(amount),
+        'd' => chrono::Duration::try_days(amount),
         _ => return Err("relative age must end in s, m, h, or d".into()),
-    };
-    Ok(Utc::now() - duration)
+    }
+    .ok_or_else(|| "relative age is too large".to_owned())?;
+    Utc::now()
+        .checked_sub_signed(duration)
+        .ok_or_else(|| "relative age is too large".to_owned())
 }
 
 fn checking(state: &UsageState) -> bool {
@@ -2081,5 +2092,13 @@ mod tests {
         let other: eyre::Report =
             std::io::Error::new(std::io::ErrorKind::NotFound, "missing").into();
         assert!(!is_broken_pipe(&other));
+    }
+
+    #[test]
+    fn invalid_since_values_return_errors_instead_of_panicking() {
+        for value in ["1日", "9223372036854775807d", "100000000d"] {
+            assert!(parse_since(value).is_err(), "{value} should be invalid");
+        }
+        assert!(parse_since("24h").is_ok());
     }
 }

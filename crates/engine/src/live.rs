@@ -150,6 +150,15 @@ struct PendingRevert {
     turn: usize,
 }
 
+struct HistoryLoadOptions {
+    truncate_turn: Option<usize>,
+    query: Option<String>,
+    cache_events: bool,
+    tool_content: bool,
+    prompt_commands: bool,
+    complete: bool,
+}
+
 struct Live {
     data: PathBuf,
     profiles: Profiles,
@@ -1203,7 +1212,17 @@ impl Live {
                 session,
                 tool_content,
             } => {
-                self.load_history_inner(session, None, None, false, tool_content, false);
+                self.load_history_inner(
+                    session,
+                    HistoryLoadOptions {
+                        truncate_turn: None,
+                        query: None,
+                        cache_events: false,
+                        tool_content,
+                        prompt_commands: false,
+                        complete: true,
+                    },
+                );
             }
             EngineCommand::LoadHistoryBatch {
                 sessions,
@@ -1556,22 +1575,42 @@ impl Live {
     }
 
     fn load_history(&mut self, session: SessionId, truncate_turn: Option<usize>) {
-        self.load_history_inner(session, truncate_turn, None, true, true, true);
+        self.load_history_inner(
+            session,
+            HistoryLoadOptions {
+                truncate_turn,
+                query: None,
+                cache_events: true,
+                tool_content: true,
+                prompt_commands: true,
+                complete: false,
+            },
+        );
     }
 
     fn load_history_prefilter(&mut self, session: SessionId, query: String) {
-        self.load_history_inner(session, None, Some(query), true, true, true);
+        self.load_history_inner(
+            session,
+            HistoryLoadOptions {
+                truncate_turn: None,
+                query: Some(query),
+                cache_events: true,
+                tool_content: true,
+                prompt_commands: true,
+                complete: false,
+            },
+        );
     }
 
-    fn load_history_inner(
-        &mut self,
-        session: SessionId,
-        truncate_turn: Option<usize>,
-        query: Option<String>,
-        cache_events: bool,
-        tool_content: bool,
-        prompt_commands: bool,
-    ) {
+    fn load_history_inner(&mut self, session: SessionId, options: HistoryLoadOptions) {
+        let HistoryLoadOptions {
+            truncate_turn,
+            query,
+            cache_events,
+            tool_content,
+            prompt_commands,
+            complete,
+        } = options;
         if prompt_commands {
             self.emit_prompt_commands(session);
         }
@@ -1585,7 +1624,11 @@ impl Live {
         {
             Some((Some(source), cutoff)) => {
                 let cutoff = truncate_turn.or(cutoff);
-                let cache_dir = self.data.join("history-events");
+                let cache_dir = self.data.join(if complete {
+                    "history-events-complete"
+                } else {
+                    "history-events"
+                });
                 self.tasks.spawn(async move {
                     let result = tokio::task::spawn_blocking(move || {
                         let cache_fresh = history::cached_events_fresh(&source, &cache_dir);
@@ -1600,9 +1643,14 @@ impl Live {
                             });
                         if skip {
                             Ok(Vec::new())
-                        } else if cache_events || history::cached_events_fresh(&source, &cache_dir)
-                        {
-                            history::load_cached(&source, &cache_dir)
+                        } else if cache_events || cache_fresh {
+                            if complete {
+                                history::load_cached_complete(&source, &cache_dir, tool_content)
+                            } else {
+                                history::load_cached(&source, &cache_dir)
+                            }
+                        } else if complete {
+                            history::load_complete(&source, tool_content)
                         } else if tool_content {
                             history::load(&source)
                         } else {
@@ -1635,7 +1683,7 @@ impl Live {
                 Some((session, entry.source.clone(), entry.history_cutoff))
             })
             .collect();
-        let cache_dir = self.data.join("history-events");
+        let cache_dir = self.data.join("history-events-complete");
         let events = self.events.clone();
         self.tasks.spawn(async move {
             tokio::task::spawn_blocking(move || {
@@ -1646,11 +1694,9 @@ impl Live {
                             || Ok(Vec::new()),
                             |source| {
                                 if history::cached_events_fresh(&source, &cache_dir) {
-                                    history::load_cached(&source, &cache_dir)
-                                } else if tool_content {
-                                    history::load(&source)
+                                    history::load_cached_complete(&source, &cache_dir, tool_content)
                                 } else {
-                                    history::load_without_tool_outputs(&source)
+                                    history::load_complete(&source, tool_content)
                                 }
                             },
                         );
@@ -2533,7 +2579,13 @@ impl Live {
                 }
                 match result {
                     Ok(events) => self.emit(EngineEvent::History { session, events }),
-                    Err(error) => self.notice(NoticeLevel::Warning, error),
+                    Err(error) => {
+                        self.emit(EngineEvent::HistoryError {
+                            session,
+                            error: error.clone(),
+                        });
+                        self.notice(NoticeLevel::Warning, error);
+                    }
                 }
             }
             Job::HistoryBatchComplete => {}
@@ -3038,6 +3090,20 @@ mod tests {
             events.try_recv(),
             Ok(EngineEvent::History { session: got, events: items })
                 if got == session && items == vec![AgentEvent::UserMessage("fresh".into())]
+        ));
+    }
+
+    #[test]
+    fn failed_history_jobs_emit_a_terminal_history_error() {
+        let (_data, mut live, mut events, _notices) =
+            test_live(mock_connector(Vec::new(), |_, _| async move {}));
+        let session = SessionId::from_u128(1);
+        live.history_generation.insert(session, 1);
+        live.complete(Job::History(session, 1, Err("read failed".into())));
+        assert!(matches!(
+            events.try_recv(),
+            Ok(EngineEvent::HistoryError { session: got, error })
+                if got == session && error == "read failed"
         ));
     }
 

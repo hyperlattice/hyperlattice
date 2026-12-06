@@ -544,6 +544,17 @@ pub fn load_without_tool_outputs(source: &Source) -> Result<Vec<AgentEvent>, Str
     Ok(builder.finish())
 }
 
+pub fn load_complete(source: &Source, tool_content: bool) -> Result<Vec<AgentEvent>, String> {
+    let builder = match (source, tool_content) {
+        (Source::Codex(path), true) => codex::load_complete(path)?,
+        (Source::Codex(path), false) => codex::load_light_complete(path)?,
+        (Source::Claude(path), true) => claude::load_complete(path)?,
+        (Source::Claude(path), false) => claude::load_light_complete(path)?,
+        (Source::Devin { db, id }, _) => devin::load(db, id)?,
+    };
+    Ok(builder.finish_unbounded())
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 struct CachedEvents {
     len: u64,
@@ -592,13 +603,39 @@ pub fn cached_events_fresh(source: &Source, cache_dir: &Path) -> bool {
 }
 
 pub fn load_cached(source: &Source, cache_dir: &Path) -> Result<Vec<AgentEvent>, String> {
+    load_cached_inner(source, cache_dir, false, true)
+}
+
+pub fn load_cached_complete(
+    source: &Source,
+    cache_dir: &Path,
+    tool_content: bool,
+) -> Result<Vec<AgentEvent>, String> {
+    load_cached_inner(source, cache_dir, true, tool_content)
+}
+
+fn load_cached_inner(
+    source: &Source,
+    cache_dir: &Path,
+    complete: bool,
+    tool_content: bool,
+) -> Result<Vec<AgentEvent>, String> {
+    let load_events = || {
+        if complete {
+            load_complete(source, tool_content)
+        } else if tool_content {
+            load(source)
+        } else {
+            load_without_tool_outputs(source)
+        }
+    };
     let (kind, path) = match source {
         Source::Codex(path) => ("codex", path),
         Source::Claude(path) => ("claude", path),
-        Source::Devin { .. } => return load(source),
+        Source::Devin { .. } => return load_events(),
     };
     let Some(fingerprint) = FileFingerprint::at(path) else {
-        return load(source);
+        return load_events();
     };
     let cache = cache_dir.join(event_cache_key(kind, path));
     if let Ok(file) = std::fs::File::open(&cache)
@@ -610,7 +647,7 @@ pub fn load_cached(source: &Source, cache_dir: &Path) -> Result<Vec<AgentEvent>,
     {
         return Ok(cached.events);
     }
-    let events = load(source)?;
+    let events = load_events()?;
     #[derive(serde::Serialize)]
     struct CachedEventsRef<'a> {
         len: u64,
@@ -643,13 +680,13 @@ pub fn load_cached(source: &Source, cache_dir: &Path) -> Result<Vec<AgentEvent>,
     Ok(events)
 }
 
-const SEARCH_CACHE_MAGIC: &[u8; 8] = b"HLSRCH02";
+const SEARCH_CACHE_MAGIC: &[u8; 8] = b"HLSRCH03";
 const SEARCH_FILTER_BYTES: usize = 8192;
 const SEARCH_CACHE_HEADER: usize = 8 + 8 + 8 + 4 + 8 + SEARCH_FILTER_BYTES;
 
 fn search_cache_key(kind: &str, path: &Path) -> String {
     let mut hash = Sha256::new();
-    hash.update(b"hyperlattice-history-search-v1\0");
+    hash.update(b"hyperlattice-history-search-v2\0");
     hash.update(kind.as_bytes());
     hash.update([0]);
     hash.update(path.as_os_str().as_encoded_bytes());
@@ -824,20 +861,21 @@ pub fn count_matches_cached(
             .count()
     };
     if truncate_turn.is_some() {
-        return Ok(direct_count(load_cached(
+        return Ok(direct_count(load_cached_complete(
             source,
-            &cache_root.join("history-events"),
+            &cache_root.join("history-events-complete"),
+            true,
         )?));
     }
     let (kind, path) = match source {
         Source::Codex(path) => ("codex", path),
         Source::Claude(path) => ("claude", path),
         Source::Devin { .. } => {
-            return Ok(direct_count(load(source)?));
+            return Ok(direct_count(load_complete(source, true)?));
         }
     };
     let Some(fingerprint) = FileFingerprint::at(path) else {
-        return Ok(direct_count(load(source)?));
+        return Ok(direct_count(load_complete(source, true)?));
     };
     let search_dir = cache_root.join("history-search-events");
     let cache = search_dir.join(search_cache_key(kind, path));
@@ -847,15 +885,15 @@ pub fn count_matches_cached(
         return Ok(matches);
     }
     if ascii_file_may_contain(path, query) == Some(false)
-        && !cached_events_fresh(source, &cache_root.join("history-events"))
+        && !cached_events_fresh(source, &cache_root.join("history-events-complete"))
     {
         return Ok(0);
     }
-    let event_cache_dir = cache_root.join("history-events");
+    let event_cache_dir = cache_root.join("history-events-complete");
     let events = if cached_events_fresh(source, &event_cache_dir) {
-        load_cached(source, &event_cache_dir)?
+        load_cached_complete(source, &event_cache_dir, true)?
     } else {
-        load(source)?
+        load_complete(source, true)?
     };
     Ok(count_and_write_search_cache(
         &cache,
@@ -1989,6 +2027,13 @@ impl Builder {
         }
         self.events
     }
+
+    fn finish_unbounded(mut self) -> Vec<AgentEvent> {
+        if self.open_turn {
+            self.events.push(AgentEvent::TurnEnded(StopReason::EndTurn));
+        }
+        self.events
+    }
 }
 
 #[cfg(test)]
@@ -2491,5 +2536,27 @@ mod tests {
         assert!(events.len() <= MAX_EVENTS);
         assert!(matches!(&events[0], AgentEvent::UserMessage(text) if text == "question 600"));
         assert!(matches!(events.last(), Some(AgentEvent::TurnEnded(_))));
+    }
+
+    #[test]
+    fn cached_history_search_includes_early_turns_in_long_transcripts() {
+        let directory = tempfile::tempdir().unwrap();
+        let transcript = directory.path().join("rollout.jsonl");
+        let mut text = String::new();
+        for turn in 0..1300 {
+            text.push_str(&format!(
+                "{{\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"question {turn:04}\"}}]}}}}\n{{\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{{\"type\":\"output_text\",\"text\":\"answer {turn:04}\"}}]}}}}\n"
+            ));
+        }
+        std::fs::write(&transcript, text).unwrap();
+        assert_eq!(
+            count_matches_cached(
+                &Source::Codex(transcript),
+                directory.path(),
+                "question 0005",
+                None,
+            ),
+            Ok(1)
+        );
     }
 }

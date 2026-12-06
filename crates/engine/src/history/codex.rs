@@ -158,6 +158,21 @@ pub(super) fn turn_ids(path: &Path) -> Result<(Vec<String>, usize), String> {
     Ok((turns, user_messages))
 }
 
+pub(super) fn load_complete(path: &Path) -> Result<Builder, String> {
+    Ok(build(lines(path, &["\"response_item\""])?))
+}
+
+pub(super) fn load_light_complete(path: &Path) -> Result<Builder, String> {
+    Ok(build(
+        super::lines_transformed::<LightRecord>(
+            path,
+            &["\"response_item\""],
+            super::strip_light_outputs,
+        )?
+        .map(|record| record.0),
+    ))
+}
+
 pub(super) fn load(path: &Path) -> Result<Builder, String> {
     let markers = &["\"response_item\""];
     let len = std::fs::metadata(path)
@@ -750,6 +765,35 @@ mod tests {
         let full = build(lines(&path, markers).unwrap()).finish();
         let tail = load(&path).unwrap().finish();
         assert_eq!(tail, full);
+    }
+
+    #[test]
+    fn complete_rollout_loading_retains_early_turns() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rollout.jsonl");
+        let mut text = String::new();
+        for turn in 0..1300 {
+            text.push_str(&format!(
+                "{{\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"question {turn:04}\"}}]}}}}\n{{\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{{\"type\":\"output_text\",\"text\":\"answer {turn:04}\"}}]}}}}\n"
+            ));
+        }
+        std::fs::write(&path, text).unwrap();
+        for light in [false, true] {
+            let builder = if light {
+                load_light_complete(&path).unwrap()
+            } else {
+                load_complete(&path).unwrap()
+            };
+            let events = builder.finish_unbounded();
+            let users = events
+                .iter()
+                .filter(|event| matches!(event, hl_core::AgentEvent::UserMessage(_)))
+                .count();
+            assert_eq!(users, 1300);
+            assert!(events.iter().any(
+                |event| matches!(event, hl_core::AgentEvent::UserMessage(text) if text == "question 0005")
+            ));
+        }
     }
 
     #[test]

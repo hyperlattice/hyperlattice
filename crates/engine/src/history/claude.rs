@@ -99,6 +99,24 @@ fn user_blocks(content: &Value) -> String {
     }
 }
 
+pub(super) fn load_complete(path: &Path) -> Result<Builder, String> {
+    Ok(build(lines::<Record>(
+        path,
+        &["\"user\"", "\"assistant\""],
+    )?))
+}
+
+pub(super) fn load_light_complete(path: &Path) -> Result<Builder, String> {
+    Ok(build(
+        super::lines_transformed::<LightRecord>(
+            path,
+            &["\"user\"", "\"assistant\""],
+            super::strip_light_outputs,
+        )?
+        .map(|record| record.0),
+    ))
+}
+
 pub(super) fn load(path: &Path) -> Result<Builder, String> {
     let markers = &["\"user\"", "\"assistant\""];
     let len = std::fs::metadata(path)
