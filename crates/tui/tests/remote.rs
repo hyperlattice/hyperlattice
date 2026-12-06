@@ -120,6 +120,7 @@ fn sync_and_run_use_ssh_and_rsync_with_the_configured_workspace() {
             "CARGO_TERM_COLOR=always",
             "--env",
             "GREETING=it's here",
+            "--download",
             "--",
             "cargo",
             "test",
@@ -167,6 +168,8 @@ fn sync_and_run_use_ssh_and_rsync_with_the_configured_workspace() {
         sync_log.contains(&format!("{}/", download.display())),
         "{sync_log}"
     );
+    let run_download = format!("example.com:'cloud/project'/ {}/", dir.path().display());
+    assert!(sync_log.contains(&run_download), "{sync_log}");
     assert!(
         sync_log.contains(
             r#"cd 'cloud/project' && CARGO_TERM_COLOR='always' GREETING='it'\''s here' 'cargo' 'test' '--workspace'"#
