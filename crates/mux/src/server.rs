@@ -173,6 +173,7 @@ struct Window {
     layout: Layout,
     focused: PaneId,
     zoomed: Option<PaneId>,
+    synchronized_input: bool,
 }
 
 #[derive(Default)]
@@ -524,6 +525,14 @@ async fn handle_request(
             close_window(&state, &target, session)?;
             Ok(Response::Done)
         }
+        Request::SetWindowSynchronized {
+            window,
+            session,
+            synchronized,
+        } => {
+            set_window_synchronized(&state, window, session, synchronized)?;
+            Ok(Response::Done)
+        }
         Request::Input {
             pane,
             session,
@@ -531,7 +540,7 @@ async fn handle_request(
         } => {
             let bytes = base64::engine::general_purpose::STANDARD.decode(data_base64)?;
             let pane = resolve_pane(&state, Some(&pane), session.as_deref())?;
-            pane.write_input(&bytes)?;
+            write_input_maybe_synchronized(&state, &pane, &bytes)?;
             Ok(Response::Done)
         }
         Request::Capture {
@@ -836,6 +845,7 @@ fn new_session(
         layout: Layout::Pane(pane_id.clone()),
         focused: pane_id.clone(),
         zoomed: None,
+        synchronized_input: false,
     };
     let session = Session {
         id: session_id.clone(),
@@ -920,6 +930,64 @@ fn resolve_session(state: &Arc<ServerState>, target: Option<&str>) -> Result<Ses
         return Ok(inner.sessions.values().next().unwrap().id.clone());
     }
     Err(eyre!("no session selected"))
+}
+
+fn set_window_synchronized(
+    state: &Arc<ServerState>,
+    window_target: Option<String>,
+    session_target: Option<String>,
+    synchronized: bool,
+) -> Result<()> {
+    let session_id = resolve_session(state, session_target.as_deref())?;
+    let mut inner = state.inner.write().unwrap();
+    let session = inner
+        .sessions
+        .get_mut(&session_id)
+        .ok_or_else(|| eyre!("session not found"))?;
+    let index = resolve_window_in(session, window_target.as_deref())?;
+    session.windows[index].synchronized_input = synchronized;
+    session.revision += 1;
+    Ok(())
+}
+
+fn write_input_maybe_synchronized(
+    state: &Arc<ServerState>,
+    pane: &Arc<PaneHandle>,
+    bytes: &[u8],
+) -> Result<()> {
+    let panes = {
+        let inner = state.inner.read().unwrap();
+        let Some(session) = inner.sessions.get(&pane.session) else {
+            bail!("session not found");
+        };
+        let synchronized = session.windows.iter().find(|window| {
+            window.synchronized_input && window.layout.pane_ids().contains(&pane.id)
+        });
+        if let Some(window) = synchronized {
+            window
+                .layout
+                .pane_ids()
+                .into_iter()
+                .filter_map(|id| inner.panes.get(&id).cloned())
+                .collect::<Vec<_>>()
+        } else {
+            vec![Arc::clone(pane)]
+        }
+    };
+    let mut errors = Vec::new();
+    for target in panes {
+        if let Err(error) = target.write_input(bytes) {
+            errors.push(format!("{}: {error}", target.id.short()));
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        bail!(
+            "could not write synchronized input to {}",
+            errors.join(", ")
+        )
+    }
 }
 
 fn resolve_window_in(session: &Session, target: Option<&str>) -> Result<usize> {
@@ -1020,6 +1088,7 @@ fn inspect_session(state: &Arc<ServerState>, target: &str) -> Result<SessionInsp
             active: index == session.active_window,
             focused_pane: Some(window.focused.clone()),
             panes: window.layout.pane_ids(),
+            synchronized_input: window.synchronized_input,
         })
         .collect();
     let mut panes = Vec::new();
@@ -1118,6 +1187,7 @@ fn create_pane(
                 layout: Layout::Pane(pane_id.clone()),
                 focused: pane_id.clone(),
                 zoomed: None,
+                synchronized_input: false,
             });
             if focus {
                 session.active_window = session.windows.len() - 1;
@@ -1194,6 +1264,7 @@ fn list_windows(
             active: index == session.active_window,
             focused_pane: Some(window.focused.clone()),
             panes: window.layout.pane_ids(),
+            synchronized_input: window.synchronized_input,
         })
         .collect())
 }
@@ -1824,7 +1895,7 @@ pub async fn render_attached(
 }
 
 fn build_snapshot(state: &Arc<ServerState>, session_id: &SessionId) -> Option<(u64, Snapshot)> {
-    let (revision, session_label, window_label, layout, focused, zoomed, area) = {
+    let (revision, session_label, window_label, synchronized_input, layout, focused, zoomed, area) = {
         let inner = state.inner.read().unwrap();
         let session = inner.sessions.get(session_id)?;
         let window = session.windows.get(session.active_window)?;
@@ -1838,6 +1909,7 @@ fn build_snapshot(state: &Arc<ServerState>, session_id: &SessionId) -> Option<(u
                 .label
                 .clone()
                 .unwrap_or_else(|| window.id.short().to_owned()),
+            window.synchronized_input,
             window.layout.clone(),
             window.focused.clone(),
             window.zoomed.clone(),
@@ -1890,6 +1962,7 @@ fn build_snapshot(state: &Arc<ServerState>, session_id: &SessionId) -> Option<(u
             rows: area.rows,
             session_label,
             window_label,
+            synchronized_input,
             panes,
         },
     ))

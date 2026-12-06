@@ -274,6 +274,14 @@ pub enum WindowCommand {
         #[arg(long, short)]
         session: Option<String>,
     },
+    #[command(about = "Synchronize input across all panes in a window")]
+    Synchronize {
+        target: Option<String>,
+        #[arg(long, short)]
+        session: Option<String>,
+        #[arg(long, help = "Turn synchronized input off")]
+        off: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -771,15 +779,16 @@ async fn window_command(client: &Arc<MuxClient>, command: WindowCommand) -> Resu
             if json {
                 println!("{}", serde_json::to_string_pretty(&windows)?);
             } else {
-                println!("#\tLABEL\tID\tPANES\tACTIVE");
+                println!("#\tLABEL\tID\tPANES\tACTIVE\tSYNC");
                 for (index, window) in windows.iter().enumerate() {
                     println!(
-                        "{}\t{}\t{}\t{}\t{}",
+                        "{}\t{}\t{}\t{}\t{}\t{}",
                         index + 1,
                         window.label.clone().unwrap_or_else(|| "-".into()),
                         window.id.short(),
                         window.panes.len(),
-                        if window.active { "*" } else { "" }
+                        if window.active { "*" } else { "" },
+                        if window.synchronized_input { "on" } else { "" }
                     );
                 }
             }
@@ -828,7 +837,21 @@ async fn window_command(client: &Arc<MuxClient>, command: WindowCommand) -> Resu
                 );
                 println!("active: {}", window.active);
                 println!("panes: {}", window.panes.len());
+                println!("synchronized input: {}", window.synchronized_input);
             }
+        }
+        WindowCommand::Synchronize {
+            target,
+            session,
+            off,
+        } => {
+            client
+                .request(Request::SetWindowSynchronized {
+                    window: target,
+                    session,
+                    synchronized: !off,
+                })
+                .await?;
         }
         WindowCommand::Close { target, session } => {
             client

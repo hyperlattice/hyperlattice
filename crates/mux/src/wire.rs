@@ -106,6 +106,11 @@ pub enum Request {
         target: String,
         session: Option<String>,
     },
+    SetWindowSynchronized {
+        window: Option<String>,
+        session: Option<String>,
+        synchronized: bool,
+    },
     Input {
         pane: String,
         session: Option<String>,

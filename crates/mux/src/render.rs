@@ -22,6 +22,7 @@ pub struct Snapshot {
     pub rows: u16,
     pub session_label: String,
     pub window_label: String,
+    pub synchronized_input: bool,
     pub panes: Vec<SnapshotPane>,
 }
 
@@ -33,6 +34,7 @@ pub fn encode_snapshot(snapshot: &Snapshot) -> Bytes {
     out.put_u16_le(snapshot.rows);
     put_string(&mut out, &snapshot.session_label);
     put_string(&mut out, &snapshot.window_label);
+    out.put_u8(u8::from(snapshot.synchronized_input));
     out.put_u16_le(snapshot.panes.len() as u16);
     for pane in &snapshot.panes {
         put_string(&mut out, pane.id.as_str());
@@ -88,9 +90,10 @@ pub fn decode_snapshot(mut bytes: &[u8]) -> Option<Snapshot> {
     let rows = bytes.get_u16_le();
     let session_label = take_string(&mut bytes)?;
     let window_label = take_string(&mut bytes)?;
-    if bytes.remaining() < 2 {
+    if bytes.remaining() < 3 {
         return None;
     }
+    let synchronized_input = bytes.get_u8() != 0;
     let pane_count = usize::from(bytes.get_u16_le());
     let mut panes = Vec::with_capacity(pane_count);
     for _ in 0..pane_count {
@@ -145,6 +148,7 @@ pub fn decode_snapshot(mut bytes: &[u8]) -> Option<Snapshot> {
         rows,
         session_label,
         window_label,
+        synchronized_input,
         panes,
     })
 }
@@ -530,6 +534,7 @@ mod tests {
             rows: 24,
             session_label: "session".into(),
             window_label: "window".into(),
+            synchronized_input: false,
             panes: vec![pane],
         };
         let decoded = decode_snapshot(&encode_snapshot(&snapshot)).unwrap();

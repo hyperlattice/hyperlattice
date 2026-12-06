@@ -167,6 +167,18 @@ async fn handle_prefix(
         }
         KeyCode::Char('n') | KeyCode::Right => focus(client, session, "next").await?,
         KeyCode::Char('p') | KeyCode::Left => focus(client, session, "prev").await?,
+        KeyCode::Char('s') => {
+            let synchronized = latest
+                .as_ref()
+                .is_none_or(|snapshot| !snapshot.synchronized_input);
+            client
+                .request(Request::SetWindowSynchronized {
+                    window: None,
+                    session: Some(session.to_owned()),
+                    synchronized,
+                })
+                .await?;
+        }
         KeyCode::Char('z') => {
             client
                 .request(Request::Zoom {
@@ -225,8 +237,14 @@ fn draw(snapshot: &Snapshot) -> Result<()> {
     write_move(&mut out, 0, status_y)?;
     out.write_all(b"\x1b[7m\x1b[2K")?;
     let status = format!(
-        " {} / {}  |  Ctrl-B d detach  c window  n/p pane  z zoom  x close ",
-        snapshot.session_label, snapshot.window_label
+        " {} / {}{}  |  Ctrl-B d detach  c window  n/p pane  z zoom  x close  s sync ",
+        snapshot.session_label,
+        snapshot.window_label,
+        if snapshot.synchronized_input {
+            " [sync]"
+        } else {
+            ""
+        }
     );
     out.write_all(status.as_bytes())?;
     out.write_all(b"\x1b[m")?;

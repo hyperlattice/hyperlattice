@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-pub const PROTOCOL_VERSION: u16 = 1;
+pub const PROTOCOL_VERSION: u16 = 2;
 pub const DEFAULT_ROWS: u16 = 24;
 pub const DEFAULT_COLS: u16 = 80;
 pub const DEFAULT_SCROLLBACK: usize = 2_000;
@@ -432,6 +432,7 @@ pub struct WindowInfo {
     pub active: bool,
     pub focused_pane: Option<PaneId>,
     pub panes: Vec<PaneId>,
+    pub synchronized_input: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
