@@ -1288,3 +1288,15 @@ async fn windows_reorder_without_losing_active_window() {
     assert_eq!(after.active_window.as_ref(), Some(&after.windows[0].id));
     assert!(after.windows[0].active);
 }
+
+#[tokio::test]
+async fn server_status_reports_memory_usage() {
+    let (_temp, client) = server_client().await;
+    let Response::ServerStatus(status) = client.request(Request::ServerStatus).await.unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert!(status.pid > 0);
+    #[cfg(target_os = "linux")]
+    assert!(status.memory_bytes.unwrap() > 0);
+}
