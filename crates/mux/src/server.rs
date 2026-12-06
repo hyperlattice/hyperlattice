@@ -544,6 +544,57 @@ async fn handle_request(
             close_window(&state, &target, session)?;
             Ok(Response::Done)
         }
+        Request::RenameWindow {
+            target,
+            session,
+            label,
+        } => {
+            let session_id = resolve_session(&state, session.as_deref())?;
+            let mut inner = state.inner.write().unwrap();
+            let session = inner
+                .sessions
+                .get_mut(&session_id)
+                .ok_or_else(|| eyre!("session not found"))?;
+            let index = resolve_window_in(session, Some(&target))?;
+            let label = label.filter(|label| !label.is_empty());
+            if let Some(label) = label.as_deref() {
+                let numbered = label
+                    .parse::<usize>()
+                    .ok()
+                    .is_some_and(|number| (1..=session.windows.len()).contains(&number));
+                let conflicts = session.windows.iter().enumerate().any(|(other, window)| {
+                    other != index
+                        && (window.label.as_deref() == Some(label)
+                            || matches_id(window.id.as_str(), label))
+                });
+                if numbered || conflicts {
+                    bail!("window label conflicts with another window target: {label}");
+                }
+            }
+            session.windows[index].label = label;
+            session.revision += 1;
+            Ok(Response::Done)
+        }
+        Request::RenameSession { target, label } => {
+            let session_id = resolve_session(&state, Some(&target))?;
+            let label = label.filter(|label| !label.is_empty());
+            let mut inner = state.inner.write().unwrap();
+            if let Some(label) = label.as_deref()
+                && inner.sessions.values().any(|session| {
+                    session.id != session_id
+                        && (session.label.as_deref() == Some(label)
+                            || matches_id(session.id.as_str(), label))
+                })
+            {
+                bail!("session label conflicts with another session target: {label}");
+            }
+            inner
+                .sessions
+                .get_mut(&session_id)
+                .ok_or_else(|| eyre!("session not found"))?
+                .label = label;
+            Ok(Response::Done)
+        }
         Request::Input {
             pane,
             session,

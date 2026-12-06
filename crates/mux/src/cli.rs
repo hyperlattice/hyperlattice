@@ -25,6 +25,11 @@ pub enum MuxCommand {
         #[arg(long)]
         json: bool,
     },
+    #[command(about = "Rename a multiplexor session")]
+    RenameSession {
+        target: String,
+        label: Option<String>,
+    },
     #[command(visible_alias = "list", about = "List multiplexor sessions")]
     Ls {
         #[arg(long)]
@@ -269,6 +274,12 @@ pub enum WindowCommand {
         #[arg(long)]
         json: bool,
     },
+    Rename {
+        target: String,
+        label: Option<String>,
+        #[arg(long, short)]
+        session: Option<String>,
+    },
     Close {
         target: String,
         #[arg(long, short)]
@@ -388,6 +399,11 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
             } else {
                 println!("{}", created.session_id);
             }
+        }
+        MuxCommand::RenameSession { target, label } => {
+            client
+                .request(Request::RenameSession { target, label })
+                .await?;
         }
         MuxCommand::Ls { json, quiet, short } => {
             let Response::Sessions(mut sessions) = client.request(Request::ListSessions).await?
@@ -835,6 +851,19 @@ async fn window_command(client: &Arc<MuxClient>, command: WindowCommand) -> Resu
                 println!("active: {}", window.active);
                 println!("panes: {}", window.panes.len());
             }
+        }
+        WindowCommand::Rename {
+            target,
+            label,
+            session,
+        } => {
+            client
+                .request(Request::RenameWindow {
+                    target,
+                    session,
+                    label,
+                })
+                .await?;
         }
         WindowCommand::Close { target, session } => {
             client
