@@ -330,9 +330,12 @@ fn tunnel_passes_local_and_reverse_forwarding_to_ssh() {
         std::fs::set_permissions(bin.join("ssh"), std::fs::Permissions::from_mode(0o755)).unwrap();
     }
     assert_eq!(
-        remote(dir.path(), &["add", "builder", "example.com"])
-            .status
-            .code(),
+        remote(
+            dir.path(),
+            &["add", "builder", "example.com", "--control-persist", "60"]
+        )
+        .status
+        .code(),
         Some(0)
     );
     let path = std::env::var_os("PATH").unwrap_or_default();
@@ -360,6 +363,13 @@ fn tunnel_passes_local_and_reverse_forwarding_to_ssh() {
     assert_eq!(output.status.code(), Some(0));
     let tunnel_log = std::fs::read_to_string(&log).unwrap();
     assert!(tunnel_log.contains("-N"), "{tunnel_log}");
+    assert!(tunnel_log.contains("ControlMaster=no"), "{tunnel_log}");
+    assert!(!tunnel_log.contains("ControlMaster=auto"), "{tunnel_log}");
+    let host = tunnel_log.find("example.com").unwrap();
+    let local_forward = tunnel_log.find("-L 3000:localhost:3000").unwrap();
+    let reverse_forward = tunnel_log.find("-R 8080:localhost:3000").unwrap();
+    assert!(local_forward < host, "{tunnel_log}");
+    assert!(reverse_forward < host, "{tunnel_log}");
     assert!(
         tunnel_log.contains("-L 3000:localhost:3000"),
         "{tunnel_log}"

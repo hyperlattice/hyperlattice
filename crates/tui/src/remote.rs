@@ -1,5 +1,6 @@
 use eyre::{Context as _, Result, bail};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -114,12 +115,54 @@ fn remote_path(path: &str) -> String {
     }
 }
 
-fn control_path() -> Option<PathBuf> {
-    dirs::home_dir().map(|home| home.join(".ssh").join("hyperlattice-%C"))
+fn control_reuse(remote: &Remote) -> Option<u16> {
+    if cfg!(windows) {
+        None
+    } else {
+        remote.control_persist
+    }
 }
 
-fn ensure_control_dir() {
-    if let Some(path) = control_path().and_then(|path| path.parent().map(Path::to_owned)) {
+fn control_path(remote: &Remote) -> Option<PathBuf> {
+    let mut hash = Sha256::new();
+    let mut part = |bytes: &[u8]| {
+        hash.update((bytes.len() as u64).to_be_bytes());
+        hash.update(bytes);
+    };
+    part(remote.host.as_bytes());
+    part(remote.user.as_deref().unwrap_or_default().as_bytes());
+    part(remote.port.unwrap_or_default().to_string().as_bytes());
+    part(remote.path.as_bytes());
+    part(
+        remote
+            .identity
+            .as_ref()
+            .map(|path| path.to_string_lossy())
+            .unwrap_or_default()
+            .as_bytes(),
+    );
+    part(remote.jump.as_deref().unwrap_or_default().as_bytes());
+    part(remote.keepalive.unwrap_or_default().to_string().as_bytes());
+    part(
+        remote
+            .control_persist
+            .unwrap_or_default()
+            .to_string()
+            .as_bytes(),
+    );
+    let digest = hash
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    dirs::home_dir().map(|home| {
+        home.join(".ssh")
+            .join(format!("hyperlattice-{}", &digest[..24]))
+    })
+}
+
+fn ensure_control_dir(remote: &Remote) {
+    if let Some(path) = control_path(remote).and_then(|path| path.parent().map(Path::to_owned)) {
         let _ = std::fs::create_dir_all(&path);
         #[cfg(unix)]
         {
@@ -150,11 +193,11 @@ fn ssh_command_with_options(remote: &Remote, options: &[&str]) -> Command {
             .arg("-o")
             .arg(format!("ServerAliveInterval={keepalive}"));
     }
-    if let Some(persist) = remote.control_persist {
-        ensure_control_dir();
+    if let Some(persist) = control_reuse(remote) {
+        ensure_control_dir(remote);
         command.arg("-o").arg("ControlMaster=auto");
         command.arg("-o").arg(format!("ControlPersist={persist}"));
-        if let Some(path) = control_path() {
+        if let Some(path) = control_path(remote) {
             command
                 .arg("-o")
                 .arg(format!("ControlPath={}", path.display()));
@@ -166,8 +209,8 @@ fn ssh_command_with_options(remote: &Remote, options: &[&str]) -> Command {
 }
 
 fn ssh_shell_string(remote: &Remote) -> String {
-    if remote.control_persist.is_some() {
-        ensure_control_dir();
+    if control_reuse(remote).is_some() {
+        ensure_control_dir(remote);
     }
     let mut parts = vec![SSH.to_owned(), "-o".into(), "BatchMode=yes".into()];
     if let Some(port) = remote.port {
@@ -186,12 +229,12 @@ fn ssh_shell_string(remote: &Remote) -> String {
         parts.push("-o".into());
         parts.push(format!("ServerAliveInterval={keepalive}"));
     }
-    if let Some(persist) = remote.control_persist {
+    if let Some(persist) = control_reuse(remote) {
         parts.push("-o".into());
         parts.push("ControlMaster=auto".into());
         parts.push("-o".into());
         parts.push(format!("ControlPersist={persist}"));
-        if let Some(path) = control_path() {
+        if let Some(path) = control_path(remote) {
             parts.push("-o".into());
             parts.push(format!("ControlPath={}", path.display()));
         }
@@ -455,13 +498,18 @@ pub fn tunnel(remote: &Remote, local: &[String], reverse: &[String]) -> Result<i
     if local.is_empty() && reverse.is_empty() {
         bail!("remote tunnel needs at least one --local or --remote forwarding rule");
     }
-    let mut command = ssh_command_with_options(remote, &["-N"]);
+    let mut foreground = remote.clone();
+    foreground.control_persist = None;
+    let mut options = vec!["-o", "ControlMaster=no", "-N"];
     for spec in local {
-        command.arg("-L").arg(spec);
+        options.push("-L");
+        options.push(spec);
     }
     for spec in reverse {
-        command.arg("-R").arg(spec);
+        options.push("-R");
+        options.push(spec);
     }
+    let mut command = ssh_command_with_options(&foreground, &options);
     run_status(&mut command, "ssh")
 }
 
@@ -854,6 +902,10 @@ mod tests {
         assert!(shell.contains("'ServerAliveInterval=30'"));
         assert!(shell.contains("'ControlMaster=auto'"));
         assert!(shell.contains("'ControlPersist=60'"));
+
+        let mut other_key = remote.clone();
+        other_key.identity = Some(PathBuf::from("/home/me/.ssh/other"));
+        assert_ne!(control_path(&remote), control_path(&other_key));
     }
 
     #[test]
