@@ -742,6 +742,30 @@ fn run_timeout_kills_a_hung_remote_command() {
             .contains("timed out after 1s")
     );
 
+    let agent_started = std::time::Instant::now();
+    let output = Command::new(env!("CARGO_BIN_EXE_hyperlattice"))
+        .current_dir(dir.path())
+        .env(
+            "PATH",
+            format!("{}:{}", bin.display(), path.to_string_lossy()),
+        )
+        .arg("--config-dir")
+        .arg(dir.path().join("config"))
+        .arg("--data-dir")
+        .arg(dir.path().join("data"))
+        .args([
+            "remote",
+            "agent",
+            "builder",
+            "inspect the workspace",
+            "--timeout",
+            "1",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(124));
+    assert!(agent_started.elapsed() < std::time::Duration::from_secs(4));
+
     let output = remote(
         dir.path(),
         &["run", "builder", "--timeout", "0", "--", "true"],
