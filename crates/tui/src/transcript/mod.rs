@@ -1086,7 +1086,12 @@ pub(super) struct MarkdownCache {
 }
 
 fn markdown_entry_cost(entry: &MarkdownEntry) -> usize {
-    entry.source.len() + render::rows_cost(&entry.rows) + render::theme_cost(&entry.theme) + 32
+    entry
+        .source
+        .len()
+        .saturating_add(render::rows_cost(&entry.rows))
+        .saturating_add(render::theme_cost(&entry.theme))
+        .saturating_add(32)
 }
 
 impl MarkdownCache {
@@ -1120,16 +1125,23 @@ impl MarkdownCache {
     }
 
     fn insert(&mut self, key: (u64, usize), entry: MarkdownEntry) {
+        let cost = markdown_entry_cost(&entry);
+        if cost > Self::BYTE_LIMIT {
+            if let Some(old) = self.entries.remove(&key) {
+                self.bytes = self.bytes.saturating_sub(old.cost);
+                if let Some(position) = self.order.iter().position(|candidate| *candidate == key) {
+                    self.order.remove(position);
+                }
+            }
+            return;
+        }
         if let Some(old) = self.entries.remove(&key) {
             self.bytes = self.bytes.saturating_sub(old.cost);
         }
-        let cost = markdown_entry_cost(&entry);
         self.bytes += cost;
         self.entries.insert(key, MarkdownCacheEntry { entry, cost });
         self.touch(key);
-        while self.entries.len() > Self::LIMIT
-            || (self.bytes > Self::BYTE_LIMIT && self.entries.len() > 1)
-        {
+        while self.entries.len() > Self::LIMIT || self.bytes > Self::BYTE_LIMIT {
             if let Some(oldest) = self.order.pop_front() {
                 if let Some(entry) = self.entries.remove(&oldest) {
                     self.bytes = self.bytes.saturating_sub(entry.cost);

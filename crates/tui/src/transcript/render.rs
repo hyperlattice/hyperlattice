@@ -2390,7 +2390,7 @@ mod tests {
     }
 
     #[test]
-    fn markdown_cache_retains_one_oversized_hot_entry() {
+    fn markdown_cache_rejects_entries_over_the_byte_limit() {
         let mut cache = crate::transcript::MarkdownCache::default();
         cache.insert(
             (0, 0),
@@ -2404,7 +2404,8 @@ mod tests {
             },
         );
 
-        assert_eq!(cache.entries.len(), 1);
+        assert!(cache.entries.is_empty());
+        assert_eq!(cache.bytes, 0);
     }
 
     #[test]
