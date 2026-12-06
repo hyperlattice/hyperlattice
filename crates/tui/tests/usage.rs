@@ -157,3 +157,15 @@ fn usage_budgets_succeed_within_the_limit() {
     assert!(stdout.contains("tokens_5h=612000"), "{stdout}");
     assert!(stdout.contains("budget=within"), "{stdout}");
 }
+
+#[test]
+fn usage_budgets_reject_unmeasured_devin_accounts() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = usage(
+        dir.path(),
+        &["--account", "devin-team-a", "--budget-week", "1000"],
+    );
+    assert!(!output.status.success());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("not available for Devin"), "{stderr}");
+}

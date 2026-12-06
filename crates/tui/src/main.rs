@@ -854,6 +854,15 @@ async fn run_cli(args: Args) -> Result<()> {
             if spend_timed_out {
                 bail!("token spend scan timed out after 10 seconds");
             }
+            if (budget_five_hours.is_some() || budget_week.is_some())
+                && accounts
+                    .iter()
+                    .any(|account| account.provider == ProviderId::Devin)
+            {
+                bail!(
+                    "token budgets are not available for Devin accounts; filter to Codex or Claude accounts"
+                );
+            }
             let stdout = std::io::stdout();
             let mut out = std::io::BufWriter::new(stdout.lock());
             use std::io::Write;
