@@ -161,6 +161,7 @@ struct HistoryLoadOptions {
 
 struct Live {
     data: PathBuf,
+    scan_history: bool,
     profiles: Profiles,
     usage: HashMap<AccountId, AccountState>,
     capabilities: HashMap<AccountId, Capabilities>,
@@ -459,6 +460,7 @@ async fn run(
     load_options(&options.data, &mut initial_capabilities);
     let mut live = Live {
         data: options.data.clone(),
+        scan_history: options.scan_history,
         profiles,
         usage: HashMap::new(),
         capabilities: initial_capabilities,
@@ -567,6 +569,9 @@ async fn run(
                 let ids: Vec<AccountId> = live.profiles.accounts().iter().map(|r| r.id).collect();
                 for id in ids {
                     live.refresh(id);
+                    if live.scan_history {
+                        live.rescan_history(id, None);
+                    }
                 }
                 live.tally();
             }
@@ -2155,6 +2160,11 @@ impl Live {
     }
 
     fn rescan(&mut self, account: AccountId, after: Option<(SessionId, DateTime<Utc>)>) {
+        self.rescan_history(account, after);
+        self.tally();
+    }
+
+    fn rescan_history(&mut self, account: AccountId, after: Option<(SessionId, DateTime<Utc>)>) {
         let stores = self.stores(Some(account));
         let cache = self.data.join("history-scan");
         self.tasks.spawn(async move {
@@ -2163,7 +2173,6 @@ impl Live {
                 .unwrap_or_default();
             Job::Rescan { found, after }
         });
-        self.tally();
     }
 
     fn search_history(&mut self, query: String, limit: usize) {
@@ -3056,6 +3065,7 @@ mod tests {
             reverting: HashMap::new(),
             superseded: HashMap::new(),
             data: data.path().to_owned(),
+            scan_history: true,
             agent_notices,
             connector,
             ledger: std::sync::Arc::default(),
