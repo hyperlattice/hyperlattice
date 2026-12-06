@@ -512,6 +512,14 @@ enum RemoteCommand {
         )]
         timeout: Option<u64>,
     },
+    #[command(about = "Download a detached remote job's metadata and output artifacts")]
+    JobDownload {
+        name: String,
+        job: String,
+        output: PathBuf,
+        #[arg(long, help = "Reuse a non-empty output folder")]
+        force: bool,
+    },
     #[command(about = "Start another copy of a detached remote job")]
     JobRerun {
         name: String,
@@ -1142,6 +1150,16 @@ async fn run_cli(args: Args) -> Result<()> {
                     }
                     let item = remote::get(&paths.config, &name)?;
                     let code = remote::job_wait(&item, &job, timeout)?;
+                    std::process::exit(code);
+                }
+                RemoteCommand::JobDownload {
+                    name,
+                    job,
+                    output,
+                    force,
+                } => {
+                    let item = remote::get(&paths.config, &name)?;
+                    let code = remote::job_download(&item, &job, &output, force)?;
                     std::process::exit(code);
                 }
                 RemoteCommand::JobRerun {

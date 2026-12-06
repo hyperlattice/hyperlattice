@@ -815,6 +815,35 @@ exit 1"
     run_status(&mut command, "ssh")
 }
 
+pub fn job_download(remote: &Remote, job: &str, output: &Path, force: bool) -> Result<i32> {
+    validate_job_id(job)?;
+    if output.exists() {
+        if !output.is_dir() {
+            bail!("job download output {} is not a folder", output.display());
+        }
+        if !force && std::fs::read_dir(output)?.next().is_some() {
+            bail!(
+                "job download output {} is not empty; pass --force to reuse it",
+                output.display()
+            );
+        }
+    } else {
+        std::fs::create_dir_all(output)?;
+    }
+    let mut local_root = output.as_os_str().to_os_string();
+    local_root.push("/");
+    let job_dir = shell_quote(&format!(".hyperlattice/jobs/{job}/"));
+    let remote_source = format!(
+        "{}:{}/{}",
+        remote.destination(),
+        remote_path(&remote.path),
+        job_dir
+    );
+    let mut command = rsync_command(remote);
+    command.arg(remote_source).arg(local_root);
+    run_status(&mut command, "rsync")
+}
+
 pub fn job_rerun(remote: &Remote, job: &str, job_name: Option<&str>) -> Result<(i32, String)> {
     validate_job_id(job)?;
     let new_job = job_name.map(str::to_owned).unwrap_or_else(new_job_id);
