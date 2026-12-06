@@ -1635,12 +1635,17 @@ fn list_sessions(state: &Arc<ServerState>) -> Vec<SessionInfo> {
         .collect()
 }
 
+fn compacted_ascii_startswith(value: &str, prefix: &str) -> bool {
+    let mut value = value.bytes().filter(|byte| *byte != b'-');
+    prefix.bytes().all(|byte| value.next() == Some(byte))
+}
+
 fn matches_id(id: &str, target: &str) -> bool {
     id == target
         || id.ends_with(target)
         || id
             .split_once(':')
-            .is_some_and(|(_, suffix)| suffix.replace('-', "").starts_with(target))
+            .is_some_and(|(_, suffix)| compacted_ascii_startswith(suffix, target))
 }
 
 fn event_pattern_matches(pattern: &str, kind: &str) -> bool {
