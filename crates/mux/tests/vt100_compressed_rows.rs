@@ -111,6 +111,14 @@ fn styled_rows_survive_scrolling_and_scrollback_queries() {
 }
 
 #[test]
+fn plain_rows_preserve_cursor_gaps_in_text_contents() {
+    let mut parser = vt100::Parser::new(1, 12, 20);
+    parser.process(b"ab\x1b[1;8Hcd");
+
+    assert_eq!(parser.screen().contents(), "ab     cd");
+}
+
+#[test]
 fn compressed_rows_resize_without_inventing_styled_cells() {
     let mut parser = vt100::Parser::new(3, 8, 20);
     parser.process(b"\x1b[31mabc");
