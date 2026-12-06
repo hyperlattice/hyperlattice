@@ -914,4 +914,13 @@ fn reports_can_filter_to_failed_runs() {
     let rows = json_lines(&output);
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["success"], false);
+    let output = automation(
+        dir.path(),
+        &["reports", "--automation", "nightly", "--json"],
+    );
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(json_lines(&output).len(), 2);
+    let output = automation(dir.path(), &["reports", "--automation", "other", "--json"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stdout.is_empty());
 }

@@ -311,6 +311,8 @@ enum AutomationCommand {
         limit: Option<usize>,
         #[arg(long, help = "Only list failed automation runs")]
         failed: bool,
+        #[arg(long, help = "Only list reports for this automation name")]
+        automation: Option<String>,
     },
     #[command(about = "Create an example automation")]
     Init {
@@ -539,6 +541,7 @@ async fn run_cli(args: Args) -> Result<()> {
                     json,
                     limit,
                     failed,
+                    automation: automation_filter,
                 } => {
                     if limit == Some(0) {
                         bail!("--limit must be at least 1");
@@ -546,6 +549,12 @@ async fn run_cli(args: Args) -> Result<()> {
                     let mut reports = automation::reports(&paths.data, limit)?;
                     if failed {
                         reports.retain(|report| !report.success);
+                    }
+                    if let Some(name) = automation_filter {
+                        if name.trim().is_empty() {
+                            bail!("--automation cannot be empty");
+                        }
+                        reports.retain(|report| report.automation == name);
                     }
                     let stdout = stdout();
                     let mut out = std::io::BufWriter::new(stdout.lock());
