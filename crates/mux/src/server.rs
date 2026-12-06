@@ -1869,8 +1869,9 @@ fn build_snapshot(state: &Arc<ServerState>, session_id: &SessionId) -> Option<(u
             };
         }
         let core = handle.core.lock().unwrap();
-        let rows = pane_rows(core.parser.screen(), core.cols, core.rows);
-        let (cursor_row, cursor_col) = core.parser.screen().cursor_position();
+        let screen = core.parser.screen();
+        let rows = pane_rows(screen, core.cols, core.rows);
+        let (cursor_row, cursor_col) = screen.cursor_position();
         panes.push(SnapshotPane {
             id: pane_id.clone(),
             rect,
@@ -1878,7 +1879,9 @@ fn build_snapshot(state: &Arc<ServerState>, session_id: &SessionId) -> Option<(u
             status: core.status.clone(),
             cursor_row,
             cursor_col,
-            cursor_visible: !core.parser.screen().hide_cursor(),
+            cursor_visible: !screen.hide_cursor(),
+            mouse_mode: screen.mouse_protocol_mode(),
+            mouse_encoding: screen.mouse_protocol_encoding(),
             rows,
         });
     }

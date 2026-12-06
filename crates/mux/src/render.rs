@@ -12,6 +12,8 @@ pub struct SnapshotPane {
     pub cursor_row: u16,
     pub cursor_col: u16,
     pub cursor_visible: bool,
+    pub mouse_mode: vt100::MouseProtocolMode,
+    pub mouse_encoding: vt100::MouseProtocolEncoding,
     pub rows: Vec<Bytes>,
 }
 
@@ -49,6 +51,18 @@ pub fn encode_snapshot(snapshot: &Snapshot) -> Bytes {
         out.put_u16_le(pane.cursor_row);
         out.put_u16_le(pane.cursor_col);
         out.put_u8(u8::from(pane.cursor_visible));
+        out.put_u8(match pane.mouse_mode {
+            vt100::MouseProtocolMode::None => 0,
+            vt100::MouseProtocolMode::Press => 1,
+            vt100::MouseProtocolMode::PressRelease => 2,
+            vt100::MouseProtocolMode::ButtonMotion => 3,
+            vt100::MouseProtocolMode::AnyMotion => 4,
+        });
+        out.put_u8(match pane.mouse_encoding {
+            vt100::MouseProtocolEncoding::Default => 0,
+            vt100::MouseProtocolEncoding::Utf8 => 1,
+            vt100::MouseProtocolEncoding::Sgr => 2,
+        });
         out.put_u16_le(pane.rows.len() as u16);
         for row in &pane.rows {
             out.put_u32_le(row.len() as u32);
@@ -95,7 +109,7 @@ pub fn decode_snapshot(mut bytes: &[u8]) -> Option<Snapshot> {
     let mut panes = Vec::with_capacity(pane_count);
     for _ in 0..pane_count {
         let id = take_string(&mut bytes)?.parse().ok()?;
-        if bytes.remaining() < 17 {
+        if bytes.remaining() < 19 {
             return None;
         }
         let rect = Rect {
@@ -113,6 +127,20 @@ pub fn decode_snapshot(mut bytes: &[u8]) -> Option<Snapshot> {
         let cursor_row = bytes.get_u16_le();
         let cursor_col = bytes.get_u16_le();
         let cursor_visible = bytes.get_u8() != 0;
+        let mouse_mode = match bytes.get_u8() {
+            0 => vt100::MouseProtocolMode::None,
+            1 => vt100::MouseProtocolMode::Press,
+            2 => vt100::MouseProtocolMode::PressRelease,
+            3 => vt100::MouseProtocolMode::ButtonMotion,
+            4 => vt100::MouseProtocolMode::AnyMotion,
+            _ => return None,
+        };
+        let mouse_encoding = match bytes.get_u8() {
+            0 => vt100::MouseProtocolEncoding::Default,
+            1 => vt100::MouseProtocolEncoding::Utf8,
+            2 => vt100::MouseProtocolEncoding::Sgr,
+            _ => return None,
+        };
         if bytes.remaining() < 2 {
             return None;
         }
@@ -136,6 +164,8 @@ pub fn decode_snapshot(mut bytes: &[u8]) -> Option<Snapshot> {
             cursor_row,
             cursor_col,
             cursor_visible,
+            mouse_mode,
+            mouse_encoding,
             rows,
         });
     }
@@ -522,6 +552,8 @@ mod tests {
             cursor_row: 3,
             cursor_col: 4,
             cursor_visible: true,
+            mouse_mode: vt100::MouseProtocolMode::PressRelease,
+            mouse_encoding: vt100::MouseProtocolEncoding::Sgr,
             rows: vec![Bytes::from_static(b"hello")],
         };
         let snapshot = Snapshot {
@@ -536,6 +568,14 @@ mod tests {
         assert_eq!(decoded.revision, 7);
         assert_eq!(decoded.panes.len(), 1);
         assert_eq!(decoded.panes[0].rows[0].as_ref(), b"hello");
+        assert_eq!(
+            decoded.panes[0].mouse_mode,
+            vt100::MouseProtocolMode::PressRelease
+        );
+        assert_eq!(
+            decoded.panes[0].mouse_encoding,
+            vt100::MouseProtocolEncoding::Sgr
+        );
     }
 
     #[test]
