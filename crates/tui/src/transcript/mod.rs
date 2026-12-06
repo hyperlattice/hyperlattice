@@ -58,6 +58,27 @@ impl PartialEq for Transcript {
 
 const TEXT_COMPRESSION_THRESHOLD: usize = 4096;
 
+fn compress_text_bytes(bytes: &[u8]) -> Vec<u8> {
+    use miniz_oxide::deflate::core::{
+        CompressorOxide, TDEFLFlush, TDEFLStatus, compress_to_output,
+        create_comp_flags_from_zip_params,
+    };
+
+    let mut compressed = Vec::with_capacity(bytes.len() / 8 + 64);
+    let flags = create_comp_flags_from_zip_params(1, 0, 0);
+    let mut compressor = CompressorOxide::new(flags);
+    let (status, consumed) =
+        compress_to_output(&mut compressor, bytes, TDEFLFlush::Finish, |bytes| {
+            compressed.extend_from_slice(bytes);
+            true
+        });
+    if status == TDEFLStatus::Done && consumed == bytes.len() {
+        return compressed;
+    }
+
+    miniz_oxide::deflate::compress_to_vec(bytes, 1)
+}
+
 #[derive(Clone, Debug)]
 pub enum CompressedText {
     Inline(String),
@@ -79,7 +100,7 @@ impl CompressedText {
             inline(&mut text);
             return Self::Inline(text);
         }
-        let mut compressed = miniz_oxide::deflate::compress_to_vec(text.as_bytes(), 1);
+        let mut compressed = compress_text_bytes(text.as_bytes());
         if compressed.len() >= text.len() / 2 {
             inline(&mut text);
             return Self::Inline(text);
@@ -128,7 +149,7 @@ impl CompressedText {
         if text.len() < TEXT_COMPRESSION_THRESHOLD {
             return;
         }
-        let compressed = miniz_oxide::deflate::compress_to_vec(text.as_bytes(), 1);
+        let compressed = compress_text_bytes(text.as_bytes());
         if compressed.len() >= text.len() / 2 {
             shrink_completed_string(text);
             return;
@@ -207,7 +228,7 @@ impl From<&str> for CompressedText {
         if text.len() < TEXT_COMPRESSION_THRESHOLD {
             return Self::Inline(text.to_owned());
         }
-        let mut compressed = miniz_oxide::deflate::compress_to_vec(text.as_bytes(), 1);
+        let mut compressed = compress_text_bytes(text.as_bytes());
         if compressed.len() >= text.len() / 2 {
             return Self::Inline(text.to_owned());
         }
