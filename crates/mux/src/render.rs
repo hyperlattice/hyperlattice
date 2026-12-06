@@ -526,33 +526,27 @@ pub fn capture_json(screen: &vt100::Screen, trim: bool, unwrap: bool) -> serde_j
         }
     }
 
-    let mut logical = Vec::<(String, bool, bool)>::new();
+    let mut rows = Vec::new();
     for ((text, wrapped), scrollback) in all {
         let append = unwrap
-            && logical
-                .last()
-                .is_some_and(|(_, wrapped, previous_scrollback)| {
-                    *wrapped && *previous_scrollback == scrollback
-                });
+            && rows.last().is_some_and(|row: &serde_json::Value| {
+                row["wrapped"].as_bool() == Some(true)
+                    && row["scrollback"].as_bool() == Some(scrollback)
+            });
         if append {
-            let (current, current_wrapped, _) = logical.last_mut().unwrap();
-            current.push_str(&text);
-            *current_wrapped = wrapped;
+            let object = rows.last_mut().unwrap().as_object_mut().unwrap();
+            if let Some(serde_json::Value::String(current)) = object.get_mut("text") {
+                current.push_str(&text);
+            }
+            object.insert("wrapped".into(), serde_json::Value::Bool(wrapped));
         } else {
-            logical.push((text, wrapped, scrollback));
-        }
-    }
-
-    let rows: Vec<_> = logical
-        .into_iter()
-        .map(|(text, wrapped, scrollback)| {
-            serde_json::json!({
+            rows.push(serde_json::json!({
                 "text": text,
                 "wrapped": wrapped,
                 "scrollback": scrollback,
-            })
-        })
-        .collect();
+            }));
+        }
+    }
     let (cursor_row, cursor_col) = screen.cursor_position();
     let cursor_col = if cols == 0 {
         cursor_col
