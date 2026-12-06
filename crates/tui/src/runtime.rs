@@ -352,7 +352,8 @@ async fn event_loop(
         }
         for effect in effects {
             let failure = match effect {
-                Effect::Alert => write!(io::stdout(), "\x07")
+                Effect::Alert => io::stdout()
+                    .write_all(attention_alert_bytes())
                     .and_then(|()| io::stdout().flush())
                     .err()
                     .map(|error| error.to_string()),
@@ -1560,6 +1561,20 @@ async fn hand_off(
         )),
         Err(error) => Err(format!("Could not start {}: {error}", launch.program)),
     }
+}
+
+fn attention_alert_bytes() -> &'static [u8] {
+    attention_alert_bytes_for(std::env::var_os("KONSOLE_VERSION").is_some())
+}
+
+fn attention_alert_bytes_for(konsole: bool) -> &'static [u8] {
+    const OSC9_ALERT: &[u8] = b"\x07\x1b]9;Hyperlattice needs attention\x07";
+    const OSC777_ALERT: &[u8] = b"\x07\x1b]777;notify;Hyperlattice;Attention needed\x07";
+    // Keep the terminal bell for every terminal, then emit exactly one
+    // terminal-native desktop notification form. Konsole recognizes OSC 777,
+    // while OSC 9 is the broader default for other supporting terminals.
+    // Sending both formats creates duplicate alerts in terminals that know both.
+    if konsole { OSC777_ALERT } else { OSC9_ALERT }
 }
 
 fn merge_engine_event(current: &mut EngineEvent, next: EngineEvent) -> Option<EngineEvent> {
@@ -3180,5 +3195,24 @@ mod tests {
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
         result.unwrap();
         assert!(std::fs::read_to_string(&target).unwrap().contains("ctrl+x"));
+    }
+}
+
+#[cfg(test)]
+mod attention_alert_tests {
+    #[test]
+    fn standard_attention_alerts_use_bell_and_osc9() {
+        let bytes = super::attention_alert_bytes_for(false);
+        assert!(bytes.starts_with(b"\x07"));
+        assert!(bytes.windows(4).any(|window| window == b"\x1b]9;"));
+        assert!(!bytes.windows(5).any(|window| window == b"\x1b]777"));
+    }
+
+    #[test]
+    fn konsole_attention_alerts_use_bell_and_osc777() {
+        let bytes = super::attention_alert_bytes_for(true);
+        assert!(bytes.starts_with(b"\x07"));
+        assert!(bytes.windows(5).any(|window| window == b"\x1b]777"));
+        assert!(!bytes.windows(4).any(|window| window == b"\x1b]9;"));
     }
 }
