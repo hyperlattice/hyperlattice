@@ -1,4 +1,4 @@
-use crate::clipboard::Clip;
+use crate::clipboard::{self, Clip, ClipboardEntry};
 use crate::commands::{Command, CommandSpec, Registry};
 use crate::keymap::{Binding, KeyCombo, Keymap, When, WhenContext};
 use crate::layout::{self, Layout, LayoutInput};
@@ -14,8 +14,8 @@ use chrono::{DateTime, Utc};
 use hl_core::{
     Account, AccountId, AgentEvent, Attachment, EngineCommand, EngineEvent, HistorySearchHit,
     LoginMethod, NativeLaunch, Notice, NoticeLevel, PermissionKind, PlanDecision, ProjectId,
-    ProviderId, RequestId, RevertScope, ReviewTarget, SessionGoal, SessionId, SessionSetting,
-    SessionStatus, StopReason,
+    ProviderId, RequestId, RevertScope, ReviewTarget, SessionGoal, SessionId, SessionMeta,
+    SessionSetting, SessionStatus, StopReason,
 };
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
@@ -111,6 +111,7 @@ pub enum Action {
     },
     Notify(Notice),
     Clipboard(Clip),
+    ClipboardHistoryLoaded(Vec<ClipboardEntry>),
     ThemeLoaded {
         name: String,
         theme: Theme,
@@ -119,7 +120,7 @@ pub enum Action {
         keymap: Keymap,
         theme: Theme,
         themes: Vec<String>,
-        prefs: Prefs,
+        prefs: Box<Prefs>,
     },
     SessionImported {
         title: String,
@@ -170,6 +171,7 @@ pub enum Effect {
     Quit,
     CopyText(String),
     ReadClipboard,
+    LoadClipboardHistory,
     SavePrefs,
     LoadPromptHistory,
     AppendPromptHistory(String),
@@ -264,6 +266,7 @@ pub struct AppOptions {
     pub size: (u16, u16),
     pub now: DateTime<Utc>,
     pub actions: ActionSender,
+    pub requested_session: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -276,6 +279,13 @@ struct ResumePickerCache {
 #[derive(Clone, Debug)]
 struct PendingGlobalSearch {
     query: String,
+}
+
+#[derive(Clone, Debug)]
+struct PendingRecallLoad {
+    session: SessionId,
+    query: String,
+    snippet: Option<String>,
 }
 
 pub struct AppState {
@@ -307,6 +317,7 @@ pub struct AppState {
     chat_open: bool,
     theme_pref: Option<String>,
     restore_session: Option<SessionId>,
+    requested_session: Option<String>,
     select_created_session: bool,
     pending_new_title: Option<String>,
     pending_side_prompt: Option<String>,
@@ -318,6 +329,10 @@ pub struct AppState {
     auto_verify: Vec<PathBuf>,
     resume_picker_cache: RefCell<Option<ResumePickerCache>>,
     pending_global_search: Option<PendingGlobalSearch>,
+    pending_recall_search: Option<PendingGlobalSearch>,
+    pending_recall_load: Option<PendingRecallLoad>,
+    recall_hits: HashMap<SessionId, HistorySearchHit>,
+    recall_query: Option<String>,
     last_global_search: Option<String>,
 }
 
@@ -359,6 +374,7 @@ impl AppState {
         palette::apply_prefs(&mut palette, &options.prefs);
         let mut model = Model::new(options.now);
         model.apply_tag_prefs(&options.prefs);
+        model.apply_note_prefs(&options.prefs);
         let chat_open = options.prefs.chat_open;
         let mut state = Self {
             model,
@@ -389,6 +405,7 @@ impl AppState {
             chat_open,
             theme_pref: options.prefs.theme,
             restore_session: options.prefs.last_session,
+            requested_session: options.requested_session,
             select_created_session: false,
             pending_new_title: None,
             pending_side_prompt: None,
@@ -400,6 +417,10 @@ impl AppState {
             auto_verify: options.prefs.auto_verify,
             resume_picker_cache: RefCell::new(None),
             pending_global_search: None,
+            pending_recall_search: None,
+            pending_recall_load: None,
+            recall_hits: HashMap::new(),
+            recall_query: None,
             last_global_search: None,
         };
         state.relayout();
@@ -425,6 +446,7 @@ impl AppState {
         terminal::write_prefs(&self.terminal, &mut prefs);
         palette::write_prefs(&self.palette, &mut prefs);
         self.model.write_tag_prefs(&mut prefs);
+        self.model.write_note_prefs(&mut prefs);
         prefs
     }
 
@@ -593,6 +615,10 @@ pub fn commands() -> Vec<CommandSpec> {
         ("app.quit", "Quit Hyperlattice"),
         ("app.reload", "Reload keybindings, theme, and preferences"),
         (
+            "app.clipboardHistory",
+            "Clipboard: paste from shared history",
+        ),
+        (
             "app.changelog",
             "Show Hyperlattice version and feature summary",
         ),
@@ -665,10 +691,15 @@ pub fn commands() -> Vec<CommandSpec> {
         ("session.inbox", "Session: inbox of chats needing attention"),
         ("session.resume", "Session: resume"),
         ("session.search", "Session: search all chats"),
+        (
+            "session.recall",
+            "Session: recall context from another chat",
+        ),
         ("session.prev", "Session: previous"),
         ("session.select", "Session: switch"),
         ("session.rename", "Session: rename"),
         ("session.tag", "Session: add or remove tag"),
+        ("session.note", "Session: view, set, or clear note"),
         ("session.untag", "Session: remove tag"),
         ("session.name", "Session: view or set session display name"),
         ("session.archive", "Session: archive"),
@@ -1099,6 +1130,7 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
         Action::Clipboard(Clip::Image(attachment)) => {
             vec![Action::Composer(composer::Msg::Attach(attachment))]
         }
+        Action::ClipboardHistoryLoaded(entries) => open_clipboard_history(entries),
         Action::ThemeLoaded { name, theme } => {
             state.theme = theme;
             state.theme_pref = Some(name);
@@ -1126,6 +1158,7 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
             terminal::apply_prefs(&mut state.terminal, &prefs);
             palette::apply_prefs(&mut state.palette, &prefs);
             state.model.apply_tag_prefs(&prefs);
+            state.model.apply_note_prefs(&prefs);
             state.chat_open = prefs.chat_open;
             state.auto_verify = prefs.auto_verify;
             vec![notice(
@@ -1336,6 +1369,51 @@ fn on_mouse(state: &mut AppState, mouse: MouseEvent) -> Vec<Action> {
     actions
 }
 
+fn clipboard_line(text: &str) -> String {
+    clipboard::single_line(text)
+}
+
+fn clipboard_preview(text: &str) -> String {
+    const MAX_PREVIEW_CHARS: usize = 56;
+    let line = clipboard_line(text);
+    if line.chars().count() <= MAX_PREVIEW_CHARS {
+        return line;
+    }
+    let mut preview = line
+        .chars()
+        .take(MAX_PREVIEW_CHARS.saturating_sub(1))
+        .collect::<String>();
+    preview.push('…');
+    preview
+}
+
+fn open_clipboard_history(entries: Vec<ClipboardEntry>) -> Vec<Action> {
+    if entries.is_empty() {
+        return vec![notice(
+            NoticeLevel::Info,
+            "Shared clipboard history is empty. Copy something first.",
+        )];
+    }
+    let items = entries
+        .into_iter()
+        .rev()
+        .map(|entry| {
+            let searchable = clipboard_line(&entry.text);
+            picker::Item::new(entry.text, clipboard_preview(&searchable))
+                .detail(entry.created_at.format("%Y-%m-%d %H:%M").to_string())
+                .search(&searchable)
+        })
+        .collect::<Vec<_>>();
+    vec![Action::OpenPicker(picker::Spec {
+        title: "Paste from shared clipboard history".into(),
+        kind: picker::Kind::Search {
+            items: items.into(),
+            initial: String::new(),
+        },
+        purpose: Purpose::ClipboardHistory,
+    })]
+}
+
 fn on_paste(state: &mut AppState, text: String) -> Vec<Action> {
     vec![if picker::captures_input(&state.picker) {
         Action::Picker(picker::Msg::Paste(text))
@@ -1433,15 +1511,18 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
         }
         EngineEvent::SessionRemoved(session) => {
             state.context_alerts.remove(session);
-            if !state.model.session_tags(*session).is_empty() {
+            if !state.model.session_tags(*session).is_empty()
+                || state.model.session_note(*session).is_some()
+            {
                 follow_ups.push(Action::Effect(Effect::SavePrefs));
             }
             follow_ups.push(Action::Composer(composer::Msg::SessionRemoved(*session)));
         }
-        EngineEvent::SessionReplaced { old, .. } => {
-            if !state.model.session_tags(*old).is_empty() {
-                follow_ups.push(Action::Effect(Effect::SavePrefs));
-            }
+        EngineEvent::SessionReplaced { old, .. }
+            if !state.model.session_tags(*old).is_empty()
+                || state.model.session_note(*old).is_some() =>
+        {
+            follow_ups.push(Action::Effect(Effect::SavePrefs));
         }
         EngineEvent::TokenUsage { session, usage } => {
             if let Some(pct) = usage.context_pct() {
@@ -1559,6 +1640,36 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
         state.pending_global_search = None;
         follow_ups.extend(open_global_search(state, query, hits));
     }
+    if let EngineEvent::HistorySearch { query, hits } = &event
+        && state
+            .pending_recall_search
+            .as_ref()
+            .is_some_and(|pending| pending.query == *query)
+    {
+        state.pending_recall_search = None;
+        follow_ups.extend(open_recall_results(state, query, hits));
+    }
+    if let EngineEvent::History { session, events } = &event
+        && state
+            .pending_recall_load
+            .as_ref()
+            .is_some_and(|pending| pending.session == *session)
+    {
+        let pending = state.pending_recall_load.take().expect("pending recall");
+        follow_ups.extend(finish_recall(state, pending, events));
+    }
+    if let EngineEvent::HistoryError { session, error } = &event
+        && state
+            .pending_recall_load
+            .as_ref()
+            .is_some_and(|pending| pending.session == *session)
+    {
+        state.pending_recall_load = None;
+        follow_ups.push(notice(
+            NoticeLevel::Warning,
+            format!("Could not recall that chat: {error}"),
+        ));
+    }
     state.model.apply(event);
     if let Some(session) = auto_verify_session
         && let Some(meta) = state.model.session(session)
@@ -1576,23 +1687,36 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
         }));
     }
     if is_snapshot && state.model.active.is_none() {
-        match state
-            .model
-            .workspace
-            .and_then(|project| new_chat(state, project))
-        {
-            Some(action) => follow_ups.push(action),
-            None => {
-                let restored = state
-                    .restore_session
-                    .take()
-                    .filter(|session| state.model.session(*session).is_some())
-                    .or_else(|| {
-                        sidebar::sessions_in_order(&state.sidebar, &state.model)
-                            .first()
-                            .copied()
-                    });
-                follow_ups.extend(restored.map(Action::SelectSession));
+        if let Some(requested) = state.requested_session.take() {
+            let sessions: Vec<_> = state.model.sessions().collect();
+            let selected = resolve_requested_session(&sessions, &requested);
+            if let Some(session) = selected {
+                follow_ups.push(Action::SelectSession(session));
+            } else {
+                follow_ups.push(notice(
+                    NoticeLevel::Error,
+                    format!("No unique session matches {requested}"),
+                ));
+            }
+        } else {
+            match state
+                .model
+                .workspace
+                .and_then(|project| new_chat(state, project))
+            {
+                Some(action) => follow_ups.push(action),
+                None => {
+                    let restored = state
+                        .restore_session
+                        .take()
+                        .filter(|session| state.model.session(*session).is_some())
+                        .or_else(|| {
+                            sidebar::sessions_in_order(&state.sidebar, &state.model)
+                                .first()
+                                .copied()
+                        });
+                    follow_ups.extend(restored.map(Action::SelectSession));
+                }
             }
         }
     }
@@ -1625,6 +1749,27 @@ fn new_chat(state: &mut AppState, project: ProjectId) -> Option<Action> {
     Some(Action::Effect(Effect::Engine(
         EngineCommand::CreateSession { account, project },
     )))
+}
+
+fn resolve_requested_session(sessions: &[&SessionMeta], requested: &str) -> Option<SessionId> {
+    if requested == "@last" {
+        return sessions
+            .iter()
+            .max_by_key(|session| session.updated_at)
+            .map(|session| session.id);
+    }
+    if let Ok(id) = requested.parse::<SessionId>()
+        && sessions.iter().any(|session| session.id == id)
+    {
+        return Some(id);
+    }
+    let requested = requested.to_lowercase();
+    let matches: Vec<_> = sessions
+        .iter()
+        .filter(|session| session.title.to_lowercase() == requested)
+        .map(|session| session.id)
+        .collect();
+    (matches.len() == 1).then(|| matches[0])
 }
 
 fn select_session(state: &mut AppState, session: SessionId) -> Vec<Action> {
@@ -2018,11 +2163,19 @@ fn resume_picker_items(state: &AppState) -> Arc<[picker::Item]> {
                 .model
                 .project(session.project)
                 .map(|project| project.name.as_str());
-            let detail = match (project, tags.is_empty()) {
-                (Some(name), true) => name.to_owned(),
-                (Some(name), false) => format!("{name}  {}", crate::model::format_tags(tags)),
-                (None, true) => String::new(),
-                (None, false) => crate::model::format_tags(tags),
+            let note = state.model.session_note(session.id);
+            let meta = match tags.is_empty() {
+                true => note.map(str::to_owned),
+                false => Some(match note {
+                    Some(note) => format!("{}  ·  {note}", crate::model::format_tags(tags)),
+                    None => crate::model::format_tags(tags),
+                }),
+            };
+            let detail = match (project, meta) {
+                (Some(name), Some(meta)) => format!("{name}  {meta}"),
+                (Some(name), None) => name.to_owned(),
+                (None, Some(meta)) => meta,
+                (None, None) => String::new(),
             };
             if detail.is_empty() {
                 item
@@ -2094,6 +2247,205 @@ fn open_global_search(state: &AppState, query: &str, hits: &[HistorySearchHit]) 
     })]
 }
 
+fn start_recall_search(state: &mut AppState, query: &str) -> Vec<Action> {
+    state.pending_recall_search = Some(PendingGlobalSearch {
+        query: query.to_owned(),
+    });
+    vec![
+        notice(NoticeLevel::Info, "Searching chats for context…"),
+        Action::Effect(Effect::Engine(EngineCommand::SearchHistory {
+            query: query.to_owned(),
+            limit: 200,
+        })),
+    ]
+}
+
+fn open_recall_results(
+    state: &mut AppState,
+    query: &str,
+    hits: &[HistorySearchHit],
+) -> Vec<Action> {
+    let items = global_search_hit_items(state, hits);
+    if items.is_empty() {
+        return vec![notice(
+            NoticeLevel::Info,
+            format!("No chats match {query:?}."),
+        )];
+    }
+    state.recall_query = Some(query.to_owned());
+    state.recall_hits = hits.iter().map(|hit| (hit.session, hit.clone())).collect();
+    vec![Action::OpenPicker(picker::Spec {
+        title: format!("Recall context from chats matching {query:?}"),
+        kind: picker::Kind::Search {
+            items: items.into_iter().collect(),
+            initial: String::new(),
+        },
+        purpose: Purpose::RecallResult,
+    })]
+}
+
+fn start_recall_load(state: &mut AppState, session: SessionId) -> Vec<Action> {
+    let Some(hit) = state.recall_hits.get(&session).cloned() else {
+        return Vec::new();
+    };
+    let Some(query) = state.recall_query.clone() else {
+        return Vec::new();
+    };
+    if state.model.active.is_none() {
+        return vec![notice(
+            NoticeLevel::Warning,
+            "Open a chat before recalling context.".to_owned(),
+        )];
+    }
+    state.pending_recall_load = Some(PendingRecallLoad {
+        session,
+        query: query.clone(),
+        snippet: hit.snippet.clone(),
+    });
+    vec![
+        notice(
+            NoticeLevel::Info,
+            format!("Recalling context from {}…", hit.title),
+        ),
+        Action::Effect(Effect::Engine(EngineCommand::LoadHistoryPrefilter {
+            session,
+            query,
+        })),
+    ]
+}
+
+fn clip_bytes(text: &str, max: usize) -> &str {
+    if text.len() <= max {
+        return text;
+    }
+    let mut end = max;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+fn push_recall_block(
+    blocks: &mut Vec<(&'static str, String)>,
+    label: &'static str,
+    text: impl Into<String>,
+) {
+    let text = text.into();
+    let text = text.trim();
+    if !text.is_empty() {
+        blocks.push((label, text.to_owned()));
+    }
+}
+
+fn recall_source_text(events: &[AgentEvent], fallback: Option<&str>) -> String {
+    let mut blocks: Vec<(&'static str, String)> = Vec::new();
+    let mut assistant = String::new();
+    macro_rules! flush_assistant {
+        () => {
+            if !assistant.trim().is_empty() {
+                push_recall_block(&mut blocks, "Assistant", assistant.clone());
+                assistant.clear();
+            }
+        };
+    }
+    for event in events {
+        match event {
+            AgentEvent::UserMessage(text) => {
+                flush_assistant!();
+                push_recall_block(&mut blocks, "User", text.clone());
+            }
+            AgentEvent::TextDelta(delta) => assistant.push_str(delta),
+            AgentEvent::Compacted { summary, .. } => {
+                flush_assistant!();
+                push_recall_block(&mut blocks, "Earlier context summary", summary.clone());
+            }
+            AgentEvent::ShellOutput {
+                command,
+                output,
+                exit_code,
+                ..
+            } => {
+                flush_assistant!();
+                let output = clip_bytes(output.trim(), 900);
+                push_recall_block(
+                    &mut blocks,
+                    "Shell",
+                    format!("$ {command}\n{output}\nexit: {exit_code:?}"),
+                );
+            }
+            AgentEvent::TurnEnded(_) => flush_assistant!(),
+            _ => {}
+        }
+    }
+    flush_assistant!();
+    if blocks.is_empty()
+        && let Some(fallback) = fallback
+    {
+        push_recall_block(&mut blocks, "Matching excerpt", fallback.to_owned());
+    }
+    blocks
+        .into_iter()
+        .map(|(label, text)| format!("{label}:\n{text}"))
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+fn excerpt_around(text: &str, query: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_owned();
+    }
+    let needle = query.to_lowercase();
+    let position = text.to_lowercase().find(&needle).unwrap_or(0);
+    let mut start = position.saturating_sub(max / 3);
+    while start > 0 && !text.is_char_boundary(start) {
+        start -= 1;
+    }
+    let mut end = (start + max).min(text.len());
+    while end > start && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut excerpt = text[start..end].to_owned();
+    if start > 0 {
+        excerpt.insert_str(0, "…\n");
+    }
+    if end < text.len() {
+        excerpt.push_str("\n…");
+    }
+    excerpt
+}
+
+fn finish_recall(
+    state: &AppState,
+    pending: PendingRecallLoad,
+    events: &[AgentEvent],
+) -> Vec<Action> {
+    let title = state
+        .model
+        .session(pending.session)
+        .map(|session| session.title.as_str())
+        .unwrap_or("the selected chat");
+    let source = recall_source_text(events, pending.snippet.as_deref());
+    if source.trim().is_empty() {
+        return vec![notice(
+            NoticeLevel::Warning,
+            format!("No reusable context was found in {title}."),
+        )];
+    }
+    let excerpt = excerpt_around(&source, &pending.query, 6_000);
+    let text = format!(
+        "Reference context recalled from chat {title:?}, matching {:?}:\n---\n{excerpt}\n---\nUse this context only when it is relevant to the next request.\n\n",
+        pending.query
+    );
+    vec![
+        Action::InsertComposerText(text),
+        Action::Focus(Focus::Composer),
+        notice(
+            NoticeLevel::Success,
+            format!("Recalled context from {title}."),
+        ),
+    ]
+}
+
 fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
     let engine = |command: EngineCommand| Action::Effect(Effect::Engine(command));
     let sessions = || sidebar::sessions_in_order(&state.sidebar, &state.model);
@@ -2113,6 +2465,7 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
     let actions: Option<Vec<Action>> = match command.id.as_str() {
         "app.quit" => Some(vec![Action::Effect(Effect::Quit)]),
         "app.reload" => Some(vec![Action::Effect(Effect::ReloadConfig)]),
+        "app.clipboardHistory" => Some(vec![Action::Effect(Effect::LoadClipboardHistory)]),
         "chat.toggle" => {
             state.chat_open = !state.chat_open;
             let mut out = vec![Action::Effect(Effect::SavePrefs)];
@@ -2776,6 +3129,16 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                 purpose: Purpose::GlobalSearch,
             })]),
         },
+        "session.recall" => match command.arg.as_deref().map(str::trim) {
+            Some(query) if !query.is_empty() => Some(start_recall_search(state, query)),
+            _ => Some(vec![Action::OpenPicker(picker::Spec {
+                title: "Recall context matching".into(),
+                kind: picker::Kind::Input {
+                    initial: String::new(),
+                },
+                purpose: Purpose::Recall,
+            })]),
+        },
         "session.resume" => Some(vec![Action::OpenPicker(picker::Spec {
             title: "Resume a session".into(),
             kind: picker::Kind::Search {
@@ -2851,6 +3214,24 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                     title: "Remove tag".into(),
                     kind: picker::Kind::List(items),
                     purpose: Purpose::UntagSession(session),
+                })]
+            }),
+        },
+        "session.note" => match &command.arg {
+            Some(arg) if arg.parse::<SessionId>().is_err() => {
+                command_session(state, &command).map(|session| apply_note_input(state, session, arg))
+            }
+            _ => target_session(state, &command).map(|session| {
+                vec![Action::OpenPicker(picker::Spec {
+                    title: "Session note (empty clears)".into(),
+                    kind: picker::Kind::Input {
+                        initial: state
+                            .model
+                            .session_note(session)
+                            .unwrap_or_default()
+                            .to_owned(),
+                    },
+                    purpose: Purpose::SessionNote(session),
                 })]
             }),
         },
@@ -3365,6 +3746,7 @@ fn on_picked(state: &mut AppState, purpose: Purpose, value: String) -> Vec<Actio
             Action::Effect(Effect::CopyText(value)),
             notice(NoticeLevel::Success, "Copied to clipboard."),
         ],
+        Purpose::ClipboardHistory => on_paste(state, value),
         Purpose::RebindKey { command, arg, when } if !value.is_empty() => {
             let combo = match KeyCombo::parse(&value) {
                 Ok(combo) => combo,
@@ -3439,6 +3821,12 @@ fn on_picked(state: &mut AppState, purpose: Purpose, value: String) -> Vec<Actio
         Purpose::GlobalSearch if !value.trim().is_empty() => {
             start_global_search(state, value.trim())
         }
+        Purpose::Recall if !value.trim().is_empty() => start_recall_search(state, value.trim()),
+        Purpose::RecallResult => value
+            .parse::<SessionId>()
+            .ok()
+            .map(|session| start_recall_load(state, session))
+            .unwrap_or_default(),
         Purpose::GlobalSearchResult | Purpose::ResumeSession => {
             vec![Action::Command(Command::with_arg("session.select", value))]
         }
@@ -3461,6 +3849,7 @@ fn on_picked(state: &mut AppState, purpose: Purpose, value: String) -> Vec<Actio
             state.compare = None;
             Vec::new()
         }
+        Purpose::SessionNote(session) => apply_note_input(state, session, &value),
         Purpose::TagSession(session) => {
             if value == "__new__" {
                 vec![Action::OpenPicker(picker::Spec {
@@ -3655,6 +4044,7 @@ fn on_picked(state: &mut AppState, purpose: Purpose, value: String) -> Vec<Actio
             engine(EngineCommand::RemoveAccount { account })
         }
         Purpose::GlobalSearch
+        | Purpose::Recall
         | Purpose::RenameSession(_)
         | Purpose::DeleteSession(_)
         | Purpose::AddProject
@@ -3711,6 +4101,19 @@ fn open_tag_picker(state: &AppState, session: SessionId) -> Vec<Action> {
         },
         purpose: Purpose::TagSession(session),
     })]
+}
+
+fn apply_note_input(state: &mut AppState, session: SessionId, raw: &str) -> Vec<Action> {
+    if state.model.set_session_note(session, raw) {
+        let message = if state.model.session_note(session).is_some() {
+            notice(NoticeLevel::Success, "Session note saved.")
+        } else {
+            notice(NoticeLevel::Info, "Session note cleared.")
+        };
+        vec![Action::Effect(Effect::SavePrefs), message]
+    } else {
+        Vec::new()
+    }
 }
 
 fn apply_tag_input(
@@ -4131,6 +4534,120 @@ mod tests {
         assert_eq!(active.title, "Workspace");
         assert_eq!(state.focus, Focus::Composer);
         assert!(!state.when_context().get("permissionPending"));
+    }
+
+    fn booted_with_requested_session(requested: String) -> AppState {
+        let mut state = crate::testing::empty(100, 30);
+        state.requested_session = Some(requested);
+        for event in hl_engine::fake::fixture(crate::testing::now()).startup_events() {
+            update(&mut state, Action::Engine(event));
+        }
+        state
+    }
+
+    #[test]
+    fn open_command_selects_the_requested_session() {
+        let requested = SessionId::from_u128(0xC02);
+        let state = booted_with_requested_session(requested.to_string());
+        assert_eq!(state.model.active, Some(requested));
+        assert_eq!(state.focus, Focus::Composer);
+    }
+
+    #[test]
+    fn open_command_selects_a_unique_title_case_insensitively() {
+        let state = booted_with_requested_session("REFACTOR-DB".into());
+        assert_eq!(state.model.active, Some(SessionId::from_u128(0xC02)));
+    }
+
+    fn requested_meta(id: u128, title: &str) -> SessionMeta {
+        SessionMeta {
+            id: SessionId::from_u128(id),
+            account: AccountId::from_u128(1),
+            project: ProjectId::from_u128(1),
+            title: title.into(),
+            cwd: PathBuf::from("/tmp/project"),
+            branch: None,
+            updated_at: crate::testing::now(),
+            archived: false,
+            worktree: false,
+            parent: None,
+        }
+    }
+
+    #[test]
+    fn open_command_title_lookup_accepts_uuid_shaped_titles() {
+        let title = SessionId::from_u128(0xdead).to_string();
+        let meta = requested_meta(0xC02, &title);
+        let sessions = [&meta];
+        assert_eq!(
+            resolve_requested_session(&sessions, &title),
+            Some(SessionId::from_u128(0xC02))
+        );
+    }
+
+    #[test]
+    fn open_command_title_lookup_uses_unicode_case_matching() {
+        let meta = requested_meta(0xC02, "Équipe Platform");
+        let sessions = [&meta];
+        assert_eq!(
+            resolve_requested_session(&sessions, "équipe platform"),
+            Some(SessionId::from_u128(0xC02))
+        );
+    }
+
+    #[test]
+    fn open_command_selects_the_latest_session() {
+        let fixture = hl_engine::fake::fixture(crate::testing::now());
+        let latest = fixture
+            .snapshot
+            .sessions
+            .iter()
+            .max_by_key(|session| session.updated_at)
+            .map(|session| session.id)
+            .expect("the fixture has sessions");
+        let state = booted_with_requested_session("@last".into());
+        assert_eq!(state.model.active, Some(latest));
+    }
+
+    #[test]
+    fn open_command_does_not_create_a_new_session_after_a_bad_selector() {
+        let state = booted_with_requested_session("not-a-session".into());
+        assert_eq!(state.model.active, None);
+    }
+
+    #[test]
+    fn clipboard_history_opens_a_searchable_picker_and_pastes_the_choice() {
+        let mut state = booted(120, 30);
+        let entries = vec![
+            ClipboardEntry {
+                id: "old".into(),
+                created_at: Utc::now(),
+                text: "older clipboard text".into(),
+            },
+            ClipboardEntry {
+                id: "new".into(),
+                created_at: Utc::now(),
+                text: "newest clipboard text".into(),
+            },
+        ];
+        update(&mut state, Action::ClipboardHistoryLoaded(entries));
+        let screen = render(&state);
+        assert!(
+            screen.contains("Paste from shared clipboard history"),
+            "{screen}"
+        );
+        assert!(screen.contains("newest clipboard text"), "{screen}");
+
+        press(&mut state, "enter");
+        assert!(render(&state).contains("newest clipboard text"));
+        assert!(!picker::captures_input(&state.picker));
+    }
+
+    #[test]
+    fn empty_clipboard_history_reports_how_to_populate_it() {
+        let mut state = booted(120, 30);
+        update(&mut state, Action::ClipboardHistoryLoaded(Vec::new()));
+        assert!(render(&state).contains("Shared clipboard history is empty"));
     }
 
     #[test]
@@ -5124,6 +5641,118 @@ mod tests {
     }
 
     #[test]
+    fn recall_loads_matching_chat_context_into_the_current_draft() {
+        let mut state = booted(120, 30);
+        let original = state.model.active.expect("active session");
+        let target = state.model.sessions().nth(1).expect("target session").id;
+
+        type_text(&mut state, "/recall missing token");
+        let effects = press(&mut state, "enter");
+        assert!(
+            effects.iter().any(|effect| matches!(
+                effect,
+                Effect::Engine(EngineCommand::SearchHistory { query, limit: 200 })
+                    if query == "missing token"
+            )),
+            "{effects:?}"
+        );
+
+        let hit = history_hit(&state, target, "the missing token fix");
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::HistorySearch {
+                query: "missing token".into(),
+                hits: vec![hit],
+            }),
+        );
+        let screen = render(&state);
+        assert!(
+            screen.contains("Recall context from chats matching"),
+            "{screen}"
+        );
+
+        let effects = press(&mut state, "enter");
+        assert!(
+            effects.iter().any(|effect| matches!(
+                effect,
+                Effect::Engine(EngineCommand::LoadHistoryPrefilter { session, query })
+                    if *session == target && query == "missing token"
+            )),
+            "{effects:?}"
+        );
+        assert_eq!(state.model.active, Some(original));
+
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::History {
+                session: target,
+                events: vec![
+                    AgentEvent::UserMessage("Why did refresh fail?".into()),
+                    AgentEvent::TextDelta("The missing token came from a stale profile.".into()),
+                    AgentEvent::TurnEnded(StopReason::EndTurn),
+                ],
+            }),
+        );
+        let draft = composer::draft_text(&state.composer).expect("recalled draft");
+        assert!(
+            draft.contains("Reference context recalled from chat"),
+            "{draft}"
+        );
+        assert!(draft.contains("Why did refresh fail?"), "{draft}");
+        assert!(draft.contains("stale profile"), "{draft}");
+        assert_eq!(state.focus, Focus::Composer);
+    }
+
+    #[test]
+    fn recall_reports_empty_results_and_history_errors() {
+        let mut state = booted(120, 30);
+        type_text(&mut state, "/recall zxqneedle");
+        press(&mut state, "enter");
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::HistorySearch {
+                query: "zxqneedle".into(),
+                hits: Vec::new(),
+            }),
+        );
+        assert!(render(&state).contains("No chats match"));
+
+        let target = state.model.sessions().nth(1).expect("target session").id;
+        state.recall_query = Some("token".into());
+        state
+            .recall_hits
+            .insert(target, history_hit(&state, target, "token excerpt"));
+        let effects = start_recall_load(&mut state, target);
+        assert!(
+            effects.iter().any(|effect| matches!(
+                effect,
+                Action::Effect(Effect::Engine(EngineCommand::LoadHistoryPrefilter { .. }))
+            )),
+            "{effects:?}"
+        );
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::HistoryError {
+                session: target,
+                error: "corrupt transcript".into(),
+            }),
+        );
+        assert!(render(&state).contains("Could not recall that chat"));
+    }
+
+    #[test]
+    fn recall_excerpts_stay_bounded_around_the_query() {
+        let prefix = "prefix ".repeat(2_000);
+        let suffix = "suffix ".repeat(2_000);
+        let text = format!("{prefix}needle answer{suffix}");
+        let excerpt = excerpt_around(&text, "needle answer", 2_000);
+        assert!(excerpt.len() <= 2_100, "{}", excerpt.len());
+        assert!(excerpt.contains("needle answer"), "{excerpt}");
+        assert!(excerpt.starts_with('…'), "{excerpt}");
+        assert!(excerpt.ends_with('…'), "{excerpt}");
+    }
+
+    #[test]
     fn search_all_ignores_stale_index_responses() {
         let mut state = booted(120, 30);
         let target = state.model.sessions().nth(1).expect("target session").id;
@@ -6105,6 +6734,57 @@ mod tests {
     }
 
     #[test]
+    fn session_notes_persist_render_and_filter_resume_picker() {
+        let mut state = booted(140, 32);
+        let active = state.model.active.unwrap();
+        let other = state
+            .model
+            .sessions()
+            .find(|session| session.title == "pricing-table")
+            .unwrap()
+            .id;
+
+        type_text(&mut state, "/note investigate billing regression");
+        let effects = press(&mut state, "enter");
+        assert_eq!(effects, vec![Effect::SavePrefs]);
+        assert_eq!(
+            state.prefs().session_notes.get(&active).map(String::as_str),
+            Some("investigate billing regression")
+        );
+
+        let header = render(&state).lines().next().unwrap().to_owned();
+        assert!(
+            header.contains("investigate billing regression"),
+            "{header}"
+        );
+
+        let saved_prefs = state.prefs();
+        let reloaded = crate::testing::booted_with_prefs(140, 32, saved_prefs);
+        assert_eq!(
+            reloaded.model.session_note(active),
+            Some("investigate billing regression")
+        );
+
+        update(
+            &mut state,
+            Action::Command(
+                Command::with_arg("session.note", "pricing blocker").for_session(other),
+            ),
+        );
+        type_text(&mut state, "/resume");
+        press(&mut state, "enter");
+        type_text(&mut state, "pricing blocker");
+        let picker_screen = render(&state);
+        assert!(picker_screen.contains("pricing-table"), "{picker_screen}");
+        assert!(picker_screen.contains("pricing blocker"), "{picker_screen}");
+
+        press(&mut state, "esc");
+        type_text(&mut state, "/note");
+        press(&mut state, "enter");
+        assert!(render(&state).contains("investigate billing regression"));
+    }
+
+    #[test]
     fn tag_picker_adds_and_removes_tags_interactively() {
         let mut state = booted(120, 30);
         let active = state.model.active.unwrap();
@@ -6170,7 +6850,7 @@ mod tests {
         let reload = Action::ConfigReloaded {
             theme: state.theme.clone(),
             keymap: state.keymap.clone(),
-            prefs: saved,
+            prefs: Box::new(saved),
             themes: state.themes.clone(),
         };
         update(&mut state, reload);

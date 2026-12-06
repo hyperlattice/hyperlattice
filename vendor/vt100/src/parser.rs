@@ -1,8 +1,76 @@
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn printable_ascii_scan_avx2(bytes: &[u8], mut index: usize) -> usize {
+    use core::arch::x86_64::{
+        _mm256_cmpgt_epi8, _mm256_loadu_si256, _mm256_movemask_epi8, _mm256_or_si256,
+        _mm256_set1_epi8, _mm256_xor_si256,
+    };
+    unsafe {
+        let sign_bit = _mm256_set1_epi8(-128);
+        let lower = _mm256_set1_epi8(0x20_u8.wrapping_sub(0x80) as i8);
+        let upper = _mm256_set1_epi8(0x7e_u8.wrapping_sub(0x80) as i8);
+        while index + 32 <= bytes.len() {
+            let input = _mm256_loadu_si256(bytes.as_ptr().add(index).cast());
+            let shifted = _mm256_xor_si256(input, sign_bit);
+            let below = _mm256_cmpgt_epi8(lower, shifted);
+            let above = _mm256_cmpgt_epi8(shifted, upper);
+            if _mm256_movemask_epi8(_mm256_or_si256(below, above)) != 0 {
+                break;
+            }
+            index += 32;
+        }
+    }
+    index
+}
+
 fn printable_ascii_len(bytes: &[u8]) -> usize {
     const ONES: u64 = u64::MAX / 0xff;
     const HIGHS: u64 = ONES * 0x80;
     const SPACES: u64 = ONES * 0x20;
     let mut index = 0;
+    // Probe the first bytes with the cheaper scalar-sized loop. Short
+    // control-separated input stays on this path, while long printable output
+    // promotes to wider vector scans below.
+    while index + 8 <= bytes.len() && index < 32 {
+        let word = u64::from_ne_bytes(bytes[index..index + 8].try_into().unwrap());
+        let below_space = word.wrapping_sub(SPACES) & !word & HIGHS;
+        let above_tilde = (word.wrapping_add(ONES) | word) & HIGHS;
+        if (below_space | above_tilde) != 0 {
+            break;
+        }
+        index += 8;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if index == 32 {
+        use core::arch::x86_64::{
+            _mm_cmpgt_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_or_si128, _mm_set1_epi8,
+            _mm_xor_si128,
+        };
+        // SSE2 is part of the x86_64 baseline. Bytes are shifted into signed
+        // order with XOR 0x80 so two signed comparisons exactly select the
+        // printable ASCII range 0x20..=0x7e.
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 support was detected above, and the helper only
+            // reads in-bounds 32-byte blocks before returning the new index.
+            index = unsafe { printable_ascii_scan_avx2(bytes, index) };
+        } else {
+            unsafe {
+                let sign_bit = _mm_set1_epi8(-128);
+                let lower = _mm_set1_epi8(0x20_u8.wrapping_sub(0x80) as i8);
+                let upper = _mm_set1_epi8(0x7e_u8.wrapping_sub(0x80) as i8);
+                while index + 16 <= bytes.len() {
+                    let input = _mm_loadu_si128(bytes.as_ptr().add(index).cast());
+                    let shifted = _mm_xor_si128(input, sign_bit);
+                    let below = _mm_cmpgt_epi8(lower, shifted);
+                    let above = _mm_cmpgt_epi8(shifted, upper);
+                    if _mm_movemask_epi8(_mm_or_si128(below, above)) != 0 {
+                        break;
+                    }
+                    index += 16;
+                }
+            }
+        }
+    }
     while index + 8 <= bytes.len() {
         let word = u64::from_ne_bytes(bytes[index..index + 8].try_into().unwrap());
         // Standard packed-byte range tests: nonzero high bits here mean a
@@ -125,5 +193,31 @@ impl std::io::Write for Parser {
 
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::printable_ascii_len;
+
+    #[test]
+    fn printable_ascii_len_matches_exact_ascii_boundaries() {
+        for len in [0, 1, 7, 8, 15, 16, 31, 32, 33, 63, 64, 255] {
+            assert_eq!(printable_ascii_len(&vec![b'a'; len]), len);
+        }
+        assert_eq!(printable_ascii_len(&[b' '; 96]), 96);
+        assert_eq!(printable_ascii_len(&[b'~'; 96]), 96);
+
+        for invalid in [0, 0x1f, 0x7f, 0x80, 0xff] {
+            for position in [0, 1, 7, 8, 15, 16, 31, 32, 33, 63, 64, 95] {
+                let mut input = vec![b'a'; 96];
+                input[position] = invalid;
+                assert_eq!(
+                    printable_ascii_len(&input),
+                    position,
+                    "byte {invalid:#x} at position {position}"
+                );
+            }
+        }
     }
 }

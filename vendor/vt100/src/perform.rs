@@ -93,18 +93,27 @@ impl<CB: crate::callbacks::Callbacks> vte::Perform for WrappedScreen<CB> {
     fn esc_dispatch(&mut self, intermediates: &[u8], _ignore: bool, b: u8) {
         self.flush_printable();
         if let Some(i) = intermediates.first() {
-            self.callbacks.unhandled_escape(
-                &mut self.screen,
-                Some(*i),
-                intermediates.get(1).copied(),
-                b,
-            );
+            if *i == b'#' && intermediates.len() == 1 && b == b'8' {
+                self.screen.decaln();
+            } else {
+                self.callbacks.unhandled_escape(
+                    &mut self.screen,
+                    Some(*i),
+                    intermediates.get(1).copied(),
+                    b,
+                );
+            }
         } else {
             match b {
                 b'7' => self.screen.decsc(),
                 b'8' => self.screen.decrc(),
                 b'=' => self.screen.deckpam(),
                 b'>' => self.screen.deckpnm(),
+                b'D' => self.screen.lf(),
+                b'E' => {
+                    self.screen.cr();
+                    self.screen.lf();
+                }
                 b'M' => self.screen.ri(),
                 b'c' => self.screen.ris(),
                 b'g' => self.callbacks.visual_bell(&mut self.screen),
@@ -146,7 +155,7 @@ impl<CB: crate::callbacks::Callbacks> vte::Perform for WrappedScreen<CB> {
                 'D' => self.screen.cub(canonicalize_params_1(params, 1)),
                 'E' => self.screen.cnl(canonicalize_params_1(params, 1)),
                 'F' => self.screen.cpl(canonicalize_params_1(params, 1)),
-                'G' => self.screen.cha(canonicalize_params_1(params, 1)),
+                'G' | '`' => self.screen.cha(canonicalize_params_1(params, 1)),
                 'H' => self.screen.cup(canonicalize_params_2(params, 1, 1)),
                 'J' => self
                     .screen
@@ -159,8 +168,12 @@ impl<CB: crate::callbacks::Callbacks> vte::Perform for WrappedScreen<CB> {
                 'P' => self.screen.dch(canonicalize_params_1(params, 1)),
                 'S' => self.screen.su(canonicalize_params_1(params, 1)),
                 'T' => self.screen.sd(canonicalize_params_1(params, 1)),
+                's' => self.screen.decsc(),
+                'u' => self.screen.decrc(),
                 'X' => self.screen.ech(canonicalize_params_1(params, 1)),
                 'd' => self.screen.vpa(canonicalize_params_1(params, 1)),
+                'h' => self.screen.sm(params, unhandled),
+                'l' => self.screen.rm(params, unhandled),
                 'm' => self.screen.sgr(params, unhandled),
                 'r' => self.screen.decstbm(canonicalize_params_decstbm(
                     params,
@@ -196,6 +209,19 @@ impl<CB: crate::callbacks::Callbacks> vte::Perform for WrappedScreen<CB> {
                         &mut self.screen,
                         None,
                         None,
+                        &params.iter().collect::<Vec<_>>(),
+                        c,
+                    );
+                }
+            },
+            Some(b'$') => match c {
+                'x' => self.screen.decfra(params),
+                'z' => self.screen.decera(params),
+                _ => {
+                    self.callbacks.unhandled_csi(
+                        &mut self.screen,
+                        Some(b'$'),
+                        intermediates.get(1).copied(),
                         &params.iter().collect::<Vec<_>>(),
                         c,
                     );
