@@ -58,6 +58,7 @@ pub struct Screen {
 
     attrs: crate::attrs::Attrs,
     saved_attrs: crate::attrs::Attrs,
+    alternate_saved_attrs: crate::attrs::Attrs,
 
     modes: u8,
     mouse_protocol_mode: MouseProtocolMode,
@@ -77,6 +78,7 @@ impl Screen {
 
             attrs: crate::attrs::Attrs::default(),
             saved_attrs: crate::attrs::Attrs::default(),
+            alternate_saved_attrs: crate::attrs::Attrs::default(),
 
             modes: 0,
             mouse_protocol_mode: MouseProtocolMode::default(),
@@ -732,13 +734,23 @@ impl Screen {
     }
 
     fn save_cursor(&mut self) {
-        self.grid_mut().save_cursor();
-        self.saved_attrs = self.attrs;
+        if self.mode(MODE_ALTERNATE_SCREEN) {
+            self.alternate_grid.save_cursor();
+            self.alternate_saved_attrs = self.attrs;
+        } else {
+            self.grid.save_cursor();
+            self.saved_attrs = self.attrs;
+        }
     }
 
     fn restore_cursor(&mut self) {
-        self.grid_mut().restore_cursor();
-        self.attrs = self.saved_attrs;
+        if self.mode(MODE_ALTERNATE_SCREEN) {
+            self.alternate_grid.restore_cursor();
+            self.attrs = self.alternate_saved_attrs;
+        } else {
+            self.grid.restore_cursor();
+            self.attrs = self.saved_attrs;
+        }
     }
 
     fn set_mode(&mut self, mode: u8) {
