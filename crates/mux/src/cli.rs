@@ -4,7 +4,7 @@ use crate::model::{CaptureFormat, PaneStatus, SplitDirection};
 use crate::server::{
     read_server_file, run_server, server_executable, server_executable_is_companion, start_detached,
 };
-use crate::wire::{Request, Response, SpawnRequest};
+use crate::wire::{MAX_CLIPBOARD_BYTES, Request, Response, SpawnRequest};
 use base64::Engine as _;
 use clap::{Args, Subcommand, ValueEnum};
 use eyre::{Result, bail, eyre};
@@ -764,10 +764,15 @@ async fn clipboard_command(client: &Arc<MuxClient>, command: ClipboardCommand) -
                 Some(text) => text.into_bytes(),
                 None => {
                     let mut bytes = Vec::new();
-                    std::io::stdin().read_to_end(&mut bytes)?;
+                    std::io::stdin()
+                        .take((MAX_CLIPBOARD_BYTES + 1) as u64)
+                        .read_to_end(&mut bytes)?;
                     bytes
                 }
             };
+            if bytes.len() > MAX_CLIPBOARD_BYTES {
+                bail!("clipboard input exceeds {MAX_CLIPBOARD_BYTES} bytes");
+            }
             let len = bytes.len();
             client
                 .request(Request::ClipboardSet {

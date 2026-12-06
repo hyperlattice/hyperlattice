@@ -6,8 +6,8 @@ use crate::render::{
     Snapshot, SnapshotPane, capture_html, capture_text, capture_vt, encode_snapshot, pane_rows,
 };
 use crate::wire::{
-    self, AttachAccept, CreatedPane, CreatedSession, Frame, Request, RequestEnvelope, Response,
-    ResponseEnvelope, ServerStatus, WaitResult,
+    self, AttachAccept, CreatedPane, CreatedSession, Frame, MAX_CLIPBOARD_BYTES, Request,
+    RequestEnvelope, Response, ResponseEnvelope, ServerStatus, WaitResult, clipboard_decoded_len,
 };
 use base64::Engine as _;
 use eyre::{Context as _, Result, bail, eyre};
@@ -180,11 +180,11 @@ struct PaneCallbacks {
     replies: Vec<u8>,
     title: Option<Vec<u8>>,
     resize: Option<(u16, u16)>,
-    clipboard: Arc<Mutex<Vec<u8>>>,
+    clipboard: Arc<RwLock<bytes::Bytes>>,
 }
 
 impl PaneCallbacks {
-    fn new(clipboard: Arc<Mutex<Vec<u8>>>) -> Self {
+    fn new(clipboard: Arc<RwLock<bytes::Bytes>>) -> Self {
         Self {
             replies: Vec::new(),
             title: None,
@@ -225,13 +225,19 @@ impl vt100::Callbacks for PaneCallbacks {
     }
 
     fn copy_to_clipboard(&mut self, _: &mut vt100::Screen, _ty: &[u8], data: &[u8]) {
+        let Ok(encoded) = std::str::from_utf8(data) else {
+            return;
+        };
+        if clipboard_decoded_len(encoded).is_none_or(|len| len > MAX_CLIPBOARD_BYTES) {
+            return;
+        }
         if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data) {
-            *self.clipboard.lock().unwrap() = bytes;
+            *self.clipboard.write().unwrap() = bytes::Bytes::from(bytes);
         }
     }
 
     fn paste_from_clipboard(&mut self, _: &mut vt100::Screen, ty: &[u8]) {
-        let clipboard = self.clipboard.lock().unwrap().clone();
+        let clipboard = self.clipboard.read().unwrap().clone();
         if clipboard.is_empty() {
             return;
         }
@@ -348,7 +354,7 @@ pub struct ServerState {
     endpoint: String,
     token: String,
     scrollback: usize,
-    clipboard: Arc<Mutex<Vec<u8>>>,
+    clipboard: Arc<RwLock<bytes::Bytes>>,
     started: chrono::DateTime<chrono::Utc>,
 }
 
@@ -371,7 +377,7 @@ impl ServerState {
             endpoint,
             token,
             scrollback,
-            clipboard: Arc::new(Mutex::new(Vec::new())),
+            clipboard: Arc::new(RwLock::new(bytes::Bytes::new())),
             started,
         }
     }
@@ -639,9 +645,12 @@ async fn handle_request(
             Ok(Response::EventsSubscribed)
         }
         Request::ClipboardSet { bytes_base64 } => {
+            if clipboard_decoded_len(&bytes_base64).is_none_or(|len| len > MAX_CLIPBOARD_BYTES) {
+                bail!("clipboard input exceeds {MAX_CLIPBOARD_BYTES} bytes");
+            }
             let bytes = base64::engine::general_purpose::STANDARD.decode(bytes_base64)?;
             let len = bytes.len();
-            *state.clipboard.lock().unwrap() = bytes;
+            *state.clipboard.write().unwrap() = bytes::Bytes::from(bytes);
             state.event_for(
                 "clipboard_changed",
                 None,
@@ -652,14 +661,14 @@ async fn handle_request(
             Ok(Response::Done)
         }
         Request::ClipboardGet => {
-            let bytes = state.clipboard.lock().unwrap().clone();
+            let bytes = state.clipboard.read().unwrap().clone();
             Ok(Response::Clipboard(wire::ClipboardContents {
                 bytes_base64: base64::engine::general_purpose::STANDARD.encode(&bytes),
                 len: bytes.len(),
             }))
         }
         Request::ClipboardClear => {
-            state.clipboard.lock().unwrap().clear();
+            *state.clipboard.write().unwrap() = bytes::Bytes::new();
             state.event_for(
                 "clipboard_changed",
                 None,

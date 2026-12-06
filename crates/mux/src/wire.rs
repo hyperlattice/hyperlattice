@@ -16,6 +16,21 @@ pub const FRAME_EVENT: u8 = 8;
 pub const FRAME_DETACH: u8 = 9;
 
 pub const MAX_FRAME: usize = 96 * 1024 * 1024;
+pub const MAX_CLIPBOARD_BYTES: usize = 8 * 1024 * 1024;
+
+pub fn clipboard_decoded_len(encoded: &str) -> Option<usize> {
+    if !encoded.len().is_multiple_of(4) {
+        return None;
+    }
+    let padding = if encoded.ends_with("==") {
+        2
+    } else if encoded.ends_with('=') {
+        1
+    } else {
+        0
+    };
+    Some(encoded.len() / 4 * 3 - padding)
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Hello {
