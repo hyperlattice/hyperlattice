@@ -74,7 +74,7 @@ pub fn resolve_forward_agent(
     Ok(cli_forward_agent)
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
 pub struct CreateOptions {
     pub name: String,
     pub image: String,
@@ -94,7 +94,7 @@ pub struct CreateOptions {
     pub timeout_seconds: u64,
 }
 
-pub fn create(config: &Path, options: &CreateOptions) -> Result<VmInfo> {
+fn validate_create_options(options: &CreateOptions) -> Result<()> {
     validate_name(&options.name)?;
     if options.cpus == Some(0) {
         bail!("--cpus must be at least 1");
@@ -116,6 +116,21 @@ pub fn create(config: &Path, options: &CreateOptions) -> Result<VmInfo> {
             bail!("{flag} cannot be empty");
         }
     }
+    for package in &options.packages {
+        if package.trim().is_empty() || package.chars().any(char::is_control) {
+            bail!("--package values cannot be empty or contain control characters");
+        }
+    }
+    for network in &options.networks {
+        if network.trim().is_empty() || network.chars().any(char::is_control) {
+            bail!("--network values cannot be empty or contain control characters");
+        }
+    }
+    Ok(())
+}
+
+pub fn create(config: &Path, options: &CreateOptions) -> Result<VmInfo> {
+    validate_create_options(options)?;
     if remote::load(config)?.remotes.contains_key(&options.name) && !options.force {
         bail!(
             "remote {} already exists; pass --force to replace its registration",
@@ -186,11 +201,7 @@ pub fn create(config: &Path, options: &CreateOptions) -> Result<VmInfo> {
     Ok(info)
 }
 
-pub fn create_fleet(
-    config: &Path,
-    options: &CreateOptions,
-    count: u8,
-) -> Result<Vec<(String, VmInfo)>> {
+pub fn plan_fleet(config: &Path, options: &CreateOptions, count: u8) -> Result<Vec<CreateOptions>> {
     let names = fleet_names(&options.name, count)?;
     let remotes = remote::load(config)?.remotes;
     if !options.force {
@@ -200,10 +211,25 @@ pub fn create_fleet(
             }
         }
     }
+    names
+        .into_iter()
+        .map(|name| {
+            let mut item = options.clone();
+            item.name = name;
+            validate_create_options(&item)?;
+            Ok(item)
+        })
+        .collect()
+}
+
+pub fn create_fleet(
+    config: &Path,
+    options: &CreateOptions,
+    count: u8,
+) -> Result<Vec<(String, VmInfo)>> {
     let mut created = Vec::new();
-    for name in names {
-        let mut item = options.clone();
-        item.name = name.clone();
+    for item in plan_fleet(config, options, count)? {
+        let name = item.name.clone();
         let info = create(config, &item)?;
         created.push((name, info));
     }
@@ -818,6 +844,20 @@ forward_agent = true
         assert!(resolve_forward_agent(true, Some(true)).unwrap());
         assert!(resolve_forward_agent(false, Some(true)).is_err());
         assert!(!resolve_forward_agent(false, Some(false)).unwrap());
+    }
+
+    #[test]
+    fn fleet_plans_validate_without_creating_vms() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config");
+        let mut options = create_options();
+        options.packages.push("git".into());
+        let plan = plan_fleet(&config, &options, 2).unwrap();
+        assert_eq!(plan.len(), 2);
+        assert_eq!(plan[0].name, "builder-1");
+        let mut invalid = create_options();
+        invalid.networks.push("bad\nnetwork".into());
+        assert!(plan_fleet(&config, &invalid, 1).is_err());
     }
 
     #[test]

@@ -459,6 +459,11 @@ enum RemoteVmCommand {
         image: Option<String>,
         #[arg(long, help = "Read VM defaults from a TOML spec file")]
         spec: Option<PathBuf>,
+        #[arg(
+            long,
+            help = "Print the resolved VM plan as JSON without creating anything"
+        )]
+        dry_run: bool,
         #[arg(long, help = "Number of virtual CPUs")]
         cpus: Option<u16>,
         #[arg(long, help = "VM memory size such as 2G")]
@@ -636,6 +641,7 @@ async fn run_cli(args: Args) -> Result<()> {
                             name,
                             image,
                             spec,
+                            dry_run,
                             cpus,
                             memory,
                             disk,
@@ -685,6 +691,11 @@ async fn run_cli(args: Args) -> Result<()> {
                                 timeout_seconds: timeout.or(spec.timeout_seconds).unwrap_or(90),
                             };
                             let count = count.or(spec.count).unwrap_or(1);
+                            if dry_run {
+                                let plan = remote_vm::plan_fleet(&paths.config, &options, count)?;
+                                println!("{}", serde_json::to_string_pretty(&plan)?);
+                                return Ok(());
+                            }
                             let created = remote_vm::create_fleet(&paths.config, &options, count)?;
                             for (vm_name, info) in created {
                                 println!(
