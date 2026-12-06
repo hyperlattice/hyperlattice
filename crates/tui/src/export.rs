@@ -95,7 +95,7 @@ fn quoted_double_secret_assignment_regex() -> &'static regex::Regex {
     static REGEX: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     REGEX.get_or_init(|| {
         regex::Regex::new(
-            r#"(?i)(\b[A-Za-z0-9_-]*(?:api[_-]?key|access[_-]?token|auth[_-]?token|secret|password)[A-Za-z0-9_-]*\\?"?\s*[:=]\s*\\?")([^"\\]*(?:\\.[^"\\]*)*)(\\?")"#,
+            r#"(?i)(\b[A-Za-z0-9_-]*(?:secret[_-]?access[_-]?key|api[_-]?key|access[_-]?token|auth[_-]?token|secret(?:[_-]?key)?|password)\b\\?"?\s*[:=]\s*\\?")([^"\\]*(?:\\.[^"\\]*)*?)(\\?")(\s*[,}\s]|$)"#,
         )
         .expect("quoted secret assignment regex compiles")
     })
@@ -105,7 +105,7 @@ fn quoted_single_secret_assignment_regex() -> &'static regex::Regex {
     static REGEX: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     REGEX.get_or_init(|| {
         regex::Regex::new(
-            r#"(?i)(\b[A-Za-z0-9_-]*(?:api[_-]?key|access[_-]?token|auth[_-]?token|secret|password)[A-Za-z0-9_-]*\\?'?\s*[:=]\s*\\?')([^'\\]*(?:\\.[^'\\]*)*)(\\?')"#,
+            r#"(?i)(\b[A-Za-z0-9_-]*(?:secret[_-]?access[_-]?key|api[_-]?key|access[_-]?token|auth[_-]?token|secret(?:[_-]?key)?|password)\b\\?'?\s*[:=]\s*\\?')([^'\\]*(?:\\.[^'\\]*)*?)(\\?')(\s*[,}\s]|$)"#,
         )
         .expect("quoted secret assignment regex compiles")
     })
@@ -115,7 +115,7 @@ fn unquoted_secret_assignment_regex() -> &'static regex::Regex {
     static REGEX: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     REGEX.get_or_init(|| {
         regex::Regex::new(
-            r#"(?i)(\b[A-Za-z0-9_-]*(?:api[_-]?key|access[_-]?token|auth[_-]?token|secret|password)[A-Za-z0-9_-]*\\?["']?\s*[:=]\s*)([^\s,}\]"']{8,})"#,
+            r#"(?i)(\b[A-Za-z0-9_-]*(?:secret[_-]?access[_-]?key|api[_-]?key|access[_-]?token|auth[_-]?token|secret(?:[_-]?key)?|password)\b\\?["']?\s*[:=]\s*)([^\s,}\]"']{8,})"#,
         )
         .expect("unquoted secret assignment regex compiles")
     })
@@ -125,8 +125,8 @@ pub fn redact_secrets(content: &str) -> String {
     let content = explicit_bearer_token_regex().replace_all(content, "$1[redacted]");
     let content = bearer_token_regex().replace_all(&content, "$1[redacted]");
     let content = secret_token_regex().replace_all(&content, "[redacted]");
-    let content = quoted_double_secret_assignment_regex().replace_all(&content, "$1[redacted]$3");
-    let content = quoted_single_secret_assignment_regex().replace_all(&content, "$1[redacted]$3");
+    let content = quoted_double_secret_assignment_regex().replace_all(&content, "$1[redacted]$3$4");
+    let content = quoted_single_secret_assignment_regex().replace_all(&content, "$1[redacted]$3$4");
     unquoted_secret_assignment_regex()
         .replace_all(&content, "$1[redacted]")
         .into_owned()
@@ -442,6 +442,24 @@ mod tests {
             let redacted = super::redact_secrets(input);
             assert!(!redacted.contains(secret), "{input} -> {redacted}");
             assert!(redacted.contains("[redacted]"), "{input} -> {redacted}");
+        }
+    }
+
+    #[test]
+    fn escaped_json_redaction_preserves_neighboring_fields() {
+        let input = r#"{\"password\":\"abc12345\",\"user\":\"x\"}"#;
+        let redacted = super::redact_secrets(input);
+        assert!(!redacted.contains("abc12345"), "{redacted}");
+        assert!(redacted.contains(r#",\"user\":\"x\"}"#), "{redacted}");
+    }
+
+    #[test]
+    fn redaction_preserves_nonsecret_password_settings() {
+        for input in [
+            "PASSWORD_HASH_ALGORITHM=argon2id",
+            "password_reset_url=https://example.com/reset",
+        ] {
+            assert_eq!(super::redact_secrets(input), input);
         }
     }
 
