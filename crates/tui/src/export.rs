@@ -537,6 +537,194 @@ pub fn write_markdown<W: Write>(events: &[AgentEvent], title: &str, out: W) -> s
     writer.finish()
 }
 
+fn push_html_escaped_writer<W: Write>(out: &mut W, text: &str) -> std::io::Result<()> {
+    let mut copied = 0;
+    for (index, character) in text.char_indices() {
+        let escaped = match character {
+            '&' => "&amp;",
+            '<' => "&lt;",
+            '>' => "&gt;",
+            _ => continue,
+        };
+        out.write_all(&text.as_bytes()[copied..index])?;
+        out.write_all(escaped.as_bytes())?;
+        copied = index + character.len_utf8();
+    }
+    out.write_all(&text.as_bytes()[copied..])
+}
+
+struct HtmlExportWriter<'a, W: Write> {
+    out: W,
+    open_text: Option<TextRole>,
+    tools: HashSet<hl_core::ToolCallId>,
+    subagents: HashSet<String>,
+    plan_in_turn: bool,
+    final_tools: &'a HashMap<hl_core::ToolCallId, (String, hl_core::ToolStatus)>,
+}
+
+impl<'a, W: Write> HtmlExportWriter<'a, W> {
+    fn new(
+        out: W,
+        title: &str,
+        final_tools: &'a HashMap<hl_core::ToolCallId, (String, hl_core::ToolStatus)>,
+    ) -> std::io::Result<Self> {
+        let mut writer = Self {
+            out,
+            open_text: None,
+            tools: HashSet::new(),
+            subagents: HashSet::new(),
+            plan_in_turn: false,
+            final_tools,
+        };
+        let mut escaped_title = String::new();
+        crate::transcript::push_html_escaped(&mut escaped_title, title);
+        writeln!(
+            writer.out,
+            "<!doctype html><html><head><meta charset=\"utf-8\"><title>{}</title>\
+<style>body{{font-family:ui-sans-serif,system-ui,sans-serif;max-width:860px;margin:2rem auto;padding:0 1rem;background:#111;color:#eee}} \
+pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
+.user{{background:#1c2430;padding:0.8rem 1rem;border-radius:8px;margin:1rem 0}} \
+.thought{{color:#9aa;font-style:italic}} .tool{{color:#aab;font-size:0.9rem}}</style></head><body><h1>{}</h1>",
+            escaped_title, escaped_title,
+        )?;
+        Ok(writer)
+    }
+
+    fn finish_text(&mut self) -> std::io::Result<()> {
+        match self.open_text.take() {
+            Some(TextRole::Assistant) => self.out.write_all(b"</pre></div>\n")?,
+            Some(TextRole::Thought) => self.out.write_all(b"</p>\n")?,
+            None => {}
+        }
+        Ok(())
+    }
+
+    fn break_item(&mut self) -> std::io::Result<()> {
+        self.finish_text()
+    }
+
+    fn text_delta(&mut self, role: TextRole, text: &str) -> std::io::Result<()> {
+        if self.open_text != Some(role) {
+            self.finish_text()?;
+            match role {
+                TextRole::Assistant => self.out.write_all(b"<div class=\"assistant\"><pre>")?,
+                TextRole::Thought => self.out.write_all(b"<p class=\"thought\">Thinking: ")?,
+            }
+            self.open_text = Some(role);
+        }
+        push_html_escaped_writer(&mut self.out, text)
+    }
+
+    fn event(&mut self, event: &AgentEvent) -> std::io::Result<()> {
+        match event {
+            AgentEvent::UserMessage(text) => {
+                self.plan_in_turn = false;
+                self.break_item()?;
+                self.out
+                    .write_all(b"<div class=\"user\"><strong>User</strong><pre>")?;
+                push_html_escaped_writer(&mut self.out, text)?;
+                self.out.write_all(b"</pre></div>\n")
+            }
+            AgentEvent::TextItemStarted => Ok(()),
+            AgentEvent::TextDelta(text) => self.text_delta(TextRole::Assistant, text),
+            AgentEvent::ThoughtDelta(text) => self.text_delta(TextRole::Thought, text),
+            AgentEvent::ToolCall(call) => {
+                if self.tools.insert(call.id.clone()) {
+                    self.break_item()?;
+                    self.out.write_all(b"<p class=\"tool\">Tool: ")?;
+                    if let Some((title, status)) = self.final_tools.get(&call.id) {
+                        push_html_escaped_writer(&mut self.out, title)?;
+                        writeln!(self.out, " ({status:?})</p>")?;
+                    } else {
+                        push_html_escaped_writer(&mut self.out, &call.title)?;
+                        writeln!(self.out, " ({:?})</p>", call.status)?;
+                    }
+                }
+                Ok(())
+            }
+            AgentEvent::ToolUpdate(_) => Ok(()),
+            AgentEvent::Diff(_) => self.break_item(),
+            AgentEvent::Plan(_) => {
+                if !self.plan_in_turn {
+                    self.plan_in_turn = true;
+                    self.break_item()?;
+                }
+                Ok(())
+            }
+            AgentEvent::PlanProposal(_) => self.break_item(),
+            AgentEvent::PermissionRequest { .. } => self.break_item(),
+            AgentEvent::PermissionResolved { .. } => Ok(()),
+            AgentEvent::QuestionRequest { .. } => self.break_item(),
+            AgentEvent::SubagentUpdate(info) => {
+                if self.subagents.insert(info.id.clone()) {
+                    self.break_item()?;
+                }
+                Ok(())
+            }
+            AgentEvent::ReviewResult(result) => {
+                self.break_item()?;
+                self.out
+                    .write_all(b"<div class=\"review\"><h2>Review</h2><pre>")?;
+                push_html_escaped_writer(
+                    &mut self.out,
+                    &crate::transcript::review_export_text(result),
+                )?;
+                self.out.write_all(b"</pre></div>\n")
+            }
+            AgentEvent::Compacted { summary, .. } => {
+                self.break_item()?;
+                self.out.write_all(b"<hr><p><em>Compacted: ")?;
+                push_html_escaped_writer(&mut self.out, summary)?;
+                self.out.write_all(b"</em></p><hr>\n")
+            }
+            AgentEvent::ShellOutput {
+                command,
+                output,
+                exit_code,
+                local_only,
+                verification,
+            } => {
+                self.break_item()?;
+                let prefix = if *verification {
+                    "verify"
+                } else if *local_only {
+                    "!!"
+                } else {
+                    "!"
+                };
+                write!(self.out, "<pre>{prefix} ")?;
+                push_html_escaped_writer(&mut self.out, command)?;
+                self.out.write_all(b"\n")?;
+                push_html_escaped_writer(&mut self.out, output)?;
+                write!(self.out, "\n[exit {exit_code:?}]</pre>\n")
+            }
+            AgentEvent::StatusNote(_) => self.break_item(),
+            AgentEvent::TurnEnded(_) => self.break_item(),
+            AgentEvent::Error(error) => {
+                self.break_item()?;
+                self.out.write_all(b"<p><strong>Error:</strong> ")?;
+                push_html_escaped_writer(&mut self.out, &error.message)?;
+                self.out.write_all(b"</p>\n")
+            }
+        }
+    }
+
+    fn finish(mut self) -> std::io::Result<()> {
+        self.finish_text()?;
+        self.out.write_all(b"</body></html>\n")?;
+        self.out.flush()
+    }
+}
+
+pub fn write_html<W: Write>(events: &[AgentEvent], title: &str, out: W) -> std::io::Result<()> {
+    let final_tools = final_markdown_tools(events);
+    let mut writer = HtmlExportWriter::new(out, title, &final_tools)?;
+    for event in events {
+        writer.event(event)?;
+    }
+    writer.finish()
+}
+
 #[cfg(test)]
 mod tests {
     use super::content;
@@ -643,6 +831,53 @@ mod tests {
         );
         let mut streamed = Vec::new();
         super::write_markdown(&events, "Demo", &mut streamed).unwrap();
+        assert_eq!(String::from_utf8(streamed).unwrap(), expected);
+    }
+
+    #[test]
+    fn streaming_html_matches_transcript_html_exactly() {
+        let call = hl_core::ToolCall {
+            id: hl_core::ToolCallId::new("tool"),
+            kind: hl_core::ToolKind::Execute,
+            title: "run <script>".into(),
+            status: hl_core::ToolStatus::InProgress,
+            content: Vec::new(),
+        };
+        let events = vec![
+            AgentEvent::UserMessage("user <text> & more".into()),
+            AgentEvent::TextDelta("assistant <one>".into()),
+            AgentEvent::TextDelta(" continues\n".into()),
+            AgentEvent::ToolCall(call.clone()),
+            AgentEvent::TextDelta("assistant after tool".into()),
+            AgentEvent::ToolUpdate(hl_core::ToolUpdate {
+                id: call.id.clone(),
+                status: Some(hl_core::ToolStatus::Completed),
+                title: Some("finished run".into()),
+                content: None,
+            }),
+            AgentEvent::TextDelta(" grouped after update".into()),
+            AgentEvent::ThoughtDelta("thought <tag>".into()),
+            AgentEvent::TurnEnded(hl_core::StopReason::EndTurn),
+            AgentEvent::ShellOutput {
+                command: "printf '<hi>'".into(),
+                output: "<hi>\n".into(),
+                exit_code: Some(0),
+                local_only: false,
+                verification: false,
+            },
+            AgentEvent::Error(hl_core::ProviderError {
+                message: "failed <here>".into(),
+                retryable: true,
+            }),
+        ];
+        let expected = super::content_as_owned(
+            events.clone(),
+            "Demo <title>",
+            Some(Path::new("/tmp/demo")),
+            super::ExportFormat::Html,
+        );
+        let mut streamed = Vec::new();
+        super::write_html(&events, "Demo <title>", &mut streamed).unwrap();
         assert_eq!(String::from_utf8(streamed).unwrap(), expected);
     }
 

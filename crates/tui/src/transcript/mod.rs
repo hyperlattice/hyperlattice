@@ -145,7 +145,7 @@ pub(crate) fn review_export_text(result: &ReviewResult) -> String {
     out
 }
 
-fn push_html_escaped(out: &mut String, text: &str) {
+pub(crate) fn push_html_escaped(out: &mut String, text: &str) {
     let mut copied = 0;
     for (index, character) in text.char_indices() {
         let escaped = match character {

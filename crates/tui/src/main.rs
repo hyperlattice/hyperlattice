@@ -1184,6 +1184,21 @@ async fn run_cli(args: Args) -> Result<()> {
                                             .len()
                                             as usize;
                                         Ok((path, bytes))
+                                    } else if matches!(format, export::ExportFormat::Html) {
+                                        let file = std::fs::File::create(&path)
+                                            .map_err(|error| error.to_string())?;
+                                        let mut writer = std::io::BufWriter::new(file);
+                                        export::write_html(&events, &meta.title, &mut writer)
+                                            .map_err(|error| error.to_string())?;
+                                        use std::io::Write;
+                                        writer.flush().map_err(|error| error.to_string())?;
+                                        drop(writer);
+                                        write_export_cache_file(&data, &key, &path);
+                                        let bytes = std::fs::metadata(&path)
+                                            .map_err(|error| error.to_string())?
+                                            .len()
+                                            as usize;
+                                        Ok((path, bytes))
                                     } else {
                                         let content = export::content_as_owned(
                                             events,
