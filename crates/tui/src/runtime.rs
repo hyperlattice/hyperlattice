@@ -241,12 +241,7 @@ fn tick_needs_redraw(state: &AppState, now: chrono::DateTime<Utc>) -> bool {
         at.timestamp_millis()
             .div_euclid(transcript::THINKING_FRAME_MS)
     };
-    state
-        .model
-        .status
-        .values()
-        .any(|status| *status == hl_core::SessionStatus::Running)
-        && frame(now) != frame(state.model.now)
+    state.model.status.has_running() && frame(now) != frame(state.model.now)
 }
 
 fn apply_action(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> bool {

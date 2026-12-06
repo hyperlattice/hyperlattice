@@ -71,6 +71,7 @@ pub enum Attention {
 pub struct StatusMap {
     values: HashMap<SessionId, SessionStatus>,
     waiting_or_failed: HashSet<SessionId>,
+    running: usize,
 }
 
 impl StatusMap {
@@ -82,6 +83,13 @@ impl StatusMap {
     }
 
     pub fn insert(&mut self, session: SessionId, status: SessionStatus) -> Option<SessionStatus> {
+        let previous = self.values.get(&session).copied();
+        if previous == Some(SessionStatus::Running) {
+            self.running -= 1;
+        }
+        if status == SessionStatus::Running {
+            self.running += 1;
+        }
         if Self::indexed(status) {
             self.waiting_or_failed.insert(session);
         } else {
@@ -105,6 +113,11 @@ impl StatusMap {
             .iter()
             .filter_map(|(session, status)| Self::indexed(*status).then_some(*session))
             .collect();
+        self.running = self
+            .values
+            .values()
+            .filter(|status| **status == SessionStatus::Running)
+            .count();
     }
 
     pub fn set_all(&mut self, status: SessionStatus) {
@@ -116,6 +129,15 @@ impl StatusMap {
         } else {
             HashSet::new()
         };
+        self.running = if status == SessionStatus::Running {
+            self.values.len()
+        } else {
+            0
+        };
+    }
+
+    pub fn has_running(&self) -> bool {
+        self.running != 0
     }
 
     fn attentional(&self) -> impl Iterator<Item = &SessionId> {
@@ -1209,6 +1231,24 @@ mod tests {
                 .iter()
                 .any(|item| matches!(item, crate::transcript::Item::User(text) if text == "fresh"))
         );
+    }
+
+    #[test]
+    fn status_map_tracks_running_transitions() {
+        let session = SessionId::from_u128(42);
+        let mut statuses = StatusMap::default();
+        assert!(!statuses.has_running());
+
+        statuses.insert(session, SessionStatus::Running);
+        assert!(statuses.has_running());
+        statuses.insert(session, SessionStatus::Running);
+        assert!(statuses.has_running());
+        statuses.insert(session, SessionStatus::Idle);
+        assert!(!statuses.has_running());
+
+        statuses.insert(session, SessionStatus::Running);
+        statuses.retain(|_, _| false);
+        assert!(!statuses.has_running());
     }
 
     #[test]
