@@ -1048,18 +1048,21 @@ fn append_capped(line: &mut Vec<u8>, bytes: &[u8]) {
     line.extend_from_slice(&bytes[..bytes.len().min(room)]);
 }
 
-fn parse_history_line<T: DeserializeOwned>(bytes: &[u8], markers: &[&str]) -> Option<T> {
-    if bytes.len() > MAX_HISTORY_LINE_BYTES {
-        return None;
-    }
-    if markers
+fn has_history_marker(bytes: &[u8], markers: &[&str]) -> bool {
+    markers
         .iter()
         .any(|marker| memchr::memmem::find(bytes, marker.as_bytes()).is_some())
-    {
-        sonic_rs::from_slice(bytes).ok()
-    } else {
-        None
+}
+
+fn parse_marked_history_line<T: DeserializeOwned>(bytes: &[u8]) -> Option<T> {
+    sonic_rs::from_slice(bytes).ok()
+}
+
+fn parse_history_line<T: DeserializeOwned>(bytes: &[u8], markers: &[&str]) -> Option<T> {
+    if bytes.len() > MAX_HISTORY_LINE_BYTES || !has_history_marker(bytes, markers) {
+        return None;
     }
+    parse_marked_history_line(bytes)
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1308,6 +1311,11 @@ impl<'a> OutputStripScanner<'a> {
 // events; the transformed line is still parsed normally so all other fields are
 // validated.
 pub(super) fn strip_light_outputs(line: &[u8]) -> Option<Vec<u8>> {
+    if memchr::memmem::find(line, b"output").is_none()
+        && memchr::memmem::find(line, b"tool_result").is_none()
+    {
+        return None;
+    }
     let mut scanner = OutputStripScanner {
         bytes: line,
         position: 0,
@@ -1364,8 +1372,11 @@ fn lines_transformed<'a, T: DeserializeOwned>(
                     Err(_) => return None,
                 };
                 let parse = |line: &[u8]| {
+                    if line.len() > MAX_HISTORY_LINE_BYTES || !has_history_marker(line, markers) {
+                        return None;
+                    }
                     let transformed = transform(line);
-                    parse_history_line(transformed.as_deref().unwrap_or(line), markers)
+                    parse_marked_history_line(transformed.as_deref().unwrap_or(line))
                 };
                 if buffer.is_empty() {
                     if fragment.is_empty() {
