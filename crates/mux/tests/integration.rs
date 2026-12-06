@@ -462,8 +462,9 @@ async fn osc133_shell_integration_marks_emit_command_events() {
     let deadline = Instant::now() + Duration::from_secs(3);
     let mut seen = Vec::new();
     while seen.len() < 4 {
-        assert!(Instant::now() < deadline, "missing shell events: {seen:?}");
-        let event = tokio::time::timeout(Duration::from_millis(500), events.recv())
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(!remaining.is_zero(), "missing shell events: {seen:?}");
+        let event = tokio::time::timeout(remaining, events.recv())
             .await
             .unwrap()
             .unwrap();
