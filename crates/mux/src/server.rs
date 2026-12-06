@@ -2115,12 +2115,13 @@ async fn stream_webhook_events(
                         if !filter.matches(&event) {
                             continue;
                         }
-                        let data = serde_json::to_string(&event)?;
-                        write_sse(
-                            &mut stream,
-                            format!("event: {}\ndata: {data}\n\n", event.kind).as_bytes(),
-                        )
-                        .await?;
+                        frame.clear();
+                        frame.extend_from_slice(b"event: ");
+                        frame.extend_from_slice(event.kind.as_bytes());
+                        frame.extend_from_slice(b"\ndata: ");
+                        serde_json::to_writer(&mut frame, &event)?;
+                        frame.extend_from_slice(b"\n\n");
+                        write_sse(&mut stream, &frame).await?;
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
                         write_sse(
