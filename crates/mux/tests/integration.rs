@@ -221,7 +221,7 @@ async fn event_subscription_can_replay_recent_events() {
         panic!("unexpected response");
     };
     let mut events = client
-        .subscribe_events(Some(created.session_id.to_string()), false, true)
+        .subscribe_events(Some(created.session_id.to_string()), false, true, None)
         .await
         .unwrap();
     let first = tokio::time::timeout(Duration::from_secs(5), events.recv())
@@ -237,7 +237,7 @@ async fn event_subscription_can_replay_recent_events() {
 }
 
 #[tokio::test]
-async fn event_subscription_rejects_closed_sessions() {
+async fn event_subscription_replays_closed_session_events() {
     let (_temp, client) = server_client().await;
     let Response::CreatedSession(created) = client
         .request(Request::NewSession {
@@ -256,10 +256,59 @@ async fn event_subscription_rejects_closed_sessions() {
         })
         .await
         .unwrap();
-    assert!(
-        client
-            .subscribe_events(Some(created.session_id.to_string()), false, true)
-            .await
-            .is_err()
-    );
+    let mut events = client
+        .subscribe_events(Some(created.session_id.to_string()), false, true, None)
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let event = tokio::time::timeout(Duration::from_millis(200), events.recv()).await;
+        if let Ok(Ok(event)) = event
+            && event.kind == "session_destroyed"
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "closed session events missing");
+    }
+}
+
+#[tokio::test]
+async fn event_subscription_can_resume_after_a_sequence() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("resume".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let mut initial = client
+        .subscribe_events(Some(created.session_id.to_string()), false, true, None)
+        .await
+        .unwrap();
+    let initial_first = tokio::time::timeout(Duration::from_secs(5), initial.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(initial_first.kind, "session_created");
+    drop(initial);
+    let mut events = client
+        .subscribe_events(
+            Some(created.session_id.to_string()),
+            false,
+            false,
+            Some(initial_first.sequence),
+        )
+        .await
+        .unwrap();
+    let first = tokio::time::timeout(Duration::from_secs(5), events.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.kind, "pane_created");
+    assert!(first.sequence > initial_first.sequence);
 }

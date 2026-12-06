@@ -162,6 +162,11 @@ pub enum Request {
         session: Option<String>,
         all: bool,
     },
+    SubscribeEventsSince {
+        session: Option<String>,
+        all: bool,
+        since: u64,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

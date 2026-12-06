@@ -117,6 +117,8 @@ pub enum MuxCommand {
         all: bool,
         #[arg(long, help = "Replay recent events before streaming new ones")]
         replay: bool,
+        #[arg(long, help = "Replay retained events after this sequence number")]
+        since: Option<u64>,
         #[arg(long)]
         json: bool,
     },
@@ -529,9 +531,10 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
             session,
             all,
             replay,
+            since,
             json,
         } => {
-            let mut events = client.subscribe_events(session, all, replay).await?;
+            let mut events = client.subscribe_events(session, all, replay, since).await?;
             while let Ok(event) = events.recv().await {
                 if json {
                     println!("{}", serde_json::to_string(&event)?);
