@@ -908,6 +908,9 @@ fn clipboard_sync_exchanges_incremental_history() {
     let list_stdout = String::from_utf8(list.stdout).unwrap();
     assert!(list_stdout.contains("remote text"), "{list_stdout}");
     assert!(dir.path().join("data/clipboard-sync-state.json").is_file());
+    let ssh_log = std::fs::read_to_string(&log).unwrap();
+    assert!(ssh_log.contains("ControlMaster=auto"), "{ssh_log}");
+    assert!(ssh_log.contains("ControlPersist=60"), "{ssh_log}");
 
     let output = run(&["sync", "example.com"]);
     assert_eq!(output.status.code(), Some(0));

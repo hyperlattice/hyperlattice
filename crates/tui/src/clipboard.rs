@@ -556,7 +556,15 @@ fn ssh_clipboard_command(
         return Err("ssh destination cannot be empty".to_owned());
     }
     let mut command = Command::new(SSH);
-    command.arg("-o").arg("BatchMode=yes");
+    command
+        .arg("-o")
+        .arg("BatchMode=yes")
+        .arg("-o")
+        .arg("ControlMaster=auto")
+        .arg("-o")
+        .arg("ControlPersist=60")
+        .arg("-o")
+        .arg("ControlPath=~/.ssh/hyperlattice-%C");
     if let Some(port) = port {
         command.arg("-p").arg(port.to_string());
     }
