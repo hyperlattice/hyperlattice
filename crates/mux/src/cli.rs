@@ -945,6 +945,9 @@ async fn server_command(
                         println!("version: {}", status.version);
                         println!("sessions: {}", status.sessions);
                         println!("panes: {}", status.panes);
+                        if let Some(bytes) = status.memory_bytes {
+                            println!("memory: {:.1} MiB", bytes as f64 / 1024.0 / 1024.0);
+                        }
                     }
                 }
                 (_, Some(file)) => {

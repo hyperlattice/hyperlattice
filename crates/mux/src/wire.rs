@@ -213,6 +213,7 @@ pub struct ServerStatus {
     pub endpoint: String,
     pub sessions: usize,
     pub panes: usize,
+    pub memory_bytes: Option<u64>,
     pub started: chrono::DateTime<chrono::Utc>,
 }
 

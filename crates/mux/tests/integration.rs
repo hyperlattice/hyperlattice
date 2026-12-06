@@ -205,3 +205,15 @@ async fn wait_reports_command_exit_status() {
     assert_eq!(result.exit_status, Some(23));
     assert!(!result.timed_out);
 }
+
+#[tokio::test]
+async fn server_status_reports_memory_usage() {
+    let (_temp, client) = server_client().await;
+    let Response::ServerStatus(status) = client.request(Request::ServerStatus).await.unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert!(status.pid > 0);
+    #[cfg(target_os = "linux")]
+    assert!(status.memory_bytes.unwrap() > 0);
+}

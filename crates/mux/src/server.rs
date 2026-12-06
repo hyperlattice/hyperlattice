@@ -367,8 +367,28 @@ impl ServerState {
             endpoint: self.endpoint.clone(),
             sessions: inner.sessions.len(),
             panes: inner.panes.len(),
+            memory_bytes: rss_bytes(),
             started: self.started,
         }
+    }
+}
+
+fn rss_bytes() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let status = std::fs::read_to_string("/proc/self/status").ok()?;
+        let value = status
+            .lines()
+            .find_map(|line| line.strip_prefix("VmRSS:"))?
+            .split_whitespace()
+            .next()?
+            .parse::<u64>()
+            .ok()?;
+        value.checked_mul(1024)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
     }
 }
 
