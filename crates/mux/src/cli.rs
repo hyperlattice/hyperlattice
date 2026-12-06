@@ -475,6 +475,9 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
             window,
             all,
         } => {
+            if keys.is_empty() {
+                return Ok(());
+            }
             let panes = input_panes(&client, block, session.clone(), window, all).await?;
             for key in keys {
                 let bytes = key_bytes(&key).ok_or_else(|| eyre!("unknown key: {key}"))?;
