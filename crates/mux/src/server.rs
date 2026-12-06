@@ -542,7 +542,7 @@ async fn handle_request(
             let mut bytes = base64::engine::general_purpose::STANDARD.decode(data_base64)?;
             let pane = resolve_pane(&state, Some(&pane), session.as_deref())?;
             if pane.core.lock().unwrap().parser.screen().bracketed_paste() {
-                if contains_bytes(&bytes, b"\x1b[200~") || contains_bytes(&bytes, b"\x1b[201~") {
+                if contains_paste_control(&bytes) {
                     bail!("paste input contains a bracketed paste control sequence");
                 }
                 let mut wrapped = Vec::with_capacity(bytes.len() + 12);
@@ -1393,8 +1393,17 @@ fn close_pane_by_id(state: &Arc<ServerState>, pane_id: &PaneId, explicit: bool) 
     );
 }
 
-fn contains_bytes(bytes: &[u8], needle: &[u8]) -> bool {
-    bytes.windows(needle.len()).any(|window| window == needle)
+fn contains_paste_control(bytes: &[u8]) -> bool {
+    let mut offset = 0;
+    while let Some(index) = memchr::memchr(0x1b, &bytes[offset..]) {
+        let start = offset + index;
+        let rest = &bytes[start..];
+        if rest.starts_with(b"\x1b[200~") || rest.starts_with(b"\x1b[201~") {
+            return true;
+        }
+        offset = start + 1;
+    }
+    false
 }
 
 fn capture(
