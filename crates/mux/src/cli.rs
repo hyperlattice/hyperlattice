@@ -296,6 +296,11 @@ pub enum PaneCommand {
         targets: Vec<String>,
         #[arg(long, short)]
         session: Option<String>,
+        #[arg(
+            long,
+            help = "Close every pane in the session except TARGET or the focused pane"
+        )]
+        others: bool,
     },
 }
 
@@ -896,10 +901,26 @@ async fn pane_command(client: &Arc<MuxClient>, command: PaneCommand) -> Result<(
                 println!("command: {}", pane.command.join(" "));
             }
         }
-        PaneCommand::Close { targets, session } => {
-            client
-                .request(Request::ClosePanes { targets, session })
-                .await?;
+        PaneCommand::Close {
+            targets,
+            session,
+            others,
+        } => {
+            if others {
+                if targets.len() > 1 {
+                    bail!("pass at most one pane to keep with --others");
+                }
+                client
+                    .request(Request::CloseOtherPanes {
+                        pane: targets.into_iter().next(),
+                        session,
+                    })
+                    .await?;
+            } else {
+                client
+                    .request(Request::ClosePanes { targets, session })
+                    .await?;
+            }
         }
     }
     Ok(())

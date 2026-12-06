@@ -520,6 +520,10 @@ async fn handle_request(
             close_panes(&state, &targets, session)?;
             Ok(Response::Done)
         }
+        Request::CloseOtherPanes { pane, session } => {
+            close_other_panes(&state, pane, session)?;
+            Ok(Response::Done)
+        }
         Request::CloseWindow { target, session } => {
             close_window(&state, &target, session)?;
             Ok(Response::Done)
@@ -1257,6 +1261,27 @@ fn close_panes(
             resolve_pane(state, Some(target), session.as_deref()).map(|pane| pane.id.clone())
         })
         .collect::<Result<_>>()?;
+    for pane in panes {
+        close_pane_by_id(state, &pane, true);
+    }
+    Ok(())
+}
+
+fn close_other_panes(
+    state: &Arc<ServerState>,
+    pane_target: Option<String>,
+    session: Option<String>,
+) -> Result<()> {
+    let keep = resolve_pane(state, pane_target.as_deref(), session.as_deref())?;
+    let panes: Vec<PaneId> = {
+        let inner = state.inner.read().unwrap();
+        inner
+            .panes
+            .values()
+            .filter(|pane| pane.session == keep.session && pane.id != keep.id)
+            .map(|pane| pane.id.clone())
+            .collect()
+    };
     for pane in panes {
         close_pane_by_id(state, &pane, true);
     }

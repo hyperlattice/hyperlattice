@@ -106,6 +106,10 @@ pub enum Request {
         target: String,
         session: Option<String>,
     },
+    CloseOtherPanes {
+        pane: Option<String>,
+        session: Option<String>,
+    },
     Input {
         pane: String,
         session: Option<String>,

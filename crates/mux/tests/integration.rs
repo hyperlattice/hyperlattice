@@ -205,3 +205,50 @@ async fn wait_reports_command_exit_status() {
     assert_eq!(result.exit_status, Some(23));
     assert!(!result.timed_out);
 }
+
+#[tokio::test]
+async fn close_other_panes_keeps_only_the_target() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: None,
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response")
+    };
+    let session = created.session_id.to_string();
+    client
+        .request(Request::CreatePane {
+            session: Some(session.clone()),
+            window: None,
+            anchor: None,
+            direction: Some(hl_mux::model::SplitDirection::Right),
+            ratio: 50,
+            new_window: false,
+            focus: true,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap();
+    let keep = created.pane_ids[0].to_string();
+    client
+        .request(Request::CloseOtherPanes {
+            pane: Some(keep.clone()),
+            session: Some(session),
+        })
+        .await
+        .unwrap();
+    let Response::Panes(panes) = client
+        .request(Request::ListPanes { session: None })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response")
+    };
+    assert_eq!(panes.len(), 1);
+    assert_eq!(panes[0].id.as_str(), keep);
+}
