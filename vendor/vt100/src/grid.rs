@@ -756,6 +756,7 @@ impl Grid {
     }
 
     pub fn row_inc_clamp(&mut self, count: u16) {
+        self.col_clamp();
         let in_scroll_region = self.in_scroll_region();
         self.pos.row = self.pos.row.saturating_add(count);
         self.row_clamp_bottom(in_scroll_region);
