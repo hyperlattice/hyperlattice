@@ -725,6 +725,19 @@ pub fn job_list(remote: &Remote) -> Result<(i32, String)> {
     ssh_output(remote, &script)
 }
 
+pub fn job_clean(remote: &Remote, dry_run: bool) -> Result<(i32, String)> {
+    let workspace = remote_path(&remote.path);
+    let action = if dry_run {
+        "printf '%s\\tdry-run\\n' \"$job\""
+    } else {
+        "if rm -rf \"$dir\"; then printf '%s\\tcleaned\\n' \"$job\"; else printf '%s\\terror\\n' \"$job\"; fi"
+    };
+    let script = format!(
+        "cd {workspace} || exit 1\nroot='.hyperlattice/jobs'\ntest -d \"$root\" || exit 0\nfor dir in \"$root\"/*; do\n  test -d \"$dir\" || continue\n  job=${{dir##*/}}\n  pidfile=\"$dir/pid\"\n  statusfile=\"$dir/status\"\n  if test -f \"$pidfile\" && kill -0 \"$(cat \"$pidfile\")\" 2>/dev/null; then\n    printf '%s\\tskipped-running\\n' \"$job\"\n  elif test -f \"$pidfile\" || test -f \"$statusfile\"; then\n    {action}\n  else\n    printf '%s\\tskipped-unknown\\n' \"$job\"\n  fi\ndone\n"
+    );
+    ssh_output(remote, &script)
+}
+
 pub fn job_log(remote: &Remote, job: &str) -> Result<i32> {
     validate_job_id(job)?;
     let mut command = ssh_command(remote);

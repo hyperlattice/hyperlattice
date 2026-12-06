@@ -464,6 +464,16 @@ enum RemoteCommand {
         #[arg(long, help = "Print newline-delimited JSON")]
         json: bool,
     },
+    #[command(about = "Remove finished detached remote jobs")]
+    JobClean {
+        name: Option<String>,
+        #[arg(long, help = "Clean jobs in every configured SSH workspace")]
+        all: bool,
+        #[arg(long, help = "Report finished jobs without removing them")]
+        dry_run: bool,
+        #[arg(long, help = "Print newline-delimited JSON")]
+        json: bool,
+    },
     #[command(about = "Print a detached remote job log")]
     JobLog { name: String, job: String },
     #[command(about = "Check whether a detached remote job is running")]
@@ -930,6 +940,57 @@ async fn run_cli(args: Args) -> Result<()> {
                         &command,
                     )?;
                     std::process::exit(code);
+                }
+                RemoteCommand::JobClean {
+                    name,
+                    all,
+                    dry_run,
+                    json,
+                } => {
+                    if all == name.is_some() {
+                        bail!("remote job-clean needs either a workspace name or --all");
+                    }
+                    let targets: Vec<(String, remote::Remote)> = if all {
+                        remote::load(&paths.config)?.remotes.into_iter().collect()
+                    } else {
+                        let name = name.unwrap();
+                        vec![(name.clone(), remote::get(&paths.config, &name)?)]
+                    };
+                    if targets.is_empty() {
+                        bail!("no SSH workspaces are configured");
+                    }
+                    let mut success = true;
+                    let stdout = stdout();
+                    let mut out = std::io::BufWriter::new(stdout.lock());
+                    use std::io::Write as _;
+                    for (workspace, item) in targets {
+                        let (code, listing) = remote::job_clean(&item, dry_run)?;
+                        success &= code == 0;
+                        for line in listing.lines() {
+                            let mut columns = line.split('\t');
+                            let Some(job) = columns.next() else {
+                                continue;
+                            };
+                            let action = columns.next().unwrap_or("unknown");
+                            success &= action != "error";
+                            if json {
+                                serde_json::to_writer(
+                                    &mut out,
+                                    &serde_json::json!({
+                                        "workspace": workspace,
+                                        "job": job,
+                                        "action": action,
+                                        "dry_run": dry_run,
+                                    }),
+                                )?;
+                                out.write_all(b"\n")?;
+                            } else {
+                                writeln!(out, "{workspace}\t{job}\t{action}")?;
+                            }
+                        }
+                    }
+                    out.flush()?;
+                    std::process::exit(if success { 0 } else { 1 });
                 }
                 RemoteCommand::JobList { name, all, json } => {
                     if all == name.is_some() {

@@ -1299,3 +1299,80 @@ fn remote_job_list_reports_single_and_fleet_workspaces() {
     let invalid = run(&["job-list", "--all", "one"]);
     assert_eq!(invalid.status.code(), Some(1));
 }
+
+#[test]
+fn remote_job_clean_supports_dry_run_json_and_fleets() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let log = dir.path().join("job-clean-ssh-log");
+    std::fs::write(
+        bin.join("ssh"),
+        format!(
+            "#!/bin/sh\necho ssh \"$@\" >> {}\nprintf 'build-one\\tcleaned\\nbuild-two\\tskipped-running\\n'\n",
+            log.display()
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(bin.join("ssh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    for name in ["one", "two"] {
+        assert_eq!(
+            remote(
+                dir.path(),
+                &["add", name, "example.com", "--path", "cloud/project"]
+            )
+            .status
+            .code(),
+            Some(0)
+        );
+    }
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_hyperlattice"))
+            .current_dir(dir.path())
+            .env(
+                "PATH",
+                format!("{}:{}", bin.display(), path.to_string_lossy()),
+            )
+            .arg("--config-dir")
+            .arg(dir.path().join("config"))
+            .arg("--data-dir")
+            .arg(dir.path().join("data"))
+            .arg("remote")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let output = run(&["job-clean", "one", "--dry-run", "--json"]);
+    assert_eq!(output.status.code(), Some(0));
+    let rows: Vec<serde_json::Value> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows[0]["workspace"], "one");
+    assert_eq!(rows[0]["job"], "build-one");
+    assert_eq!(rows[0]["action"], "cleaned");
+    assert_eq!(rows[0]["dry_run"], true);
+    assert_eq!(rows[1]["action"], "skipped-running");
+
+    let output = run(&["job-clean", "--all"]);
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("one\tbuild-one\tcleaned"), "{stdout}");
+    assert!(
+        stdout.contains("two\tbuild-two\tskipped-running"),
+        "{stdout}"
+    );
+    let ssh_log = std::fs::read_to_string(&log).unwrap();
+    assert!(ssh_log.contains("rm -rf"), "{ssh_log}");
+    assert!(ssh_log.matches("kill -0").count() >= 2, "{ssh_log}");
+
+    let invalid = run(&["job-clean", "--all", "one"]);
+    assert_eq!(invalid.status.code(), Some(1));
+}
