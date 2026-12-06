@@ -222,6 +222,7 @@ struct Session {
     revision: u64,
     rows: u16,
     cols: u16,
+    env: Vec<String>,
 }
 
 struct Window {
@@ -666,6 +667,41 @@ async fn handle_request(
             subscribe_events(state, session, all, outgoing);
             Ok(Response::EventsSubscribed)
         }
+        Request::SessionEnvironment {
+            session,
+            set,
+            unset,
+        } => {
+            let session = resolve_session(&state, session.as_deref())?;
+            let mut inner = state.inner.write().unwrap();
+            let session = inner
+                .sessions
+                .get_mut(&session)
+                .ok_or_else(|| eyre!("session not found"))?;
+            for name in &unset {
+                if name.is_empty() || name.contains('=') {
+                    bail!("invalid environment name: {name}");
+                }
+                session
+                    .env
+                    .retain(|entry| entry.split('=').next() != Some(name));
+            }
+            for assignment in set {
+                let Some((name, _)) = assignment.split_once('=') else {
+                    bail!("environment assignment must be NAME=VALUE: {assignment}");
+                };
+                if name.is_empty() {
+                    bail!("environment name cannot be empty");
+                }
+                session
+                    .env
+                    .retain(|entry| entry.split('=').next() != Some(name));
+                session.env.push(assignment);
+            }
+            let mut env = session.env.clone();
+            env.sort();
+            Ok(Response::Environment(env))
+        }
         Request::Snapshot => Ok(Response::Snapshot(mux_snapshot(&state))),
         Request::Restore { snapshot } => {
             restore_mux(&state, snapshot)?;
@@ -699,6 +735,20 @@ fn spawn_process(
         .master
         .take_writer()
         .map_err(|err| eyre!(err.to_string()))?;
+    let mut spawn = spawn.clone();
+    let inherited = state
+        .inner
+        .read()
+        .unwrap()
+        .sessions
+        .get(session)
+        .map(|session| session.env.clone())
+        .unwrap_or_default();
+    if !inherited.is_empty() {
+        let mut env = inherited;
+        env.extend(spawn.env);
+        spawn.env = env;
+    }
     let mut command = build_command(&spawn.command_spec())?;
     command.env("TERM", "xterm-256color");
     command.env("HL_MUX_SESSION", session.as_str());
@@ -918,6 +968,7 @@ fn new_session(
         revision: 1,
         rows: DEFAULT_ROWS,
         cols: DEFAULT_COLS,
+        env: Vec::new(),
     };
     {
         let mut inner = state.inner.write().unwrap();
@@ -979,6 +1030,7 @@ fn mux_snapshot(state: &Arc<ServerState>) -> MuxSnapshot {
                 rows: session.rows,
                 cols: session.cols,
                 active_window: session.active_window,
+                env: session.env.clone(),
                 windows: session
                     .windows
                     .iter()
@@ -1098,6 +1150,7 @@ fn restore_mux(state: &Arc<ServerState>, snapshot: MuxSnapshot) -> Result<()> {
         revision: u64,
         rows: u16,
         cols: u16,
+        env: Vec<String>,
         panes: Vec<Arc<PaneHandle>>,
     }
 
@@ -1151,6 +1204,7 @@ fn restore_mux(state: &Arc<ServerState>, snapshot: MuxSnapshot) -> Result<()> {
             revision: 1,
             rows: session_snapshot.rows.max(1),
             cols: session_snapshot.cols.max(1),
+            env: session_snapshot.env.clone(),
             panes: spawned,
         });
     }
@@ -1183,6 +1237,7 @@ fn restore_mux(state: &Arc<ServerState>, snapshot: MuxSnapshot) -> Result<()> {
                     revision: prepared.revision,
                     rows: prepared.rows,
                     cols: prepared.cols,
+                    env: prepared.env,
                 },
             );
         }

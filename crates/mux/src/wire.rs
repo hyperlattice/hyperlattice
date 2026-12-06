@@ -158,6 +158,11 @@ pub enum Request {
         session: Option<String>,
         all: bool,
     },
+    SessionEnvironment {
+        session: Option<String>,
+        set: Vec<String>,
+        unset: Vec<String>,
+    },
     Snapshot,
     Restore {
         snapshot: MuxSnapshot,
@@ -254,6 +259,7 @@ pub enum Response {
     Wait(WaitResult),
     EventsSubscribed,
     Snapshot(MuxSnapshot),
+    Environment(Vec<String>),
     Done,
 }
 

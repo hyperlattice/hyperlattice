@@ -463,6 +463,8 @@ pub struct SessionSnapshot {
     pub rows: u16,
     pub cols: u16,
     pub active_window: usize,
+    #[serde(default)]
+    pub env: Vec<String>,
     pub windows: Vec<WindowSnapshot>,
 }
 

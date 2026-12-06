@@ -358,3 +358,102 @@ async fn autosave_snapshot_restores_after_server_restart() {
             .any(|session| session.label.as_deref() == Some("autosave-source"))
     );
 }
+
+#[tokio::test]
+async fn session_environment_is_inherited_and_snapshotted() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("env".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response")
+    };
+    let session = created.session_id.to_string();
+    let Response::Environment(env) = client
+        .request(Request::SessionEnvironment {
+            session: Some(session.clone()),
+            set: vec!["HL_MUX_ENV_TEST=inherited".into()],
+            unset: Vec::new(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response")
+    };
+    assert_eq!(env, ["HL_MUX_ENV_TEST=inherited"]);
+    let spawn = SpawnRequest {
+        argv: vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "printf %s \"$HL_MUX_ENV_TEST\"".into(),
+        ],
+        cwd: None,
+        keep_open: true,
+        shell: None,
+        shell_none: true,
+        interactive: false,
+        env: Vec::new(),
+        label: None,
+    };
+    let Response::CreatedPane(pane) = client
+        .request(Request::CreatePane {
+            session: Some(session.clone()),
+            window: None,
+            anchor: None,
+            direction: Some(hl_mux::model::SplitDirection::Right),
+            ratio: 50,
+            new_window: false,
+            focus: true,
+            spawn,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response")
+    };
+    let pane = pane.pane_ids[0].to_string();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let Response::Capture(capture) = client
+            .request(Request::Capture {
+                pane: Some(pane.clone()),
+                session: Some(session.clone()),
+                window: None,
+                format: hl_mux::model::CaptureFormat::Text,
+                trim: true,
+                unwrap: false,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected response")
+        };
+        let bytes = base64::Engine::decode(
+            &base64::engine::general_purpose::STANDARD,
+            &capture.bytes_base64,
+        )
+        .unwrap();
+        if String::from_utf8_lossy(&bytes).contains("inherited") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "pane did not inherit session environment"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let Response::Snapshot(snapshot) = client.request(Request::Snapshot).await.unwrap() else {
+        panic!("unexpected response")
+    };
+    assert!(
+        snapshot
+            .sessions
+            .iter()
+            .any(|session| session.env == ["HL_MUX_ENV_TEST=inherited"])
+    );
+}

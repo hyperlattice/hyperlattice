@@ -94,6 +94,17 @@ pub enum MuxCommand {
         #[arg(long)]
         unwrap: bool,
     },
+    #[command(about = "Set, unset, or list environment variables inherited by future panes")]
+    Env {
+        #[arg(long, short)]
+        session: Option<String>,
+        #[arg(long, value_name = "NAME=VALUE")]
+        set: Vec<String>,
+        #[arg(long, value_name = "NAME")]
+        unset: Vec<String>,
+        #[arg(long)]
+        json: bool,
+    },
     #[command(about = "Write a portable JSON snapshot of mux sessions and layouts")]
     Snapshot { output: Option<PathBuf> },
     #[command(about = "Restore mux sessions and layouts from a JSON snapshot")]
@@ -512,6 +523,30 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
             let bytes = base64::engine::general_purpose::STANDARD.decode(capture.bytes_base64)?;
             std::io::stdout().write_all(&bytes)?;
             std::io::stdout().flush()?;
+        }
+        MuxCommand::Env {
+            session,
+            set,
+            unset,
+            json,
+        } => {
+            let Response::Environment(env) = client
+                .request(Request::SessionEnvironment {
+                    session,
+                    set,
+                    unset,
+                })
+                .await?
+            else {
+                bail!("unexpected mux response");
+            };
+            if json {
+                println!("{}", serde_json::to_string_pretty(&env)?);
+            } else {
+                for entry in env {
+                    println!("{entry}");
+                }
+            }
         }
         MuxCommand::Snapshot { output } => {
             let Response::Snapshot(snapshot) = client.request(Request::Snapshot).await? else {
