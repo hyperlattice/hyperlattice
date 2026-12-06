@@ -225,6 +225,7 @@ pub struct McpServerStatus {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum McpState {
     Connected,
+    Unverified,
     Disconnected,
     NeedsAuth,
     Error(String),

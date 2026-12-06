@@ -177,6 +177,15 @@ fn left_items(model: &Model, layout: &Layout, theme: &Theme, area: Rect, limit: 
             GAP,
         );
     }
+    if let Some(note) = model.session_note(session.id) {
+        add(
+            note.to_owned(),
+            Role::TextMuted,
+            false,
+            Some("session.note"),
+            GAP,
+        );
+    }
     items
 }
 
