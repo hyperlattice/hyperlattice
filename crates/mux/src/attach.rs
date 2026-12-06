@@ -168,20 +168,10 @@ async fn handle_prefix(
         KeyCode::Char('n') | KeyCode::Right => focus(client, session, "next").await?,
         KeyCode::Char('p') | KeyCode::Left => focus(client, session, "prev").await?,
         KeyCode::Char('N') => {
-            client
-                .request(Request::CycleWindow {
-                    session: Some(session.to_owned()),
-                    reverse: false,
-                })
-                .await?;
+            client.cycle_window(Some(session.to_owned()), false).await?;
         }
         KeyCode::Char('P') => {
-            client
-                .request(Request::CycleWindow {
-                    session: Some(session.to_owned()),
-                    reverse: true,
-                })
-                .await?;
+            client.cycle_window(Some(session.to_owned()), true).await?;
         }
         KeyCode::Char('z') => {
             client

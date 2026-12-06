@@ -209,18 +209,12 @@ async fn cycle_window_moves_forward_backward_and_wraps() {
     };
     assert_eq!(active_index(&client).await, Some(1));
     client
-        .request(Request::CycleWindow {
-            session: Some(session.clone()),
-            reverse: false,
-        })
+        .cycle_window(Some(session.clone()), false)
         .await
         .unwrap();
     assert_eq!(active_index(&client).await, Some(0));
     client
-        .request(Request::CycleWindow {
-            session: Some(session.clone()),
-            reverse: true,
-        })
+        .cycle_window(Some(session.clone()), true)
         .await
         .unwrap();
     assert_eq!(active_index(&client).await, Some(1));

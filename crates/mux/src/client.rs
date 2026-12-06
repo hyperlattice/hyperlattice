@@ -117,6 +117,50 @@ impl MuxClient {
             .map_err(|error| eyre!(error))
     }
 
+    pub async fn cycle_window(&self, session: Option<String>, reverse: bool) -> Result<()> {
+        let target = match session {
+            Some(target) => target,
+            None => {
+                let Response::Sessions(mut sessions) = self.request(Request::ListSessions).await?
+                else {
+                    bail!("unexpected mux response");
+                };
+                if sessions.len() != 1 {
+                    bail!("no session selected");
+                }
+                sessions.remove(0).id.as_str().to_owned()
+            }
+        };
+        let Response::Session(inspection) = self
+            .request(Request::InspectSession {
+                target: target.clone(),
+            })
+            .await?
+        else {
+            bail!("unexpected mux response");
+        };
+        if inspection.windows.is_empty() {
+            bail!("session has no windows");
+        }
+        let count = inspection.windows.len();
+        let active = inspection
+            .windows
+            .iter()
+            .position(|window| window.active)
+            .unwrap_or(0);
+        let next = if reverse {
+            (active + count - 1) % count
+        } else {
+            (active + 1) % count
+        };
+        self.request(Request::Focus {
+            session: Some(inspection.session.id.to_string()),
+            target: (next + 1).to_string(),
+        })
+        .await?;
+        Ok(())
+    }
+
     pub async fn input(&self, pane: &PaneId, bytes: &[u8]) -> Result<()> {
         let frame = Frame {
             kind: wire::FRAME_INPUT,

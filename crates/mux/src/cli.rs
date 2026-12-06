@@ -555,9 +555,7 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
             client.request(Request::Focus { session, target }).await?;
         }
         MuxCommand::CycleWindow { session, reverse } => {
-            client
-                .request(Request::CycleWindow { session, reverse })
-                .await?;
+            client.cycle_window(session, reverse).await?;
         }
         MuxCommand::Zoom {
             pane,

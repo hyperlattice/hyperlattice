@@ -564,10 +564,6 @@ async fn handle_request(
             focus(&state, session, &target)?;
             Ok(Response::Done)
         }
-        Request::CycleWindow { session, reverse } => {
-            cycle_window(&state, session, reverse)?;
-            Ok(Response::Done)
-        }
         Request::Zoom { session, pane, on } => {
             zoom(&state, session, pane, on)?;
             Ok(Response::Done)
@@ -1425,30 +1421,6 @@ fn resize_split(
     };
     drop(inner);
     resize_window_panes(state, &pane.session, &window_id);
-    Ok(())
-}
-
-fn cycle_window(
-    state: &Arc<ServerState>,
-    session_target: Option<String>,
-    reverse: bool,
-) -> Result<()> {
-    let session_id = resolve_session(state, session_target.as_deref())?;
-    let mut inner = state.inner.write().unwrap();
-    let session = inner
-        .sessions
-        .get_mut(&session_id)
-        .ok_or_else(|| eyre!("session not found"))?;
-    if session.windows.is_empty() {
-        bail!("session has no windows");
-    }
-    let count = session.windows.len();
-    session.active_window = if reverse {
-        (session.active_window + count - 1) % count
-    } else {
-        (session.active_window + 1) % count
-    };
-    session.revision += 1;
     Ok(())
 }
 
