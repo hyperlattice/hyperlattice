@@ -12,6 +12,7 @@ use ratatui::crossterm::event::{
 };
 use ratatui::layout::{Margin, Rect};
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Filter {
@@ -70,6 +71,8 @@ pub struct State {
     show_timestamps: bool,
     folded_turns: HashSet<usize>,
     labels: HashMap<(SessionId, usize), String>,
+    revision: u64,
+    nodes_cache: std::cell::RefCell<Option<NodesCache>>,
 }
 
 #[derive(Clone, Debug)]
@@ -92,6 +95,20 @@ pub fn captures_input(state: &State) -> bool {
     state.open
 }
 
+#[derive(Clone, Debug, PartialEq)]
+struct NodesKey {
+    session: Option<SessionId>,
+    transcript: Option<(u64, u64)>,
+    session_order: u64,
+    tree: u64,
+}
+
+#[derive(Clone, Debug)]
+struct NodesCache {
+    key: NodesKey,
+    nodes: Rc<Vec<Node>>,
+}
+
 #[derive(Clone, Debug)]
 enum NodeKind {
     User,
@@ -108,59 +125,58 @@ struct Node {
     turn: usize,
     kind: NodeKind,
     preview: String,
-    copy_text: String,
     folded: bool,
 }
 
-fn nodes(state: &State, model: &Model) -> Vec<Node> {
+fn nodes(state: &State, model: &Model) -> Rc<Vec<Node>> {
+    let session_id = model.active;
+    let transcript_key = session_id
+        .and_then(|session| model.transcripts.get(&session))
+        .map(crate::transcript::Transcript::cache_key);
+    let key = NodesKey {
+        session: session_id,
+        transcript: transcript_key,
+        session_order: model.session_order_revision(),
+        tree: state.revision,
+    };
+    if let Some(cache) = state.nodes_cache.borrow().as_ref()
+        && cache.key == key
+    {
+        return Rc::clone(&cache.nodes);
+    }
     let Some(session) = model.active_session() else {
-        return Vec::new();
+        let nodes = Rc::new(Vec::new());
+        *state.nodes_cache.borrow_mut() = Some(NodesCache {
+            key,
+            nodes: Rc::clone(&nodes),
+        });
+        return nodes;
     };
     let mut out = Vec::new();
     let mut current_turn: usize = 0;
     let mut has_turn = false;
     if let Some(transcript) = model.transcripts.get(&session.id) {
         for (idx, item) in transcript.items.iter().enumerate() {
-            let (kind, preview, copy_text, is_tool, is_user) = match item {
+            let (kind, preview, is_tool, is_user) = match item {
                 Item::User(text) => {
                     if has_turn {
                         current_turn += 1;
                     } else {
                         has_turn = true;
                     }
-                    (
-                        NodeKind::User,
-                        first_line(text, 56),
-                        text.clone(),
-                        false,
-                        true,
-                    )
+                    (NodeKind::User, first_line(text, 56), false, true)
                 }
-                Item::Assistant(text) => (
-                    NodeKind::Assistant,
-                    first_line(text, 56),
-                    text.clone(),
-                    false,
-                    false,
-                ),
-                Item::Tool(call) => (
-                    NodeKind::Tool,
-                    format!("tool: {}", call.title),
-                    call.title.clone(),
-                    true,
-                    false,
-                ),
+                Item::Assistant(text) => (NodeKind::Assistant, first_line(text, 56), false, false),
+                Item::Tool(call) => (NodeKind::Tool, format!("tool: {}", call.title), true, false),
                 Item::Thought(text) => (
                     NodeKind::Thought,
                     format!("thinking: {}", first_line(text, 48)),
-                    text.clone(),
                     true,
                     false,
                 ),
                 Item::Compacted { summary, .. } => (
                     NodeKind::Compacted,
                     format!("compacted: {}", first_line(summary, 46)),
-                    summary.clone(),
                     false,
                     false,
                 ),
@@ -184,7 +200,6 @@ fn nodes(state: &State, model: &Model) -> Vec<Node> {
                 turn: current_turn,
                 kind,
                 preview,
-                copy_text,
                 folded: is_user && state.folded_turns.contains(&current_turn),
             });
         }
@@ -212,12 +227,34 @@ fn nodes(state: &State, model: &Model) -> Vec<Node> {
                     session: candidate.id,
                 },
                 preview: format!("{relation}: {}", candidate.title),
-                copy_text: candidate.title.clone(),
                 folded: false,
             });
         }
     }
-    out
+    let nodes = Rc::new(out);
+    *state.nodes_cache.borrow_mut() = Some(NodesCache {
+        key,
+        nodes: Rc::clone(&nodes),
+    });
+    nodes
+}
+
+fn copy_text(node: &Node, model: &Model) -> Option<String> {
+    if let NodeKind::BranchSession { session } = node.kind {
+        return model.session(session).map(|meta| meta.title.clone());
+    }
+    let session = model.active_session()?;
+    let item = model
+        .transcripts
+        .get(&session.id)?
+        .items
+        .get(node.item_index)?;
+    match item {
+        Item::User(text) | Item::Assistant(text) | Item::Thought(text) => Some(text.clone()),
+        Item::Tool(call) => Some(call.title.clone()),
+        Item::Compacted { summary, .. } => Some(summary.clone()),
+        _ => None,
+    }
 }
 
 fn first_line(text: &str, max: usize) -> String {
@@ -236,6 +273,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             state.open = false;
             state.cursor = 0;
             state.folded_turns.clear();
+            state.revision += 1;
             Vec::new()
         }
         Msg::Command(command) if command.id == "session.tree" => {
@@ -253,10 +291,12 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 let trimmed = value.trim();
                 if trimmed.is_empty() {
                     state.labels.remove(&(session, item_index));
+                    state.revision += 1;
                 } else {
                     state
                         .labels
                         .insert((session, item_index), trimmed.to_owned());
+                    state.revision += 1;
                 }
             }
             Vec::new()
@@ -318,6 +358,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     if let Some(node) = list.get(state.cursor) {
                         if matches!(node.kind, NodeKind::User) {
                             state.folded_turns.insert(node.turn);
+                            state.revision += 1;
                         } else if let Some(parent_idx) = list[..state.cursor]
                             .iter()
                             .rposition(|n| matches!(n.kind, NodeKind::User) && n.turn == node.turn)
@@ -329,6 +370,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 KeyCode::Right => {
                     if let Some(node) = list.get(state.cursor) {
                         if state.folded_turns.remove(&node.turn) {
+                            state.revision += 1;
                         } else if let Some(next_idx) = list[state.cursor + 1..]
                             .iter()
                             .position(|n| matches!(n.kind, NodeKind::User))
@@ -339,26 +381,33 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 }
                 KeyCode::Char('d') if key.modifiers == KeyModifiers::CONTROL => {
                     state.filter = Filter::Default;
+                    state.revision += 1;
                 }
                 KeyCode::Char('t') if key.modifiers == KeyModifiers::CONTROL => {
                     state.filter = state.filter.toggle(Filter::NoTools);
+                    state.revision += 1;
                 }
                 KeyCode::Char('u') if key.modifiers == KeyModifiers::CONTROL => {
                     state.filter = state.filter.toggle(Filter::UserOnly);
+                    state.revision += 1;
                 }
                 KeyCode::Char('l') if key.modifiers == KeyModifiers::CONTROL => {
                     state.filter = state.filter.toggle(Filter::LabeledOnly);
+                    state.revision += 1;
                 }
                 KeyCode::Char('a') if key.modifiers == KeyModifiers::CONTROL => {
                     state.filter = state.filter.toggle(Filter::All);
+                    state.revision += 1;
                 }
                 KeyCode::Char('o') if key.modifiers == KeyModifiers::CONTROL => {
                     state.filter = state.filter.cycle(true);
+                    state.revision += 1;
                 }
                 KeyCode::Char('o')
                     if key.modifiers == (KeyModifiers::CONTROL | KeyModifiers::SHIFT) =>
                 {
                     state.filter = state.filter.cycle(false);
+                    state.revision += 1;
                 }
                 KeyCode::Char('T') | KeyCode::Char('t')
                     if key.code == KeyCode::Char('T') || key.modifiers == KeyModifiers::SHIFT =>
@@ -388,9 +437,12 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     }
                 }
                 KeyCode::Char('x') if key.modifiers == KeyModifiers::CONTROL => {
-                    if let Some(node) = list.get(state.cursor) {
+                    if let Some(text) = list
+                        .get(state.cursor)
+                        .and_then(|node| copy_text(node, cx.model))
+                    {
                         return vec![
-                            Action::Effect(Effect::CopyText(node.copy_text.clone())),
+                            Action::Effect(Effect::CopyText(text)),
                             Action::Notify(Notice {
                                 level: NoticeLevel::Success,
                                 text: "Copied selected tree entry.".into(),
@@ -418,12 +470,15 @@ fn activate(node: Node, cx: &UpdateCx) -> Vec<Action> {
             let Some(session) = cx.model.active else {
                 return Vec::new();
             };
+            let Some(text) = copy_text(&node, cx.model) else {
+                return Vec::new();
+            };
             vec![
                 Action::Effect(Effect::Engine(EngineCommand::ForkSession {
                     session,
                     at_turn: Some(node.turn),
                 })),
-                Action::Composer(composer::Msg::SetText(node.copy_text)),
+                Action::Composer(composer::Msg::SetText(text)),
                 Action::Notify(Notice {
                     level: NoticeLevel::Info,
                     text: format!(
@@ -563,6 +618,64 @@ mod tests {
     use crate::app::Effect;
     use crate::testing::{booted, press, render, type_text};
     use hl_core::EngineCommand;
+
+    #[test]
+    fn session_tree_nodes_cache_follows_transcript_revisions() {
+        let mut state = booted(120, 30);
+        let session = state.model.active.unwrap();
+        let tree = crate::tree::State::default();
+        let first = super::nodes(&tree, &state.model);
+        let cached = super::nodes(&tree, &state.model);
+        assert!(std::rc::Rc::ptr_eq(&first, &cached));
+        state
+            .model
+            .transcripts
+            .entry(session)
+            .or_default()
+            .apply(&hl_core::AgentEvent::UserMessage("another turn".into()));
+        let updated = super::nodes(&tree, &state.model);
+        assert!(!std::rc::Rc::ptr_eq(&first, &updated));
+        assert_eq!(updated.len(), first.len() + 1);
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn bench_session_tree_nodes() {
+        let mut state = booted(120, 30);
+        let session = state.model.active.unwrap();
+        let transcript = state.model.transcripts.entry(session).or_default();
+        for index in 0..200 {
+            transcript.items.push(crate::transcript::Item::User(format!(
+                "user turn {index} {}",
+                "large transcript text ".repeat(400)
+            )));
+            transcript
+                .items
+                .push(crate::transcript::Item::Assistant(format!(
+                    "assistant turn {index} {}",
+                    "large transcript text ".repeat(400)
+                )));
+        }
+        let tree = crate::tree::State::default();
+        let iterations = 100;
+        let mut count = 0;
+        let start = std::time::Instant::now();
+        for _ in 0..iterations {
+            tree.nodes_cache.borrow_mut().take();
+            count += super::nodes(&tree, &state.model).len();
+        }
+        let cold_elapsed = start.elapsed();
+        let start = std::time::Instant::now();
+        for _ in 0..iterations {
+            count += super::nodes(&tree, &state.model).len();
+        }
+        let cached_elapsed = start.elapsed();
+        println!(
+            "tree-nodes cold: {:.2} builds/s; cached: {:.2} lookups/s ({iterations} iterations, {count} node reads)",
+            iterations as f64 / cold_elapsed.as_secs_f64(),
+            iterations as f64 / cached_elapsed.as_secs_f64()
+        );
+    }
 
     #[test]
     fn session_tree_filters_labels_copies_and_branches_from_turns() {

@@ -27,11 +27,11 @@ const SCROLLBACK_BUDGET: usize = 16_384;
 pub struct PaneId(u64);
 
 impl PaneId {
-    fn number(self) -> u64 {
+    pub(crate) fn number(self) -> u64 {
         self.0
     }
 
-    fn from_number(number: u64) -> Self {
+    pub(crate) fn from_number(number: u64) -> Self {
         Self(number)
     }
 }
@@ -207,7 +207,7 @@ pub enum Msg {
         bytes: Vec<u8>,
         len: usize,
     },
-    Exited(PaneId),
+    Exited(PaneId, Option<u32>),
     Drained(PaneId),
     Bind {
         pane: PaneId,
@@ -264,6 +264,10 @@ pub fn commands() -> Vec<CommandSpec> {
         ("terminal.selectPane", "Terminal: select a pane by number"),
         ("terminal.close", "Terminal: close the focused terminal"),
         ("terminal.copy", "Terminal: copy visible terminal text"),
+        (
+            "terminal.copyAll",
+            "Terminal: copy scrollback and visible terminal text",
+        ),
         ("terminal.clear", "Terminal: clear the focused terminal"),
         ("terminal.search", "Terminal: search scrollback"),
         ("terminal.stopTask", "Terminal: stop a background terminal"),
@@ -827,6 +831,67 @@ fn close_pane_at(
     }
 }
 
+fn copyable_text(
+    parser: &mut vt100::Parser<Replies>,
+    width: u16,
+    include_scrollback: bool,
+) -> String {
+    let screen = parser.screen_mut();
+    let original = screen.scrollback();
+    if include_scrollback {
+        screen.set_scrollback(0);
+    }
+    let mut text = String::new();
+    {
+        let screen = &*screen;
+        if include_scrollback {
+            for row in 0..screen.scrollback_rows() {
+                screen.write_scrollback_row_contents(&mut text, row, 0, width);
+                if !screen.scrollback_row_wrapped(row) {
+                    text.push('\n');
+                }
+            }
+        }
+        for row in 0..screen.size().0 {
+            screen.write_row_contents(&mut text, row, 0, width);
+            if !screen.row_wrapped(row) {
+                text.push('\n');
+            }
+        }
+    }
+    screen.set_scrollback(original);
+    let trimmed = text.trim_end().len();
+    text.truncate(trimmed);
+    text
+}
+
+fn copy_terminal_text(state: &mut State, layout: &Layout, include_scrollback: bool) -> String {
+    if !state.open {
+        return String::new();
+    }
+    let active = state
+        .tabs
+        .get(state.tab)
+        .and_then(|tab| tab.panes.get(tab.active))
+        .map(|pane| pane.id);
+    let width = active
+        .and_then(|active| {
+            panes(state, layout)
+                .into_iter()
+                .find(|pane| pane.id == active)
+                .map(|pane| pane.area.width)
+        })
+        .filter(|width| *width > 0);
+    let Some(width) = width else {
+        return String::new();
+    };
+    state
+        .active()
+        .and_then(|pane| pane.parser.as_mut())
+        .map(|parser| copyable_text(parser, width, include_scrollback))
+        .unwrap_or_default()
+}
+
 fn command(state: &mut State, command: &Command, cx: &UpdateCx) -> Vec<Action> {
     let mut actions = Vec::new();
     match command.id.as_str() {
@@ -987,7 +1052,7 @@ fn command(state: &mut State, command: &Command, cx: &UpdateCx) -> Vec<Action> {
                     text: if sent == 0 {
                         "Open worker terminals first (e.g. /spawn) before broadcasting.".into()
                     } else {
-                        format!("Broadcasted `{cmd}` to {sent} pane(s).")
+                        format!("Broadcasting `{cmd}` to {sent} pane(s).")
                     },
                 }));
                 return actions;
@@ -1298,47 +1363,17 @@ fn command(state: &mut State, command: &Command, cx: &UpdateCx) -> Vec<Action> {
                 },
             })];
         }
-        "terminal.copy" => {
-            let active = state
-                .tabs
-                .get(state.tab)
-                .and_then(|tab| tab.panes.get(tab.active))
-                .map(|pane| pane.id);
-            let area = active.and_then(|active| {
-                panes(state, cx.layout)
-                    .into_iter()
-                    .find(|pane| pane.id == active)
-                    .map(|pane| pane.area)
-            });
-            let text = if state.open {
-                area.and_then(|area| {
-                    state
-                        .active()
-                        .and_then(|pane| pane.parser.as_ref())
-                        .map(|parser| {
-                            let rows = parser
-                                .screen()
-                                .rows(0, area.width)
-                                .take(usize::from(area.height))
-                                .collect::<Vec<_>>();
-                            let mut text = String::new();
-                            for (index, row) in rows.iter().enumerate() {
-                                if index > 0 && !parser.screen().row_wrapped((index - 1) as u16) {
-                                    text.push('\n');
-                                }
-                                text.push_str(row);
-                            }
-                            text.trim_end().to_owned()
-                        })
-                })
-                .unwrap_or_default()
-            } else {
-                String::new()
-            };
+        "terminal.copy" | "terminal.copyAll" => {
+            let all = command.id == "terminal.copyAll";
+            let text = copy_terminal_text(state, cx.layout, all);
             if text.trim().is_empty() {
                 actions.push(Action::Notify(Notice {
                     level: NoticeLevel::Info,
-                    text: "The focused terminal has no visible text to copy.".into(),
+                    text: if all {
+                        "The focused terminal has no text to copy.".into()
+                    } else {
+                        "The focused terminal has no visible text to copy.".into()
+                    },
                 }));
             } else {
                 actions.push(Action::Effect(Effect::CopyText(text)));
@@ -1355,19 +1390,25 @@ fn command(state: &mut State, command: &Command, cx: &UpdateCx) -> Vec<Action> {
             if let Some(parser) = state.active().and_then(|pane| pane.parser.as_mut()) {
                 let (rows, cols) = parser.screen().size();
                 let (cursor_row, cursor_col) = parser.screen().cursor_position();
-                let application_cursor = parser.screen().application_cursor();
-                let bracketed_paste = parser.screen().bracketed_paste();
+                let input_modes = parser.screen().input_mode_formatted();
+                let autowrap = parser.screen().autowrap();
+                let insert_mode = parser.screen().insert_mode();
+                let newline_mode = parser.screen().newline_mode();
                 let mut cleared = vt100::Parser::new_with_callbacks(
                     rows,
                     cols,
                     scrollback_for_panes(pane_count),
                     Replies::default(),
                 );
-                if application_cursor {
-                    cleared.process(b"\x1b[?1h");
+                cleared.process(&input_modes);
+                if !autowrap {
+                    cleared.process(b"\x1b[?7l");
                 }
-                if bracketed_paste {
-                    cleared.process(b"\x1b[?2004h");
+                if insert_mode {
+                    cleared.process(b"\x1b[4h");
+                }
+                if newline_mode {
+                    cleared.process(b"\x1b[20h");
                 }
                 cleared.process(format!("\x1b[{};{}H", cursor_row + 1, cursor_col + 1).as_bytes());
                 *parser = cleared;
@@ -1563,9 +1604,33 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 return actions;
             }
         }
-        Msg::Exited(pane) => {
+        Msg::Exited(pane, status) => {
+            let visible = state.open
+                && state
+                    .tabs
+                    .get(state.tab)
+                    .and_then(|tab| tab.panes.get(tab.active))
+                    .is_some_and(|active| active.id == pane);
             if let Some(pane) = state.by_id(pane) {
                 pane.ended = true;
+                if !visible {
+                    let label = pane
+                        .label
+                        .clone()
+                        .unwrap_or_else(|| format!("Shell {}", pane.id.number()));
+                    let detail = status.map_or_else(
+                        || "exited".into(),
+                        |code| format!("exited with status {code}"),
+                    );
+                    return vec![Action::Notify(Notice {
+                        level: if status == Some(0) {
+                            NoticeLevel::Success
+                        } else {
+                            NoticeLevel::Warning
+                        },
+                        text: format!("{label} {detail}."),
+                    })];
+                }
             }
         }
         Msg::Drained(_) => {}
@@ -2253,13 +2318,28 @@ mod tests {
             .parser
             .as_ref()
             .map(|parser| (parser.screen().size(), parser.screen().contents()));
-        update(&mut state, Action::Terminal(Msg::Exited(pane)));
+        update(&mut state, Action::Terminal(Msg::Exited(pane, Some(0))));
         update(&mut state, Action::Resize(60, 30));
         let after = state.terminal.tabs[state.terminal.tab].panes[0]
             .parser
             .as_ref()
             .map(|parser| (parser.screen().size(), parser.screen().contents()));
         assert_eq!(before, after);
+    }
+
+    #[test]
+    fn background_shell_exit_reports_its_status() {
+        let mut state = booted(100, 30);
+        let [Effect::Terminal(Operation::Spawn { pane, .. })] = press(&mut state, "ctrl+alt+d")[..]
+        else {
+            panic!("splitting with a shell did not spawn one");
+        };
+        update(
+            &mut state,
+            Action::Command(crate::commands::Command::new("terminal.toggle")),
+        );
+        update(&mut state, Action::Terminal(Msg::Exited(pane, Some(17))));
+        assert!(render(&state).contains("exited with status 17"));
     }
 
     #[test]
@@ -2468,6 +2548,51 @@ mod tests {
     }
 
     #[test]
+    fn copying_all_shell_text_includes_scrollback() {
+        let mut state = booted(100, 30);
+        let [Effect::Terminal(Operation::Spawn { pane, .. })] = press(&mut state, "ctrl+alt+d")[..]
+        else {
+            panic!("splitting with a shell did not spawn one");
+        };
+        let mut output = String::from("oldest-copy-row\r\n");
+        for index in 0..100 {
+            output.push_str(&format!("filler{index}\r\n"));
+        }
+        output.push_str("newest-copy-row\r\n");
+        update(
+            &mut state,
+            Action::Terminal(Msg::Output {
+                pane,
+                len: output.len(),
+                bytes: output.into_bytes(),
+            }),
+        );
+        let effects = update(
+            &mut state,
+            Action::Command(crate::commands::Command::new("terminal.copy")),
+        );
+        let visible = effects.iter().find_map(|effect| match effect {
+            Effect::CopyText(text) => Some(text),
+            _ => None,
+        });
+        assert!(visible.is_some_and(|text| !text.contains("oldest-copy-row")));
+        let effects = update(
+            &mut state,
+            Action::Command(crate::commands::Command::new("terminal.copyAll")),
+        );
+        let all = effects.iter().find_map(|effect| match effect {
+            Effect::CopyText(text) => Some(text),
+            _ => None,
+        });
+        assert!(
+            all.is_some_and(
+                |text| text.contains("oldest-copy-row") && text.contains("newest-copy-row")
+            ),
+            "{effects:?}"
+        );
+    }
+
+    #[test]
     fn clearing_a_shell_discards_visible_text_and_scrollback() {
         let mut state = booted(100, 30);
         let [Effect::Terminal(Operation::Spawn { pane, .. })] = press(&mut state, "ctrl+alt+d")[..]
@@ -2515,12 +2640,13 @@ mod tests {
         else {
             panic!("splitting with a shell did not spawn one");
         };
+        let modes = b"\x1b[?1h\x1b[?2004h\x1b[?1000h\x1b[?7l\x1b[4h\x1b[20h".to_vec();
         update(
             &mut state,
             Action::Terminal(Msg::Output {
                 pane,
-                len: 14,
-                bytes: b"\x1b[?1h\x1b[?2004h".to_vec(),
+                len: modes.len(),
+                bytes: modes,
             }),
         );
         update(
@@ -2535,6 +2661,13 @@ mod tests {
             .expect("shell parser missing");
         assert!(parser.screen().application_cursor());
         assert!(parser.screen().bracketed_paste());
+        assert_eq!(
+            parser.screen().mouse_protocol_mode(),
+            vt100::MouseProtocolMode::PressRelease
+        );
+        assert!(!parser.screen().autowrap());
+        assert!(parser.screen().insert_mode());
+        assert!(parser.screen().newline_mode());
     }
 
     #[test]

@@ -747,26 +747,50 @@ fn count_search_cache(
     if search_filter_rules_out(filter, needle) {
         return Some(0);
     }
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes).ok()?;
-    let mut position = 0;
+    let mut reader = BufReader::with_capacity(128 * 1024, file);
     let mut matches = 0;
     for _ in 0..events {
-        if position + 4 > bytes.len() {
-            return None;
-        }
-        let text_len = u32::from_le_bytes(bytes[position..position + 4].try_into().ok()?) as usize;
-        position += 4;
-        let end = position.checked_add(text_len)?;
-        if end > bytes.len() {
-            return None;
-        }
-        if memchr::memmem::find(&bytes[position..end], needle).is_some() {
+        let mut len_bytes = [0; 4];
+        reader.read_exact(&mut len_bytes).ok()?;
+        let text_len = u32::from_le_bytes(len_bytes) as usize;
+        if stream_contains(&mut reader, text_len, needle)? {
             matches += 1;
         }
-        position = end;
     }
-    (position == bytes.len()).then_some(matches)
+    let mut trailing = [0];
+    (reader.read(&mut trailing).ok()? == 0).then_some(matches)
+}
+
+fn stream_contains<R: Read>(reader: &mut R, mut remaining: usize, needle: &[u8]) -> Option<bool> {
+    const CHUNK: usize = 64 * 1024;
+    let can_match = needle.len() <= remaining;
+    let overlap = needle.len().saturating_sub(1);
+    let mut tail = if can_match {
+        Vec::with_capacity(overlap.saturating_add(CHUNK))
+    } else {
+        Vec::new()
+    };
+    let mut buffer = vec![0; CHUNK.min(remaining)];
+    let mut found = needle.is_empty();
+    while remaining > 0 {
+        let amount = buffer.len().min(remaining);
+        let read = reader.read(&mut buffer[..amount]).ok()?;
+        if read == 0 {
+            return None;
+        }
+        remaining -= read;
+        if !found && can_match {
+            tail.extend_from_slice(&buffer[..read]);
+            if memchr::memmem::find(&tail, needle).is_some() {
+                found = true;
+                tail.clear();
+            } else {
+                let keep = overlap.min(tail.len());
+                tail.drain(..tail.len() - keep);
+            }
+        }
+    }
+    Some(found)
 }
 
 fn count_and_write_search_cache(
@@ -2541,6 +2565,42 @@ mod tests {
         assert!(events.len() <= MAX_EVENTS);
         assert!(matches!(&events[0], AgentEvent::UserMessage(text) if text == "question 600"));
         assert!(matches!(events.last(), Some(AgentEvent::TurnEnded(_))));
+    }
+
+    #[test]
+    fn streamed_search_cache_matching_crosses_chunk_boundaries() {
+        let mut bytes = vec![b'a'; 64 * 1024 + 137];
+        let needle = b"needle-across-chunks";
+        let start = 64 * 1024 - 5;
+        bytes[start..start + needle.len()].copy_from_slice(needle);
+        let mut cursor = std::io::Cursor::new(&bytes);
+        assert_eq!(
+            stream_contains(&mut cursor, bytes.len(), needle),
+            Some(true)
+        );
+        assert_eq!(cursor.position(), bytes.len() as u64);
+
+        let mut cursor = std::io::Cursor::new(&bytes);
+        assert_eq!(
+            stream_contains(&mut cursor, bytes.len(), b"absent-token"),
+            Some(false)
+        );
+        assert_eq!(cursor.position(), bytes.len() as u64);
+
+        let mut cursor = std::io::Cursor::new(&bytes[..1024]);
+        assert_eq!(stream_contains(&mut cursor, bytes.len(), needle), None);
+    }
+
+    #[test]
+    fn streamed_search_cache_skips_impossible_needles() {
+        let bytes = vec![b'x'; 128];
+        let needle = vec![b'y'; 4096];
+        let mut cursor = std::io::Cursor::new(&bytes);
+        assert_eq!(
+            stream_contains(&mut cursor, bytes.len(), &needle),
+            Some(false)
+        );
+        assert_eq!(cursor.position(), bytes.len() as u64);
     }
 
     #[test]
