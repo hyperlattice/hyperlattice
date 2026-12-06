@@ -931,17 +931,15 @@ async fn run_cli(args: Args) -> Result<()> {
             let stdout = std::io::stdout();
             let mut out = std::io::BufWriter::new(stdout.lock());
             use std::io::Write;
+            let mut counts: std::collections::HashMap<hl_core::ProjectId, (usize, usize)> =
+                std::collections::HashMap::new();
+            for session in &snapshot.sessions {
+                let count = counts.entry(session.project).or_default();
+                count.0 += 1;
+                count.1 += usize::from(session.archived);
+            }
             for project in projects {
-                let sessions = snapshot
-                    .sessions
-                    .iter()
-                    .filter(|session| session.project == project.id)
-                    .count();
-                let archived = snapshot
-                    .sessions
-                    .iter()
-                    .filter(|session| session.project == project.id && session.archived)
-                    .count();
+                let (sessions, archived) = counts.get(&project.id).copied().unwrap_or_default();
                 if json {
                     let row = serde_json::json!({
                         "project": project.id,
