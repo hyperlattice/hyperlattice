@@ -1,6 +1,7 @@
 use crate::client::MuxClient;
 use crate::render::{Snapshot, decode_snapshot};
 use crate::wire::{Request, Response, SpawnRequest};
+use base64::Engine as _;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use crossterm::{cursor, event, execute, terminal};
 use eyre::{Result, bail};
@@ -16,6 +17,7 @@ impl TerminalGuard {
             std::io::stdout(),
             terminal::EnterAlternateScreen,
             terminal::Clear(terminal::ClearType::All),
+            event::EnableBracketedPaste,
             cursor::Hide
         )?;
         Ok(Self)
@@ -27,6 +29,7 @@ impl Drop for TerminalGuard {
         let _ = execute!(
             std::io::stdout(),
             cursor::Show,
+            event::DisableBracketedPaste,
             terminal::LeaveAlternateScreen
         );
         let _ = terminal::disable_raw_mode();
@@ -112,7 +115,14 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
                     }
                     Some(Ok(Event::Paste(text))) => {
                         if let Some(pane) = latest.as_ref().and_then(focused_pane) {
-                            client.input(&pane, text.as_bytes()).await?;
+                            client
+                                .request(Request::PasteInput {
+                                    pane: pane.to_string(),
+                                    session: Some(session.to_owned()),
+                                    data_base64: base64::engine::general_purpose::STANDARD
+                                        .encode(text.as_bytes()),
+                                })
+                                .await?;
                         }
                     }
                     Some(Err(_)) | None => break,
