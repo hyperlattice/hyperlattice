@@ -128,6 +128,8 @@ enum CliCommand {
         project: Option<String>,
         #[arg(long, help = "Search transcript contents")]
         search: Option<String>,
+        #[arg(long, help = "Include transcript snippets in search results")]
+        snippets: bool,
         #[arg(
             long,
             default_value_t = 8,
@@ -360,6 +362,7 @@ async fn run_cli(args: Args) -> Result<()> {
             account,
             project,
             search,
+            snippets,
             jobs,
             since,
             limit,
@@ -485,30 +488,29 @@ async fn run_cli(args: Args) -> Result<()> {
             if search.is_none() && search_arg_empty {
                 bail!("--search cannot be empty");
             }
+            if snippets && search.is_none() {
+                bail!("--snippets requires --search");
+            }
             let mut match_counts = std::collections::HashMap::new();
+            let mut search_hits = std::collections::HashMap::new();
             if let Some(query) = search {
-                if !(1..=32).contains(&jobs) {
-                    bail!("--jobs must be between 1 and 32");
-                }
-                let cache_key = session_search_cache_key(&query, &sessions, args.engine);
-                if let Some(cached) = read_session_search_cache(&paths.data, &cache_key) {
-                    match_counts = cached;
-                } else {
-                    engine.commands.send(EngineCommand::CountHistoryBatch {
-                        sessions: sessions.iter().map(|session| session.id).collect(),
+                if snippets {
+                    engine.commands.send(EngineCommand::SearchHistory {
                         query: query.clone(),
-                        jobs,
+                        limit: 500,
                     })?;
                     loop {
                         match timeout(Duration::from_secs(30), engine.events.recv()).await {
-                            Ok(Some(EngineEvent::HistoryMatchCounts { counts, errors })) => {
-                                if let Some((session, error)) = errors.first() {
-                                    let _ = engine.commands.send(EngineCommand::Shutdown);
-                                    bail!("failed to load history for {session}: {error}");
-                                }
-                                match_counts = counts
+                            Ok(Some(EngineEvent::HistorySearch {
+                                query: finished,
+                                hits,
+                            })) if finished == query => {
+                                let selected: std::collections::HashSet<_> =
+                                    sessions.iter().map(|session| session.id).collect();
+                                search_hits = hits
                                     .into_iter()
-                                    .filter(|(_, matches)| *matches > 0)
+                                    .filter(|hit| selected.contains(&hit.session))
+                                    .map(|hit| (hit.session, hit))
                                     .collect();
                                 break;
                             }
@@ -517,9 +519,42 @@ async fn run_cli(args: Args) -> Result<()> {
                             Err(_) => bail!("searching sessions timed out"),
                         }
                     }
-                    write_session_search_cache(&paths.data, &cache_key, &match_counts);
+                    sessions.retain(|session| search_hits.contains_key(&session.id));
+                } else {
+                    if !(1..=32).contains(&jobs) {
+                        bail!("--jobs must be between 1 and 32");
+                    }
+                    let cache_key = session_search_cache_key(&query, &sessions, args.engine);
+                    if let Some(cached) = read_session_search_cache(&paths.data, &cache_key) {
+                        match_counts = cached;
+                    } else {
+                        engine.commands.send(EngineCommand::CountHistoryBatch {
+                            sessions: sessions.iter().map(|session| session.id).collect(),
+                            query: query.clone(),
+                            jobs,
+                        })?;
+                        loop {
+                            match timeout(Duration::from_secs(30), engine.events.recv()).await {
+                                Ok(Some(EngineEvent::HistoryMatchCounts { counts, errors })) => {
+                                    if let Some((session, error)) = errors.first() {
+                                        let _ = engine.commands.send(EngineCommand::Shutdown);
+                                        bail!("failed to load history for {session}: {error}");
+                                    }
+                                    match_counts = counts
+                                        .into_iter()
+                                        .filter(|(_, matches)| *matches > 0)
+                                        .collect();
+                                    break;
+                                }
+                                Ok(Some(_)) => {}
+                                Ok(None) => bail!("engine stopped while searching sessions"),
+                                Err(_) => bail!("searching sessions timed out"),
+                            }
+                        }
+                        write_session_search_cache(&paths.data, &cache_key, &match_counts);
+                    }
+                    sessions.retain(|session| match_counts.contains_key(&session.id));
                 }
-                sessions.retain(|session| match_counts.contains_key(&session.id));
             }
             if let Some(limit) = limit {
                 sessions.truncate(limit);
@@ -550,17 +585,37 @@ async fn run_cli(args: Args) -> Result<()> {
                         "worktree": session.worktree,
                         "parent": session.parent,
                         "matches": match_counts.get(&session.id),
+                        "title_match": search_hits
+                            .get(&session.id)
+                            .is_some_and(|hit| hit.title_match),
+                        "snippet": search_hits
+                            .get(&session.id)
+                            .and_then(|hit| hit.snippet.clone()),
                     });
                     serde_json::to_writer(&mut out, &row)?;
                     out.write_all(b"\n")?;
                 } else {
-                    writeln!(
-                        out,
-                        "{}\t{}\t{}",
-                        session.id,
-                        account.map_or_else(|| "unknown".into(), |account| account.slug()),
-                        session.title
-                    )?;
+                    if snippets {
+                        writeln!(
+                            out,
+                            "{}\t{}\t{}\t{}",
+                            session.id,
+                            account.map_or_else(|| "unknown".into(), |account| account.slug()),
+                            session.title,
+                            search_hits
+                                .get(&session.id)
+                                .and_then(|hit| hit.snippet.as_deref())
+                                .unwrap_or("")
+                        )?;
+                    } else {
+                        writeln!(
+                            out,
+                            "{}\t{}\t{}",
+                            session.id,
+                            account.map_or_else(|| "unknown".into(), |account| account.slug()),
+                            session.title
+                        )?;
+                    }
                 }
             }
             out.flush()?;
