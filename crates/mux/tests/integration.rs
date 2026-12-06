@@ -341,3 +341,87 @@ async fn workspace_export_import_recreates_layout_and_launch_commands() {
     assert_eq!(root_shell.cwd.as_deref(), Some("/tmp"));
     assert_eq!(root_shell.command, vec!["/bin/sh"]);
 }
+
+#[tokio::test]
+async fn clone_session_recreates_layout_and_launch_metadata() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("source".into()),
+            window_label: Some("main".into()),
+            spawn: SpawnRequest {
+                argv: vec!["/bin/sh".into()],
+                cwd: Some("/tmp".into()),
+                keep_open: false,
+                shell: None,
+                shell_none: true,
+                interactive: false,
+                env: vec!["CLONE_TEST=value".into()],
+                label: Some("root".into()),
+            },
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let source = created.session_id.to_string();
+    client
+        .request(Request::CreatePane {
+            session: Some(source.clone()),
+            window: None,
+            anchor: Some(created.pane_ids[0].to_string()),
+            direction: Some(hl_mux::model::SplitDirection::Right),
+            ratio: 30,
+            new_window: false,
+            focus: true,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap();
+
+    let Response::CreatedSession(cloned) = client
+        .request(Request::CloneSession {
+            target: source.clone(),
+            label: Some("copy".into()),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert_ne!(cloned.session_id.to_string(), source);
+
+    let Response::Session(copy) = client
+        .request(Request::InspectSession {
+            target: cloned.session_id.to_string(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let Response::Session(original) = client
+        .request(Request::InspectSession {
+            target: source.clone(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert_eq!(copy.session.label.as_deref(), Some("copy"));
+    assert_eq!(copy.panes.len(), 2);
+    assert_eq!(
+        layout_shape(copy.windows[0].layout.as_ref().unwrap()),
+        layout_shape(original.windows[0].layout.as_ref().unwrap())
+    );
+    let root = copy
+        .panes
+        .iter()
+        .find(|pane| pane.label.as_deref() == Some("root"))
+        .unwrap();
+    let launch = root.launch.as_ref().unwrap();
+    assert_eq!(launch.cwd.as_deref(), Some("/tmp"));
+    assert_eq!(launch.env, vec!["CLONE_TEST=value"]);
+}

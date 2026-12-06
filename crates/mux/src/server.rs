@@ -157,6 +157,7 @@ pub async fn start_detached(root: &Path) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone)]
 struct Session {
     id: SessionId,
     label: Option<String>,
@@ -167,6 +168,7 @@ struct Session {
     cols: u16,
 }
 
+#[derive(Clone)]
 struct Window {
     id: WindowId,
     label: Option<String>,
@@ -497,6 +499,9 @@ async fn handle_request(
         Request::KillSessions { targets } => {
             kill_sessions(&state, &targets)?;
             Ok(Response::Done)
+        }
+        Request::CloneSession { target, label } => {
+            clone_session(&state, &target, label).map(Response::CreatedSession)
         }
         Request::CreatePane {
             session,
@@ -1053,6 +1058,159 @@ fn inspect_session(state: &Arc<ServerState>, target: &str) -> Result<SessionInsp
         windows,
         panes,
     })
+}
+
+fn spawn_from_launch(launch: &crate::model::PaneLaunch) -> crate::wire::SpawnRequest {
+    crate::wire::SpawnRequest {
+        argv: launch.argv.clone(),
+        cwd: launch.cwd.clone(),
+        keep_open: launch.keep_open,
+        shell: launch.shell.clone(),
+        shell_none: launch.shell_none,
+        interactive: launch.interactive,
+        env: launch.env.clone(),
+        label: launch.label.clone(),
+    }
+}
+
+fn remap_layout(layout: &Layout, panes: &HashMap<PaneId, PaneId>) -> Layout {
+    match layout {
+        Layout::Pane(pane) => Layout::Pane(panes.get(pane).unwrap_or(pane).clone()),
+        Layout::Split {
+            axis,
+            ratio,
+            first,
+            second,
+        } => Layout::Split {
+            axis: *axis,
+            ratio: *ratio,
+            first: Box::new(remap_layout(first, panes)),
+            second: Box::new(remap_layout(second, panes)),
+        },
+    }
+}
+
+fn clone_session(
+    state: &Arc<ServerState>,
+    target: &str,
+    label: Option<String>,
+) -> Result<CreatedSession> {
+    let source_id = resolve_session(state, Some(target))?;
+    let (source, launches) = {
+        let inner = state.inner.read().unwrap();
+        let source = inner
+            .sessions
+            .get(&source_id)
+            .ok_or_else(|| eyre!("session not found"))?
+            .clone();
+        let mut launches = Vec::new();
+        for window in &source.windows {
+            for pane in window.layout.pane_ids() {
+                let handle = inner
+                    .panes
+                    .get(&pane)
+                    .ok_or_else(|| eyre!("pane is missing from the session"))?;
+                launches.push((pane, handle.launch.clone()));
+            }
+        }
+        (source, launches)
+    };
+
+    let new_session_id = SessionId::new();
+    let mut spawned = Vec::new();
+    let mut pane_map = HashMap::new();
+    for (old_pane, launch) in launches {
+        match spawn_process(
+            state,
+            &new_session_id,
+            &spawn_from_launch(&launch),
+            source.rows,
+            source.cols,
+        ) {
+            Ok(handle) => {
+                pane_map.insert(old_pane, handle.id.clone());
+                spawned.push(handle);
+            }
+            Err(error) => {
+                for handle in spawned {
+                    handle.close();
+                }
+                return Err(error);
+            }
+        }
+    }
+
+    let windows: Vec<_> = source
+        .windows
+        .iter()
+        .map(|window| Window {
+            id: WindowId::new(),
+            label: window.label.clone(),
+            layout: remap_layout(&window.layout, &pane_map),
+            focused: pane_map
+                .get(&window.focused)
+                .cloned()
+                .unwrap_or_else(|| window.focused.clone()),
+            zoomed: window
+                .zoomed
+                .as_ref()
+                .and_then(|pane| pane_map.get(pane).cloned()),
+        })
+        .collect();
+    let session = Session {
+        id: new_session_id.clone(),
+        label: label.or_else(|| source.label.clone()),
+        windows,
+        active_window: source.active_window,
+        revision: 1,
+        rows: source.rows,
+        cols: source.cols,
+    };
+    let window_id = session
+        .windows
+        .first()
+        .map(|window| window.id.clone())
+        .ok_or_else(|| eyre!("cannot clone a session without windows"))?;
+    let pane_ids: Vec<_> = spawned.iter().map(|pane| pane.id.clone()).collect();
+    {
+        let mut inner = state.inner.write().unwrap();
+        for pane in spawned {
+            inner.panes.insert(pane.id.clone(), pane);
+        }
+        inner.sessions.insert(new_session_id.clone(), session);
+    }
+    for window in inner_window_ids(state, &new_session_id) {
+        resize_window_panes(state, &new_session_id, &window);
+    }
+    state.event_for(
+        "session_created",
+        Some(&new_session_id),
+        None,
+        None,
+        serde_json::Value::Null,
+    );
+    Ok(CreatedSession {
+        session_id: new_session_id,
+        window_id,
+        pane_ids,
+    })
+}
+
+fn inner_window_ids(state: &Arc<ServerState>, session_id: &SessionId) -> Vec<WindowId> {
+    state
+        .inner
+        .read()
+        .unwrap()
+        .sessions
+        .get(session_id)
+        .map(|session| {
+            session
+                .windows
+                .iter()
+                .map(|window| window.id.clone())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn kill_sessions(state: &Arc<ServerState>, targets: &[String]) -> Result<()> {

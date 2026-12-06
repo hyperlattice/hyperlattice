@@ -78,6 +78,10 @@ pub enum Request {
     KillSessions {
         targets: Vec<String>,
     },
+    CloneSession {
+        target: String,
+        label: Option<String>,
+    },
     CreatePane {
         session: Option<String>,
         window: Option<String>,

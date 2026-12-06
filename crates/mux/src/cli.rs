@@ -95,6 +95,14 @@ pub enum MuxCommand {
         #[arg(long)]
         unwrap: bool,
     },
+    #[command(about = "Clone a multiplexor session, its layout, and its launch commands")]
+    Clone {
+        session: String,
+        #[arg(long)]
+        label: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
     #[command(about = "Kill multiplexor sessions and their programs")]
     Kill { sessions: Vec<String> },
     #[command(about = "Wait for a pane, window, or session to end")]
@@ -593,6 +601,32 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
             let bytes = base64::engine::general_purpose::STANDARD.decode(capture.bytes_base64)?;
             std::io::stdout().write_all(&bytes)?;
             std::io::stdout().flush()?;
+        }
+        MuxCommand::Clone {
+            session,
+            label,
+            json,
+        } => {
+            let Response::CreatedSession(created) = client
+                .request(Request::CloneSession {
+                    target: session,
+                    label,
+                })
+                .await?
+            else {
+                bail!("unexpected mux response");
+            };
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "session_id": created.session_id,
+                        "initial_windows": [{"window_id": created.window_id, "block_ids": created.pane_ids, "revision": 1}],
+                    }))?
+                );
+            } else {
+                println!("{}", created.session_id);
+            }
         }
         MuxCommand::Kill { sessions } => {
             client
