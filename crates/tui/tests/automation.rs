@@ -596,6 +596,59 @@ session = "00000000-0000-0000-0000-000000000000"
 }
 
 #[test]
+fn agent_steps_can_load_and_render_prompt_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("prompt-file.toml");
+    std::fs::create_dir_all(dir.path().join("prompts")).unwrap();
+    std::fs::write(
+        dir.path().join("prompts/review.txt"),
+        "check {{steps.select.stdout_tail}}",
+    )
+    .unwrap();
+    std::fs::write(
+        &spec,
+        r##"
+name = "prompt-file"
+[[step]]
+name = "select"
+command = "printf fail"
+[[step]]
+name = "review"
+prompt_file = "prompts/review.txt"
+"##,
+    )
+    .unwrap();
+    let run = automation(dir.path(), &["run", spec.to_str().unwrap(), "--json"]);
+    assert_eq!(run.status.code(), Some(1));
+    let events = json_lines(&run);
+    let review = events
+        .iter()
+        .find(|event| event["type"] == "step_finished" && event["step"]["name"] == "review")
+        .unwrap();
+    assert_eq!(review["step"]["kind"], "agent");
+    assert_eq!(review["step"]["status"], "failed");
+
+    let conflicting = dir.path().join("conflicting.toml");
+    std::fs::write(
+        &conflicting,
+        r##"
+[[step]]
+name = "bad"
+command = "true"
+prompt_file = "prompts/review.txt"
+"##,
+    )
+    .unwrap();
+    let validate = automation(dir.path(), &["validate", conflicting.to_str().unwrap()]);
+    assert_eq!(validate.status.code(), Some(1));
+    assert!(
+        String::from_utf8(validate.stderr)
+            .unwrap()
+            .contains("more than one of command, prompt, or prompt_file")
+    );
+}
+
+#[test]
 fn run_can_write_the_report_to_a_requested_path() {
     let dir = tempfile::tempdir().unwrap();
     let spec = dir.path().join("report.toml");
@@ -674,4 +727,70 @@ command = "printf manual > manual-output.txt"
             .join("config/automations/manual-output.txt")
             .exists()
     );
+}
+
+#[test]
+fn reports_lists_stored_runs_newest_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("quick.toml");
+    std::fs::write(
+        &spec,
+        r##"
+name = "quick"
+[[step]]
+name = "pass"
+command = "true"
+"##,
+    )
+    .unwrap();
+    let run = automation(dir.path(), &["run", spec.to_str().unwrap()]);
+    assert_eq!(run.status.code(), Some(0));
+    let output = automation(dir.path(), &["reports", "--json", "--limit", "1"]);
+    assert_eq!(output.status.code(), Some(0));
+    let rows: Vec<Value> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["automation"], "quick");
+    assert_eq!(rows[0]["success"], true);
+    assert_eq!(rows[0]["steps"], 1);
+    assert_eq!(rows[0]["failed_steps"], 0);
+    assert!(Path::new(rows[0]["path"].as_str().unwrap()).exists());
+
+    let output = automation(dir.path(), &["reports", "--limit", "0"]);
+    assert_eq!(output.status.code(), Some(1));
+}
+
+#[test]
+fn reports_orders_custom_report_names_by_modification_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let reports = dir.path().join("data/automation-runs");
+    std::fs::create_dir_all(&reports).unwrap();
+    std::fs::write(
+        reports.join("zzz-custom.json"),
+        r#"{"automation":"older-custom","success":true,"duration_ms":1,"steps":[]}"#,
+    )
+    .unwrap();
+
+    let spec = dir.path().join("quick.toml");
+    std::fs::write(
+        &spec,
+        r##"
+name = "quick"
+[[step]]
+name = "pass"
+command = "true"
+"##,
+    )
+    .unwrap();
+    let run = automation(dir.path(), &["run", spec.to_str().unwrap()]);
+    assert_eq!(run.status.code(), Some(0));
+
+    let output = automation(dir.path(), &["reports", "--json", "--limit", "1"]);
+    assert_eq!(output.status.code(), Some(0));
+    let rows = json_lines(&output);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["automation"], "quick");
 }
