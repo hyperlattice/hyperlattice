@@ -239,8 +239,8 @@ pub fn sync(
         .arg(".venv/")
         .arg("--exclude")
         .arg(".hyperlattice/")
-        .arg("--exclude")
-        .arg(".hyperlattice-partial/");
+        .arg("--filter")
+        .arg("-p .hyperlattice-partial/");
     for exclude in excludes {
         if exclude.trim().is_empty() {
             bail!("sync exclude patterns cannot be empty");

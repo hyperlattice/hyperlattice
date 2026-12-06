@@ -829,5 +829,5 @@ fn sync_transfer_controls_are_forwarded_to_rsync() {
     assert!(args.contains("--bwlimit=512"));
     assert!(args.contains("--partial"));
     assert!(args.contains("--partial-dir=.hyperlattice-partial"));
-    assert!(args.contains("--exclude\n.hyperlattice-partial/"));
+    assert!(args.contains("--filter\n-p .hyperlattice-partial/"));
 }
