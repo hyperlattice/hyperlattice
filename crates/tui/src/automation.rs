@@ -448,6 +448,12 @@ impl ActiveRun {
     }
 }
 
+impl ActiveRun {
+    fn update_pid(&self, pid: u32) {
+        let _ = write_private(&self.0, format!("{pid}\n").as_bytes());
+    }
+}
+
 impl Drop for ActiveRun {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
@@ -600,22 +606,67 @@ fn pid_alive(pid: u32) -> bool {
     }
 }
 
+fn stop_process_tree(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        let group = std::process::Command::new("kill")
+            .arg("-TERM")
+            .arg(format!("-{pid}"))
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success());
+        if group {
+            return true;
+        }
+        std::process::Command::new("kill")
+            .arg("-TERM")
+            .arg(pid.to_string())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    }
+    #[cfg(windows)]
+    {
+        return std::process::Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success());
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
+fn stop_active_runs(paths: &Paths) {
+    let active = paths.data.join("automation-active");
+    let Ok(entries) = std::fs::read_dir(active) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let pid = std::fs::read_to_string(entry.path())
+            .ok()
+            .and_then(|text| text.trim().parse::<u32>().ok());
+        if let Some(pid) = pid {
+            let _ = stop_process_tree(pid);
+        }
+    }
+}
+
 fn stop_daemon(paths: &Paths) -> Result<()> {
     let Some(pid) = read_pid(paths) else {
         bail!("automation scheduler is not running");
     };
-    #[cfg(unix)]
-    let stopped = std::process::Command::new("kill")
-        .arg(pid.to_string())
-        .status()
-        .is_ok_and(|status| status.success());
-    #[cfg(windows)]
-    let stopped = std::process::Command::new("taskkill")
-        .args(["/PID", &pid.to_string(), "/T", "/F"])
-        .status()
-        .is_ok_and(|status| status.success());
-    #[cfg(not(any(unix, windows)))]
-    let stopped = false;
+    stop_active_runs(paths);
+    let stopped = stop_process_tree(pid);
     if stopped {
         let _ = std::fs::remove_file(pid_path(paths));
         println!("stopped automation scheduler pid {pid}");
@@ -788,16 +839,24 @@ async fn execute_automation(
         command.arg("--worktree");
     }
     if automation.worktree {
-        command
-            .arg("--branch")
-            .arg(automation_branch_name(automation.branch.as_deref(), started_at));
+        command.arg("--branch").arg(automation_branch_name(
+            automation.branch.as_deref(),
+            started_at,
+        ));
     }
     command
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
+    #[cfg(unix)]
+    command.process_group(0);
     let output = match command.spawn() {
         Ok(mut child) => {
+            if let Some(pid) = child.id()
+                && let Some(active) = &active
+            {
+                active.update_pid(pid);
+            }
             let prompt = automation.prompt.clone();
             if let Some(mut stdin) = child.stdin.take() {
                 tokio::spawn(async move {
@@ -983,5 +1042,4 @@ mod tests {
             vec![("--config-dir", paths.config.clone())]
         );
     }
-
 }
