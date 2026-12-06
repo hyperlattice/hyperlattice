@@ -459,9 +459,17 @@ pub async fn attach(client: Arc<MuxClient>, session: &str, prefix_key: char) -> 
                         if let Some(view) = scrollback.as_mut() {
                             view.cols = cols;
                             view.rows = rows;
+                            let at_bottom = view.offset == 0;
+                            let logical = logical_line_at_display(view, scrollback_top_line(view));
                             let (lines, starts) = reflow_terminal_lines(&view.search_lines, cols);
                             view.lines = lines;
                             view.line_starts = starts;
+                            if at_bottom {
+                                view.offset = 0;
+                            } else {
+                                let display = view.line_starts.get(logical).copied().unwrap_or(0);
+                                set_scrollback_top_line(view, display);
+                            }
                             view.clamp();
                             draw_scrollback(view)?;
                         }
