@@ -456,7 +456,7 @@ fn history(state: &mut State, cx: &UpdateCx, older: bool) {
             return;
         }
     };
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::<String>::new();
     let text = cx
         .active_transcript()
         .into_iter()
@@ -468,7 +468,7 @@ fn history(state: &mut State, cx: &UpdateCx, older: bool) {
                 .rev()
                 .map(|text| Cow::Borrowed(text.as_str())),
         )
-        .filter(|text| seen.insert(text.as_ref()))
+        .filter(|text| !seen.contains(text.as_ref()) && seen.insert(text.as_ref().to_owned()))
         .nth(next)
         .map(Cow::into_owned);
     if let Some(text) = text {
@@ -922,7 +922,7 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 })];
             }
             "composer.searchHistory" => {
-                let mut unique = HashSet::new();
+                let mut unique = HashSet::<String>::new();
                 let seen: Vec<String> = cx
                     .active_transcript()
                     .into_iter()
@@ -940,7 +940,9 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                             .values()
                             .flat_map(|transcript| transcript.user_messages()),
                     )
-                    .filter(|text| unique.insert(text.as_ref()))
+                    .filter(|text| {
+                        !unique.contains(text.as_ref()) && unique.insert(text.as_ref().to_owned())
+                    })
                     .map(Cow::into_owned)
                     .collect();
                 if seen.is_empty() {
