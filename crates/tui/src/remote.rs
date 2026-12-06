@@ -792,7 +792,7 @@ pub fn job_rerun(remote: &Remote, job: &str) -> Result<(i32, String)> {
     let status = shell_quote(&job_relative_path(&new_job, "status"));
     let pid_file = shell_quote(&job_relative_path(&new_job, "pid"));
     let script = format!(
-        "cd {workspace} || exit 1\ntest -f {source} || {{ echo 'remote job has no reusable command' >&2; exit 1; }}\nmkdir -p {job_dir} || exit 1\ncp {source} {runner} || exit 1\ncp {source_command} {command_file} 2>/dev/null || true\nrm -f {log} {status} {pid_file}\nnohup sh {runner} > {log} 2>&1 < /dev/null &\npid=$!\nprintf '%s\\n' \"$pid\" > {pid_file}\n"
+        "cd {workspace} || exit 1\ntest -f {source} || {{ echo 'remote job has no reusable command' >&2; exit 1; }}\nmkdir -p {job_dir} || exit 1\nchmod 700 {job_dir} || exit 1\ncp {source} {runner} || exit 1\ncp {source_command} {command_file} 2>/dev/null || true\nchmod 600 {runner} {command_file} 2>/dev/null || true\nrm -f {log} {status} {pid_file}\nnohup sh {runner} > {log} 2>&1 < /dev/null &\npid=$!\nprintf '%s\\n' \"$pid\" > {pid_file}\n"
     );
     let mut command = ssh_command(remote);
     command.arg(script);
@@ -866,7 +866,7 @@ pub fn run(remote: &Remote, options: RunOptions<'_>, args: &[String]) -> Result<
             "#!/bin/sh\n{shell_command}\ncode=$?\nprintf '%s\\n' \"$code\" > \"$(dirname \"$0\")/status\"\nexit \"$code\"\n"
         );
         let script = format!(
-            "cd {workspace} || exit 1\nmkdir -p {job_dir} || exit 1\nprintf '%s' {runner_content} > {runner} || exit 1\nprintf '%s\\n' {shell_command} > {command_file} || exit 1\nnohup sh {runner} > {log} 2>&1 < /dev/null &\npid=$!\nprintf '%s\\n' \"$pid\" | tee {pid_file}\n",
+            "cd {workspace} || exit 1\nmkdir -p {job_dir} || exit 1\nchmod 700 {job_dir} || exit 1\nprintf '%s' {runner_content} > {runner} || exit 1\nprintf '%s\\n' {shell_command} > {command_file} || exit 1\nchmod 600 {runner} {command_file} || exit 1\nnohup sh {runner} > {log} 2>&1 < /dev/null &\npid=$!\nprintf '%s\\n' \"$pid\" | tee {pid_file}\n",
             workspace = remote_path(&remote.path),
             runner_content = shell_quote(&runner_content),
             shell_command = shell_quote(&shell_command),

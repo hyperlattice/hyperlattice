@@ -1221,6 +1221,8 @@ fn remote_background_jobs_start_report_logs_status_and_stop() {
     let ssh_log = std::fs::read_to_string(&log).unwrap();
     assert!(ssh_log.contains("nohup sh"), "{ssh_log}");
     assert!(ssh_log.contains("run.sh"), "{ssh_log}");
+    assert!(ssh_log.contains("chmod 700"), "{ssh_log}");
+    assert!(ssh_log.contains("chmod 600"), "{ssh_log}");
     assert!(ssh_log.contains("cp "), "{ssh_log}");
     assert!(ssh_log.contains(".hyperlattice/jobs/"), "{ssh_log}");
     assert!(ssh_log.contains("output.log"), "{ssh_log}");
