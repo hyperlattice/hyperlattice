@@ -29,6 +29,12 @@ fn add_list_and_remove_remotes() {
             "2222",
             "--path",
             "work/project",
+            "--jump",
+            "ops@bastion.example.com",
+            "--keepalive",
+            "30",
+            "--control-persist",
+            "60",
         ],
     );
     assert_eq!(add.status.code(), Some(0));
@@ -38,6 +44,9 @@ fn add_list_and_remove_remotes() {
     assert_eq!(row["name"], "builder");
     assert_eq!(row["destination"], "ubuntu@example.com");
     assert_eq!(row["port"], 2222);
+    assert_eq!(row["jump"], "ops@bastion.example.com");
+    assert_eq!(row["keepalive"], 30);
+    assert_eq!(row["control_persist"], 60);
     assert_eq!(
         remote(dir.path(), &["remove", "builder"]).status.code(),
         Some(0)
@@ -321,9 +330,12 @@ fn tunnel_passes_local_and_reverse_forwarding_to_ssh() {
         std::fs::set_permissions(bin.join("ssh"), std::fs::Permissions::from_mode(0o755)).unwrap();
     }
     assert_eq!(
-        remote(dir.path(), &["add", "builder", "example.com"])
-            .status
-            .code(),
+        remote(
+            dir.path(),
+            &["add", "builder", "example.com", "--control-persist", "60"]
+        )
+        .status
+        .code(),
         Some(0)
     );
     let path = std::env::var_os("PATH").unwrap_or_default();
@@ -351,6 +363,13 @@ fn tunnel_passes_local_and_reverse_forwarding_to_ssh() {
     assert_eq!(output.status.code(), Some(0));
     let tunnel_log = std::fs::read_to_string(&log).unwrap();
     assert!(tunnel_log.contains("-N"), "{tunnel_log}");
+    assert!(tunnel_log.contains("ControlMaster=no"), "{tunnel_log}");
+    assert!(!tunnel_log.contains("ControlMaster=auto"), "{tunnel_log}");
+    let host = tunnel_log.find("example.com").unwrap();
+    let local_forward = tunnel_log.find("-L 3000:localhost:3000").unwrap();
+    let reverse_forward = tunnel_log.find("-R 8080:localhost:3000").unwrap();
+    assert!(local_forward < host, "{tunnel_log}");
+    assert!(reverse_forward < host, "{tunnel_log}");
     assert!(
         tunnel_log.contains("-L 3000:localhost:3000"),
         "{tunnel_log}"
@@ -372,9 +391,11 @@ fn bootstrap_checks_the_remote_platform_and_installs_the_executable() {
     let bin = dir.path().join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     let log = dir.path().join("bootstrap-log");
+    let capture = dir.path().join("setup-capture");
     let ssh_script = format!(
-        "#!/bin/sh\necho ssh \"$@\" >> {}\ncase \"$*\" in\n  *\"uname -s && uname -m\"*) uname -s; uname -m ;;\nesac\n",
-        log.display()
+        "#!/bin/sh\necho ssh \"$@\" >> {}\ncase \"$*\" in\n  *\"uname -s && uname -m\"*) uname -s; uname -m ;;\n  *\"hyperlattice-setup\"*) cat > {} ;;\nesac\n",
+        log.display(),
+        capture.display()
     );
     std::fs::write(bin.join("ssh"), ssh_script).unwrap();
     std::fs::write(
@@ -399,6 +420,8 @@ fn bootstrap_checks_the_remote_platform_and_installs_the_executable() {
         .code(),
         Some(0)
     );
+    let setup = dir.path().join("setup.sh");
+    std::fs::write(&setup, "echo setup-complete\n").unwrap();
     let path = std::env::var_os("PATH").unwrap_or_default();
     let output = Command::new(env!("CARGO_BIN_EXE_hyperlattice"))
         .current_dir(dir.path())
@@ -410,7 +433,8 @@ fn bootstrap_checks_the_remote_platform_and_installs_the_executable() {
         .arg(dir.path().join("config"))
         .arg("--data-dir")
         .arg(dir.path().join("data"))
-        .args(["remote", "bootstrap", "builder"])
+        .args(["remote", "bootstrap", "builder", "--script"])
+        .arg(&setup)
         .output()
         .unwrap();
     assert_eq!(
@@ -430,6 +454,13 @@ fn bootstrap_checks_the_remote_platform_and_installs_the_executable() {
     assert!(
         log.contains("chmod 755 $HOME/'.local/bin'/hyperlattice"),
         "{log}"
+    );
+    assert!(log.contains("hyperlattice-setup"), "{log}");
+    assert!(log.contains("cd \"${root}\""), "{log}");
+    assert!(log.contains("chmod 700"), "{log}");
+    assert_eq!(
+        std::fs::read_to_string(capture).unwrap(),
+        "echo setup-complete\n"
     );
 }
 
@@ -739,6 +770,30 @@ fn run_timeout_kills_a_hung_remote_command() {
             .contains("timed out after 1s")
     );
 
+    let agent_started = std::time::Instant::now();
+    let output = Command::new(env!("CARGO_BIN_EXE_hyperlattice"))
+        .current_dir(dir.path())
+        .env(
+            "PATH",
+            format!("{}:{}", bin.display(), path.to_string_lossy()),
+        )
+        .arg("--config-dir")
+        .arg(dir.path().join("config"))
+        .arg("--data-dir")
+        .arg(dir.path().join("data"))
+        .args([
+            "remote",
+            "agent",
+            "builder",
+            "inspect the workspace",
+            "--timeout",
+            "1",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(124));
+    assert!(agent_started.elapsed() < std::time::Duration::from_secs(4));
+
     let output = remote(
         dir.path(),
         &["run", "builder", "--timeout", "0", "--", "true"],
@@ -752,7 +807,7 @@ fn run_timeout_kills_a_hung_remote_command() {
 }
 
 #[test]
-fn sync_bwlimit_is_forwarded_to_rsync() {
+fn sync_transfer_controls_are_forwarded_to_rsync() {
     let dir = tempfile::tempdir().unwrap();
     assert_eq!(
         remote(
@@ -794,13 +849,74 @@ fn sync_bwlimit_is_forwarded_to_rsync() {
         .env("RSYNC_ARGS", &rsync_args)
         .args(["remote", "sync", "builder", "--local"])
         .arg(&local)
-        .args(["--bwlimit", "512"])
+        .args(["--bwlimit", "512", "--checksum", "--partial", "--stats"])
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let args = std::fs::read_to_string(rsync_args).unwrap();
+    assert!(args.contains("--bwlimit=512"));
+    assert!(args.contains("--partial"));
+    assert!(args.contains("--partial-dir=.hyperlattice-partial"));
+    assert!(args.contains("--filter\n-p .hyperlattice-partial/"));
+}
+
+#[test]
+fn restore_streams_a_local_tarball_into_the_remote_workspace() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let log = dir.path().join("restore-log");
+    let capture = dir.path().join("captured-archive");
+    std::fs::write(
+        bin.join("ssh"),
+        format!(
+            "#!/bin/sh\necho ssh \"$@\" >> {}\ncase \"$*\" in *'tar -xzpf'*) cat > {};; esac\n",
+            log.display(),
+            capture.display()
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(bin.join("ssh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    assert_eq!(
+        remote(
+            dir.path(),
+            &["add", "builder", "example.com", "--path", "cloud/project"]
+        )
+        .status
+        .code(),
+        Some(0)
+    );
+    let input = dir.path().join("workspace.tar.gz");
+    std::fs::write(&input, "archive-bytes").unwrap();
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let output = Command::new(env!("CARGO_BIN_EXE_hyperlattice"))
+        .current_dir(dir.path())
+        .env(
+            "PATH",
+            format!("{}:{}", bin.display(), path.to_string_lossy()),
+        )
+        .arg("--config-dir")
+        .arg(dir.path().join("config"))
+        .arg("--data-dir")
+        .arg(dir.path().join("data"))
+        .args(["remote", "restore", "builder", input.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(std::fs::read_to_string(capture).unwrap(), "archive-bytes");
+    let ssh_log = std::fs::read_to_string(log).unwrap();
+    assert!(ssh_log.contains("mkdir -p 'cloud/project'"), "{ssh_log}");
     assert!(
-        std::fs::read_to_string(rsync_args)
-            .unwrap()
-            .contains("--bwlimit=512")
+        ssh_log.contains("tar -xzpf - -C \"${staging}\""),
+        "{ssh_log}"
+    );
+    assert!(ssh_log.contains("mktemp -d"), "{ssh_log}");
+    assert!(
+        ssh_log.contains("mv -- \"${staging}\" \"${root}\""),
+        "{ssh_log}"
     );
 }

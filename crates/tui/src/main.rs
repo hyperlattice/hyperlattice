@@ -281,6 +281,12 @@ enum RemoteCommand {
         path: String,
         #[arg(long)]
         identity: Option<PathBuf>,
+        #[arg(long, help = "SSH jump host such as user@bastion")]
+        jump: Option<String>,
+        #[arg(long, help = "Send an SSH keepalive every N seconds")]
+        keepalive: Option<u16>,
+        #[arg(long, help = "Reuse SSH connections for this many seconds")]
+        control_persist: Option<u16>,
         #[arg(long)]
         force: bool,
     },
@@ -306,6 +312,15 @@ enum RemoteCommand {
         download: bool,
         #[arg(long, value_name = "KBPS", help = "Cap rsync transfer rate in KiB/s")]
         bwlimit: Option<u64>,
+        #[arg(
+            long,
+            help = "Compare file checksums instead of only size and timestamp"
+        )]
+        checksum: bool,
+        #[arg(long, help = "Keep partially transferred files for resumable syncs")]
+        partial: bool,
+        #[arg(long, help = "Print rsync transfer statistics")]
+        stats: bool,
     },
     #[command(about = "Copy a local file or folder into an SSH workspace")]
     Push {
@@ -330,7 +345,11 @@ enum RemoteCommand {
         remote: Vec<String>,
     },
     #[command(about = "Install this Hyperlattice executable in an SSH workspace")]
-    Bootstrap { name: String },
+    Bootstrap {
+        name: String,
+        #[arg(long, help = "Run a local setup script on the remote after installing")]
+        script: Option<PathBuf>,
+    },
     #[command(about = "Download a compressed snapshot of an SSH workspace")]
     Snapshot {
         name: String,
@@ -340,6 +359,8 @@ enum RemoteCommand {
         #[arg(long, help = "Exclude a tar pattern from the snapshot")]
         exclude: Vec<String>,
     },
+    #[command(about = "Restore a compressed snapshot into an SSH workspace")]
+    Restore { name: String, input: PathBuf },
     #[command(about = "Open an interactive shell in an SSH workspace")]
     Shell { name: String },
     #[command(about = "Check local and remote SSH workspace requirements")]
@@ -491,8 +512,14 @@ async fn run_cli(args: Args) -> Result<()> {
                     port,
                     path,
                     identity,
+                    jump,
+                    keepalive,
+                    control_persist,
                     force,
                 } => {
+                    if control_persist == Some(0) {
+                        bail!("--control-persist must be at least 1 second");
+                    }
                     remote::add(
                         &paths.config,
                         &name,
@@ -502,6 +529,9 @@ async fn run_cli(args: Args) -> Result<()> {
                             port,
                             path,
                             identity,
+                            jump,
+                            keepalive,
+                            control_persist,
                         },
                         force,
                     )?;
@@ -523,6 +553,9 @@ async fn run_cli(args: Args) -> Result<()> {
                                     "port": item.port,
                                     "path": item.path,
                                     "identity": item.identity,
+                                    "jump": item.jump,
+                                    "keepalive": item.keepalive,
+                                    "control_persist": item.control_persist,
                                     "destination": item.destination(),
                                 }),
                             )?;
@@ -553,13 +586,18 @@ async fn run_cli(args: Args) -> Result<()> {
                     dry_run,
                     download,
                     bwlimit,
+                    checksum,
+                    partial,
+                    stats,
                 } => {
                     if bwlimit == Some(0) {
                         bail!("--bwlimit must be at least 1 KiB/s");
                     }
                     let item = remote::get(&paths.config, &name)?;
-                    let code =
-                        remote::sync(&item, &local, delete, &exclude, dry_run, download, bwlimit)?;
+                    let code = remote::sync(
+                        &item, &local, delete, &exclude, dry_run, download, bwlimit, checksum,
+                        partial, stats,
+                    )?;
                     std::process::exit(code);
                 }
                 RemoteCommand::Push {
@@ -589,9 +627,9 @@ async fn run_cli(args: Args) -> Result<()> {
                     let code = remote::tunnel(&item, &local, &reverse)?;
                     std::process::exit(code);
                 }
-                RemoteCommand::Bootstrap { name } => {
+                RemoteCommand::Bootstrap { name, script } => {
                     let remote = remote::get(&paths.config, &name)?;
-                    let code = remote::bootstrap(&remote)?;
+                    let code = remote::bootstrap(&remote, script.as_deref())?;
                     if code == 0 {
                         println!("Bootstrapped Hyperlattice on {name}.");
                     }
@@ -607,6 +645,14 @@ async fn run_cli(args: Args) -> Result<()> {
                     let code = remote::snapshot(&item, &output, force, &exclude)?;
                     if code == 0 {
                         println!("Saved remote snapshot to {}", output.display());
+                    }
+                    std::process::exit(code);
+                }
+                RemoteCommand::Restore { name, input } => {
+                    let item = remote::get(&paths.config, &name)?;
+                    let code = remote::restore(&item, &input)?;
+                    if code == 0 {
+                        println!("Restored remote snapshot from {}", input.display());
                     }
                     std::process::exit(code);
                 }
