@@ -673,7 +673,10 @@ async fn run_cli(args: Args) -> Result<()> {
                                     .unwrap_or_else(|| "hyperlattice-workspace".into()),
                                 bootstrap: bootstrap || spec.bootstrap.unwrap_or(false),
                                 bootstrap_script: script.or(spec.bootstrap_script),
-                                forward_agent: forward_agent || spec.forward_agent.unwrap_or(false),
+                                forward_agent: remote_vm::resolve_forward_agent(
+                                    forward_agent,
+                                    spec.forward_agent,
+                                )?,
                                 packages,
                                 networks,
                                 bridged: bridged || spec.bridged.unwrap_or(false),

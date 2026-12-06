@@ -51,7 +51,8 @@ pub fn load_spec(path: &Path) -> Result<VmSpec> {
         .with_context(|| format!("could not read VM spec {}", path.display()))?;
     let mut spec: VmSpec = toml::from_str(&text)
         .with_context(|| format!("could not parse VM spec {}", path.display()))?;
-    let base = path.parent().unwrap_or_else(|| Path::new("."));
+    let absolute_path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let base = absolute_path.parent().unwrap_or_else(|| Path::new("."));
     for path in [&mut spec.identity, &mut spec.bootstrap_script]
         .into_iter()
         .flatten()
@@ -61,6 +62,16 @@ pub fn load_spec(path: &Path) -> Result<VmSpec> {
         }
     }
     Ok(spec)
+}
+
+pub fn resolve_forward_agent(
+    cli_forward_agent: bool,
+    spec_forward_agent: Option<bool>,
+) -> Result<bool> {
+    if spec_forward_agent == Some(true) && !cli_forward_agent {
+        bail!("VM spec requests SSH agent forwarding; pass --forward-agent to confirm it")
+    }
+    Ok(cli_forward_agent)
 }
 
 #[derive(Clone, Debug)]
@@ -773,6 +784,7 @@ packages = ["git", "ripgrep"]
 networks = ["name=br0"]
 count = 3
 timeout_seconds = 120
+forward_agent = true
 "##,
         )
         .unwrap();
@@ -782,8 +794,30 @@ timeout_seconds = 120
         assert_eq!(spec.bootstrap_script, Some(dir.path().join("setup.sh")));
         assert_eq!(spec.packages, vec!["git", "ripgrep"]);
         assert_eq!(spec.count, Some(3));
+        assert_eq!(spec.forward_agent, Some(true));
         std::fs::write(dir.path().join("bad.toml"), "unknown = true").unwrap();
         assert!(load_spec(&dir.path().join("bad.toml")).is_err());
+    }
+
+    #[test]
+    fn relative_vm_specs_resolve_paths_absolutely() {
+        let name = format!("hyperlattice-test-spec-{}.toml", uuid::Uuid::new_v4());
+        let spec_path = Path::new(&name);
+        std::fs::write(spec_path, "identity = \"keys/builder\"\n").unwrap();
+        let spec = load_spec(spec_path).unwrap();
+        std::fs::remove_file(spec_path).unwrap();
+        let identity = spec.identity.unwrap();
+        assert!(identity.is_absolute());
+        assert!(identity.ends_with(Path::new("keys").join("builder")));
+    }
+
+    #[test]
+    fn spec_agent_forwarding_requires_cli_confirmation() {
+        assert!(!resolve_forward_agent(false, None).unwrap());
+        assert!(resolve_forward_agent(true, None).unwrap());
+        assert!(resolve_forward_agent(true, Some(true)).unwrap());
+        assert!(resolve_forward_agent(false, Some(true)).is_err());
+        assert!(!resolve_forward_agent(false, Some(false)).unwrap());
     }
 
     #[test]
