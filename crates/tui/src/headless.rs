@@ -456,13 +456,11 @@ async fn execute(
             EngineEvent::SessionStatus {
                 session: id,
                 status,
-            } if id == session => {
-                if status == SessionStatus::Failed {
-                    if failed.is_none() {
-                        *failed = Some("agent turn failed".into());
-                    }
-                    break;
+            } if id == session && status == SessionStatus::Failed => {
+                if failed.is_none() {
+                    *failed = Some("agent turn failed".into());
                 }
+                break;
             }
             EngineEvent::Notice(notice) if notice.level == NoticeLevel::Error => {
                 if options.json {
