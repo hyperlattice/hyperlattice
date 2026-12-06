@@ -12,6 +12,7 @@ pub struct SnapshotPane {
     pub cursor_row: u16,
     pub cursor_col: u16,
     pub cursor_visible: bool,
+    pub application_cursor: bool,
     pub rows: Vec<Bytes>,
 }
 
@@ -54,6 +55,11 @@ pub fn encode_snapshot(snapshot: &Snapshot) -> Bytes {
             out.put_u32_le(row.len() as u32);
             out.extend_from_slice(row);
         }
+    }
+    out.extend_from_slice(b"HMXA");
+    out.put_u16_le(snapshot.panes.len() as u16);
+    for pane in &snapshot.panes {
+        out.put_u8(u8::from(pane.application_cursor));
     }
     out.freeze()
 }
@@ -136,8 +142,22 @@ pub fn decode_snapshot(mut bytes: &[u8]) -> Option<Snapshot> {
             cursor_row,
             cursor_col,
             cursor_visible,
+            application_cursor: false,
             rows,
         });
+    }
+    if bytes.remaining() >= 6 && &bytes[..4] == b"HMXA" {
+        bytes.advance(4);
+        let count = usize::from(bytes.get_u16_le());
+        if bytes.remaining() < count {
+            return None;
+        }
+        for pane in panes.iter_mut().take(count) {
+            pane.application_cursor = bytes.get_u8() != 0;
+        }
+        for _ in panes.len()..count {
+            bytes.advance(1);
+        }
     }
     Some(Snapshot {
         revision,
@@ -522,6 +542,7 @@ mod tests {
             cursor_row: 3,
             cursor_col: 4,
             cursor_visible: true,
+            application_cursor: true,
             rows: vec![Bytes::from_static(b"hello")],
         };
         let snapshot = Snapshot {
@@ -536,6 +557,7 @@ mod tests {
         assert_eq!(decoded.revision, 7);
         assert_eq!(decoded.panes.len(), 1);
         assert_eq!(decoded.panes[0].rows[0].as_ref(), b"hello");
+        assert!(decoded.panes[0].application_cursor);
     }
 
     #[test]

@@ -91,8 +91,9 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
                             prefix = true;
                         } else if key.code == KeyCode::Char('\\') && key.modifiers == KeyModifiers::CONTROL {
                             break;
-                        } else if let Some(bytes) = encode_key(key)
-                            && let Some(pane) = latest.as_ref().and_then(focused_pane)
+                        } else if let Some((pane, application_cursor)) =
+                            latest.as_ref().and_then(focused_pane_state)
+                            && let Some(bytes) = encode_key_for_mode(key, application_cursor)
                         {
                             client.input(&pane, &bytes).await?;
                         }
@@ -125,13 +126,17 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
     Ok(())
 }
 
-fn focused_pane(snapshot: &Snapshot) -> Option<crate::model::PaneId> {
+fn focused_pane_state(snapshot: &Snapshot) -> Option<(crate::model::PaneId, bool)> {
     snapshot
         .panes
         .iter()
         .find(|pane| pane.focused)
-        .map(|pane| pane.id.clone())
-        .or_else(|| snapshot.panes.first().map(|pane| pane.id.clone()))
+        .or_else(|| snapshot.panes.first())
+        .map(|pane| (pane.id.clone(), pane.application_cursor))
+}
+
+fn focused_pane(snapshot: &Snapshot) -> Option<crate::model::PaneId> {
+    focused_pane_state(snapshot).map(|(pane, _)| pane)
 }
 
 async fn handle_prefix(
@@ -291,6 +296,10 @@ fn draw_dividers(out: &mut impl std::io::Write, snapshot: &Snapshot) -> std::io:
 }
 
 pub fn encode_key(key: KeyEvent) -> Option<Vec<u8>> {
+    encode_key_for_mode(key, false)
+}
+
+fn encode_key_for_mode(key: KeyEvent, application_cursor: bool) -> Option<Vec<u8>> {
     let modifier = 1
         + u8::from(key.modifiers.contains(KeyModifiers::SHIFT))
         + 2 * u8::from(key.modifiers.contains(KeyModifiers::ALT))
@@ -349,6 +358,8 @@ pub fn encode_key(key: KeyEvent) -> Option<Vec<u8>> {
         KeyCode::Up => {
             if modified {
                 push_csi(&mut out, 1, modifier, b'A');
+            } else if application_cursor {
+                out.extend_from_slice(b"\x1bOA");
             } else {
                 out.extend_from_slice(b"\x1b[A");
             }
@@ -356,6 +367,8 @@ pub fn encode_key(key: KeyEvent) -> Option<Vec<u8>> {
         KeyCode::Down => {
             if modified {
                 push_csi(&mut out, 1, modifier, b'B');
+            } else if application_cursor {
+                out.extend_from_slice(b"\x1bOB");
             } else {
                 out.extend_from_slice(b"\x1b[B");
             }
@@ -363,6 +376,8 @@ pub fn encode_key(key: KeyEvent) -> Option<Vec<u8>> {
         KeyCode::Right => {
             if modified {
                 push_csi(&mut out, 1, modifier, b'C');
+            } else if application_cursor {
+                out.extend_from_slice(b"\x1bOC");
             } else {
                 out.extend_from_slice(b"\x1b[C");
             }
@@ -370,6 +385,8 @@ pub fn encode_key(key: KeyEvent) -> Option<Vec<u8>> {
         KeyCode::Left => {
             if modified {
                 push_csi(&mut out, 1, modifier, b'D');
+            } else if application_cursor {
+                out.extend_from_slice(b"\x1bOD");
             } else {
                 out.extend_from_slice(b"\x1b[D");
             }
@@ -377,6 +394,8 @@ pub fn encode_key(key: KeyEvent) -> Option<Vec<u8>> {
         KeyCode::Home => {
             if modified {
                 push_csi(&mut out, 1, modifier, b'H');
+            } else if application_cursor {
+                out.extend_from_slice(b"\x1bOH");
             } else {
                 out.extend_from_slice(b"\x1b[H");
             }
@@ -384,6 +403,8 @@ pub fn encode_key(key: KeyEvent) -> Option<Vec<u8>> {
         KeyCode::End => {
             if modified {
                 push_csi(&mut out, 1, modifier, b'F');
+            } else if application_cursor {
+                out.extend_from_slice(b"\x1bOF");
             } else {
                 out.extend_from_slice(b"\x1b[F");
             }
@@ -451,6 +472,14 @@ mod tests {
         assert_eq!(
             encode_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT)).unwrap(),
             b"\x1bx"
+        );
+        assert_eq!(
+            encode_key_for_mode(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), true).unwrap(),
+            b"\x1bOA"
+        );
+        assert_eq!(
+            encode_key_for_mode(KeyEvent::new(KeyCode::Up, KeyModifiers::CONTROL), true).unwrap(),
+            b"\x1b[1;5A"
         );
     }
 }
