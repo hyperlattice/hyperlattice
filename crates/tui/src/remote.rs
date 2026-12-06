@@ -20,6 +20,7 @@ pub struct Remote {
     pub port: Option<u16>,
     pub path: String,
     pub identity: Option<PathBuf>,
+    pub jump: Option<String>,
 }
 
 impl Remote {
@@ -123,6 +124,9 @@ fn ssh_command_with_options(remote: &Remote, options: &[&str]) -> Command {
     if let Some(identity) = &remote.identity {
         command.arg("-i").arg(identity);
     }
+    if let Some(jump) = &remote.jump {
+        command.arg("-J").arg(jump);
+    }
     command.arg("-o").arg("BatchMode=yes");
     command.args(options);
     command.arg(remote.destination());
@@ -138,6 +142,10 @@ fn ssh_shell_string(remote: &Remote) -> String {
     if let Some(identity) = &remote.identity {
         parts.push("-i".into());
         parts.push(identity.to_string_lossy().into_owned());
+    }
+    if let Some(jump) = &remote.jump {
+        parts.push("-J".into());
+        parts.push(jump.clone());
     }
     parts
         .into_iter()
@@ -710,6 +718,7 @@ mod tests {
             port: Some(2222),
             path: "~/work/project".into(),
             identity: Some(PathBuf::from("/home/me/.ssh/builder")),
+            jump: Some("bastion.example".into()),
         };
         add(dir.path(), "builder", remote.clone(), false).unwrap();
         assert_eq!(get(dir.path(), "builder").unwrap(), remote);
@@ -718,6 +727,21 @@ mod tests {
         assert!(!valid_name("bad/name"));
         assert!(remove(dir.path(), "builder").unwrap());
         assert!(!remove(dir.path(), "builder").unwrap());
+    }
+
+    #[test]
+    fn ssh_commands_include_jump_hosts() {
+        let remote = Remote {
+            host: "internal.example".into(),
+            user: None,
+            port: None,
+            path: "workspace".into(),
+            identity: None,
+            jump: Some("user@bastion.example".into()),
+        };
+        let shell = ssh_shell_string(&remote);
+        assert!(shell.contains("'-J'"));
+        assert!(shell.contains("'user@bastion.example'"));
     }
 
     #[test]

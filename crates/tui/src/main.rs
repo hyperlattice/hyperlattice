@@ -281,6 +281,8 @@ enum RemoteCommand {
         path: String,
         #[arg(long)]
         identity: Option<PathBuf>,
+        #[arg(long, help = "SSH jump host such as user@bastion")]
+        jump: Option<String>,
         #[arg(long)]
         force: bool,
     },
@@ -491,6 +493,7 @@ async fn run_cli(args: Args) -> Result<()> {
                     port,
                     path,
                     identity,
+                    jump,
                     force,
                 } => {
                     remote::add(
@@ -502,6 +505,7 @@ async fn run_cli(args: Args) -> Result<()> {
                             port,
                             path,
                             identity,
+                            jump,
                         },
                         force,
                     )?;
@@ -523,6 +527,7 @@ async fn run_cli(args: Args) -> Result<()> {
                                     "port": item.port,
                                     "path": item.path,
                                     "identity": item.identity,
+                                    "jump": item.jump,
                                     "destination": item.destination(),
                                 }),
                             )?;

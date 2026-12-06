@@ -29,6 +29,8 @@ fn add_list_and_remove_remotes() {
             "2222",
             "--path",
             "work/project",
+            "--jump",
+            "ops@bastion.example.com",
         ],
     );
     assert_eq!(add.status.code(), Some(0));
@@ -38,6 +40,7 @@ fn add_list_and_remove_remotes() {
     assert_eq!(row["name"], "builder");
     assert_eq!(row["destination"], "ubuntu@example.com");
     assert_eq!(row["port"], 2222);
+    assert_eq!(row["jump"], "ops@bastion.example.com");
     assert_eq!(
         remote(dir.path(), &["remove", "builder"]).status.code(),
         Some(0)
