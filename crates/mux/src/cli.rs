@@ -117,6 +117,12 @@ pub enum MuxCommand {
         all: bool,
         #[arg(long)]
         json: bool,
+        #[arg(
+            long,
+            value_name = "COUNT",
+            help = "Print up to COUNT recent events and exit"
+        )]
+        last: Option<usize>,
     },
     #[command(about = "Focus a pane or window")]
     Focus {
@@ -313,6 +319,23 @@ pub enum ServerCommand {
         json: bool,
     },
     Stop,
+}
+
+fn print_mux_event(event: &crate::model::Event, json: bool) -> Result<()> {
+    if json {
+        println!("{}", serde_json::to_string(event)?);
+    } else {
+        println!(
+            "{}  {}  {}  {}",
+            event.at.format("%H:%M:%S"),
+            event.kind,
+            event.pane.as_ref().map(|id| id.short()).unwrap_or("-"),
+            event.session.as_ref().map(|id| id.short()).unwrap_or("-")
+        );
+    }
+    use std::io::Write as _;
+    let _ = std::io::stdout().flush();
+    Ok(())
 }
 
 pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
@@ -523,25 +546,34 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
             }
             std::process::exit((wait.exit_status.unwrap() % 256 + 256) % 256);
         }
-        MuxCommand::Events { session, all, json } => {
+        MuxCommand::Events {
+            session,
+            all,
+            json,
+            last,
+        } => {
+            if let Some(limit) = last {
+                let Response::Events(events) = client
+                    .request(Request::EventJournal {
+                        session,
+                        all,
+                        limit,
+                    })
+                    .await?
+                else {
+                    bail!("unexpected mux response");
+                };
+                for event in events {
+                    print_mux_event(&event, json)?;
+                }
+                return Ok(());
+            }
             client
                 .request(Request::SubscribeEvents { session, all })
                 .await?;
             let mut events = client.events();
             while let Ok(event) = events.recv().await {
-                if json {
-                    println!("{}", serde_json::to_string(&event)?);
-                } else {
-                    println!(
-                        "{}  {}  {}  {}",
-                        event.at.format("%H:%M:%S"),
-                        event.kind,
-                        event.pane.as_ref().map(|id| id.short()).unwrap_or("-"),
-                        event.session.as_ref().map(|id| id.short()).unwrap_or("-")
-                    );
-                }
-                use std::io::Write as _;
-                let _ = std::io::stdout().flush();
+                print_mux_event(&event, json)?;
             }
         }
         MuxCommand::Focus { target, session } => {

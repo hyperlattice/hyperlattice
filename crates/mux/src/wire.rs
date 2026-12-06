@@ -158,6 +158,11 @@ pub enum Request {
         session: Option<String>,
         all: bool,
     },
+    EventJournal {
+        session: Option<String>,
+        all: bool,
+        limit: usize,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -247,6 +252,7 @@ pub enum Response {
     Attach(AttachAccept),
     Wait(WaitResult),
     EventsSubscribed,
+    Events(Vec<crate::model::Event>),
     Done,
 }
 

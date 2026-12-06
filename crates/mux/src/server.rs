@@ -13,7 +13,7 @@ use base64::Engine as _;
 use eyre::{Context as _, Result, bail, eyre};
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{Read as _, Write as _};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -310,9 +310,12 @@ struct Inner {
     tombstones: HashMap<String, (String, Option<i32>)>,
 }
 
+const EVENT_JOURNAL_CAPACITY: usize = 1024;
+
 pub struct ServerState {
     inner: RwLock<Inner>,
     events: broadcast::Sender<Event>,
+    event_journal: Mutex<VecDeque<Event>>,
     shutdown: Arc<Notify>,
     endpoint: String,
     token: String,
@@ -335,6 +338,7 @@ impl ServerState {
                 tombstones: HashMap::new(),
             }),
             events,
+            event_journal: Mutex::new(VecDeque::new()),
             shutdown: Arc::new(Notify::new()),
             endpoint,
             token,
@@ -356,6 +360,13 @@ impl ServerState {
         event.window = window.cloned();
         event.pane = pane.cloned();
         event.data = data;
+        {
+            let mut journal = self.event_journal.lock().unwrap();
+            if journal.len() == EVENT_JOURNAL_CAPACITY {
+                journal.pop_front();
+            }
+            journal.push_back(event.clone());
+        }
         let _ = self.events.send(event);
     }
 
@@ -604,6 +615,31 @@ async fn handle_request(
         Request::SubscribeEvents { session, all } => {
             subscribe_events(state, session, all, outgoing);
             Ok(Response::EventsSubscribed)
+        }
+        Request::EventJournal {
+            session,
+            all,
+            limit,
+        } => {
+            let session_filter = session
+                .as_deref()
+                .map(|target| resolve_session(&state, Some(target)))
+                .transpose()?;
+            let journal = state.event_journal.lock().unwrap();
+            let mut events: Vec<_> = journal
+                .iter()
+                .rev()
+                .filter(|event| {
+                    (all || !event.kind.starts_with("client_"))
+                        && session_filter
+                            .as_ref()
+                            .is_none_or(|session| event.session.as_ref() == Some(session))
+                })
+                .take(limit)
+                .cloned()
+                .collect();
+            events.reverse();
+            Ok(Response::Events(events))
         }
     }
 }

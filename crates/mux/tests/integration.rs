@@ -205,3 +205,41 @@ async fn wait_reports_command_exit_status() {
     assert_eq!(result.exit_status, Some(23));
     assert!(!result.timed_out);
 }
+
+#[tokio::test]
+async fn event_journal_returns_recent_matching_events() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("journal-target".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let Response::Events(events) = client
+        .request(Request::EventJournal {
+            session: Some(created.session_id.to_string()),
+            all: false,
+            limit: 10,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert!(events.iter().any(|event| {
+        event.kind == "session_created" && event.session == Some(created.session_id.clone())
+    }));
+    assert!(events.iter().any(|event| {
+        event.kind == "pane_created" && event.session == Some(created.session_id.clone())
+    }));
+    assert!(
+        events
+            .iter()
+            .all(|event| event.session.as_ref() == Some(&created.session_id))
+    );
+}
