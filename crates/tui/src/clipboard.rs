@@ -151,27 +151,50 @@ pub fn clear_history(data: &Path, keep: usize) -> Result<usize, String> {
     Ok(removed)
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WatchReport {
+    pub recorded: u64,
+    pub skipped: u64,
+}
+
+pub fn clipboard_text_excluded(text: &str, exclusions: &[String]) -> bool {
+    let text = text.to_lowercase();
+    exclusions
+        .iter()
+        .any(|exclusion| text.contains(&exclusion.to_lowercase()))
+}
+
 pub fn watch_system_text(
     data: &Path,
     interval: std::time::Duration,
     once: bool,
+    exclusions: &[String],
     mut recorded: impl FnMut(&ClipboardEntry),
-) -> Result<u64, String> {
+) -> Result<WatchReport, String> {
     let mut clipboard = arboard::Clipboard::new().map_err(|error| error.to_string())?;
-    let mut count = 0;
+    let mut report = WatchReport::default();
+    let mut last_excluded: Option<String> = None;
     loop {
         match clipboard.get_text() {
             Ok(text) => {
-                if let Some(entry) = record_text(data, &text)? {
-                    count += 1;
-                    recorded(&entry);
+                if clipboard_text_excluded(&text, exclusions) {
+                    if last_excluded.as_deref() != Some(text.as_str()) {
+                        report.skipped += 1;
+                    }
+                    last_excluded = Some(text);
+                } else {
+                    last_excluded = None;
+                    if let Some(entry) = record_text(data, &text)? {
+                        report.recorded += 1;
+                        recorded(&entry);
+                    }
                 }
             }
             Err(arboard::Error::ContentNotAvailable) => {}
             Err(error) => return Err(error.to_string()),
         }
         if once {
-            return Ok(count);
+            return Ok(report);
         }
         std::thread::sleep(interval);
     }
@@ -234,6 +257,15 @@ mod tests {
             entries.last().unwrap().text,
             format!("entry {}", HISTORY_LIMIT + 4)
         );
+    }
+
+    #[test]
+    fn clipboard_exclusions_are_case_insensitive() {
+        let exclusions = vec!["PRIVATE".to_owned(), "token".to_owned()];
+        assert!(clipboard_text_excluded("a private note", &exclusions));
+        assert!(clipboard_text_excluded(" bearer TOKEN value", &exclusions));
+        assert!(!clipboard_text_excluded("ordinary note", &exclusions));
+        assert!(!clipboard_text_excluded("token", &[]));
     }
 
     #[test]

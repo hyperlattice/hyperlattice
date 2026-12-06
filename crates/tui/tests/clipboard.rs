@@ -264,3 +264,25 @@ fn clipboard_watch_validates_its_interval_before_touching_the_system_clipboard()
         );
     }
 }
+
+#[test]
+fn clipboard_watch_validates_exclusion_files_before_touching_the_system_clipboard() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("missing-exclusions.txt");
+    let output = clipboard(
+        dir.path(),
+        &[
+            "watch",
+            "--once",
+            "--exclude-file",
+            missing.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        String::from_utf8(output.stderr)
+            .unwrap()
+            .contains("could not read")
+    );
+}

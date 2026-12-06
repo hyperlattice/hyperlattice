@@ -322,6 +322,10 @@ enum ClipboardCommand {
         interval_ms: u64,
         #[arg(long, help = "Record the current text once and exit")]
         once: bool,
+        #[arg(long, help = "Do not record clipboard text containing this text")]
+        exclude: Vec<String>,
+        #[arg(long, help = "Read newline-delimited exclusion text from a file")]
+        exclude_file: Option<PathBuf>,
     },
 }
 
@@ -2168,17 +2172,39 @@ fn run_clipboard(data: PathBuf, command: ClipboardCommand) -> Result<()> {
                 .map_err(|error| eyre!("could not update clipboard history: {error}"))?;
             println!("Cleared {count} clipboard history entries.");
         }
-        ClipboardCommand::Watch { interval_ms, once } => {
+        ClipboardCommand::Watch {
+            interval_ms,
+            once,
+            exclude,
+            exclude_file,
+        } => {
             if !(50..=60_000).contains(&interval_ms) {
                 bail!("--interval-ms must be between 50 and 60000");
             }
-            clipboard::watch_system_text(
+            let mut exclusions = exclude;
+            if let Some(path) = exclude_file {
+                let contents = std::fs::read_to_string(&path)
+                    .map_err(|error| eyre!("could not read {}: {error}", path.display()))?;
+                exclusions.extend(
+                    contents
+                        .lines()
+                        .map(str::trim)
+                        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+                        .map(str::to_owned),
+                );
+            }
+            exclusions.retain(|exclusion| !exclusion.trim().is_empty());
+            let report = clipboard::watch_system_text(
                 &data,
                 Duration::from_millis(interval_ms),
                 once,
+                &exclusions,
                 |entry| println!("Recorded clipboard entry {}", entry.id),
             )
             .map_err(|error| eyre!("could not watch the system clipboard: {error}"))?;
+            if once && report.skipped > 0 {
+                eprintln!("Skipped clipboard content matching an exclusion");
+            }
         }
     }
     Ok(())
