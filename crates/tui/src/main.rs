@@ -2507,7 +2507,7 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
 
 fn zsh_quote(path: &Path) -> String {
     path.to_string_lossy()
-        .replace('\\', "\\\\")
+        .replace('\\', "/")
         .replace('"', "\\\"")
         .replace('$', "\\$")
         .replace('`', "\\`")
@@ -2582,7 +2582,11 @@ fn install_completion(
     shell: clap_complete::Shell,
     completer: &'static dyn clap_complete::env::EnvCompleter,
 ) -> Result<()> {
-    let Some(home) = dirs::home_dir() else {
+    let Some(home) = std::env::var_os("HOME")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .or_else(dirs::home_dir)
+    else {
         bail!("home folder unavailable");
     };
     let xdg_data = std::env::var_os("XDG_DATA_HOME")
