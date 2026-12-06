@@ -1256,15 +1256,22 @@ impl Live {
                     .values()
                     .next()
                     .map(|project| project.root.clone());
-                let records: Vec<(AccountId, ProviderId)> = self
+                let records: Vec<(AccountId, ProviderId, Option<PathBuf>)> = self
                     .profiles
                     .accounts()
                     .iter()
                     .filter(|record| account.is_none_or(|wanted| wanted == record.id))
-                    .map(|record| (record.id, record.provider))
+                    .map(|record| {
+                        let config = match record.provider {
+                            ProviderId::Claude => self.profiles.claude_store(record.id),
+                            ProviderId::Codex => self.profiles.codex_store(record.id),
+                            ProviderId::Devin => None,
+                        };
+                        (record.id, record.provider, config)
+                    })
                     .collect();
-                for (id, provider) in records {
-                    let servers = read_mcp_servers(provider, cwd.as_deref());
+                for (id, provider, config) in records {
+                    let servers = read_mcp_servers(provider, cwd.as_deref(), config.as_deref());
                     self.emit(EngineEvent::McpStatus {
                         account: id,
                         servers,
@@ -2686,7 +2693,11 @@ fn expand_home_path(text: &str) -> PathBuf {
     }
 }
 
-fn read_mcp_servers(provider: ProviderId, cwd: Option<&Path>) -> Vec<McpServerStatus> {
+fn read_mcp_servers(
+    provider: ProviderId,
+    cwd: Option<&Path>,
+    config_dir: Option<&Path>,
+) -> Vec<McpServerStatus> {
     let mut servers = Vec::new();
     let mut push_json_file = |path: &Path| {
         let Ok(text) = read_project_config(path) else {
@@ -2716,7 +2727,7 @@ fn read_mcp_servers(provider: ProviderId, cwd: Option<&Path>) -> Vec<McpServerSt
             servers.push(McpServerStatus {
                 name: name.clone(),
                 transport,
-                state: McpState::Connected,
+                state: McpState::Unverified,
                 tools: Vec::new(),
             });
         }
@@ -2724,34 +2735,41 @@ fn read_mcp_servers(provider: ProviderId, cwd: Option<&Path>) -> Vec<McpServerSt
     if let Some(dir) = cwd {
         push_json_file(&dir.join(".mcp.json"));
     }
-    if let Some(home) = dirs::home_dir() {
-        match provider {
-            ProviderId::Claude => {
-                push_json_file(&home.join(".claude.json"));
-                push_json_file(&home.join(".claude").join("settings.json"));
-            }
-            ProviderId::Codex => {
-                if let Ok(text) = read_project_config(&home.join(".codex").join("config.toml"))
-                    && let Ok(table) = text.parse::<toml::Table>()
-                    && let Some(mcp) = table.get("mcp_servers").and_then(|v| v.as_table())
-                {
-                    for (name, entry) in mcp {
-                        let transport = if entry.get("url").is_some() {
-                            "http"
-                        } else {
-                            "stdio"
-                        };
-                        servers.push(McpServerStatus {
-                            name: name.clone(),
-                            transport: transport.into(),
-                            state: McpState::Connected,
-                            tools: Vec::new(),
-                        });
+    match provider {
+        ProviderId::Claude => {
+            if let Some(config) = config_dir {
+                if config.file_name().is_some_and(|name| name == ".claude") {
+                    if let Some(home) = config.parent() {
+                        push_json_file(&home.join(".claude.json"));
                     }
+                } else {
+                    push_json_file(&config.join(".claude.json"));
+                }
+                push_json_file(&config.join("settings.json"));
+            }
+        }
+        ProviderId::Codex => {
+            if let Some(config) = config_dir
+                && let Ok(text) = read_project_config(&config.join("config.toml"))
+                && let Ok(table) = text.parse::<toml::Table>()
+                && let Some(mcp) = table.get("mcp_servers").and_then(|v| v.as_table())
+            {
+                for (name, entry) in mcp {
+                    let transport = if entry.get("url").is_some() {
+                        "http"
+                    } else {
+                        "stdio"
+                    };
+                    servers.push(McpServerStatus {
+                        name: name.clone(),
+                        transport: transport.into(),
+                        state: McpState::Unverified,
+                        tools: Vec::new(),
+                    });
                 }
             }
-            ProviderId::Devin => {}
         }
+        ProviderId::Devin => {}
     }
     servers
 }
@@ -4438,6 +4456,61 @@ mod tests {
         let mut config = br#"{"mcpServers":{"big":{"command":"big"}}}"#.to_vec();
         config.resize(MAX_PROJECT_CONFIG_BYTES as usize + 8, b' ');
         std::fs::write(dir.path().join(".mcp.json"), config).unwrap();
-        assert!(read_mcp_servers(ProviderId::Claude, Some(dir.path())).is_empty());
+        assert!(read_mcp_servers(ProviderId::Claude, Some(dir.path()), None).is_empty());
+    }
+
+    #[test]
+    fn codex_mcp_servers_use_the_account_config_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.toml"),
+            r#"[mcp_servers.isolated]
+command = "isolated-command"
+"#,
+        )
+        .unwrap();
+        let servers = read_mcp_servers(ProviderId::Codex, None, Some(dir.path()));
+        assert_eq!(servers.len(), 1);
+        assert_eq!(servers[0].name, "isolated");
+        assert_eq!(servers[0].transport, "stdio");
+        assert_eq!(servers[0].state, McpState::Unverified);
+    }
+
+    #[test]
+    fn claude_mcp_servers_use_custom_profile_config_files() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(".claude.json"),
+            r#"{"mcpServers":{"profile":{"command":"profile-command"}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("settings.json"),
+            r#"{"mcpServers":{"settings":{"url":"https://example.com/mcp"}}}"#,
+        )
+        .unwrap();
+        let servers = read_mcp_servers(ProviderId::Claude, None, Some(dir.path()));
+        assert_eq!(servers.len(), 2);
+        assert!(servers.iter().any(|server| server.name == "profile"));
+        assert!(
+            servers
+                .iter()
+                .any(|server| server.name == "settings" && server.transport == "http")
+        );
+    }
+
+    #[test]
+    fn adopted_claude_profiles_keep_reading_the_legacy_user_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join(".claude");
+        std::fs::create_dir(&config).unwrap();
+        std::fs::write(
+            dir.path().join(".claude.json"),
+            r#"{"mcpServers":{"legacy":{"command":"legacy-command"}}}"#,
+        )
+        .unwrap();
+        let servers = read_mcp_servers(ProviderId::Claude, None, Some(&config));
+        assert_eq!(servers.len(), 1);
+        assert_eq!(servers[0].name, "legacy");
     }
 }

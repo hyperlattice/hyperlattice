@@ -696,6 +696,7 @@ fn rows_for(state: &State, tab: Tab, model: &crate::model::Model) -> Vec<(String
                 .map(|server| {
                     let (icon, status, role) = match &server.state {
                         McpState::Connected => ("●", "connected".to_owned(), Role::Success),
+                        McpState::Unverified => ("?", "unverified".to_owned(), Role::TextMuted),
                         McpState::Disconnected => ("○", "disconnected".to_owned(), Role::TextMuted),
                         McpState::NeedsAuth => ("!", "needs sign-in".to_owned(), Role::Warning),
                         McpState::Error(err) => ("✕", err.clone(), Role::Error),
