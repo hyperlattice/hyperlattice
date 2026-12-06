@@ -109,6 +109,8 @@ struct Pane {
     parser: Option<vt100::Parser<Replies>>,
     ended: bool,
     pending_input: Vec<String>,
+    search_query: Option<String>,
+    search_match: Option<usize>,
 }
 
 #[derive(Default)]
@@ -163,6 +165,8 @@ impl State {
             parser: None,
             ended: false,
             pending_input: Vec::new(),
+            search_query: None,
+            search_match: None,
         }
     }
 
@@ -266,6 +270,10 @@ pub fn commands() -> Vec<CommandSpec> {
         ("terminal.copy", "Terminal: copy visible terminal text"),
         ("terminal.clear", "Terminal: clear the focused terminal"),
         ("terminal.search", "Terminal: search scrollback"),
+        (
+            "terminal.searchAgain",
+            "Terminal: repeat the last scrollback search",
+        ),
         ("terminal.stopTask", "Terminal: stop a background terminal"),
         (
             "terminal.stopAll",
@@ -675,10 +683,14 @@ fn search_normalized(text: &str) -> String {
     text.to_lowercase().replace('ς', "σ")
 }
 
-fn search_scrollback(parser: &mut vt100::Parser<Replies>, query: &str) -> bool {
+fn search_scrollback_before(
+    parser: &mut vt100::Parser<Replies>,
+    query: &str,
+    before: Option<usize>,
+) -> Option<usize> {
     let needle = search_normalized(query);
     if needle.is_empty() {
-        return false;
+        return None;
     }
     let screen = parser.screen_mut();
     let (rows, cols) = screen.size();
@@ -731,6 +743,7 @@ fn search_scrollback(parser: &mut vt100::Parser<Replies>, query: &str) -> bool {
         if let (Some(row), Some(end_row)) = (row_at(start), row_at(end.saturating_sub(1)))
             && end_row <= cutoff
             && end_row.saturating_sub(row) < usize::from(rows)
+            && before.is_none_or(|before| row < before)
         {
             matched_row = Some(row);
         }
@@ -738,11 +751,16 @@ fn search_scrollback(parser: &mut vt100::Parser<Replies>, query: &str) -> bool {
     }
     if let Some(row) = matched_row {
         screen.set_scrollback(start_offset.max(furthest.saturating_sub(row)));
-        true
+        Some(row)
     } else {
         screen.set_scrollback(original);
-        false
+        None
     }
+}
+
+#[cfg(test)]
+fn search_scrollback(parser: &mut vt100::Parser<Replies>, query: &str) -> bool {
+    search_scrollback_before(parser, query, None).is_some()
 }
 
 fn terminal_hint() -> Action {
@@ -786,6 +804,25 @@ fn close_pane_at(
         }
         tab.zoomed &= tab.panes.len() > 1;
     }
+}
+
+fn search_result_action(found: bool, repeated: bool) -> Action {
+    Action::Notify(Notice {
+        level: if found {
+            NoticeLevel::Success
+        } else {
+            NoticeLevel::Info
+        },
+        text: if found {
+            if repeated {
+                "Previous terminal scrollback match found.".into()
+            } else {
+                "Terminal scrollback match found.".into()
+            }
+        } else {
+            "No terminal scrollback match.".into()
+        },
+    })
 }
 
 fn command(state: &mut State, command: &Command, cx: &UpdateCx) -> Vec<Action> {
@@ -1236,6 +1273,23 @@ fn command(state: &mut State, command: &Command, cx: &UpdateCx) -> Vec<Action> {
                 }
             }
         }
+        "terminal.searchAgain" => {
+            let Some(pane) = state.active() else {
+                return Vec::new();
+            };
+            let Some(query) = pane.search_query.clone() else {
+                return vec![Action::Notify(Notice {
+                    level: NoticeLevel::Info,
+                    text: "Search terminal scrollback first.".into(),
+                })];
+            };
+            let found = pane
+                .parser
+                .as_mut()
+                .and_then(|parser| search_scrollback_before(parser, &query, pane.search_match));
+            pane.search_match = found;
+            return vec![search_result_action(found.is_some(), true)];
+        }
         "terminal.search" => {
             if !state.open
                 || state
@@ -1248,11 +1302,13 @@ fn command(state: &mut State, command: &Command, cx: &UpdateCx) -> Vec<Action> {
                     text: "Open a shell terminal before searching scrollback.".into(),
                 })];
             }
+            let initial = state
+                .active()
+                .and_then(|pane| pane.search_query.clone())
+                .unwrap_or_default();
             return vec![Action::OpenPicker(Spec {
                 title: "Search terminal scrollback".into(),
-                kind: Kind::Input {
-                    initial: String::new(),
-                },
+                kind: Kind::Input { initial },
                 purpose: Purpose::Module {
                     owner: "terminal",
                     tag: "search".into(),
@@ -1463,22 +1519,17 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             }
         }
         Msg::Picked { tag, value } if tag == "search" => {
-            let found = state
-                .active()
-                .and_then(|pane| pane.parser.as_mut())
-                .is_some_and(|parser| search_scrollback(parser, value.trim()));
-            return vec![Action::Notify(Notice {
-                level: if found {
-                    NoticeLevel::Success
-                } else {
-                    NoticeLevel::Info
-                },
-                text: if found {
-                    "Terminal scrollback match found.".into()
-                } else {
-                    "No terminal scrollback match.".into()
-                },
-            })];
+            let query = value.trim();
+            let found = state.active().and_then(|pane| {
+                pane.search_query = (!query.is_empty()).then(|| query.to_owned());
+                let found = pane
+                    .parser
+                    .as_mut()
+                    .and_then(|parser| search_scrollback_before(parser, query, None));
+                pane.search_match = found;
+                found
+            });
+            return vec![search_result_action(found.is_some(), false)];
         }
         Msg::Picked { tag, value } if tag == "grid" => {
             return command(state, &Command::with_arg("terminal.grid", value), cx);
@@ -2254,6 +2305,53 @@ mod tests {
             .as_ref()
             .map(|parser| parser.screen().scrollback());
         assert!(offset.unwrap_or(0) > 0);
+    }
+
+    #[test]
+    fn repeating_scrollback_search_steps_to_older_matches() {
+        let mut state = booted(100, 30);
+        let [Effect::Terminal(Operation::Spawn { pane, .. })] = press(&mut state, "ctrl+alt+d")[..]
+        else {
+            panic!("splitting with a shell did not spawn one");
+        };
+        let mut output = String::from("needle-first\r\n");
+        for index in 0..60 {
+            output.push_str(&format!("filler{index}\r\n"));
+        }
+        output.push_str("needle-second\r\n");
+        for index in 0..10 {
+            output.push_str(&format!("tail{index}\r\n"));
+        }
+        update(
+            &mut state,
+            Action::Terminal(Msg::Output {
+                pane,
+                len: output.len(),
+                bytes: output.into_bytes(),
+            }),
+        );
+        update(
+            &mut state,
+            Action::Terminal(Msg::Picked {
+                tag: "search".into(),
+                value: "needle".into(),
+            }),
+        );
+        let first = state.terminal.tabs[state.terminal.tab].panes[0]
+            .parser
+            .as_ref()
+            .map(|parser| parser.screen().scrollback())
+            .unwrap_or(0);
+        update(
+            &mut state,
+            Action::Command(crate::commands::Command::new("terminal.searchAgain")),
+        );
+        let second = state.terminal.tabs[state.terminal.tab].panes[0]
+            .parser
+            .as_ref()
+            .map(|parser| parser.screen().scrollback())
+            .unwrap_or(0);
+        assert!(second > first, "first {first}, repeated {second}");
     }
 
     #[test]
@@ -3062,6 +3160,8 @@ mod tests {
                 parser: None,
                 ended: false,
                 pending_input: Vec::new(),
+                search_query: None,
+                search_match: None,
             })
             .collect::<Vec<_>>();
         let ids = panes.iter().map(|pane| pane.id).collect::<Vec<_>>();
