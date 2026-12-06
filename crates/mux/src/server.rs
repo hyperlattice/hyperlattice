@@ -10,6 +10,7 @@ use crate::wire::{
     ResponseEnvelope, ServerStatus, WaitResult,
 };
 use base64::Engine as _;
+use bytes::Bytes;
 use eyre::{Context as _, Result, bail, eyre};
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use serde::{Deserialize, Serialize};
@@ -318,6 +319,7 @@ pub struct ServerState {
     token: String,
     scrollback: usize,
     started: chrono::DateTime<chrono::Utc>,
+    snapshot_cache: Mutex<HashMap<SessionId, (u64, Bytes)>>,
 }
 
 impl ServerState {
@@ -340,6 +342,7 @@ impl ServerState {
             token,
             scrollback,
             started,
+            snapshot_cache: Mutex::new(HashMap::new()),
         }
     }
 
@@ -1074,6 +1077,7 @@ fn kill_sessions(state: &Arc<ServerState>, targets: &[String]) -> Result<()> {
             inner.sessions.remove(&id)
         };
         if removed.is_some() {
+            state.snapshot_cache.lock().unwrap().remove(&id);
             state.event_for(
                 "session_destroyed",
                 Some(&id),
@@ -1356,6 +1360,7 @@ fn close_pane_by_id(state: &Arc<ServerState>, pane_id: &PaneId, explicit: bool) 
         }
         (session_id, window_id)
     };
+    state.snapshot_cache.lock().unwrap().remove(&session_id);
     if let Some(window_id) = window_id.as_ref() {
         resize_window_panes(state, &session_id, window_id);
     }
@@ -1803,16 +1808,16 @@ pub async fn render_attached(
             break;
         }
         interval.tick().await;
-        let snapshot = build_snapshot(&state, &session_id);
+        let snapshot = encoded_snapshot(&state, &session_id);
         match snapshot {
-            Some((version, snapshot)) => {
+            Some((version, payload)) => {
                 if last == Some(version) {
                     continue;
                 }
                 last = Some(version);
                 let frame = Frame {
                     kind: wire::FRAME_SNAPSHOT,
-                    payload: encode_snapshot(&snapshot),
+                    payload,
                 };
                 if outgoing.try_send(frame).is_err() {
                     tokio::time::sleep(std::time::Duration::from_millis(16)).await;
@@ -1821,6 +1826,46 @@ pub async fn render_attached(
             None => break,
         }
     }
+    state.snapshot_cache.lock().unwrap().remove(&session_id);
+}
+
+fn snapshot_version(state: &Arc<ServerState>, session_id: &SessionId) -> Option<u64> {
+    let inner = state.inner.read().unwrap();
+    let session = inner.sessions.get(session_id)?;
+    let window = session.windows.get(session.active_window)?;
+    let area = Rect {
+        x: 0,
+        y: 0,
+        cols: session.cols,
+        rows: session.rows,
+    };
+    let mut version = session.revision;
+    for (pane_id, _) in layout_rects(&window.layout, area) {
+        version = version.wrapping_add(inner.panes.get(&pane_id)?.dirty.load(Ordering::Relaxed));
+    }
+    Some(version)
+}
+
+fn encoded_snapshot(state: &Arc<ServerState>, session_id: &SessionId) -> Option<(u64, Bytes)> {
+    let version = snapshot_version(state, session_id)?;
+    if let Some((cached_version, payload)) = state
+        .snapshot_cache
+        .lock()
+        .unwrap()
+        .get(session_id)
+        .cloned()
+        && cached_version == version
+    {
+        return Some((version, payload));
+    }
+    let (version, snapshot) = build_snapshot(state, session_id)?;
+    let payload = encode_snapshot(&snapshot);
+    state
+        .snapshot_cache
+        .lock()
+        .unwrap()
+        .insert(session_id.clone(), (version, payload.clone()));
+    Some((version, payload))
 }
 
 fn build_snapshot(state: &Arc<ServerState>, session_id: &SessionId) -> Option<(u64, Snapshot)> {
