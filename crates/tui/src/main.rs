@@ -475,7 +475,14 @@ enum RemoteCommand {
         json: bool,
     },
     #[command(about = "Print a detached remote job log")]
-    JobLog { name: String, job: String },
+    JobLog {
+        name: String,
+        job: String,
+        #[arg(long, help = "Print only this many trailing lines")]
+        tail: Option<u64>,
+        #[arg(long, help = "Keep streaming appended log output")]
+        follow: bool,
+    },
     #[command(about = "Check whether a detached remote job is running")]
     JobStatus { name: String, job: String },
     #[command(about = "Wait for a detached remote job and return its exit status")]
@@ -1040,9 +1047,17 @@ async fn run_cli(args: Args) -> Result<()> {
                     out.flush()?;
                     std::process::exit(if success { 0 } else { 1 });
                 }
-                RemoteCommand::JobLog { name, job } => {
+                RemoteCommand::JobLog {
+                    name,
+                    job,
+                    tail,
+                    follow,
+                } => {
+                    if tail.is_some_and(|lines| lines == 0 || lines > 1_000_000) {
+                        bail!("--tail must be between 1 and 1000000 lines");
+                    }
                     let item = remote::get(&paths.config, &name)?;
-                    let code = remote::job_log(&item, &job)?;
+                    let code = remote::job_log_options(&item, &job, tail, follow)?;
                     std::process::exit(code);
                 }
                 RemoteCommand::JobStatus { name, job } => {

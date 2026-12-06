@@ -739,12 +739,20 @@ pub fn job_clean(remote: &Remote, dry_run: bool) -> Result<(i32, String)> {
 }
 
 pub fn job_log(remote: &Remote, job: &str) -> Result<i32> {
+    job_log_options(remote, job, None, false)
+}
+
+pub fn job_log_options(remote: &Remote, job: &str, tail: Option<u64>, follow: bool) -> Result<i32> {
     validate_job_id(job)?;
+    let path = job_remote_path(remote, job, "output.log");
+    let script = match (tail, follow) {
+        (Some(lines), true) => format!("tail -n {lines} -f {path}"),
+        (Some(lines), false) => format!("tail -n {lines} {path}"),
+        (None, true) => format!("tail -f {path}"),
+        (None, false) => format!("cat {path}"),
+    };
     let mut command = ssh_command(remote);
-    command.arg(format!(
-        "cat {}",
-        job_remote_path(remote, job, "output.log")
-    ));
+    command.arg(script);
     run_status(&mut command, "ssh")
 }
 

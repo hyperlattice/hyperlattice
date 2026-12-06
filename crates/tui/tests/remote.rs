@@ -1196,6 +1196,18 @@ fn remote_background_jobs_start_report_logs_status_and_stop() {
     assert_eq!(output.status.code(), Some(0));
     assert_eq!(String::from_utf8(output.stdout).unwrap(), "running\n");
     assert_eq!(run(&["job-log", "builder", &job]).status.code(), Some(0));
+    assert_eq!(
+        run(&["job-log", "builder", &job, "--tail", "12", "--follow"])
+            .status
+            .code(),
+        Some(0)
+    );
+    assert_eq!(
+        run(&["job-log", "builder", &job, "--tail", "0"])
+            .status
+            .code(),
+        Some(1)
+    );
     assert_eq!(run(&["job-wait", "builder", &job]).status.code(), Some(0));
     let rerun = run(&["job-rerun", "builder", &job]);
     assert_eq!(rerun.status.code(), Some(0));
@@ -1212,6 +1224,7 @@ fn remote_background_jobs_start_report_logs_status_and_stop() {
     assert!(ssh_log.contains("cp "), "{ssh_log}");
     assert!(ssh_log.contains(".hyperlattice/jobs/"), "{ssh_log}");
     assert!(ssh_log.contains("output.log"), "{ssh_log}");
+    assert!(ssh_log.contains("tail -n 12 -f"), "{ssh_log}");
     assert!(ssh_log.contains("kill -0"), "{ssh_log}");
     assert!(ssh_log.contains("code=$?"), "{ssh_log}");
     assert!(ssh_log.contains("status"), "{ssh_log}");
