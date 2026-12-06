@@ -2350,7 +2350,8 @@ fn build_snapshot(
         let Some(handle) = handle else {
             continue;
         };
-        pane_versions.push((pane_id.clone(), handle.dirty.load(Ordering::Relaxed)));
+        let pane_dirty = handle.dirty.load(Ordering::Relaxed);
+        pane_versions.push((pane_id.clone(), pane_dirty));
         if zoomed.as_ref().is_some_and(|zoomed| *zoomed != pane_id) {
             rect = Rect::default();
         } else if zoomed.as_ref() == Some(&pane_id) {
@@ -2361,8 +2362,21 @@ fn build_snapshot(
                 rows: area.rows,
             };
         }
-        let core = handle.core.lock().unwrap();
-        let rows = pane_rows(core.parser.screen(), core.cols, core.rows);
+        let mut core = handle.core.lock().unwrap();
+        let rows = match &core.formatted_rows {
+            Some((cached_dirty, cached_rows, cached_cols, rows))
+                if *cached_dirty == pane_dirty
+                    && *cached_rows == core.rows
+                    && *cached_cols == core.cols =>
+            {
+                rows.clone()
+            }
+            _ => {
+                let rows = pane_rows(core.parser.screen(), core.cols, core.rows);
+                core.formatted_rows = Some((pane_dirty, core.rows, core.cols, rows.clone()));
+                rows
+            }
+        };
         let (cursor_row, cursor_col) = core.parser.screen().cursor_position();
         panes.push(SnapshotPane {
             id: pane_id.clone(),
