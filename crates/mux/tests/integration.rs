@@ -85,6 +85,7 @@ async fn session_split_input_capture_resize_and_close() {
                 format: hl_mux::model::CaptureFormat::Text,
                 trim: true,
                 unwrap: false,
+                screen: false,
             })
             .await
             .unwrap()

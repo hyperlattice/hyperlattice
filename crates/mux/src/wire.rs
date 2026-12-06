@@ -118,6 +118,8 @@ pub enum Request {
         format: CaptureFormat,
         trim: bool,
         unwrap: bool,
+        #[serde(default)]
+        screen: bool,
     },
     ResizePane {
         pane: String,

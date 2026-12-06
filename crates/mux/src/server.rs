@@ -3,7 +3,8 @@ use crate::model::{
     SessionId, SessionInfo, SessionInspection, SplitDirection, WindowId, WindowInfo, layout_rects,
 };
 use crate::render::{
-    Snapshot, SnapshotPane, capture_html, capture_text, capture_vt, encode_snapshot, pane_rows,
+    Snapshot, SnapshotPane, capture_html_scoped, capture_text_scoped, capture_vt_scoped,
+    encode_snapshot, pane_rows,
 };
 use crate::wire::{
     self, AttachAccept, CreatedPane, CreatedSession, Frame, Request, RequestEnvelope, Response,
@@ -541,7 +542,20 @@ async fn handle_request(
             format,
             trim,
             unwrap,
-        } => capture(&state, pane, session, window, format, trim, unwrap).map(Response::Capture),
+            screen,
+        } => capture(
+            &state,
+            pane,
+            session,
+            window,
+            CaptureOptions {
+                format,
+                trim,
+                unwrap,
+                screen_only: screen,
+            },
+        )
+        .map(Response::Capture),
         Request::ResizePane {
             pane,
             session,
@@ -1373,21 +1387,44 @@ fn close_pane_by_id(state: &Arc<ServerState>, pane_id: &PaneId, explicit: bool) 
     );
 }
 
+struct CaptureOptions {
+    format: CaptureFormat,
+    trim: bool,
+    unwrap: bool,
+    screen_only: bool,
+}
+
 fn capture(
     state: &Arc<ServerState>,
     pane: Option<String>,
     session: Option<String>,
     _window: Option<String>,
-    format: CaptureFormat,
-    trim: bool,
-    unwrap: bool,
+    options: CaptureOptions,
 ) -> Result<wire::CaptureResult> {
     let pane = resolve_pane(state, pane.as_deref(), session.as_deref())?;
     let core = pane.core.lock().unwrap();
-    let bytes = match format {
-        CaptureFormat::Text => capture_text(core.parser.screen(), trim, unwrap).into_bytes(),
-        CaptureFormat::Vt => capture_vt(core.parser.screen(), trim, unwrap),
-        CaptureFormat::Html => capture_html(core.parser.screen(), trim, unwrap).into_bytes(),
+    let include_scrollback = !options.screen_only;
+    let bytes = match options.format {
+        CaptureFormat::Text => capture_text_scoped(
+            core.parser.screen(),
+            options.trim,
+            options.unwrap,
+            include_scrollback,
+        )
+        .into_bytes(),
+        CaptureFormat::Vt => capture_vt_scoped(
+            core.parser.screen(),
+            options.trim,
+            options.unwrap,
+            include_scrollback,
+        ),
+        CaptureFormat::Html => capture_html_scoped(
+            core.parser.screen(),
+            options.trim,
+            options.unwrap,
+            include_scrollback,
+        )
+        .into_bytes(),
     };
     Ok(wire::CaptureResult {
         pane: pane.id.clone(),
