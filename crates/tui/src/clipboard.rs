@@ -120,6 +120,16 @@ fn replace_history(data: &Path, entries: &[ClipboardEntry]) -> Result<(), String
     Ok(())
 }
 
+pub fn export_history_text(data: &Path) -> Result<(String, usize), String> {
+    let entries = load_history(&history_path(data));
+    let mut payload = String::new();
+    for entry in &entries {
+        payload.push_str(&serde_json::to_string(entry).map_err(|error| error.to_string())?);
+        payload.push('\n');
+    }
+    Ok((payload, entries.len()))
+}
+
 pub fn export_history(data: &Path, output: &Path, force: bool) -> Result<usize, String> {
     let entries = load_history(&history_path(data));
     let file = if force {
@@ -454,6 +464,29 @@ pub fn receive_text_ssh(
             String::from_utf8_lossy(&output.stderr).trim()
         ))
     }
+}
+
+pub fn receive_history_ssh(
+    destination: &str,
+    port: Option<u16>,
+    identity: Option<&Path>,
+    data: &Path,
+) -> Result<(usize, usize), String> {
+    let mut command = ssh_clipboard_command(
+        destination,
+        port,
+        identity,
+        &remote_hyperlattice_command("clipboard export -"),
+    )?;
+    let output = command.output().map_err(|error| error.to_string())?;
+    if !output.status.success() {
+        return Err(format!(
+            "remote clipboard export failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let text = String::from_utf8(output.stdout).map_err(|error| error.to_string())?;
+    import_history_text(data, &text, true)
 }
 
 pub fn read() -> Result<Clip, String> {
