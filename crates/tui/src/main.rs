@@ -1353,7 +1353,7 @@ async fn run_cli(args: Args) -> Result<()> {
                     data: paths.data.clone(),
                     adopt: adopt_defaults,
                     workspace,
-                    scan_history: true,
+                    scan_history: false,
                     startup_usage: false,
                     startup_spend: false,
                 }),
@@ -1577,8 +1577,8 @@ async fn run_cli(args: Args) -> Result<()> {
                     data: paths.data.clone(),
                     adopt: adopt_defaults,
                     workspace,
-                    scan_history: true,
-                    startup_usage: true,
+                    scan_history: false,
+                    startup_usage: false,
                     startup_spend: false,
                 }),
                 EngineKind::Fake => fake::spawn(FakeOptions {
@@ -1612,6 +1612,17 @@ async fn run_cli(args: Args) -> Result<()> {
                 .iter()
                 .filter(|account| account_matches(account))
                 .collect();
+            if accounts.len() == snapshot.accounts.len() {
+                engine
+                    .commands
+                    .send(EngineCommand::RefreshUsage { account: None })?;
+            } else {
+                for account in &accounts {
+                    engine.commands.send(EngineCommand::RefreshUsage {
+                        account: Some(account.id),
+                    })?;
+                }
+            }
             let mut usage: std::collections::HashMap<AccountId, UsageState> =
                 snapshot.usage.iter().cloned().collect();
             let mut pending: std::collections::HashSet<AccountId> = accounts
