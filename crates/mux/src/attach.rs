@@ -166,6 +166,20 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
                             match mouse.kind {
                                 MouseEventKind::ScrollUp => view.scroll_up(3, workspace_rows),
                                 MouseEventKind::ScrollDown => view.scroll_down(3),
+                                MouseEventKind::Down(MouseButton::Left) => {
+                                    if let Some(position) =
+                                        view.position_at(mouse.row, mouse.column, workspace_rows)
+                                    {
+                                        view.begin_selection(position);
+                                    }
+                                }
+                                MouseEventKind::Drag(MouseButton::Left) => {
+                                    if let Some(position) =
+                                        view.position_at(mouse.row, mouse.column, workspace_rows)
+                                    {
+                                        view.extend_selection(position);
+                                    }
+                                }
                                 _ => {}
                             }
                             draw_scrollback(view, workspace_rows)?;
@@ -385,6 +399,28 @@ fn encode_mouse(mouse: MouseEvent, pane: &crate::render::SnapshotPane) -> Option
     Some(out)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct TextPosition {
+    line: usize,
+    col: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Selection {
+    anchor: TextPosition,
+    head: TextPosition,
+}
+
+impl Selection {
+    fn bounds(self) -> (TextPosition, TextPosition) {
+        if self.anchor <= self.head {
+            (self.anchor, self.head)
+        } else {
+            (self.head, self.anchor)
+        }
+    }
+}
+
 struct ScrollbackView {
     text: String,
     lines: Vec<std::ops::Range<usize>>,
@@ -393,6 +429,7 @@ struct ScrollbackView {
     draft: String,
     editing_search: bool,
     current_match: Option<usize>,
+    selection: Option<Selection>,
 }
 
 impl ScrollbackView {
@@ -422,6 +459,7 @@ impl ScrollbackView {
             draft: String::new(),
             editing_search: false,
             current_match: None,
+            selection: None,
         }
     }
 
@@ -460,6 +498,70 @@ impl ScrollbackView {
         let end = (line + usize::from(rows)).min(self.lines.len());
         self.offset = self.lines.len() - end;
         self.current_match = Some(line);
+    }
+
+    fn display_line_width(&self, line: usize) -> usize {
+        self.line(line)
+            .map(|line| line.chars().map(display_width).sum())
+            .unwrap_or(0)
+    }
+
+    fn position_at(&self, row: u16, col: u16, rows: u16) -> Option<TextPosition> {
+        if row >= rows {
+            return None;
+        }
+        let index = self.start(rows) + usize::from(row);
+        if index >= self.end() {
+            return None;
+        }
+        Some(TextPosition {
+            line: index,
+            col: usize::from(col).min(self.display_line_width(index)),
+        })
+    }
+
+    fn begin_selection(&mut self, position: TextPosition) {
+        self.selection = Some(Selection {
+            anchor: position,
+            head: position,
+        });
+    }
+
+    fn extend_selection(&mut self, position: TextPosition) {
+        if let Some(selection) = self.selection.as_mut() {
+            selection.head = position;
+        }
+    }
+
+    fn selected_text(&self) -> Option<String> {
+        let selection = self.selection?;
+        let (start, end) = selection.bounds();
+        if start == end {
+            return None;
+        }
+        let mut out = String::new();
+        for line_index in start.line..=end.line.min(self.lines.len().saturating_sub(1)) {
+            let Some(line) = self.line(line_index) else {
+                continue;
+            };
+            let from = if line_index == start.line {
+                byte_index_at_display(line, start.col)
+            } else {
+                0
+            };
+            let to = if line_index == end.line {
+                byte_index_at_display(line, end.col)
+            } else {
+                line.len()
+            };
+            if line_index != start.line {
+                out.push('\n');
+            }
+            if to > from {
+                out.push_str(&line[from..to]);
+            }
+        }
+        (!out.is_empty()).then_some(out)
     }
 
     fn finish_search(&mut self, rows: u16) {
@@ -556,6 +658,21 @@ fn find_forward(view: &ScrollbackView, query: &str, start: usize) -> Option<usiz
         })
 }
 
+fn byte_index_at_display(line: &str, column: usize) -> usize {
+    let mut used = 0;
+    for (index, ch) in line.char_indices() {
+        if used >= column {
+            return index;
+        }
+        let width = display_width(ch);
+        if used + width > column {
+            return index;
+        }
+        used += width;
+    }
+    line.len()
+}
+
 fn display_width(ch: char) -> usize {
     unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0)
 }
@@ -637,6 +754,12 @@ fn handle_scrollback_key(view: &mut ScrollbackView, key: KeyEvent, rows: u16) ->
         }
         KeyCode::Char('n') => view.search_next(rows, false),
         KeyCode::Char('N') => view.search_next(rows, true),
+        KeyCode::Char('y') => {
+            if let Some(text) = view.selected_text() {
+                write_terminal_clipboard(&text);
+                view.selection = None;
+            }
+        }
         _ => return false,
     }
     true
@@ -671,6 +794,44 @@ async fn open_scrollback(
     Ok(Some(view))
 }
 
+fn write_terminal_clipboard(text: &str) {
+    let encoded = base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
+    let mut out = std::io::stdout().lock();
+    let _ = out.write_all(format!("\x1b]52;c;{encoded}\x07").as_bytes());
+    let _ = out.flush();
+}
+
+fn write_scrollback_line(
+    out: &mut impl std::io::Write,
+    line: &str,
+    cols: usize,
+    selection: Option<(usize, usize)>,
+) -> std::io::Result<()> {
+    let Some((start_col, end_col)) = selection.filter(|(start, end)| end > start) else {
+        out.write_all(truncate_display(line, cols).as_bytes())?;
+        return Ok(());
+    };
+    let start = byte_index_at_display(line, start_col);
+    let end = byte_index_at_display(line, end_col).max(start);
+    let prefix = truncate_display(&line[..start], cols);
+    out.write_all(prefix.as_bytes())?;
+    let used = prefix.chars().map(display_width).sum::<usize>();
+    if used >= cols {
+        return Ok(());
+    }
+    let selected = truncate_display(&line[start..end], cols - used);
+    if !selected.is_empty() {
+        out.write_all(b"\x1b[7m")?;
+        out.write_all(selected.as_bytes())?;
+        out.write_all(b"\x1b[27m")?;
+    }
+    let used = used + selected.chars().map(display_width).sum::<usize>();
+    if used < cols && end < line.len() {
+        out.write_all(truncate_display(&line[end..], cols - used).as_bytes())?;
+    }
+    Ok(())
+}
+
 fn draw_scrollback(view: &ScrollbackView, rows: u16) -> Result<()> {
     let cols = terminal::size()
         .map(|(cols, _)| usize::from(cols))
@@ -686,7 +847,17 @@ fn draw_scrollback(view: &ScrollbackView, rows: u16) -> Result<()> {
         if index < end
             && let Some(line) = view.line(index)
         {
-            out.write_all(truncate_display(line, cols).as_bytes())?;
+            let selection = view.selection.and_then(|selection| {
+                let (start, end) = selection.bounds();
+                if index < start.line || index > end.line {
+                    return None;
+                }
+                let width = line.chars().map(display_width).sum::<usize>();
+                let start_col = if index == start.line { start.col } else { 0 };
+                let end_col = if index == end.line { end.col } else { width };
+                Some((start_col.min(width), end_col.min(width)))
+            });
+            write_scrollback_line(&mut out, line, cols, selection)?;
         }
     }
     write_move(&mut out, 0, rows)?;
@@ -702,7 +873,7 @@ fn draw_scrollback(view: &ScrollbackView, rows: u16) -> Result<()> {
             .map(|query| format!("  /{query}  n/N next"))
             .unwrap_or_default();
         format!(
-            " scrollback {position}%  {} lines{search}  |  q/Esc exit  / search  arrows scroll ",
+            " scrollback {position}%  {} lines{search}  |  q/Esc exit  / search  drag select  y copy ",
             view.lines.len()
         )
     };
@@ -1241,6 +1412,29 @@ mod tests {
         );
         assert!(!view.editing_search);
         assert_eq!(view.query.as_deref(), Some("two"));
+    }
+
+    #[test]
+    fn scrollback_selection_copies_multiline_text() {
+        let mut view = ScrollbackView::new("alpha\nbeta\ngamma\n".into());
+        view.begin_selection(TextPosition { line: 0, col: 2 });
+        view.extend_selection(TextPosition { line: 2, col: 4 });
+        assert_eq!(view.selected_text().as_deref(), Some("pha\nbeta\ngamm"));
+    }
+
+    #[test]
+    fn scrollback_selection_rendering_highlights_only_the_match() {
+        let mut out = Vec::new();
+        write_scrollback_line(&mut out, "abcdef", 4, Some((1, 3))).unwrap();
+        assert_eq!(out, b"a\x1b[7mbc\x1b[27md");
+    }
+
+    #[test]
+    fn scrollback_selection_honors_display_columns() {
+        let mut view = ScrollbackView::new("abc\n".into());
+        view.begin_selection(TextPosition { line: 0, col: 1 });
+        view.extend_selection(TextPosition { line: 0, col: 4 });
+        assert_eq!(view.selected_text().as_deref(), Some("bc"));
     }
 
     #[test]
