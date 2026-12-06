@@ -200,7 +200,19 @@ impl From<String> for CompressedText {
 
 impl From<&str> for CompressedText {
     fn from(text: &str) -> Self {
-        Self::new(text.to_owned())
+        if text.len() < TEXT_COMPRESSION_THRESHOLD {
+            return Self::Inline(text.to_owned());
+        }
+        let mut compressed = miniz_oxide::deflate::compress_to_vec(text.as_bytes(), 1);
+        if compressed.len() >= text.len() / 2 {
+            return Self::Inline(text.to_owned());
+        }
+        compressed.shrink_to_fit();
+        Self::Compressed {
+            data: Arc::new(compressed),
+            uncompressed_len: text.len(),
+            text_cache: Arc::new(std::sync::OnceLock::new()),
+        }
     }
 }
 
@@ -227,6 +239,16 @@ impl From<FileDiff> for StoredFileDiff {
             path: diff.path,
             old_text: diff.old_text.map(CompressedText::new),
             new_text: CompressedText::new(diff.new_text),
+        }
+    }
+}
+
+impl From<&FileDiff> for StoredFileDiff {
+    fn from(diff: &FileDiff) -> Self {
+        Self {
+            path: diff.path.clone(),
+            old_text: diff.old_text.as_deref().map(CompressedText::from),
+            new_text: CompressedText::from(diff.new_text.as_str()),
         }
     }
 }
@@ -266,6 +288,20 @@ impl From<ToolContent> for StoredToolContent {
     }
 }
 
+impl From<&ToolContent> for StoredToolContent {
+    fn from(content: &ToolContent) -> Self {
+        match content {
+            ToolContent::Text(text) => Self::Text(text.as_str().into()),
+            ToolContent::Diff(diff) => Self::Diff(Box::new(diff.as_ref().into())),
+            ToolContent::Terminal(terminal) => Self::Terminal(Box::new(StoredTerminalOutput {
+                command: terminal.command.clone(),
+                output: terminal.output.as_str().into(),
+                exit_code: terminal.exit_code,
+            })),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct StoredToolCall {
     pub id: ToolCallId,
@@ -283,6 +319,18 @@ impl From<ToolCall> for StoredToolCall {
             title: call.title,
             status: call.status,
             content: call.content.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+impl From<&ToolCall> for StoredToolCall {
+    fn from(call: &ToolCall) -> Self {
+        Self {
+            id: call.id.clone(),
+            kind: call.kind.clone(),
+            title: call.title.clone(),
+            status: call.status,
+            content: call.content.iter().map(Into::into).collect(),
         }
     }
 }
@@ -419,8 +467,8 @@ impl Transcript {
                     .push(Item::Thought(CompressedText::new(text.clone()))),
             },
             AgentEvent::ToolCall(call) => match self.tool_mut(&call.id) {
-                Some(existing) => *existing = call.clone().into(),
-                None => self.items.push(Item::Tool(call.clone().into())),
+                Some(existing) => *existing = call.into(),
+                None => self.items.push(Item::Tool(call.into())),
             },
             AgentEvent::ToolUpdate(update) => {
                 if let Some(call) = self.tool_mut(&update.id) {
@@ -431,7 +479,7 @@ impl Transcript {
                         call.title = title.clone();
                     }
                     if let Some(content) = &update.content {
-                        call.content = content.iter().cloned().map(Into::into).collect();
+                        call.content = content.iter().map(Into::into).collect();
                     }
                 }
             }
