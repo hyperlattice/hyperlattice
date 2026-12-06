@@ -58,6 +58,7 @@ pub async fn run_server(root: PathBuf, scrollback: usize) -> Result<()> {
     };
     write_server_file(&root, &file)?;
     let state = Arc::new(ServerState::new(
+        root.clone(),
         endpoint,
         file.token.clone(),
         scrollback,
@@ -317,14 +318,16 @@ pub struct ServerState {
     events: broadcast::Sender<Event>,
     event_journal: Mutex<VecDeque<Event>>,
     shutdown: Arc<Notify>,
+    root: PathBuf,
     endpoint: String,
-    token: String,
+    token: RwLock<String>,
     scrollback: usize,
     started: chrono::DateTime<chrono::Utc>,
 }
 
 impl ServerState {
     fn new(
+        root: PathBuf,
         endpoint: String,
         token: String,
         scrollback: usize,
@@ -340,8 +343,9 @@ impl ServerState {
             events,
             event_journal: Mutex::new(VecDeque::new()),
             shutdown: Arc::new(Notify::new()),
+            root,
             endpoint,
-            token,
+            token: RwLock::new(token),
             scrollback,
             started,
         }
@@ -393,7 +397,7 @@ async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result
         bail!("first frame was not hello");
     }
     let hello: wire::Hello = hello_frame.parse_json()?;
-    if hello.token != state.token {
+    if hello.token != *state.token.read().unwrap() {
         bail!("bad mux server token");
     }
     if hello.protocol != crate::model::PROTOCOL_VERSION {
@@ -491,6 +495,26 @@ async fn handle_request(
     match op {
         Request::Ping => Ok(Response::Pong),
         Request::ServerStatus => Ok(Response::ServerStatus(state.status())),
+        Request::ServerRotateToken => {
+            let token = Uuid::new_v4().to_string();
+            let file = ServerFile {
+                pid: std::process::id(),
+                endpoint: state.endpoint.clone(),
+                token: token.clone(),
+                version: env!("CARGO_PKG_VERSION").into(),
+                started: state.started,
+            };
+            write_server_file(&state.root, &file)?;
+            *state.token.write().unwrap() = token.clone();
+            state.event_for(
+                "server_token_rotated",
+                None,
+                None,
+                None,
+                serde_json::Value::Null,
+            );
+            Ok(Response::ServerToken(token))
+        }
         Request::ServerStop => {
             let shutdown = &state.shutdown;
             shutdown.notify_waiters();

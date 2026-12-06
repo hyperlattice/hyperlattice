@@ -65,6 +65,7 @@ impl ResponseEnvelope {
 pub enum Request {
     Ping,
     ServerStatus,
+    ServerRotateToken,
     ServerStop,
     NewSession {
         label: Option<String>,
@@ -240,6 +241,7 @@ pub struct WaitResult {
 pub enum Response {
     Pong,
     ServerStatus(ServerStatus),
+    ServerToken(String),
     ServerStopped,
     CreatedSession(CreatedSession),
     Sessions(Vec<SessionInfo>),
