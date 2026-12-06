@@ -263,6 +263,24 @@ struct PaneCallbacks {
     resize: Option<(u16, u16)>,
 }
 
+fn dec_mode_state(screen: &vt100::Screen, mode: u16) -> Option<bool> {
+    match mode {
+        1 => Some(screen.application_cursor()),
+        6 => Some(screen.origin_mode()),
+        25 => Some(!screen.hide_cursor()),
+        66 => Some(screen.application_keypad()),
+        9 => Some(screen.mouse_protocol_mode() == vt100::MouseProtocolMode::Press),
+        47 | 1049 => Some(screen.alternate_screen()),
+        1000 => Some(screen.mouse_protocol_mode() == vt100::MouseProtocolMode::PressRelease),
+        1002 => Some(screen.mouse_protocol_mode() == vt100::MouseProtocolMode::ButtonMotion),
+        1003 => Some(screen.mouse_protocol_mode() == vt100::MouseProtocolMode::AnyMotion),
+        1005 => Some(screen.mouse_protocol_encoding() == vt100::MouseProtocolEncoding::Utf8),
+        1006 => Some(screen.mouse_protocol_encoding() == vt100::MouseProtocolEncoding::Sgr),
+        2004 => Some(screen.bracketed_paste()),
+        _ => None,
+    }
+}
+
 impl vt100::Callbacks for PaneCallbacks {
     fn unhandled_csi(
         &mut self,
@@ -272,7 +290,25 @@ impl vt100::Callbacks for PaneCallbacks {
         params: &[&[u16]],
         final_char: char,
     ) {
-        if final_char == 'n'
+        if first.is_none() && second.is_none() && final_char == 'x' && matches!(params, [[0 | 1]]) {
+            let response_mode = params[0][0] + 2;
+            self.replies
+                .extend_from_slice(format!("\x1b[{response_mode};1;1;112;112;1;0x").as_bytes());
+        } else if first == Some(b'>')
+            && second.is_none()
+            && final_char == 'q'
+            && matches!(params, [] | [[0]])
+        {
+            self.replies.extend_from_slice(
+                format!("\x1bP>|Hyperlattice({})\x1b\\", env!("CARGO_PKG_VERSION")).as_bytes(),
+            );
+        } else if first == Some(b'?') && second == Some(b'$') && final_char == 'p' {
+            if let [[mode]] = params {
+                let value = dec_mode_state(screen, *mode).map_or(0, |set| if set { 1 } else { 2 });
+                self.replies
+                    .extend_from_slice(format!("\x1b[?{mode};{value}$y").as_bytes());
+            }
+        } else if final_char == 'n'
             && ((first.is_none() && second.is_none() && matches!(params, [[5] | [6]]))
                 || (first == Some(b'?') && second.is_none() && matches!(params, [[6]])))
         {
@@ -2111,6 +2147,37 @@ mod tests {
         let mut parser = vt100::Parser::new_with_callbacks(4, 8, 0, PaneCallbacks::default());
         parser.process(b"\x1b[2;3r\x1b[?6h\x1b[1;1H\x1b[?6n");
         assert_eq!(parser.callbacks().replies, b"\x1b[?1;1R".to_vec());
+    }
+
+    #[test]
+    fn terminal_parameter_queries_receive_replies() {
+        let mut parser = vt100::Parser::new_with_callbacks(4, 8, 0, PaneCallbacks::default());
+        parser.process(b"\x1b[0x\x1b[1x");
+        assert_eq!(
+            parser.callbacks().replies,
+            b"\x1b[2;1;1;112;112;1;0x\x1b[3;1;1;112;112;1;0x".to_vec()
+        );
+    }
+
+    #[test]
+    fn terminal_version_queries_receive_replies() {
+        let mut parser = vt100::Parser::new_with_callbacks(4, 8, 0, PaneCallbacks::default());
+        parser.process(b"\x1b[>0q");
+        assert_eq!(
+            parser.callbacks().replies,
+            format!("\x1bP>|Hyperlattice({})\x1b\\", env!("CARGO_PKG_VERSION")).into_bytes()
+        );
+    }
+
+    #[test]
+    fn dec_private_mode_queries_receive_replies() {
+        let mut parser = vt100::Parser::new_with_callbacks(4, 8, 0, PaneCallbacks::default());
+        parser.process(b"\x1b=\x1b[?2004h\x1b[?25l\x1b[?1006h");
+        parser.process(b"\x1b[?2004$p\x1b[?25$p\x1b[?1006$p\x1b[?66$p\x1b[?69$p");
+        assert_eq!(
+            parser.callbacks().replies,
+            b"\x1b[?2004;1$y\x1b[?25;2$y\x1b[?1006;1$y\x1b[?66;1$y\x1b[?69;0$y".to_vec()
+        );
     }
 
     #[test]

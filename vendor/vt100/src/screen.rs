@@ -652,6 +652,12 @@ impl Screen {
         self.mode(MODE_APPLICATION_CURSOR)
     }
 
+    /// Returns whether origin mode is enabled.
+    #[must_use]
+    pub fn origin_mode(&self) -> bool {
+        self.grid().origin_mode()
+    }
+
     /// Returns whether the terminal should be in hide cursor mode.
     #[must_use]
     pub fn hide_cursor(&self) -> bool {
