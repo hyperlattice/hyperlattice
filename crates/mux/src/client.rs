@@ -85,6 +85,9 @@ impl MuxClient {
                     wire::FRAME_SNAPSHOT => {
                         read_snapshots.send_replace(Some(frame.payload));
                     }
+                    wire::FRAME_SNAPSHOT_END => {
+                        read_snapshots.send_replace(None);
+                    }
                     _ => {}
                 }
             }

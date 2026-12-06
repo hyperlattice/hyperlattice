@@ -1969,7 +1969,14 @@ pub async fn render_attached(
                     tokio::time::sleep(std::time::Duration::from_millis(16)).await;
                 }
             }
-            None => break,
+            None => {
+                let frame = Frame {
+                    kind: wire::FRAME_SNAPSHOT_END,
+                    payload: bytes::Bytes::new(),
+                };
+                let _ = outgoing.try_send(frame);
+                break;
+            }
         }
     }
 }

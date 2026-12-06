@@ -14,6 +14,7 @@ pub const FRAME_INPUT: u8 = 5;
 pub const FRAME_SNAPSHOT: u8 = 7;
 pub const FRAME_EVENT: u8 = 8;
 pub const FRAME_DETACH: u8 = 9;
+pub const FRAME_SNAPSHOT_END: u8 = 10;
 
 pub const MAX_FRAME: usize = 96 * 1024 * 1024;
 

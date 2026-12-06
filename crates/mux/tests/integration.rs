@@ -422,3 +422,68 @@ async fn moving_the_last_pane_removes_the_empty_source_session() {
             .any(|session| session.id == destination.session_id)
     );
 }
+
+#[tokio::test]
+async fn moving_the_last_pane_ends_the_attach_snapshot_stream() {
+    let (temp, client) = server_client().await;
+    let Response::CreatedSession(source) = client
+        .request(Request::NewSession {
+            label: Some("attached-source".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let Response::CreatedSession(destination) = client
+        .request(Request::NewSession {
+            label: Some("attached-destination".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let attach_client = MuxClient::connect_root(temp.path(), false).await.unwrap();
+    let mut snapshots = attach_client.snapshots();
+    attach_client
+        .request(Request::Attach {
+            session: source.session_id.to_string(),
+            rows: 24,
+            cols: 80,
+        })
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while snapshots.borrow_and_update().is_none() {
+        assert!(Instant::now() < deadline, "initial snapshot missing");
+        tokio::time::timeout(Duration::from_millis(500), snapshots.changed())
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    client
+        .request(Request::MovePane {
+            pane: source.pane_ids[0].to_string(),
+            session: Some(source.session_id.to_string()),
+            target_session: destination.session_id.to_string(),
+        })
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        tokio::time::timeout(Duration::from_millis(500), snapshots.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        if snapshots.borrow_and_update().is_none() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "snapshot stream did not end");
+    }
+}
