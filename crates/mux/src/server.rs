@@ -312,8 +312,8 @@ struct Inner {
 
 pub struct ServerState {
     inner: RwLock<Inner>,
-    events: broadcast::Sender<Event>,
-    recent_events: Mutex<VecDeque<Event>>,
+    events: broadcast::Sender<Arc<Event>>,
+    recent_events: Mutex<VecDeque<Arc<Event>>>,
     shutdown: Arc<Notify>,
     endpoint: String,
     token: String,
@@ -363,7 +363,8 @@ impl ServerState {
             if recent.len() == 256 {
                 recent.pop_front();
             }
-            recent.push_back(event.clone());
+            let event = Arc::new(event);
+            recent.push_back(Arc::clone(&event));
             let _ = self.events.send(event);
         }
     }
