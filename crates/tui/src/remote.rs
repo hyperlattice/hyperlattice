@@ -473,7 +473,7 @@ pub fn shell(remote: &Remote) -> Result<i32> {
     run_status(&mut command, "ssh")
 }
 
-fn env_assignment(value: &str) -> Result<String> {
+fn parse_env(value: &str) -> Result<(String, String)> {
     let Some((name, text)) = value.split_once('=') else {
         bail!("remote environment variables use NAME=value");
     };
@@ -485,7 +485,34 @@ fn env_assignment(value: &str) -> Result<String> {
     {
         bail!("invalid remote environment variable name {name}");
     }
-    Ok(format!("{name}={}", shell_quote(text)))
+    Ok((name.to_owned(), text.to_owned()))
+}
+
+pub fn load_env_file(path: &Path) -> Result<Vec<String>> {
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("could not read environment file {}", path.display()))?;
+    let mut env = Vec::new();
+    for (index, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let line = line.strip_prefix("export ").unwrap_or(line);
+        let (name, value) = parse_env(line).map_err(|error| {
+            eyre::eyre!(
+                "invalid environment line {} in {}: {error}",
+                index + 1,
+                path.display()
+            )
+        })?;
+        env.push(format!("{name}={value}"));
+    }
+    Ok(env)
+}
+
+fn env_assignment(value: &str) -> Result<String> {
+    let (name, text) = parse_env(value)?;
+    Ok(format!("{name}={}", shell_quote(&text)))
 }
 
 #[derive(Default)]

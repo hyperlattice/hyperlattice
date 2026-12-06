@@ -362,6 +362,11 @@ enum RemoteCommand {
         download: bool,
         #[arg(long, help = "Set a remote environment variable as NAME=value")]
         env: Vec<String>,
+        #[arg(
+            long = "env-file",
+            help = "Read remote environment variables from a KEY=VALUE file"
+        )]
+        env_file: Vec<PathBuf>,
         #[arg(last = true, help = "Additional hyperlattice exec arguments")]
         exec_args: Vec<String>,
     },
@@ -380,6 +385,11 @@ enum RemoteCommand {
         download: bool,
         #[arg(long, help = "Set a remote environment variable as NAME=value")]
         env: Vec<String>,
+        #[arg(
+            long = "env-file",
+            help = "Read remote environment variables from a KEY=VALUE file"
+        )]
+        env_file: Vec<PathBuf>,
         #[arg(last = true, required = true)]
         command: Vec<String>,
     },
@@ -413,6 +423,22 @@ fn is_broken_pipe(error: &eyre::Report) -> bool {
             .downcast_ref::<std::io::Error>()
             .is_some_and(|error| error.kind() == std::io::ErrorKind::BrokenPipe)
     })
+}
+
+fn load_remote_env(files: &[PathBuf], cli_env: Vec<String>) -> Result<Vec<String>> {
+    let mut env = Vec::new();
+    for path in files {
+        env.extend(remote::load_env_file(path)?);
+    }
+    env.extend(cli_env);
+    let mut merged = std::collections::BTreeMap::new();
+    for value in env {
+        let name = value
+            .split_once('=')
+            .map_or(value.as_str(), |(name, _)| name);
+        merged.insert(name.to_owned(), value);
+    }
+    Ok(merged.into_values().collect())
 }
 
 async fn run_cli(args: Args) -> Result<()> {
@@ -601,6 +627,7 @@ async fn run_cli(args: Args) -> Result<()> {
                     exclude,
                     download,
                     env,
+                    env_file,
                     exec_args,
                 } => {
                     let remote = remote::get(&paths.config, &name)?;
@@ -612,7 +639,7 @@ async fn run_cli(args: Args) -> Result<()> {
                             download_back: download,
                             delete,
                             excludes: &exclude,
-                            env: &env,
+                            env: &load_remote_env(&env_file, env)?,
                         },
                         &prompt,
                         &exec_args,
@@ -627,6 +654,7 @@ async fn run_cli(args: Args) -> Result<()> {
                     exclude,
                     download,
                     env,
+                    env_file,
                     command,
                 } => {
                     let item = remote::get(&paths.config, &name)?;
@@ -638,7 +666,7 @@ async fn run_cli(args: Args) -> Result<()> {
                             download_back: download,
                             delete,
                             excludes: &exclude,
-                            env: &env,
+                            env: &load_remote_env(&env_file, env)?,
                         },
                         &command,
                     )?;
