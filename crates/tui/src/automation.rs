@@ -55,6 +55,12 @@ pub enum AutomationCommand {
     Disable { names: Vec<String> },
     #[command(about = "Run one automation immediately")]
     Run { name: String },
+    #[command(about = "Print the latest automation run log")]
+    Log {
+        name: String,
+        #[arg(long, default_value_t = 200, help = "Print only the last N lines")]
+        lines: usize,
+    },
     #[command(about = "Start the background automation scheduler")]
     Start,
     #[command(about = "Stop the background automation scheduler")]
@@ -284,6 +290,34 @@ pub async fn run(paths: Paths, command: AutomationCommand, engine: &str) -> Resu
                     "automation failed: {}",
                     outcome.error.unwrap_or_else(|| "unknown error".into())
                 );
+            }
+        }
+        AutomationCommand::Log { name, lines } => {
+            let store = AutomationStore::load(&automation_store_path(&paths))?;
+            let automation = store
+                .automations
+                .get(&name)
+                .ok_or_else(|| eyre!("automation not found: {name}"))?;
+            let path = automation
+                .last_log
+                .as_ref()
+                .ok_or_else(|| eyre!("automation has no run log yet: {name}"))?;
+            let bytes = std::fs::read(path)
+                .map_err(|error| eyre!("could not read {}: {error}", path.display()))?;
+            let text = String::from_utf8_lossy(&bytes);
+            let mut lines_iter = text.lines().collect::<Vec<_>>();
+            if lines == 0 {
+                lines_iter.clear();
+            } else if lines_iter.len() > lines {
+                lines_iter.drain(..lines_iter.len() - lines);
+            }
+            if !lines_iter.is_empty() {
+                use std::io::Write as _;
+                let mut out = std::io::stdout().lock();
+                for line in lines_iter {
+                    out.write_all(line.as_bytes())?;
+                    out.write_all(b"\n")?;
+                }
             }
         }
         AutomationCommand::Start => start_daemon(&paths, engine)?,
