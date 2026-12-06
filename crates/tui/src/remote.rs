@@ -1,8 +1,9 @@
 use eyre::{Context as _, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 const SSH: &str = "ssh";
 const RSYNC: &str = "rsync";
@@ -667,6 +668,7 @@ pub struct RunOptions<'a> {
     pub excludes: &'a [String],
     pub env: &'a [String],
     pub timeout_seconds: Option<u64>,
+    pub stdin_input: Option<&'a [u8]>,
 }
 
 pub fn run(remote: &Remote, options: RunOptions<'_>, args: &[String]) -> Result<i32> {
@@ -712,7 +714,16 @@ pub fn run(remote: &Remote, options: RunOptions<'_>, args: &[String]) -> Result<
     let remote_command = format!("cd {} && {env}{joined}", remote_path(&remote.path));
     let mut command = ssh_command(remote);
     command.arg(remote_command);
+    let mut input_file = None;
+    if let Some(input) = options.stdin_input {
+        let mut file = tempfile::NamedTempFile::new()?;
+        file.write_all(input)?;
+        file.flush()?;
+        command.stdin(Stdio::from(std::fs::File::open(file.path())?));
+        input_file = Some(file);
+    }
     let code = run_status_with_timeout(&mut command, "ssh", options.timeout_seconds)?;
+    drop(input_file);
     if options.download_back {
         let local = options
             .local

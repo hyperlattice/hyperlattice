@@ -720,6 +720,7 @@ async fn run_cli(args: Args) -> Result<()> {
                             excludes: &exclude,
                             env: &load_remote_env(&env_file, env)?,
                             timeout_seconds: timeout,
+                            stdin_input: None,
                         },
                         &prompt,
                         &exec_args,
@@ -742,9 +743,25 @@ async fn run_cli(args: Args) -> Result<()> {
                         bail!("run-all needs at least one workspace name");
                     }
                     let env = load_remote_env(&env_file, env)?;
+                    let mut input = Vec::new();
+                    if !stdin().is_terminal() {
+                        stdin().read_to_end(&mut input)?;
+                    }
                     let mut result = 0;
                     for name in names {
-                        let item = remote::get(&paths.config, name)?;
+                        let item = match remote::get(&paths.config, name) {
+                            Ok(item) => item,
+                            Err(error) => {
+                                eprintln!("{error}");
+                                if result == 0 {
+                                    result = 1;
+                                }
+                                if stop_on_error {
+                                    break;
+                                }
+                                continue;
+                            }
+                        };
                         eprintln!("==> {name}");
                         let code = remote::run(
                             &item,
@@ -756,6 +773,7 @@ async fn run_cli(args: Args) -> Result<()> {
                                 excludes: &[],
                                 env: &env,
                                 timeout_seconds: timeout,
+                                stdin_input: Some(&input),
                             },
                             &command,
                         )?;
@@ -795,6 +813,7 @@ async fn run_cli(args: Args) -> Result<()> {
                             excludes: &exclude,
                             env: &load_remote_env(&env_file, env)?,
                             timeout_seconds: timeout,
+                            stdin_input: None,
                         },
                         &command,
                     )?;

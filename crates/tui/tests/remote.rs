@@ -1,5 +1,6 @@
+use std::io::Write as _;
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 fn remote(dir: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_hyperlattice"))
@@ -912,7 +913,10 @@ fn run_all_executes_across_multiple_workspaces() {
     let log = dir.path().join("run-all-log");
     std::fs::write(
         bin.join("ssh"),
-        format!("#!/bin/sh\necho ssh \"$@\" >> {}\n", log.display()),
+        format!(
+            "#!/bin/sh\necho ssh \"$@\" >> {}\nn=$(cat {0}.count 2>/dev/null || echo 0); n=$((n + 1)); echo $n > {0}.count; cat > {0}.$n\n",
+            log.display()
+        ),
     )
     .unwrap();
     #[cfg(unix)]
@@ -932,7 +936,7 @@ fn run_all_executes_across_multiple_workspaces() {
         );
     }
     let path = std::env::var_os("PATH").unwrap_or_default();
-    let output = Command::new(env!("CARGO_BIN_EXE_hyperlattice"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_hyperlattice"))
         .current_dir(dir.path())
         .env(
             "PATH",
@@ -952,9 +956,23 @@ fn run_all_executes_across_multiple_workspaces() {
             "cargo",
             "test",
         ])
-        .output()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .unwrap();
+    child.stdin.as_mut().unwrap().write_all(b"abc").unwrap();
+    drop(child.stdin.take());
+    let output = child.wait_with_output().unwrap();
     assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(
+        std::fs::read(dir.path().join("run-all-log.1")).unwrap(),
+        b"abc"
+    );
+    assert_eq!(
+        std::fs::read(dir.path().join("run-all-log.2")).unwrap(),
+        b"abc"
+    );
     let log = std::fs::read_to_string(log).unwrap();
     assert_eq!(log.matches("'cargo' 'test'").count(), 2, "{log}");
     assert!(log.contains("example.com"), "{log}");
