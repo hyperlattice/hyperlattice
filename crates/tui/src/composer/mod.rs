@@ -460,10 +460,10 @@ fn history(state: &mut State, cx: &UpdateCx, older: bool) {
         .active_transcript()
         .into_iter()
         .flat_map(|transcript| transcript.user_messages())
-        .chain(state.saved_prompts.iter().rev().map(String::as_str))
-        .filter(|text| seen.insert(*text))
-        .nth(next)
-        .map(str::to_owned);
+        .map(|text| text.into_owned())
+        .chain(state.saved_prompts.iter().rev().cloned())
+        .filter(|text| seen.insert(text.clone()))
+        .nth(next);
     if let Some(text) = text {
         let mut recalled = TextArea::default();
         recalled.insert_str(text);
@@ -920,15 +920,16 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     .active_transcript()
                     .into_iter()
                     .flat_map(|transcript| transcript.user_messages())
-                    .chain(state.saved_prompts.iter().rev().map(String::as_str))
+                    .map(|text| text.into_owned())
+                    .chain(state.saved_prompts.iter().rev().cloned())
                     .chain(
                         cx.model
                             .transcripts
                             .values()
-                            .flat_map(|transcript| transcript.user_messages()),
+                            .flat_map(|transcript| transcript.user_messages())
+                            .map(|text| text.into_owned()),
                     )
-                    .filter(|text| unique.insert(*text))
-                    .map(str::to_owned)
+                    .filter(|text| unique.insert(text.clone()))
                     .collect();
                 if seen.is_empty() {
                     return vec![Action::Notify(Notice {
@@ -5810,7 +5811,7 @@ mod tests {
         let expected = state.model.transcripts[&other]
             .user_messages()
             .next()
-            .map(str::to_owned);
+            .map(|text| text.into_owned());
         let saved = templates(&state)
             .into_iter()
             .find(|(name, _)| name == "background")

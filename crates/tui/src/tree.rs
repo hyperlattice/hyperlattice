@@ -130,8 +130,8 @@ fn nodes(state: &State, model: &Model) -> Vec<Node> {
                     }
                     (
                         NodeKind::User,
-                        first_line(text.as_str(), 56),
-                        text.as_str().to_owned(),
+                        first_line(&text.text(), 56),
+                        text.text().into_owned(),
                         false,
                         true,
                     )

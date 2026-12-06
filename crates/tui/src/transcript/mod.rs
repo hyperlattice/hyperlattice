@@ -64,7 +64,6 @@ pub enum CompressedText {
     Compressed {
         data: Arc<Vec<u8>>,
         uncompressed_len: usize,
-        text_cache: Arc<std::sync::OnceLock<String>>,
     },
 }
 
@@ -89,26 +88,6 @@ impl CompressedText {
         Self::Compressed {
             data: Arc::new(compressed),
             uncompressed_len: text.len(),
-            text_cache: Arc::new(std::sync::OnceLock::new()),
-        }
-    }
-
-    pub fn as_str(&self) -> &str {
-        match self {
-            Self::Inline(text) => text,
-            Self::Compressed {
-                data,
-                uncompressed_len,
-                text_cache,
-            } => text_cache.get_or_init(|| {
-                miniz_oxide::inflate::decompress_to_vec_with_limit(
-                    data,
-                    uncompressed_len.saturating_add(1),
-                )
-                .ok()
-                .and_then(|bytes| String::from_utf8(bytes).ok())
-                .unwrap_or_default()
-            }),
         }
     }
 
@@ -118,16 +97,16 @@ impl CompressedText {
             Self::Compressed {
                 data,
                 uncompressed_len,
-                text_cache,
-            } => Cow::Borrowed(text_cache.get_or_init(|| {
-                miniz_oxide::inflate::decompress_to_vec_with_limit(
+            } => {
+                let text = miniz_oxide::inflate::decompress_to_vec_with_limit(
                     data,
                     uncompressed_len.saturating_add(1),
                 )
                 .ok()
                 .and_then(|bytes| String::from_utf8(bytes).ok())
-                .unwrap_or_default()
-            })),
+                .unwrap_or_default();
+                Cow::Owned(text)
+            }
         }
     }
 
@@ -160,16 +139,13 @@ impl CompressedText {
         *self = Self::Compressed {
             data: Arc::new(compressed),
             uncompressed_len,
-            text_cache: Arc::new(std::sync::OnceLock::new()),
         };
     }
 
     pub fn memory_bytes(&self) -> usize {
         match self {
             Self::Inline(text) => text.capacity(),
-            Self::Compressed {
-                data, text_cache, ..
-            } => data.capacity() + text_cache.get().map_or(0, |text| text.capacity()),
+            Self::Compressed { data, .. } => data.capacity(),
         }
     }
 
@@ -835,18 +811,18 @@ impl Transcript {
             .push(Item::User(CompressedText::new(text.to_owned())));
     }
 
-    pub(crate) fn user_messages(&self) -> impl Iterator<Item = &str> {
+    pub(crate) fn user_messages(&self) -> impl Iterator<Item = Cow<'_, str>> {
         self.items.iter().rev().filter_map(|item| match item {
-            Item::User(text) => Some(text.as_str()),
+            Item::User(text) => Some(text.text()),
             _ => None,
         })
     }
 
-    pub fn checkpoints(&self) -> Vec<(usize, &str)> {
+    pub fn checkpoints(&self) -> Vec<(usize, Cow<'_, str>)> {
         self.items
             .iter()
             .filter_map(|item| match item {
-                Item::User(text) => Some(text.as_str()),
+                Item::User(text) => Some(text.text()),
                 _ => None,
             })
             .enumerate()
@@ -931,7 +907,7 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
             match item {
                 Item::User(text) => {
                     out.push_str("<div class=\"user\"><strong>User</strong><pre>");
-                    push_html_escaped(&mut out, text.as_str());
+                    push_html_escaped(&mut out, text.text().as_ref());
                     out.push_str("</pre></div>\n");
                 }
                 Item::Assistant(text) => {
@@ -1009,7 +985,7 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
         );
         for item in &self.items {
             let value = match item {
-                Item::User(text) => serde_json::json!({ "role": "user", "text": text.as_str() }),
+                Item::User(text) => serde_json::json!({ "role": "user", "text": text.text() }),
                 Item::Assistant(text) => {
                     serde_json::json!({ "role": "assistant", "text": text.text() })
                 }
@@ -1339,7 +1315,7 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
             match item {
                 Item::User(text) => {
                     out.push_str("## User\n\n");
-                    out.push_str(text.as_str());
+                    out.push_str(text.text().as_ref());
                     out.push_str("\n\n");
                 }
                 Item::Assistant(text) => {
@@ -3115,11 +3091,24 @@ mod tests {
         };
         assert!(text.compressed_len().is_some());
         assert!(text.compressed_len().unwrap() < prompt.len() / 2);
-        assert_eq!(text.as_str(), prompt);
-        assert_eq!(transcript.user_messages().next(), Some(prompt.as_str()));
+        assert_eq!(text.text(), prompt);
+        assert_eq!(
+            transcript.user_messages().next().as_deref(),
+            Some(prompt.as_str())
+        );
         assert_eq!(transcript.checkpoints()[0].1, prompt);
         assert!(transcript.to_markdown("Demo").contains(&prompt));
         assert!(transcript.to_html("Demo").contains("pasted diagnostic"));
+    }
+
+    #[test]
+    fn reading_compressed_text_does_not_retain_plaintext() {
+        let original = "plaintext cache check repeated\n".repeat(220);
+        let text = CompressedText::new(original.clone());
+        assert!(text.compressed_len().is_some());
+        let before = text.memory_bytes();
+        assert_eq!(text.text(), original);
+        assert_eq!(text.memory_bytes(), before);
     }
 
     #[test]
