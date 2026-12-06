@@ -33,7 +33,31 @@ impl Drop for TerminalGuard {
     }
 }
 
-pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
+pub(crate) fn parse_prefix_key(value: &str) -> Result<char> {
+    let key = value.trim().to_ascii_lowercase();
+    let key = key
+        .strip_prefix("ctrl-")
+        .or_else(|| key.strip_prefix("c-"))
+        .unwrap_or(&key);
+    let mut chars = key.chars();
+    let Some(ch) = chars.next() else {
+        bail!("mux prefix cannot be empty");
+    };
+    if chars.next().is_some() || !ch.is_ascii_alphabetic() {
+        bail!("mux prefix must be a control letter such as ctrl-a or ctrl-b");
+    }
+    Ok(ch)
+}
+
+fn matches_prefix(key: KeyEvent, prefix: char) -> bool {
+    key.code == KeyCode::Char(prefix) && key.modifiers == KeyModifiers::CONTROL
+}
+
+fn prefix_label(prefix: char) -> String {
+    format!("Ctrl-{}", prefix.to_ascii_uppercase())
+}
+
+pub async fn attach(client: Arc<MuxClient>, session: &str, prefix_key: char) -> Result<()> {
     if !std::io::IsTerminal::is_terminal(&std::io::stdin())
         || !std::io::IsTerminal::is_terminal(&std::io::stdout())
     {
@@ -60,7 +84,7 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
     if let Some(payload) = snapshots.borrow_and_update().clone()
         && let Some(snapshot) = decode_snapshot(&payload)
     {
-        draw(&snapshot)?;
+        draw(&snapshot, prefix_key)?;
         latest = Some(snapshot);
     }
     let mut prefix = false;
@@ -75,7 +99,7 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
                 let payload = snapshots.borrow_and_update().clone();
                 if let Some(payload) = payload
                     && let Some(snapshot) = decode_snapshot(&payload) {
-                        draw(&snapshot)?;
+                        draw(&snapshot, prefix_key)?;
                         latest = Some(snapshot);
                     }
             }
@@ -87,7 +111,7 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
                             if handle_prefix(&client, session, key, &latest).await? {
                                 break;
                             }
-                        } else if key.code == KeyCode::Char('b') && key.modifiers == KeyModifiers::CONTROL {
+                        } else if matches_prefix(key, prefix_key) {
                             prefix = true;
                         } else if key.code == KeyCode::Char('\\') && key.modifiers == KeyModifiers::CONTROL {
                             break;
@@ -204,7 +228,7 @@ async fn focus(client: &Arc<MuxClient>, session: &str, target: &str) -> Result<(
     Ok(())
 }
 
-fn draw(snapshot: &Snapshot) -> Result<()> {
+fn draw(snapshot: &Snapshot, prefix_key: char) -> Result<()> {
     let mut out = std::io::stdout().lock();
     out.write_all(b"\x1b[?25l")?;
     for pane in &snapshot.panes {
@@ -225,8 +249,10 @@ fn draw(snapshot: &Snapshot) -> Result<()> {
     write_move(&mut out, 0, status_y)?;
     out.write_all(b"\x1b[7m\x1b[2K")?;
     let status = format!(
-        " {} / {}  |  Ctrl-B d detach  c window  n/p pane  z zoom  x close ",
-        snapshot.session_label, snapshot.window_label
+        " {} / {}  |  {} d detach  c window  n/p pane  z zoom  x close ",
+        snapshot.session_label,
+        snapshot.window_label,
+        prefix_label(prefix_key)
     );
     out.write_all(status.as_bytes())?;
     out.write_all(b"\x1b[m")?;
@@ -337,4 +363,18 @@ pub fn encode_key(key: KeyEvent) -> Option<Vec<u8>> {
         _ => return None,
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_prefix_key;
+
+    #[test]
+    fn parses_control_prefix_letters() {
+        assert_eq!(parse_prefix_key("ctrl-a").unwrap(), 'a');
+        assert_eq!(parse_prefix_key("C-Z").unwrap(), 'z');
+        assert_eq!(parse_prefix_key("b").unwrap(), 'b');
+        assert!(parse_prefix_key("ctrl-1").is_err());
+        assert!(parse_prefix_key("ctrl-ab").is_err());
+    }
 }

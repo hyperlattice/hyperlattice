@@ -57,7 +57,15 @@ pub enum MuxCommand {
         wait: bool,
     },
     #[command(about = "Attach this terminal to a multiplexor session")]
-    Attach { session: String },
+    Attach {
+        session: String,
+        #[arg(
+            long,
+            value_name = "KEY",
+            help = "Command prefix key such as ctrl-a or ctrl-b (or HL_MUX_PREFIX)"
+        )]
+        prefix: Option<String>,
+    },
     #[command(about = "Type exact bytes into a multiplexor pane")]
     Send {
         text: Option<String>,
@@ -438,7 +446,13 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
         } => {
             run_or_split(&client, pane, Some(split), false, json, wait).await?;
         }
-        MuxCommand::Attach { session } => attach::attach(client, &session).await?,
+        MuxCommand::Attach { session, prefix } => {
+            let prefix = prefix
+                .or_else(|| std::env::var("HL_MUX_PREFIX").ok())
+                .unwrap_or_else(|| "ctrl-b".into());
+            let prefix = attach::parse_prefix_key(&prefix)?;
+            attach::attach(client, &session, prefix).await?
+        }
         MuxCommand::Send {
             text,
             block,
