@@ -93,6 +93,8 @@ enum CliCommand {
     ShellIntegration {
         #[arg(value_enum)]
         shell: shell_integration::ShellKind,
+        #[arg(long, help = "Install the hooks in the shell startup file")]
+        install: bool,
     },
     #[command(about = "Export machine-independent settings without credentials")]
     ExportSettings {
@@ -328,8 +330,12 @@ async fn run_cli(args: Args) -> Result<()> {
             }
             return Ok(());
         }
-        Some(CliCommand::ShellIntegration { shell }) => {
-            print!("{}", shell_integration::script(shell));
+        Some(CliCommand::ShellIntegration { shell, install }) => {
+            if install {
+                install_shell_integration(shell)?;
+            } else {
+                print!("{}", shell_integration::script(shell));
+            }
             return Ok(());
         }
         Some(CliCommand::ExportSettings { output, force }) => {
@@ -1761,43 +1767,42 @@ fn zsh_completion_block(path: &Path) -> String {
     )
 }
 
-fn update_zsh_profile(profile: &Path, completion: &Path) -> Result<bool> {
-    const BEGIN: &str = "# >>> Hyperlattice completions >>>";
-    const END: &str = "# <<< Hyperlattice completions <<<";
-    let block = zsh_completion_block(completion);
+fn update_marked_profile_block(profile: &Path, block: &str, label: &str) -> Result<bool> {
+    let begin = format!("# >>> Hyperlattice {label} >>>");
+    let end = format!("# <<< Hyperlattice {label} <<<");
     let existing = match std::fs::read_to_string(profile) {
         Ok(existing) => existing,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(error) => return Err(error.into()),
     };
-    if existing.contains(&block) {
+    if existing.contains(block) {
         return Ok(false);
     }
     let mut out = Vec::new();
     let mut lines = existing.lines();
     let mut replaced = false;
     while let Some(line) = lines.next() {
-        if line != BEGIN {
+        if line != begin {
             out.push(line.to_owned());
             continue;
         }
         if replaced {
             bail!(
-                "multiple Hyperlattice completion blocks in {}",
+                "multiple Hyperlattice {label} blocks in {}",
                 profile.display()
             );
         }
         out.extend(block.lines().map(str::to_owned));
         let mut closed = false;
         for following in lines.by_ref() {
-            if following == END {
+            if following == end {
                 closed = true;
                 break;
             }
         }
         if !closed {
             bail!(
-                "unfinished Hyperlattice completion block in {}",
+                "unfinished Hyperlattice {label} block in {}",
                 profile.display()
             );
         }
@@ -1817,6 +1822,68 @@ fn update_zsh_profile(profile: &Path, completion: &Path) -> Result<bool> {
     backup_file(profile, "shell profile")?;
     atomic_write(profile, updated.as_bytes())?;
     Ok(true)
+}
+
+fn update_zsh_profile(profile: &Path, completion: &Path) -> Result<bool> {
+    update_marked_profile_block(profile, &zsh_completion_block(completion), "completions")
+}
+
+fn shell_integration_block(shell: shell_integration::ShellKind) -> String {
+    let shell_name = shell.as_str();
+    let command = if shell == shell_integration::ShellKind::Fish {
+        "hyperlattice shell-integration fish | source".to_owned()
+    } else {
+        format!("eval \"$(hyperlattice shell-integration {shell_name})\"")
+    };
+    format!(
+        "# >>> Hyperlattice shell integration >>>\n{command}\n# <<< Hyperlattice shell integration <<<\n"
+    )
+}
+
+fn shell_integration_profile(shell: shell_integration::ShellKind) -> Result<PathBuf> {
+    let Some(home) = dirs::home_dir() else {
+        bail!("home folder unavailable");
+    };
+    match shell {
+        shell_integration::ShellKind::Bash => Ok(home.join(".bashrc")),
+        shell_integration::ShellKind::Zsh => {
+            let zdotdir = std::env::var_os("ZDOTDIR")
+                .filter(|path| !path.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or(home);
+            Ok(zdotdir.join(".zshrc"))
+        }
+        shell_integration::ShellKind::Fish => {
+            let config = std::env::var_os("XDG_CONFIG_HOME")
+                .filter(|path| !path.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| home.join(".config"));
+            Ok(config.join("fish").join("config.fish"))
+        }
+    }
+}
+
+fn install_shell_integration(shell: shell_integration::ShellKind) -> Result<()> {
+    let profile = shell_integration_profile(shell)?;
+    let changed = update_marked_profile_block(
+        &profile,
+        &shell_integration_block(shell),
+        "shell integration",
+    )?;
+    if changed {
+        println!(
+            "Installed {} shell integration in {}. Open a new shell to use it.",
+            shell.as_str(),
+            profile.display()
+        );
+    } else {
+        println!(
+            "{} shell integration is already installed in {}.",
+            shell.as_str(),
+            profile.display()
+        );
+    }
+    Ok(())
 }
 
 fn install_completion(
@@ -2102,6 +2169,30 @@ mod tests {
         let other: eyre::Report =
             std::io::Error::new(std::io::ErrorKind::NotFound, "missing").into();
         assert!(!is_broken_pipe(&other));
+    }
+
+    #[test]
+    fn shell_integration_blocks_install_once_and_replace_marked_content() {
+        let temp = tempfile::tempdir().unwrap();
+        let profile = temp.path().join("config.fish");
+        let block = shell_integration_block(shell_integration::ShellKind::Fish);
+        assert!(block.contains("hyperlattice shell-integration fish | source"));
+        assert!(update_marked_profile_block(&profile, &block, "shell integration").unwrap());
+        assert!(!update_marked_profile_block(&profile, &block, "shell integration").unwrap());
+        let installed = std::fs::read_to_string(&profile).unwrap();
+        assert_eq!(
+            installed.matches("Hyperlattice shell integration").count(),
+            2
+        );
+
+        let updated = block.replace("fish | source", "fish --new | source");
+        assert!(update_marked_profile_block(&profile, &updated, "shell integration").unwrap());
+        let installed = std::fs::read_to_string(&profile).unwrap();
+        assert!(installed.contains("fish --new"));
+        assert_eq!(
+            installed.matches("Hyperlattice shell integration").count(),
+            2
+        );
     }
 
     #[test]
