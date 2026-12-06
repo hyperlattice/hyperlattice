@@ -787,6 +787,14 @@ fn shell_quote(value: &str) -> String {
     }
 }
 
+fn validate_command_environment(name: &str, value: &str) -> Result<()> {
+    if cfg!(windows) && name.eq_ignore_ascii_case("PATHEXT") && value.split(';').any(str::is_empty)
+    {
+        bail!("PATHEXT cannot contain empty entries on Windows");
+    }
+    Ok(())
+}
+
 fn build_command(
     spec: &crate::model::CommandSpec,
     session_environment: &BTreeMap<String, String>,
@@ -828,12 +836,15 @@ fn build_command(
         command
     };
     for (name, value) in session_environment {
+        validate_command_environment(name, value)?;
         command.env(name, value);
     }
     for entry in &spec.env {
         if let Some((name, value)) = entry.split_once('=') {
+            validate_command_environment(name, value)?;
             command.env(name, value);
         } else if let Ok(value) = std::env::var(entry) {
+            validate_command_environment(entry, &value)?;
             command.env(entry, value);
         }
     }
