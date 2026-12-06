@@ -19,6 +19,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, broadcast, mpsc};
 use uuid::Uuid;
@@ -601,11 +602,83 @@ async fn handle_request(
         } => wait_target(state, target, session, timeout_ms)
             .await
             .map(Response::Wait),
+        Request::ReadFile {
+            path,
+            offset,
+            max_bytes,
+        } => read_file(path, offset, max_bytes)
+            .await
+            .map(Response::FileRead),
+        Request::WriteFile {
+            path,
+            offset,
+            data_base64,
+            truncate,
+        } => write_file(path, offset, data_base64, truncate)
+            .await
+            .map(Response::FileWrite),
         Request::SubscribeEvents { session, all } => {
             subscribe_events(state, session, all, outgoing);
             Ok(Response::EventsSubscribed)
         }
     }
+}
+
+async fn read_file(path: String, offset: u64, max_bytes: usize) -> Result<wire::FileReadResult> {
+    let mut file = tokio::fs::File::open(&path)
+        .await
+        .with_context(|| format!("could not open {path}"))?;
+    let size = file.metadata().await?.len();
+    if offset > size {
+        bail!("file offset {offset} is beyond end of {path} ({size} bytes)");
+    }
+    let amount = max_bytes
+        .min(wire::MAX_FILE_TRANSFER_CHUNK)
+        .min((size - offset) as usize);
+    file.seek(std::io::SeekFrom::Start(offset)).await?;
+    let mut bytes = vec![0_u8; amount];
+    file.read_exact(&mut bytes).await?;
+    let eof = offset + amount as u64 >= size;
+    Ok(wire::FileReadResult {
+        data_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
+        eof,
+        size,
+    })
+}
+
+async fn write_file(
+    path: String,
+    offset: u64,
+    data_base64: String,
+    truncate: bool,
+) -> Result<wire::FileWriteResult> {
+    let bytes = base64::engine::general_purpose::STANDARD.decode(data_base64)?;
+    if bytes.len() > wire::MAX_FILE_TRANSFER_CHUNK {
+        bail!(
+            "file chunks are limited to {} bytes",
+            wire::MAX_FILE_TRANSFER_CHUNK
+        );
+    }
+    if truncate && offset != 0 {
+        bail!("truncating file writes must start at offset zero");
+    }
+    let mut options = tokio::fs::OpenOptions::new();
+    options.create(true).write(true);
+    if truncate {
+        options.truncate(true);
+    }
+    let mut file = options
+        .open(&path)
+        .await
+        .with_context(|| format!("could not open {path}"))?;
+    file.seek(std::io::SeekFrom::Start(offset)).await?;
+    file.write_all(&bytes).await?;
+    file.flush().await?;
+    let size = file.metadata().await?.len();
+    Ok(wire::FileWriteResult {
+        written: bytes.len(),
+        size,
+    })
 }
 
 fn spawn_process(

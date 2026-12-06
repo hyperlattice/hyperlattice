@@ -16,6 +16,7 @@ pub const FRAME_EVENT: u8 = 8;
 pub const FRAME_DETACH: u8 = 9;
 
 pub const MAX_FRAME: usize = 96 * 1024 * 1024;
+pub const MAX_FILE_TRANSFER_CHUNK: usize = 48 * 1024;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Hello {
@@ -154,6 +155,17 @@ pub enum Request {
         session: Option<String>,
         timeout_ms: Option<u64>,
     },
+    ReadFile {
+        path: String,
+        offset: u64,
+        max_bytes: usize,
+    },
+    WriteFile {
+        path: String,
+        offset: u64,
+        data_base64: String,
+        truncate: bool,
+    },
     SubscribeEvents {
         session: Option<String>,
         all: bool,
@@ -232,6 +244,19 @@ pub struct WaitResult {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FileReadResult {
+    pub data_base64: String,
+    pub eof: bool,
+    pub size: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FileWriteResult {
+    pub written: usize,
+    pub size: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Response {
     Pong,
     ServerStatus(ServerStatus),
@@ -246,6 +271,8 @@ pub enum Response {
     Capture(CaptureResult),
     Attach(AttachAccept),
     Wait(WaitResult),
+    FileRead(FileReadResult),
+    FileWrite(FileWriteResult),
     EventsSubscribed,
     Done,
 }

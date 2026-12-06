@@ -4,7 +4,7 @@ use crate::model::{CaptureFormat, PaneStatus, SplitDirection};
 use crate::server::{
     read_server_file, run_server, server_executable, server_executable_is_companion, start_detached,
 };
-use crate::wire::{Request, Response, SpawnRequest};
+use crate::wire::{MAX_FILE_TRANSFER_CHUNK, Request, Response, SpawnRequest};
 use base64::Engine as _;
 use clap::{Args, Subcommand, ValueEnum};
 use eyre::{Result, bail, eyre};
@@ -12,6 +12,7 @@ use serde_json::json;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use tokio::io::AsyncReadExt as _;
 
 #[derive(Debug, Subcommand)]
 pub enum MuxCommand {
@@ -77,6 +78,13 @@ pub enum MuxCommand {
         session: Option<String>,
         #[arg(long, short)]
         window: Option<String>,
+    },
+    #[command(about = "Copy a local file to a server-local path")]
+    Upload { local: PathBuf, remote: String },
+    #[command(about = "Copy a server-local file to a local path or stdout")]
+    Download {
+        remote: String,
+        local: Option<PathBuf>,
     },
     #[command(about = "Print a pane's screen and scrollback")]
     Capture {
@@ -466,6 +474,88 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
             for key in keys {
                 let bytes = key_bytes(&key).ok_or_else(|| eyre!("unknown key: {key}"))?;
                 input(&client, block.clone(), session.clone(), &bytes).await?;
+            }
+        }
+        MuxCommand::Upload { local, remote } => {
+            let mut file = tokio::fs::File::open(&local)
+                .await
+                .map_err(|error| eyre!("could not open {}: {error}", local.display()))?;
+            let mut bytes = vec![0_u8; MAX_FILE_TRANSFER_CHUNK];
+            let mut offset = 0_u64;
+            let mut first = true;
+            loop {
+                let count = file.read(&mut bytes).await?;
+                if count == 0 {
+                    if first {
+                        client
+                            .request(Request::WriteFile {
+                                path: remote.clone(),
+                                offset: 0,
+                                data_base64: String::new(),
+                                truncate: true,
+                            })
+                            .await?;
+                    }
+                    break;
+                }
+                let Response::FileWrite(result) = client
+                    .request(Request::WriteFile {
+                        path: remote.clone(),
+                        offset,
+                        data_base64: base64::engine::general_purpose::STANDARD
+                            .encode(&bytes[..count]),
+                        truncate: first,
+                    })
+                    .await?
+                else {
+                    bail!("unexpected mux response");
+                };
+                first = false;
+                offset += result.written as u64;
+            }
+            println!("uploaded {offset} bytes to {remote}");
+        }
+        MuxCommand::Download { remote, local } => {
+            let mut file = local
+                .as_ref()
+                .map(std::fs::File::create)
+                .transpose()
+                .map_err(|error| {
+                    eyre!(
+                        "could not create {}: {error}",
+                        local.as_ref().unwrap().display()
+                    )
+                })?;
+            let mut stdout = std::io::stdout();
+            let mut offset = 0_u64;
+            loop {
+                let Response::FileRead(chunk) = client
+                    .request(Request::ReadFile {
+                        path: remote.clone(),
+                        offset,
+                        max_bytes: MAX_FILE_TRANSFER_CHUNK,
+                    })
+                    .await?
+                else {
+                    bail!("unexpected mux response");
+                };
+                let bytes = base64::engine::general_purpose::STANDARD.decode(&chunk.data_base64)?;
+                if let Some(file) = file.as_mut() {
+                    file.write_all(&bytes)?;
+                } else {
+                    stdout.write_all(&bytes)?;
+                    stdout.flush()?;
+                }
+                offset += bytes.len() as u64;
+                if chunk.eof {
+                    break;
+                }
+                if bytes.is_empty() {
+                    bail!("file download made no progress");
+                }
+            }
+            if let Some(local) = local {
+                println!("downloaded {offset} bytes to {}", local.display());
             }
         }
         MuxCommand::Capture {

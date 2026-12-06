@@ -205,3 +205,51 @@ async fn wait_reports_command_exit_status() {
     assert_eq!(result.exit_status, Some(23));
     assert!(!result.timed_out);
 }
+
+#[tokio::test]
+async fn file_transfer_writes_and_reads_chunked_bytes() {
+    let (temp, client) = server_client().await;
+    let path = temp.path().join("transfer.bin");
+    let path_string = path.display().to_string();
+    for (offset, bytes, truncate) in [
+        (0_u64, b"hello ".as_slice(), true),
+        (6, b"world".as_slice(), false),
+    ] {
+        let Response::FileWrite(result) = client
+            .request(Request::WriteFile {
+                path: path_string.clone(),
+                offset,
+                data_base64: base64::Engine::encode(
+                    &base64::engine::general_purpose::STANDARD,
+                    bytes,
+                ),
+                truncate,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        assert_eq!(result.written, bytes.len());
+    }
+    assert_eq!(std::fs::read(&path).unwrap(), b"hello world");
+    let Response::FileRead(chunk) = client
+        .request(Request::ReadFile {
+            path: path_string,
+            offset: 4,
+            max_bytes: 1024,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let bytes: Vec<u8> = base64::Engine::decode(
+        &base64::engine::general_purpose::STANDARD,
+        chunk.data_base64,
+    )
+    .unwrap();
+    assert_eq!(bytes, b"o world");
+    assert!(chunk.eof);
+    assert_eq!(chunk.size, 11);
+}
