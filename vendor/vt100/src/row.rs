@@ -844,6 +844,45 @@ impl Row {
         prev_pos: Option<crate::grid::Pos>,
         prev_attrs: Option<crate::attrs::Attrs>,
     ) -> (crate::grid::Pos, crate::attrs::Attrs) {
+        if start == 0 && width >= self.cols() {
+            let compressed = match &self.storage {
+                RowStorage::Plain(bytes) if bytes.iter().all(|byte| *byte != 0) => {
+                    Some((bytes.as_slice(), crate::attrs::Attrs::default()))
+                }
+                RowStorage::StyledPlain { bytes, cells }
+                    if (!self.dirty || self.fresh_len == self.cols())
+                        && bytes.iter().all(|byte| *byte != 0) =>
+                {
+                    Some((bytes.as_ref(), styled_attrs(cells)))
+                }
+                _ => None,
+            };
+            if let Some((bytes, attrs)) = compressed {
+                let first_pos = crate::grid::Pos { row, col: start };
+                let prev_pos = prev_pos.unwrap_or(first_pos);
+                if first_pos != prev_pos
+                    && (!wrapping
+                        || prev_pos.row + 1 != first_pos.row
+                        || prev_pos.col < self.cols()
+                        || first_pos.col != 0)
+                {
+                    crate::term::MoveFromTo::new(prev_pos, first_pos).write_buf(contents);
+                }
+                let mut prev_attrs = prev_attrs.unwrap_or_default();
+                if prev_attrs != attrs {
+                    attrs.write_escape_code_diff(contents, &prev_attrs);
+                    prev_attrs = attrs;
+                }
+                contents.extend_from_slice(bytes);
+                return (
+                    crate::grid::Pos {
+                        row,
+                        col: self.cols(),
+                    },
+                    prev_attrs,
+                );
+            }
+        }
         let mut prev_was_wide = false;
         let default_cell = crate::Cell::new();
 

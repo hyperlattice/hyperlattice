@@ -89,3 +89,43 @@ fn alternate_screen_and_edit_controls_retain_contents() {
     assert_eq!(cell(&parser, 0, 3).contents(), "n");
     assert!(!cell(&parser, 0, 4).has_contents());
 }
+
+#[test]
+fn full_plain_rows_format_as_contiguous_bytes() {
+    let mut parser = vt100::Parser::new(2, 8, 20);
+    parser.process(b"abcdefgh");
+
+    let row = parser.screen().rows_formatted(0, 8).next().unwrap();
+    assert_eq!(row, b"abcdefgh");
+}
+
+#[test]
+fn full_uniform_styled_rows_keep_their_style_prefix() {
+    let mut parser = vt100::Parser::new(2, 8, 20);
+    parser.process(b"\x1b[32mabcdefgh");
+
+    let row = parser.screen().rows_formatted(0, 8).next().unwrap();
+    assert_eq!(row, b"\x1b[32mabcdefgh");
+    assert_eq!(cell(&parser, 0, 0).fgcolor(), Color::Idx(2));
+}
+
+#[test]
+fn formatted_full_rows_advance_to_later_rows() {
+    let mut parser = vt100::Parser::new(3, 8, 20);
+    parser.process(b"abcdefgh\r\nijklmnop");
+
+    let contents = parser.screen().contents_formatted();
+    let first = contents
+        .windows(8)
+        .position(|part| part == b"abcdefgh")
+        .unwrap();
+    let second = contents
+        .windows(8)
+        .position(|part| part == b"ijklmnop")
+        .unwrap();
+    assert!(first < second);
+    assert!(
+        contents.windows(2).any(|part| part == b"\r\n"),
+        "formatted rows must move the cursor to the second row: {contents:?}"
+    );
+}

@@ -328,7 +328,7 @@ impl Screen {
             // number of rows in a grid is stored in a u16 (see Size), so
             // visible_rows can never return enough rows to overflow here
             let i = i.try_into().unwrap();
-            let mut contents = vec![];
+            let mut contents = Vec::with_capacity(usize::from(width) + 32);
             row.write_contents_formatted(
                 &mut contents,
                 start,
