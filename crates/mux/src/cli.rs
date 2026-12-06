@@ -841,6 +841,19 @@ async fn window_command(client: &Arc<MuxClient>, command: WindowCommand) -> Resu
             index,
             session,
         } => {
+            let Response::ServerStatus(status) = client.request(Request::ServerStatus).await?
+            else {
+                bail!("unexpected mux response");
+            };
+            if !status
+                .capabilities
+                .iter()
+                .any(|capability| capability == "move_window")
+            {
+                bail!(
+                    "mux server is too old for moving windows; restart it when no sessions are needed"
+                );
+            }
             client
                 .request(Request::MoveWindow {
                     target,
