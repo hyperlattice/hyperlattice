@@ -290,7 +290,13 @@ fn is_broken_pipe(error: &eyre::Report) -> bool {
 
 fn terminal_safe(text: &str) -> String {
     text.chars()
-        .map(|ch| if ch.is_control() { '\u{fffd}' } else { ch })
+        .flat_map(|character| {
+            if character.is_control() {
+                character.escape_default().collect::<Vec<_>>()
+            } else {
+                vec![character]
+            }
+        })
         .collect()
 }
 
@@ -564,7 +570,10 @@ async fn run_cli(args: Args) -> Result<()> {
                         out,
                         "{}\t{}\t{}",
                         session.id,
-                        account.map_or_else(|| "unknown".into(), |account| account.slug()),
+                        account.map_or_else(
+                            || "unknown".into(),
+                            |account| terminal_safe(&account.slug())
+                        ),
                         terminal_safe(&session.title)
                     )?;
                 }
@@ -2097,7 +2106,7 @@ mod tests {
     #[test]
     fn terminal_safe_replaces_control_characters() {
         assert_eq!(terminal_safe("safe"), "safe");
-        assert_eq!(terminal_safe("bad\n\u{1b}title"), "bad��title");
+        assert_eq!(terminal_safe("bad\n\u{1b}title"), r"bad\n\u{1b}title");
     }
 
     #[test]
