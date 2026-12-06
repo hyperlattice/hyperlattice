@@ -8,7 +8,7 @@ use hl_core::{
 use hl_engine::{EngineHandle, history};
 use serde::Serialize;
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::time::{Instant, timeout};
 
@@ -40,6 +40,18 @@ pub struct ExecOptions {
     pub output_last_message: Option<PathBuf>,
     pub json: bool,
     pub prefs_path: PathBuf,
+}
+
+fn comparable_workspace_path(path: &Path) -> PathBuf {
+    let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let text = path.to_string_lossy();
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = text.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path
+    }
 }
 
 fn image_mime(data: &[u8]) -> Option<&'static str> {
@@ -365,6 +377,35 @@ async fn execute(
                 .is_some_and(|account| account_matches(account, wanted))
         })
     };
+    let target_meta = if let Some(session) = options.session {
+        snapshot
+            .sessions
+            .iter()
+            .find(|meta| meta.id == session)
+            .cloned()
+    } else if options.last {
+        snapshot
+            .sessions
+            .iter()
+            .filter(|meta| !meta.archived && account_matches_session(meta))
+            .max_by_key(|meta| meta.updated_at)
+            .cloned()
+    } else if let Some(session) = options.fork {
+        snapshot
+            .sessions
+            .iter()
+            .find(|meta| meta.id == session)
+            .cloned()
+    } else {
+        None
+    };
+    let recall_cwd = comparable_workspace_path(
+        target_meta
+            .as_ref()
+            .map(|meta| meta.cwd.as_path())
+            .unwrap_or(options.cwd.as_path()),
+    );
+    let target_id = target_meta.as_ref().map(|meta| meta.id);
     let mut prompt = options.prompt;
     let mut context_selectors: Vec<(String, bool)> = options
         .context_session
@@ -395,7 +436,7 @@ async fn execute(
             .sessions
             .iter()
             .filter(|session| !session.archived)
-            .filter(|session| Some(session.id) != options.session)
+            .filter(|session| Some(session.id) != target_id)
             .filter(|session| !explicit.contains(&session.id))
             .filter(|session| {
                 wanted.as_ref().is_none_or(|wanted| {
@@ -407,14 +448,15 @@ async fn execute(
                 })
             })
             .filter(|session| {
-                session.cwd == options.cwd
-                    || options.cwd.starts_with(&session.cwd)
-                    || session.cwd.starts_with(&options.cwd)
+                let session_cwd = comparable_workspace_path(&session.cwd);
+                session_cwd == recall_cwd
+                    || recall_cwd.starts_with(&session_cwd)
+                    || session_cwd.starts_with(&recall_cwd)
             })
             .collect();
         recent.sort_by_key(|session| std::cmp::Reverse(session.updated_at));
         recent.truncate(count);
-        if recent.is_empty() {
+        if recent.is_empty() && context_selectors.is_empty() {
             bail!("--context-recent found no sessions in this workspace");
         }
         context_selectors.extend(
@@ -926,7 +968,20 @@ fn permission_mode(capabilities: Option<&Capabilities>, requested: Permission) -
 
 #[cfg(test)]
 mod tests {
-    use super::{image_mime, load_attachments};
+    use super::{comparable_workspace_path, image_mime, load_attachments};
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn comparable_workspace_path_removes_windows_extended_prefixes() {
+        assert_eq!(
+            comparable_workspace_path(Path::new(r"\\?\C:\work\project")),
+            PathBuf::from(r"C:\work\project")
+        );
+        assert_eq!(
+            comparable_workspace_path(Path::new(r"\\?\UNC\server\share\project")),
+            PathBuf::from(r"\\server\share\project")
+        );
+    }
 
     #[test]
     fn image_mime_reads_common_magic_bytes() {
