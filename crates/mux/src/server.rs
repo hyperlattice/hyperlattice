@@ -290,7 +290,19 @@ impl vt100::Callbacks for PaneCallbacks {
         params: &[&[u16]],
         final_char: char,
     ) {
-        if first == Some(b'?') && second == Some(b'$') && final_char == 'p' {
+        if first.is_none() && second.is_none() && final_char == 'x' && matches!(params, [[0 | 1]]) {
+            let response_mode = params[0][0] + 2;
+            self.replies
+                .extend_from_slice(format!("\x1b[{response_mode};1;1;112;112;1;0x").as_bytes());
+        } else if first == Some(b'>')
+            && second.is_none()
+            && final_char == 'q'
+            && matches!(params, [] | [[0]])
+        {
+            self.replies.extend_from_slice(
+                format!("\x1bP>|Hyperlattice({})\x1b\\", env!("CARGO_PKG_VERSION")).as_bytes(),
+            );
+        } else if first == Some(b'?') && second == Some(b'$') && final_char == 'p' {
             if let [[mode]] = params {
                 let value = dec_mode_state(screen, *mode).map_or(0, |set| if set { 1 } else { 2 });
                 self.replies
@@ -2135,6 +2147,26 @@ mod tests {
         let mut parser = vt100::Parser::new_with_callbacks(4, 8, 0, PaneCallbacks::default());
         parser.process(b"\x1b[2;3r\x1b[?6h\x1b[1;1H\x1b[?6n");
         assert_eq!(parser.callbacks().replies, b"\x1b[?1;1R".to_vec());
+    }
+
+    #[test]
+    fn terminal_parameter_queries_receive_replies() {
+        let mut parser = vt100::Parser::new_with_callbacks(4, 8, 0, PaneCallbacks::default());
+        parser.process(b"\x1b[0x\x1b[1x");
+        assert_eq!(
+            parser.callbacks().replies,
+            b"\x1b[2;1;1;112;112;1;0x\x1b[3;1;1;112;112;1;0x".to_vec()
+        );
+    }
+
+    #[test]
+    fn terminal_version_queries_receive_replies() {
+        let mut parser = vt100::Parser::new_with_callbacks(4, 8, 0, PaneCallbacks::default());
+        parser.process(b"\x1b[>0q");
+        assert_eq!(
+            parser.callbacks().replies,
+            format!("\x1bP>|Hyperlattice({})\x1b\\", env!("CARGO_PKG_VERSION")).into_bytes()
+        );
     }
 
     #[test]
