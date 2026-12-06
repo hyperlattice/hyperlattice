@@ -366,31 +366,24 @@ fn push_html_escaped(html: &mut String, text: &str) {
     }
 }
 
-fn render_html_row<'a>(
-    html: &mut String,
-    cells: impl Iterator<Item = &'a vt100::Cell>,
-    width: u16,
-) {
-    let cells = cells.take(usize::from(width)).collect::<Vec<_>>();
-    let mut end = cells.len();
-    while end > 0 {
-        let cell = cells[end - 1];
-        if cell.has_contents() || !HtmlCellStyle::from_cell(cell).is_default() {
-            break;
+fn trimmed_cell_end<'a>(cells: impl Iterator<Item = &'a vt100::Cell>, width: u16) -> usize {
+    let mut end = 0;
+    for (index, cell) in cells.take(usize::from(width)).enumerate() {
+        if cell.has_contents() || cell.has_nondefault_style() {
+            end = index + 1;
         }
-        end -= 1;
     }
+    end
+}
 
+fn render_html_row<'a>(html: &mut String, cells: impl Iterator<Item = &'a vt100::Cell>) {
     let mut active_style = None::<HtmlCellStyle>;
-    let mut text = String::new();
-    for cell in &cells[..end] {
+    for cell in cells {
         if cell.is_wide_continuation() {
             continue;
         }
         let style = HtmlCellStyle::from_cell(cell);
         if active_style != Some(style) {
-            push_html_escaped(html, &text);
-            text.clear();
             if active_style.is_some() {
                 html.push_str("</span>");
             }
@@ -403,12 +396,11 @@ fn render_html_row<'a>(
             }
         }
         if cell.has_contents() {
-            text.push_str(cell.contents());
+            push_html_escaped(html, cell.contents());
         } else {
-            text.push(' ');
+            html.push(' ');
         }
     }
-    push_html_escaped(html, &text);
     if active_style.is_some() {
         html.push_str("</span>");
     }
@@ -470,18 +462,9 @@ fn style_sgr(style: HtmlCellStyle) -> Vec<u8> {
     codes.join(b";".as_slice())
 }
 
-fn render_vt_row<'a>(out: &mut Vec<u8>, cells: impl Iterator<Item = &'a vt100::Cell>, width: u16) {
-    let cells = cells.take(usize::from(width)).collect::<Vec<_>>();
-    let mut end = cells.len();
-    while end > 0 {
-        let cell = cells[end - 1];
-        if cell.has_contents() || !HtmlCellStyle::from_cell(cell).is_default() {
-            break;
-        }
-        end -= 1;
-    }
+fn render_vt_row<'a>(out: &mut Vec<u8>, cells: impl Iterator<Item = &'a vt100::Cell>) {
     let mut active = HtmlCellStyle::default();
-    for cell in &cells[..end] {
+    for cell in cells {
         if cell.is_wide_continuation() {
             continue;
         }
@@ -524,8 +507,12 @@ pub fn capture_vt_scoped(
     if include_scrollback {
         for row in window.scrollback_start..window.scrollback_end {
             let row_start = out.len();
+            let end = screen
+                .scrollback_row_cells(row)
+                .map(|cells| trimmed_cell_end(cells, cols))
+                .unwrap_or(0);
             if let Some(cells) = screen.scrollback_row_cells(row) {
-                render_vt_row(&mut out, cells, cols);
+                render_vt_row(&mut out, cells.take(end));
             }
             let row_end = out.len();
             if !(unwrap && screen.scrollback_row_wrapped(row)) {
@@ -538,8 +525,12 @@ pub fn capture_vt_scoped(
     }
     for row in window.screen_start as u16..rows {
         let row_start = out.len();
+        let end = screen
+            .row_cells(row)
+            .map(|cells| trimmed_cell_end(cells, cols))
+            .unwrap_or(0);
         if let Some(cells) = screen.row_cells(row) {
-            render_vt_row(&mut out, cells, cols);
+            render_vt_row(&mut out, cells.take(end));
         }
         let row_end = out.len();
         if !(unwrap && screen.row_wrapped(row)) {
@@ -574,8 +565,12 @@ pub fn capture_html_scoped(
     let mut body = String::new();
     if include_scrollback {
         for row in window.scrollback_start..window.scrollback_end {
+            let end = screen
+                .scrollback_row_cells(row)
+                .map(|cells| trimmed_cell_end(cells, cols))
+                .unwrap_or(0);
             if let Some(cells) = screen.scrollback_row_cells(row) {
-                render_html_row(&mut body, cells, cols);
+                render_html_row(&mut body, cells.take(end));
             }
             if !(unwrap && screen.scrollback_row_wrapped(row)) {
                 body.push('\n');
@@ -583,8 +578,12 @@ pub fn capture_html_scoped(
         }
     }
     for row in window.screen_start as u16..rows {
+        let end = screen
+            .row_cells(row)
+            .map(|cells| trimmed_cell_end(cells, cols))
+            .unwrap_or(0);
         if let Some(cells) = screen.row_cells(row) {
-            render_html_row(&mut body, cells, cols);
+            render_html_row(&mut body, cells.take(end));
         }
         if !(unwrap && screen.row_wrapped(row)) {
             body.push('\n');
