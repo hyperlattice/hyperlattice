@@ -33,7 +33,7 @@ impl Drop for TerminalGuard {
     }
 }
 
-pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
+pub async fn attach(client: Arc<MuxClient>, session: &str, read_only: bool) -> Result<()> {
     if !std::io::IsTerminal::is_terminal(&std::io::stdin())
         || !std::io::IsTerminal::is_terminal(&std::io::stdout())
     {
@@ -60,7 +60,7 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
     if let Some(payload) = snapshots.borrow_and_update().clone()
         && let Some(snapshot) = decode_snapshot(&payload)
     {
-        draw(&snapshot, latest.as_ref())?;
+        draw(&snapshot, latest.as_ref(), read_only)?;
         latest = Some(snapshot);
     }
     let mut prefix = false;
@@ -75,14 +75,26 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
                 let payload = snapshots.borrow_and_update().clone();
                 if let Some(payload) = payload
                     && let Some(snapshot) = decode_snapshot(&payload) {
-                        draw(&snapshot, latest.as_ref())?;
+                        draw(&snapshot, latest.as_ref(), read_only)?;
                         latest = Some(snapshot);
                     }
             }
             key = events.next() => {
                 match key {
                     Some(Ok(Event::Key(key))) => {
-                        if prefix {
+                        if read_only {
+                            if key.code == KeyCode::Char('\\') && key.modifiers == KeyModifiers::CONTROL {
+                                break;
+                            }
+                            if prefix {
+                                prefix = false;
+                                if key.code == KeyCode::Char('d') {
+                                    break;
+                                }
+                            } else if key.code == KeyCode::Char('b') && key.modifiers == KeyModifiers::CONTROL {
+                                prefix = true;
+                            }
+                        } else if prefix {
                             prefix = false;
                             if handle_prefix(&client, session, key, &latest).await? {
                                 break;
@@ -98,20 +110,24 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
                         }
                     }
                     Some(Ok(Event::Resize(cols, rows))) => {
-                        let client = Arc::clone(&client);
-                        let session = session.to_owned();
-                        tokio::spawn(async move {
-                            let _ = client
-                                .request(Request::AttachResize {
-                                    session,
-                                    rows: rows.saturating_sub(1).max(1),
-                                    cols,
-                                })
-                                .await;
-                        });
+                        if !read_only {
+                            let client = Arc::clone(&client);
+                            let session = session.to_owned();
+                            tokio::spawn(async move {
+                                let _ = client
+                                    .request(Request::AttachResize {
+                                        session,
+                                        rows: rows.saturating_sub(1).max(1),
+                                        cols,
+                                    })
+                                    .await;
+                            });
+                        }
                     }
                     Some(Ok(Event::Paste(text))) => {
-                        if let Some(pane) = latest.as_ref().and_then(focused_pane) {
+                        if !read_only
+                            && let Some(pane) = latest.as_ref().and_then(focused_pane)
+                        {
                             client.input(&pane, text.as_bytes()).await?;
                         }
                     }
@@ -204,15 +220,19 @@ async fn focus(client: &Arc<MuxClient>, session: &str, target: &str) -> Result<(
     Ok(())
 }
 
-fn draw(snapshot: &Snapshot, previous: Option<&Snapshot>) -> Result<()> {
-    let frame = render_frame(snapshot, previous)?;
+fn draw(snapshot: &Snapshot, previous: Option<&Snapshot>, read_only: bool) -> Result<()> {
+    let frame = render_frame(snapshot, previous, read_only)?;
     let mut out = std::io::stdout().lock();
     out.write_all(&frame)?;
     out.flush()?;
     Ok(())
 }
 
-fn render_frame(snapshot: &Snapshot, previous: Option<&Snapshot>) -> std::io::Result<Vec<u8>> {
+fn render_frame(
+    snapshot: &Snapshot,
+    previous: Option<&Snapshot>,
+    read_only: bool,
+) -> std::io::Result<Vec<u8>> {
     let structural_change = previous.is_none_or(|previous| {
         previous.cols != snapshot.cols
             || previous.rows != snapshot.rows
@@ -265,8 +285,13 @@ fn render_frame(snapshot: &Snapshot, previous: Option<&Snapshot>) -> std::io::Re
     let status_y = snapshot.rows;
     write_move(&mut out, 0, status_y)?;
     out.write_all(b"\x1b[7m\x1b[2K")?;
+    let controls = if read_only {
+        "Ctrl-\\ or Ctrl-B d detach  read-only"
+    } else {
+        "Ctrl-B d detach  c window  n/p pane  z zoom  x close"
+    };
     let status = format!(
-        " {} / {}  |  Ctrl-B d detach  c window  n/p pane  z zoom  x close ",
+        " {} / {}  |  {controls} ",
         snapshot.session_label, snapshot.window_label
     );
     out.write_all(status.as_bytes())?;
@@ -418,8 +443,8 @@ mod tests {
         let before = snapshot("first");
         let mut after = snapshot("second");
         after.panes[0].id = before.panes[0].id.clone();
-        let first = render_frame(&before, None).unwrap();
-        let second = render_frame(&after, Some(&before)).unwrap();
+        let first = render_frame(&before, None, false).unwrap();
+        let second = render_frame(&after, Some(&before), false).unwrap();
         let clear_count = |frame: &[u8]| String::from_utf8_lossy(frame).matches("\x1b[K").count();
         assert_eq!(clear_count(&first), 24);
         assert_eq!(clear_count(&second), 1);
@@ -428,12 +453,20 @@ mod tests {
     }
 
     #[test]
+    fn read_only_status_hides_editing_controls() {
+        let frame = render_frame(&snapshot("first"), None, true).unwrap();
+        let text = String::from_utf8_lossy(&frame);
+        assert!(text.contains("read-only"));
+        assert!(!text.contains("c window"));
+    }
+
+    #[test]
     fn layout_changes_force_a_full_repaint() {
         let before = snapshot("first");
         let mut after = snapshot("first");
         after.panes[0].id = before.panes[0].id.clone();
         after.panes[0].rect.cols = 40;
-        let frame = render_frame(&after, Some(&before)).unwrap();
+        let frame = render_frame(&after, Some(&before), false).unwrap();
         assert!(frame.windows(4).any(|bytes| bytes == b"\x1b[2J"));
     }
 }
