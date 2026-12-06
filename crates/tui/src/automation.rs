@@ -127,8 +127,12 @@ struct AutomationStore {
 
 impl AutomationStore {
     fn load(path: &Path) -> Result<Self> {
-        let Ok(text) = std::fs::read_to_string(path) else {
-            return Ok(Self::default());
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Self::default());
+            }
+            Err(error) => return Err(error.into()),
         };
         toml::from_str(&text).map_err(|error| eyre!("invalid automation store: {error}"))
     }
@@ -921,4 +925,12 @@ mod tests {
         assert_eq!(loaded.automations["nightly"].prompt, "check the repository");
         assert!(loaded.automations["nightly"].worktree);
     }
+    #[test]
+    fn unreadable_automation_store_is_an_error() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("automations.toml");
+        std::fs::create_dir(&path).unwrap();
+        assert!(AutomationStore::load(&path).is_err());
+    }
+
 }
