@@ -494,23 +494,28 @@ async fn run_cli(args: Args) -> Result<()> {
             let mut match_counts = std::collections::HashMap::new();
             let mut search_hits = std::collections::HashMap::new();
             if let Some(query) = search {
-                if snippets {
-                    engine.commands.send(EngineCommand::SearchHistory {
+                if !(1..=32).contains(&jobs) {
+                    bail!("--jobs must be between 1 and 32");
+                }
+                let cache_key = session_search_cache_key(&query, &sessions, args.engine);
+                if let Some(cached) = read_session_search_cache(&paths.data, &cache_key) {
+                    match_counts = cached;
+                } else {
+                    engine.commands.send(EngineCommand::CountHistoryBatch {
+                        sessions: sessions.iter().map(|session| session.id).collect(),
                         query: query.clone(),
-                        limit: 500,
+                        jobs,
                     })?;
                     loop {
                         match timeout(Duration::from_secs(30), engine.events.recv()).await {
-                            Ok(Some(EngineEvent::HistorySearch {
-                                query: finished,
-                                hits,
-                            })) if finished == query => {
-                                let selected: std::collections::HashSet<_> =
-                                    sessions.iter().map(|session| session.id).collect();
-                                search_hits = hits
+                            Ok(Some(EngineEvent::HistoryMatchCounts { counts, errors })) => {
+                                if let Some((session, error)) = errors.first() {
+                                    let _ = engine.commands.send(EngineCommand::Shutdown);
+                                    bail!("failed to load history for {session}: {error}");
+                                }
+                                match_counts = counts
                                     .into_iter()
-                                    .filter(|hit| selected.contains(&hit.session))
-                                    .map(|hit| (hit.session, hit))
+                                    .filter(|(_, matches)| *matches > 0)
                                     .collect();
                                 break;
                             }
@@ -519,41 +524,37 @@ async fn run_cli(args: Args) -> Result<()> {
                             Err(_) => bail!("searching sessions timed out"),
                         }
                     }
-                    sessions.retain(|session| search_hits.contains_key(&session.id));
-                } else {
-                    if !(1..=32).contains(&jobs) {
-                        bail!("--jobs must be between 1 and 32");
-                    }
-                    let cache_key = session_search_cache_key(&query, &sessions, args.engine);
-                    if let Some(cached) = read_session_search_cache(&paths.data, &cache_key) {
-                        match_counts = cached;
-                    } else {
-                        engine.commands.send(EngineCommand::CountHistoryBatch {
-                            sessions: sessions.iter().map(|session| session.id).collect(),
-                            query: query.clone(),
-                            jobs,
-                        })?;
-                        loop {
-                            match timeout(Duration::from_secs(30), engine.events.recv()).await {
-                                Ok(Some(EngineEvent::HistoryMatchCounts { counts, errors })) => {
-                                    if let Some((session, error)) = errors.first() {
-                                        let _ = engine.commands.send(EngineCommand::Shutdown);
-                                        bail!("failed to load history for {session}: {error}");
-                                    }
-                                    match_counts = counts
-                                        .into_iter()
-                                        .filter(|(_, matches)| *matches > 0)
-                                        .collect();
-                                    break;
-                                }
-                                Ok(Some(_)) => {}
-                                Ok(None) => bail!("engine stopped while searching sessions"),
-                                Err(_) => bail!("searching sessions timed out"),
+                    write_session_search_cache(&paths.data, &cache_key, &match_counts);
+                }
+                sessions.retain(|session| match_counts.contains_key(&session.id));
+                if snippets && !sessions.is_empty() {
+                    let mut pending: std::collections::HashSet<_> =
+                        sessions.iter().map(|session| session.id).collect();
+                    engine.commands.send(EngineCommand::LoadHistoryBatch {
+                        sessions: pending.iter().copied().collect(),
+                        tool_content: true,
+                    })?;
+                    while !pending.is_empty() {
+                        match timeout(Duration::from_secs(30), engine.events.recv()).await {
+                            Ok(Some(EngineEvent::History { session, events })) => {
+                                pending.remove(&session);
+                                let title_match = sessions
+                                    .iter()
+                                    .find(|meta| meta.id == session)
+                                    .is_some_and(|meta| meta.title.to_lowercase().contains(&query));
+                                let snippet = transcript_snippet(&events, &query);
+                                search_hits.insert(session, (title_match, snippet));
                             }
+                            Ok(Some(EngineEvent::HistoryError { session, error }))
+                                if pending.contains(&session) =>
+                            {
+                                bail!("failed to load history for {session}: {error}");
+                            }
+                            Ok(Some(_)) => {}
+                            Ok(None) => bail!("engine stopped while loading search snippets"),
+                            Err(_) => bail!("loading search snippets timed out"),
                         }
-                        write_session_search_cache(&paths.data, &cache_key, &match_counts);
                     }
-                    sessions.retain(|session| match_counts.contains_key(&session.id));
                 }
             }
             if let Some(limit) = limit {
@@ -587,10 +588,10 @@ async fn run_cli(args: Args) -> Result<()> {
                         "matches": match_counts.get(&session.id),
                         "title_match": search_hits
                             .get(&session.id)
-                            .is_some_and(|hit| hit.title_match),
+                            .is_some_and(|hit| hit.0),
                         "snippet": search_hits
                             .get(&session.id)
-                            .and_then(|hit| hit.snippet.clone()),
+                            .and_then(|hit| hit.1.clone()),
                     });
                     serde_json::to_writer(&mut out, &row)?;
                     out.write_all(b"\n")?;
@@ -604,7 +605,7 @@ async fn run_cli(args: Args) -> Result<()> {
                             session.title,
                             search_hits
                                 .get(&session.id)
-                                .and_then(|hit| hit.snippet.as_deref())
+                                .and_then(|hit| hit.1.as_deref())
                                 .unwrap_or("")
                         )?;
                     } else {
@@ -1542,6 +1543,49 @@ struct SessionSearchCache {
     matches: std::collections::BTreeMap<String, usize>,
 }
 
+fn transcript_snippet(events: &[hl_core::AgentEvent], query: &str) -> Option<String> {
+    events
+        .iter()
+        .map(hl_core::event_search_text)
+        .find_map(|text| snippet_at(&text, query))
+}
+
+fn snippet_at(text: &str, query: &str) -> Option<String> {
+    let lowered = text.to_lowercase();
+    let at = lowered.find(query)?;
+    let bytes = lowered.as_bytes();
+    let line_start = memchr::memrchr(b'\n', &bytes[..at]).map_or(0, |index| index + 1);
+    let line_end = memchr::memchr(b'\n', &bytes[at + query.len()..])
+        .map_or(lowered.len(), |index| at + query.len() + index);
+    let mut start = at.saturating_sub(48).max(line_start);
+    while !lowered.is_char_boundary(start) {
+        start -= 1;
+    }
+    let mut end = (at + query.len() + 48).min(line_end);
+    while !lowered.is_char_boundary(end) {
+        end += 1;
+    }
+    let body: String = lowered[start..end]
+        .chars()
+        .map(|ch| {
+            if ch.is_whitespace() {
+                ' '
+            } else if ch.is_control() {
+                '\u{fffd}'
+            } else {
+                ch
+            }
+        })
+        .collect();
+    let body = body.trim();
+    Some(match (start > line_start, end < line_end) {
+        (true, true) => format!("…{body}…"),
+        (true, false) => format!("…{body}"),
+        (false, true) => format!("{body}…"),
+        (false, false) => body.to_owned(),
+    })
+}
+
 fn session_search_cache_key(query: &str, sessions: &[&SessionMeta], engine: EngineKind) -> String {
     let mut hash = Sha256::new();
     hash.update(b"hyperlattice-session-search-v2\0");
@@ -2147,6 +2191,14 @@ mod tests {
         let other: eyre::Report =
             std::io::Error::new(std::io::ErrorKind::NotFound, "missing").into();
         assert!(!is_broken_pipe(&other));
+    }
+
+    #[test]
+    fn transcript_snippets_replace_terminal_controls() {
+        let event = hl_core::AgentEvent::UserMessage("before \x1b[2J retry after".into());
+        let snippet = transcript_snippet(&[event], "retry").unwrap();
+        assert!(!snippet.chars().any(char::is_control));
+        assert!(snippet.contains('\u{fffd}'));
     }
 
     #[test]
