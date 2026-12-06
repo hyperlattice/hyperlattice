@@ -196,6 +196,7 @@ async fn wait_reports_command_exit_status() {
             target: "waiter".into(),
             session: Some(created.session_id.to_string()),
             timeout_ms: Some(5_000),
+            command: false,
         })
         .await
         .unwrap()
@@ -268,4 +269,53 @@ async fn semantic_command_marks_publish_pane_events() {
             _ => {}
         }
     }
+}
+
+#[tokio::test]
+async fn wait_command_returns_semantic_command_exit_status() {
+    let (_temp, client) = server_client().await;
+    let client = std::sync::Arc::new(client);
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("command-wait".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let pane = created.pane_ids[0].to_string();
+    let wait_client = std::sync::Arc::clone(&client);
+    let wait_pane = pane.clone();
+    let wait_session = session.clone();
+    let waiter = tokio::spawn(async move {
+        wait_client
+            .request(Request::Wait {
+                target: wait_pane,
+                session: Some(wait_session),
+                timeout_ms: Some(5_000),
+                command: true,
+            })
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    client
+        .request(Request::Input {
+            pane,
+            session: Some(session),
+            data_base64: base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                b"printf '\\033]133;D;23\\007'\n",
+            ),
+        })
+        .await
+        .unwrap();
+    let Response::Wait(result) = waiter.await.unwrap().unwrap() else {
+        panic!("unexpected response");
+    };
+    assert_eq!(result.exit_status, Some(23));
+    assert!(!result.timed_out);
 }

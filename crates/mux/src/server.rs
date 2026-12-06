@@ -615,7 +615,8 @@ async fn handle_request(
             target,
             session,
             timeout_ms,
-        } => wait_target(state, target, session, timeout_ms)
+            command,
+        } => wait_target(state, target, session, timeout_ms, command)
             .await
             .map(Response::Wait),
         Request::SubscribeEvents { session, all } => {
@@ -1650,6 +1651,7 @@ async fn wait_target(
     target: String,
     session_target: Option<String>,
     timeout_ms: Option<u64>,
+    command: bool,
 ) -> Result<WaitResult> {
     let mut events = state.events.subscribe();
     let initial = target_state(&state, &target, session_target.as_deref());
@@ -1663,6 +1665,9 @@ async fn wait_target(
             exit_status: status,
             timed_out: false,
         });
+    }
+    if command && kind != "pane" {
+        bail!("--command requires a pane target");
     }
     let wait_target_name = canonical_target;
     let wait_kind = kind.clone();
@@ -1684,11 +1689,18 @@ async fn wait_target(
                             .as_ref()
                             .is_some_and(|id| matches_id(id.as_str(), &wait_target_name)),
                     };
+                    let command_done = command
+                        && event.kind == "pane_command_mark"
+                        && event.data.get("mark").and_then(|value| value.as_str()) == Some("D");
+                    let target_done = matches!(
+                        event.kind.as_str(),
+                        "pane_exited" | "pane_closed" | "window_closed" | "session_destroyed"
+                    );
                     if matches
-                        && matches!(
-                            event.kind.as_str(),
-                            "pane_exited" | "pane_closed" | "window_closed" | "session_destroyed"
-                        )
+                        && (command_done
+                            || (!command && target_done)
+                            || (command
+                                && matches!(event.kind.as_str(), "pane_exited" | "pane_closed")))
                     {
                         let exit_status = event
                             .data

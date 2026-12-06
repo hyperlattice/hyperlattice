@@ -153,6 +153,7 @@ pub enum Request {
         target: String,
         session: Option<String>,
         timeout_ms: Option<u64>,
+        command: bool,
     },
     SubscribeEvents {
         session: Option<String>,
