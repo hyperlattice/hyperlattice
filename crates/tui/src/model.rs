@@ -1105,11 +1105,9 @@ mod tests {
         });
         model.apply(history(vec![AgentEvent::UserMessage("old".into())]));
         let items = &model.transcripts[&id].items;
-        assert!(
-            items
-                .iter()
-                .any(|item| matches!(item, crate::transcript::Item::User(text) if text == "live"))
-        );
+        assert!(items.iter().any(
+            |item| matches!(item, crate::transcript::Item::User(text) if text.text() == "live")
+        ));
 
         model
             .transcripts
@@ -1129,7 +1127,7 @@ mod tests {
         ]));
         let items = &model.transcripts[&id].items;
         assert!(items.iter().any(
-            |item| matches!(item, crate::transcript::Item::Assistant(text) if text == "external")
+            |item| matches!(item, crate::transcript::Item::Assistant(text) if text.text() == "external")
         ));
         assert!(items.iter().any(
             |item| matches!(item, crate::transcript::Item::Shell { command, .. } if command == "cargo test")
@@ -1137,12 +1135,9 @@ mod tests {
 
         model.apply(EngineEvent::SessionCleared { session: id });
         model.apply(history(vec![AgentEvent::UserMessage("fresh".into())]));
-        assert!(
-            model.transcripts[&id]
-                .items
-                .iter()
-                .any(|item| matches!(item, crate::transcript::Item::User(text) if text == "fresh"))
-        );
+        assert!(model.transcripts[&id].items.iter().any(
+            |item| matches!(item, crate::transcript::Item::User(text) if text.text() == "fresh")
+        ));
     }
 
     #[test]

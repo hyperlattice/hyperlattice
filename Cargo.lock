@@ -855,6 +855,7 @@ dependencies = [
  "hl-mux",
  "image",
  "memchr",
+ "miniz_oxide 0.9.1",
  "nucleo-matcher",
  "portable-pty",
  "process-wrap",

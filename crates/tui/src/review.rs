@@ -239,9 +239,11 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                         let Some(diff) = diffs.get(open.selected) else {
                             return Vec::new();
                         };
+                        let old_text = diff.old_text();
+                        let new_text = diff.new_text();
                         let text = similar::TextDiff::from_lines(
-                            diff.old_text.as_deref().unwrap_or_default(),
-                            &diff.new_text,
+                            old_text.as_deref().unwrap_or_default(),
+                            new_text.as_ref(),
                         )
                         .unified_diff()
                         .header(
