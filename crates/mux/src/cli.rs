@@ -198,6 +198,12 @@ pub enum MuxCommand {
         session: Option<String>,
         #[arg(long)]
         all: bool,
+        #[arg(
+            long = "kind",
+            value_name = "KIND",
+            help = "Event kind or prefix* to include; repeatable"
+        )]
+        kinds: Vec<String>,
         #[arg(long)]
         json: bool,
     },
@@ -928,9 +934,18 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand, connection: ConnectionA
                 println!("{}", serde_json::to_string(&renamed)?);
             }
         }
-        MuxCommand::Events { session, all, json } => {
+        MuxCommand::Events {
+            session,
+            all,
+            kinds,
+            json,
+        } => {
             client
-                .request(Request::SubscribeEvents { session, all })
+                .request(Request::SubscribeEvents {
+                    session,
+                    all,
+                    kinds,
+                })
                 .await?;
             let mut events = client.events();
             while let Ok(event) = events.recv().await {

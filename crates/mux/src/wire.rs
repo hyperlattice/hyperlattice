@@ -220,6 +220,7 @@ pub enum Request {
     SubscribeEvents {
         session: Option<String>,
         all: bool,
+        kinds: Vec<String>,
     },
     SetClipboard {
         selection: String,
