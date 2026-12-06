@@ -298,6 +298,8 @@ enum AutomationCommand {
     Serve {
         #[arg(long, help = "Print newline-delimited JSON events")]
         json: bool,
+        #[arg(long, help = "Run each scheduled automation once and exit")]
+        once: bool,
     },
 }
 
@@ -462,7 +464,11 @@ async fn run_cli(args: Args) -> Result<()> {
                     println!("Created {}", path.display());
                     return Ok(());
                 }
-                AutomationCommand::Serve { json } => {
+                AutomationCommand::Serve { json, once } => {
+                    if once {
+                        let code = automation::serve_once(&runner, json).await?;
+                        std::process::exit(code);
+                    }
                     return automation::serve(&runner, json).await;
                 }
             }

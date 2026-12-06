@@ -392,3 +392,48 @@ command = "printf '{{target}}' > variable-output.txt"
         "release ready"
     );
 }
+
+#[test]
+fn serve_once_runs_scheduled_automations_and_exits() {
+    let dir = tempfile::tempdir().unwrap();
+    let installed = dir.path().join("config/automations");
+    std::fs::create_dir_all(&installed).unwrap();
+    std::fs::write(
+        installed.join("scheduled.toml"),
+        r##"
+name = "scheduled"
+every = "10s"
+[[step]]
+name = "write"
+command = "printf ran > scheduled-output.txt"
+"##,
+    )
+    .unwrap();
+    std::fs::write(
+        installed.join("manual.toml"),
+        r##"
+name = "manual"
+[[step]]
+name = "write"
+command = "printf manual > manual-output.txt"
+"##,
+    )
+    .unwrap();
+    let run = automation(dir.path(), &["serve", "--once"]);
+    assert_eq!(
+        run.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("config/automations/scheduled-output.txt"))
+            .unwrap(),
+        "ran"
+    );
+    assert!(
+        !dir.path()
+            .join("config/automations/manual-output.txt")
+            .exists()
+    );
+}

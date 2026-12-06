@@ -753,6 +753,26 @@ when = "success"
     Ok(path)
 }
 
+pub async fn serve_once(runner: &Runner, json: bool) -> Result<i32> {
+    let mut automations = Vec::new();
+    for path in list(&runner.config)? {
+        let automation = load(&path)?;
+        if automation.every.is_some() {
+            automations.push(path);
+        }
+    }
+    if automations.is_empty() {
+        bail!("no automations with an every interval are installed");
+    }
+    let mut failed = false;
+    for path in automations {
+        if run_file(runner, &path, json).await? != 0 {
+            failed = true;
+        }
+    }
+    Ok(if failed { 1 } else { 0 })
+}
+
 pub async fn serve(runner: &Runner, json: bool) -> Result<()> {
     let mut automations = Vec::new();
     for path in list(&runner.config)? {
