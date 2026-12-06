@@ -286,7 +286,7 @@ pub fn load_env_file(path: &Path) -> Result<Vec<(String, String)>> {
         .with_context(|| format!("could not read environment file {}", path.display()))?;
     let mut env = Vec::new();
     for (index, line) in text.lines().enumerate() {
-        let line = line.trim();
+        let line = line.trim_start();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
@@ -309,9 +309,13 @@ pub fn merge_env(
 ) -> Vec<(String, String)> {
     let mut merged = std::collections::BTreeMap::new();
     for (name, value) in file_env.iter().chain(cli_env) {
-        merged.insert(name.clone(), value.clone());
+        #[cfg(windows)]
+        let key = name.to_lowercase();
+        #[cfg(not(windows))]
+        let key = name.clone();
+        merged.insert(key, (name.clone(), value.clone()));
     }
-    merged.into_iter().collect()
+    merged.into_values().collect()
 }
 
 pub fn parse_env(value: &str) -> Result<(String, String)> {
@@ -1138,6 +1142,35 @@ when = "failure"
             let automation: Automation = toml::from_str(text).unwrap();
             assert!(validate(&automation).is_err(), "{text}");
         }
+    }
+
+    #[test]
+    fn env_files_preserve_trailing_value_whitespace() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workflow.env");
+        std::fs::write(&path, "SPACED=value  \n").unwrap();
+        assert_eq!(
+            load_env_file(&path).unwrap(),
+            vec![("SPACED".to_owned(), "value  ".to_owned())]
+        );
+    }
+
+    #[test]
+    fn cli_environment_entries_override_file_entries() {
+        let merged = merge_env(
+            &[("DeployToken".to_owned(), "file".to_owned())],
+            &[("DEPLOYTOKEN".to_owned(), "cli".to_owned())],
+        );
+        #[cfg(windows)]
+        assert_eq!(merged, vec![("DeployToken".to_owned(), "cli".to_owned())]);
+        #[cfg(not(windows))]
+        assert_eq!(
+            merged,
+            vec![
+                ("DEPLOYTOKEN".to_owned(), "cli".to_owned()),
+                ("DeployToken".to_owned(), "file".to_owned())
+            ]
+        );
     }
 
     #[test]
