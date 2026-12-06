@@ -846,6 +846,9 @@ impl Screen {
             self.grid_mut().col_set(size.cols - 1);
         }
         let pos = self.grid().pos();
+        if width > 1 && !self.autowrap() && pos.col > size.cols - width {
+            return;
+        }
         if width > size.cols {
             // A wide character cannot be represented in a narrower terminal:
             // there is no column available for its continuation cell.

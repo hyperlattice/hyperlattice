@@ -17,3 +17,11 @@ fn autowrap_mode_controls_right_margin_output() {
     let rows: Vec<_> = parser.screen().rows_detailed(0, 3).collect();
     assert_eq!(rows, [("abf".to_string(), false), (String::new(), false)]);
 }
+
+#[test]
+fn nowrap_does_not_scroll_for_a_wide_character_that_cannot_fit() {
+    let mut parser = vt100::Parser::new(2, 3, 0);
+    parser.process("\x1b[?7labx".as_bytes());
+    let rows: Vec<_> = parser.screen().rows_detailed(0, 3).collect();
+    assert_eq!(rows, [("abx".to_string(), false), (String::new(), false)]);
+}
