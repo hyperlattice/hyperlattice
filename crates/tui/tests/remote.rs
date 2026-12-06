@@ -1218,6 +1218,13 @@ fn remote_background_jobs_start_report_logs_status_and_stop() {
     let output = run(&["job-status", "builder", &job]);
     assert_eq!(output.status.code(), Some(0));
     assert_eq!(String::from_utf8(output.stdout).unwrap(), "running\n");
+    let output = run(&["job-status", "builder", &job, "--json"]);
+    assert_eq!(output.status.code(), Some(0));
+    let status: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(status["workspace"], "builder");
+    assert_eq!(status["job"], job);
+    assert_eq!(status["state"], "running");
+    assert!(status["exit_status"].is_null(), "{status}");
     assert_eq!(run(&["job-log", "builder", &job]).status.code(), Some(0));
     assert_eq!(
         run(&[

@@ -496,7 +496,12 @@ enum RemoteCommand {
         timeout: Option<u64>,
     },
     #[command(about = "Check whether a detached remote job is running")]
-    JobStatus { name: String, job: String },
+    JobStatus {
+        name: String,
+        job: String,
+        #[arg(long, help = "Print machine-readable JSON")]
+        json: bool,
+    },
     #[command(about = "Wait for a detached remote job and return its exit status")]
     JobWait {
         name: String,
@@ -1101,10 +1106,29 @@ async fn run_cli(args: Args) -> Result<()> {
                     let code = remote::job_log_options(&item, &job, tail, follow, timeout)?;
                     std::process::exit(code);
                 }
-                RemoteCommand::JobStatus { name, job } => {
+                RemoteCommand::JobStatus { name, job, json } => {
                     let item = remote::get(&paths.config, &name)?;
                     let (code, status) = remote::job_status(&item, &job)?;
-                    print!("{status}");
+                    if json {
+                        let trimmed = status.trim_end();
+                        let (state, exit_status) = trimmed
+                            .split_once('\t')
+                            .map(|(state, exit)| {
+                                (state, serde_json::Value::String(exit.to_owned()))
+                            })
+                            .unwrap_or((trimmed, serde_json::Value::Null));
+                        println!(
+                            "{}",
+                            serde_json::to_string(&serde_json::json!({
+                                "workspace": name,
+                                "job": job,
+                                "state": state,
+                                "exit_status": exit_status,
+                            }))?
+                        );
+                    } else {
+                        print!("{status}");
+                    }
                     std::process::exit(code);
                 }
                 RemoteCommand::JobWait { name, job, timeout } => {
