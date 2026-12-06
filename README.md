@@ -156,7 +156,7 @@ Mux servers can run on a cloud VM, build box, or home server. Start one with an 
 hyperlattice mux server run --host 0.0.0.0 --port 7411
 hyperlattice mux server connect-info --json
 hyperlattice mux --server tcp://host.example:7411 --token <token> attach build
-```
+``` The server also has one clipboard shared by every multiplexor session. `hyperlattice mux copy "text"` stores text (or standard input when no argument is given), `hyperlattice mux paste` writes it to standard output, and `hyperlattice mux paste --send --session <session>` types it into the focused pane. Programs running in panes can use OSC 52 clipboard sequences as well: copies update the same shared clipboard, and paste queries receive it in the requesting pane. The clipboard is intentionally selection-independent, so a copy made by one session or selection can be pasted anywhere else; payloads are capped at 8 MiB. `mux copy --clear` clears it.
 
 `HYPERLATTICE_MUX_ENDPOINT` and `HYPERLATTICE_MUX_TOKEN` can replace the two flags for scripts. The token authenticates clients, but the mux transport is not encrypted; use a private network or SSH transport when crossing an untrusted network. `ssh://[user@]host[:ssh-port][/remote-address:remote-port]` connects through the OpenSSH client using key or agent authentication; omit the path for the conventional `127.0.0.1:7411` remote address, for example `--server ssh://builder@example.com/127.0.0.1:7411`.
 

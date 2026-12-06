@@ -16,6 +16,25 @@ pub const FRAME_EVENT: u8 = 8;
 pub const FRAME_DETACH: u8 = 9;
 
 pub const MAX_FRAME: usize = 96 * 1024 * 1024;
+pub const MAX_CLIPBOARD_BYTES: usize = 8 * 1024 * 1024;
+
+pub const fn clipboard_encoded_len(decoded: usize) -> usize {
+    decoded.div_ceil(3) * 4
+}
+
+pub fn clipboard_decoded_len(encoded: &str) -> Option<usize> {
+    if !encoded.len().is_multiple_of(4) {
+        return None;
+    }
+    let padding = if encoded.ends_with("==") {
+        2
+    } else if encoded.ends_with('=') {
+        1
+    } else {
+        0
+    };
+    Some(encoded.len() / 4 * 3 - padding)
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Hello {
@@ -158,6 +177,14 @@ pub enum Request {
         session: Option<String>,
         all: bool,
     },
+    SetClipboard {
+        selection: String,
+        data_base64: String,
+    },
+    GetClipboard {
+        selection: Option<String>,
+    },
+    ClearClipboard,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -209,6 +236,14 @@ pub struct CaptureResult {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ClipboardContents {
+    pub selection: String,
+    pub bytes_base64: String,
+    pub byte_len: usize,
+    pub updated_at: chrono::DateTime<chrono::Utc>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ServerStatus {
     pub version: String,
     #[serde(default)]
@@ -248,6 +283,7 @@ pub enum Response {
     Panes(Vec<PaneInfo>),
     Pane(PaneInfo),
     Capture(CaptureResult),
+    Clipboard(ClipboardContents),
     Attach(AttachAccept),
     Wait(WaitResult),
     EventsSubscribed,

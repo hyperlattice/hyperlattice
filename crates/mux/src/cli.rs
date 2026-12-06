@@ -4,7 +4,7 @@ use crate::model::{CaptureFormat, PaneStatus, SplitDirection};
 use crate::server::{read_server_file, ListenOptions, run_server_with_listen, start_detached_with_listen, };
 #[cfg(unix)]
 use crate::server::{server_executable, server_executable_is_companion};
-use crate::wire::{Request, Response, SpawnRequest};
+use crate::wire::{MAX_CLIPBOARD_BYTES, Request, Response, SpawnRequest};
 use base64::Engine as _;
 use clap::{Args, Subcommand, ValueEnum};
 use eyre::{Result, bail, eyre};
@@ -105,6 +105,35 @@ pub enum MuxCommand {
         trim: bool,
         #[arg(long)]
         unwrap: bool,
+    },
+    #[command(about = "Copy text or standard input into the shared multiplexor clipboard")]
+    Copy {
+        text: Option<String>,
+        #[arg(
+            long,
+            default_value = "c",
+            help = "Clipboard selection: c, p, q, s, or 0-7"
+        )]
+        selection: String,
+        #[arg(long, help = "Clear the shared clipboard instead of copying")]
+        clear: bool,
+    },
+    #[command(about = "Print the shared multiplexor clipboard or paste it into a pane")]
+    Paste {
+        #[arg(
+            long,
+            default_value = "c",
+            help = "Clipboard selection: c, p, q, s, or 0-7"
+        )]
+        selection: String,
+        #[arg(long, short)]
+        block: Option<String>,
+        #[arg(long, short)]
+        session: Option<String>,
+        #[arg(long, help = "Type the clipboard into the target pane")]
+        send: bool,
+        #[arg(long)]
+        json: bool,
     },
     #[command(about = "Kill multiplexor sessions and their programs")]
     Kill { sessions: Vec<String> },
@@ -552,6 +581,66 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand, connection: ConnectionA
             let bytes = base64::engine::general_purpose::STANDARD.decode(capture.bytes_base64)?;
             std::io::stdout().write_all(&bytes)?;
             std::io::stdout().flush()?;
+        }
+        MuxCommand::Copy {
+            text,
+            selection,
+            clear,
+        } => {
+            if clear {
+                if text.is_some() {
+                    bail!("pass either text or --clear, not both");
+                }
+                client.request(Request::ClearClipboard).await?;
+            } else {
+                let bytes = match text {
+                    Some(text) => text.into_bytes(),
+                    None => {
+                        let mut bytes = Vec::new();
+                        std::io::stdin()
+                            .take((MAX_CLIPBOARD_BYTES + 1) as u64)
+                            .read_to_end(&mut bytes)?;
+                        bytes
+                    }
+                };
+                if bytes.len() > MAX_CLIPBOARD_BYTES {
+                    bail!("clipboard payload exceeds {MAX_CLIPBOARD_BYTES} bytes");
+                }
+                client
+                    .request(Request::SetClipboard {
+                        selection,
+                        data_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
+                    })
+                    .await?;
+            }
+        }
+        MuxCommand::Paste {
+            selection,
+            block,
+            session,
+            send,
+            json,
+        } => {
+            let Response::Clipboard(contents) = client
+                .request(Request::GetClipboard {
+                    selection: Some(selection),
+                })
+                .await?
+            else {
+                bail!("unexpected mux response");
+            };
+            if json {
+                println!("{}", serde_json::to_string(&contents)?);
+            } else {
+                let bytes =
+                    base64::engine::general_purpose::STANDARD.decode(contents.bytes_base64)?;
+                if send {
+                    input(&client, block, session, &bytes).await?;
+                } else {
+                    std::io::stdout().write_all(&bytes)?;
+                    std::io::stdout().flush()?;
+                }
+            }
         }
         MuxCommand::Kill { sessions } => {
             client
