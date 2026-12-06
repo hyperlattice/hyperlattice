@@ -1,5 +1,11 @@
 use crate::term::BufWrite as _;
 
+#[derive(Clone, Copy, Debug)]
+struct StyledSpan {
+    start: u16,
+    cells: &'static [crate::Cell; 128],
+}
+
 #[derive(Clone, Debug)]
 enum RowStorage {
     // A row containing only empty cells. The width is stored here so blank rows
@@ -16,6 +22,13 @@ enum RowStorage {
     StyledPlain {
         bytes: Box<[u8]>,
         cells: &'static [crate::Cell; 128],
+    },
+    // Printable ASCII or empty cells whose attributes change over a small
+    // number of contiguous spans. Bytes are one per column; spans intern the
+    // immutable cell tables shared with uniform styled rows.
+    SegmentedPlain {
+        bytes: Box<[u8]>,
+        spans: &'static [StyledSpan],
     },
     // A scrollback row consisting of one repeated printable ASCII byte. This
     // representation has no backing allocation or refcount traffic.
@@ -95,8 +108,80 @@ fn styled_cells(attrs: crate::attrs::Attrs) -> Option<&'static [crate::Cell; 128
     })
 }
 
+fn styled_spans(spans: &[(u16, crate::attrs::Attrs)]) -> Option<&'static [StyledSpan]> {
+    const MAX_INTERNED_SPANS: usize = 64;
+    type Key = Vec<(u16, crate::attrs::Attrs)>;
+    type Table = &'static [StyledSpan];
+    static INTERNER: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<Key, Table>>> =
+        std::sync::OnceLock::new();
+    thread_local! {
+        static LAST_SPANS: std::cell::RefCell<Option<(Key, Option<Table>)>> =
+            std::cell::RefCell::new(None);
+        static LOCAL_CACHE: std::cell::RefCell<
+            std::collections::HashMap<Key, Option<Table>>,
+        > = std::cell::RefCell::new(std::collections::HashMap::new());
+    }
+    if let Some(cached) = LAST_SPANS.with(|last| {
+        let last = last.borrow();
+        if let Some((key, cached)) = last.as_ref() {
+            if key == spans {
+                return Some(*cached);
+            }
+        }
+        None
+    }) {
+        return cached;
+    }
+    LOCAL_CACHE.with(|local| {
+        if let Some(cached) = local.borrow().get(spans) {
+            LAST_SPANS.with(|last| *last.borrow_mut() = Some((spans.to_vec(), *cached)));
+            return *cached;
+        }
+        let interner = INTERNER.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+        let mut interner = interner.lock().unwrap();
+        let interned = if let Some(interned) = interner.get(spans) {
+            Some(*interned)
+        } else if interner.len() >= MAX_INTERNED_SPANS {
+            None
+        } else {
+            let mut styled = Vec::with_capacity(spans.len());
+            for &(start, attrs) in spans {
+                let Some(cells) = styled_cells(attrs) else {
+                    local.borrow_mut().insert(spans.to_vec(), None);
+                    return None;
+                };
+                styled.push(StyledSpan { start, cells });
+            }
+            let interned: Table = Box::leak(styled.into_boxed_slice());
+            interner.insert(spans.to_vec(), interned);
+            Some(interned)
+        };
+        local.borrow_mut().insert(spans.to_vec(), interned);
+        LAST_SPANS.with(|last| *last.borrow_mut() = Some((spans.to_vec(), interned)));
+        interned
+    })
+}
+
 fn styled_attrs(cells: &[crate::Cell; 128]) -> crate::attrs::Attrs {
     *cells[0].attrs()
+}
+
+fn styled_cells_equal(
+    left: &'static [crate::Cell; 128],
+    right: &'static [crate::Cell; 128],
+) -> bool {
+    std::ptr::eq(left, right) || styled_attrs(left) == styled_attrs(right)
+}
+
+fn styled_spans_equal(left: &[StyledSpan], right: &[StyledSpan]) -> bool {
+    left.len() == right.len()
+        && left.iter().zip(right).all(|(left, right)| {
+            left.start == right.start && styled_cells_equal(left.cells, right.cells)
+        })
+}
+
+fn segment_index(spans: &[StyledSpan], col: u16) -> usize {
+    spans.partition_point(|span| span.start <= col) - 1
 }
 
 enum CellIter<'a> {
@@ -112,6 +197,12 @@ enum CellIter<'a> {
         cells: &'static [crate::Cell; 128],
         dirty: bool,
         fresh_len: usize,
+        index: usize,
+    },
+    Segmented {
+        iter: std::slice::Iter<'a, u8>,
+        spans: &'a [StyledSpan],
+        span: usize,
         index: usize,
     },
     Repeated {
@@ -154,6 +245,23 @@ impl<'a> Iterator for CellIter<'a> {
                     Some(&cells[usize::from(*byte)])
                 }
             }
+            Self::Segmented {
+                iter,
+                spans,
+                span,
+                index,
+            } => {
+                let byte = iter.next()?;
+                while spans
+                    .get(*span + 1)
+                    .is_some_and(|next| usize::from(next.start) <= *index)
+                {
+                    *span += 1;
+                }
+                let cells = spans[*span].cells;
+                *index += 1;
+                Some(&cells[usize::from(*byte)])
+            }
             Self::Repeated { cell, remaining } => {
                 if *remaining == 0 {
                     None
@@ -192,6 +300,7 @@ impl Row {
             RowStorage::Cells(cells) => cells.len().try_into().unwrap(),
             RowStorage::Plain(bytes) => bytes.len().try_into().unwrap(),
             RowStorage::StyledPlain { bytes, .. } => bytes.len().try_into().unwrap(),
+            RowStorage::SegmentedPlain { bytes, .. } => bytes.len().try_into().unwrap(),
             RowStorage::RepeatedPlain(_, cols) => *cols,
         }
     }
@@ -202,6 +311,7 @@ impl Row {
             RowStorage::Fresh(_)
             | RowStorage::Plain(_)
             | RowStorage::StyledPlain { .. }
+            | RowStorage::SegmentedPlain { .. }
             | RowStorage::RepeatedPlain(..) => {
                 unreachable!("compressed row was not materialized")
             }
@@ -214,6 +324,7 @@ impl Row {
             RowStorage::Fresh(_)
             | RowStorage::Plain(_)
             | RowStorage::StyledPlain { .. }
+            | RowStorage::SegmentedPlain { .. }
             | RowStorage::RepeatedPlain(..) => {
                 unreachable!("compressed row was not materialized")
             }
@@ -242,6 +353,12 @@ impl Row {
                         if index < fresh_len {
                             cell.clone_from(&styled[usize::from(*byte)]);
                         }
+                    }
+                }
+                RowStorage::SegmentedPlain { bytes, spans } => {
+                    for (index, (cell, byte)) in cells.iter_mut().zip(bytes).enumerate() {
+                        let span = spans[segment_index(spans, index as u16)];
+                        cell.clone_from(&span.cells[usize::from(*byte)]);
                     }
                 }
                 RowStorage::RepeatedPlain(byte, _) => {
@@ -276,7 +393,10 @@ impl Row {
             RowStorage::RepeatedPlain(byte, cols) => {
                 self.storage = RowStorage::Plain(vec![*byte; usize::from(*cols)]);
             }
-            RowStorage::Plain(_) | RowStorage::StyledPlain { .. } | RowStorage::Cells(_) => {}
+            RowStorage::Plain(_)
+            | RowStorage::StyledPlain { .. }
+            | RowStorage::SegmentedPlain { .. }
+            | RowStorage::Cells(_) => {}
         }
     }
 
@@ -302,6 +422,16 @@ impl Row {
     pub(crate) fn archive_uncompressed(mut row: Self) -> Self {
         row.scrollback_run_len = 1;
         row
+    }
+
+    pub(crate) fn reuse_cells(&mut self, mut cells: Vec<crate::Cell>, cols: u16) {
+        cells.resize(usize::from(cols), crate::Cell::new());
+        self.storage = RowStorage::Cells(cells);
+        self.wrapped = false;
+        self.dirty = true;
+        self.fresh_len = 0;
+        self.plain = true;
+        self.scrollback_run_len = 1;
     }
 
     pub(crate) fn scrollback_run_len(&self) -> usize {
@@ -337,6 +467,16 @@ impl Row {
                     && left_bytes == right_bytes
                     && styled_attrs(left_cells) == styled_attrs(right_cells)
             }
+            (
+                RowStorage::SegmentedPlain {
+                    bytes: left_bytes,
+                    spans: left_spans,
+                },
+                RowStorage::SegmentedPlain {
+                    bytes: right_bytes,
+                    spans: right_spans,
+                },
+            ) => !self.dirty && !other.dirty && left_bytes == right_bytes && styled_spans_equal(left_spans, right_spans),
             (
                 RowStorage::RepeatedPlain(left_byte, _),
                 RowStorage::RepeatedPlain(right_byte, _),
@@ -374,6 +514,14 @@ impl Row {
                     self.wrapped = false;
                     return;
                 }
+                RowStorage::SegmentedPlain { .. } => {
+                    let cols = self.cols();
+                    self.storage = RowStorage::Fresh(cols);
+                    self.wrapped = false;
+                    self.dirty = false;
+                    self.fresh_len = cols;
+                    return;
+                }
                 RowStorage::Fresh(_) | RowStorage::Cells(_) => {}
                 RowStorage::StyledPlain { .. } => unreachable!(),
             }
@@ -391,21 +539,50 @@ impl Row {
         self.wrapped = false;
     }
 
-    pub(crate) fn compress(&mut self) {
+    pub(crate) fn compress(&mut self) -> Option<Vec<crate::Cell>> {
         if matches!(
             self.storage,
-            RowStorage::Fresh(_) | RowStorage::StyledPlain { .. } | RowStorage::RepeatedPlain(..)
-        ) {
-            return;
+            RowStorage::Fresh(_)
+                | RowStorage::SegmentedPlain { .. }
+                | RowStorage::RepeatedPlain(..)
+        ) || (matches!(self.storage, RowStorage::StyledPlain { .. }) && !self.dirty)
+        {
+            return None;
+        }
+        if matches!(self.storage, RowStorage::StyledPlain { .. }) && self.dirty {
+            let cols = self.cols();
+            let fresh_len = usize::from(self.fresh_len);
+            let old_storage = std::mem::replace(&mut self.storage, RowStorage::Fresh(cols));
+            let RowStorage::StyledPlain { mut bytes, cells } = old_storage else {
+                unreachable!()
+            };
+            bytes[fresh_len..].fill(0);
+            if fresh_len == 0 {
+                self.storage = RowStorage::Plain(bytes.into_vec());
+            } else {
+                let span_attrs = [
+                    (0, styled_attrs(cells)),
+                    (fresh_len as u16, crate::attrs::Attrs::default()),
+                ];
+                let Some(spans) = styled_spans(&span_attrs) else {
+                    self.storage = RowStorage::StyledPlain { bytes, cells };
+                    return None;
+                };
+                self.storage = RowStorage::SegmentedPlain { bytes, spans };
+            }
+            self.dirty = false;
+            self.fresh_len = cols;
+            self.plain = true;
+            return None;
         }
         if let RowStorage::Plain(bytes) = &self.storage {
             if bytes.iter().all(|byte| *byte == 0) {
                 self.storage = RowStorage::Fresh(self.cols());
             }
-            return;
+            return None;
         }
         let RowStorage::Cells(cells) = &self.storage else {
-            return;
+            return None;
         };
         let fresh_len = if self.dirty {
             usize::from(self.fresh_len)
@@ -413,47 +590,68 @@ impl Row {
             cells.len()
         };
         let mut bytes = vec![0; cells.len()];
-        let mut attrs = None;
+        let mut span_buf = [(0, crate::attrs::Attrs::empty()); 16];
+        let mut span_len = 0usize;
         for (index, cell) in cells.iter().enumerate().take(fresh_len) {
             let Some((byte, cell_attrs)) = cell.ascii_with_attrs() else {
-                return;
+                return None;
             };
-            if let Some(attrs) = attrs {
-                if attrs != cell_attrs {
-                    return;
+            if span_len == 0 || span_buf[span_len - 1].1 != cell_attrs {
+                if span_len == span_buf.len() {
+                    return None;
                 }
-            } else {
-                attrs = Some(cell_attrs);
+                span_buf[span_len] = (index as u16, cell_attrs);
+                span_len += 1;
             }
             bytes[index] = byte;
         }
-        let attrs = attrs.unwrap_or_default();
+        if self.dirty
+            && fresh_len < cells.len()
+            && (span_len == 0 || span_buf[span_len - 1].1 != crate::attrs::Attrs::default())
+        {
+            if span_len == span_buf.len() {
+                return None;
+            }
+            span_buf[span_len] = (fresh_len as u16, crate::attrs::Attrs::default());
+            span_len += 1;
+        }
+        let span_attrs = &span_buf[..span_len];
+        let attrs = span_attrs
+            .first()
+            .map(|(_, attrs)| *attrs)
+            .unwrap_or_default();
         let cols = self.cols();
         let old_storage = std::mem::replace(&mut self.storage, RowStorage::Fresh(cols));
         let RowStorage::Cells(cell_storage) = old_storage else {
             unreachable!()
         };
-        if attrs == crate::attrs::Attrs::default() {
-            self.storage = RowStorage::Plain(bytes);
-        } else {
-            // Dirty cells beyond fresh_len are virtual default cells. A uniform
-            // non-default representation cannot describe that mixed state.
-            if self.dirty && fresh_len < cell_storage.len() {
-                self.storage = RowStorage::Cells(cell_storage);
-                return;
+        if span_attrs.len() <= 1 {
+            if attrs == crate::attrs::Attrs::default() {
+                self.storage = RowStorage::Plain(bytes);
+            } else {
+                let Some(cells) = styled_cells(attrs) else {
+                    self.storage = RowStorage::Cells(cell_storage);
+                    return None;
+                };
+                self.storage = RowStorage::StyledPlain {
+                    bytes: bytes.into_boxed_slice(),
+                    cells,
+                };
             }
-            let Some(cells) = styled_cells(attrs) else {
+        } else {
+            let Some(spans) = styled_spans(&span_attrs) else {
                 self.storage = RowStorage::Cells(cell_storage);
-                return;
+                return None;
             };
-            self.storage = RowStorage::StyledPlain {
+            self.storage = RowStorage::SegmentedPlain {
                 bytes: bytes.into_boxed_slice(),
-                cells,
+                spans,
             };
         }
         self.dirty = false;
         self.fresh_len = cols;
         self.plain = true;
+        Some(cell_storage)
     }
 
     pub(crate) fn cells(&self) -> impl Iterator<Item = &crate::Cell> {
@@ -475,6 +673,12 @@ impl Row {
                 fresh_len: usize::from(self.fresh_len),
                 index: 0,
             },
+            RowStorage::SegmentedPlain { bytes, spans } => CellIter::Segmented {
+                iter: bytes.iter(),
+                spans,
+                span: 0,
+                index: 0,
+            },
             RowStorage::RepeatedPlain(byte, cols) => CellIter::Repeated {
                 cell: plain_cell(*byte),
                 remaining: usize::from(*cols),
@@ -494,6 +698,12 @@ impl Row {
                 }
                 bytes.get(usize::from(col))
                     .map(|byte| &cells[usize::from(*byte)])
+            }
+            RowStorage::SegmentedPlain { bytes, spans } => {
+                bytes.get(usize::from(col)).map(|byte| {
+                    let span = spans[segment_index(spans, col)];
+                    &span.cells[usize::from(*byte)]
+                })
             }
             RowStorage::RepeatedPlain(byte, cols) => {
                 (col < *cols).then_some(plain_cell(*byte))
@@ -1132,5 +1342,85 @@ impl Row {
         }
 
         (prev_pos, prev_attrs)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn red_attrs() -> crate::attrs::Attrs {
+        crate::attrs::Attrs {
+            fgcolor: crate::Color::Idx(1),
+            bgcolor: crate::Color::Default,
+            mode: 0,
+        }
+    }
+
+    #[test]
+    fn compresses_mixed_plain_ascii_style_segments() {
+        let mut row = Row::new(5);
+        row.write_ascii_run(0, b"red", red_attrs());
+        row.write_ascii_run(3, b"ok", crate::attrs::Attrs::default());
+        row.compress();
+
+        assert!(matches!(row.storage, RowStorage::SegmentedPlain { .. }));
+        let cells: Vec<_> = row.cells().collect();
+        assert_eq!(cells.len(), 5);
+        assert_eq!(cells[0].contents(), "r");
+        assert_eq!(cells[0].fgcolor(), crate::Color::Idx(1));
+        assert_eq!(cells[2].fgcolor(), crate::Color::Idx(1));
+        assert_eq!(cells[3].contents(), "o");
+        assert_eq!(cells[3].fgcolor(), crate::Color::Default);
+        assert_eq!(row.get(4).unwrap().contents(), "k");
+        assert_eq!(row.get(4).unwrap().fgcolor(), crate::Color::Default);
+    }
+
+    #[test]
+    fn compressed_segments_include_virtual_default_tail() {
+        let mut row = Row::new(5);
+        row.write_ascii_run(0, b"red", red_attrs());
+        row.clear(crate::attrs::Attrs::default());
+        row.write_ascii_run(0, b"red", red_attrs());
+        row.compress();
+
+        assert!(matches!(row.storage, RowStorage::SegmentedPlain { .. }));
+        assert_eq!(row.get(2).unwrap().fgcolor(), crate::Color::Idx(1));
+        assert!(!row.get(4).unwrap().has_contents());
+        assert_eq!(row.get(4).unwrap().contents(), "");
+        assert_eq!(row.get(4).unwrap().fgcolor(), crate::Color::Default);
+    }
+
+    #[test]
+    fn segmented_rows_compare_by_style_identity() {
+        let mut left = Row::new(4);
+        left.write_ascii_run(0, b"re", red_attrs());
+        left.write_ascii_run(2, b"ok", crate::attrs::Attrs::default());
+        left.compress();
+        let mut right = Row::new(4);
+        right.write_ascii_run(0, b"re", red_attrs());
+        right.write_ascii_run(2, b"ok", crate::attrs::Attrs::default());
+        right.compress();
+
+        assert!(left.same_contents(&right));
+
+        let mut different = Row::new(4);
+        different.write_ascii_run(0, b"re", crate::attrs::Attrs::default());
+        different.write_ascii_run(2, b"ok", red_attrs());
+        different.compress();
+        assert!(!left.same_contents(&different));
+    }
+
+    #[test]
+    fn materializing_segmented_rows_preserves_cells() {
+        let mut row = Row::new(5);
+        row.write_ascii_run(0, b"red", red_attrs());
+        row.write_ascii_run(3, b"ok", crate::attrs::Attrs::default());
+        row.compress();
+
+        row.get_mut(0).unwrap().set_ascii(b'x', red_attrs());
+        assert_eq!(row.get(0).unwrap().contents(), "x");
+        assert_eq!(row.get(1).unwrap().fgcolor(), crate::Color::Idx(1));
+        assert_eq!(row.get(3).unwrap().fgcolor(), crate::Color::Default);
     }
 }
