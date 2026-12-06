@@ -1759,6 +1759,55 @@ impl Screen {
         }
     }
 
+    fn rectangle(&mut self, values: [u16; 4], fill: Option<char>) {
+        let size = self.grid.size();
+        let row_offset = if self.grid.origin_mode() { self.grid.scroll_top() } else { 0 };
+        let max_row = if self.grid.origin_mode() { self.grid.scroll_bottom() + 1 } else { size.rows };
+        let clamp_row = |value: u16, default: u16| {
+            let value = if value == 0 { default } else { value };
+            value.saturating_add(row_offset).clamp(1, max_row) - 1
+        };
+        let clamp_col = |value: u16, default: u16| {
+            let value = if value == 0 { default } else { value };
+            value.clamp(1, size.cols) - 1
+        };
+        let top = clamp_row(values[0], 1);
+        let left = clamp_col(values[1], 1);
+        let bottom = clamp_row(values[2], size.rows);
+        let right = clamp_col(values[3], size.cols);
+        if top <= bottom && left <= right {
+            let attrs = self.attrs;
+            self.grid_mut().fill_rectangle(top, left, bottom, right, fill, attrs);
+        }
+    }
+
+    // CSI Pt ; Pl ; Pb ; Pr $ z
+    pub(crate) fn decera(&mut self, params: &vte::Params) {
+        let mut values = [0_u16; 4];
+        for (index, value) in values.iter_mut().enumerate() {
+            if let Some(param) = params.iter().nth(index).and_then(|param| param.first()) {
+                *value = *param;
+            }
+        }
+        self.rectangle(values, None);
+    }
+
+    // CSI Pc ; Pt ; Pl ; Pb ; Pr $ x
+    pub(crate) fn decfra(&mut self, params: &vte::Params) {
+        let code = params.iter().next().and_then(|param| param.first()).copied().unwrap_or(32);
+        let fill = if code == 0 { ' ' } else { char::from_u32(u32::from(code)).unwrap_or(' ') };
+        if fill.is_control() || !matches!(unicode_width::UnicodeWidthChar::width(fill), Some(1 | 2)) {
+            return;
+        }
+        let mut values = [0_u16; 4];
+        for (index, value) in values.iter_mut().enumerate() {
+            if let Some(param) = params.iter().nth(index + 1).and_then(|param| param.first()) {
+                *value = *param;
+            }
+        }
+        self.rectangle(values, Some(fill));
+    }
+
     // CSI r
     pub(crate) fn decstbm(&mut self, (top, bottom): (u16, u16)) {
         self.grid_mut().set_scroll_region(top - 1, bottom - 1);
