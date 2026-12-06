@@ -205,3 +205,103 @@ async fn wait_reports_command_exit_status() {
     assert_eq!(result.exit_status, Some(23));
     assert!(!result.timed_out);
 }
+
+#[tokio::test]
+async fn zoomed_pane_resizes_to_full_window() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("zoom".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let Response::CreatedPane(split) = client
+        .request(Request::CreatePane {
+            session: Some(session.clone()),
+            window: None,
+            anchor: None,
+            direction: Some(hl_mux::model::SplitDirection::Right),
+            ratio: 50,
+            new_window: false,
+            focus: true,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let zoom_target = split.pane_ids[0].to_string();
+    client
+        .request(Request::Zoom {
+            session: Some(session.clone()),
+            pane: Some(zoom_target.clone()),
+            on: Some(true),
+        })
+        .await
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let (zoomed_cols, zoomed_rows) = loop {
+        let Response::Panes(panes) = client
+            .request(Request::ListPanes {
+                session: Some(session.clone()),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        let zoomed = panes
+            .iter()
+            .find(|pane| pane.id.to_string() == zoom_target)
+            .unwrap();
+        if zoomed.cols == 80 && zoomed.rows == 24 {
+            break (zoomed.cols, zoomed.rows);
+        }
+        assert!(
+            Instant::now() < deadline,
+            "zoomed pane did not resize: {}x{}",
+            zoomed.cols,
+            zoomed.rows
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!((zoomed_cols, zoomed_rows), (80, 24));
+
+    client
+        .request(Request::Zoom {
+            session: Some(session.clone()),
+            pane: Some(zoom_target.clone()),
+            on: Some(false),
+        })
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let Response::Panes(panes) = client
+            .request(Request::ListPanes {
+                session: Some(session.clone()),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        let zoomed = panes
+            .iter()
+            .find(|pane| pane.id.to_string() == zoom_target)
+            .unwrap();
+        if zoomed.cols < 80 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "pane size was not restored");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
