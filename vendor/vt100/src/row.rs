@@ -435,7 +435,6 @@ impl Row {
 
     pub(crate) fn reuse_cells(&mut self, mut cells: Vec<crate::Cell>, cols: u16) {
         cells.resize(usize::from(cols), crate::Cell::new());
-        cells.fill(crate::Cell::new());
         self.storage = RowStorage::Cells(cells);
         self.wrapped = false;
         self.dirty = true;
@@ -632,9 +631,16 @@ impl Row {
             .unwrap_or_default();
         let cols = self.cols();
         let old_storage = std::mem::replace(&mut self.storage, RowStorage::Fresh(cols));
-        let RowStorage::Cells(cell_storage) = old_storage else {
+        let RowStorage::Cells(mut cell_storage) = old_storage else {
             unreachable!()
         };
+        if self.dirty && !self.plain {
+            for cell in &mut cell_storage[fresh_len..] {
+                if !cell.is_plain() {
+                    cell.clear(crate::attrs::Attrs::default());
+                }
+            }
+        }
         if span_attrs.len() <= 1 {
             if attrs == crate::attrs::Attrs::default() {
                 self.storage = RowStorage::Plain(bytes);
@@ -1415,6 +1421,27 @@ mod tests {
             assert!(!row.get(col).unwrap().has_contents(), "column {col}");
         }
         assert_eq!(row.get(5).unwrap().contents(), "z");
+    }
+
+    #[test]
+    fn compression_drops_nonplain_recycled_tail_cells() {
+        let mut row = Row::new(6);
+        row.get_mut(5)
+            .unwrap()
+            .set('\u{4e16}', crate::attrs::Attrs::default());
+        row.clear(crate::attrs::Attrs::default());
+        row.write_ascii_run(0, b"a", crate::attrs::Attrs::default());
+
+        let cells = row.compress().unwrap();
+        assert!(cells.iter().all(crate::Cell::is_plain));
+        let mut reused = Row::new(6);
+        reused.reuse_cells(cells, 6);
+        reused.write_ascii_run(5, b"z", crate::attrs::Attrs::default());
+
+        for col in 0..5 {
+            assert!(!reused.get(col).unwrap().has_contents(), "column {col}");
+        }
+        assert_eq!(reused.get(5).unwrap().contents(), "z");
     }
 
     #[test]
