@@ -890,12 +890,24 @@ fn list_sessions(state: &Arc<ServerState>) -> Vec<SessionInfo> {
         .collect()
 }
 
+fn starts_with_ignoring_hyphens(value: &str, target: &str) -> bool {
+    let mut expected = target.chars();
+    for actual in value.chars().filter(|ch| *ch != '-') {
+        match expected.next() {
+            Some(ch) if ch == actual => {}
+            None => return true,
+            _ => return false,
+        }
+    }
+    expected.next().is_none()
+}
+
 fn matches_id(id: &str, target: &str) -> bool {
     id == target
         || id.ends_with(target)
         || id
             .split_once(':')
-            .is_some_and(|(_, suffix)| suffix.replace('-', "").starts_with(target))
+            .is_some_and(|(_, suffix)| starts_with_ignoring_hyphens(suffix, target))
 }
 
 fn resolve_session(state: &Arc<ServerState>, target: Option<&str>) -> Result<SessionId> {
@@ -1935,4 +1947,19 @@ pub async fn connect_stream(endpoint: &str) -> Result<TcpStream> {
         .unwrap_or(endpoint)
         .parse::<SocketAddr>()?;
     Ok(TcpStream::connect(address).await?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::matches_id;
+
+    #[test]
+    fn id_prefix_matching_ignores_uuid_hyphens() {
+        let id = "pane:123e4567-e89b-42d3-a456-426614174000";
+        assert!(matches_id(id, id));
+        assert!(matches_id(id, "4174000"));
+        assert!(matches_id(id, "123e4567e89b"));
+        assert!(!matches_id(id, "123e-4567"));
+        assert!(!matches_id(id, "999"));
+    }
 }
