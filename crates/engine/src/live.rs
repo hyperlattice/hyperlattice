@@ -1247,6 +1247,7 @@ impl Live {
                 self.close_agent(session);
                 self.steered.remove(&session);
                 self.reverting.remove(&session);
+                self.renamed.remove(&session);
                 if let Some(entry) = self.sessions.get_mut(&session) {
                     if let Some(native) = entry.native.take() {
                         self.cleared_native.insert(native.clone());
@@ -3864,6 +3865,41 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].title, "Release investigation");
         assert!(hits[0].title_match);
+    }
+
+    #[test]
+    fn clearing_a_draft_forgets_the_pending_custom_title() {
+        let (_data, mut live, _events, _notices) = test_live(pending_connector());
+        let account = AccountSlot::CodexMain.id();
+        let session = SessionId::random();
+        live.sessions.insert(
+            session,
+            Entry {
+                meta: SessionMeta {
+                    id: session,
+                    account,
+                    project: ProjectId::random(),
+                    title: DRAFT_TITLE.into(),
+                    cwd: PathBuf::from("/code/api"),
+                    branch: None,
+                    updated_at: Utc::now(),
+                    archived: false,
+                    worktree: false,
+                    parent: None,
+                },
+                account,
+                native: None,
+                source: None,
+                fork: None,
+                history_cutoff: None,
+            },
+        );
+        live.renamed.insert(session);
+
+        live.handle(EngineCommand::ClearSession { session });
+
+        assert!(!live.renamed.contains(&session));
+        assert!(!live.has_custom_title(session, &live.sessions[&session]));
     }
 
     #[test]
