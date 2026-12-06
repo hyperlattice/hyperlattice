@@ -367,6 +367,8 @@ enum RemoteCommand {
             help = "Read remote environment variables from a KEY=VALUE file"
         )]
         env_file: Vec<PathBuf>,
+        #[arg(long, help = "Maximum remote command runtime in seconds")]
+        timeout: Option<u64>,
         #[arg(last = true, help = "Additional hyperlattice exec arguments")]
         exec_args: Vec<String>,
     },
@@ -390,6 +392,8 @@ enum RemoteCommand {
             help = "Read remote environment variables from a KEY=VALUE file"
         )]
         env_file: Vec<PathBuf>,
+        #[arg(long, help = "Maximum remote command runtime in seconds")]
+        timeout: Option<u64>,
         #[arg(last = true, required = true)]
         command: Vec<String>,
     },
@@ -628,8 +632,12 @@ async fn run_cli(args: Args) -> Result<()> {
                     download,
                     env,
                     env_file,
+                    timeout,
                     exec_args,
                 } => {
+                    if timeout == Some(0) {
+                        bail!("--timeout must be at least 1 second");
+                    }
                     let remote = remote::get(&paths.config, &name)?;
                     let code = remote::agent(
                         &remote,
@@ -640,6 +648,7 @@ async fn run_cli(args: Args) -> Result<()> {
                             delete,
                             excludes: &exclude,
                             env: &load_remote_env(&env_file, env)?,
+                            timeout_seconds: timeout,
                         },
                         &prompt,
                         &exec_args,
@@ -655,8 +664,12 @@ async fn run_cli(args: Args) -> Result<()> {
                     download,
                     env,
                     env_file,
+                    timeout,
                     command,
                 } => {
+                    if timeout == Some(0) {
+                        bail!("--timeout must be at least 1 second");
+                    }
                     let item = remote::get(&paths.config, &name)?;
                     let code = remote::run(
                         &item,
@@ -667,6 +680,7 @@ async fn run_cli(args: Args) -> Result<()> {
                             delete,
                             excludes: &exclude,
                             env: &load_remote_env(&env_file, env)?,
+                            timeout_seconds: timeout,
                         },
                         &command,
                     )?;

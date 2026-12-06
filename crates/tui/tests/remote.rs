@@ -686,3 +686,67 @@ fn run_loads_remote_environment_variables_from_files() {
             .contains("invalid environment line 1")
     );
 }
+
+#[test]
+fn run_timeout_kills_a_hung_remote_command() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(bin.join("ssh"), "#!/bin/sh\nsleep 5\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(bin.join("ssh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    assert_eq!(
+        remote(
+            dir.path(),
+            &["add", "builder", "example.com", "--path", "cloud/project"]
+        )
+        .status
+        .code(),
+        Some(0)
+    );
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let started = std::time::Instant::now();
+    let output = Command::new(env!("CARGO_BIN_EXE_hyperlattice"))
+        .current_dir(dir.path())
+        .env(
+            "PATH",
+            format!("{}:{}", bin.display(), path.to_string_lossy()),
+        )
+        .arg("--config-dir")
+        .arg(dir.path().join("config"))
+        .arg("--data-dir")
+        .arg(dir.path().join("data"))
+        .args([
+            "remote",
+            "run",
+            "builder",
+            "--timeout",
+            "1",
+            "--",
+            "sleep",
+            "30",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(124));
+    assert!(started.elapsed() < std::time::Duration::from_secs(4));
+    assert!(
+        String::from_utf8(output.stderr)
+            .unwrap()
+            .contains("timed out after 1s")
+    );
+
+    let output = remote(
+        dir.path(),
+        &["run", "builder", "--timeout", "0", "--", "true"],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        String::from_utf8(output.stderr)
+            .unwrap()
+            .contains("--timeout must be at least 1 second")
+    );
+}

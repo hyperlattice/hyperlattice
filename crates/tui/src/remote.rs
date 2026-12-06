@@ -153,6 +153,44 @@ fn run_status(command: &mut Command, what: &str) -> Result<i32> {
     Ok(status.code().unwrap_or(1))
 }
 
+fn run_status_with_timeout(
+    command: &mut Command,
+    what: &str,
+    timeout_seconds: Option<u64>,
+) -> Result<i32> {
+    let Some(timeout_seconds) = timeout_seconds else {
+        return run_status(command, what);
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        command.process_group(0);
+    }
+    let mut child = command
+        .spawn()
+        .with_context(|| format!("could not start {what}"))?;
+    let started = std::time::Instant::now();
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status.code().unwrap_or(1));
+        }
+        if started.elapsed() >= std::time::Duration::from_secs(timeout_seconds) {
+            #[cfg(unix)]
+            {
+                if let Some(pid) = rustix::process::Pid::from_raw(child.id() as i32) {
+                    let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+                }
+            }
+            #[cfg(not(unix))]
+            let _ = child.kill();
+            let _ = child.wait();
+            eprintln!("remote command timed out after {timeout_seconds}s");
+            return Ok(124);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
 pub fn sync(
     remote: &Remote,
     local: &Path,
@@ -523,6 +561,7 @@ pub struct RunOptions<'a> {
     pub delete: bool,
     pub excludes: &'a [String],
     pub env: &'a [String],
+    pub timeout_seconds: Option<u64>,
 }
 
 pub fn run(remote: &Remote, options: RunOptions<'_>, args: &[String]) -> Result<i32> {
@@ -564,7 +603,7 @@ pub fn run(remote: &Remote, options: RunOptions<'_>, args: &[String]) -> Result<
     let remote_command = format!("cd {} && {env}{joined}", remote_path(&remote.path));
     let mut command = ssh_command(remote);
     command.arg(remote_command);
-    let code = run_status(&mut command, "ssh")?;
+    let code = run_status_with_timeout(&mut command, "ssh", options.timeout_seconds)?;
     if options.download_back {
         let local = options
             .local
