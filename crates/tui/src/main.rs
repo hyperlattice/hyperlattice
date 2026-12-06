@@ -292,6 +292,12 @@ enum SnippetCommand {
     },
     #[command(about = "Print the exact text of a reusable prompt snippet")]
     Show { name: String },
+    #[command(about = "Render a snippet with variables without starting an agent")]
+    Render {
+        name: String,
+        #[arg(long = "var", help = "Set a snippet variable as name=value")]
+        var: Vec<String>,
+    },
     #[command(about = "Remove a reusable prompt snippet")]
     Remove { name: String },
 }
@@ -398,6 +404,17 @@ async fn run_cli(args: Args) -> Result<()> {
                 }
                 SnippetCommand::Show { name } => {
                     print!("{}", snippet::get(&paths.config, &name)?);
+                    stdout().flush()?;
+                }
+                SnippetCommand::Render { name, var } => {
+                    let variables = var
+                        .iter()
+                        .map(|value| snippet::parse_variable(value))
+                        .collect::<Result<Vec<_>>>()?;
+                    print!(
+                        "{}",
+                        snippet::render(&snippet::get(&paths.config, &name)?, &variables)?
+                    );
                     stdout().flush()?;
                 }
                 SnippetCommand::Remove { name } => {

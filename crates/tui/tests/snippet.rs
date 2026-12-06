@@ -140,3 +140,38 @@ fn exec_renders_snippet_variables_and_rejects_missing_values() {
         "{stdout}"
     );
 }
+
+#[test]
+fn snippet_render_prints_substituted_text_without_running() {
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(
+        hyperlattice(
+            dir.path(),
+            &["snippet", "add", "check", "audit {{scope}} for {{risk}}"],
+        )
+        .status
+        .code(),
+        Some(0)
+    );
+    let output = hyperlattice(
+        dir.path(),
+        &[
+            "snippet",
+            "render",
+            "check",
+            "--var",
+            "scope=crates/tui",
+            "--var",
+            "risk=regressions",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(output.stdout, b"audit crates/tui for regressions");
+    let output = hyperlattice(dir.path(), &["snippet", "render", "check"]);
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stderr.contains("missing snippet variable scope"),
+        "{stderr}"
+    );
+}

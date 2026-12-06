@@ -190,9 +190,10 @@ hyperlattice snippet list --json
 hyperlattice exec --json --snippet release-check --var scope=crates/tui
 printf 'review this patch' | hyperlattice snippet add review --force
 hyperlattice snippet show review
+hyperlattice snippet render review --var scope=crates/tui
 ```
 
-`exec --snippet` expands the saved text before starting the run, so it can be combined with session, account, model, worktree, attachment, and output options. Snippets can contain `{{name}}` placeholders; pass repeatable `--var name=value` options to substitute them, and a missing value stops the run before anything starts.
+`exec --snippet` expands the saved text before starting the run, so it can be combined with session, account, model, worktree, attachment, and output options. Snippets can contain `{{name}}` placeholders; pass repeatable `--var name=value` options to substitute them, and a missing value stops the run before anything starts. `snippet render` prints the expanded prompt without starting an agent.
 
 ## Connect usage accounts
 
