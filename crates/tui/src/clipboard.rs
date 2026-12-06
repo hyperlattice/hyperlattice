@@ -4,6 +4,9 @@ use image::{ColorType, ImageEncoder, codecs::png::PngEncoder};
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+const SSH: &str = "ssh";
 
 pub const HISTORY_LIMIT: usize = 200;
 pub const MAX_HISTORY_BYTES: usize = 16 * 1024 * 1024;
@@ -121,6 +124,385 @@ fn write_history(path: &Path, entries: &[ClipboardEntry]) -> Result<(), String> 
     Ok(())
 }
 
+fn replace_history(data: &Path, entries: &[ClipboardEntry]) -> Result<(), String> {
+    let path = history_path(data);
+    if entries.is_empty() {
+        if path.exists() {
+            std::fs::remove_file(path).map_err(|error| error.to_string())?;
+        }
+    } else {
+        write_history(&path, entries)?;
+    }
+    Ok(())
+}
+
+pub fn export_history(data: &Path, output: &Path, force: bool) -> Result<usize, String> {
+    let entries = load_history(&history_path(data));
+    let file = if force {
+        std::fs::File::create(output)
+    } else {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(output)
+    }
+    .map_err(|error| format!("could not create {}: {error}", output.display()))?;
+    let mut writer = std::io::BufWriter::new(file);
+    for entry in &entries {
+        serde_json::to_writer(&mut writer, entry).map_err(|error| error.to_string())?;
+        writer.write_all(b"\n").map_err(|error| error.to_string())?;
+    }
+    writer.flush().map_err(|error| error.to_string())?;
+    writer
+        .get_ref()
+        .sync_all()
+        .map_err(|error| error.to_string())?;
+    Ok(entries.len())
+}
+
+fn retained_entry_ids(entries: Vec<&ClipboardEntry>) -> std::collections::BTreeSet<String> {
+    let mut entries = entries;
+    entries.sort_by_key(|entry| entry.created_at);
+    let mut bytes = 0usize;
+    let mut keep_start = entries.len();
+    for index in (0..entries.len()).rev() {
+        let next_bytes = bytes.saturating_add(entries[index].text.len());
+        if entries.len() - keep_start + 1 > HISTORY_LIMIT || next_bytes > MAX_HISTORY_BYTES {
+            break;
+        }
+        bytes = next_bytes;
+        keep_start = index;
+    }
+    entries[keep_start..]
+        .iter()
+        .map(|entry| entry.id.as_str().to_owned())
+        .collect()
+}
+
+fn retain_history(mut entries: Vec<ClipboardEntry>) -> Vec<ClipboardEntry> {
+    entries.sort_by_key(|entry| entry.created_at);
+    let mut bytes = 0usize;
+    let mut keep_start = entries.len();
+    for index in (0..entries.len()).rev() {
+        let next_bytes = bytes.saturating_add(entries[index].text.len());
+        if entries.len() - keep_start + 1 > HISTORY_LIMIT || next_bytes > MAX_HISTORY_BYTES {
+            break;
+        }
+        bytes = next_bytes;
+        keep_start = index;
+    }
+    entries.drain(..keep_start);
+    entries
+}
+
+fn plan_import(
+    existing: Vec<ClipboardEntry>,
+    imported: Vec<ClipboardEntry>,
+    replace: bool,
+) -> (Vec<ClipboardEntry>, usize, usize, usize) {
+    let imported_count = imported.len();
+    let existing_ids: std::collections::BTreeSet<_> =
+        existing.iter().map(|entry| entry.id.clone()).collect();
+    let mut by_id = std::collections::BTreeMap::new();
+    for entry in existing {
+        by_id.insert(entry.id.clone(), entry);
+    }
+    let mut replacement_originals = std::collections::BTreeMap::new();
+    let mut replacement_ids = std::collections::BTreeSet::new();
+    for entry in imported {
+        if replace {
+            if let Some(original) = by_id.get(&entry.id) {
+                if *original != entry {
+                    replacement_originals
+                        .entry(entry.id.clone())
+                        .or_insert_with(|| original.clone());
+                    replacement_ids.insert(entry.id.clone());
+                    by_id.insert(entry.id.clone(), entry);
+                }
+            } else {
+                by_id.insert(entry.id.clone(), entry);
+            }
+        } else {
+            by_id.entry(entry.id.clone()).or_insert(entry);
+        }
+    }
+
+    let first_ids = retained_entry_ids(by_id.values().collect());
+    for id in replacement_ids.clone() {
+        if !first_ids.contains(id.as_str())
+            && let Some(original) = replacement_originals.get(&id)
+        {
+            by_id.insert(id.clone(), original.clone());
+            replacement_ids.remove(&id);
+        }
+    }
+
+    let entries = retain_history(by_id.into_values().collect());
+    let final_ids: std::collections::BTreeSet<_> =
+        entries.iter().map(|entry| entry.id.as_str()).collect();
+    let added = entries
+        .iter()
+        .filter(|entry| !existing_ids.contains(&entry.id))
+        .count();
+    let replaced = replacement_ids
+        .iter()
+        .filter(|id| final_ids.contains(id.as_str()))
+        .count();
+    (
+        entries,
+        added,
+        imported_count.saturating_sub(added + replaced),
+        replaced,
+    )
+}
+
+fn load_import_plan(
+    data: &Path,
+    input: &Path,
+    replace: bool,
+) -> Result<(Vec<ClipboardEntry>, usize, usize, usize), String> {
+    if !input.is_file() {
+        return Err(format!("{} is not a clipboard export", input.display()));
+    }
+    let imported = load_history(input);
+    let existing = load_history(&history_path(data));
+    Ok(plan_import(existing, imported, replace))
+}
+
+pub fn import_counts(
+    data: &Path,
+    input: &Path,
+    replace: bool,
+) -> Result<(usize, usize, usize), String> {
+    let (_, added, skipped, replaced) = load_import_plan(data, input, replace)?;
+    Ok((added, skipped, replaced))
+}
+
+pub fn import_history(
+    data: &Path,
+    input: &Path,
+    replace: bool,
+) -> Result<(usize, usize, usize), String> {
+    let (entries, added, skipped, replaced) = load_import_plan(data, input, replace)?;
+    replace_history(data, &entries)?;
+    Ok((added, skipped, replaced))
+}
+
+pub fn remove_index(data: &Path, index: usize) -> Result<Option<ClipboardEntry>, String> {
+    let mut entries = load_history(&history_path(data));
+    if index == 0 || index > entries.len() {
+        return Ok(None);
+    }
+    let entry = entries.remove(entries.len() - index);
+    replace_history(data, &entries)?;
+    Ok(Some(entry))
+}
+
+pub fn remove_matching(data: &Path, search: &str) -> Result<Option<ClipboardEntry>, String> {
+    let needle = search.to_lowercase();
+    let mut entries = load_history(&history_path(data));
+    let Some(index) = entries
+        .iter()
+        .rposition(|entry| entry.text.to_lowercase().contains(&needle))
+    else {
+        return Ok(None);
+    };
+    let entry = entries.remove(index);
+    replace_history(data, &entries)?;
+    Ok(Some(entry))
+}
+
+pub fn clear_history(data: &Path, keep: usize) -> Result<usize, String> {
+    let path = history_path(data);
+    let mut entries = load_history(&path);
+    let keep = keep.min(entries.len());
+    let removed = entries.len() - keep;
+    entries.drain(..removed);
+    replace_history(data, &entries)?;
+    Ok(removed)
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WatchReport {
+    pub recorded: u64,
+    pub skipped: u64,
+}
+
+pub fn clipboard_text_excluded(text: &str, exclusions: &[String]) -> bool {
+    let text = text.to_lowercase();
+    exclusions
+        .iter()
+        .any(|exclusion| text.contains(&exclusion.to_lowercase()))
+}
+
+pub fn parse_age(value: &str) -> Result<chrono::Duration, String> {
+    let value = value.trim();
+    let split = value
+        .find(|c: char| c.is_ascii_alphabetic())
+        .unwrap_or(value.len());
+    let amount: i64 = value[..split]
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid age {value}"))?;
+    let unit = value[split..].trim();
+    let multiplier = match unit {
+        "s" | "sec" | "secs" | "second" | "seconds" => 1,
+        "m" | "min" | "mins" | "minute" | "minutes" => 60,
+        "h" | "hr" | "hrs" | "hour" | "hours" => 3600,
+        "d" | "day" | "days" => 24 * 3600,
+        _ => return Err(format!("invalid age unit in {value}")),
+    };
+    let seconds = amount
+        .checked_mul(multiplier)
+        .ok_or_else(|| format!("age {value} is too large"))?;
+    if seconds <= 0 {
+        return Err("age must be greater than zero".to_owned());
+    }
+    Ok(chrono::Duration::seconds(seconds))
+}
+
+pub fn clear_history_before(
+    data: &Path,
+    cutoff: DateTime<Utc>,
+    keep: usize,
+) -> Result<usize, String> {
+    let entries = load_history(&history_path(data));
+    let mut retained: Vec<_> = entries
+        .iter()
+        .filter(|entry| entry.created_at >= cutoff)
+        .cloned()
+        .collect();
+    let keep = keep.min(retained.len());
+    if retained.len() > keep {
+        retained.drain(..retained.len() - keep);
+    }
+    let removed = entries.len() - retained.len();
+    replace_history(data, &retained)?;
+    Ok(removed)
+}
+
+pub fn watch_system_text(
+    data: &Path,
+    interval: std::time::Duration,
+    once: bool,
+    exclusions: &[String],
+    mut recorded: impl FnMut(&ClipboardEntry),
+) -> Result<WatchReport, String> {
+    let mut clipboard = arboard::Clipboard::new().map_err(|error| error.to_string())?;
+    let mut report = WatchReport::default();
+    let mut last_excluded: Option<String> = None;
+    loop {
+        match clipboard.get_text() {
+            Ok(text) => {
+                if clipboard_text_excluded(&text, exclusions) {
+                    if last_excluded.as_deref() != Some(text.as_str()) {
+                        report.skipped += 1;
+                    }
+                    last_excluded = Some(text);
+                } else {
+                    last_excluded = None;
+                    if let Some(entry) = record_text(data, &text)? {
+                        report.recorded += 1;
+                        recorded(&entry);
+                    }
+                }
+            }
+            Err(arboard::Error::ContentNotAvailable) => {}
+            Err(error) => return Err(error.to_string()),
+        }
+        if once {
+            return Ok(report);
+        }
+        std::thread::sleep(interval);
+    }
+}
+
+fn remote_hyperlattice_command(arguments: &str) -> String {
+    format!(
+        "if test -x \"$HOME/.local/bin/hyperlattice\"; then \"$HOME/.local/bin/hyperlattice\" {arguments}; else hyperlattice {arguments}; fi"
+    )
+}
+
+fn ssh_clipboard_command(
+    destination: &str,
+    port: Option<u16>,
+    identity: Option<&Path>,
+    remote_command: &str,
+) -> Result<Command, String> {
+    if destination.trim().is_empty() {
+        return Err("ssh destination cannot be empty".to_owned());
+    }
+    let mut command = Command::new(SSH);
+    command.arg("-o").arg("BatchMode=yes");
+    if let Some(port) = port {
+        command.arg("-p").arg(port.to_string());
+    }
+    if let Some(identity) = identity {
+        command.arg("-i").arg(identity);
+    }
+    command.arg(destination).arg(remote_command);
+    Ok(command)
+}
+
+pub fn send_text_ssh(
+    destination: &str,
+    port: Option<u16>,
+    identity: Option<&Path>,
+    text: &str,
+) -> Result<(), String> {
+    if text.is_empty() {
+        return Err("clipboard text cannot be empty".to_owned());
+    }
+    let mut command = ssh_clipboard_command(
+        destination,
+        port,
+        identity,
+        &remote_hyperlattice_command("clipboard copy --no-system"),
+    )?;
+    command.stdin(Stdio::piped());
+    let mut child = command.spawn().map_err(|error| error.to_string())?;
+    child
+        .stdin
+        .as_mut()
+        .ok_or_else(|| "could not open ssh input".to_owned())?
+        .write_all(text.as_bytes())
+        .map_err(|error| error.to_string())?;
+    let output = child
+        .wait_with_output()
+        .map_err(|error| error.to_string())?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "remote clipboard copy failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ))
+    }
+}
+
+pub fn receive_text_ssh(
+    destination: &str,
+    port: Option<u16>,
+    identity: Option<&Path>,
+) -> Result<String, String> {
+    let mut command =
+        ssh_clipboard_command(destination, port, identity, "hyperlattice clipboard paste")?;
+    let output = command.output().map_err(|error| error.to_string())?;
+    if output.status.success() {
+        let text = String::from_utf8(output.stdout).map_err(|error| error.to_string())?;
+        if text.is_empty() {
+            Err("remote clipboard history is empty".to_owned())
+        } else {
+            Ok(text)
+        }
+    } else {
+        Err(format!(
+            "remote clipboard paste failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ))
+    }
+}
+
 pub fn read() -> Result<Clip, String> {
     let mut clipboard = arboard::Clipboard::new().map_err(|error| error.to_string())?;
     match clipboard.get_text() {
@@ -187,6 +569,154 @@ mod tests {
             "alpha beta gamma"
         );
         assert_eq!(single_line("\n\t"), "");
+    }
+
+    #[test]
+    fn clipboard_exclusions_are_case_insensitive() {
+        let exclusions = vec!["PRIVATE".to_owned(), "token".to_owned()];
+        assert!(clipboard_text_excluded("a private note", &exclusions));
+        assert!(clipboard_text_excluded(" bearer TOKEN value", &exclusions));
+        assert!(!clipboard_text_excluded("ordinary note", &exclusions));
+        assert!(!clipboard_text_excluded("token", &[]));
+    }
+
+    #[test]
+    fn age_cleanup_removes_old_entries_and_preserves_requested_newest() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        let now = Utc::now();
+        let entries = vec![
+            ClipboardEntry {
+                id: "old".into(),
+                created_at: now - chrono::Duration::days(8),
+                text: "old".into(),
+            },
+            ClipboardEntry {
+                id: "middle".into(),
+                created_at: now - chrono::Duration::days(2),
+                text: "middle".into(),
+            },
+            ClipboardEntry {
+                id: "new".into(),
+                created_at: now,
+                text: "new".into(),
+            },
+        ];
+        write_history(&history_path(data), &entries).unwrap();
+        let removed = clear_history_before(data, now - chrono::Duration::days(7), 1).unwrap();
+        assert_eq!(removed, 2);
+        let entries = load_history(&history_path(data));
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].id, "new");
+        assert_eq!(parse_age("7d").unwrap(), chrono::Duration::days(7));
+        assert!(parse_age("0d").is_err());
+    }
+
+    #[test]
+    fn age_cleanup_without_a_keep_limit_retains_all_new_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        let now = Utc::now();
+        let entries = vec![
+            ClipboardEntry {
+                id: "old".into(),
+                created_at: now - chrono::Duration::days(8),
+                text: "old".into(),
+            },
+            ClipboardEntry {
+                id: "new".into(),
+                created_at: now,
+                text: "new".into(),
+            },
+        ];
+        write_history(&history_path(data), &entries).unwrap();
+        assert_eq!(
+            clear_history_before(data, now - chrono::Duration::days(7), usize::MAX).unwrap(),
+            1
+        );
+        assert_eq!(load_history(&history_path(data)).len(), 1);
+    }
+
+    #[test]
+    fn import_preview_counts_only_entries_retained_after_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let input = dir.path().join("export.jsonl");
+        let now = Utc::now();
+        let existing: Vec<_> = (0..HISTORY_LIMIT)
+            .map(|index| ClipboardEntry {
+                id: format!("existing-{index}"),
+                created_at: now + chrono::Duration::seconds(index as i64),
+                text: format!("existing {index}"),
+            })
+            .collect();
+        write_history(&history_path(&data), &existing).unwrap();
+        write_history(
+            &input,
+            &[ClipboardEntry {
+                id: "older-import".into(),
+                created_at: now - chrono::Duration::seconds(1),
+                text: "older import".into(),
+            }],
+        )
+        .unwrap();
+
+        assert_eq!(import_counts(&data, &input, false).unwrap(), (0, 1, 0));
+        assert_eq!(import_history(&data, &input, false).unwrap(), (0, 1, 0));
+        let entries = load_history(&history_path(&data));
+        assert_eq!(entries.len(), HISTORY_LIMIT);
+        assert!(entries.iter().all(|entry| entry.id != "older-import"));
+    }
+
+    #[test]
+    fn oversized_replacement_preserves_the_original_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let input = dir.path().join("backup.jsonl");
+        let now = Utc::now();
+        let target = "x".repeat(512 * 1024);
+        let filler_1m = "y".repeat(1024 * 1024);
+        let filler_512k = "z".repeat(512 * 1024);
+        let mut entries = vec![ClipboardEntry {
+            id: "target".into(),
+            created_at: now,
+            text: target.clone(),
+        }];
+        for index in 0..15 {
+            entries.push(ClipboardEntry {
+                id: format!("large-{index}"),
+                created_at: now + chrono::Duration::seconds(index + 1),
+                text: filler_1m.clone(),
+            });
+        }
+        entries.push(ClipboardEntry {
+            id: "small".into(),
+            created_at: now + chrono::Duration::seconds(16),
+            text: filler_512k,
+        });
+        assert_eq!(
+            entries.iter().map(|entry| entry.text.len()).sum::<usize>(),
+            MAX_HISTORY_BYTES
+        );
+        write_history(&history_path(&data), &entries).unwrap();
+        write_history(
+            &input,
+            &[ClipboardEntry {
+                id: "target".into(),
+                created_at: now,
+                text: "r".repeat(768 * 1024),
+            }],
+        )
+        .unwrap();
+
+        assert_eq!(import_counts(&data, &input, true).unwrap(), (0, 1, 0));
+        assert_eq!(import_history(&data, &input, true).unwrap(), (0, 1, 0));
+        let entries = load_history(&history_path(&data));
+        let target_entry = entries
+            .iter()
+            .find(|entry| entry.id == "target")
+            .expect("original target entry should be retained");
+        assert_eq!(target_entry.text, target);
     }
 
     #[test]

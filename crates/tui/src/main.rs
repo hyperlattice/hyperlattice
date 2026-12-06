@@ -364,11 +364,27 @@ enum CliCommand {
 #[derive(Debug, Subcommand)]
 enum ClipboardCommand {
     #[command(about = "Copy text or standard input into shared clipboard history")]
-    Copy { text: Option<String> },
+    Copy {
+        text: Option<String>,
+        #[arg(long, help = "Record history without writing the system clipboard")]
+        no_system: bool,
+        #[arg(
+            long,
+            conflicts_with = "no_system",
+            help = "Write the system clipboard without recording history"
+        )]
+        no_history: bool,
+    },
     #[command(about = "Print an entry from shared clipboard history")]
     Paste {
-        #[arg(long, default_value_t = 1, help = "1-based entry number, newest first")]
-        index: usize,
+        #[arg(
+            long,
+            conflicts_with = "search",
+            help = "1-based entry number, newest first"
+        )]
+        index: Option<usize>,
+        #[arg(long, help = "Paste the newest entry containing this text")]
+        search: Option<String>,
         #[arg(long, help = "Also copy the entry to the system clipboard")]
         system: bool,
     },
@@ -376,11 +392,79 @@ enum ClipboardCommand {
     List {
         #[arg(long, help = "Print newline-delimited JSON")]
         json: bool,
+        #[arg(long, help = "Only list entries containing this text")]
+        search: Option<String>,
         #[arg(long, help = "Maximum number of entries to print")]
         limit: Option<usize>,
     },
+    #[command(about = "Remove one entry from shared clipboard history")]
+    Remove {
+        #[arg(
+            long,
+            conflicts_with = "search",
+            help = "1-based entry number, newest first"
+        )]
+        index: Option<usize>,
+        #[arg(long, help = "Remove the newest entry containing this text")]
+        search: Option<String>,
+    },
+    #[command(about = "Export shared clipboard history as newline-delimited JSON")]
+    Export {
+        output: PathBuf,
+        #[arg(long, help = "Replace an existing export file")]
+        force: bool,
+    },
+    #[command(about = "Merge entries from a clipboard history export")]
+    Import {
+        input: PathBuf,
+        #[arg(long, help = "Report what would import without changing history")]
+        dry_run: bool,
+        #[arg(long, help = "Replace existing entries when imported ids match")]
+        replace: bool,
+    },
     #[command(about = "Clear shared clipboard history")]
-    Clear,
+    Clear {
+        #[arg(long, help = "Keep this many newest entries")]
+        keep: Option<usize>,
+        #[arg(long, help = "Only remove entries older than an age like 24h or 7d")]
+        older_than: Option<String>,
+    },
+    #[command(about = "Send a clipboard history entry to another machine over SSH")]
+    Send {
+        destination: String,
+        #[arg(long, help = "1-based entry number, newest first")]
+        index: Option<usize>,
+        #[arg(long, help = "Send the newest entry containing this text")]
+        search: Option<String>,
+        #[arg(long)]
+        port: Option<u16>,
+        #[arg(long)]
+        identity: Option<PathBuf>,
+    },
+    #[command(about = "Receive the newest clipboard entry from another machine over SSH")]
+    Receive {
+        destination: String,
+        #[arg(long)]
+        port: Option<u16>,
+        #[arg(long)]
+        identity: Option<PathBuf>,
+        #[arg(
+            long,
+            help = "Record history without writing the local system clipboard"
+        )]
+        no_system: bool,
+    },
+    #[command(about = "Record system clipboard text as it changes")]
+    Watch {
+        #[arg(long, default_value_t = 500, help = "Polling interval in milliseconds")]
+        interval_ms: u64,
+        #[arg(long, help = "Record the current text once and exit")]
+        once: bool,
+        #[arg(long, help = "Do not record clipboard text containing this text")]
+        exclude: Vec<String>,
+        #[arg(long, help = "Read newline-delimited exclusion text from a file")]
+        exclude_file: Option<PathBuf>,
+    },
 }
 
 fn main() -> Result<()> {
@@ -2846,7 +2930,11 @@ fn clipboard_preview(text: &str) -> String {
 
 fn run_clipboard(data: PathBuf, command: ClipboardCommand) -> Result<()> {
     match command {
-        ClipboardCommand::Copy { text } => {
+        ClipboardCommand::Copy {
+            text,
+            no_system,
+            no_history,
+        } => {
             let text = match text {
                 Some(text) => text,
                 None => {
@@ -2866,38 +2954,73 @@ fn run_clipboard(data: PathBuf, command: ClipboardCommand) -> Result<()> {
             if text.is_empty() {
                 bail!("clipboard text cannot be empty");
             }
-            let entry = clipboard::record_text(&data, &text)
-                .map_err(|error| eyre!("could not update clipboard history: {error}"))?;
-            if let Err(error) = clipboard::copy_text(&text) {
+            let entry = if no_history {
+                None
+            } else {
+                clipboard::record_text(&data, &text)
+                    .map_err(|error| eyre!("could not update clipboard history: {error}"))?
+            };
+            if !no_system && let Err(error) = clipboard::copy_text(&text) {
                 eprintln!("warning: system clipboard unavailable: {error}");
             }
-            if entry.is_some() {
+            if no_history {
+                println!("Copied to the system clipboard without recording history.");
+            } else if entry.is_some() {
                 println!("Copied to shared clipboard history.");
             } else {
                 println!("Copied to the system clipboard.");
             }
         }
-        ClipboardCommand::Paste { index, system } => {
-            if index == 0 {
+        ClipboardCommand::Paste {
+            index,
+            search,
+            system,
+        } => {
+            if index == Some(0) {
                 bail!("--index must be at least 1");
             }
+            if search.as_deref().is_some_and(str::is_empty) {
+                bail!("--search cannot be empty");
+            }
             let entries = clipboard_entries(&data);
-            let entry = entries
-                .get(index - 1)
-                .ok_or_else(|| eyre!("clipboard history entry {index} does not exist"))?;
+            let entry = if let Some(search) = search {
+                let needle = search.to_lowercase();
+                entries
+                    .iter()
+                    .find(|entry| entry.text.to_lowercase().contains(&needle))
+                    .ok_or_else(|| eyre!("no clipboard history entry matches {search:?}"))
+            } else {
+                let index = index.unwrap_or(1);
+                entries
+                    .get(index - 1)
+                    .ok_or_else(|| eyre!("clipboard history entry {index} does not exist"))
+            }?;
             print!("{}", entry.text);
             stdout().flush()?;
             if system && let Err(error) = clipboard::copy_text(&entry.text) {
                 eprintln!("warning: system clipboard unavailable: {error}");
             }
         }
-        ClipboardCommand::List { json, limit } => {
+        ClipboardCommand::List {
+            json,
+            search,
+            limit,
+        } => {
             if limit == Some(0) {
                 bail!("--limit must be at least 1");
             }
+            if search.as_deref().is_some_and(str::is_empty) {
+                bail!("--search cannot be empty");
+            }
             let entries = clipboard_entries(&data);
+            let needle = search.as_deref().map(str::to_lowercase);
             let entries = entries
                 .iter()
+                .filter(|entry| {
+                    needle
+                        .as_ref()
+                        .is_none_or(|needle| entry.text.to_lowercase().contains(needle.as_str()))
+                })
                 .take(limit.unwrap_or(entries.len()))
                 .collect::<Vec<_>>();
             let stdout = stdout();
@@ -2920,13 +3043,138 @@ fn run_clipboard(data: PathBuf, command: ClipboardCommand) -> Result<()> {
             }
             out.flush()?;
         }
-        ClipboardCommand::Clear => {
-            let path = clipboard::history_path(&data);
-            let count = clipboard::load_history(&path).len();
-            if path.exists() {
-                std::fs::remove_file(path)?;
+        ClipboardCommand::Remove { index, search } => {
+            if index.is_none() && search.is_none() {
+                bail!("clipboard remove needs --index or --search");
             }
+            if index == Some(0) {
+                bail!("--index must be at least 1");
+            }
+            if search.as_deref().is_some_and(str::is_empty) {
+                bail!("--search cannot be empty");
+            }
+            let removed = if let Some(search) = search {
+                clipboard::remove_matching(&data, &search)
+            } else {
+                clipboard::remove_index(&data, index.unwrap())
+            }
+            .map_err(|error| eyre!("could not update clipboard history: {error}"))?;
+            let Some(entry) = removed else {
+                bail!("no clipboard history entry matches");
+            };
+            println!("Removed clipboard entry {}", entry.id);
+        }
+        ClipboardCommand::Export { output, force } => {
+            let count = clipboard::export_history(&data, &output, force)
+                .map_err(|error| eyre!("could not export clipboard history: {error}"))?;
+            println!(
+                "Exported {count} clipboard history entries to {}",
+                output.display()
+            );
+        }
+        ClipboardCommand::Import {
+            input,
+            dry_run,
+            replace,
+        } => {
+            let (added, skipped, replaced) = if dry_run {
+                clipboard::import_counts(&data, &input, replace)
+            } else {
+                clipboard::import_history(&data, &input, replace)
+            }
+            .map_err(|error| eyre!("could not import clipboard history: {error}"))?;
+            let verb = if dry_run { "Would import" } else { "Imported" };
+            println!(
+                "{verb} {added} clipboard history entries; skipped {skipped} duplicates; replaced {replaced} entries."
+            );
+        }
+        ClipboardCommand::Clear { keep, older_than } => {
+            let count = if let Some(age) = older_than {
+                let age = clipboard::parse_age(&age)
+                    .map_err(|error| eyre!("invalid --older-than value: {error}"))?;
+                clipboard::clear_history_before(&data, Utc::now() - age, keep.unwrap_or(usize::MAX))
+                    .map_err(|error| eyre!("could not update clipboard history: {error}"))?
+            } else {
+                clipboard::clear_history(&data, keep.unwrap_or(0))
+                    .map_err(|error| eyre!("could not update clipboard history: {error}"))?
+            };
             println!("Cleared {count} clipboard history entries.");
+        }
+        ClipboardCommand::Send {
+            destination,
+            index,
+            search,
+            port,
+            identity,
+        } => {
+            if index == Some(0) {
+                bail!("--index must be at least 1");
+            }
+            let entries = clipboard_entries(&data);
+            let entry = if let Some(search) = &search {
+                let needle = search.to_lowercase();
+                entries
+                    .iter()
+                    .find(|entry| entry.text.to_lowercase().contains(&needle))
+                    .ok_or_else(|| eyre!("no clipboard history entry matches {search:?}"))
+            } else {
+                let index = index.unwrap_or(1);
+                entries
+                    .get(index - 1)
+                    .ok_or_else(|| eyre!("clipboard history entry {index} does not exist"))
+            }?;
+            clipboard::send_text_ssh(&destination, port, identity.as_deref(), &entry.text)
+                .map_err(|error| eyre!("could not send clipboard text: {error}"))?;
+            println!("Sent clipboard entry {} to {destination}", entry.id);
+        }
+        ClipboardCommand::Receive {
+            destination,
+            port,
+            identity,
+            no_system,
+        } => {
+            let text = clipboard::receive_text_ssh(&destination, port, identity.as_deref())
+                .map_err(|error| eyre!("could not receive clipboard text: {error}"))?;
+            clipboard::record_text(&data, &text)
+                .map_err(|error| eyre!("could not update clipboard history: {error}"))?;
+            if !no_system && let Err(error) = clipboard::copy_text(&text) {
+                eprintln!("warning: system clipboard unavailable: {error}");
+            }
+            println!("Received clipboard text from {destination}");
+        }
+        ClipboardCommand::Watch {
+            interval_ms,
+            once,
+            exclude,
+            exclude_file,
+        } => {
+            if !(50..=60_000).contains(&interval_ms) {
+                bail!("--interval-ms must be between 50 and 60000");
+            }
+            let mut exclusions = exclude;
+            if let Some(path) = exclude_file {
+                let contents = std::fs::read_to_string(&path)
+                    .map_err(|error| eyre!("could not read {}: {error}", path.display()))?;
+                exclusions.extend(
+                    contents
+                        .lines()
+                        .map(str::trim)
+                        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+                        .map(str::to_owned),
+                );
+            }
+            exclusions.retain(|exclusion| !exclusion.trim().is_empty());
+            let report = clipboard::watch_system_text(
+                &data,
+                Duration::from_millis(interval_ms),
+                once,
+                &exclusions,
+                |entry| println!("Recorded clipboard entry {}", entry.id),
+            )
+            .map_err(|error| eyre!("could not watch the system clipboard: {error}"))?;
+            if once && report.skipped > 0 {
+                eprintln!("Skipped clipboard content matching an exclusion");
+            }
         }
     }
     Ok(())
