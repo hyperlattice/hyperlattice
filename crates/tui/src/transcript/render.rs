@@ -303,7 +303,12 @@ fn markdown_append_rows(
     width: u16,
     previous: Option<super::MarkdownEntry>,
 ) -> (Vec<Row>, usize, usize) {
-    let previous = previous.filter(|entry| text.starts_with(entry.source.as_ref()));
+    let previous = previous.filter(|entry| {
+        entry
+            .source
+            .text()
+            .is_some_and(|source| text.starts_with(source))
+    });
     let scan_start = previous.as_ref().map_or(0, |entry| entry.stable_len);
     let Some((_, suffix_stable_len)) = scan_markdown_blocks(&text[scan_start..]) else {
         return (markdown_item_rows(state, text, theme, width), 0, 0);
@@ -343,6 +348,7 @@ fn markdown_append_rows(
     (rows, stable_len, stable_rows)
 }
 
+#[cfg(test)]
 fn markdown_rows(
     state: &State,
     transcript: &Transcript,
@@ -352,23 +358,81 @@ fn markdown_rows(
     width: u16,
     streaming: bool,
 ) -> Arc<Vec<Row>> {
-    let key = (transcript.generation, index);
+    markdown_rows_impl(
+        state,
+        (transcript.generation, index),
+        text,
+        theme,
+        width,
+        streaming,
+        None,
+    )
+}
+
+fn compressed_markdown_rows(
+    state: &State,
+    transcript: &Transcript,
+    index: usize,
+    compressed_text: &super::CompressedText,
+    theme: &Theme,
+    width: u16,
+    streaming: bool,
+) -> Arc<Vec<Row>> {
+    let compressed = compressed_text.compressed_identity();
+    if let Some((data, uncompressed_len)) = &compressed
+        && let Some(rows) = state
+            .markdown_cache
+            .borrow_mut()
+            .lookup((transcript.generation, index), theme, width)
+            .filter(|entry| entry.source.matches_compressed(data, *uncompressed_len))
+            .map(|entry| entry.rows)
+    {
+        return rows;
+    }
+    let text = compressed_text.text();
+    markdown_rows_impl(
+        state,
+        (transcript.generation, index),
+        text.as_ref(),
+        theme,
+        width,
+        streaming,
+        compressed,
+    )
+}
+
+fn markdown_rows_impl(
+    state: &State,
+    key: (u64, usize),
+    text: &str,
+    theme: &Theme,
+    width: u16,
+    streaming: bool,
+    compressed_source: Option<(Arc<[u8]>, usize)>,
+) -> Arc<Vec<Row>> {
     if let Some(rows) = state
         .markdown_cache
         .borrow_mut()
         .lookup(key, theme, width)
-        .filter(|entry| entry.source.as_ref() == text)
+        .filter(|entry| match &compressed_source {
+            Some((data, uncompressed_len)) => {
+                entry.source.matches_compressed(data, *uncompressed_len)
+            }
+            None => entry.source.text().is_some_and(|source| source == text),
+        })
         .map(|entry| entry.rows)
     {
         return rows;
     }
     if streaming
+        && compressed_source.is_none()
         && let Some(previous) = state.markdown_cache.borrow_mut().lookup(key, theme, width)
-        && text.starts_with(previous.source.as_ref())
+        && let Some(previous_source) = previous.source.text()
+        && text.starts_with(previous_source)
     {
-        let unstable = previous.source.len().saturating_sub(previous.stable_len);
-        let appended = text.len() - previous.source.len();
-        let threshold = (previous.source.len() / 8)
+        let unstable = previous_source.len().saturating_sub(previous.stable_len);
+        let appended = text.len() - previous_source.len();
+        let threshold = (previous_source.len() / 8)
             .clamp(STREAMING_MARKDOWN_MIN_UPDATE, STREAMING_MARKDOWN_MAX_UPDATE);
         if unstable >= STREAMING_MARKDOWN_LAG_BYTES && appended < threshold {
             return previous.rows;
@@ -377,12 +441,19 @@ fn markdown_rows(
     let previous = state.markdown_cache.borrow_mut().take(key, theme, width);
     let (rows, stable_len, stable_rows) = markdown_append_rows(state, text, theme, width, previous);
     let rows = Arc::new(rows);
+    let source = match compressed_source {
+        Some((data, uncompressed_len)) => super::MarkdownSource::Compressed {
+            data,
+            uncompressed_len,
+        },
+        None => super::MarkdownSource::Text(Arc::from(text)),
+    };
     state.markdown_cache.borrow_mut().insert(
         key,
         super::MarkdownEntry {
             theme: theme.clone(),
             width,
-            source: Arc::from(text),
+            source,
             rows: Arc::clone(&rows),
             stable_len,
             stable_rows,
@@ -472,45 +543,54 @@ fn prewarm_assistant_rows(
             if streaming || text.len() < 4 * 1024 {
                 return None;
             }
-            let text = text.text();
+            let compressed = text.compressed_identity();
+            if let Some((data, uncompressed_len)) = &compressed {
+                let cached = state
+                    .markdown_cache
+                    .borrow_mut()
+                    .lookup((transcript.generation, index), theme, width)
+                    .is_some_and(|entry| entry.source.matches_compressed(data, *uncompressed_len));
+                return (!cached).then_some((index, text.text()));
+            }
+            let plaintext = text.text();
             let cached = state
                 .markdown_cache
                 .borrow_mut()
                 .lookup((transcript.generation, index), theme, width)
-                .is_some_and(|entry| entry.source.as_ref() == text.as_ref());
-            (!cached).then_some((index, text))
+                .is_some_and(|entry| entry.source.text() == Some(plaintext.as_ref()));
+            (!cached).then_some((index, plaintext))
         })
         .collect();
     if jobs.len() < 2 || jobs.iter().map(|(_, text)| text.len()).sum::<usize>() < 96 * 1024 {
         return HashMap::new();
     }
-    let rendered: Vec<(usize, Vec<Row>, usize, usize)> = jobs
+    let rendered: Vec<(usize, Vec<Row>, usize, usize, super::MarkdownSource)> = jobs
         .par_iter()
         .map(|(index, text)| {
             let worker = State::default();
             let (rows, stable_len, stable_rows) =
                 markdown_append_rows(&worker, text.as_ref(), theme, width, None);
-            (*index, rows, stable_len, stable_rows)
+            let source = match &transcript.items[*index] {
+                Item::Assistant(compressed) => compressed.markdown_source(text.as_ref()),
+                _ => super::MarkdownSource::Text(Arc::from(text.as_ref())),
+            };
+            (*index, rows, stable_len, stable_rows, source)
         })
         .collect();
     rendered
         .into_iter()
-        .filter_map(|(index, rows, stable_len, stable_rows)| {
-            let Item::Assistant(text) = &transcript.items[index] else {
-                return None;
-            };
-            let text = text.text();
-            Some((
+        .map(|(index, rows, stable_len, stable_rows, source)| {
+            (
                 index,
                 super::MarkdownEntry {
                     theme: theme.clone(),
                     width,
-                    source: Arc::from(text.as_ref()),
+                    source,
                     rows: Arc::new(rows),
                     stable_len,
                     stable_rows,
                 },
-            ))
+            )
         })
         .collect()
 }
@@ -591,13 +671,12 @@ pub(super) fn rows(
                     if let Some(entry) = prewarmed.get(&index) {
                         rows.extend(entry.rows.iter().cloned());
                     } else {
-                        let text = text.text();
                         rows.extend(
-                            markdown_rows(
+                            compressed_markdown_rows(
                                 state,
                                 transcript,
                                 index,
-                                text.as_ref(),
+                                text,
                                 theme,
                                 width,
                                 index + 1 == transcript.items.len() && index >= stable_items,
@@ -2396,7 +2475,7 @@ mod tests {
                 crate::transcript::MarkdownEntry {
                     theme: Theme::dark(),
                     width: 80,
-                    source: Arc::from("x".repeat(300_000)),
+                    source: crate::transcript::MarkdownSource::Text(Arc::from("x".repeat(300_000))),
                     rows: Arc::new(Vec::new()),
                     stable_len: 0,
                     stable_rows: 0,
@@ -2405,6 +2484,50 @@ mod tests {
         }
         assert!(cache.bytes <= crate::transcript::MarkdownCache::BYTE_LIMIT);
         assert!(cache.entries.len() < 20);
+    }
+
+    #[test]
+    fn compressed_markdown_cache_hit_uses_compressed_identity() {
+        let state = State::default();
+        let mut transcript = Transcript::default();
+        let plaintext = "compressed markdown cache entry\n".repeat(300);
+        let compressed = crate::transcript::CompressedText::new(plaintext);
+        assert!(compressed.compressed_len().is_some());
+        transcript
+            .items
+            .push(crate::transcript::Item::Assistant(compressed));
+        let theme = Theme::dark();
+        let first = compressed_markdown_rows(
+            &state,
+            &transcript,
+            0,
+            match &transcript.items[0] {
+                crate::transcript::Item::Assistant(text) => text,
+                _ => panic!("missing assistant item"),
+            },
+            &theme,
+            80,
+            false,
+        );
+        let cached = state
+            .markdown_cache
+            .borrow_mut()
+            .lookup((transcript.generation, 0), &theme, 80)
+            .expect("markdown cache entry");
+        assert!(cached.source.text().is_none());
+        let second = compressed_markdown_rows(
+            &state,
+            &transcript,
+            0,
+            match &transcript.items[0] {
+                crate::transcript::Item::Assistant(text) => text,
+                _ => panic!("missing assistant item"),
+            },
+            &theme,
+            80,
+            false,
+        );
+        assert!(Arc::ptr_eq(&first, &second));
     }
 
     #[test]

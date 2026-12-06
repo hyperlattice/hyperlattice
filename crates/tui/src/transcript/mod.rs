@@ -58,11 +58,53 @@ impl PartialEq for Transcript {
 
 const TEXT_COMPRESSION_THRESHOLD: usize = 4096;
 
+fn compress_text_bytes(bytes: &[u8]) -> Vec<u8> {
+    use miniz_oxide::deflate::core::{
+        CompressorOxide, TDEFLFlush, TDEFLStatus, compress_to_output,
+        create_comp_flags_from_zip_params,
+    };
+
+    let mut compressed = Vec::with_capacity(bytes.len() / 8 + 64);
+    let flags = create_comp_flags_from_zip_params(1, 0, 0);
+    let mut compressor = CompressorOxide::new(flags);
+    let (status, consumed) =
+        compress_to_output(&mut compressor, bytes, TDEFLFlush::Finish, |bytes| {
+            compressed.extend_from_slice(bytes);
+            true
+        });
+    if status == TDEFLStatus::Done && consumed == bytes.len() {
+        return compressed;
+    }
+
+    miniz_oxide::deflate::compress_to_vec(bytes, 1)
+}
+
+fn decompress_text_bytes(bytes: &[u8], uncompressed_len: usize) -> Option<Vec<u8>> {
+    use miniz_oxide::inflate::TINFLStatus;
+    use miniz_oxide::inflate::core::{DecompressorOxide, decompress, inflate_flags};
+
+    let mut decompressed = vec![0; uncompressed_len];
+    let mut decompressor = Box::<DecompressorOxide>::default();
+    let (status, _, written) = decompress(
+        &mut decompressor,
+        bytes,
+        &mut decompressed,
+        0,
+        inflate_flags::TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF,
+    );
+    if status == TINFLStatus::Done && written == uncompressed_len {
+        return Some(decompressed);
+    }
+
+    miniz_oxide::inflate::decompress_to_vec_with_limit(bytes, uncompressed_len.saturating_add(1))
+        .ok()
+}
+
 #[derive(Clone, Debug)]
 pub enum CompressedText {
     Inline(String),
     Compressed {
-        data: Arc<Vec<u8>>,
+        data: Arc<[u8]>,
         uncompressed_len: usize,
     },
 }
@@ -79,14 +121,14 @@ impl CompressedText {
             inline(&mut text);
             return Self::Inline(text);
         }
-        let mut compressed = miniz_oxide::deflate::compress_to_vec(text.as_bytes(), 1);
+        let mut compressed = compress_text_bytes(text.as_bytes());
         if compressed.len() >= text.len() / 2 {
             inline(&mut text);
             return Self::Inline(text);
         }
         compressed.shrink_to_fit();
         Self::Compressed {
-            data: Arc::new(compressed),
+            data: Arc::from(compressed.into_boxed_slice()),
             uncompressed_len: text.len(),
         }
     }
@@ -98,13 +140,9 @@ impl CompressedText {
                 data,
                 uncompressed_len,
             } => {
-                let text = miniz_oxide::inflate::decompress_to_vec_with_limit(
-                    data,
-                    uncompressed_len.saturating_add(1),
-                )
-                .ok()
-                .and_then(|bytes| String::from_utf8(bytes).ok())
-                .unwrap_or_default();
+                let text = decompress_text_bytes(data, *uncompressed_len)
+                    .and_then(|bytes| String::from_utf8(bytes).ok())
+                    .unwrap_or_default();
                 Cow::Owned(text)
             }
         }
@@ -128,7 +166,7 @@ impl CompressedText {
         if text.len() < TEXT_COMPRESSION_THRESHOLD {
             return;
         }
-        let compressed = miniz_oxide::deflate::compress_to_vec(text.as_bytes(), 1);
+        let compressed = compress_text_bytes(text.as_bytes());
         if compressed.len() >= text.len() / 2 {
             shrink_completed_string(text);
             return;
@@ -137,15 +175,38 @@ impl CompressedText {
         let mut compressed = compressed;
         compressed.shrink_to_fit();
         *self = Self::Compressed {
-            data: Arc::new(compressed),
+            data: Arc::from(compressed.into_boxed_slice()),
             uncompressed_len,
         };
+    }
+
+    fn compressed_identity(&self) -> Option<(Arc<[u8]>, usize)> {
+        match self {
+            Self::Inline(_) => None,
+            Self::Compressed {
+                data,
+                uncompressed_len,
+            } => Some((Arc::clone(data), *uncompressed_len)),
+        }
+    }
+
+    fn markdown_source(&self, plaintext: &str) -> MarkdownSource {
+        match self {
+            Self::Inline(_) => MarkdownSource::Text(Arc::from(plaintext)),
+            Self::Compressed {
+                data,
+                uncompressed_len,
+            } => MarkdownSource::Compressed {
+                data: Arc::clone(data),
+                uncompressed_len: *uncompressed_len,
+            },
+        }
     }
 
     pub fn memory_bytes(&self) -> usize {
         match self {
             Self::Inline(text) => text.capacity(),
-            Self::Compressed { data, .. } => data.capacity(),
+            Self::Compressed { data, .. } => data.len(),
         }
     }
 
@@ -204,7 +265,18 @@ impl From<String> for CompressedText {
 
 impl From<&str> for CompressedText {
     fn from(text: &str) -> Self {
-        Self::new(text.to_owned())
+        if text.len() < TEXT_COMPRESSION_THRESHOLD {
+            return Self::Inline(text.to_owned());
+        }
+        let mut compressed = compress_text_bytes(text.as_bytes());
+        if compressed.len() >= text.len() / 2 {
+            return Self::Inline(text.to_owned());
+        }
+        compressed.shrink_to_fit();
+        Self::Compressed {
+            data: Arc::from(compressed.into_boxed_slice()),
+            uncompressed_len: text.len(),
+        }
     }
 }
 
@@ -542,13 +614,13 @@ impl Transcript {
                 Some(Item::Assistant(existing)) => existing.push_str(text),
                 _ => self
                     .items
-                    .push(Item::Assistant(CompressedText::new(text.clone()))),
+                    .push(Item::Assistant(CompressedText::from(text.as_str()))),
             },
             AgentEvent::ThoughtDelta(text) => match self.items.last_mut() {
                 Some(Item::Thought(existing)) => existing.push_str(text),
                 _ => self
                     .items
-                    .push(Item::Thought(CompressedText::new(text.clone()))),
+                    .push(Item::Thought(CompressedText::from(text.as_str()))),
             },
             AgentEvent::ToolCall(call) => match self.tool_mut(&call.id) {
                 Some(existing) => *existing = call.clone().into(),
@@ -623,7 +695,7 @@ impl Transcript {
                 before_tokens,
                 after_tokens,
             } => self.items.push(Item::Compacted {
-                summary: CompressedText::new(summary.clone()),
+                summary: CompressedText::from(summary.as_str()),
                 before_tokens: *before_tokens,
                 after_tokens: *after_tokens,
             }),
@@ -639,7 +711,7 @@ impl Transcript {
                 }
                 self.items.push(Item::Shell {
                     command: command.clone(),
-                    output: CompressedText::new(output.clone()),
+                    output: CompressedText::from(output.as_str()),
                     exit_code: *exit_code,
                     local_only: *local_only,
                     verification: *verification,
@@ -1560,10 +1632,50 @@ struct SearchMatchesCache {
 }
 
 #[derive(Clone, Debug)]
+pub(super) enum MarkdownSource {
+    Text(Arc<str>),
+    Compressed {
+        data: Arc<[u8]>,
+        uncompressed_len: usize,
+    },
+}
+
+impl MarkdownSource {
+    fn cost_bytes(&self) -> usize {
+        match self {
+            Self::Text(text) => text.len(),
+            Self::Compressed {
+                uncompressed_len, ..
+            } => *uncompressed_len,
+        }
+    }
+
+    fn text(&self) -> Option<&str> {
+        match self {
+            Self::Text(text) => Some(text.as_ref()),
+            Self::Compressed { .. } => None,
+        }
+    }
+
+    fn matches_compressed(&self, data: &Arc<[u8]>, uncompressed_len: usize) -> bool {
+        match self {
+            Self::Compressed {
+                data: cached,
+                uncompressed_len: cached_len,
+            } => {
+                *cached_len == uncompressed_len
+                    && (Arc::ptr_eq(cached, data) || cached.as_ref() == data.as_ref())
+            }
+            Self::Text(_) => false,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 pub(super) struct MarkdownEntry {
     theme: Theme,
     width: u16,
-    source: Arc<str>,
+    source: MarkdownSource,
     rows: Arc<Vec<render::Row>>,
     stable_len: usize,
     stable_rows: usize,
@@ -1602,21 +1714,21 @@ impl MarkdownCache {
             self.order.remove(position);
         }
         let entry = self.entries.remove(&key)?;
-        self.bytes = self.bytes.saturating_sub(entry.source.len());
+        self.bytes = self.bytes.saturating_sub(entry.source.cost_bytes());
         Some(entry)
     }
 
     fn insert(&mut self, key: (u64, usize), entry: MarkdownEntry) {
         if let Some(old) = self.entries.remove(&key) {
-            self.bytes = self.bytes.saturating_sub(old.source.len());
+            self.bytes = self.bytes.saturating_sub(old.source.cost_bytes());
         }
-        self.bytes += entry.source.len();
+        self.bytes += entry.source.cost_bytes();
         self.entries.insert(key, entry);
         self.touch(key);
         while self.entries.len() > Self::LIMIT || self.bytes > Self::BYTE_LIMIT {
             if let Some(oldest) = self.order.pop_front() {
                 if let Some(entry) = self.entries.remove(&oldest) {
-                    self.bytes = self.bytes.saturating_sub(entry.source.len());
+                    self.bytes = self.bytes.saturating_sub(entry.source.cost_bytes());
                 }
             } else {
                 self.entries.clear();
