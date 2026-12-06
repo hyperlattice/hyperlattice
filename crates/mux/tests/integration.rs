@@ -205,3 +205,65 @@ async fn wait_reports_command_exit_status() {
     assert_eq!(result.exit_status, Some(23));
     assert!(!result.timed_out);
 }
+
+#[tokio::test]
+async fn large_input_writes_are_chunked_in_order() {
+    let (temp, client) = server_client().await;
+    let spawn = SpawnRequest {
+        argv: vec![
+            "/bin/bash".into(),
+            "-lc".into(),
+            "dd of=large-input bs=65536 count=1 iflag=fullblock 2>/dev/null".into(),
+        ],
+        cwd: Some(temp.path().display().to_string()),
+        keep_open: false,
+        shell: None,
+        shell_none: true,
+        interactive: false,
+        env: Vec::new(),
+        label: Some("large-input".into()),
+    };
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: None,
+            window_label: None,
+            spawn,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let pane = created.pane_ids[0].to_string();
+    let input: Vec<u8> = (0..64)
+        .flat_map(|_| std::iter::repeat_n(b'a', 1023).chain(std::iter::once(b'\n')))
+        .collect();
+    assert_eq!(input.len(), 65_536);
+    client
+        .request(Request::Input {
+            pane: pane.clone(),
+            session: Some(created.session_id.to_string()),
+            data_base64: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &input),
+        })
+        .await
+        .unwrap();
+    let Response::Wait(result) = client
+        .request(Request::Wait {
+            target: pane,
+            session: Some(created.session_id.to_string()),
+            timeout_ms: Some(5_000),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert!(!result.timed_out);
+    assert_eq!(result.exit_status, Some(0));
+    assert_eq!(
+        std::fs::metadata(temp.path().join("large-input"))
+            .unwrap()
+            .len(),
+        input.len() as u64
+    );
+}

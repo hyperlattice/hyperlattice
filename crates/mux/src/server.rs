@@ -23,6 +23,9 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, broadcast, mpsc};
 use uuid::Uuid;
 
+const INPUT_QUEUE_MESSAGES: usize = 64;
+const INPUT_CHUNK_BYTES: usize = 16 * 1024;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ServerFile {
     pub pid: u32,
@@ -229,7 +232,8 @@ struct PaneHandle {
     cwd: Option<String>,
     argv: Vec<String>,
     core: Arc<Mutex<PaneCore>>,
-    input: Mutex<Option<std::sync::mpsc::Sender<Vec<u8>>>>,
+    input: Mutex<Option<tokio::sync::mpsc::Sender<Vec<u8>>>>,
+    input_write: tokio::sync::Mutex<()>,
     master: Mutex<Option<Box<dyn MasterPty + Send>>>,
     killer: Mutex<Option<Box<dyn ChildKiller + Send + Sync>>>,
     dirty: Arc<AtomicU64>,
@@ -253,14 +257,19 @@ impl PaneHandle {
         }
     }
 
-    fn write_input(&self, bytes: &[u8]) -> Result<()> {
+    async fn write_input(&self, bytes: &[u8]) -> Result<()> {
+        let _write = self.input_write.lock().await;
         let input = self.input.lock().unwrap().clone();
         let Some(input) = input else {
             bail!("pane {} is closed", self.id);
         };
-        input
-            .send(bytes.to_vec())
-            .map_err(|_| eyre!("pane {} input is closed", self.id))
+        for chunk in bytes.chunks(INPUT_CHUNK_BYTES) {
+            input
+                .send(chunk.to_vec())
+                .await
+                .map_err(|_| eyre!("pane {} input is closed", self.id))?;
+        }
+        Ok(())
     }
 
     fn resize(&self, rows: u16, cols: u16) -> Result<()> {
@@ -441,7 +450,7 @@ async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result
                         inner.panes.get(&pane_id).cloned()
                     };
                     if let Some(handle) = handle {
-                        let _ = handle.write_input(bytes);
+                        let _ = handle.write_input(bytes).await;
                     }
                 }
             }
@@ -531,7 +540,7 @@ async fn handle_request(
         } => {
             let bytes = base64::engine::general_purpose::STANDARD.decode(data_base64)?;
             let pane = resolve_pane(&state, Some(&pane), session.as_deref())?;
-            pane.write_input(&bytes)?;
+            pane.write_input(&bytes).await?;
             Ok(Response::Done)
         }
         Request::Capture {
@@ -645,9 +654,9 @@ fn spawn_process(
         .map_err(|err| eyre!(err.to_string()))?;
     drop(pty.slave);
     let killer = child.clone_killer();
-    let (input, input_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    let (input, mut input_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(INPUT_QUEUE_MESSAGES);
     std::thread::spawn(move || {
-        for bytes in input_rx {
+        while let Some(bytes) = input_rx.blocking_recv() {
             if writer
                 .write_all(&bytes)
                 .and_then(|()| writer.flush())
@@ -677,11 +686,13 @@ fn spawn_process(
             title: None,
         })),
         input: Mutex::new(Some(input.clone())),
+        input_write: tokio::sync::Mutex::new(()),
         master: Mutex::new(Some(pty.master)),
         killer: Mutex::new(Some(killer)),
         dirty: Arc::new(AtomicU64::new(1)),
     });
     let read_core = Arc::clone(&handle.core);
+    let read_handle = Arc::clone(&handle);
     let read_input = input.clone();
     let read_dirty = Arc::clone(&handle.dirty);
     let pane_for_read = id.clone();
@@ -709,7 +720,8 @@ fn spawn_process(
                 (replies, title, resize)
             };
             if !replies.is_empty() {
-                let _ = read_input.send(replies);
+                let _write = read_handle.input_write.blocking_lock();
+                let _ = read_input.blocking_send(replies);
             }
             if let Some((rows, cols)) = resize {
                 let mut core = read_core.lock().unwrap();
