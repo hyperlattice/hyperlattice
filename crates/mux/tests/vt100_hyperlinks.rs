@@ -28,3 +28,11 @@ fn hyperlinks_are_rendered_as_html_anchors() {
     let html = hl_mux::render::capture_html(parser.screen(), false, false);
     assert!(html.contains("<a href=\"https://example.com\""));
 }
+
+#[test]
+fn html_captures_do_not_link_script_schemes() {
+    let mut parser = vt100::Parser::new(1, 20, 0);
+    parser.process(b"\x1b]8;;javascript:alert(1)\x1b\\x");
+    let html = hl_mux::render::capture_html(parser.screen(), false, false);
+    assert!(!html.contains("<a href=\"javascript:"));
+}

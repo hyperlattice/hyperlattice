@@ -281,6 +281,17 @@ fn push_html_escaped(html: &mut String, text: &str) {
     }
 }
 
+fn safe_html_hyperlink(uri: &str) -> bool {
+    let Some(scheme) = uri.split(':').next() else {
+        return false;
+    };
+    uri.contains(':')
+        && matches!(
+            scheme.to_ascii_lowercase().as_str(),
+            "http" | "https" | "mailto" | "ssh" | "ftp"
+        )
+}
+
 fn render_html_row<'a>(
     html: &mut String,
     cells: impl Iterator<Item = &'a vt100::Cell>,
@@ -315,7 +326,7 @@ fn render_html_row<'a>(
             }
             active_style = None;
             if !style.is_default() {
-                if let Some(hyperlink) = style.hyperlink {
+                if let Some(hyperlink) = style.hyperlink.filter(|uri| safe_html_hyperlink(uri)) {
                     html.push_str("<a href=\"");
                     push_html_escaped(html, hyperlink);
                     html.push_str("\" style=\"");
