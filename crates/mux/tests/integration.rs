@@ -1110,7 +1110,7 @@ async fn custom_events_reach_subscribers_and_trigger_automations() {
     client
         .request(Request::AutomationAdd {
             name: "custom-event".into(),
-            event: "custom.integration_test".into(),
+            event: "custom.integration_*".into(),
             session: Some(session.clone()),
             once: true,
             no_overlap: false,

@@ -645,7 +645,7 @@ impl ServerState {
                         .and_then(serde_json::Value::as_str)
                         == Some(automation.id.as_str());
                 !(self_completion || (completion && chain_depth >= MAX_AUTOMATION_CHAIN_DEPTH))
-                    && (automation.event == "*" || automation.event == event.kind)
+                    && event_pattern_matches(&automation.event, &event.kind)
                     && automation.session.as_ref().is_none_or(|filter| {
                         self.automation_session_matches(filter, event.session.as_ref())
                     })
@@ -1641,6 +1641,34 @@ fn matches_id(id: &str, target: &str) -> bool {
         || id
             .split_once(':')
             .is_some_and(|(_, suffix)| suffix.replace('-', "").starts_with(target))
+}
+
+fn event_pattern_matches(pattern: &str, kind: &str) -> bool {
+    let pattern = pattern.as_bytes();
+    let kind = kind.as_bytes();
+    let (mut pattern_index, mut kind_index) = (0, 0);
+    let mut star = None;
+    let mut star_kind_index = 0;
+    while kind_index < kind.len() {
+        if pattern_index < pattern.len() && pattern[pattern_index] == kind[kind_index] {
+            pattern_index += 1;
+            kind_index += 1;
+        } else if pattern_index < pattern.len() && pattern[pattern_index] == b'*' {
+            star = Some(pattern_index);
+            pattern_index += 1;
+            star_kind_index = kind_index;
+        } else if let Some(star_index) = star {
+            pattern_index = star_index + 1;
+            star_kind_index += 1;
+            kind_index = star_kind_index;
+        } else {
+            return false;
+        }
+    }
+    while pattern_index < pattern.len() && pattern[pattern_index] == b'*' {
+        pattern_index += 1;
+    }
+    pattern_index == pattern.len()
 }
 
 fn valid_custom_event_kind(kind: &str) -> bool {
@@ -2657,4 +2685,31 @@ pub async fn connect_stream(endpoint: &str) -> Result<TcpStream> {
         .unwrap_or(endpoint)
         .parse::<SocketAddr>()?;
     Ok(TcpStream::connect(address).await?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::event_pattern_matches;
+
+    #[test]
+    fn automation_event_patterns_support_wildcards() {
+        assert!(event_pattern_matches("*", "pane_exited"));
+        assert!(event_pattern_matches(
+            "custom.deploy.*",
+            "custom.deploy.finished"
+        ));
+        assert!(event_pattern_matches(
+            "custom.*.finished",
+            "custom.deploy.finished"
+        ));
+        assert!(event_pattern_matches("pane_exited", "pane_exited"));
+        assert!(!event_pattern_matches(
+            "custom.deploy.*",
+            "custom.build.finished"
+        ));
+        assert!(!event_pattern_matches(
+            "custom.deploy",
+            "custom.deploy.finished"
+        ));
+    }
 }
