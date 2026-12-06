@@ -158,7 +158,7 @@ hyperlattice remote doctor builder --json
 hyperlattice remote list --json
 ```
 
-`remote bootstrap` copies the current Hyperlattice executable to `~/.local/bin/hyperlattice` when the remote operating system and architecture match, then verifies that it starts. `remote agent` runs that bootstrapped executable in the workspace; forward extra `hyperlattice exec` options after `--`. Use `remote run` without `--sync` when the workspace is already present. Pass `--` before the command so local shell options are never consumed by Hyperlattice. `remote push` and `remote pull` copy files or folders with `rsync`; relative remote paths resolve inside the workspace. `remote tunnel` forwards ports through SSH with repeatable `--local` and `--remote` rules and stays connected until interrupted.
+`remote bootstrap` copies the current Hyperlattice executable to `~/.local/bin/hyperlattice` when the remote operating system and architecture match, then verifies that it starts. `remote agent` runs that bootstrapped executable in the workspace; forward extra `hyperlattice exec` options after `--`. Use `remote run` without `--sync` when the workspace is already present. Pass `--` before the command so local shell options are never consumed by Hyperlattice. `remote push` and `remote pull` copy files or folders with `rsync`; relative remote paths resolve inside the workspace. `remote snapshot <name> <output.tar.gz>` streams a compressed backup of the whole remote workspace to a local file, with repeatable `--exclude` tar patterns and `--force` for replacement. `remote tunnel` forwards ports through SSH with repeatable `--local` and `--remote` rules and stays connected until interrupted.
 
 ## Controls
 

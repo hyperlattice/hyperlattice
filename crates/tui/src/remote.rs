@@ -423,6 +423,47 @@ pub fn bootstrap(remote: &Remote) -> Result<i32> {
     run_status(&mut chmod, "ssh")
 }
 
+pub fn snapshot(remote: &Remote, output: &Path, force: bool, excludes: &[String]) -> Result<i32> {
+    if let Some(parent) = output.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let file = if force {
+        std::fs::File::create(output)?
+    } else {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(output)
+            .with_context(|| {
+                format!(
+                    "could not create {}; pass --force to replace it",
+                    output.display()
+                )
+            })?
+    };
+    let mut tar = String::from("tar -czf -");
+    for exclude in excludes {
+        if exclude.trim().is_empty() {
+            bail!("snapshot exclude patterns cannot be empty");
+        }
+        tar.push_str(" --exclude=");
+        tar.push_str(&shell_quote(exclude));
+    }
+    tar.push_str(&format!(" -C {} .", remote_path(&remote.path)));
+    let mut command = ssh_command(remote);
+    command.arg(tar);
+    command.stdout(std::process::Stdio::from(file.try_clone()?));
+    let code = run_status(&mut command, "ssh")?;
+    file.sync_all()?;
+    if code != 0 {
+        drop(file);
+        let _ = std::fs::remove_file(output);
+    }
+    Ok(code)
+}
+
 pub fn shell(remote: &Remote) -> Result<i32> {
     let mut command = ssh_command_with_options(remote, &["-t"]);
     command.arg(format!(

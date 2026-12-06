@@ -329,6 +329,15 @@ enum RemoteCommand {
     },
     #[command(about = "Install this Hyperlattice executable in an SSH workspace")]
     Bootstrap { name: String },
+    #[command(about = "Download a compressed snapshot of an SSH workspace")]
+    Snapshot {
+        name: String,
+        output: PathBuf,
+        #[arg(long, help = "Replace an existing snapshot file")]
+        force: bool,
+        #[arg(long, help = "Exclude a tar pattern from the snapshot")]
+        exclude: Vec<String>,
+    },
     #[command(about = "Open an interactive shell in an SSH workspace")]
     Shell { name: String },
     #[command(about = "Check local and remote SSH workspace requirements")]
@@ -548,6 +557,19 @@ async fn run_cli(args: Args) -> Result<()> {
                     let code = remote::bootstrap(&remote)?;
                     if code == 0 {
                         println!("Bootstrapped Hyperlattice on {name}.");
+                    }
+                    std::process::exit(code);
+                }
+                RemoteCommand::Snapshot {
+                    name,
+                    output,
+                    force,
+                    exclude,
+                } => {
+                    let item = remote::get(&paths.config, &name)?;
+                    let code = remote::snapshot(&item, &output, force, &exclude)?;
+                    if code == 0 {
+                        println!("Saved remote snapshot to {}", output.display());
                     }
                     std::process::exit(code);
                 }
