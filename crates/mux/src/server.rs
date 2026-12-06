@@ -531,7 +531,15 @@ async fn handle_request(
             spawn.label = None;
             let anchor = (!new_window && window.is_none()).then(|| source.id.to_string());
             create_pane(
-                &state, session, window, anchor, direction, ratio, new_window, focus, spawn,
+                &state,
+                Some(source.session.to_string()),
+                window,
+                anchor,
+                direction,
+                ratio,
+                new_window,
+                focus,
+                spawn,
             )
             .map(Response::CreatedPane)
         }
