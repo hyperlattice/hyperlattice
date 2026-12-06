@@ -68,6 +68,16 @@ pub enum MuxCommand {
         #[arg(long, short)]
         window: Option<String>,
     },
+    #[command(about = "Send the same input to every running pane")]
+    Broadcast {
+        text: Option<String>,
+        #[arg(long, short)]
+        session: Option<String>,
+        #[arg(long, help = "Broadcast across every multiplexor session")]
+        all: bool,
+        #[arg(long, help = "Do not append a newline when one is missing")]
+        no_enter: bool,
+    },
     #[command(about = "Send key presses to a multiplexor pane")]
     SendKey {
         keys: Vec<String>,
@@ -456,6 +466,14 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
             };
             input(&client, block, session, &bytes).await?;
         }
+        MuxCommand::Broadcast {
+            text,
+            session,
+            all,
+            no_enter,
+        } => {
+            broadcast(&client, text, session, all, no_enter).await?;
+        }
         MuxCommand::SendKey {
             keys,
             block,
@@ -650,6 +668,54 @@ async fn run_or_split(
         };
         std::process::exit(result.exit_status.unwrap_or(1));
     }
+    Ok(())
+}
+
+async fn broadcast(
+    client: &MuxClient,
+    text: Option<String>,
+    session: Option<String>,
+    all: bool,
+    no_enter: bool,
+) -> Result<()> {
+    if all && session.is_some() {
+        bail!("choose only one of --all and --session");
+    }
+    if !all && session.is_none() {
+        let Response::Sessions(sessions) = client.request(Request::ListSessions).await? else {
+            bail!("unexpected mux response");
+        };
+        if sessions.len() != 1 {
+            bail!("pass --session or --all when multiple sessions are present");
+        }
+    }
+    let mut bytes = match text {
+        Some(text) => text.into_bytes(),
+        None => {
+            let mut bytes = Vec::new();
+            std::io::stdin().read_to_end(&mut bytes)?;
+            bytes
+        }
+    };
+    if !no_enter && !bytes.ends_with(b"\n") {
+        bytes.push(b'\n');
+    }
+    let Response::Panes(panes) = client
+        .request(Request::ListPanes {
+            session: session.clone(),
+        })
+        .await?
+    else {
+        bail!("unexpected mux response");
+    };
+    let panes: Vec<_> = panes
+        .into_iter()
+        .filter(|pane| matches!(pane.status, PaneStatus::Running))
+        .collect();
+    for pane in &panes {
+        client.input(&pane.id, &bytes).await?;
+    }
+    println!("broadcast to {} panes", panes.len());
     Ok(())
 }
 
