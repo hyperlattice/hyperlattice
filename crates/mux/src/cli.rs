@@ -118,6 +118,26 @@ pub enum MuxCommand {
         #[arg(long)]
         json: bool,
     },
+    #[command(about = "Wait for a multiplexor event")]
+    WaitEvent {
+        kind: String,
+        #[arg(long, short)]
+        session: Option<String>,
+        #[arg(long)]
+        pane: Option<String>,
+        #[arg(long)]
+        window: Option<String>,
+        #[arg(long)]
+        all: bool,
+        #[arg(
+            long,
+            value_name = "DURATION",
+            help = "Give up after a duration such as 10s or 5m"
+        )]
+        timeout: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
     #[command(about = "Focus a pane or window")]
     Focus {
         target: String,
@@ -528,7 +548,12 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
                 .request(Request::SubscribeEvents { session, all })
                 .await?;
             let mut events = client.events();
-            while let Ok(event) = events.recv().await {
+            loop {
+                let event = match events.recv().await {
+                    Ok(event) => event,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                };
                 if json {
                     println!("{}", serde_json::to_string(&event)?);
                 } else {
@@ -542,6 +567,67 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
                 }
                 use std::io::Write as _;
                 let _ = std::io::stdout().flush();
+            }
+        }
+        MuxCommand::WaitEvent {
+            kind,
+            session,
+            pane,
+            window,
+            all,
+            timeout,
+            json,
+        } => {
+            let timeout_ms = timeout.as_deref().map(parse_duration_ms).transpose()?;
+            client
+                .request(Request::SubscribeEvents { session, all })
+                .await?;
+            let mut events = client.events();
+            let wait = async {
+                loop {
+                    let event = match events.recv().await {
+                        Ok(event) => event,
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                            bail!("mux event stream closed")
+                        }
+                    };
+                    if event.kind != kind
+                        || !event_id_matches(event.pane.as_ref(), pane.as_ref())
+                        || !event_id_matches(event.window.as_ref(), window.as_ref())
+                    {
+                        continue;
+                    }
+                    if json {
+                        println!("{}", serde_json::to_string(&event)?);
+                    } else {
+                        println!(
+                            "{}  {}  {}  {}",
+                            event.at.format("%H:%M:%S"),
+                            event.kind,
+                            event.pane.as_ref().map(|id| id.short()).unwrap_or("-"),
+                            event.session.as_ref().map(|id| id.short()).unwrap_or("-")
+                        );
+                    }
+                    return Ok(true);
+                }
+            };
+            tokio::pin!(wait);
+            let matched = if let Some(timeout_ms) = timeout_ms {
+                match tokio::time::timeout(
+                    std::time::Duration::from_millis(timeout_ms),
+                    wait.as_mut(),
+                )
+                .await
+                {
+                    Ok(matched) => matched?,
+                    Err(_) => false,
+                }
+            } else {
+                wait.await?
+            };
+            if !matched {
+                std::process::exit(1);
             }
         }
         MuxCommand::Focus { target, session } => {
@@ -725,6 +811,15 @@ fn key_bytes(key: &str) -> Option<Vec<u8>> {
         "space" => vec![b' '],
         _ if lower.len() == 1 => lower.into_bytes(),
         _ => return None,
+    })
+}
+
+fn event_id_matches<T: std::fmt::Display>(id: Option<&T>, target: Option<&String>) -> bool {
+    target.is_none_or(|target| {
+        id.is_some_and(|id| {
+            let id = id.to_string();
+            id == *target || id.ends_with(target.as_str())
+        })
     })
 }
 
