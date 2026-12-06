@@ -388,3 +388,38 @@ async fn scheduled_automation_runs_without_an_event() {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
 }
+
+#[tokio::test]
+async fn automation_can_be_triggered_manually() {
+    let (temp, client) = server_client().await;
+    let output = temp.path().join("manual-automation.out");
+    let script = format!(
+        "printf '%s' \"$HL_MUX_EVENT_KIND\" > '{}'",
+        output.display()
+    );
+    client
+        .request(Request::AutomationAdd {
+            name: "manual".into(),
+            event: "never_matches".into(),
+            session: None,
+            once: false,
+            every_secs: None,
+            command: vec!["/bin/sh".into(), "-c".into(), script],
+        })
+        .await
+        .unwrap();
+    client
+        .request(Request::AutomationTrigger {
+            targets: vec!["manual".into()],
+        })
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if std::fs::read_to_string(&output).ok().as_deref() == Some("automation_triggered") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "manual automation did not run");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}

@@ -279,6 +279,8 @@ pub enum AutomationCommand {
         #[arg(long)]
         json: bool,
     },
+    #[command(about = "Run automations immediately by id or name")]
+    Run { targets: Vec<String> },
     #[command(about = "Remove automations by id or name")]
     Remove { targets: Vec<String> },
 }
@@ -857,6 +859,11 @@ async fn automation_command(client: &Arc<MuxClient>, command: AutomationCommand)
                     );
                 }
             }
+        }
+        AutomationCommand::Run { targets } => {
+            client
+                .request(Request::AutomationTrigger { targets })
+                .await?;
         }
         AutomationCommand::Remove { targets } => {
             client

@@ -171,6 +171,9 @@ pub enum Request {
     AutomationRemove {
         targets: Vec<String>,
     },
+    AutomationTrigger {
+        targets: Vec<String>,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

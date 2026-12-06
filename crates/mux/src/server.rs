@@ -878,6 +878,39 @@ async fn handle_request(
             automations.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
             Ok(Response::Automations(automations))
         }
+        Request::AutomationTrigger { targets } => {
+            if targets.is_empty() {
+                bail!("pass at least one automation id or name");
+            }
+            let automations = state.automations.read().unwrap();
+            let mut selected = Vec::new();
+            for target in targets {
+                let matches: Vec<_> = automations
+                    .values()
+                    .filter(|automation| {
+                        automation.id == target
+                            || automation.name == target
+                            || automation.id.ends_with(&target)
+                    })
+                    .cloned()
+                    .collect();
+                match matches.len() {
+                    0 => bail!("automation not found: {target}"),
+                    1 => selected.push(matches[0].clone()),
+                    _ => bail!("automation target is ambiguous: {target}"),
+                }
+            }
+            drop(automations);
+            for automation in selected {
+                let mut event = Event::new("automation_triggered");
+                event.data = serde_json::json!({
+                    "automation_id": automation.id,
+                    "automation_name": automation.name,
+                });
+                state.start_automation(automation, &event);
+            }
+            Ok(Response::Done)
+        }
         Request::AutomationRemove { targets } => {
             if targets.is_empty() {
                 bail!("pass at least one automation id or name");
