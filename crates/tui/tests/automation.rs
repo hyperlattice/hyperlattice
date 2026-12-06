@@ -728,3 +728,37 @@ command = "printf manual > manual-output.txt"
             .exists()
     );
 }
+
+#[test]
+fn reports_lists_stored_runs_newest_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("quick.toml");
+    std::fs::write(
+        &spec,
+        r##"
+name = "quick"
+[[step]]
+name = "pass"
+command = "true"
+"##,
+    )
+    .unwrap();
+    let run = automation(dir.path(), &["run", spec.to_str().unwrap()]);
+    assert_eq!(run.status.code(), Some(0));
+    let output = automation(dir.path(), &["reports", "--json", "--limit", "1"]);
+    assert_eq!(output.status.code(), Some(0));
+    let rows: Vec<Value> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["automation"], "quick");
+    assert_eq!(rows[0]["success"], true);
+    assert_eq!(rows[0]["steps"], 1);
+    assert_eq!(rows[0]["failed_steps"], 0);
+    assert!(Path::new(rows[0]["path"].as_str().unwrap()).exists());
+
+    let output = automation(dir.path(), &["reports", "--limit", "0"]);
+    assert_eq!(output.status.code(), Some(1));
+}

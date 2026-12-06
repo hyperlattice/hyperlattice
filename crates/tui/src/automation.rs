@@ -97,6 +97,65 @@ pub struct RunReport {
     pub steps: Vec<StepResult>,
 }
 
+#[derive(Clone, Debug, Serialize)]
+pub struct StoredReport {
+    pub path: PathBuf,
+    pub automation: String,
+    pub success: bool,
+    pub duration_ms: u128,
+    pub steps: usize,
+    pub failed_steps: usize,
+}
+
+pub fn reports(data: &Path, limit: Option<usize>) -> Result<Vec<StoredReport>> {
+    let dir = data.join("automation-runs");
+    if !dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut paths = Vec::new();
+    for entry in std::fs::read_dir(&dir)? {
+        let path = entry?.path();
+        if path
+            .extension()
+            .is_some_and(|extension| extension == "json")
+        {
+            paths.push(path);
+        }
+    }
+    paths.sort_by_key(|path| std::cmp::Reverse(path.file_name().map(|name| name.to_owned())));
+    let mut reports = Vec::new();
+    for path in paths {
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        let Ok(report) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+            continue;
+        };
+        let Some(automation) = report["automation"].as_str() else {
+            continue;
+        };
+        let steps = report["steps"].as_array().map_or(0, Vec::len);
+        let failed_steps = report["steps"].as_array().map_or(0, |steps| {
+            steps
+                .iter()
+                .filter(|step| step["status"].as_str() == Some("failed"))
+                .count()
+        });
+        reports.push(StoredReport {
+            path,
+            automation: automation.to_owned(),
+            success: report["success"].as_bool().unwrap_or_default(),
+            duration_ms: report["duration_ms"].as_u64().unwrap_or_default() as u128,
+            steps,
+            failed_steps,
+        });
+        if limit.is_some_and(|limit| reports.len() >= limit) {
+            break;
+        }
+    }
+    Ok(reports)
+}
+
 pub fn automation_path(config: &Path, value: &str) -> Result<PathBuf> {
     let direct = PathBuf::from(value);
     if direct.is_file() {
