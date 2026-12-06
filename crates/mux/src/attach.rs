@@ -24,7 +24,7 @@ impl TerminalGuard {
 
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
-        let _ = std::io::stdout().write_all(b"\x1b[7 q");
+        let _ = std::io::stdout().write_all(cursor_restore_sequence());
         let _ = execute!(
             std::io::stdout(),
             cursor::Show,
@@ -126,6 +126,21 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
     }
     let _ = client.detach().await;
     Ok(())
+}
+
+fn cursor_restore_sequence() -> &'static [u8] {
+    let term_program = std::env::var("TERM_PROGRAM")
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let term = std::env::var("TERM")
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let xterm = if term_program.is_empty() {
+        term == "xterm" || (term.starts_with("xterm-") && term != "xterm-kitty")
+    } else {
+        term_program == "xterm"
+    };
+    if xterm { b"\x1b[7 q" } else { b"\x1b[0 q" }
 }
 
 fn focused_pane_state(snapshot: &Snapshot) -> Option<(crate::model::PaneId, bool)> {
@@ -247,7 +262,7 @@ fn draw(snapshot: &Snapshot, host_cursor_shape: &mut Option<vt100::CursorShape>)
     {
         if pane.cursor_shape == vt100::CursorShape::Unspecified {
             if host_cursor_shape.take().is_some() {
-                out.write_all(b"\x1b[7 q")?;
+                out.write_all(cursor_restore_sequence())?;
             }
         } else if *host_cursor_shape != Some(pane.cursor_shape) {
             let shape = match pane.cursor_shape {
