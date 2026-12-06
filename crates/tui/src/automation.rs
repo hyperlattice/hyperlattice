@@ -3,7 +3,7 @@ use eyre::{Context as _, Result, bail, eyre};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::process::Command;
 
 const OUTPUT_TAIL_BYTES: usize = 8 * 1024;
@@ -107,6 +107,24 @@ pub struct StoredReport {
     pub failed_steps: usize,
 }
 
+#[derive(Deserialize)]
+struct ReportMeta<'a> {
+    #[serde(borrow)]
+    automation: &'a str,
+    #[serde(default)]
+    success: bool,
+    #[serde(default)]
+    duration_ms: u64,
+    #[serde(borrow, default)]
+    steps: Vec<StepMeta<'a>>,
+}
+
+#[derive(Deserialize)]
+struct StepMeta<'a> {
+    #[serde(borrow, default)]
+    status: Option<&'a str>,
+}
+
 pub fn reports(data: &Path, limit: Option<usize>) -> Result<Vec<StoredReport>> {
     let dir = data.join("automation-runs");
     if !dir.is_dir() {
@@ -114,39 +132,43 @@ pub fn reports(data: &Path, limit: Option<usize>) -> Result<Vec<StoredReport>> {
     }
     let mut paths = Vec::new();
     for entry in std::fs::read_dir(&dir)? {
-        let path = entry?.path();
+        let entry = entry?;
+        let path = entry.path();
         if path
             .extension()
             .is_some_and(|extension| extension == "json")
         {
-            paths.push(path);
+            let modified = entry
+                .metadata()
+                .and_then(|metadata| metadata.modified())
+                .unwrap_or(SystemTime::UNIX_EPOCH);
+            paths.push((path, modified));
         }
     }
-    paths.sort_by_key(|path| std::cmp::Reverse(path.file_name().map(|name| name.to_owned())));
+    paths.sort_by(|(left_path, left_time), (right_path, right_time)| {
+        right_time
+            .cmp(left_time)
+            .then_with(|| left_path.file_name().cmp(&right_path.file_name()))
+    });
     let mut reports = Vec::new();
-    for path in paths {
+    for (path, _) in paths {
         let Ok(bytes) = std::fs::read(&path) else {
             continue;
         };
-        let Ok(report) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        let Ok(report) = serde_json::from_slice::<ReportMeta<'_>>(&bytes) else {
             continue;
         };
-        let Some(automation) = report["automation"].as_str() else {
-            continue;
-        };
-        let steps = report["steps"].as_array().map_or(0, Vec::len);
-        let failed_steps = report["steps"].as_array().map_or(0, |steps| {
-            steps
-                .iter()
-                .filter(|step| step["status"].as_str() == Some("failed"))
-                .count()
-        });
+        let failed_steps = report
+            .steps
+            .iter()
+            .filter(|step| step.status == Some("failed"))
+            .count();
         reports.push(StoredReport {
             path,
-            automation: automation.to_owned(),
-            success: report["success"].as_bool().unwrap_or_default(),
-            duration_ms: report["duration_ms"].as_u64().unwrap_or_default() as u128,
-            steps,
+            automation: report.automation.to_owned(),
+            success: report.success,
+            duration_ms: u128::from(report.duration_ms),
+            steps: report.steps.len(),
             failed_steps,
         });
         if limit.is_some_and(|limit| reports.len() >= limit) {
