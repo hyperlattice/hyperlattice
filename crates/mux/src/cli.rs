@@ -685,6 +685,41 @@ struct MuxSearchHit {
     after: Vec<String>,
 }
 
+fn ascii_contains_case_insensitive(text: &str, needle: &str) -> bool {
+    let text = text.as_bytes();
+    let needle = needle.as_bytes();
+    let Some((&first, rest)) = needle.split_first() else {
+        return true;
+    };
+    let first = first.to_ascii_lowercase();
+    let upper = first.to_ascii_uppercase();
+    let mut offset = 0;
+    while offset + needle.len() <= text.len() {
+        let end = text.len() - needle.len() + 1;
+        let Some(found) = memchr::memchr2(first, upper, &text[offset..end]) else {
+            return false;
+        };
+        let start = offset + found;
+        if text[start + 1..start + needle.len()].eq_ignore_ascii_case(rest) {
+            return true;
+        }
+        offset = start + 1;
+    }
+    false
+}
+
+fn contains_case_insensitive(
+    text: &str,
+    lowercase_text: impl FnOnce() -> String,
+    needle: &str,
+) -> bool {
+    if text.is_ascii() && needle.is_ascii() {
+        ascii_contains_case_insensitive(text, needle)
+    } else {
+        lowercase_text().contains(needle)
+    }
+}
+
 fn search_capture_lines(
     session: &str,
     pane: &str,
@@ -701,12 +736,12 @@ fn search_capture_lines(
     };
     let mut hits = Vec::new();
     for (index, line) in lines.iter().enumerate() {
-        let haystack = if ignore_case {
-            line.to_lowercase()
+        let matched = if ignore_case {
+            contains_case_insensitive(line, || line.to_lowercase(), &needle)
         } else {
-            (*line).to_owned()
+            line.contains(&needle)
         };
-        if !haystack.contains(&needle) {
+        if !matched {
             continue;
         }
         let before_start = index.saturating_sub(context);
