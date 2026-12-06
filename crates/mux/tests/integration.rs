@@ -235,3 +235,31 @@ async fn event_subscription_can_replay_recent_events() {
     assert_eq!(first.kind, "session_created");
     assert_eq!(second.kind, "pane_created");
 }
+
+#[tokio::test]
+async fn event_subscription_rejects_closed_sessions() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("closed-events".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    client
+        .request(Request::KillSessions {
+            targets: vec![created.session_id.to_string()],
+        })
+        .await
+        .unwrap();
+    assert!(
+        client
+            .subscribe_events(Some(created.session_id.to_string()), false, true)
+            .await
+            .is_err()
+    );
+}

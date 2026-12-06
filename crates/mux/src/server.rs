@@ -611,11 +611,11 @@ async fn handle_request(
             .await
             .map(Response::Wait),
         Request::SubscribeEvents { session, all } => {
-            subscribe_events(state, session, all, false, outgoing);
+            subscribe_events(state, session, all, false, outgoing)?;
             Ok(Response::EventsSubscribed)
         }
         Request::SubscribeEventsReplay { session, all } => {
-            subscribe_events(state, session, all, true, outgoing);
+            subscribe_events(state, session, all, true, outgoing)?;
             Ok(Response::EventsSubscribed)
         }
     }
@@ -1783,8 +1783,10 @@ fn subscribe_events(
     all: bool,
     replay: bool,
     outgoing: mpsc::Sender<Frame>,
-) {
-    let session_filter = session.and_then(|target| resolve_session(&state, Some(&target)).ok());
+) -> Result<()> {
+    let session_filter = session
+        .map(|target| resolve_session(&state, Some(&target)))
+        .transpose()?;
     let (mut events, replayed) = {
         let recent = state.recent_events.lock().unwrap();
         let events = state.events.subscribe();
@@ -1803,7 +1805,7 @@ fn subscribe_events(
                 let Ok(frame) = wire::encode_event(&event) else {
                     continue;
                 };
-                if outgoing.try_send(frame).is_err() {
+                if outgoing.send(frame).await.is_err() {
                     return;
                 }
             }
@@ -1817,7 +1819,7 @@ fn subscribe_events(
                     let Ok(frame) = wire::encode_event(&event) else {
                         continue;
                     };
-                    if outgoing.try_send(frame).is_err() {
+                    if outgoing.send(frame).await.is_err() {
                         break;
                     }
                 }
@@ -1826,6 +1828,7 @@ fn subscribe_events(
             }
         }
     });
+    Ok(())
 }
 
 pub async fn render_attached(
