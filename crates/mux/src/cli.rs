@@ -312,6 +312,11 @@ pub enum ServerCommand {
         #[arg(long)]
         json: bool,
     },
+    #[command(about = "Print mux server traffic and event counters")]
+    Metrics {
+        #[arg(long)]
+        json: bool,
+    },
     Stop,
 }
 
@@ -350,7 +355,9 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
     let autostart = !matches!(
         command,
         MuxCommand::Server {
-            command: ServerCommand::Status { .. } | ServerCommand::Stop
+            command: ServerCommand::Status { .. }
+                | ServerCommand::Metrics { .. }
+                | ServerCommand::Stop
         }
     );
     let client = Arc::new(MuxClient::connect_root(&root, autostart).await?);
@@ -954,6 +961,34 @@ async fn server_command(
                     );
                 }
                 _ => println!("mux server is not running"),
+            }
+        }
+        ServerCommand::Metrics { json } => {
+            let Response::ServerMetrics(metrics) = client.request(Request::ServerMetrics).await?
+            else {
+                bail!("unexpected mux metrics response");
+            };
+            if json {
+                println!("{}", serde_json::to_string_pretty(&metrics)?);
+            } else {
+                println!("connections_active: {}", metrics.connections_active);
+                println!("connections_total: {}", metrics.connections_total);
+                println!("requests_total: {}", metrics.requests_total);
+                println!("request_errors_total: {}", metrics.request_errors_total);
+                println!("frames_received_total: {}", metrics.frames_received_total);
+                println!(
+                    "frame_payload_bytes_received_total: {}",
+                    metrics.frame_payload_bytes_received_total
+                );
+                println!("frames_sent_total: {}", metrics.frames_sent_total);
+                println!(
+                    "frame_payload_bytes_sent_total: {}",
+                    metrics.frame_payload_bytes_sent_total
+                );
+                println!("input_frames_total: {}", metrics.input_frames_total);
+                println!("input_bytes_total: {}", metrics.input_bytes_total);
+                println!("output_bytes_total: {}", metrics.output_bytes_total);
+                println!("events_total: {}", metrics.events_total);
             }
         }
         ServerCommand::Stop => {
