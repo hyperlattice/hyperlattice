@@ -148,9 +148,9 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
                             };
                             if let Some((pane, bytes)) = encoded {
                                 if matches!(mouse.kind, MouseEventKind::Down(_)) {
-                                    mouse_drag_pane = Some(pane.clone());
+                                    mouse_drag_pane = Some((*pane).clone());
                                     if !snapshot.panes.iter().any(|target| {
-                                        target.id == pane && target.focused
+                                        target.id == *pane && target.focused
                                     }) {
                                         client
                                             .request(Request::Focus {
@@ -160,7 +160,7 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
                                             .await?;
                                     }
                                 }
-                                client.input(&pane, &bytes).await?;
+                                client.input(pane, &bytes).await?;
                             } else if matches!(mouse.kind, MouseEventKind::Down(_))
                                 && let Some(pane) = mouse_target(snapshot, mouse.column, mouse.row)
                                 && !pane.focused
@@ -420,18 +420,21 @@ fn mouse_target(
     })
 }
 
-fn encode_mouse(snapshot: &Snapshot, event: MouseEvent) -> Option<(crate::model::PaneId, Vec<u8>)> {
-    let pane = mouse_target(snapshot, event.column, event.row)?;
-    encode_mouse_in_pane(pane, event).map(|bytes| (pane.id.clone(), bytes))
-}
-
-fn encode_mouse_in_target(
+fn encode_mouse(
     snapshot: &Snapshot,
     event: MouseEvent,
+) -> Option<(&crate::model::PaneId, Vec<u8>)> {
+    let pane = mouse_target(snapshot, event.column, event.row)?;
+    encode_mouse_in_pane(pane, event).map(|bytes| (&pane.id, bytes))
+}
+
+fn encode_mouse_in_target<'a>(
+    snapshot: &'a Snapshot,
+    event: MouseEvent,
     target: &crate::model::PaneId,
-) -> Option<(crate::model::PaneId, Vec<u8>)> {
+) -> Option<(&'a crate::model::PaneId, Vec<u8>)> {
     let pane = snapshot.panes.iter().find(|pane| &pane.id == target)?;
-    encode_mouse_in_pane(pane, event).map(|bytes| (pane.id.clone(), bytes))
+    encode_mouse_in_pane(pane, event).map(|bytes| (&pane.id, bytes))
 }
 
 fn encode_mouse_in_pane(pane: &crate::render::SnapshotPane, event: MouseEvent) -> Option<Vec<u8>> {
@@ -490,7 +493,15 @@ fn encode_mouse_in_pane(pane: &crate::render::SnapshotPane, event: MouseEvent) -
 
     let release = matches!(event.kind, MouseEventKind::Up(_));
     let bytes = if pane.mouse_encoding == vt100::MouseProtocolEncoding::Sgr {
-        format!("\x1b[<{button};{x};{y}{}", if release { 'm' } else { 'M' }).into_bytes()
+        use std::io::Write as _;
+        let mut bytes = Vec::with_capacity(24);
+        write!(
+            bytes,
+            "\x1b[<{button};{x};{y}{}",
+            if release { 'm' } else { 'M' }
+        )
+        .unwrap();
+        bytes
     } else {
         let utf8 = pane.mouse_encoding == vt100::MouseProtocolEncoding::Utf8;
         let mut bytes = b"\x1b[M".to_vec();
