@@ -221,6 +221,14 @@ async fn balancing_a_window_equalizes_chained_splits() {
         panic!("unexpected response");
     };
     let session = created.session_id.to_string();
+    client
+        .request(Request::AttachResize {
+            session: session.clone(),
+            rows: 30,
+            cols: 161,
+        })
+        .await
+        .unwrap();
     for _ in 0..2 {
         client
             .request(Request::CreatePane {
@@ -255,5 +263,5 @@ async fn balancing_a_window_equalizes_chained_splits() {
     assert_eq!(panes.len(), 3);
     let widths: Vec<_> = panes.iter().map(|pane| pane.cols).collect();
     let spread = widths.iter().max().unwrap() - widths.iter().min().unwrap();
-    assert!(spread <= 2, "unbalanced widths: {widths:?}");
+    assert!(spread <= 1, "unbalanced widths: {widths:?}");
 }

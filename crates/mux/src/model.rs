@@ -278,7 +278,7 @@ pub fn layout_rects(layout: &Layout, area: Rect) -> Vec<(PaneId, Rect)> {
                         return;
                     }
                     let usable = area.cols.saturating_sub(1);
-                    let first_cols = ((u32::from(usable) * u32::from(*ratio)) / 100) as u16;
+                    let first_cols = ((u32::from(usable) * u32::from(*ratio) + 50) / 100) as u16;
                     let first_cols = first_cols.clamp(1, usable.saturating_sub(1).max(1));
                     let second_cols = usable.saturating_sub(first_cols);
                     walk(
@@ -308,7 +308,7 @@ pub fn layout_rects(layout: &Layout, area: Rect) -> Vec<(PaneId, Rect)> {
                         return;
                     }
                     let usable = area.rows.saturating_sub(1);
-                    let first_rows = ((u32::from(usable) * u32::from(*ratio)) / 100) as u16;
+                    let first_rows = ((u32::from(usable) * u32::from(*ratio) + 50) / 100) as u16;
                     let first_rows = first_rows.clamp(1, usable.saturating_sub(1).max(1));
                     let second_rows = usable.saturating_sub(first_rows);
                     walk(
