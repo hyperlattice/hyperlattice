@@ -183,7 +183,11 @@ pub(super) fn inline_text(text: &str) -> String {
                 characters.next();
             }
             inlined.push(' ');
-        } else if character == '\n' || character == '\t' {
+        } else if character == '\n'
+            || character == '\t'
+            || character == '\u{2028}'
+            || character == '\u{2029}'
+        {
             inlined.push(' ');
         } else if character.is_control() {
             inlined.push('\u{fffd}');
@@ -490,6 +494,14 @@ mod tests {
         assert!(ownership.iter().any(|record| {
             record.worker.0.as_str() == "empty-owner" && record.owned_globs.is_empty()
         }));
+    }
+
+    #[test]
+    fn inline_previews_replace_unicode_line_separators() {
+        assert_eq!(
+            inline_text("start\u{2028}middle\u{2029}end"),
+            "start middle end"
+        );
     }
 
     #[test]
