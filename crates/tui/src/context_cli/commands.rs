@@ -28,26 +28,173 @@ pub(super) fn brief(store: &mut ContextStore, scope: ContextScopeArgs, set: Opti
                 }
                 return Ok(());
             }
-            let brief = store
-                .brief(scope)
-                .map_err(|error| eyre!("{error}"))?
-                .ok_or_else(|| eyre!("no shared brief exists for {scope}"))?;
             if json {
-                print_json_line(&brief)?;
+                struct BriefJsonOutputState {
+                    result: std::io::Result<()>,
+                    value_open: bool,
+                    constraints_started: bool,
+                    constraints_closed: bool,
+                    constraint_count: usize,
+                    verification_started: bool,
+                    verification_count: usize,
+                    updated_at: Option<chrono::DateTime<Utc>>,
+                }
+                let write_chunk = |result: std::io::Result<()>, chunk: &str| {
+                    result.and_then(|()| {
+                        let stdout = std::io::stdout();
+                        let mut out = stdout.lock();
+                        let encoded =
+                            serde_json::to_string(chunk).map_err(std::io::Error::other)?;
+                        out.write_all(&encoded.as_bytes()[1..encoded.len() - 1])?;
+                        out.flush()
+                    })
+                };
+                let written = store
+                    .fold_brief_chunk_streams(
+                        scope,
+                        BriefJsonOutputState {
+                            result: Ok(()),
+                            value_open: false,
+                            constraints_started: false,
+                            constraints_closed: false,
+                            constraint_count: 0,
+                            verification_started: false,
+                            verification_count: 0,
+                            updated_at: None,
+                        },
+                        |mut state, updated_at| {
+                            state.result = state.result.and_then(|()| {
+                                let stdout = std::io::stdout();
+                                let mut out = stdout.lock();
+                                out.write_all(b"{\"goal\":\"")?;
+                                out.flush()
+                            });
+                            state.value_open = true;
+                            state.updated_at = Some(updated_at);
+                            state
+                        },
+                        |mut state, kind, _index| {
+                            state.result = state.result.and_then(|()| {
+                                let stdout = std::io::stdout();
+                                let mut out = stdout.lock();
+                                if state.value_open {
+                                    out.write_all(b"\"")?;
+                                }
+                                if kind == "constraint" {
+                                    if !state.constraints_started {
+                                        out.write_all(b",\"constraints\":[")?;
+                                        state.constraints_started = true;
+                                    }
+                                    if state.constraint_count > 0 {
+                                        out.write_all(b",")?;
+                                    }
+                                    state.constraint_count += 1;
+                                } else {
+                                    if state.constraints_started && !state.constraints_closed {
+                                        out.write_all(b"]")?;
+                                        state.constraints_closed = true;
+                                    }
+                                    if !state.verification_started {
+                                        out.write_all(b",\"verification_commands\":[")?;
+                                        state.verification_started = true;
+                                    }
+                                    if state.verification_count > 0 {
+                                        out.write_all(b",")?;
+                                    }
+                                    state.verification_count += 1;
+                                }
+                                out.write_all(b"\"")?;
+                                out.flush()
+                            });
+                            state.value_open = state.result.is_ok();
+                            state
+                        },
+                        |mut state, chunk| {
+                            state.result = write_chunk(state.result, chunk);
+                            state
+                        },
+                    )
+                    .map_err(|error| eyre!("{error}"))?
+                    .ok_or_else(|| eyre!("no shared brief exists for {scope}"))?;
+                written.result.and_then(|()| {
+                    let stdout = std::io::stdout();
+                    let mut out = stdout.lock();
+                    if written.value_open {
+                        out.write_all(b"\"")?;
+                    }
+                    if written.constraints_started && !written.constraints_closed {
+                        out.write_all(b"]")?;
+                    }
+                    if written.verification_started {
+                        out.write_all(b"]")?;
+                    }
+                    if let Some(updated_at) = written.updated_at {
+                        out.write_all(b",\"updated_at\":")?;
+                        serde_json::to_writer(&mut out, &updated_at)
+                            .map_err(std::io::Error::other)?;
+                    }
+                    out.write_all(b"}\n")?;
+                    out.flush()
+                })?;
             } else {
-                println!("{}", terminal_safe(&brief.goal));
-                if !brief.constraints.is_empty() {
-                    println!("Constraints:");
-                    for constraint in brief.constraints {
-                        println!("- {}", terminal_safe(&constraint));
-                    }
+                struct BriefHumanOutputState {
+                    result: std::io::Result<()>,
+                    constraints_started: bool,
+                    verification_started: bool,
                 }
-                if !brief.verification_commands.is_empty() {
-                    println!("Verification:");
-                    for command in brief.verification_commands {
-                        println!("- {}", terminal_safe(&command));
-                    }
-                }
+                let written = store
+                    .fold_brief_chunk_streams(
+                        scope,
+                        BriefHumanOutputState {
+                            result: Ok(()),
+                            constraints_started: false,
+                            verification_started: false,
+                        },
+                        |mut state, _updated_at| {
+                            state.result = state.result.and_then(|()| {
+                                let stdout = std::io::stdout();
+                                let mut out = stdout.lock();
+                                out.flush()
+                            });
+                            state
+                        },
+                        |mut state, kind, _index| {
+                            state.result = state.result.and_then(|()| {
+                                let stdout = std::io::stdout();
+                                let mut out = stdout.lock();
+                                out.write_all(b"\n")?;
+                                if kind == "constraint" {
+                                    if !state.constraints_started {
+                                        out.write_all(b"Constraints:\n")?;
+                                        state.constraints_started = true;
+                                    }
+                                } else if !state.verification_started {
+                                    out.write_all(b"Verification:\n")?;
+                                    state.verification_started = true;
+                                }
+                                out.write_all(b"- ")?;
+                                out.flush()
+                            });
+                            state
+                        },
+                        |mut state, chunk| {
+                            state.result = state.result.and_then(|()| {
+                                let stdout = std::io::stdout();
+                                let mut out = stdout.lock();
+                                out.write_all(terminal_safe(chunk).as_bytes())?;
+                                out.flush()
+                            });
+                            state
+                        },
+                    )
+                    .map_err(|error| eyre!("{error}"))?
+                    .ok_or_else(|| eyre!("no shared brief exists for {scope}"))?;
+                written.result.and_then(|()| {
+                    let stdout = std::io::stdout();
+                    let mut out = stdout.lock();
+                    out.write_all(b"\n")?;
+                    out.flush()
+                })?;
             }
     Ok(())
 }

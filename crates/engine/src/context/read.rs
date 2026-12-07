@@ -37,6 +37,98 @@ impl ContextStore {
     }
 
 
+    pub fn fold_brief_chunk_streams<T>(
+        &self,
+        scope: ContextScope,
+        init: T,
+        mut fold_metadata: impl FnMut(T, chrono::DateTime<chrono::Utc>) -> T,
+        mut fold_item: impl FnMut(T, &str, u64) -> T,
+        mut fold_chunk: impl FnMut(T, &str) -> T,
+    ) -> Result<Option<T>> {
+        let scope_key = scope.storage_key();
+        let _read_snapshot = ReadSnapshot::begin(&self.connection)?;
+        let Some(updated_at) = self
+            .connection
+            .prepare_cached(
+                "SELECT updated_at FROM briefs INDEXED BY briefs_scope_stream WHERE scope = ?1",
+            )?
+            .query_row(params![scope_key], |row| row.get::<_, i64>(0))
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        let mut acc = fold_metadata(init, time(updated_at));
+        let mut saw_chunk = false;
+        {
+            let mut statement = self.connection.prepare_cached(
+                "SELECT value_chunk FROM brief_goal_chunks
+                 WHERE scope = ?1 ORDER BY chunk_index",
+            )?;
+            let mut rows = statement.query(params![scope_key])?;
+            while let Some(row) = rows.next()? {
+                saw_chunk = true;
+                let chunk = row.get_ref(0)?.as_str()?;
+                acc = fold_chunk(acc, chunk);
+            }
+        }
+        if !saw_chunk {
+            let goal = self
+                .connection
+                .prepare_cached("SELECT goal FROM briefs WHERE scope = ?1")?
+                .query_row(params![scope_key], |row| row.get::<_, String>(0))
+                .optional()?;
+            if let Some(goal) = goal.filter(|goal| !goal.is_empty()) {
+                acc = fold_chunk(acc, &goal);
+            }
+        }
+
+        let items = {
+            let mut statement = self.connection.prepare_cached(
+                "SELECT kind, item_index
+                 FROM brief_items INDEXED BY brief_items_scope_stream
+                 WHERE scope = ?1 ORDER BY kind, item_index",
+            )?;
+            statement
+                .query_map(params![scope_key], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        let mut chunks = self.connection.prepare_cached(
+            "SELECT value_chunk FROM brief_item_chunks
+             WHERE scope = ?1 AND kind = ?2 AND item_index = ?3
+             ORDER BY chunk_index",
+        )?;
+        let mut fallback = self.connection.prepare_cached(
+            "SELECT value FROM brief_items
+             WHERE scope = ?1 AND kind = ?2 AND item_index = ?3",
+        )?;
+        for (kind, item_index) in items {
+            acc = fold_item(acc, &kind, item_index as u64);
+            let mut saw_chunk = false;
+            {
+                let mut rows = chunks.query(params![scope_key, kind, item_index])?;
+                while let Some(row) = rows.next()? {
+                    saw_chunk = true;
+                    let chunk = row.get_ref(0)?.as_str()?;
+                    acc = fold_chunk(acc, chunk);
+                }
+            }
+            if !saw_chunk {
+                let value = fallback
+                    .query_row(params![scope_key, kind, item_index], |row| {
+                        row.get::<_, String>(0)
+                    })
+                    .optional()?;
+                if let Some(value) = value.filter(|value| !value.is_empty()) {
+                    acc = fold_chunk(acc, &value);
+                }
+            }
+        }
+        Ok(Some(acc))
+    }
+
+
     pub fn entry(&self, scope: ContextScope, key: &str) -> Result<Option<ContextEntry>> {
         validate_key(key)?;
         self.connection

@@ -495,6 +495,39 @@ fn entry_json_get_streams_large_escaped_values() {
 }
 
 #[test]
+fn brief_json_streams_large_escaped_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let goal = format!("{}\\\"\n\x1b[31m{}", "g".repeat(35_000), "h".repeat(35_000));
+    let constraint = format!("{}\\\"{}", "c".repeat(35_000), "d".repeat(35_000));
+    assert_ok(&context(
+        dir.path(),
+        "lead",
+        &[
+            "brief",
+            "--run",
+            RUN,
+            "--set",
+            goal.as_str(),
+            "--constraint",
+            constraint.as_str(),
+            "--verify",
+            "cargo test",
+        ],
+    ));
+
+    let output = context(dir.path(), "reader", &["brief", "--run", RUN, "--json"]);
+    assert_ok(&output);
+    let rows = json_lines(&output);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["goal"], goal);
+    assert_eq!(rows[0]["constraints"], serde_json::json!([constraint]));
+    assert_eq!(
+        rows[0]["verification_commands"],
+        serde_json::json!(["cargo test"])
+    );
+}
+
+#[test]
 fn handoff_json_list_streams_large_escaped_summaries() {
     let dir = tempfile::tempdir().unwrap();
     let summary = format!("{}\\\"\n\x1b[31m{}", "x".repeat(35_000), "y".repeat(35_000));

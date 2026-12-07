@@ -67,6 +67,42 @@ impl ContextStore {
                 value_preview TEXT NOT NULL,
                 PRIMARY KEY (scope, kind, item_index)
             ) STRICT, WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS brief_goal_chunks (
+                scope TEXT NOT NULL,
+                chunk_index INTEGER NOT NULL,
+                value_chunk TEXT NOT NULL,
+                PRIMARY KEY (scope, chunk_index)
+            ) STRICT, WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS brief_item_chunks (
+                scope TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                item_index INTEGER NOT NULL,
+                chunk_index INTEGER NOT NULL,
+                value_chunk TEXT NOT NULL,
+                PRIMARY KEY (scope, kind, item_index, chunk_index)
+            ) STRICT, WITHOUT ROWID;
+            CREATE TRIGGER IF NOT EXISTS briefs_goal_chunks_update
+            AFTER UPDATE OF goal ON briefs
+            BEGIN
+                DELETE FROM brief_goal_chunks WHERE scope = OLD.scope;
+            END;
+            CREATE TRIGGER IF NOT EXISTS briefs_goal_chunks_delete
+            AFTER DELETE ON briefs
+            BEGIN
+                DELETE FROM brief_goal_chunks WHERE scope = OLD.scope;
+            END;
+            CREATE TRIGGER IF NOT EXISTS brief_item_chunks_update
+            AFTER UPDATE OF value ON brief_items
+            BEGIN
+                DELETE FROM brief_item_chunks
+                WHERE scope = OLD.scope AND kind = OLD.kind AND item_index = OLD.item_index;
+            END;
+            CREATE TRIGGER IF NOT EXISTS brief_item_chunks_delete
+            AFTER DELETE ON brief_items
+            BEGIN
+                DELETE FROM brief_item_chunks
+                WHERE scope = OLD.scope AND kind = OLD.kind AND item_index = OLD.item_index;
+            END;
             CREATE TABLE IF NOT EXISTS entries (
                 scope TEXT NOT NULL,
                 key TEXT NOT NULL,
@@ -152,6 +188,10 @@ impl ContextStore {
         connection.execute_batch(
             "CREATE INDEX IF NOT EXISTS briefs_scope_preamble
                 ON briefs(scope, preamble_preview);
+            CREATE INDEX IF NOT EXISTS briefs_scope_stream
+                ON briefs(scope, updated_at);
+            CREATE INDEX IF NOT EXISTS brief_items_scope_stream
+                ON brief_items(scope, kind, item_index);
             CREATE INDEX IF NOT EXISTS entries_scope_preview
                 ON entries(scope, key, value_preview, author_worker, version, updated_at);
             CREATE INDEX IF NOT EXISTS handoffs_scope_preamble
@@ -190,6 +230,7 @@ impl ContextStore {
                 updated_at = excluded.updated_at",
             params![scope_key, goal, preamble_preview, now],
         )?;
+        insert_brief_goal_chunks(&transaction, &scope_key, goal)?;
         replace_brief_items(&transaction, &scope_key, "constraint", constraints)?;
         replace_brief_items(
             &transaction,

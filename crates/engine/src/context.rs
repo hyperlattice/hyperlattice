@@ -191,6 +191,7 @@ pub(super) fn replace_brief_items(
         let index = index as i64;
         insert.execute(params![scope_key, kind, index, value])?;
         insert_preview.execute(params![scope_key, kind, index, brief_item_preview(value)])?;
+        insert_brief_item_chunks(connection, scope_key, kind, index, value)?;
     }
     Ok(())
 }
@@ -213,7 +214,7 @@ pub(super) fn merge_brief_row(connection: &Connection, scope_key: &str, goal: &s
             updated_at = excluded.updated_at",
         params![scope_key, goal, now],
     )?;
-    Ok(())
+    insert_brief_goal_chunks(connection, scope_key, goal)
 }
 
 pub(super) fn push_brief_section_values<S: AsRef<str>>(
@@ -1443,6 +1444,56 @@ pub(super) fn replace_entry_value_chunks(
     insert_entry_value_chunks(connection, scope, key, entry_version, value)
 }
 
+pub(super) fn insert_brief_goal_chunks(connection: &Connection, scope: &str, goal: &str) -> Result<()> {
+    if goal.len() <= ENTRY_VALUE_CHUNK_LEN {
+        return Ok(());
+    }
+    let mut statement = connection.prepare_cached(
+        "INSERT INTO brief_goal_chunks(scope, chunk_index, value_chunk)
+         VALUES (?1, ?2, ?3)",
+    )?;
+    let mut start = 0;
+    let mut chunk_index = 0_i64;
+    while start < goal.len() {
+        let end = entry_value_chunk_end(goal, start);
+        statement.execute(params![scope, chunk_index, &goal[start..end]])?;
+        start = end;
+        chunk_index += 1;
+    }
+    Ok(())
+}
+
+pub(super) fn insert_brief_item_chunks(
+    connection: &Connection,
+    scope: &str,
+    kind: &str,
+    item_index: i64,
+    value: &str,
+) -> Result<()> {
+    if value.len() <= ENTRY_VALUE_CHUNK_LEN {
+        return Ok(());
+    }
+    let mut statement = connection.prepare_cached(
+        "INSERT INTO brief_item_chunks(scope, kind, item_index, chunk_index, value_chunk)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+    )?;
+    let mut start = 0;
+    let mut chunk_index = 0_i64;
+    while start < value.len() {
+        let end = entry_value_chunk_end(value, start);
+        statement.execute(params![
+            scope,
+            kind,
+            item_index,
+            chunk_index,
+            &value[start..end],
+        ])?;
+        start = end;
+        chunk_index += 1;
+    }
+    Ok(())
+}
+
 pub(super) fn insert_handoff_summary_chunks(
     connection: &Connection,
     scope: &str,
@@ -2424,6 +2475,135 @@ mod tests {
             .unwrap();
         assert_eq!(chunks, 1);
         assert_eq!(rebuilt, "fresh legacy write");
+    }
+
+    #[test]
+    fn brief_chunks_are_backfilled_when_migrating() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = dir.path().join("context.sqlite3");
+        let value = "x".repeat(70_000);
+        {
+            let connection = Connection::open(&database).unwrap();
+            connection
+                .execute_batch(
+                    "CREATE TABLE briefs (
+                        scope TEXT PRIMARY KEY,
+                        goal TEXT NOT NULL,
+                        preamble_preview TEXT NOT NULL DEFAULT '',
+                        updated_at INTEGER NOT NULL
+                    ) STRICT, WITHOUT ROWID;
+                    CREATE TABLE brief_items (
+                        scope TEXT NOT NULL,
+                        kind TEXT NOT NULL,
+                        item_index INTEGER NOT NULL,
+                        value TEXT NOT NULL,
+                        PRIMARY KEY (scope, kind, item_index)
+                    ) STRICT;
+                    PRAGMA user_version = 15;",
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO briefs(scope, goal, preamble_preview, updated_at)
+                     VALUES (?1, 'goal', '', 0)",
+                    params![scope().storage_key()],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO brief_items(scope, kind, item_index, value)
+                     VALUES (?1, 'constraint', 0, ?2)",
+                    params![scope().storage_key(), value],
+                )
+                .unwrap();
+        }
+        let store = ContextStore::open_database(&database).unwrap();
+        let mut chunks = Vec::new();
+        store
+            .fold_brief_chunk_streams(
+                scope(),
+                (),
+                |_, _| {},
+                |_, _, _| {},
+                |_, chunk| chunks.push(chunk.to_owned()),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(chunks.concat(), format!("goal{}", "x".repeat(70_000)));
+    }
+
+    #[test]
+    fn brief_chunk_streams_rebuild_large_goal_and_items() {
+        let (_dir, mut store) = store();
+        let goal = format!("{}\r\n{}", "g".repeat(65_535), "é".repeat(40_000));
+        let constraint = format!("{}\\\"{}", "c".repeat(35_000), "d".repeat(35_000));
+        store
+            .set_brief(
+                scope(),
+                &goal,
+                std::slice::from_ref(&constraint),
+                &["cargo test".to_owned()],
+            )
+            .unwrap();
+        let (metadata_calls, events) = store
+            .fold_brief_chunk_streams(
+                scope(),
+                (0usize, Vec::new()),
+                |(metadata_calls, events), _updated_at| (metadata_calls + 1, events),
+                |(metadata_calls, mut events), kind, index| {
+                    events.push(format!("item:{kind}:{index}"));
+                    (metadata_calls, events)
+                },
+                |(metadata_calls, mut events), chunk| {
+                    events.push(format!("chunk:{}", chunk.len()));
+                    (metadata_calls, events)
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(metadata_calls, 1);
+        assert!(events.iter().any(|event| event == "chunk:65536"));
+        assert!(events.iter().any(|event| event == "item:constraint:0"));
+        assert!(events.iter().any(|event| event == "item:verification:0"));
+
+        let brief = store.brief(scope()).unwrap().unwrap();
+        assert_eq!(brief.goal.as_ref(), goal);
+        assert_eq!(brief.constraints[0].as_ref(), constraint);
+    }
+
+    #[test]
+    fn brief_chunks_are_removed_by_legacy_writes() {
+        let (_dir, mut store) = store();
+        store
+            .set_brief(scope(), &"g".repeat(70_000), &["c".repeat(70_000)], &[])
+            .unwrap();
+        store
+            .connection
+            .execute(
+                "UPDATE briefs SET goal = 'fresh goal' WHERE scope = ?1",
+                params![scope().storage_key()],
+            )
+            .unwrap();
+        store
+            .connection
+            .execute(
+                "UPDATE brief_items SET value = 'fresh constraint'
+                 WHERE scope = ?1 AND kind = 'constraint' AND item_index = 0",
+                params![scope().storage_key()],
+            )
+            .unwrap();
+        let mut chunks = Vec::new();
+        store
+            .fold_brief_chunk_streams(
+                scope(),
+                (),
+                |_, _| {},
+                |_, _, _| {},
+                |_, chunk| chunks.push(chunk.to_owned()),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(chunks, ["fresh goal", "fresh constraint"]);
     }
 
     #[test]

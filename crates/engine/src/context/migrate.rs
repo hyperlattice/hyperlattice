@@ -33,7 +33,7 @@ pub(super) fn table_has_column(connection: &Connection, table: &str, column: &st
 pub(super) fn migrate_context_schema(connection: &mut Connection) -> Result<()> {
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version: i64 = transaction.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    if version >= 15 {
+    if version >= 16 {
         transaction.commit()?;
         return Ok(());
     }
@@ -70,7 +70,8 @@ pub(super) fn migrate_context_schema(connection: &mut Connection) -> Result<()> 
     migrate_step_d76a0e64(&transaction, version)?;
     migrate_step_4a6c8bbb(&transaction, version)?;
     migrate_step_3a68e023(&transaction, version)?;
-    transaction.pragma_update(None, "user_version", 15)?;
+    migrate_step_c096862b(&transaction, version)?;
+    transaction.pragma_update(None, "user_version", 16)?;
     transaction.commit()?;
     Ok(())
 }
@@ -545,6 +546,43 @@ fn migrate_step_3a68e023(transaction: &Transaction<'_>, version: i64) -> Result<
             let summary = row.get::<_, String>(3)?;
             if summary.len() > ENTRY_VALUE_CHUNK_LEN {
                 insert_handoff_summary_chunks(transaction, &scope, &worker, revision, &summary)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(unused_variables)]
+fn migrate_step_c096862b(transaction: &Transaction<'_>, version: i64) -> Result<()> {
+    if version < 16 && table_exists(transaction, "briefs")? {
+        transaction.execute("DELETE FROM brief_goal_chunks", [])?;
+        transaction.execute("DELETE FROM brief_item_chunks", [])?;
+        {
+            let mut statement =
+                transaction.prepare("SELECT scope, goal FROM briefs ORDER BY scope")?;
+            let mut rows = statement.query([])?;
+            while let Some(row) = rows.next()? {
+                let scope = row.get::<_, String>(0)?;
+                let goal = row.get::<_, String>(1)?;
+                if goal.len() > ENTRY_VALUE_CHUNK_LEN {
+                    insert_brief_goal_chunks(transaction, &scope, &goal)?;
+                }
+            }
+        }
+        if table_exists(transaction, "brief_items")? {
+            let mut statement = transaction.prepare(
+                "SELECT scope, kind, item_index, value FROM brief_items
+                 ORDER BY scope, kind, item_index",
+            )?;
+            let mut rows = statement.query([])?;
+            while let Some(row) = rows.next()? {
+                let scope = row.get::<_, String>(0)?;
+                let kind = row.get::<_, String>(1)?;
+                let item_index = row.get::<_, i64>(2)?;
+                let value = row.get::<_, String>(3)?;
+                if value.len() > ENTRY_VALUE_CHUNK_LEN {
+                    insert_brief_item_chunks(transaction, &scope, &kind, item_index, &value)?;
+                }
             }
         }
     }

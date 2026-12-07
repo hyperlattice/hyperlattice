@@ -59,6 +59,8 @@ fn main() {
         "full-handoff-preamble" => full_handoff_preamble(&root),
         "sqlite-brief-preamble" => sqlite_brief_preamble(&root),
         "full-brief-preamble" => full_brief_preamble(&root),
+        "collect-brief-scan" => collect_brief_scan(&root),
+        "chunked-brief-scan" => chunked_brief_scan(&root),
         "merge-brief-full" => merge_brief_full(&root),
         "merge-brief-compact" => merge_brief_compact(&root),
         "preview-handoff-list" => preview_handoff_list(&root),
@@ -100,7 +102,7 @@ fn main() {
         "naive-list" => naive_list(&root),
         _ => {
             eprintln!(
-                "usage: context_bench seed|seed-handoffs|seed-ownership|seed-brief|seed-edit-overlaps|seed-selective-overlaps|sqlite-write|sqlite-write-batch|sqlite-lookup|borrowed-entry-lookup|chunked-entry-lookup|naive-lookup|sqlite-preamble|naive-preamble|sqlite-handoff-preamble|full-handoff-preamble|preview-handoff-list|sqlite-brief-preamble|full-brief-preamble|merge-brief-full|merge-brief-compact|sqlite-ownership-preamble|collect-ownership-preamble|indexed-edit-overlaps|indexed-selective-edit-overlaps|batch-edit-overlaps|json-selective-edit-overlaps|collect-edit-overlaps|collect-large-edit-overlaps|stream-large-edit-overlaps|unrooted-absolute-edit-overlaps|rooted-absolute-edit-overlaps|indexed-ownership-overlaps|collect-ownership-overlaps|collect-large-ownership-overlaps|stream-large-ownership-overlaps|collect-claim-overlaps|stream-claim-overlaps|collect-handoff-overlaps|stream-handoff-overlaps|stream-ownership-scan|stream-ownership-parts|collect-ownership-scan|stream-handoff-scan|chunked-handoff-scan|collect-handoff-scan|preview-entry-list|collect-entry-list|borrowed-entry-list|chunked-entry-list|sqlite-scan|naive-scan|sqlite-list|naive-list [dir]"
+                "usage: context_bench seed|seed-handoffs|seed-ownership|seed-brief|seed-edit-overlaps|seed-selective-overlaps|sqlite-write|sqlite-write-batch|sqlite-lookup|borrowed-entry-lookup|chunked-entry-lookup|naive-lookup|sqlite-preamble|naive-preamble|sqlite-handoff-preamble|full-handoff-preamble|preview-handoff-list|sqlite-brief-preamble|full-brief-preamble|collect-brief-scan|chunked-brief-scan|merge-brief-full|merge-brief-compact|sqlite-ownership-preamble|collect-ownership-preamble|indexed-edit-overlaps|indexed-selective-edit-overlaps|batch-edit-overlaps|json-selective-edit-overlaps|collect-edit-overlaps|collect-large-edit-overlaps|stream-large-edit-overlaps|unrooted-absolute-edit-overlaps|rooted-absolute-edit-overlaps|indexed-ownership-overlaps|collect-ownership-overlaps|collect-large-ownership-overlaps|stream-large-ownership-overlaps|collect-claim-overlaps|stream-claim-overlaps|collect-handoff-overlaps|stream-handoff-overlaps|stream-ownership-scan|stream-ownership-parts|collect-ownership-scan|stream-handoff-scan|chunked-handoff-scan|collect-handoff-scan|preview-entry-list|collect-entry-list|borrowed-entry-list|chunked-entry-list|sqlite-scan|naive-scan|sqlite-list|naive-list [dir]"
             );
             std::process::exit(2);
         }
@@ -372,6 +374,22 @@ fn seed_ownership(root: &Path, workers: usize, glob_len: usize) -> Result<String
 fn seed_brief(root: &Path, brief_len: usize) -> Result<String, String> {
     let started = Instant::now();
     fs::create_dir_all(root.join("sqlite")).map_err(|error| error.to_string())?;
+    if brief_len > 65_536 {
+        let mut store =
+            ContextStore::open(&root.join("sqlite")).map_err(|error| error.to_string())?;
+        store
+            .set_brief(
+                scope(),
+                "bench goal",
+                &["x".repeat(brief_len)],
+                &["cargo test".to_owned()],
+            )
+            .map_err(|error| error.to_string())?;
+        return Ok(format!(
+            "seeded brief_len={brief_len} elapsed_ms={:.3}",
+            started.elapsed().as_secs_f64() * 1000.0
+        ));
+    }
     let store = ContextStore::open(&root.join("sqlite")).map_err(|error| error.to_string())?;
     drop(store);
     let connection =
@@ -436,6 +454,51 @@ fn seed_brief(root: &Path, brief_len: usize) -> Result<String, String> {
     Ok(format!(
         "seeded brief_len={brief_len} elapsed_ms={:.3}",
         started.elapsed().as_secs_f64() * 1000.0
+    ))
+}
+
+fn collect_brief_scan(root: &Path) -> Result<String, String> {
+    let store = ContextStore::open(&root.join("sqlite")).map_err(|error| error.to_string())?;
+    let started = Instant::now();
+    let brief = store
+        .brief(scope())
+        .map_err(|error| error.to_string())?
+        .ok_or("missing bench brief")?;
+    let bytes = brief.goal.len()
+        + brief
+            .constraints
+            .iter()
+            .map(|value| value.len())
+            .sum::<usize>()
+        + brief
+            .verification_commands
+            .iter()
+            .map(|value| value.len())
+            .sum::<usize>();
+    let elapsed = started.elapsed();
+    Ok(format!(
+        "collect_brief_scan bytes={bytes} elapsed_ms={:.3}",
+        elapsed.as_secs_f64() * 1000.0
+    ))
+}
+
+fn chunked_brief_scan(root: &Path) -> Result<String, String> {
+    let store = ContextStore::open(&root.join("sqlite")).map_err(|error| error.to_string())?;
+    let started = Instant::now();
+    let bytes = store
+        .fold_brief_chunk_streams(
+            scope(),
+            0usize,
+            |bytes, _updated_at| bytes,
+            |bytes, _kind, _index| bytes,
+            |bytes, chunk| bytes + chunk.len(),
+        )
+        .map_err(|error| error.to_string())?
+        .ok_or("missing bench brief")?;
+    let elapsed = started.elapsed();
+    Ok(format!(
+        "chunked_brief_scan bytes={bytes} elapsed_ms={:.3}",
+        elapsed.as_secs_f64() * 1000.0
     ))
 }
 
