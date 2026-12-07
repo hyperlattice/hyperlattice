@@ -101,6 +101,23 @@ mod write;
 use migrate::{table_exists, table_has_column};
 
 
+struct ConsistentRead<'conn> {
+    connection: &'conn Connection,
+}
+
+impl<'conn> ConsistentRead<'conn> {
+    fn begin(connection: &'conn Connection) -> Result<Self> {
+        connection.execute_batch("BEGIN DEFERRED")?;
+        Ok(Self { connection })
+    }
+}
+
+impl Drop for ConsistentRead<'_> {
+    fn drop(&mut self) {
+        let _ = self.connection.execute_batch("ROLLBACK");
+    }
+}
+
 
 
 

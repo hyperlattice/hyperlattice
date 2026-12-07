@@ -326,6 +326,7 @@ impl ContextStore {
             return self.updates_since_kind(scope, ContextUpdateKind::Entry, after_sequence, limit);
         }
         validate_key(prefix)?;
+        let _snapshot = ConsistentRead::begin(&self.connection)?;
         let keys = self.entry_keys_in_prefix(scope, prefix)?;
         let mut selected = Vec::new();
         for key in keys {
