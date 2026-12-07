@@ -34,6 +34,7 @@ fn main() {
         "seed" => seed(&root, entries, value_len),
         "seed-handoffs" => seed_handoffs(&root, handoffs, handoff_len),
         "seed-ownership" => seed_ownership(&root, ownership, ownership_len),
+        "seed-edit-overlaps" => seed_edit_overlaps(&root, ownership, ownership_len),
         "sqlite-write" => sqlite_write(&root, entries, value_len),
         "sqlite-write-batch" => sqlite_write_batch(&root, entries, value_len),
         "sqlite-lookup" => sqlite_lookup(&root, entries, lookups),
@@ -49,6 +50,8 @@ fn main() {
         "collect-ownership-preamble" => collect_ownership_preamble(&root),
         "indexed-edit-overlaps" => indexed_edit_overlaps(&root),
         "collect-edit-overlaps" => collect_edit_overlaps(&root),
+        "collect-large-edit-overlaps" => collect_large_edit_overlaps(&root, ownership_len),
+        "stream-large-edit-overlaps" => stream_large_edit_overlaps(&root, ownership_len),
         "indexed-ownership-overlaps" => indexed_ownership_overlaps(&root),
         "collect-ownership-overlaps" => collect_ownership_overlaps(&root),
         "stream-ownership-scan" => stream_ownership_scan(&root),
@@ -59,7 +62,7 @@ fn main() {
         "naive-list" => naive_list(&root),
         _ => {
             eprintln!(
-                "usage: context_bench seed|seed-handoffs|seed-ownership|sqlite-write|sqlite-write-batch|sqlite-lookup|naive-lookup|sqlite-preamble|naive-preamble|sqlite-handoff-preamble|full-handoff-preamble|preview-handoff-list|sqlite-ownership-preamble|collect-ownership-preamble|indexed-edit-overlaps|collect-edit-overlaps|indexed-ownership-overlaps|collect-ownership-overlaps|stream-ownership-scan|collect-ownership-scan|stream-handoff-scan|collect-handoff-scan|sqlite-scan|naive-scan|sqlite-list|naive-list [dir]"
+                "usage: context_bench seed|seed-handoffs|seed-ownership|sqlite-write|sqlite-write-batch|sqlite-lookup|naive-lookup|sqlite-preamble|naive-preamble|sqlite-handoff-preamble|full-handoff-preamble|preview-handoff-list|sqlite-ownership-preamble|collect-ownership-preamble|indexed-edit-overlaps|collect-edit-overlaps|seed-edit-overlaps|collect-large-edit-overlaps|stream-large-edit-overlaps|indexed-ownership-overlaps|collect-ownership-overlaps|stream-ownership-scan|collect-ownership-scan|stream-handoff-scan|collect-handoff-scan|sqlite-scan|naive-scan|sqlite-list|naive-list [dir]"
             );
             std::process::exit(2);
         }
@@ -276,6 +279,66 @@ fn seed_ownership(root: &Path, workers: usize, glob_len: usize) -> Result<String
     transaction.commit().map_err(|error| error.to_string())?;
     Ok(format!(
         "seeded ownership={workers} glob_len={glob_len} elapsed_ms={:.3}",
+        started.elapsed().as_secs_f64() * 1000.0
+    ))
+}
+
+fn edit_overlap_file(glob_len: usize) -> String {
+    format!("src/{}/lib.rs", "x".repeat(glob_len))
+}
+
+fn seed_edit_overlaps(root: &Path, workers: usize, glob_len: usize) -> Result<String, String> {
+    let started = Instant::now();
+    fs::create_dir_all(root.join("sqlite")).map_err(|error| error.to_string())?;
+    let store = ContextStore::open(&root.join("sqlite")).map_err(|error| error.to_string())?;
+    drop(store);
+    let connection =
+        rusqlite::Connection::open(sqlite_db(root)).map_err(|error| error.to_string())?;
+    let transaction = connection
+        .unchecked_transaction()
+        .map_err(|error| error.to_string())?;
+    let changed = edit_overlap_file(glob_len);
+    let globs_json = format!("[\"{changed}\"]");
+    let globs_preview = changed.chars().take(160).collect::<String>();
+    let literal_prefix = changed.chars().take(256).collect::<String>();
+    {
+        let mut insert = transaction
+            .prepare(
+                "INSERT INTO ownership(
+                    scope, worker, worker_label, worktree_path, branch, owned_globs_json,
+                    owned_globs_preview, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?6, ?7)",
+            )
+            .map_err(|error| error.to_string())?;
+        let mut insert_index = transaction
+            .prepare(
+                "INSERT INTO ownership_glob_index(
+                    scope, root_component, worker, glob_index, literal_prefix
+                 ) VALUES (?1, 'src', ?2, 0, ?3)",
+            )
+            .map_err(|error| error.to_string())?;
+        let scope = scope().storage_key();
+        for index in 0..workers {
+            let worker = format!("00000000-0000-0000-0000-{index:012x}");
+            insert
+                .execute(params![
+                    scope,
+                    worker,
+                    format!("worker-{index:08}"),
+                    format!("/tmp/worktree-{index:08}"),
+                    globs_json,
+                    globs_preview,
+                    index as i64
+                ])
+                .map_err(|error| error.to_string())?;
+            insert_index
+                .execute(params![scope, worker, literal_prefix])
+                .map_err(|error| error.to_string())?;
+        }
+    }
+    transaction.commit().map_err(|error| error.to_string())?;
+    Ok(format!(
+        "seeded edit_overlaps={workers} glob_len={glob_len} elapsed_ms={:.3}",
         started.elapsed().as_secs_f64() * 1000.0
     ))
 }
@@ -610,6 +673,50 @@ fn collect_edit_overlaps(root: &Path) -> Result<String, String> {
         "collect_edit_overlaps checks=10 matches={matches} total_ms={:.3} per_check_us={:.3}",
         elapsed.as_secs_f64() * 1000.0,
         elapsed.as_secs_f64() * 1_000_000.0 / 10.0
+    ))
+}
+
+fn collect_large_edit_overlaps(root: &Path, glob_len: usize) -> Result<String, String> {
+    let store = ContextStore::open(&root.join("sqlite")).map_err(|error| error.to_string())?;
+    let files = vec![PathBuf::from(edit_overlap_file(glob_len))];
+    let started = Instant::now();
+    let overlaps = store
+        .ownership_edit_overlaps(scope(), &files, None)
+        .map_err(|error| error.to_string())?;
+    let rows = overlaps.len();
+    let bytes = overlaps
+        .iter()
+        .map(|overlap| overlap.owned_glob.len() + overlap.changed_file.len())
+        .sum::<usize>();
+    let elapsed = started.elapsed();
+    Ok(format!(
+        "collect_large_edit_overlaps rows={rows} bytes={bytes} elapsed_ms={:.3}",
+        elapsed.as_secs_f64() * 1000.0
+    ))
+}
+
+fn stream_large_edit_overlaps(root: &Path, glob_len: usize) -> Result<String, String> {
+    let store = ContextStore::open(&root.join("sqlite")).map_err(|error| error.to_string())?;
+    let files = vec![PathBuf::from(edit_overlap_file(glob_len))];
+    let started = Instant::now();
+    let (rows, bytes) = store
+        .fold_ownership_edit_overlaps(
+            scope(),
+            &files,
+            None,
+            (0usize, 0usize),
+            |(rows, bytes), overlap| {
+                (
+                    rows + 1,
+                    bytes + overlap.owned_glob.len() + overlap.changed_file.len(),
+                )
+            },
+        )
+        .map_err(|error| error.to_string())?;
+    let elapsed = started.elapsed();
+    Ok(format!(
+        "stream_large_edit_overlaps rows={rows} bytes={bytes} elapsed_ms={:.3}",
+        elapsed.as_secs_f64() * 1000.0
     ))
 }
 
