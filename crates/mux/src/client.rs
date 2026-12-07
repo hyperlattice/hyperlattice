@@ -261,7 +261,20 @@ async fn discover_ssh_token(endpoint: &str) -> Result<String> {
 fn ssh_control_args() -> Vec<String> {
     let root = std::env::var_os("XDG_RUNTIME_DIR")
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::PathBuf::from("/tmp"));
+        .or_else(|| {
+            let home = std::env::var_os("HOME")?;
+            let dir = std::path::PathBuf::from(home).join(".cache/hyperlattice/ssh");
+            std::fs::create_dir_all(&dir).ok()?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).ok()?;
+            }
+            Some(dir)
+        });
+    let Some(root) = root else {
+        return Vec::new();
+    };
     let user: String = std::env::var("USER")
         .unwrap_or_else(|_| "user".into())
         .chars()
