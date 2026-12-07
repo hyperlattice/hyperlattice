@@ -132,6 +132,7 @@ pub enum ContextCommand {
         json: bool,
         #[arg(
             long,
+            requires = "json",
             help = "Stream complete entry values instead of bounded previews"
         )]
         full: bool,

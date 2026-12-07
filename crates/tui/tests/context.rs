@@ -308,6 +308,9 @@ fn entry_json_list_defaults_to_previews_and_full_streams_values() {
     assert_eq!(rows[0]["value_preview"], "x".repeat(160));
     assert!(rows[0].get("value").is_none());
 
+    let human_full = context(dir.path(), "reader", &["list", "--run", RUN, "--full"]);
+    assert_eq!(human_full.status.code(), Some(2));
+
     let output = context(
         dir.path(),
         "reader",
