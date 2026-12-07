@@ -70,7 +70,7 @@ impl MuxClient {
                 let token = token.ok_or(error)?;
                 let transport = open_transport(endpoint).await?;
                 let client = Self::connect_transport(transport, &token).await?;
-                save_ssh_connection_cache(endpoint, &token, cached_ssh_forward_port(endpoint));
+                save_ssh_connection_cache(endpoint, &token, cached_ssh_forward_socket(endpoint));
                 Ok(client)
             }
         }
@@ -287,20 +287,28 @@ async fn connect_ssh_once(endpoint: &str) -> Result<MuxClient> {
     let transport = open_transport(endpoint);
     let (token, transport) = tokio::try_join!(discovery, transport)?;
     let client = MuxClient::connect_transport(transport, &token).await?;
-    save_ssh_connection_cache(endpoint, &token, cached_ssh_forward_port(endpoint));
+    save_ssh_connection_cache(endpoint, &token, cached_ssh_forward_socket(endpoint));
     Ok(client)
 }
 
 async fn connect_ssh_cached(endpoint: &str, cached: &SshConnectionCache) -> Result<MuxClient> {
-    let Some(port) = ensure_ssh_forward(endpoint, cached.forward_port).await else {
+    let Some(socket) = ensure_ssh_forward(endpoint, cached.forward_socket.as_deref()).await else {
         bail!("could not establish the cached SSH mux forwarding");
     };
+    connect_ssh_forwarded(endpoint, cached, &socket).await
+}
+
+#[cfg(unix)]
+async fn connect_ssh_forwarded(
+    endpoint: &str,
+    cached: &SshConnectionCache,
+    socket: &Path,
+) -> Result<MuxClient> {
     let stream = tokio::time::timeout(
         std::time::Duration::from_millis(500),
-        tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)),
+        tokio::net::UnixStream::connect(socket),
     )
     .await??;
-    stream.set_nodelay(true)?;
     let (reader, writer) = tokio::io::split(stream);
     let transport = Transport {
         reader: Box::new(reader),
@@ -312,14 +320,25 @@ async fn connect_ssh_cached(endpoint: &str, cached: &SshConnectionCache) -> Resu
         MuxClient::connect_transport(transport, &cached.token),
     )
     .await??;
-    save_ssh_connection_cache(endpoint, &cached.token, Some(port));
+    save_ssh_connection_cache(endpoint, &cached.token, Some(socket.to_path_buf()));
     Ok(client)
+}
+
+#[cfg(not(unix))]
+async fn connect_ssh_forwarded(
+    _endpoint: &str,
+    _cached: &SshConnectionCache,
+    _socket: &Path,
+) -> Result<MuxClient> {
+    bail!("cached SSH mux forwarding requires Unix sockets")
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct SshConnectionCache {
     token: String,
-    forward_port: Option<u16>,
+    forward_socket: Option<PathBuf>,
+    #[serde(default)]
+    updated_at: i64,
 }
 
 fn ssh_state_root() -> Option<PathBuf> {
@@ -345,7 +364,9 @@ fn ssh_connection_cache_file() -> Option<PathBuf> {
 fn load_ssh_connection_cache(endpoint: &str) -> Option<SshConnectionCache> {
     let bytes = std::fs::read(ssh_connection_cache_file()?).ok()?;
     let cache: BTreeMap<String, SshConnectionCache> = serde_json::from_slice(&bytes).ok()?;
-    cache.get(endpoint).cloned()
+    let cached = cache.get(endpoint)?;
+    let age = chrono::Utc::now().timestamp() - cached.updated_at;
+    (0..=65).contains(&age).then(|| cached.clone())
 }
 
 fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -365,11 +386,11 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
-fn cached_ssh_forward_port(endpoint: &str) -> Option<u16> {
-    load_ssh_connection_cache(endpoint).and_then(|cache| cache.forward_port)
+fn cached_ssh_forward_socket(endpoint: &str) -> Option<PathBuf> {
+    load_ssh_connection_cache(endpoint).and_then(|cache| cache.forward_socket)
 }
 
-fn save_ssh_connection_cache(endpoint: &str, token: &str, forward_port: Option<u16>) {
+fn save_ssh_connection_cache(endpoint: &str, token: &str, forward_socket: Option<PathBuf>) {
     let Some(path) = ssh_connection_cache_file() else {
         return;
     };
@@ -381,7 +402,8 @@ fn save_ssh_connection_cache(endpoint: &str, token: &str, forward_port: Option<u
         endpoint.to_owned(),
         SshConnectionCache {
             token: token.to_owned(),
-            forward_port,
+            forward_socket,
+            updated_at: chrono::Utc::now().timestamp(),
         },
     );
     let Ok(bytes) = serde_json::to_vec(&cache) else {
@@ -508,28 +530,34 @@ fn ssh_control_args() -> Vec<String> {
     ]
 }
 
-fn ssh_forward_base_port(endpoint: &str) -> u16 {
+fn ssh_forward_socket(endpoint: &str) -> Option<PathBuf> {
     use std::hash::{Hash as _, Hasher as _};
 
     let mut hash = std::collections::hash_map::DefaultHasher::new();
     endpoint.hash(&mut hash);
-    20_000 + (hash.finish() % 40_000) as u16
+    Some(ssh_state_root()?.join(format!("forward-{:016x}", hash.finish())))
 }
 
-async fn ssh_forward_ready(port: u16) -> bool {
+#[cfg(unix)]
+async fn ssh_forward_ready(socket: &Path) -> bool {
     tokio::time::timeout(
         std::time::Duration::from_millis(100),
-        tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)),
+        tokio::net::UnixStream::connect(socket),
     )
     .await
     .is_ok_and(|result| result.is_ok())
+}
+
+#[cfg(not(unix))]
+async fn ssh_forward_ready(_socket: &Path) -> bool {
+    false
 }
 
 async fn request_ssh_forward(
     target: &str,
     ssh_port: Option<&str>,
     remote: &str,
-    local_port: u16,
+    socket: &Path,
 ) -> bool {
     let mut command = tokio::process::Command::new("ssh");
     command
@@ -540,7 +568,7 @@ async fn request_ssh_forward(
         .arg("-O")
         .arg("forward")
         .arg("-L")
-        .arg(format!("127.0.0.1:{local_port}:{remote}"));
+        .arg(format!("{}:{remote}", socket.display()));
     if let Some(ssh_port) = ssh_port {
         command.arg("-p").arg(ssh_port);
     }
@@ -577,35 +605,28 @@ async fn ensure_ssh_control_master(target: &str, ssh_port: Option<&str>) -> bool
     )
 }
 
-async fn ensure_ssh_forward(endpoint: &str, cached_port: Option<u16>) -> Option<u16> {
+async fn ensure_ssh_forward(endpoint: &str, cached_socket: Option<&Path>) -> Option<PathBuf> {
     let (target, ssh_port, remote) = parse_ssh_endpoint(endpoint).ok()?;
     let remote = canonicalize_loopback_remote(remote);
-    if let Some(port) = cached_port
-        && ssh_forward_ready(port).await
+    if let Some(socket) = cached_socket
+        && ssh_forward_ready(socket).await
     {
-        return Some(port);
+        return Some(socket.to_path_buf());
     }
     if !ensure_ssh_control_master(&target, ssh_port.as_deref()).await {
         return None;
     }
 
-    let base = ssh_forward_base_port(endpoint);
-    let mut candidates = Vec::new();
-    if let Some(port) = cached_port {
-        candidates.push(port);
+    let socket = ssh_forward_socket(endpoint)?;
+    let _ = std::fs::remove_file(&socket);
+    if !request_ssh_forward(&target, ssh_port.as_deref(), &remote, &socket).await {
+        return None;
     }
-    candidates.extend((0..8).map(|offset| base + offset));
-    candidates.dedup();
-    for port in candidates {
-        if !request_ssh_forward(&target, ssh_port.as_deref(), &remote, port).await {
-            continue;
+    for _ in 0..20 {
+        if ssh_forward_ready(&socket).await {
+            return Some(socket);
         }
-        for _ in 0..20 {
-            if ssh_forward_ready(port).await {
-                return Some(port);
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
     None
 }
@@ -682,9 +703,7 @@ pub async fn ensure_server(root: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        connection_info_token, parse_ssh_endpoint, ssh_forward_base_port, write_private_file,
-    };
+    use super::{connection_info_token, parse_ssh_endpoint, write_private_file};
 
     #[test]
     fn parses_ssh_mux_endpoints() {
@@ -716,18 +735,6 @@ mod tests {
             parse_ssh_endpoint("ssh://[2001:db8::10]").unwrap(),
             ("2001:db8::10".into(), None, "127.0.0.1:7411".into())
         );
-    }
-
-    #[test]
-    fn ssh_forward_ports_stay_in_the_unprivileged_loopback_range() {
-        for endpoint in [
-            "ssh://example.com",
-            "ssh://builder@example.com:2222/127.0.0.1:7411",
-            "ssh://builder@[2001:db8::10]/127.0.0.1:7411",
-        ] {
-            let port = ssh_forward_base_port(endpoint);
-            assert!((20_000..60_000).contains(&port));
-        }
     }
 
     #[cfg(unix)]
