@@ -1568,6 +1568,8 @@ async fn event_subscriptions_filter_event_kinds() {
     client
         .request(Request::SubscribeEvents {
             session: Some(session.clone()),
+            pane: None,
+            window: None,
             all: false,
             kinds: vec!["pane_exit*".into()],
         })
@@ -1729,6 +1731,8 @@ async fn event_subscription_rejects_unknown_sessions() {
         client
             .request(Request::SubscribeEvents {
                 session: Some("missing".into()),
+                pane: None,
+                window: None,
                 all: false,
                 kinds: Vec::new(),
             })
@@ -1756,6 +1760,8 @@ async fn pane_exit_events_include_window_and_status() {
     client
         .request(Request::SubscribeEvents {
             session: Some(session.clone()),
+            pane: None,
+            window: None,
             all: false,
             kinds: Vec::new(),
         })
@@ -1849,6 +1855,8 @@ async fn closing_last_pane_emits_window_closed() {
     client
         .request(Request::SubscribeEvents {
             session: Some(session.clone()),
+            pane: None,
+            window: None,
             all: false,
             kinds: Vec::new(),
         })
@@ -2203,6 +2211,8 @@ async fn pane_output_events_report_coalesced_output_invalidations() {
     client
         .request(Request::SubscribeEvents {
             session: Some(session.clone()),
+            pane: None,
+            window: None,
             all: false,
             kinds: vec!["pane_output".into()],
         })
@@ -2261,6 +2271,8 @@ async fn pane_output_events_keep_window_after_fast_exit() {
     client
         .request(Request::SubscribeEvents {
             session: Some(session.clone()),
+            pane: None,
+            window: None,
             all: false,
             kinds: vec!["pane_output".into()],
         })
@@ -2349,5 +2361,69 @@ async fn pane_output_automations_run_without_event_subscribers() {
             "pane_output automation did not run"
         );
         tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+#[tokio::test]
+async fn event_subscriptions_filter_pane_and_window_server_side() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("event-filters".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let mut events = client.events();
+    client
+        .request(Request::SubscribeEvents {
+            session: Some(session.clone()),
+            pane: Some("not-the-pane".into()),
+            window: None,
+            all: false,
+            kinds: vec!["pane_output".into()],
+        })
+        .await
+        .unwrap();
+    client
+        .input(&created.pane_ids[0], b"echo filtered-out\n")
+        .await
+        .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), events.recv())
+            .await
+            .is_err()
+    );
+
+    client
+        .request(Request::SubscribeEvents {
+            session: Some(session.clone()),
+            pane: Some(created.pane_ids[0].to_string()),
+            window: None,
+            all: false,
+            kinds: vec!["pane_output".into()],
+        })
+        .await
+        .unwrap();
+    client
+        .input(&created.pane_ids[0], b"echo filtered-in\n")
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match tokio::time::timeout(Duration::from_millis(100), events.recv()).await {
+            Ok(Ok(event))
+                if event.kind == "pane_output"
+                    && event.pane.as_ref() == Some(&created.pane_ids[0]) =>
+            {
+                break;
+            }
+            _ => assert!(Instant::now() < deadline, "missing filtered pane_output"),
+        }
     }
 }

@@ -996,6 +996,7 @@ impl ServerState {
                 "pane_scrollback".into(),
                 "conditional_capture".into(),
                 "pane_output_events".into(),
+                "filtered_events".into(),
             ],
             pid: std::process::id(),
             endpoint: self.endpoint.clone(),
@@ -1356,10 +1357,12 @@ async fn handle_request(
             .map(Response::Renamed),
         Request::SubscribeEvents {
             session,
+            pane,
+            window,
             all,
             kinds,
         } => {
-            subscribe_events(state, session, all, kinds, outgoing)?;
+            subscribe_events(state, session, pane, window, all, kinds, outgoing)?;
             Ok(Response::EventsSubscribed)
         }
         Request::AutomationAdd {
@@ -3752,9 +3755,15 @@ impl Drop for OutputEventSubscriptionGuard {
     }
 }
 
+fn event_target_matches(id: Option<&str>, target: Option<&String>) -> bool {
+    target.is_none_or(|target| id.is_some_and(|id| id == target || id.ends_with(target.as_str())))
+}
+
 fn subscribe_events(
     state: Arc<ServerState>,
     session: Option<String>,
+    pane: Option<String>,
+    window: Option<String>,
     all: bool,
     kinds: Vec<String>,
     outgoing: mpsc::Sender<Frame>,
@@ -3762,6 +3771,8 @@ fn subscribe_events(
     let session_filter = session
         .map(|target| resolve_session(&state, Some(&target)))
         .transpose()?;
+    let pane_filter = pane;
+    let window_filter = window;
     let output_guard = event_kind_matches(&kinds, "pane_output").then(|| {
         state
             .output_event_subscribers
@@ -3789,6 +3800,14 @@ fn subscribe_events(
                     if session_filter
                         .as_ref()
                         .is_some_and(|session| event.session.as_ref() != Some(session))
+                        || !event_target_matches(
+                            event.pane.as_ref().map(|id| id.as_str()),
+                            pane_filter.as_ref(),
+                        )
+                        || !event_target_matches(
+                            event.window.as_ref().map(|id| id.as_str()),
+                            window_filter.as_ref(),
+                        )
                     {
                         continue;
                     }
