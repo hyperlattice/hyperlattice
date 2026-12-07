@@ -1,4 +1,7 @@
-use super::types::{DevinSession, DevinSessionStatus, DevinSessionStatusDetail, MessageSource};
+use super::types::{
+    CloudWorkerState, DevinSession, DevinSessionStatus, DevinSessionStatusDetail, MessageSource,
+    cloud_worker_state,
+};
 use serde::Deserialize;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -287,6 +290,26 @@ impl MessageTail {
         true
     }
 
+    /// Releases hidden reuse capacity once a worker reaches a terminal or idle synced
+    /// state. Retained output remains intact, but terminal workers no longer
+    /// carry the slack needed for efficient append reuse.
+    pub(crate) fn compact_inactive(&mut self) {
+        for message in &mut self.messages {
+            if message.event_id.capacity() > message.event_id.len() {
+                message.event_id.shrink_to(message.event_id.len());
+            }
+            if message.text.capacity() > message.text.len() {
+                message.text.shrink_to(message.text.len());
+            }
+        }
+        self.retired = Vec::new();
+        self.retired_capacity = 0;
+        self.messages.shrink_to_fit();
+        self.seen_hashes.shrink_to_fit();
+        self.seen_order.shrink_to_fit();
+        self.live_positions.shrink_to_fit();
+    }
+
     fn take_retired_slot(&mut self) -> TailMessage {
         let Some(slot) = self.retired.pop() else {
             return TailMessage::default();
@@ -464,6 +487,18 @@ impl CloudWorkerCache {
     pub fn finish_message_sync(&mut self) {
         if let Some(status) = self.status {
             self.messages_synced = Some(status);
+            let inactive = matches!(
+                cloud_worker_state(status.status, status.status_detail),
+                CloudWorkerState::WaitingForApproval
+                    | CloudWorkerState::WaitingForInput
+                    | CloudWorkerState::Done
+                    | CloudWorkerState::Failed
+                    | CloudWorkerState::Cancelled
+                    | CloudWorkerState::Suspended
+            );
+            if inactive {
+                self.tail.compact_inactive();
+            }
         }
     }
 
@@ -1286,6 +1321,31 @@ mod tests {
         caches.ensure("devin-one");
         assert_eq!(caches.len(), 1);
         assert!(caches.get("devin-one").is_some());
+    }
+
+    #[test]
+    fn inactive_message_sync_releases_hidden_reuse_capacity() {
+        let mut cache = CloudWorkerCache::new(MessageTail::with_message_limit(2, 4096, 1024));
+        for index in 0..3 {
+            cache.tail_mut().push(
+                &format!("event-{index}"),
+                MessageSource::Devin,
+                &"x".repeat(1024),
+                index as i64,
+            );
+        }
+        assert!(cache.tail.retired_capacity > 0);
+        let snapshot = WorkerStatusSnapshot {
+            updated_at: 10,
+            status: DevinSessionStatus::Running,
+            status_detail: Some(DevinSessionStatusDetail::Finished),
+        };
+        cache.begin_session_sync(snapshot);
+        cache.finish_message_sync();
+        assert_eq!(cache.tail.retired_capacity, 0);
+        assert!(cache.tail.messages().all(|message| {
+            message.event_id.capacity() < 256 && message.text.capacity() <= message.text.len()
+        }));
     }
 
     #[test]
