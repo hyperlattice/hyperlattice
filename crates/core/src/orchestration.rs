@@ -712,6 +712,7 @@ struct SharedContextSnapshotInner {
     entry_order: OnceLock<Box<[usize]>>,
     handoff_order: OnceLock<Box<[usize]>>,
     ownership_order: OnceLock<Box<[usize]>>,
+    serialized_json: OnceLock<SharedText>,
 }
 
 /// Cheaply cloneable immutable shared-context snapshot for fan-out to workers.
@@ -727,6 +728,7 @@ impl SharedContextSnapshot {
             entry_order: OnceLock::new(),
             handoff_order: OnceLock::new(),
             ownership_order: OnceLock::new(),
+            serialized_json: OnceLock::new(),
         }))
     }
 
@@ -752,6 +754,20 @@ impl SharedContextSnapshot {
                 left.worker.cmp(&right.worker)
             })
         })
+    }
+
+    /// Returns the canonical JSON encoding, serialized lazily once and shared by
+    /// every clone of this immutable snapshot.
+    pub fn serialized_json(&self) -> SharedText {
+        self.0
+            .serialized_json
+            .get_or_init(|| {
+                Arc::from(
+                    serde_json::to_string(&self.0.context)
+                        .expect("shared context should serialize as JSON"),
+                )
+            })
+            .clone()
     }
 
     pub fn entry(&self, key: &str) -> Option<&ContextEntry> {
@@ -1175,6 +1191,9 @@ mod tests {
         }
         .into_snapshot();
         let json = serde_json::to_string(&snapshot).unwrap();
+        let cached = snapshot.serialized_json();
+        assert_eq!(cached.as_ref(), json);
+        assert!(Arc::ptr_eq(&cached, &snapshot.clone().serialized_json()));
         let decoded: SharedContextSnapshot = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded, snapshot);
     }
