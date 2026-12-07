@@ -491,57 +491,8 @@ fn spawn_structured(
     if prompt.trim().is_empty() {
         bail!("prompt cannot be empty");
     }
-    let WorkerDriver::Structured {
-        provider,
-        account,
-        model,
-        effort,
-        ..
-    } = &worker.driver
-    else {
-        bail!("orchestrate send currently supports structured workers only");
-    };
     let executable = std::env::current_exe()?;
-    let mut args = vec!["--engine".into(), context.engine.into()];
-    if context.explicit_config {
-        args.push("--config-dir".into());
-        args.push(context.config.to_string_lossy().into_owned());
-    }
-    if context.explicit_data {
-        args.push("--data-dir".into());
-        args.push(context.data.to_string_lossy().into_owned());
-    }
-    args.extend(["exec".into(), prompt.into(), "--json".into()]);
-    if let Some(session) = worker.session_id() {
-        args.push("--session".into());
-        args.push(session.to_string());
-    } else {
-        if worker.worktree {
-            args.push("--worktree".into());
-        }
-        if let Some(branch) = &worker.branch {
-            args.push("--branch".into());
-            args.push(branch.clone());
-        }
-    }
-    let account_selection = account
-        .as_ref()
-        .map(|account| account.to_string())
-        .or_else(|| {
-            (*provider != WorkerProvider::Hyperlattice).then(|| provider.slug().to_owned())
-        });
-    if let Some(account) = account_selection {
-        args.push("--account".into());
-        args.push(account);
-    }
-    if let Some(model) = model {
-        args.push("--model".into());
-        args.push(model.to_string());
-    }
-    if let Some(effort) = effort {
-        args.push("--effort".into());
-        args.push(effort.to_string());
-    }
+    let run_id = store.run().id.to_string();
     let stdout = store
         .root()
         .join("outputs")
@@ -550,10 +501,74 @@ fn spawn_structured(
         .root()
         .join("outputs")
         .join(format!("{}.stderr.log", worker.id));
-    let mut env = BTreeMap::new();
-    env.insert("HYPERLATTICE_RUN_ID".into(), store.run().id.to_string());
-    env.insert("HYPERLATTICE_WORKER_ID".into(), worker.id.to_string());
-    Ok(store.start_worker_turn(label, executable, args, &env, stdout, stderr)?)
+    Ok(store.start_worker_turn(label, move |worker| {
+        let WorkerDriver::Structured {
+            provider,
+            account,
+            model,
+            effort,
+            ..
+        } = &worker.driver
+        else {
+            return Err(invalid_launch(
+                "orchestrate send currently supports structured workers only",
+            ));
+        };
+        let mut args = vec!["--engine".into(), context.engine.into()];
+        if context.explicit_config {
+            args.push("--config-dir".into());
+            args.push(context.config.to_string_lossy().into_owned());
+        }
+        if context.explicit_data {
+            args.push("--data-dir".into());
+            args.push(context.data.to_string_lossy().into_owned());
+        }
+        args.extend(["exec".into(), prompt.into(), "--json".into()]);
+        if let Some(session) = worker.session_id() {
+            args.push("--session".into());
+            args.push(session.to_string());
+        } else {
+            if worker.worktree {
+                args.push("--worktree".into());
+            }
+            if let Some(branch) = &worker.branch {
+                args.push("--branch".into());
+                args.push(branch.clone());
+            }
+        }
+        let account_selection = account
+            .as_ref()
+            .map(|account| account.to_string())
+            .or_else(|| {
+                (*provider != WorkerProvider::Hyperlattice).then(|| provider.slug().to_owned())
+            });
+        if let Some(account) = account_selection {
+            args.push("--account".into());
+            args.push(account);
+        }
+        if let Some(model) = model {
+            args.push("--model".into());
+            args.push(model.to_string());
+        }
+        if let Some(effort) = effort {
+            args.push("--effort".into());
+            args.push(effort.to_string());
+        }
+        let mut env = BTreeMap::new();
+        env.insert("HYPERLATTICE_RUN_ID".into(), run_id.clone());
+        env.insert("HYPERLATTICE_WORKER_ID".into(), worker.id.to_string());
+        Ok(orchestrator::ProcessLaunch {
+            program: executable.clone(),
+            args,
+            env,
+            stdout: stdout.clone(),
+            stderr: stderr.clone(),
+        })
+    })?)
+}
+
+fn invalid_launch(message: &str) -> orchestrator::OrchestratorError {
+    orchestrator::OrchestratorError::Invalid(message.into())
 }
 
 fn print_worker_output(worker: &WorkerRecord, tail: usize, json: bool) -> Result<()> {

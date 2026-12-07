@@ -3135,6 +3135,9 @@ fn devin_swap_owner_alive(path: &Path) -> bool {
 }
 
 fn create_devin_swap_owner(path: &Path) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
     let _ = std::fs::remove_file(path);
     let mut file = std::fs::OpenOptions::new()
         .write(true)
@@ -3542,7 +3545,11 @@ mod tests {
     #[test]
     fn devin_swap_owner_marks_only_live_sign_ins() {
         let dir = tempfile::tempdir().unwrap();
-        let owner = dir.path().join(DEVIN_SWAP_OWNER);
+        let owner = dir
+            .path()
+            .join("missing")
+            .join("devin")
+            .join(DEVIN_SWAP_OWNER);
         create_devin_swap_owner(&owner).unwrap();
         assert!(devin_swap_owner_alive(&owner));
         std::fs::write(&owner, "not-a-pid").unwrap();

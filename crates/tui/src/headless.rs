@@ -5,7 +5,7 @@ use hl_core::{
     NoticeLevel, PermissionKind, ProjectId, SessionId, SessionSetting, SessionStatus, StopReason,
     TokenUsage, UsageState,
 };
-use hl_engine::{EngineHandle, history};
+use hl_engine::{EngineHandle, history, orchestrator};
 use serde::Serialize;
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -154,7 +154,21 @@ struct Outcome {
     usage: Option<TokenUsage>,
 }
 
+async fn wait_for_launch_gate() -> Result<()> {
+    let Some(path) = std::env::var_os(orchestrator::LAUNCH_GATE_ENV).map(PathBuf::from) else {
+        return Ok(());
+    };
+    for _ in 0..3000 {
+        if !path.exists() {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    bail!("orchestrated worker launch was not released")
+}
+
 pub async fn run(engine: EngineHandle, options: ExecOptions) -> Result<i32> {
+    wait_for_launch_gate().await?;
     let json = options.json;
     let mut outcome = Outcome::default();
     let result = execute(engine, options, &mut outcome).await;
