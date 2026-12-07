@@ -99,6 +99,37 @@ impl MessageTail {
         }
 
         let text = clip_text(text, self.max_message_bytes);
+        if let Some(index) = self.messages.iter().position(|message| {
+            message.source == source
+                && message.text == text
+                && is_acp_event_id(&message.event_id) != is_acp_event_id(event_id)
+        }) {
+            if let Some(message) = self.messages.get_mut(index)
+                && is_acp_event_id(&message.event_id)
+            {
+                let old_hash = event_hash(&message.event_id);
+                self.bytes = self
+                    .bytes
+                    .saturating_sub(message.event_id.len())
+                    .saturating_add(event_id.len());
+                message.event_id.clear();
+                message.event_id.push_str(event_id);
+                message.created_at = created_at;
+                self.seen_hashes.remove(&old_hash);
+                self.seen_hashes.insert(hash);
+                if let Some(stored) = self
+                    .seen_order
+                    .iter_mut()
+                    .find(|stored| **stored == old_hash)
+                {
+                    *stored = hash;
+                } else {
+                    self.seen_order.push_back(hash);
+                }
+            }
+            self.duplicate_messages = self.duplicate_messages.saturating_add(1);
+            return false;
+        }
         self.bytes = self
             .bytes
             .saturating_add(event_id.len())
@@ -160,6 +191,10 @@ impl MessageTail {
     pub fn is_empty(&self) -> bool {
         self.messages.is_empty()
     }
+}
+
+fn is_acp_event_id(event_id: &str) -> bool {
+    event_id.starts_with("acp:")
 }
 
 fn event_hash(event_id: &str) -> u64 {
@@ -795,6 +830,25 @@ mod tests {
             .collect();
         assert_eq!(ids, ["e2", "e3"]);
         assert_eq!(tail.stats().duplicate_messages, 1);
+    }
+
+    #[test]
+    fn rest_messages_reconcile_streaming_aliases_without_duplicates() {
+        let mut tail = MessageTail::default();
+        assert!(tail.push("acp:devin-one:m1", MessageSource::Devin, "hello", 1));
+        assert!(!tail.push("rest-m1", MessageSource::Devin, "hello", 2));
+        let messages: Vec<_> = tail.messages().collect();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].event_id, "rest-m1");
+        assert_eq!(messages[0].created_at, 2);
+
+        let mut tail = MessageTail::default();
+        assert!(tail.push("rest-m1", MessageSource::Devin, "hello", 2));
+        assert!(!tail.push("acp:devin-one:m1", MessageSource::Devin, "hello", 1));
+        let messages: Vec<_> = tail.messages().collect();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].event_id, "rest-m1");
+        assert_eq!(messages[0].created_at, 2);
     }
 
     #[test]
