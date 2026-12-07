@@ -718,24 +718,21 @@ type PaneTargetIndex = hashbrown::HashMap<String, Vec<PaneId>>;
 struct Inner {
     sessions: HashMap<SessionId, Session>,
     panes: HashMap<PaneId, Arc<PaneHandle>>,
-    pane_suffix_index: PaneTargetIndex,
-    pane_prefix_index: PaneTargetIndex,
-    pane_label_index: PaneTargetIndex,
+    pane_target_index: PaneTargetIndex,
     tombstones: HashMap<String, Tombstone>,
     next_tombstone: u64,
 }
 
 impl Inner {
     fn insert_indexed(index: &mut PaneTargetIndex, key: String, pane: &PaneId) {
-        let entries = index.entry(key).or_default();
-        if !entries.contains(pane) {
-            entries.push(pane.clone());
-        }
+        index.entry(key).or_default().push(pane.clone());
     }
 
     fn remove_indexed(index: &mut PaneTargetIndex, key: &str, pane: &PaneId) {
         if let Some(entries) = index.get_mut(key) {
-            entries.retain(|entry| entry != pane);
+            if let Some(position) = entries.iter().position(|entry| entry == pane) {
+                entries.remove(position);
+            }
             if entries.is_empty() {
                 index.remove(key);
             }
@@ -752,28 +749,28 @@ impl Inner {
 
     fn index_pane(&mut self, pane: &PaneHandle) {
         Self::insert_indexed(
-            &mut self.pane_suffix_index,
+            &mut self.pane_target_index,
             pane.id.short().to_owned(),
             &pane.id,
         );
         Self::insert_indexed(
-            &mut self.pane_prefix_index,
+            &mut self.pane_target_index,
             Self::pane_prefix_key(&pane.id),
             &pane.id,
         );
         if let Some(label) = pane.label.read().unwrap().clone()
             && label.len() == 6
         {
-            Self::insert_indexed(&mut self.pane_label_index, label, &pane.id);
+            Self::insert_indexed(&mut self.pane_target_index, label, &pane.id);
         }
     }
 
     fn unindex_pane(&mut self, pane: &PaneHandle) {
-        Self::remove_indexed(&mut self.pane_suffix_index, pane.id.short(), &pane.id);
+        Self::remove_indexed(&mut self.pane_target_index, pane.id.short(), &pane.id);
         let prefix = Self::pane_prefix_key(&pane.id);
-        Self::remove_indexed(&mut self.pane_prefix_index, &prefix, &pane.id);
+        Self::remove_indexed(&mut self.pane_target_index, &prefix, &pane.id);
         if let Some(label) = pane.label.read().unwrap().clone() {
-            Self::remove_indexed(&mut self.pane_label_index, &label, &pane.id);
+            Self::remove_indexed(&mut self.pane_target_index, &label, &pane.id);
         }
     }
 
@@ -782,12 +779,12 @@ impl Inner {
             return;
         }
         if let Some(old) = old {
-            Self::remove_indexed(&mut self.pane_label_index, &old, &pane.id);
+            Self::remove_indexed(&mut self.pane_target_index, &old, &pane.id);
         }
         if let Some(new) = new
             && new.len() == 6
         {
-            Self::insert_indexed(&mut self.pane_label_index, new, &pane.id);
+            Self::insert_indexed(&mut self.pane_target_index, new, &pane.id);
         }
     }
 
@@ -874,9 +871,7 @@ impl ServerState {
             inner: RwLock::new(Inner {
                 sessions: HashMap::new(),
                 panes: HashMap::new(),
-                pane_suffix_index: PaneTargetIndex::default(),
-                pane_prefix_index: PaneTargetIndex::default(),
-                pane_label_index: PaneTargetIndex::default(),
+                pane_target_index: PaneTargetIndex::default(),
                 tombstones: HashMap::new(),
                 next_tombstone: 0,
             }),
@@ -1895,18 +1890,7 @@ fn indexed_pane_matches(inner: &Inner, target: &str) -> Option<Vec<Arc<PaneHandl
         return None;
     }
     let mut ids = Vec::new();
-    if target.is_ascii() {
-        for index in [&inner.pane_suffix_index, &inner.pane_prefix_index] {
-            if let Some(matches) = index.get(target) {
-                for id in matches {
-                    if !ids.contains(id) {
-                        ids.push(id.clone());
-                    }
-                }
-            }
-        }
-    }
-    if let Some(matches) = inner.pane_label_index.get(target) {
+    if let Some(matches) = inner.pane_target_index.get(target) {
         for id in matches {
             if !ids.contains(id) {
                 ids.push(id.clone());
@@ -4097,9 +4081,7 @@ mod tests {
         let mut inner = Inner {
             sessions: HashMap::new(),
             panes: HashMap::new(),
-            pane_suffix_index: PaneTargetIndex::default(),
-            pane_prefix_index: PaneTargetIndex::default(),
-            pane_label_index: PaneTargetIndex::default(),
+            pane_target_index: PaneTargetIndex::default(),
             tombstones: HashMap::new(),
             next_tombstone: 0,
         };

@@ -1000,15 +1000,36 @@ async fn indexed_pane_targets_resolve_and_follow_renames() {
         assert_eq!(inspected.id, pane);
     }
 
+    let suffix = pane.short().to_owned();
     client
         .request(Request::Rename {
-            target: "lblsix".into(),
+            target: pane.to_string(),
+            session: Some(session.clone()),
+            kind: Some("pane".into()),
+            label: Some(suffix.clone()),
+        })
+        .await
+        .unwrap();
+    client
+        .request(Request::Rename {
+            target: pane.to_string(),
             session: Some(session.clone()),
             kind: Some("pane".into()),
             label: Some("newlbl".into()),
         })
         .await
         .unwrap();
+    let Response::Pane(by_suffix) = client
+        .request(Request::InspectPane {
+            target: suffix,
+            session: Some(session.clone()),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert_eq!(by_suffix.id, pane);
     assert!(
         client
             .request(Request::InspectPane {
