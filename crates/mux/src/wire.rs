@@ -166,6 +166,8 @@ pub enum Request {
         format: CaptureFormat,
         trim: bool,
         unwrap: bool,
+        #[serde(default)]
+        since_revision: Option<u64>,
     },
     SwapPanes {
         first: String,
@@ -289,6 +291,10 @@ pub struct CaptureResult {
     pub pane: PaneId,
     pub bytes_base64: String,
     pub status: crate::model::PaneStatus,
+    #[serde(default)]
+    pub revision: u64,
+    #[serde(default)]
+    pub unchanged: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

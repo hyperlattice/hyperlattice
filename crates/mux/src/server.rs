@@ -668,6 +668,7 @@ impl PaneHandle {
             core.rows = rows;
             core.cols = cols;
             core.parser.screen_mut().set_size(rows, cols);
+            self.dirty.fetch_add(1, Ordering::Relaxed);
         }
         if let Some(master) = self.master.lock().unwrap().as_ref() {
             master
@@ -679,7 +680,6 @@ impl PaneHandle {
                 })
                 .map_err(|err| eyre!(err.to_string()))?;
         }
-        self.dirty.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
@@ -940,7 +940,7 @@ impl ServerState {
         let inner = self.inner.read().unwrap();
         ServerStatus {
             version: env!("CARGO_PKG_VERSION").into(),
-            capabilities: vec!["pane_scrollback".into()],
+            capabilities: vec!["pane_scrollback".into(), "conditional_capture".into()],
             pid: std::process::id(),
             endpoint: self.endpoint.clone(),
             sessions: inner.sessions.len(),
@@ -1197,7 +1197,20 @@ async fn handle_request(
             format,
             trim,
             unwrap,
-        } => capture(&state, pane, session, window, format, trim, unwrap).map(Response::Capture),
+            since_revision,
+        } => capture(
+            &state,
+            pane,
+            session,
+            window,
+            CaptureOptions {
+                format,
+                trim,
+                unwrap,
+                since_revision,
+            },
+        )
+        .map(Response::Capture),
         Request::SwapPanes { first, second } => {
             swap_panes(&state, &first, &second)?;
             Ok(Response::Done)
@@ -1526,32 +1539,34 @@ fn spawn_process(
                 Ok(0) | Err(_) => break,
                 Ok(count) => count,
             };
-            let (replies, title, resize, clipboard_copy) = {
+            let (replies, title, clipboard_copy) = {
                 let mut core = read_core.lock().unwrap();
                 core.parser.process(&bytes[..count]);
                 core.output_bytes += count as u64;
-                let callbacks = core.parser.callbacks_mut();
-                let replies = std::mem::take(&mut callbacks.replies);
-                let title = callbacks.title.take();
-                let resize = callbacks.resize.take();
-                let clipboard_copy = callbacks.copied.take();
-                if let Some(title_update) = &title {
-                    core.title = title_update
-                        .as_ref()
-                        .map(|title_bytes| String::from_utf8_lossy(title_bytes).into_owned());
+                let (replies, title, resize, clipboard_copy) = {
+                    let callbacks = core.parser.callbacks_mut();
+                    let replies = std::mem::take(&mut callbacks.replies);
+                    let title = callbacks.title.take();
+                    let resize = callbacks.resize.take();
+                    let clipboard_copy = callbacks.copied.take();
+                    if let Some(title_update) = &title {
+                        core.title = title_update
+                            .as_ref()
+                            .map(|title_bytes| String::from_utf8_lossy(title_bytes).into_owned());
+                    }
+                    (replies, title, resize, clipboard_copy)
+                };
+                if let Some((rows, cols)) = resize {
+                    core.rows = rows;
+                    core.cols = cols;
+                    core.parser.screen_mut().set_size(rows, cols);
                 }
-                (replies, title, resize, clipboard_copy)
+                dirty.fetch_add(1, Ordering::Relaxed);
+                (replies, title, clipboard_copy)
             };
             if !replies.is_empty() {
                 let _ = read_input.send(replies);
             }
-            if let Some((rows, cols)) = resize {
-                let mut core = read_core.lock().unwrap();
-                core.rows = rows;
-                core.cols = cols;
-                core.parser.screen_mut().set_size(rows, cols);
-            }
-            dirty.fetch_add(1, Ordering::Relaxed);
             if let Some(title) = title {
                 let session_id = handle_for_read.session_id();
                 let window = window_for_pane(&state_for_read, &session_id, &pane_for_read);
@@ -1590,8 +1605,8 @@ fn spawn_process(
             if matches!(core.status, PaneStatus::Running) {
                 core.status = PaneStatus::Exited(code);
             }
+            exit_dirty.fetch_add(1, Ordering::Relaxed);
         }
-        exit_dirty.fetch_add(1, Ordering::Relaxed);
         let exit_session = exit_handle.session_id();
         let window = window_for_pane(&exit_state, &exit_session, &exit_pane);
         exit_state.event_for(
@@ -2783,15 +2798,26 @@ fn resolve_pane_with_window(
     Ok(pane)
 }
 
+struct CaptureOptions {
+    format: CaptureFormat,
+    trim: bool,
+    unwrap: bool,
+    since_revision: Option<u64>,
+}
+
 fn capture(
     state: &Arc<ServerState>,
     pane: Option<String>,
     session: Option<String>,
     window: Option<String>,
-    format: CaptureFormat,
-    trim: bool,
-    unwrap: bool,
+    options: CaptureOptions,
 ) -> Result<wire::CaptureResult> {
+    let CaptureOptions {
+        format,
+        trim,
+        unwrap,
+        since_revision,
+    } = options;
     let pane = resolve_pane_with_window(
         state,
         pane.as_deref(),
@@ -2799,15 +2825,33 @@ fn capture(
         window.as_deref(),
     )?;
     let core = pane.core.lock().unwrap();
-    let bytes = match format {
-        CaptureFormat::Text => capture_text(core.parser.screen(), trim, unwrap).into_bytes(),
-        CaptureFormat::Vt => capture_vt(core.parser.screen(), trim, unwrap),
-        CaptureFormat::Html => capture_html(core.parser.screen(), trim, unwrap).into_bytes(),
+    let format_bits = match format {
+        CaptureFormat::Text => 0,
+        CaptureFormat::Vt => 1,
+        CaptureFormat::Html => 2,
+    };
+    // Revisions are opaque to clients. The low bits include the rendering options
+    // so changing format, trim, or unwrap cannot reuse an incompatible payload.
+    let revision = (pane.dirty.load(Ordering::Relaxed) << 4)
+        | format_bits
+        | u64::from(trim) << 2
+        | u64::from(unwrap) << 3;
+    let unchanged = since_revision == Some(revision);
+    let bytes = if unchanged {
+        Vec::new()
+    } else {
+        match format {
+            CaptureFormat::Text => capture_text(core.parser.screen(), trim, unwrap).into_bytes(),
+            CaptureFormat::Vt => capture_vt(core.parser.screen(), trim, unwrap),
+            CaptureFormat::Html => capture_html(core.parser.screen(), trim, unwrap).into_bytes(),
+        }
     };
     Ok(wire::CaptureResult {
         pane: pane.id.clone(),
         bytes_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
         status: core.status.clone(),
+        revision,
+        unchanged,
     })
 }
 
