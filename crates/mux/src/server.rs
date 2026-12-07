@@ -238,7 +238,9 @@ impl Session {
         for index in 0..self.windows.len() {
             self.index_window(index);
             for pane in self.windows[index].layout.pane_ids() {
-                self.pane_window_index.insert(pane, index);
+                // Match scan semantics: the lowest-positioned window wins when a
+                // pane is duplicated across windows.
+                self.pane_window_index.entry(pane).or_insert(index);
             }
         }
     }
