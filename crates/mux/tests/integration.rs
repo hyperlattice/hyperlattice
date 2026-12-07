@@ -1787,6 +1787,56 @@ async fn pane_exit_events_include_window_and_status() {
 }
 
 #[tokio::test]
+async fn window_event_filters_resolve_positions_and_include_pane_events() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("filtered-window-events".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let pane = created.pane_ids[0].clone();
+    client
+        .request(Request::SubscribeEvents {
+            session: Some(session.clone()),
+            pane: None,
+            window: Some("1".into()),
+            all: false,
+            kinds: vec!["pane_input_locked".into()],
+        })
+        .await
+        .unwrap();
+    let mut events = client.events();
+    client
+        .request(Request::SetPaneInputLock {
+            pane: Some(pane.to_string()),
+            session: Some(session),
+            locked: true,
+        })
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(Ok(event)) = tokio::time::timeout(Duration::from_millis(200), events.recv()).await
+            && event.kind == "pane_input_locked"
+            && event.pane.as_ref() == Some(&pane)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "missing filtered pane lock event"
+        );
+    }
+}
+
+#[tokio::test]
 async fn event_subscriptions_filter_panes_on_the_server() {
     let (_temp, client) = server_client().await;
     let mut first_spawn = shell_spawn();

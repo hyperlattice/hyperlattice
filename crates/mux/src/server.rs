@@ -3623,11 +3623,18 @@ fn subscribe_events(
                     {
                         continue;
                     }
-                    if window_filter
-                        .as_ref()
-                        .is_some_and(|window| event.window.as_ref() != Some(window))
-                    {
-                        continue;
+                    if let Some(window) = window_filter.as_ref() {
+                        let event_window = event.window.clone().or_else(|| {
+                            match (event.session.as_ref(), event.pane.as_ref()) {
+                                (Some(session), Some(pane)) => {
+                                    window_for_pane(&state, session, pane)
+                                }
+                                _ => None,
+                            }
+                        });
+                        if event_window.as_ref() != Some(window) {
+                            continue;
+                        }
                     }
                     let Ok(frame) = wire::encode_event(&event) else {
                         continue;
