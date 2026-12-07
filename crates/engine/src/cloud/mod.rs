@@ -9,7 +9,7 @@ mod types;
 
 pub use acp::{
     AcpCancellationOutcome, AcpPromptOutcome, AcpSessionEvent, AcpStreamEvent, AcpStreamState,
-    DevinAcpClient,
+    AcpStreamUsage, AcpStreamUsageCost, DevinAcpClient,
 };
 pub use backend::{CloudFleetSyncOutcome, CloudWorkerSpawn, DevinCloudBackend};
 pub use cli::{

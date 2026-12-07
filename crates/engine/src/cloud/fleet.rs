@@ -86,7 +86,7 @@ fn ingest_streamed_event(event: &AcpSessionEvent, caches: &mut CloudWorkerCacheS
             text,
             MessageSource::User,
         ),
-        AcpStreamEvent::State(_) => {}
+        AcpStreamEvent::Usage(_) | AcpStreamEvent::State(_) => {}
     }
 }
 

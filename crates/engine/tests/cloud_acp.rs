@@ -90,6 +90,7 @@ async fn acp_streaming_prompt_receives_text_and_turn_completion() {
                             "messageId":"agent-message",
                             "content":{"type":"text","text":" world"}
                         }),
+                        json!({"sessionUpdate":"usage_update","used":53000,"size":200000,"cost":{"amount":0.045,"currency":"USD"}}),
                         json!({
                             "sessionUpdate":"state_update",
                             "state":"idle",
@@ -124,7 +125,7 @@ async fn acp_streaming_prompt_receives_text_and_turn_completion() {
 
     assert_eq!(outcome.session_id, "devin-one");
     assert_eq!(outcome.stop_reason, "end_turn");
-    assert_eq!(outcome.events, 4);
+    assert_eq!(outcome.events, 5);
     let events = events.lock().unwrap();
     assert_eq!(events[0], AcpStreamEvent::State(AcpStreamState::Running));
     assert_eq!(
@@ -143,6 +144,17 @@ async fn acp_streaming_prompt_receives_text_and_turn_completion() {
     );
     assert_eq!(
         events[3],
+        AcpStreamEvent::Usage(hl_engine::cloud::AcpStreamUsage {
+            used: 53_000,
+            size: 200_000,
+            cost: hl_engine::cloud::AcpStreamUsageCost::Amount {
+                amount: 0.045,
+                currency: "USD".to_owned(),
+            },
+        })
+    );
+    assert_eq!(
+        events[4],
         AcpStreamEvent::State(AcpStreamState::Idle {
             stop_reason: "end_turn".to_owned()
         })

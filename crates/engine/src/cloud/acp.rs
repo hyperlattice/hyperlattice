@@ -1002,7 +1002,9 @@ where
             AcpStreamEvent::State(_) => {
                 self.active.insert(session_id.clone());
             }
-            AcpStreamEvent::UserText { .. } | AcpStreamEvent::UserMessageSnapshot { .. } => {}
+            AcpStreamEvent::UserText { .. }
+            | AcpStreamEvent::UserMessageSnapshot { .. }
+            | AcpStreamEvent::Usage(_) => {}
             AcpStreamEvent::AgentText { .. }
             | AcpStreamEvent::AgentThought { .. }
             | AcpStreamEvent::AgentMessageSnapshot { .. }
@@ -1038,13 +1040,30 @@ pub struct AcpCancellationOutcome {
     pub error: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct AcpSessionEvent {
     pub session_id: String,
     pub event: AcpStreamEvent,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
+pub struct AcpStreamUsage {
+    /// Tokens currently in context.
+    pub used: u64,
+    /// Total context window size in tokens.
+    pub size: u64,
+    /// Patch semantics for cumulative session cost.
+    pub cost: AcpStreamUsageCost,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum AcpStreamUsageCost {
+    Unchanged,
+    Cleared,
+    Amount { amount: f64, currency: String },
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum AcpStreamEvent {
     /// Incremental agent text. Chunks with the same ACP message id append.
     AgentText {
@@ -1076,6 +1095,8 @@ pub enum AcpStreamEvent {
         message_id: String,
         text: String,
     },
+    /// Aggregate foreground context usage and optional cumulative cost.
+    Usage(AcpStreamUsage),
     State(AcpStreamState),
 }
 
@@ -1117,6 +1138,21 @@ impl AcpStreamEvent {
                     message_id: message.message_id.to_string(),
                     text,
                 })
+            }
+            schema::SessionUpdate::UsageUpdate(usage) => {
+                let cost = match usage.cost {
+                    MaybeUndefined::Undefined => AcpStreamUsageCost::Unchanged,
+                    MaybeUndefined::Null => AcpStreamUsageCost::Cleared,
+                    MaybeUndefined::Value(cost) => AcpStreamUsageCost::Amount {
+                        amount: cost.amount,
+                        currency: cost.currency,
+                    },
+                };
+                Some(Self::Usage(AcpStreamUsage {
+                    used: usage.used,
+                    size: usage.size,
+                    cost,
+                }))
             }
             schema::SessionUpdate::StateUpdate(state) => {
                 Some(Self::State(AcpStreamState::from(state)))
