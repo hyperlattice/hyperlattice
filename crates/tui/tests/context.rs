@@ -805,3 +805,64 @@ fn watch_can_filter_multiple_update_kinds() {
     assert_eq!(events[0]["sequence"], 2);
     assert_eq!(events[1]["sequence"], 3);
 }
+
+#[test]
+fn watch_can_filter_multiple_worker_handoffs() {
+    let dir = tempfile::tempdir().unwrap();
+    for worker in ["worker-a", "worker-b", "worker-c", "worker-a", "worker-b"] {
+        assert_ok(&context(
+            dir.path(),
+            worker,
+            &["handoff", "--run", RUN, "--summary", "update"],
+        ));
+    }
+    let worker_a = test_worker_id("worker-a");
+    let worker_b = test_worker_id("worker-b");
+
+    let output = context(
+        dir.path(),
+        "reader",
+        &[
+            "watch", "--run", RUN, "--after", "0", "--once", "--json", "--kind", "handoff",
+            "--worker", &worker_a, "--worker", &worker_b,
+        ],
+    );
+    assert_ok(&output);
+    let events = json_lines(&output);
+    assert_eq!(events.len(), 4);
+    assert_eq!(events[0]["sequence"], 1);
+    assert_eq!(events[1]["sequence"], 2);
+    assert_eq!(events[2]["sequence"], 4);
+    assert_eq!(events[3]["sequence"], 5);
+    assert!(
+        events
+            .iter()
+            .all(|event| { event["worker"] == worker_a || event["worker"] == worker_b })
+    );
+
+    let output = context(
+        dir.path(),
+        "reader",
+        &[
+            "watch",
+            "--run",
+            RUN,
+            "--after",
+            "0",
+            "--once",
+            "--json",
+            "--kind",
+            "handoff",
+            "--worker",
+            &worker_a,
+            "--worker",
+            &worker_b,
+            "--coalesce",
+        ],
+    );
+    assert_ok(&output);
+    let events = json_lines(&output);
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0]["sequence"], 4);
+    assert_eq!(events[1]["sequence"], 5);
+}

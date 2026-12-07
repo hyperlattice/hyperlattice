@@ -1158,6 +1158,80 @@ mod tests {
     }
 
     #[test]
+    fn multi_worker_updates_merge_requested_workers() {
+        let (_dir, mut store) = store();
+        let (worker_a, label_a) = labeled_worker("worker-a");
+        let (worker_b, label_b) = labeled_worker("worker-b");
+        let (worker_c, label_c) = labeled_worker("worker-c");
+        for (worker, label) in [
+            (worker_a, &label_a),
+            (worker_b, &label_b),
+            (worker_c, &label_c),
+            (worker_a, &label_a),
+            (worker_b, &label_b),
+        ] {
+            let handoff = HandoffRecord {
+                worker,
+                summary: "update".into(),
+                changed_files: vec![],
+                branch: None,
+                verification_status: VerificationStatus::Ok,
+                open_questions: vec![],
+                updated_at: chrono::Utc::now(),
+            };
+            store.record_handoff(scope(), &handoff, label).unwrap();
+        }
+        let workers = vec![worker_a, worker_b, worker_a];
+
+        let updates = store
+            .updates_since_workers(scope(), ContextUpdateKind::Handoff, &workers, 0, 10)
+            .unwrap();
+        assert_eq!(
+            updates
+                .iter()
+                .map(|update| update.sequence)
+                .collect::<Vec<_>>(),
+            vec![1, 2, 4, 5]
+        );
+        assert!(
+            updates.iter().all(|update| {
+                update.worker == Some(worker_a) || update.worker == Some(worker_b)
+            })
+        );
+        let updates = store
+            .updates_since_workers(scope(), ContextUpdateKind::Handoff, &workers, 0, 3)
+            .unwrap();
+        assert_eq!(
+            updates
+                .iter()
+                .map(|update| update.sequence)
+                .collect::<Vec<_>>(),
+            vec![1, 2, 4]
+        );
+        let updates = store
+            .coalesced_updates_since_workers(scope(), ContextUpdateKind::Handoff, &workers, 0, 10)
+            .unwrap();
+        assert_eq!(
+            updates
+                .iter()
+                .map(|update| update.sequence)
+                .collect::<Vec<_>>(),
+            vec![4, 5]
+        );
+        assert!(
+            store
+                .updates_since_workers(scope(), ContextUpdateKind::Handoff, &[], 0, 10)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            store
+                .updates_since_workers(scope(), ContextUpdateKind::Entry, &workers, 0, 10)
+                .is_err()
+        );
+    }
+
+    #[test]
     fn multi_key_filtered_updates_merge_requested_keys() {
         let (_dir, mut store) = store();
         for (key, value) in [

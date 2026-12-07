@@ -507,6 +507,90 @@ impl ContextStore {
     }
 
 
+    pub fn updates_since_workers(
+        &self,
+        scope: ContextScope,
+        kind: ContextUpdateKind,
+        workers: &[WorkerId],
+        after_sequence: u64,
+        limit: usize,
+    ) -> Result<Vec<ContextUpdate>> {
+        validate_worker_update_kind(kind)?;
+        let unique: std::collections::BTreeSet<WorkerId> = workers.iter().copied().collect();
+        if unique.is_empty() {
+            return Ok(Vec::new());
+        }
+        if unique.len() == 1 {
+            return self.worker_updates_since(
+                scope,
+                kind,
+                *unique.iter().next().expect("one unique worker"),
+                after_sequence,
+                limit,
+            );
+        }
+        let _snapshot = ConsistentRead::begin(&self.connection)?;
+        let mut selected = Vec::new();
+        for worker in unique {
+            selected.extend(self.worker_updates_since(
+                scope,
+                kind,
+                worker,
+                after_sequence,
+                limit,
+            )?);
+            if selected.len() > limit {
+                selected.sort_unstable_by_key(|update: &ContextUpdate| update.sequence);
+                selected.truncate(limit);
+            }
+        }
+        selected.sort_unstable_by_key(|update: &ContextUpdate| update.sequence);
+        Ok(selected)
+    }
+
+
+    pub fn coalesced_updates_since_workers(
+        &self,
+        scope: ContextScope,
+        kind: ContextUpdateKind,
+        workers: &[WorkerId],
+        after_sequence: u64,
+        limit: usize,
+    ) -> Result<Vec<ContextUpdate>> {
+        validate_worker_update_kind(kind)?;
+        let unique: std::collections::BTreeSet<WorkerId> = workers.iter().copied().collect();
+        if unique.is_empty() {
+            return Ok(Vec::new());
+        }
+        if unique.len() == 1 {
+            return self.coalesced_worker_updates_since(
+                scope,
+                kind,
+                *unique.iter().next().expect("one unique worker"),
+                after_sequence,
+                limit,
+            );
+        }
+        let _snapshot = ConsistentRead::begin(&self.connection)?;
+        let mut selected = Vec::new();
+        for worker in unique {
+            selected.extend(self.coalesced_worker_updates_since(
+                scope,
+                kind,
+                worker,
+                after_sequence,
+                limit,
+            )?);
+            if selected.len() > limit {
+                selected.sort_unstable_by_key(|update: &ContextUpdate| update.sequence);
+                selected.truncate(limit);
+            }
+        }
+        selected.sort_unstable_by_key(|update: &ContextUpdate| update.sequence);
+        Ok(selected)
+    }
+
+
     pub(super) fn entry_keys_in_prefix(&self, scope: ContextScope, prefix: &str) -> Result<Vec<String>> {
         let upper = update_prefix_successor(prefix);
         let mut sql = String::from(

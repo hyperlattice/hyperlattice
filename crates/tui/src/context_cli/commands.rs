@@ -138,7 +138,7 @@ pub(super) fn handoff(store: &mut ContextStore, scope: ContextScopeArgs, summary
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn watch(store: &mut ContextStore, scope: ContextScopeArgs, json: bool, after: Option<u64>, once: bool, kind: Vec<CliContextUpdateKind>, key: Vec<String>, key_prefix: Option<String>, worker: Option<String>, coalesce: bool, interval_ms: u64) -> Result<()> {
+pub(super) fn watch(store: &mut ContextStore, scope: ContextScopeArgs, json: bool, after: Option<u64>, once: bool, kind: Vec<CliContextUpdateKind>, key: Vec<String>, key_prefix: Option<String>, worker: Vec<String>, coalesce: bool, interval_ms: u64) -> Result<()> {
             let scope = scope.resolve()?;
             let mut sequence = match after {
                 Some(after) => after,
@@ -150,9 +150,17 @@ pub(super) fn watch(store: &mut ContextStore, scope: ContextScopeArgs, json: boo
                 .iter()
                 .map(|kind| (*kind).into())
                 .collect::<Vec<ContextUpdateKind>>();
+            let mut workers = Vec::with_capacity(worker.len());
+            for worker in &worker {
+                workers.push(
+                    worker
+                        .parse::<WorkerId>()
+                        .map_err(|error| eyre!("invalid worker id: {error}"))?,
+                );
+            }
             const WATCH_BATCH_SIZE: usize = 100;
             loop {
-                let updates = if let Some(worker) = worker.as_deref() {
+                let updates = if !worker.is_empty() {
                     if !key.is_empty() || key_prefix.is_some() {
                         bail!("--worker cannot be combined with --key or --key-prefix");
                     }
@@ -166,25 +174,22 @@ pub(super) fn watch(store: &mut ContextStore, scope: ContextScopeArgs, json: boo
                     {
                         bail!("--worker requires --kind handoff or --kind ownership");
                     }
-                    let worker = worker
-                        .parse::<WorkerId>()
-                        .map_err(|error| eyre!("invalid worker id: {error}"))?;
                     if coalesce {
                         store
-                            .coalesced_worker_updates_since(
+                            .coalesced_updates_since_workers(
                                 scope,
                                 worker_kind.into(),
-                                worker,
+                                &workers,
                                 sequence,
                                 WATCH_BATCH_SIZE,
                             )
                             .map_err(|error| eyre!("{error}"))?
                     } else {
                         store
-                            .worker_updates_since(
+                            .updates_since_workers(
                                 scope,
                                 worker_kind.into(),
-                                worker,
+                                &workers,
                                 sequence,
                                 WATCH_BATCH_SIZE,
                             )

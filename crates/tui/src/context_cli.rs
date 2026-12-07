@@ -217,9 +217,9 @@ pub enum ContextCommand {
         key_prefix: Option<String>,
         #[arg(
             long,
-            help = "Only print handoff or ownership updates for this canonical worker UUID"
+            help = "Only print handoff or ownership updates for this canonical worker UUID; repeat for multiple workers"
         )]
-        worker: Option<String>,
+        worker: Vec<String>,
         #[arg(long, help = "Only print the latest update for each subject")]
         coalesce: bool,
         #[arg(long, default_value_t = 250, help = "Polling interval in milliseconds")]
