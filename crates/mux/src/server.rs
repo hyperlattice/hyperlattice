@@ -2465,6 +2465,26 @@ fn insert_pane_into_session(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn flush_output_event_batch(state: &Arc<ServerState>, pane: &Arc<PaneHandle>) {
+    let bytes = {
+        let mut core = pane.core.lock().unwrap();
+        if !core.output_event_scheduled {
+            0
+        } else {
+            core.output_event_scheduled = false;
+            std::mem::take(&mut core.output_event_bytes)
+        }
+    };
+    if bytes == 0 {
+        return;
+    }
+    let session = pane.session_id();
+    let window = window_for_pane(state, &session, &pane.id)
+        .or_else(|| pane.last_window.read().unwrap().clone());
+    let dirty = pane.dirty.load(Ordering::Relaxed);
+    state.output_event(&session, window.as_ref(), &pane.id, bytes, dirty);
+}
+
 fn move_pane(
     state: &Arc<ServerState>,
     pane_target: &str,
@@ -2486,6 +2506,7 @@ fn move_pane(
         None => source_session_id.clone(),
     };
     let direction = direction.unwrap_or(SplitDirection::Right);
+    flush_output_event_batch(state, &pane);
 
     let (source_window_id, target_session, source_empty, created_window) = {
         let mut inner = state.inner.write().unwrap();
