@@ -71,10 +71,10 @@ fn migrate_step_a981f196(transaction: &Transaction<'_>, version: i64) -> Result<
         }
         transaction.execute(
             "UPDATE ownership
-             SET owned_globs_preview = substr((
+             SET owned_globs_preview = COALESCE(substr((
                  SELECT group_concat(value, ', ')
                  FROM json_each(ownership.owned_globs_json)
-             ), 1, 160)
+             ), 1, 160), '')
              WHERE owned_globs_preview = '' AND owned_globs_json <> ''",
             [],
         )?;
