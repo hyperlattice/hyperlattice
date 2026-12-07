@@ -43,6 +43,10 @@ impl MuxClient {
     }
 
     pub async fn connect(endpoint: &str, token: &str) -> Result<Self> {
+        Self::connect_with_role(endpoint, token, false).await
+    }
+
+    async fn connect_with_role(endpoint: &str, token: &str, snapshot_only: bool) -> Result<Self> {
         let endpoint = endpoint.to_owned();
         let token = token.to_owned();
         let Transport {
@@ -59,6 +63,7 @@ impl MuxClient {
                     protocol: crate::model::PROTOCOL_VERSION,
                     client: "hyperlattice-cli".into(),
                     snapshot_deltas: true,
+                    snapshot_only,
                 },
             )?,
         )
@@ -129,8 +134,8 @@ impl MuxClient {
         })
     }
 
-    pub async fn connect_like(&self) -> Result<Self> {
-        Self::connect(&self.endpoint, &self.token).await
+    pub async fn connect_snapshot_like(&self) -> Result<Self> {
+        Self::connect_with_role(&self.endpoint, &self.token, true).await
     }
 
     pub async fn request(&self, op: Request) -> Result<Response> {

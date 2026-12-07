@@ -41,7 +41,7 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
     }
     let (cols, rows) = terminal::size()?;
     let workspace_rows = rows.saturating_sub(1).max(1);
-    let snapshot_client = Arc::new(client.connect_like().await?);
+    let snapshot_client = Arc::new(client.connect_snapshot_like().await?);
     let mut snapshots = snapshot_client.take_snapshots()?;
     let response = snapshot_client
         .request(Request::Attach {

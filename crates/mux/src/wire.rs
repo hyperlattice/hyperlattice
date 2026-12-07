@@ -43,6 +43,8 @@ pub struct Hello {
     pub client: String,
     #[serde(default)]
     pub snapshot_deltas: bool,
+    #[serde(default)]
+    pub snapshot_only: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

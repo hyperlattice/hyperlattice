@@ -993,13 +993,15 @@ async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result
         bail!("unsupported mux protocol {}", hello.protocol);
     }
     let client_id = uuid::Uuid::new_v4().to_string();
-    state.event_for(
-        "client_connected",
-        None,
-        None,
-        None,
-        serde_json::json!({"client": client_id}),
-    );
+    if !hello.snapshot_only {
+        state.event_for(
+            "client_connected",
+            None,
+            None,
+            None,
+            serde_json::json!({"client": client_id}),
+        );
+    }
     let ok = Frame::json(
         wire::FRAME_HELLO_OK,
         &wire::HelloOk {
@@ -1083,13 +1085,15 @@ async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result
     drop(outgoing);
     writer_task.abort();
     let _ = writer_task.await;
-    state.event_for(
-        "client_disconnected",
-        None,
-        None,
-        None,
-        serde_json::json!({"client": client_id}),
-    );
+    if !hello.snapshot_only {
+        state.event_for(
+            "client_disconnected",
+            None,
+            None,
+            None,
+            serde_json::json!({"client": client_id}),
+        );
+    }
     Ok(())
 }
 
