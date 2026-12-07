@@ -1789,11 +1789,13 @@ async fn pane_exit_events_include_window_and_status() {
 #[tokio::test]
 async fn event_subscriptions_filter_panes_on_the_server() {
     let (_temp, client) = server_client().await;
+    let mut first_spawn = shell_spawn();
+    first_spawn.label = Some("first".into());
     let Response::CreatedSession(created) = client
         .request(Request::NewSession {
             label: Some("filtered-pane-events".into()),
             window_label: None,
-            spawn: shell_spawn(),
+            spawn: first_spawn,
         })
         .await
         .unwrap()
@@ -1822,7 +1824,7 @@ async fn event_subscriptions_filter_panes_on_the_server() {
     client
         .request(Request::SubscribeEvents {
             session: Some(session.clone()),
-            pane: Some(first.to_string()),
+            pane: Some("first".into()),
             window: None,
             all: false,
             kinds: vec!["pane_exited".into()],

@@ -3534,8 +3534,43 @@ fn window_for_pane(
         .map(|window| window.id.clone())
 }
 
-fn event_filter_matches(id: Option<&str>, target: Option<&String>) -> bool {
-    target.is_none_or(|target| id.is_some_and(|id| id == target || id.ends_with(target.as_str())))
+fn resolve_event_window(
+    state: &Arc<ServerState>,
+    session_filter: Option<&SessionId>,
+    target: &str,
+) -> Result<WindowId> {
+    if target.parse::<usize>().is_ok() {
+        let session_id = match session_filter {
+            Some(session) => session.clone(),
+            None => resolve_session(state, None)?,
+        };
+        let inner = state.inner.read().unwrap();
+        let session = inner
+            .sessions
+            .get(&session_id)
+            .ok_or_else(|| eyre!("session not found"))?;
+        let index = resolve_window_in(session, Some(target))?;
+        return Ok(session.windows[index].id.clone());
+    }
+
+    let inner = state.inner.read().unwrap();
+    let matches: Vec<_> = inner
+        .sessions
+        .values()
+        .filter(|session| session_filter.is_none_or(|id| session.id == *id))
+        .flat_map(|session| &session.windows)
+        .filter(|window| {
+            window.id.as_str() == target
+                || window.label.as_deref() == Some(target)
+                || matches_id(window.id.as_str(), target)
+        })
+        .map(|window| window.id.clone())
+        .collect();
+    match matches.len() {
+        0 => Err(eyre!("window not found: {target}")),
+        1 => Ok(matches[0].clone()),
+        _ => Err(eyre!("window target is ambiguous: {target}")),
+    }
 }
 
 fn subscribe_events(
@@ -3549,6 +3584,19 @@ fn subscribe_events(
 ) -> Result<()> {
     let session_filter = session
         .map(|target| resolve_session(&state, Some(&target)))
+        .transpose()?;
+    let pane_filter = pane
+        .map(|target| {
+            resolve_pane(
+                &state,
+                Some(&target),
+                session_filter.as_ref().map(|id| id.as_str()),
+            )
+            .map(|pane| pane.id.clone())
+        })
+        .transpose()?;
+    let window_filter = window
+        .map(|target| resolve_event_window(&state, session_filter.as_ref(), &target))
         .transpose()?;
     let mut events = state.events.subscribe();
     tokio::spawn(async move {
@@ -3569,13 +3617,16 @@ fn subscribe_events(
                     {
                         continue;
                     }
-                    if !event_filter_matches(
-                        event.pane.as_ref().map(|id| id.as_str()),
-                        pane.as_ref(),
-                    ) || !event_filter_matches(
-                        event.window.as_ref().map(|id| id.as_str()),
-                        window.as_ref(),
-                    ) {
+                    if pane_filter
+                        .as_ref()
+                        .is_some_and(|pane| event.pane.as_ref() != Some(pane))
+                    {
+                        continue;
+                    }
+                    if window_filter
+                        .as_ref()
+                        .is_some_and(|window| event.window.as_ref() != Some(window))
+                    {
                         continue;
                     }
                     let Ok(frame) = wire::encode_event(&event) else {
