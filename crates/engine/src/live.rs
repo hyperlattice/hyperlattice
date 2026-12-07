@@ -30,6 +30,7 @@ const OPTIONS_FILE: &str = "agent-options.json";
 const ARCHIVED_FILE: &str = "archived-sessions.json";
 const MAX_PROJECT_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
 const DEVIN_BACKUP: &str = "credentials.hyperlattice-backup.toml";
+const DEVIN_SWAP_OWNER: &str = "credentials.hyperlattice-signing-in";
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct SavedOptions {
@@ -144,6 +145,7 @@ enum Pending {
 struct Swap {
     cli: PathBuf,
     backup: PathBuf,
+    owner: PathBuf,
     target: PathBuf,
 }
 
@@ -2578,6 +2580,11 @@ impl Live {
         if !backup.exists() {
             return;
         }
+        let owner = cli.with_file_name(DEVIN_SWAP_OWNER);
+        if devin_swap_owner_alive(&owner) {
+            return;
+        }
+        let _ = std::fs::remove_file(&owner);
         if cli.exists() {
             self.notice(
                 NoticeLevel::Warning,
@@ -3064,6 +3071,12 @@ fn native_login(
                         backup.display()
                     ));
                 }
+                let owner = cli.with_file_name(DEVIN_SWAP_OWNER);
+                if devin_swap_owner_alive(&owner) {
+                    return Err("A Devin sign-in is already in progress".into());
+                }
+                create_devin_swap_owner(&owner)
+                    .map_err(|error| format!("Could not mark the Devin sign-in: {error}"))?;
                 let target = profiles
                     .directory(account)
                     .ok_or("Could not resolve the Devin profile")?;
@@ -3077,6 +3090,7 @@ fn native_login(
                 swap = Some(Swap {
                     cli,
                     backup,
+                    owner,
                     target,
                 });
             }
@@ -3113,7 +3127,25 @@ fn native_login(
     ))
 }
 
+fn devin_swap_owner_alive(path: &Path) -> bool {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|owner| owner.trim().parse::<u32>().ok())
+        .is_some_and(crate::orchestrator::pid_alive)
+}
+
+fn create_devin_swap_owner(path: &Path) -> std::io::Result<()> {
+    let _ = std::fs::remove_file(path);
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    use std::io::Write as _;
+    write!(file, "{}", std::process::id())
+}
+
 fn finish_swap(swap: &Swap) -> Result<(), String> {
+    let _ = std::fs::remove_file(&swap.owner);
     let moved = if swap.cli.exists() {
         std::fs::copy(&swap.cli, swap.target.join("credentials.toml"))
             .and_then(|_| std::fs::remove_file(&swap.cli))
@@ -3489,9 +3521,12 @@ mod tests {
         std::fs::create_dir_all(&target).unwrap();
         std::fs::write(&backup, "main").unwrap();
         std::fs::write(&cli, "alt").unwrap();
+        let owner = dir.path().join(DEVIN_SWAP_OWNER);
+        std::fs::write(&owner, std::process::id().to_string()).unwrap();
         finish_swap(&Swap {
             cli: cli.clone(),
             backup: backup.clone(),
+            owner: owner.clone(),
             target: target.clone(),
         })
         .unwrap();
@@ -3501,6 +3536,17 @@ mod tests {
             "alt"
         );
         assert!(!backup.exists());
+        assert!(!owner.exists());
+    }
+
+    #[test]
+    fn devin_swap_owner_marks_only_live_sign_ins() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = dir.path().join(DEVIN_SWAP_OWNER);
+        create_devin_swap_owner(&owner).unwrap();
+        assert!(devin_swap_owner_alive(&owner));
+        std::fs::write(&owner, "not-a-pid").unwrap();
+        assert!(!devin_swap_owner_alive(&owner));
     }
 
     #[test]
@@ -3532,6 +3578,7 @@ mod tests {
         let result = finish_swap(&Swap {
             cli: cli.clone(),
             backup,
+            owner: dir.path().join(DEVIN_SWAP_OWNER),
             target: dir.path().to_owned(),
         });
         assert!(result.is_err());

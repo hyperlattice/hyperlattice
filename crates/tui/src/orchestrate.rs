@@ -1,8 +1,8 @@
 use clap::{Args, Subcommand, ValueEnum};
 use eyre::{Result, bail, eyre};
 use hl_engine::orchestrator::{
-    self, AccountId, ControlPlaneEvent, EventEnvelope, OrchestratorStore, ProcessRecord,
-    WorkerDriver, WorkerLabel, WorkerProvider, WorkerRecord, structured_driver,
+    self, AccountId, ControlPlaneEvent, EventEnvelope, OrchestratorStore, WorkerDriver,
+    WorkerLabel, WorkerProvider, WorkerRecord, structured_driver,
 };
 use hl_engine::{accounts::Profiles, live::native_session};
 use std::collections::BTreeMap;
@@ -443,6 +443,11 @@ fn resolve_structured_account(
     for matches in [
         candidates
             .iter()
+            .filter(|record| record.provider.slug().eq_ignore_ascii_case(selector))
+            .copied()
+            .collect::<Vec<_>>(),
+        candidates
+            .iter()
             .filter(|record| {
                 format!("{} {}", record.provider.name(), record.label)
                     .eq_ignore_ascii_case(selector)
@@ -452,11 +457,6 @@ fn resolve_structured_account(
         candidates
             .iter()
             .filter(|record| record.label.eq_ignore_ascii_case(selector))
-            .copied()
-            .collect::<Vec<_>>(),
-        candidates
-            .iter()
-            .filter(|record| record.provider.slug().eq_ignore_ascii_case(selector))
             .copied()
             .collect::<Vec<_>>(),
     ] {
@@ -501,7 +501,6 @@ fn spawn_structured(
     else {
         bail!("orchestrate send currently supports structured workers only");
     };
-    let (worker, old_status, old_turn) = store.reserve_worker_turn(label)?;
     let executable = std::env::current_exe()?;
     let mut args = vec!["--engine".into(), context.engine.into()];
     if context.explicit_config {
@@ -543,7 +542,6 @@ fn spawn_structured(
         args.push("--effort".into());
         args.push(effort.to_string());
     }
-    let turn = worker.turn;
     let stdout = store
         .root()
         .join("outputs")
@@ -555,26 +553,7 @@ fn spawn_structured(
     let mut env = BTreeMap::new();
     env.insert("HYPERLATTICE_RUN_ID".into(), store.run().id.to_string());
     env.insert("HYPERLATTICE_WORKER_ID".into(), worker.id.to_string());
-    let pid =
-        match orchestrator::spawn_detached(&executable, &args, &worker.cwd, &env, &stdout, &stderr)
-        {
-            Ok(pid) => pid,
-            Err(error) => {
-                let message = format!("could not spawn worker process: {error}");
-                let _ = store.restore_worker_turn(label, old_status, old_turn, message);
-                return Err(error.into());
-            }
-        };
-    let process = ProcessRecord {
-        pid,
-        turn,
-        started_at: chrono::Utc::now(),
-        stdout,
-        stderr,
-        program: executable,
-        args,
-    };
-    Ok(store.mark_worker_running(label, process)?)
+    Ok(store.start_worker_turn(label, executable, args, &env, stdout, stderr)?)
 }
 
 fn print_worker_output(worker: &WorkerRecord, tail: usize, json: bool) -> Result<()> {
@@ -856,6 +835,36 @@ mod tests {
             resolve_structured_account(&context, WorkerProvider::Hyperlattice, "claude-main")
                 .unwrap(),
             hl_core::AccountSlot::ClaudeMain.id()
+        );
+    }
+
+    #[test]
+    fn provider_defaults_win_over_custom_labels() {
+        let temporary = tempfile::tempdir().unwrap();
+        let data = temporary.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let mut profiles = Profiles::load(data.clone(), false);
+        profiles
+            .add(hl_core::ProviderId::Codex, "Codex".into(), None)
+            .unwrap();
+        profiles
+            .add(hl_core::ProviderId::Claude, "Codex".into(), None)
+            .unwrap();
+        let context = OrchestrateContext {
+            config: temporary.path().join("config"),
+            data,
+            engine: "fake",
+            explicit_config: true,
+            explicit_data: true,
+            adopt: false,
+        };
+        assert_eq!(
+            resolve_structured_account(&context, WorkerProvider::Codex, "codex").unwrap(),
+            hl_core::AccountSlot::CodexMain.id()
+        );
+        assert_eq!(
+            resolve_structured_account(&context, WorkerProvider::Hyperlattice, "codex").unwrap(),
+            hl_core::AccountSlot::CodexMain.id()
         );
     }
 

@@ -564,6 +564,13 @@ impl OrchestratorStore {
         worker = self.read_worker_cached(worker.id)?;
         let before_bytes = worker.output.stdout_offset;
         scan_process_output(&mut worker)?;
+        if worker.process.as_ref().is_some_and(|process| {
+            !pid_alive(process.pid)
+                && worker.output.result_success.is_none()
+                && worker.output.result_error.is_none()
+        }) {
+            scan_process_output(&mut worker)?;
+        }
         let output_bytes = worker.output.stdout_offset.saturating_sub(before_bytes);
         let old_status = worker.status;
         worker.status = derive_status(&worker);
@@ -613,10 +620,15 @@ impl OrchestratorStore {
         Ok(refreshed)
     }
 
-    pub fn reserve_worker_turn(
+    pub fn start_worker_turn(
         &mut self,
         label: &str,
-    ) -> Result<(WorkerRecord, WorkerStatus, u64)> {
+        program: PathBuf,
+        args: Vec<String>,
+        env: &BTreeMap<String, String>,
+        stdout: PathBuf,
+        stderr: PathBuf,
+    ) -> Result<WorkerRecord> {
         let _lock = self.lock()?;
         let mut worker = self.worker(label)?;
         if matches!(
@@ -631,74 +643,19 @@ impl OrchestratorStore {
         }) {
             return Err(invalid(format!("worker {label:?} is already running")));
         }
+        let turn = worker.turn + 1;
+        let pid = spawn_detached(&program, &args, &worker.cwd, env, &stdout, &stderr)?;
+        let process = ProcessRecord {
+            pid,
+            turn,
+            started_at: Utc::now(),
+            stdout,
+            stderr,
+            program,
+            args,
+        };
         let old_status = worker.status;
-        let old_turn = worker.turn;
-        worker.turn += 1;
-        worker.process = None;
-        worker.status = WorkerStatus::Running;
-        worker.error = None;
-        worker.output.result_success = None;
-        worker.output.result_error = None;
-        worker.output.waiting_for_approval = false;
-        worker.output.waiting_for_input = false;
-        worker.output.cancelled = false;
-        worker.output.last_error = None;
-        worker.updated_at = Utc::now();
-        self.save_worker(&worker)?;
-        drop(_lock);
-        if old_status != worker.status {
-            self.append_event(ControlPlaneEvent::WorkerStatusChanged {
-                worker: worker.id,
-                from: old_status,
-                to: worker.status,
-            })?;
-        }
-        Ok((worker, old_status, old_turn))
-    }
-
-    pub fn restore_worker_turn(
-        &mut self,
-        label: &str,
-        status: WorkerStatus,
-        turn: u64,
-        error: String,
-    ) -> Result<WorkerRecord> {
-        let _lock = self.lock()?;
-        let mut worker = self.worker(label)?;
-        let old_status = worker.status;
-        worker.status = status;
         worker.turn = turn;
-        worker.process = None;
-        worker.error = Some(error);
-        worker.updated_at = Utc::now();
-        self.save_worker(&worker)?;
-        drop(_lock);
-        if old_status != worker.status {
-            self.append_event(ControlPlaneEvent::WorkerStatusChanged {
-                worker: worker.id,
-                from: old_status,
-                to: worker.status,
-            })?;
-        }
-        Ok(worker)
-    }
-
-    pub fn mark_worker_running(
-        &mut self,
-        label: &str,
-        process: ProcessRecord,
-    ) -> Result<WorkerRecord> {
-        let _lock = self.lock()?;
-        let mut worker = self.worker(label)?;
-        if worker.process.as_ref().is_some_and(|process| {
-            pid_alive(process.pid)
-                && worker.output.result_success.is_none()
-                && !worker.output.cancelled
-        }) {
-            return Err(invalid(format!("worker {label:?} is already running")));
-        }
-        let old_status = worker.status;
-        worker.turn = process.turn;
         worker.process = Some(process);
         worker.status = WorkerStatus::Running;
         worker.error = None;
@@ -1088,7 +1045,24 @@ pub fn spawn_detached(
         command.process_group(0);
     }
     let child = command.spawn()?;
-    Ok(child.id())
+    let pid = child.id();
+    let child = std::sync::Arc::new(std::sync::Mutex::new(Some(child)));
+    let reaper_child = std::sync::Arc::clone(&child);
+    if let Err(error) = std::thread::Builder::new()
+        .name(format!("orchestrator-reaper-{pid}"))
+        .spawn(move || {
+            if let Some(mut child) = reaper_child.lock().unwrap().take() {
+                let _ = child.wait();
+            }
+        })
+    {
+        if let Some(mut child) = child.lock().unwrap().take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        return Err(error.into());
+    }
+    Ok(pid)
 }
 
 #[cfg(unix)]
@@ -1292,7 +1266,7 @@ mod tests {
     }
 
     #[test]
-    fn reserve_worker_turn_rejects_a_concurrent_send() {
+    fn failed_start_preserves_the_previous_turn() {
         let temporary = tempfile::tempdir().unwrap();
         let mut store = OrchestratorStore::init(
             temporary.path(),
@@ -1301,7 +1275,7 @@ mod tests {
             PathBuf::from("/tmp"),
         )
         .unwrap();
-        store
+        let mut worker = store
             .add_worker(
                 WorkerLabel::new("worker"),
                 structured_driver(WorkerProvider::Hyperlattice, None, None, None),
@@ -1311,9 +1285,36 @@ mod tests {
                 None,
             )
             .unwrap();
-        let (worker, _, _) = store.reserve_worker_turn("worker").unwrap();
-        assert_eq!(worker.status, WorkerStatus::Running);
-        assert!(store.reserve_worker_turn("worker").is_err());
+        worker.status = WorkerStatus::Done;
+        worker.turn = 1;
+        worker.process = Some(ProcessRecord {
+            pid: (i32::MAX - 1) as u32,
+            turn: 1,
+            started_at: Utc::now(),
+            stdout: temporary.path().join("previous.stdout.ndjson"),
+            stderr: temporary.path().join("previous.stderr.log"),
+            program: PathBuf::from("/bin/sh"),
+            args: vec!["-c".into(), "true".into()],
+        });
+        store.save_worker(&worker).unwrap();
+        let error = store
+            .start_worker_turn(
+                "worker",
+                PathBuf::from("/definitely/missing/hyperlattice"),
+                Vec::new(),
+                &BTreeMap::new(),
+                temporary.path().join("next.stdout.ndjson"),
+                temporary.path().join("next.stderr.log"),
+            )
+            .unwrap_err();
+        assert!(!error.to_string().is_empty());
+        let after = store.worker("worker").unwrap();
+        assert_eq!(after.status, WorkerStatus::Done);
+        assert_eq!(after.turn, 1);
+        assert_eq!(
+            after.process.as_ref().map(|process| process.stdout.clone()),
+            Some(temporary.path().join("previous.stdout.ndjson"))
+        );
     }
 
     #[cfg(unix)]
