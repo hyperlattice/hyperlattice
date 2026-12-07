@@ -292,6 +292,54 @@ fn ownership_overlaps_are_checked_and_reported() {
 }
 
 #[test]
+fn handoffs_warn_when_changed_files_overlap_other_ownership() {
+    let dir = tempfile::tempdir().unwrap();
+    assert_ok(&context(
+        dir.path(),
+        "worker-a",
+        &["own", "--run", RUN, "--glob", "crates/engine/**"],
+    ));
+    let output = context(
+        dir.path(),
+        "worker-b",
+        &[
+            "handoff",
+            "--run",
+            RUN,
+            "--summary",
+            "edited engine context",
+            "--files",
+            "crates/engine/src/context.rs",
+        ],
+    );
+    assert_ok(&output);
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("warning:"), "{stderr}");
+    assert!(stderr.contains("crates/engine/src/context.rs"), "{stderr}");
+    assert!(stderr.contains("crates/engine/**"), "{stderr}");
+    assert!(stderr.contains("worker-a"), "{stderr}");
+
+    let json = context(
+        dir.path(),
+        "worker-c",
+        &[
+            "handoff",
+            "--run",
+            RUN,
+            "--summary",
+            "json overlap",
+            "--files",
+            "crates/engine/src/context.rs",
+            "--json",
+        ],
+    );
+    assert_ok(&json);
+    let rows = json_lines(&json);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["overlaps"][0]["worker"], "worker-a");
+}
+
+#[test]
 fn handoffs_list_bounded_previews_or_stream_full_payloads() {
     let dir = tempfile::tempdir().unwrap();
     let summary = format!("start{}tail", "x".repeat(300));

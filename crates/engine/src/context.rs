@@ -75,6 +75,13 @@ pub struct OwnershipOverlap {
     pub requested_glob: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct OwnershipEditOverlap {
+    pub worker: WorkerLabel,
+    pub owned_glob: String,
+    pub changed_file: String,
+}
+
 pub struct ContextStore {
     connection: Connection,
 }
@@ -446,6 +453,15 @@ impl ContextStore {
     }
 
     pub fn record_handoff(&mut self, scope: ContextScope, handoff: &HandoffRecord) -> Result<()> {
+        self.record_handoff_with_overlaps(scope, handoff)
+            .map(|_| ())
+    }
+
+    pub fn record_handoff_with_overlaps(
+        &mut self,
+        scope: ContextScope,
+        handoff: &HandoffRecord,
+    ) -> Result<Vec<OwnershipEditOverlap>> {
         if handoff.worker.0.trim().is_empty() {
             return Err(invalid("handoff worker cannot be empty"));
         }
@@ -459,7 +475,15 @@ impl ContextStore {
         let status = status_name(handoff.verification_status);
         let summary_preview = handoff_preview(&handoff.summary);
         let worker = handoff.worker.to_string();
-        let transaction = self.connection.transaction()?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let overlaps = ownership_edit_overlaps_in(
+            &transaction,
+            scope,
+            &handoff.changed_files,
+            Some(&handoff.worker),
+        )?;
         transaction.execute(
             "INSERT INTO handoffs(
                 scope, worker, summary, summary_preview, changed_files_json, branch,
@@ -494,7 +518,7 @@ impl ContextStore {
             now,
         )?;
         transaction.commit()?;
-        Ok(())
+        Ok(overlaps)
     }
 
     pub fn handoffs(&self, scope: ContextScope) -> Result<Vec<HandoffRecord>> {
@@ -592,6 +616,9 @@ impl ContextStore {
         for glob in &ownership.owned_globs {
             if glob.trim().is_empty() {
                 return Err(invalid("ownership glob cannot be empty"));
+            }
+            if globset::Glob::new(glob).is_err() {
+                return Err(invalid("ownership glob is invalid"));
             }
         }
         let globs_preview = inline_preview(&ownership.owned_globs.join(", "));
@@ -720,6 +747,15 @@ impl ContextStore {
         exclude_worker: Option<&WorkerLabel>,
     ) -> Result<Vec<OwnershipOverlap>> {
         ownership_overlaps_in(&self.connection, scope, requested_globs, exclude_worker)
+    }
+
+    pub fn ownership_edit_overlaps(
+        &self,
+        scope: ContextScope,
+        changed_files: &[PathBuf],
+        exclude_worker: Option<&WorkerLabel>,
+    ) -> Result<Vec<OwnershipEditOverlap>> {
+        ownership_edit_overlaps_in(&self.connection, scope, changed_files, exclude_worker)
     }
 
     pub fn shared_context(&self, scope: ContextScope) -> Result<SharedContext> {
@@ -973,6 +1009,115 @@ fn ownership_overlaps_in(
             &second.worker.0,
             &second.owned_glob,
             &second.requested_glob,
+        ))
+    });
+    Ok(overlaps)
+}
+
+fn normalized_changed_file(path: &Path) -> Result<String> {
+    let mut components = Vec::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::Prefix(prefix) => components.push(
+                prefix
+                    .as_os_str()
+                    .to_str()
+                    .ok_or_else(|| invalid("changed file path must be valid UTF-8"))?
+                    .to_owned(),
+            ),
+            std::path::Component::RootDir => components.push(String::new()),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => components.push("..".to_owned()),
+            std::path::Component::Normal(part) => components.push(
+                part.to_str()
+                    .ok_or_else(|| invalid("changed file path must be valid UTF-8"))?
+                    .to_owned(),
+            ),
+        }
+    }
+    let normalized = components.join("/");
+    if normalized.trim().is_empty() {
+        return Err(invalid("changed file path cannot be empty"));
+    }
+    Ok(normalized)
+}
+
+fn ownership_edit_overlaps_in(
+    connection: &Connection,
+    scope: ContextScope,
+    changed_files: &[PathBuf],
+    exclude_worker: Option<&WorkerLabel>,
+) -> Result<Vec<OwnershipEditOverlap>> {
+    let scope_key = scope.storage_key();
+    let mut overlaps = Vec::new();
+    let mut candidates = connection.prepare_cached(
+        "SELECT worker, glob_index, literal_prefix
+         FROM (
+            SELECT worker, glob_index, literal_prefix
+            FROM ownership_glob_index
+            WHERE scope = ?1 AND ?2 <> '' AND root_component = ?2
+            UNION ALL
+            SELECT worker, glob_index, literal_prefix
+            FROM ownership_glob_index
+            WHERE scope = ?1 AND ?2 <> '' AND root_component = ''
+            UNION ALL
+            SELECT worker, glob_index, literal_prefix
+            FROM ownership_glob_index
+            WHERE scope = ?1 AND ?2 = ''
+         )
+         ORDER BY worker, glob_index",
+    )?;
+    let mut ownership = connection.prepare_cached(
+        "SELECT json_extract(owned_globs_json, ?3)
+         FROM ownership WHERE scope = ?1 AND worker = ?2",
+    )?;
+    for changed_path in changed_files {
+        let changed_file = normalized_changed_file(changed_path)?;
+        let changed_prefix = ownership_literal_prefix(&changed_file);
+        let changed_root = ownership_root_component(&changed_prefix);
+        let mut rows = candidates.query(params![scope_key, changed_root])?;
+        while let Some(row) = rows.next()? {
+            let worker = row.get::<_, String>(0)?;
+            if exclude_worker.is_some_and(|excluded| excluded.0 == worker) {
+                continue;
+            }
+            let glob_index = row.get::<_, i64>(1)? as usize;
+            let owned_prefix = row.get::<_, String>(2)?;
+            if !literal_prefixes_overlap(&changed_prefix, &owned_prefix) {
+                continue;
+            }
+            let json_path = format!("$[{glob_index}]");
+            let owned_glob = ownership
+                .query_row(params![scope_key, worker, json_path], |ownership_row| {
+                    ownership_row.get::<_, Option<String>>(0)
+                });
+            let Ok(Some(owned_glob)) = owned_glob else {
+                continue;
+            };
+            let matcher = globset::Glob::new(&owned_glob)
+                .map(|glob| glob.compile_matcher())
+                .ok();
+            if !matcher.is_some_and(|matcher| matcher.is_match(&changed_file)) {
+                continue;
+            }
+            if !overlaps.iter().any(|overlap: &OwnershipEditOverlap| {
+                overlap.worker.0 == worker
+                    && overlap.owned_glob == owned_glob
+                    && overlap.changed_file == changed_file
+            }) {
+                overlaps.push(OwnershipEditOverlap {
+                    worker: WorkerLabel::new(worker),
+                    owned_glob,
+                    changed_file: changed_file.clone(),
+                });
+            }
+        }
+    }
+    overlaps.sort_by(|first, second| {
+        (&first.worker.0, &first.owned_glob, &first.changed_file).cmp(&(
+            &second.worker.0,
+            &second.owned_glob,
+            &second.changed_file,
         ))
     });
     Ok(overlaps)
@@ -1598,6 +1743,52 @@ mod tests {
                 .ownership_overlaps(scope(), &[String::new()], None)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn ownership_edit_overlaps_match_changed_files_to_other_workers() {
+        let (_dir, mut store) = store();
+        store
+            .set_ownership(
+                scope(),
+                &OwnershipRecord {
+                    worker: WorkerLabel::new("worker-a"),
+                    worktree_path: None,
+                    branch: None,
+                    owned_globs: vec!["crates/engine/**".into()],
+                    updated_at: chrono::Utc::now(),
+                },
+            )
+            .unwrap();
+        let files = vec![PathBuf::from("crates/engine/src/context.rs")];
+        let overlaps = store
+            .ownership_edit_overlaps(scope(), &files, Some(&WorkerLabel::new("worker-b")))
+            .unwrap();
+        assert_eq!(overlaps.len(), 1);
+        assert_eq!(overlaps[0].worker, WorkerLabel::new("worker-a"));
+        assert_eq!(overlaps[0].owned_glob, "crates/engine/**");
+        assert_eq!(overlaps[0].changed_file, "crates/engine/src/context.rs");
+        assert!(
+            store
+                .ownership_edit_overlaps(scope(), &[PathBuf::from("crates/core/src/lib.rs")], None,)
+                .unwrap()
+                .is_empty()
+        );
+
+        let handoff = HandoffRecord {
+            worker: WorkerLabel::new("worker-b"),
+            summary: "edited engine".into(),
+            changed_files: files,
+            branch: None,
+            verification_status: VerificationStatus::Ok,
+            open_questions: vec![],
+            updated_at: chrono::Utc::now(),
+        };
+        let overlaps = store
+            .record_handoff_with_overlaps(scope(), &handoff)
+            .unwrap();
+        assert_eq!(overlaps.len(), 1);
+        assert_eq!(store.handoffs(scope()).unwrap().len(), 1);
     }
 
     #[test]

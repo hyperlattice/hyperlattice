@@ -823,6 +823,7 @@ dependencies = [
  "chrono",
  "dirs",
  "form_urlencoded",
+ "globset",
  "hl-core",
  "memchr",
  "open",

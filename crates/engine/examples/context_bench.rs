@@ -47,6 +47,8 @@ fn main() {
         "preview-handoff-list" => preview_handoff_list(&root),
         "sqlite-ownership-preamble" => sqlite_ownership_preamble(&root),
         "collect-ownership-preamble" => collect_ownership_preamble(&root),
+        "indexed-edit-overlaps" => indexed_edit_overlaps(&root),
+        "collect-edit-overlaps" => collect_edit_overlaps(&root),
         "indexed-ownership-overlaps" => indexed_ownership_overlaps(&root),
         "collect-ownership-overlaps" => collect_ownership_overlaps(&root),
         "stream-ownership-scan" => stream_ownership_scan(&root),
@@ -57,7 +59,7 @@ fn main() {
         "naive-list" => naive_list(&root),
         _ => {
             eprintln!(
-                "usage: context_bench seed|seed-handoffs|seed-ownership|sqlite-write|sqlite-write-batch|sqlite-lookup|naive-lookup|sqlite-preamble|naive-preamble|sqlite-handoff-preamble|full-handoff-preamble|preview-handoff-list|sqlite-ownership-preamble|collect-ownership-preamble|indexed-ownership-overlaps|collect-ownership-overlaps|stream-ownership-scan|collect-ownership-scan|stream-handoff-scan|collect-handoff-scan|sqlite-scan|naive-scan|sqlite-list|naive-list [dir]"
+                "usage: context_bench seed|seed-handoffs|seed-ownership|sqlite-write|sqlite-write-batch|sqlite-lookup|naive-lookup|sqlite-preamble|naive-preamble|sqlite-handoff-preamble|full-handoff-preamble|preview-handoff-list|sqlite-ownership-preamble|collect-ownership-preamble|indexed-edit-overlaps|collect-edit-overlaps|indexed-ownership-overlaps|collect-ownership-overlaps|stream-ownership-scan|collect-ownership-scan|stream-handoff-scan|collect-handoff-scan|sqlite-scan|naive-scan|sqlite-list|naive-list [dir]"
             );
             std::process::exit(2);
         }
@@ -558,6 +560,46 @@ fn collect_ownership_preamble(root: &Path) -> Result<String, String> {
         "collect_ownership_preamble renders=10 bytes={bytes} total_ms={:.3} per_render_us={:.3}",
         elapsed.as_secs_f64() * 1000.0,
         elapsed.as_secs_f64() * 100_000.0
+    ))
+}
+
+fn indexed_edit_overlaps(root: &Path) -> Result<String, String> {
+    let store = ContextStore::open(&root.join("sqlite")).map_err(|error| error.to_string())?;
+    let files = vec![PathBuf::from("root-0000/src/lib.rs")];
+    let started = Instant::now();
+    let mut matches = 0usize;
+    for _ in 0..1000 {
+        matches += store
+            .ownership_edit_overlaps(scope(), &files, None)
+            .map_err(|error| error.to_string())?
+            .len();
+    }
+    let elapsed = started.elapsed();
+    Ok(format!(
+        "indexed_edit_overlaps checks=1000 matches={matches} total_ms={:.3} per_check_us={:.3}",
+        elapsed.as_secs_f64() * 1000.0,
+        elapsed.as_secs_f64() * 1_000_000.0 / 1000.0
+    ))
+}
+
+fn collect_edit_overlaps(root: &Path) -> Result<String, String> {
+    let store = ContextStore::open(&root.join("sqlite")).map_err(|error| error.to_string())?;
+    let started = Instant::now();
+    let mut matches = 0usize;
+    for _ in 0..10 {
+        let ownership = store
+            .ownership(scope())
+            .map_err(|error| error.to_string())?;
+        matches += ownership
+            .iter()
+            .filter(|record| record.owned_globs.iter().any(|glob| glob == "root-0000/**"))
+            .count();
+    }
+    let elapsed = started.elapsed();
+    Ok(format!(
+        "collect_edit_overlaps checks=10 matches={matches} total_ms={:.3} per_check_us={:.3}",
+        elapsed.as_secs_f64() * 1000.0,
+        elapsed.as_secs_f64() * 1_000_000.0 / 10.0
     ))
 }
 

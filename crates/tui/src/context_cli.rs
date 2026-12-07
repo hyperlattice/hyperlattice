@@ -429,16 +429,27 @@ pub fn run(data_dir: PathBuf, command: ContextCommand) -> Result<()> {
                 open_questions: questions,
                 updated_at: Utc::now(),
             };
-            store
-                .record_handoff(scope, &handoff)
+            let overlaps = store
+                .record_handoff_with_overlaps(scope, &handoff)
                 .map_err(|error| eyre!("{error}"))?;
             if json {
-                print_json_line(&handoff)?;
+                print_json_line(&serde_json::json!({
+                    "handoff": handoff,
+                    "overlaps": overlaps,
+                }))?;
             } else {
                 println!(
                     "Recorded handoff for {}",
                     terminal_safe(&handoff.worker.to_string())
                 );
+                for overlap in &overlaps {
+                    eprintln!(
+                        "warning: {} overlaps {} owned by {}",
+                        terminal_safe(&overlap.changed_file),
+                        terminal_safe(&overlap.owned_glob),
+                        terminal_safe(&overlap.worker.to_string())
+                    );
+                }
             }
         }
         ContextCommand::Own {
