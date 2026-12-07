@@ -252,7 +252,7 @@ fn lookup_keys(entries: usize, lookups: usize) -> impl Iterator<Item = String> {
 
 fn sqlite_write(root: &Path, entries: usize, value_len: usize) -> Result<String, String> {
     let mut store = ContextStore::open(&root.join("sqlite")).map_err(|error| error.to_string())?;
-    let worker = hl_core::WorkerLabel::new("bench-writer");
+    let worker = hl_core::WorkerId::from_u128(424242);
     let value = value(value_len);
     let started = Instant::now();
     for index in 0..entries {
@@ -270,7 +270,7 @@ fn sqlite_write(root: &Path, entries: usize, value_len: usize) -> Result<String,
 
 fn sqlite_write_batch(root: &Path, entries: usize, value_len: usize) -> Result<String, String> {
     let mut store = ContextStore::open(&root.join("sqlite")).map_err(|error| error.to_string())?;
-    let worker = hl_core::WorkerLabel::new("bench-writer");
+    let worker = hl_core::WorkerId::from_u128(424242);
     let value = value(value_len);
     let started = Instant::now();
     let written = store
@@ -522,7 +522,7 @@ fn collect_ownership_preamble(root: &Path) -> Result<String, String> {
         bytes += ownership
             .iter()
             .take(3)
-            .map(|record| record.owned_globs.iter().map(String::len).sum::<usize>())
+            .map(|record| record.globs.iter().map(|glob| glob.len()).sum::<usize>())
             .sum::<usize>();
     }
     let elapsed = started.elapsed();
@@ -540,7 +540,7 @@ fn stream_ownership_scan(root: &Path) -> Result<String, String> {
         .fold_ownership(scope(), (0usize, 0usize), |(rows, bytes), record| {
             (
                 rows + 1,
-                bytes + record.owned_globs.iter().map(String::len).sum::<usize>(),
+                bytes + record.globs.iter().map(|glob| glob.len()).sum::<usize>(),
             )
         })
         .map_err(|error| error.to_string())?;
@@ -559,7 +559,7 @@ fn collect_ownership_scan(root: &Path) -> Result<String, String> {
         .map_err(|error| error.to_string())?;
     let bytes = ownership
         .iter()
-        .map(|record| record.owned_globs.iter().map(String::len).sum::<usize>())
+        .map(|record| record.globs.iter().map(|glob| glob.len()).sum::<usize>())
         .sum::<usize>();
     let elapsed = started.elapsed();
     Ok(format!(
