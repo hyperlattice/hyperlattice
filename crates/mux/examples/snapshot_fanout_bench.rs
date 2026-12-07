@@ -50,7 +50,8 @@ fn main() {
     for _ in 0..rounds {
         let mut frames = Vec::with_capacity(clients);
         for _ in 0..clients {
-            frames.push(encode_snapshot(black_box(&snapshot)));
+            let built = black_box(&snapshot).clone();
+            frames.push(encode_snapshot(black_box(&built)));
         }
         checksum = checksum.wrapping_add(frames.len());
         black_box(frames);

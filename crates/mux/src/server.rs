@@ -3866,6 +3866,24 @@ fn subscribe_events(
 
 type SnapshotCacheKey = (u64, WindowId, Vec<(PaneId, u64)>);
 
+enum SnapshotBuild {
+    Unchanged,
+    Snapshot(Snapshot),
+    CachedFrame(bytes::Bytes),
+}
+
+fn lookup_snapshot_frame(
+    state: &Arc<ServerState>,
+    session_id: &SessionId,
+    key: &SnapshotCacheKey,
+) -> Option<bytes::Bytes> {
+    let cache = state.snapshot_frames.lock().unwrap();
+    match cache.get(session_id) {
+        Some((cached_key, bytes)) if cached_key == key => Some(bytes.clone()),
+        _ => None,
+    }
+}
+
 fn cached_snapshot_frame(
     state: &Arc<ServerState>,
     session_id: &SessionId,
@@ -3890,25 +3908,35 @@ pub async fn render_attached(
 ) {
     let mut interval = tokio::time::interval(std::time::Duration::from_millis(16));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut last = None;
+    let mut last: Option<SnapshotCacheKey> = None;
     loop {
         if outgoing.is_closed() {
             break;
         }
         interval.tick().await;
-        match build_snapshot(&state, &session_id, last) {
-            Some((version, cache_key, Some(snapshot))) => {
-                last = Some(version);
+        match build_snapshot(&state, &session_id, last.as_ref()) {
+            Some((cache_key, SnapshotBuild::Snapshot(snapshot))) => {
                 let frame = Frame {
                     kind: wire::FRAME_SNAPSHOT,
                     payload: cached_snapshot_frame(&state, &session_id, &cache_key, &snapshot),
+                };
+                last = Some(cache_key);
+                if outgoing.try_send(frame).is_err() {
+                    tokio::time::sleep(std::time::Duration::from_millis(16)).await;
+                }
+            }
+            Some((cache_key, SnapshotBuild::CachedFrame(payload))) => {
+                last = Some(cache_key);
+                let frame = Frame {
+                    kind: wire::FRAME_SNAPSHOT,
+                    payload,
                 };
                 if outgoing.try_send(frame).is_err() {
                     tokio::time::sleep(std::time::Duration::from_millis(16)).await;
                 }
             }
-            Some((version, _, None)) => {
-                last = Some(version);
+            Some((cache_key, SnapshotBuild::Unchanged)) => {
+                last = Some(cache_key);
             }
             None => break,
         }
@@ -3918,19 +3946,9 @@ pub async fn render_attached(
 fn build_snapshot(
     state: &Arc<ServerState>,
     session_id: &SessionId,
-    unchanged_version: Option<u64>,
-) -> Option<(u64, SnapshotCacheKey, Option<Snapshot>)> {
-    let (
-        revision,
-        dirty_version,
-        window_id,
-        session_label,
-        window_label,
-        focused,
-        zoomed,
-        area,
-        pane_handles,
-    ) = {
+    unchanged_key: Option<&SnapshotCacheKey>,
+) -> Option<(SnapshotCacheKey, SnapshotBuild)> {
+    let (revision, window_id, session_label, window_label, focused, zoomed, area, pane_handles) = {
         let inner = state.inner.read().unwrap();
         let session = inner.sessions.get(session_id)?;
         let window = session.windows.get(session.active_window)?;
@@ -3941,17 +3959,14 @@ fn build_snapshot(
             rows: session.rows,
         };
         let pane_rects = layout_rects(&window.layout, area);
-        let mut dirty_version = session.revision;
         let mut pane_handles = Vec::with_capacity(pane_rects.len());
         for (pane_id, rect) in pane_rects {
             let handle = inner.panes.get(&pane_id).cloned()?;
             let pane_dirty = handle.dirty.load(Ordering::Relaxed);
-            dirty_version = dirty_version.wrapping_add(pane_dirty);
             pane_handles.push((pane_id, rect, handle, pane_dirty));
         }
         (
             session.revision,
-            dirty_version,
             window.id.clone(),
             session
                 .label
@@ -3975,10 +3990,13 @@ fn build_snapshot(
             .map(|(pane_id, _, _, pane_dirty)| (pane_id.clone(), *pane_dirty))
             .collect(),
     );
-    let handles = pane_handles;
-    if unchanged_version == Some(dirty_version) {
-        return Some((dirty_version, cache_key, None));
+    if unchanged_key == Some(&cache_key) {
+        return Some((cache_key, SnapshotBuild::Unchanged));
     }
+    if let Some(bytes) = lookup_snapshot_frame(state, session_id, &cache_key) {
+        return Some((cache_key, SnapshotBuild::CachedFrame(bytes)));
+    }
+    let handles = pane_handles;
     let mut panes = Vec::with_capacity(handles.len());
     for (pane_id, mut rect, handle, pane_dirty) in handles {
         if zoomed.as_ref().is_some_and(|zoomed| *zoomed != pane_id) {
@@ -4020,9 +4038,8 @@ fn build_snapshot(
         });
     }
     Some((
-        dirty_version,
         cache_key,
-        Some(Snapshot {
+        SnapshotBuild::Snapshot(Snapshot {
             revision,
             cols: area.cols,
             rows: area.rows,
