@@ -174,27 +174,12 @@ fn write_streamed_event_id<'a>(
 ) -> &'a str {
     scratch.clear();
     scratch.push_str("acp:");
-    scratch.push_str(clip_stream_text(session_id, 256));
+    scratch.push_str(session_id);
     scratch.push(':');
     scratch.push_str(kind.as_str());
     scratch.push(':');
-    scratch.push_str(clip_stream_text(message_id, 256));
+    scratch.push_str(message_id);
     scratch
-}
-
-fn clip_stream_text(text: &str, max_bytes: usize) -> &str {
-    if text.len() <= max_bytes {
-        return text;
-    }
-    let mut end = 0;
-    for (index, character) in text.char_indices() {
-        let next = index + character.len_utf8();
-        if next > max_bytes {
-            break;
-        }
-        end = next;
-    }
-    &text[..end]
 }
 
 struct CacheRestoreGuard<'a> {
@@ -623,6 +608,25 @@ impl CloudFleetDriver {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn streamed_event_keys_do_not_truncate_long_ids_into_collisions() {
+        let mut scratch = String::new();
+        let prefix = "m".repeat(300);
+        let first = write_streamed_event_id(
+            &mut scratch,
+            "devin-one",
+            StreamMessageKind::AgentMessage,
+            &format!("{prefix}-one"),
+        )
+        .to_owned();
+        let second = write_streamed_event_id(
+            &mut scratch,
+            "devin-one",
+            StreamMessageKind::AgentMessage,
+            &format!("{prefix}-two"),
+        );
+        assert_ne!(first, second);
+    }
 
     #[test]
     fn evicted_chunks_are_not_resurrected_but_snapshots_can_recover() {
