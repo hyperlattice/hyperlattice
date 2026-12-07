@@ -319,6 +319,27 @@ fn handoffs_warn_when_changed_files_overlap_other_ownership() {
     assert!(stderr.contains("crates/engine/**"), "{stderr}");
     assert!(stderr.contains("worker-a"), "{stderr}");
 
+    let absolute = std::env::current_dir()
+        .unwrap()
+        .join("crates/engine/src/context.rs");
+    let absolute = absolute.to_str().unwrap().to_owned();
+    let absolute_output = context(
+        dir.path(),
+        "worker-d",
+        &[
+            "handoff",
+            "--run",
+            RUN,
+            "--summary",
+            "absolute overlap",
+            "--files",
+            absolute.as_str(),
+        ],
+    );
+    assert_ok(&absolute_output);
+    let stderr = String::from_utf8(absolute_output.stderr).unwrap();
+    assert!(stderr.contains("warning:"), "{stderr}");
+
     let json = context(
         dir.path(),
         "worker-c",

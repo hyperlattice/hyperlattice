@@ -176,12 +176,6 @@ pub(super) fn ownership_overlaps_in(
 }
 
 pub(super) fn normalized_changed_file(path: &Path) -> Result<String> {
-    if path.is_absolute()
-        && let Ok(current_dir) = std::env::current_dir()
-        && let Ok(relative) = path.strip_prefix(current_dir)
-    {
-        return normalized_changed_file(relative);
-    }
     let mut components = Vec::new();
     for component in path.components() {
         match component {
@@ -242,7 +236,7 @@ pub(super) fn ownership_edit_overlaps_in(
          ORDER BY worker, glob_index",
     )?;
     let mut ownership = connection.prepare_cached(
-        "SELECT json_extract(owned_globs_json, ?3)
+        "SELECT json_extract(owned_globs_json, ?3), worktree_path
          FROM ownership WHERE scope = ?1 AND worker = ?2",
     )?;
     for changed_path in changed_files {
@@ -261,17 +255,31 @@ pub(super) fn ownership_edit_overlaps_in(
                 continue;
             }
             let json_path = format!("$[{glob_index}]");
-            let owned_glob = ownership
-                .query_row(params![scope_key, worker, json_path], |ownership_row| {
-                    ownership_row.get::<_, Option<String>>(0)
+            let owned_row =
+                ownership.query_row(params![scope_key, worker, json_path], |ownership_row| {
+                    Ok((
+                        ownership_row.get::<_, Option<String>>(0)?,
+                        ownership_row.get::<_, Option<String>>(1)?,
+                    ))
                 });
-            let Ok(Some(owned_glob)) = owned_glob else {
+            let Ok((Some(owned_glob), worktree_path)) = owned_row else {
                 continue;
             };
             let matcher = globset::Glob::new(&normalized_glob_pattern(&owned_glob))
                 .map(|glob| glob.compile_matcher())
                 .ok();
-            if !matcher.is_some_and(|matcher| matcher.is_match(&changed_file)) {
+            let Some(matcher) = matcher else {
+                continue;
+            };
+            let matches_worktree_relative = changed_path.is_absolute()
+                && worktree_path.as_deref().is_some_and(|worktree| {
+                    changed_path
+                        .strip_prefix(worktree)
+                        .ok()
+                        .and_then(|relative| normalized_changed_file(relative).ok())
+                        .is_some_and(|relative| matcher.is_match(relative))
+                });
+            if !matcher.is_match(&changed_file) && !matches_worktree_relative {
                 continue;
             }
             if !overlaps.iter().any(|overlap: &OwnershipEditOverlap| {
@@ -886,14 +894,14 @@ mod tests {
     }
 
     #[test]
-    fn ownership_edit_overlaps_normalize_dot_globs_and_current_dir_absolute_paths() {
-        let (_dir, mut store) = store();
+    fn ownership_edit_overlaps_normalize_dot_globs_and_worktree_absolute_paths() {
+        let (dir, mut store) = store();
         store
             .set_ownership(
                 scope(),
                 &OwnershipRecord {
                     worker: WorkerLabel::new("worker-a"),
-                    worktree_path: None,
+                    worktree_path: Some(dir.path().to_path_buf()),
                     branch: None,
                     owned_globs: vec!["./src/**".into()],
                     updated_at: chrono::Utc::now(),
@@ -907,13 +915,20 @@ mod tests {
                 .len(),
             1
         );
-        let absolute = std::env::current_dir().unwrap().join("src/lib.rs");
+        let absolute = dir.path().join("src/lib.rs");
         assert_eq!(
             store
                 .ownership_edit_overlaps(scope(), &[absolute], None)
                 .unwrap()
                 .len(),
             1
+        );
+        let nested_absolute = dir.path().join("crates/engine/src/lib.rs");
+        assert!(
+            store
+                .ownership_edit_overlaps(scope(), &[nested_absolute], None)
+                .unwrap()
+                .is_empty()
         );
     }
 

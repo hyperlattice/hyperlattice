@@ -157,9 +157,14 @@ pub(super) fn own(store: &mut ContextStore, scope: ContextScopeArgs, globs: Vec<
                 bail!("pass at least one --glob");
             }
             let worker = context_worker(worker)?;
+            let worktree_path = match worktree {
+                Some(path) if path.is_absolute() => path,
+                Some(path) => std::env::current_dir()?.join(path),
+                None => std::env::current_dir()?,
+            };
             let ownership = OwnershipRecord {
                 worker,
-                worktree_path: worktree,
+                worktree_path: Some(worktree_path),
                 branch,
                 owned_globs: globs,
                 updated_at: Utc::now(),

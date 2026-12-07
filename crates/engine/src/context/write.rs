@@ -404,6 +404,11 @@ impl ContextStore {
             .worktree_path
             .as_ref()
             .map(|path| {
+                let path = if path.is_absolute() {
+                    path.clone()
+                } else {
+                    std::env::current_dir()?.join(path)
+                };
                 path.to_str()
                     .map(str::to_owned)
                     .ok_or_else(|| invalid("ownership worktree path must be valid UTF-8"))
