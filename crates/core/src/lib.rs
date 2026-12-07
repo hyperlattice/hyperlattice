@@ -38,9 +38,10 @@ pub use orchestration_codec::{
 };
 pub use orchestration_context_codec::{
     ContextCodecError, ContextEntryVisitor, MAX_COMPRESSED_SHARED_CONTEXT_EXPANSION,
-    decode_shared_context, decode_shared_context_lz4, decode_shared_context_lz4_with_limit,
-    encode_shared_context, encode_shared_context_lz4, scan_shared_context_entries,
-    scan_shared_context_entries_lz4,
+    SharedContextVisitor, decode_shared_context, decode_shared_context_lz4,
+    decode_shared_context_lz4_with_limit, encode_shared_context, encode_shared_context_lz4,
+    scan_shared_context, scan_shared_context_entries, scan_shared_context_entries_lz4,
+    scan_shared_context_lz4, scan_shared_context_metadata,
 };
 pub use protocol::{
     Attachment, EngineCommand, EngineEvent, HistorySearchHit, NativeLaunch, Notice, NoticeLevel,

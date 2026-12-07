@@ -757,6 +757,175 @@ pub trait ContextEntryVisitor {
     }
 }
 
+pub trait SharedContextVisitor: ContextEntryVisitor {
+    fn run(&mut self, _run: OrchestrationRunId) {}
+    fn project(&mut self, _project: ProjectId) {}
+    fn brief_goal(&mut self, _goal: &str) {}
+    fn brief_constraint(&mut self, _constraint: &str) {}
+    fn brief_verification_command(&mut self, _command: &str) {}
+    fn brief_updated_at(&mut self, _at: DateTime<Utc>) {}
+    fn ownership_record(
+        &mut self,
+        _worker: WorkerId,
+        _label: &str,
+        _worktree: &str,
+        _branch: Option<&str>,
+    ) {
+    }
+    fn ownership_glob(&mut self, _worker: WorkerId, _glob: &str) {}
+    fn handoff_changed_file(&mut self, _worker: WorkerId, _path: &str) {}
+    fn handoff_open_question(&mut self, _worker: WorkerId, _question: &str) {}
+    fn handoff_record(
+        &mut self,
+        _worker: WorkerId,
+        _summary: &str,
+        _branch: Option<&str>,
+        _verification_status: VerificationStatus,
+        _updated_at: DateTime<Utc>,
+    ) {
+    }
+}
+
+fn borrowed_string_at<'a>(strings: &[&'a str], index: usize) -> Result<&'a str, ContextCodecError> {
+    strings
+        .get(index)
+        .copied()
+        .ok_or(ContextCodecError::InvalidVarInt)
+}
+
+fn borrowed_worker_at(workers: &[WorkerId], index: usize) -> Result<WorkerId, ContextCodecError> {
+    workers
+        .get(index)
+        .copied()
+        .ok_or(ContextCodecError::InvalidVarInt)
+}
+
+fn visit_string_vec<V: SharedContextVisitor>(
+    strings: &[&str],
+    reader: &mut Reader<'_>,
+    visitor: &mut V,
+    mut visit: impl FnMut(&mut V, &str),
+) -> Result<(), ContextCodecError> {
+    let count = reader.count()?;
+    for _ in 0..count {
+        visit(
+            visitor,
+            borrowed_string_at(strings, read_index(reader, strings.len())?)?,
+        );
+    }
+    Ok(())
+}
+
+pub fn scan_shared_context_metadata<V: SharedContextVisitor>(
+    bytes: &[u8],
+    visitor: &mut V,
+) -> Result<(), ContextCodecError> {
+    let mut reader = Reader::new(bytes);
+    if reader.bytes(MAGIC.len())? != MAGIC {
+        return Err(ContextCodecError::InvalidMagic);
+    }
+    let version = reader.byte()?;
+    if version != VERSION {
+        return Err(ContextCodecError::UnsupportedVersion(version));
+    }
+    let flags = reader.byte()?;
+    if flags & !0b111 != 0 {
+        return Err(ContextCodecError::InvalidVarInt);
+    }
+    if flags & 1 != 0 {
+        visitor.run(OrchestrationRunId(reader.uuid()?));
+    }
+    if flags & 2 != 0 {
+        visitor.project(ProjectId(reader.uuid()?));
+    }
+    let strings = read_borrowed_string_table(&mut reader)?;
+    let workers = read_worker_table(&mut reader)?;
+
+    if flags & 4 != 0 {
+        visitor.brief_goal(borrowed_string_at(
+            &strings,
+            read_index(&mut reader, strings.len())?,
+        )?);
+        visit_string_vec(&strings, &mut reader, visitor, |visitor, value| {
+            visitor.brief_constraint(value);
+        })?;
+        visit_string_vec(&strings, &mut reader, visitor, |visitor, value| {
+            visitor.brief_verification_command(value);
+        })?;
+        if let Some(at) = reader.optional_time()? {
+            visitor.brief_updated_at(at);
+        }
+    }
+
+    let ownership_count = reader.count()?;
+    for _ in 0..ownership_count {
+        let worker = borrowed_worker_at(&workers, read_index(&mut reader, workers.len())?)?;
+        let label = borrowed_string_at(&strings, read_index(&mut reader, strings.len())?)?;
+        let worktree = borrowed_string_at(&strings, read_index(&mut reader, strings.len())?)?;
+        let branch = if reader.bool()? {
+            Some(borrowed_string_at(
+                &strings,
+                read_index(&mut reader, strings.len())?,
+            )?)
+        } else {
+            None
+        };
+        visitor.ownership_record(worker, label, worktree, branch);
+        let glob_count = reader.count()?;
+        for _ in 0..glob_count {
+            visitor.ownership_glob(
+                worker,
+                borrowed_string_at(&strings, read_index(&mut reader, strings.len())?)?,
+            );
+        }
+    }
+
+    let handoff_count = reader.count()?;
+    for _ in 0..handoff_count {
+        let worker = borrowed_worker_at(&workers, read_index(&mut reader, workers.len())?)?;
+        let summary = borrowed_string_at(&strings, read_index(&mut reader, strings.len())?)?;
+        let file_count = reader.count()?;
+        for _ in 0..file_count {
+            visitor.handoff_changed_file(
+                worker,
+                borrowed_string_at(&strings, read_index(&mut reader, strings.len())?)?,
+            );
+        }
+        let branch = if reader.bool()? {
+            Some(borrowed_string_at(
+                &strings,
+                read_index(&mut reader, strings.len())?,
+            )?)
+        } else {
+            None
+        };
+        let verification_status = match reader.byte()? {
+            0 => VerificationStatus::Unknown,
+            1 => VerificationStatus::Ok,
+            2 => VerificationStatus::Blocked,
+            3 => VerificationStatus::Failed,
+            value => return Err(ContextCodecError::InvalidEnum(value)),
+        };
+        let question_count = reader.count()?;
+        for _ in 0..question_count {
+            visitor.handoff_open_question(
+                worker,
+                borrowed_string_at(&strings, read_index(&mut reader, strings.len())?)?,
+            );
+        }
+        visitor.handoff_record(worker, summary, branch, verification_status, reader.time()?);
+    }
+    Ok(())
+}
+
+pub fn scan_shared_context<V: SharedContextVisitor>(
+    bytes: &[u8],
+    visitor: &mut V,
+) -> Result<(), ContextCodecError> {
+    scan_shared_context_metadata(bytes, visitor)?;
+    scan_shared_context_entries(bytes, visitor)
+}
+
 fn read_borrowed_string_table<'a>(
     reader: &mut Reader<'a>,
 ) -> Result<Vec<&'a str>, ContextCodecError> {
@@ -1080,6 +1249,14 @@ pub fn scan_shared_context_entries_lz4<V: ContextEntryVisitor>(
     scan_shared_context_entries(&raw, visitor)
 }
 
+pub fn scan_shared_context_lz4<V: SharedContextVisitor>(
+    bytes: &[u8],
+    visitor: &mut V,
+) -> Result<(), ContextCodecError> {
+    let raw = decode_shared_context_lz4_with_limit(bytes, MAX_COMPRESSED_SHARED_CONTEXT_EXPANSION)?;
+    scan_shared_context(&raw, visitor)
+}
+
 pub const MAX_COMPRESSED_SHARED_CONTEXT_EXPANSION: usize = 256 * 1024 * 1024;
 
 pub fn encode_shared_context_lz4(context: &SharedContext) -> Result<Vec<u8>, ContextCodecError> {
@@ -1222,5 +1399,93 @@ mod tests {
         scan_shared_context_entries_lz4(&compressed, &mut visitor).unwrap();
         assert_eq!(visitor.count, context.entries.len());
         assert_eq!(visitor.versions, 7);
+    }
+
+    #[test]
+    fn full_scan_visits_metadata_and_entries() {
+        struct Visitor {
+            runs: usize,
+            projects: usize,
+            goals: usize,
+            ownership: usize,
+            globs: usize,
+            handoffs: usize,
+            files: usize,
+            entries: usize,
+        }
+        impl ContextEntryVisitor for Visitor {
+            fn context_entry(
+                &mut self,
+                _key: &str,
+                _value: &str,
+                _author_worker: Option<WorkerId>,
+                _version: u64,
+                _updated_at: CompactTimestamp,
+            ) {
+                self.entries += 1;
+            }
+        }
+        impl SharedContextVisitor for Visitor {
+            fn run(&mut self, _run: OrchestrationRunId) {
+                self.runs += 1;
+            }
+            fn project(&mut self, _project: ProjectId) {
+                self.projects += 1;
+            }
+            fn brief_goal(&mut self, _goal: &str) {
+                self.goals += 1;
+            }
+            fn ownership_record(
+                &mut self,
+                _worker: WorkerId,
+                _label: &str,
+                _worktree: &str,
+                _branch: Option<&str>,
+            ) {
+                self.ownership += 1;
+            }
+            fn ownership_glob(&mut self, _worker: WorkerId, _glob: &str) {
+                self.globs += 1;
+            }
+            fn handoff_changed_file(&mut self, _worker: WorkerId, _path: &str) {
+                self.files += 1;
+            }
+            fn handoff_record(
+                &mut self,
+                _worker: WorkerId,
+                _summary: &str,
+                _branch: Option<&str>,
+                _verification_status: VerificationStatus,
+                _updated_at: DateTime<Utc>,
+            ) {
+                self.handoffs += 1;
+            }
+        }
+
+        let compressed = encode_shared_context_lz4(&sample_context()).unwrap();
+        let mut visitor = Visitor {
+            runs: 0,
+            projects: 0,
+            goals: 0,
+            ownership: 0,
+            globs: 0,
+            handoffs: 0,
+            files: 0,
+            entries: 0,
+        };
+        scan_shared_context_lz4(&compressed, &mut visitor).unwrap();
+        assert_eq!(
+            (
+                visitor.runs,
+                visitor.projects,
+                visitor.goals,
+                visitor.ownership,
+                visitor.globs,
+                visitor.handoffs,
+                visitor.files,
+                visitor.entries,
+            ),
+            (1, 1, 1, 1, 1, 1, 1, 1)
+        );
     }
 }

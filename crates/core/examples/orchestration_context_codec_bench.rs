@@ -1,9 +1,10 @@
 use chrono::{DateTime, Utc};
 use hl_core::{
     CompactTimestamp, ContextEntry, ContextEntryVisitor, HandoffRecord, OrchestrationRunId,
-    OwnershipRecord, ProjectId, RunBrief, SharedContext, VerificationStatus, WorkerId, WorkerLabel,
-    decode_shared_context, decode_shared_context_lz4, encode_shared_context,
+    OwnershipRecord, ProjectId, RunBrief, SharedContext, SharedContextVisitor, VerificationStatus,
+    WorkerId, WorkerLabel, decode_shared_context, decode_shared_context_lz4, encode_shared_context,
     encode_shared_context_lz4, scan_shared_context_entries, scan_shared_context_entries_lz4,
+    scan_shared_context_lz4,
 };
 use std::hint::black_box;
 use std::path::PathBuf;
@@ -109,6 +110,14 @@ fn scan_compressed(bytes: &[u8]) -> usize {
     scan.checksum
 }
 
+impl SharedContextVisitor for EntryScan {}
+
+fn scan_full_compressed(bytes: &[u8]) -> usize {
+    let mut scan = EntryScan { checksum: 0 };
+    scan_shared_context_lz4(bytes, &mut scan).unwrap();
+    scan.checksum
+}
+
 fn scan_json(bytes: &[u8]) -> usize {
     let context: SharedContext = serde_json::from_slice(bytes).unwrap();
     context
@@ -157,11 +166,13 @@ fn run_workload(unique_values: bool) {
     let json_scan = bench(|| scan_json(black_box(&json)));
     let compact_scan = bench(|| scan_compact(black_box(&compact)));
     let compressed_scan = bench(|| scan_compressed(black_box(&compressed)));
+    let full_scan = bench(|| scan_full_compressed(black_box(&compressed)));
     assert_eq!(scan_json(&json), scan_compact(&compact));
     assert_eq!(scan_json(&json), scan_compressed(&compressed));
+    assert_eq!(scan_json(&json), scan_full_compressed(&compressed));
 
     println!(
-        "workload={} entries={} json_bytes={} compact_bytes={} compressed_bytes={} memory_reduction={:.2}x json_encode_us={} compact_encode_us={} encode_speedup={:.2}x compressed_encode_us={} json_decode_us={} compressed_decode_us={} decode_speedup={:.2}x compressed_decode_speedup={:.2}x json_scan_us={} compact_scan_us={} compressed_scan_us={} scan_speedup={:.2}x compressed_scan_speedup={:.2}x",
+        "workload={} entries={} json_bytes={} compact_bytes={} compressed_bytes={} memory_reduction={:.2}x json_encode_us={} compact_encode_us={} encode_speedup={:.2}x compressed_encode_us={} json_decode_us={} compressed_decode_us={} decode_speedup={:.2}x compressed_decode_speedup={:.2}x json_scan_us={} compact_scan_us={} compressed_scan_us={} scan_speedup={:.2}x compressed_scan_speedup={:.2}x full_scan_us={} full_scan_speedup={:.2}x",
         if unique_values {
             "unique-values"
         } else {
@@ -185,6 +196,8 @@ fn run_workload(unique_values: bool) {
         compressed_scan.as_micros(),
         json_scan.as_secs_f64() / compact_scan.as_secs_f64(),
         json_scan.as_secs_f64() / compressed_scan.as_secs_f64(),
+        full_scan.as_micros(),
+        json_scan.as_secs_f64() / full_scan.as_secs_f64(),
     );
 }
 
