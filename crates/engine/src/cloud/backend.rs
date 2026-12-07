@@ -1,5 +1,6 @@
 use super::acp::{
-    AcpCancellationOutcome, AcpPromptOutcome, AcpPromptSubmission, AcpSessionEvent, DevinAcpClient,
+    AcpCancellationOutcome, AcpPromptOutcome, AcpPromptSubmission, AcpSessionEvent,
+    AcpSessionStatusOutcome, DevinAcpClient,
 };
 use super::cli::{
     CliSpawnResult, CloudCliPrompt, CloudCliSpawnOptions, CommandSpec, DevinCloudCli,
@@ -156,6 +157,21 @@ impl DevinCloudBackend {
                 "Devin ACP streaming is not configured",
             ))?
             .stream_steered_prompt_submissions(prompts, on_event)
+            .await
+    }
+
+    /// Checks worker liveness and foreground state over one streaming
+    /// connection without resuming the sessions or replaying transcripts.
+    pub async fn stream_session_statuses(
+        &self,
+        session_ids: Vec<String>,
+    ) -> Result<Vec<AcpSessionStatusOutcome>, CloudError> {
+        self.acp
+            .as_ref()
+            .ok_or(CloudError::InvalidConfiguration(
+                "Devin ACP streaming is not configured",
+            ))?
+            .stream_session_statuses(session_ids)
             .await
     }
 
