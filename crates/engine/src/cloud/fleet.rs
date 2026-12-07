@@ -38,12 +38,18 @@ impl StreamMessageKind {
 struct CloudStreamProjection {
     caches: CloudWorkerCacheSet,
     usage: HashMap<String, CloudWorkerUsage>,
+    key_scratch: String,
 }
 
-fn ingest_streamed_event(event: &AcpSessionEvent, caches: &mut CloudWorkerCacheSet) {
+fn ingest_streamed_event(
+    event: &AcpSessionEvent,
+    caches: &mut CloudWorkerCacheSet,
+    key_scratch: &mut String,
+) {
     match &event.event {
         AcpStreamEvent::AgentText { message_id, text } => append_streamed_message(
             caches,
+            key_scratch,
             &event.session_id,
             StreamMessageKind::AgentMessage,
             message_id,
@@ -52,6 +58,7 @@ fn ingest_streamed_event(event: &AcpSessionEvent, caches: &mut CloudWorkerCacheS
         ),
         AcpStreamEvent::AgentThought { message_id, text } => append_streamed_message(
             caches,
+            key_scratch,
             &event.session_id,
             StreamMessageKind::AgentThought,
             message_id,
@@ -60,6 +67,7 @@ fn ingest_streamed_event(event: &AcpSessionEvent, caches: &mut CloudWorkerCacheS
         ),
         AcpStreamEvent::UserText { message_id, text } => append_streamed_message(
             caches,
+            key_scratch,
             &event.session_id,
             StreamMessageKind::UserMessage,
             message_id,
@@ -68,6 +76,7 @@ fn ingest_streamed_event(event: &AcpSessionEvent, caches: &mut CloudWorkerCacheS
         ),
         AcpStreamEvent::AgentMessageSnapshot { message_id, text } => replace_streamed_message(
             caches,
+            key_scratch,
             &event.session_id,
             StreamMessageKind::AgentMessage,
             message_id,
@@ -76,6 +85,7 @@ fn ingest_streamed_event(event: &AcpSessionEvent, caches: &mut CloudWorkerCacheS
         ),
         AcpStreamEvent::AgentThoughtSnapshot { message_id, text } => replace_streamed_message(
             caches,
+            key_scratch,
             &event.session_id,
             StreamMessageKind::AgentThought,
             message_id,
@@ -84,6 +94,7 @@ fn ingest_streamed_event(event: &AcpSessionEvent, caches: &mut CloudWorkerCacheS
         ),
         AcpStreamEvent::UserMessageSnapshot { message_id, text } => replace_streamed_message(
             caches,
+            key_scratch,
             &event.session_id,
             StreamMessageKind::UserMessage,
             message_id,
@@ -116,6 +127,7 @@ fn record_streamed_usage(event: &AcpSessionEvent, usage: &mut HashMap<String, Cl
 
 fn append_streamed_message(
     caches: &mut CloudWorkerCacheSet,
+    key_scratch: &mut String,
     session_id: &str,
     kind: StreamMessageKind,
     message_id: &str,
@@ -125,37 +137,43 @@ fn append_streamed_message(
     if text.is_empty() {
         return;
     }
-    let event_id = streamed_event_id(session_id, kind, message_id);
+    let event_id = write_streamed_event_id(key_scratch, session_id, kind, message_id);
     caches
         .ensure(session_id)
         .tail_mut()
-        .append_live(&event_id, source, text, unix_timestamp_now());
+        .append_live(event_id, source, text, unix_timestamp_now());
 }
 
 fn replace_streamed_message(
     caches: &mut CloudWorkerCacheSet,
+    key_scratch: &mut String,
     session_id: &str,
     kind: StreamMessageKind,
     message_id: &str,
     text: &str,
     source: MessageSource,
 ) {
-    let event_id = streamed_event_id(session_id, kind, message_id);
-    caches.ensure(session_id).tail_mut().replace_live(
-        &event_id,
-        source,
-        text,
-        unix_timestamp_now(),
-    );
+    let event_id = write_streamed_event_id(key_scratch, session_id, kind, message_id);
+    caches
+        .ensure(session_id)
+        .tail_mut()
+        .replace_live(event_id, source, text, unix_timestamp_now());
 }
 
-fn streamed_event_id(session_id: &str, kind: StreamMessageKind, message_id: &str) -> String {
-    format!(
-        "acp:{}:{}:{}",
-        clip_stream_text(session_id, 256),
-        kind.as_str(),
-        clip_stream_text(message_id, 256)
-    )
+fn write_streamed_event_id<'a>(
+    scratch: &'a mut String,
+    session_id: &str,
+    kind: StreamMessageKind,
+    message_id: &str,
+) -> &'a str {
+    scratch.clear();
+    scratch.push_str("acp:");
+    scratch.push_str(clip_stream_text(session_id, 256));
+    scratch.push(':');
+    scratch.push_str(kind.as_str());
+    scratch.push(':');
+    scratch.push_str(clip_stream_text(message_id, 256));
+    scratch
 }
 
 fn clip_stream_text(text: &str, max_bytes: usize) -> &str {
@@ -366,6 +384,7 @@ impl CloudFleetDriver {
         let projection = Arc::new(Mutex::new(CloudStreamProjection {
             caches: std::mem::take(&mut self.stream_caches),
             usage: std::mem::take(&mut self.usage),
+            key_scratch: String::new(),
         }));
         let callback_projection = Arc::clone(&projection);
         let restore_caches = CacheRestoreGuard {
@@ -376,7 +395,12 @@ impl CloudFleetDriver {
         let result = backend
             .stream_prompt_batch(prompts, move |event| {
                 if let Ok(mut projection) = callback_projection.lock() {
-                    ingest_streamed_event(&event, &mut projection.caches);
+                    let projection = &mut *projection;
+                    ingest_streamed_event(
+                        &event,
+                        &mut projection.caches,
+                        &mut projection.key_scratch,
+                    );
                     record_streamed_usage(&event, &mut projection.usage);
                 }
                 on_event(event);
@@ -421,6 +445,7 @@ impl CloudFleetDriver {
         let projection = Arc::new(Mutex::new(CloudStreamProjection {
             caches: std::mem::take(&mut self.stream_caches),
             usage: std::mem::take(&mut self.usage),
+            key_scratch: String::new(),
         }));
         let callback_projection = Arc::clone(&projection);
         let restore_caches = CacheRestoreGuard {
@@ -431,7 +456,12 @@ impl CloudFleetDriver {
         let result = backend
             .stream_steered_prompt_submissions(prompts, move |event| {
                 if let Ok(mut projection) = callback_projection.lock() {
-                    ingest_streamed_event(&event, &mut projection.caches);
+                    let projection = &mut *projection;
+                    ingest_streamed_event(
+                        &event,
+                        &mut projection.caches,
+                        &mut projection.key_scratch,
+                    );
                     record_streamed_usage(&event, &mut projection.usage);
                 }
                 on_event(event);
@@ -456,6 +486,7 @@ impl CloudFleetDriver {
         let projection = Arc::new(Mutex::new(CloudStreamProjection {
             caches: std::mem::take(&mut self.stream_caches),
             usage: std::mem::take(&mut self.usage),
+            key_scratch: String::new(),
         }));
         let callback_projection = Arc::clone(&projection);
         let restore_caches = CacheRestoreGuard {
@@ -466,7 +497,12 @@ impl CloudFleetDriver {
         let result = backend
             .stream_resumed_sessions(session_ids, move |event| {
                 if let Ok(mut projection) = callback_projection.lock() {
-                    ingest_streamed_event(&event, &mut projection.caches);
+                    let projection = &mut *projection;
+                    ingest_streamed_event(
+                        &event,
+                        &mut projection.caches,
+                        &mut projection.key_scratch,
+                    );
                     record_streamed_usage(&event, &mut projection.usage);
                 }
                 on_event(event);
@@ -576,9 +612,11 @@ mod tests {
     #[test]
     fn evicted_chunks_are_not_resurrected_but_snapshots_can_recover() {
         let mut caches = CloudWorkerCacheSet::default();
+        let mut scratch = String::new();
         for index in 0..129 {
             append_streamed_message(
                 &mut caches,
+                &mut scratch,
                 "devin-one",
                 StreamMessageKind::AgentMessage,
                 &format!("message-{index}"),
@@ -588,6 +626,7 @@ mod tests {
         }
         append_streamed_message(
             &mut caches,
+            &mut scratch,
             "devin-one",
             StreamMessageKind::AgentMessage,
             "message-0",
@@ -596,6 +635,7 @@ mod tests {
         );
         replace_streamed_message(
             &mut caches,
+            &mut scratch,
             "devin-one",
             StreamMessageKind::AgentMessage,
             "message-0",
@@ -618,9 +658,11 @@ mod tests {
     #[test]
     fn live_chunks_are_visible_before_turn_completion() {
         let mut caches = CloudWorkerCacheSet::default();
+        let mut scratch = String::new();
         for text in ["hello", " world"] {
             append_streamed_message(
                 &mut caches,
+                &mut scratch,
                 "devin-one",
                 StreamMessageKind::AgentMessage,
                 "message",
@@ -636,8 +678,10 @@ mod tests {
     #[test]
     fn snapshots_replace_live_messages_without_duplicating_them() {
         let mut caches = CloudWorkerCacheSet::default();
+        let mut scratch = String::new();
         append_streamed_message(
             &mut caches,
+            &mut scratch,
             "devin-one",
             StreamMessageKind::AgentMessage,
             "message",
@@ -646,6 +690,7 @@ mod tests {
         );
         replace_streamed_message(
             &mut caches,
+            &mut scratch,
             "devin-one",
             StreamMessageKind::AgentMessage,
             "message",
@@ -664,8 +709,10 @@ mod tests {
     #[test]
     fn message_kinds_have_independent_id_spaces() {
         let mut caches = CloudWorkerCacheSet::default();
+        let mut scratch = String::new();
         append_streamed_message(
             &mut caches,
+            &mut scratch,
             "devin-one",
             StreamMessageKind::UserMessage,
             "same",
@@ -674,6 +721,7 @@ mod tests {
         );
         append_streamed_message(
             &mut caches,
+            &mut scratch,
             "devin-one",
             StreamMessageKind::AgentMessage,
             "same",
@@ -692,8 +740,10 @@ mod tests {
     #[test]
     fn empty_snapshots_clear_retained_output_without_creating_rows() {
         let mut caches = CloudWorkerCacheSet::default();
+        let mut scratch = String::new();
         append_streamed_message(
             &mut caches,
+            &mut scratch,
             "devin-one",
             StreamMessageKind::AgentMessage,
             "message",
@@ -702,6 +752,7 @@ mod tests {
         );
         replace_streamed_message(
             &mut caches,
+            &mut scratch,
             "devin-one",
             StreamMessageKind::AgentMessage,
             "message",
@@ -718,6 +769,7 @@ mod tests {
         );
         replace_streamed_message(
             &mut caches,
+            &mut scratch,
             "devin-one",
             StreamMessageKind::AgentMessage,
             "absent",
@@ -727,6 +779,7 @@ mod tests {
         assert_eq!(caches.get("devin-one").unwrap().tail().len(), 0);
         append_streamed_message(
             &mut caches,
+            &mut scratch,
             "devin-one",
             StreamMessageKind::AgentMessage,
             "absent",
@@ -756,10 +809,13 @@ mod tests {
         let projection = Arc::new(Mutex::new(CloudStreamProjection {
             caches: std::mem::take(&mut caches),
             usage: HashMap::new(),
+            key_scratch: String::new(),
         }));
         if let Ok(mut projection) = projection.lock() {
+            let mut scratch = String::new();
             append_streamed_message(
                 &mut projection.caches,
+                &mut scratch,
                 "devin-one",
                 StreamMessageKind::AgentMessage,
                 "message",
