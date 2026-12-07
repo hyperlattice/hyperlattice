@@ -493,3 +493,20 @@ fn import_reads_round_tripped_list_output_file() {
     assert_ok(&output);
     assert_eq!(output.stdout, b"sqlite\n");
 }
+
+#[test]
+fn import_rejects_positional_array_entries() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = context_with_stdin(
+        dir.path(),
+        "worker-a",
+        &["import", "--run", RUN],
+        "[\"contract\",\"wrong-shape\"]\n",
+    );
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("invalid context entry JSON"), "{stderr}");
+    let output = context(dir.path(), "reader", &["list", "--run", RUN]);
+    assert_ok(&output);
+    assert_eq!(output.stdout, b"");
+}

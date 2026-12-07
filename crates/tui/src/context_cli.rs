@@ -298,10 +298,24 @@ fn truncate_bytes(value: &str, max_bytes: usize) -> &str {
     &value[..end]
 }
 
-#[derive(serde::Deserialize)]
-struct ImportEntry {
-    key: String,
-    value: String,
+fn import_string_field(
+    object: &mut serde_json::Map<String, serde_json::Value>,
+    field: &str,
+) -> std::result::Result<String, String> {
+    match object.remove(field) {
+        Some(serde_json::Value::String(value)) => Ok(value),
+        _ => Err(format!(
+            "context entry object requires a string `{field}` field"
+        )),
+    }
+}
+
+fn parse_import_entry(line: &str) -> std::result::Result<(String, String), String> {
+    let mut object: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(line).map_err(|error| error.to_string())?;
+    let key = import_string_field(&mut object, "key")?;
+    let value = import_string_field(&mut object, "value")?;
+    Ok((key, value))
 }
 
 fn print_json_line(value: &impl serde::Serialize) -> Result<()> {

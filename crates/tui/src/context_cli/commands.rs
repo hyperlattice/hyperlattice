@@ -85,16 +85,12 @@ pub(super) fn import(store: &mut ContextStore, scope: ContextScopeArgs, file: Op
                 if line.trim().is_empty() {
                     return None;
                 }
-                Some(
-                    serde_json::from_str::<ImportEntry>(&line)
-                        .map(|entry| (entry.key, entry.value))
-                        .map_err(|error| {
-                            ContextError::InvalidInput(format!(
-                                "invalid context entry JSON on import line {}: {error}",
-                                index + 1
-                            ))
-                        }),
-                )
+                Some(parse_import_entry(&line).map_err(|error| {
+                    ContextError::InvalidInput(format!(
+                        "invalid context entry JSON on import line {}: {error}",
+                        index + 1
+                    ))
+                }))
             });
             let imported = store
                 .try_set_entries(scope, entries, Some(&worker_id))
