@@ -1,11 +1,241 @@
-use super::acp::{AcpPromptOutcome, AcpSessionEvent};
+use super::acp::{AcpPromptOutcome, AcpSessionEvent, AcpStreamEvent, AcpStreamState};
 use super::backend::{CloudFleetSyncOutcome, CloudWorkerSpawn, DevinCloudBackend};
 use super::cli::CommandSpec;
 use super::client::CloudError;
 use super::directory::{CloudSessionDirectory, CloudSessionSummary};
 use super::tail::{CloudWorkerCache, CloudWorkerCacheSet, WorkerStatusSnapshot};
-use super::types::{DevinSession, SessionsQuery, SessionsSyncState};
+use super::types::{DevinSession, MessageSource, SessionsQuery, SessionsSyncState};
+use std::collections::{HashMap, VecDeque};
 use std::ffi::OsStr;
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const STREAM_ASSEMBLY_MAX_MESSAGES: usize = 128;
+const STREAM_ASSEMBLY_MAX_BYTES: usize = 128 * 1024;
+const STREAM_MESSAGE_MAX_BYTES: usize = 16 * 1024;
+
+#[derive(Clone, Debug)]
+struct PendingStreamedMessage {
+    source: MessageSource,
+    text: String,
+}
+
+/// Bounded assembly buffer for streaming chunks.
+///
+/// ACP chunks are incremental, while the transcript cache stores complete
+/// messages. Chunks are therefore coalesced by their service-provided message id
+/// and written to the bounded tail only when a turn reaches idle or when the
+/// assembly budget requires eviction. The budget is independent of stream size,
+/// so a malicious or malformed event flood cannot grow driver memory linearly.
+struct CloudStreamProjection {
+    caches: CloudWorkerCacheSet,
+    assembly: StreamedMessageAssembly,
+}
+
+#[derive(Debug, Default)]
+struct StreamedMessageAssembly {
+    entries: HashMap<(String, String), PendingStreamedMessage>,
+    order: VecDeque<(String, String)>,
+    bytes: usize,
+}
+
+impl StreamedMessageAssembly {
+    fn ingest(&mut self, event: &AcpSessionEvent, caches: &mut CloudWorkerCacheSet) {
+        match &event.event {
+            AcpStreamEvent::AgentText { message_id, text } => self.append(
+                &event.session_id,
+                message_id,
+                text,
+                MessageSource::Devin,
+                caches,
+            ),
+            AcpStreamEvent::AgentThought { message_id, text } => self.append(
+                &event.session_id,
+                message_id,
+                text,
+                MessageSource::Devin,
+                caches,
+            ),
+            AcpStreamEvent::UserText { message_id, text } => self.append(
+                &event.session_id,
+                message_id,
+                text,
+                MessageSource::User,
+                caches,
+            ),
+            AcpStreamEvent::AgentMessageSnapshot { message_id, text } => self.replace(
+                &event.session_id,
+                message_id,
+                text,
+                MessageSource::Devin,
+                caches,
+            ),
+            AcpStreamEvent::AgentThoughtSnapshot { message_id, text } => self.replace(
+                &event.session_id,
+                message_id,
+                text,
+                MessageSource::Devin,
+                caches,
+            ),
+            AcpStreamEvent::UserMessageSnapshot { message_id, text } => self.replace(
+                &event.session_id,
+                message_id,
+                text,
+                MessageSource::User,
+                caches,
+            ),
+            AcpStreamEvent::State(AcpStreamState::Idle { .. }) => {
+                self.flush_session(&event.session_id, caches);
+            }
+            AcpStreamEvent::State(_) => {}
+        }
+    }
+
+    fn append(
+        &mut self,
+        session_id: &str,
+        message_id: &str,
+        text: &str,
+        source: MessageSource,
+        caches: &mut CloudWorkerCacheSet,
+    ) {
+        let key = (
+            clip_stream_text(session_id, 256).to_owned(),
+            clip_stream_text(message_id, 256).to_owned(),
+        );
+        if !self.entries.contains_key(&key) {
+            self.order.push_back(key.clone());
+            self.entries.insert(
+                key.clone(),
+                PendingStreamedMessage {
+                    source,
+                    text: String::new(),
+                },
+            );
+        }
+        if let Some(pending) = self.entries.get_mut(&key) {
+            let remaining = STREAM_MESSAGE_MAX_BYTES.saturating_sub(pending.text.len());
+            let addition = clip_stream_text(text, remaining);
+            self.bytes = self.bytes.saturating_add(addition.len());
+            pending.text.push_str(addition);
+        }
+        self.enforce_budget(caches);
+    }
+
+    fn replace(
+        &mut self,
+        session_id: &str,
+        message_id: &str,
+        text: &str,
+        source: MessageSource,
+        caches: &mut CloudWorkerCacheSet,
+    ) {
+        let key = (
+            clip_stream_text(session_id, 256).to_owned(),
+            clip_stream_text(message_id, 256).to_owned(),
+        );
+        if !self.entries.contains_key(&key) {
+            self.order.push_back(key.clone());
+        }
+        let text = clip_stream_text(text, STREAM_MESSAGE_MAX_BYTES).to_owned();
+        match self.entries.entry(key) {
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                self.bytes = self
+                    .bytes
+                    .saturating_sub(entry.get().text.len())
+                    .saturating_add(text.len());
+                entry.get_mut().source = source;
+                entry.get_mut().text = text;
+            }
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                self.bytes = self.bytes.saturating_add(text.len());
+                entry.insert(PendingStreamedMessage { source, text });
+            }
+        }
+        self.enforce_budget(caches);
+    }
+
+    fn enforce_budget(&mut self, caches: &mut CloudWorkerCacheSet) {
+        while self.entries.len() > STREAM_ASSEMBLY_MAX_MESSAGES
+            || self.bytes > STREAM_ASSEMBLY_MAX_BYTES
+        {
+            let Some(key) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(pending) = self.entries.remove(&key) {
+                self.bytes = self.bytes.saturating_sub(pending.text.len());
+                push_streamed_message(caches, &key.0, &key.1, pending);
+            }
+        }
+    }
+
+    fn flush_session(&mut self, session_id: &str, caches: &mut CloudWorkerCacheSet) {
+        let keys: Vec<_> = self
+            .order
+            .iter()
+            .filter(|(id, _)| id == clip_stream_text(session_id, 256))
+            .cloned()
+            .collect();
+        for key in keys {
+            if let Some(pending) = self.entries.remove(&key) {
+                self.bytes = self.bytes.saturating_sub(pending.text.len());
+                push_streamed_message(caches, &key.0, &key.1, pending);
+            }
+        }
+        self.order
+            .retain(|(id, _)| id != clip_stream_text(session_id, 256));
+    }
+
+    fn flush_all(&mut self, caches: &mut CloudWorkerCacheSet) {
+        let keys: Vec<_> = self.order.drain(..).collect();
+        self.bytes = 0;
+        for key in keys {
+            if let Some(pending) = self.entries.remove(&key) {
+                push_streamed_message(caches, &key.0, &key.1, pending);
+            }
+        }
+    }
+}
+
+fn push_streamed_message(
+    caches: &mut CloudWorkerCacheSet,
+    session_id: &str,
+    message_id: &str,
+    pending: PendingStreamedMessage,
+) {
+    if pending.text.is_empty() {
+        return;
+    }
+    let event_id = format!("acp:{session_id}:{message_id}");
+    caches.ensure(session_id).tail_mut().push(
+        &event_id,
+        pending.source,
+        &pending.text,
+        unix_timestamp_now(),
+    );
+}
+
+fn clip_stream_text(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = 0;
+    for (index, character) in text.char_indices() {
+        let next = index + character.len_utf8();
+        if next > max_bytes {
+            break;
+        }
+        end = next;
+    }
+    &text[..end]
+}
+
+fn unix_timestamp_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs().min(i64::MAX as u64) as i64)
+        .unwrap_or(0)
+}
 
 /// Owned cloud-worker fleet driver used by the orchestrator control plane.
 ///
@@ -128,33 +358,81 @@ impl CloudFleetDriver {
     }
 
     /// Runs prompts over the backend's multiplexed streaming transport and
-    /// returns their first-turn outcomes. Streamed events remain tagged by
-    /// worker session id so orchestration code can project them without a
-    /// per-worker polling loop.
+    /// returns their first-turn outcomes. Streamed chunks are coalesced by ACP
+    /// message id into the worker's bounded transcript tail before invoking the
+    /// caller's event callback, so consumers get incremental events without a
+    /// per-worker REST polling loop or unbounded assembly memory.
     pub async fn stream_prompt_batch<F>(
-        &self,
+        &mut self,
         prompts: Vec<String>,
-        on_event: F,
+        mut on_event: F,
     ) -> Result<Vec<AcpPromptOutcome>, CloudError>
     where
         F: FnMut(AcpSessionEvent) + Send + 'static,
     {
-        self.backend.stream_prompt_batch(prompts, on_event).await
+        let backend = &self.backend;
+        let projection = Arc::new(Mutex::new(CloudStreamProjection {
+            caches: std::mem::take(&mut self.caches),
+            assembly: StreamedMessageAssembly::default(),
+        }));
+        let callback_projection = Arc::clone(&projection);
+        let result = backend
+            .stream_prompt_batch(prompts, move |event| {
+                if let Ok(mut projection) = callback_projection.lock() {
+                    let projection = &mut *projection;
+                    let assembly = &mut projection.assembly;
+                    let caches = &mut projection.caches;
+                    assembly.ingest(&event, caches);
+                }
+                on_event(event);
+            })
+            .await;
+        if let Ok(mut projection) = projection.lock() {
+            let projection = &mut *projection;
+            let assembly = &mut projection.assembly;
+            let caches = &mut projection.caches;
+            assembly.flush_all(caches);
+            self.caches = std::mem::take(&mut projection.caches);
+        }
+        result
     }
 
     /// Reattaches existing workers through the streaming transport without
-    /// replaying transcript history.
+    /// replaying transcript history. New streamed output is folded into the
+    /// same bounded per-worker transcript tails as newly started workers.
     pub async fn stream_resumed_sessions<F>(
-        &self,
+        &mut self,
         session_ids: Vec<String>,
-        on_event: F,
+        mut on_event: F,
     ) -> Result<Vec<AcpPromptOutcome>, CloudError>
     where
         F: FnMut(AcpSessionEvent) + Send + 'static,
     {
-        self.backend
-            .stream_resumed_sessions(session_ids, on_event)
-            .await
+        let backend = &self.backend;
+        let projection = Arc::new(Mutex::new(CloudStreamProjection {
+            caches: std::mem::take(&mut self.caches),
+            assembly: StreamedMessageAssembly::default(),
+        }));
+        let callback_projection = Arc::clone(&projection);
+        let result = backend
+            .stream_resumed_sessions(session_ids, move |event| {
+                if let Ok(mut projection) = callback_projection.lock() {
+                    let projection = &mut *projection;
+                    let assembly = &mut projection.assembly;
+                    let caches = &mut projection.caches;
+                    assembly.ingest(&event, caches);
+                }
+                on_event(event);
+            })
+            .await;
+        if let Ok(mut projection) = projection.lock() {
+            let projection = &mut *projection;
+            let assembly = &mut projection.assembly;
+            let caches = &mut projection.caches;
+            assembly.flush_all(caches);
+            self.caches = std::mem::take(&mut projection.caches);
+        }
+        result
     }
 
     /// Performs one incremental fleet synchronization tick.

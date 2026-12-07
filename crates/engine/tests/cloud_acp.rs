@@ -1,7 +1,8 @@
 use futures_util::{SinkExt, StreamExt};
 use hl_engine::cloud::{
     AcpStreamEvent, AcpStreamState, CloudError, CloudFleetDriver, CloudStreamPromptState,
-    CloudStreamSession, DevinAcpClient, DevinCloudBackend, DevinCloudCli, SessionsQuery,
+    CloudStreamSession, DevinAcpClient, DevinCloudBackend, DevinCloudCli, MessageSource,
+    SessionsQuery,
 };
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
@@ -693,6 +694,8 @@ async fn fleet_driver_uses_configured_streaming_backend() {
                     websocket.send(Message::Text(response(&id, json!({"messageId":"user-message"})).into())).await.unwrap();
                     for update in [
                         json!({"sessionUpdate":"state_update","state":"running"}),
+                        json!({"sessionUpdate":"agent_message_chunk","messageId":"agent-message","content":{"type":"text","text":"hello"}}),
+                        json!({"sessionUpdate":"agent_message_chunk","messageId":"agent-message","content":{"type":"text","text":" world"}}),
                         json!({"sessionUpdate":"state_update","state":"idle","stopReason":"end_turn"}),
                     ] {
                         websocket.send(Message::Text(notification("devin-one", update).into())).await.unwrap();
@@ -709,11 +712,16 @@ async fn fleet_driver_uses_configured_streaming_backend() {
     )
     .unwrap();
     let backend = DevinCloudBackend::new(None, DevinCloudCli::default()).with_acp(Some(acp));
-    let driver = CloudFleetDriver::new(backend, SessionsQuery::default());
+    let mut driver = CloudFleetDriver::new(backend, SessionsQuery::default());
     let outcomes = driver
         .stream_prompt_batch(vec!["hello".to_owned()], |_| {})
         .await
         .unwrap();
     assert_eq!(outcomes[0].session_id, "devin-one");
+    let cache = driver.cache("devin-one").unwrap();
+    let message = cache.tail().latest().unwrap();
+    assert_eq!(message.event_id, "acp:devin-one:agent-message");
+    assert_eq!(message.source, MessageSource::Devin);
+    assert_eq!(message.text, "hello world");
     server.abort();
 }
