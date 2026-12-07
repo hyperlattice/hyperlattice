@@ -608,10 +608,9 @@ impl ContextStore {
             Some(worker),
             Some(worker),
         )?;
-        transaction.commit()?;
-        let ownership = self
-            .ownership_for_worker(run, worker)?
+        let ownership = read_ownership_for_worker(&transaction, run, worker)?
             .ok_or(ContextError::RunNotFound(run))?;
+        transaction.commit()?;
         Ok((ownership, update))
     }
 
@@ -716,33 +715,7 @@ impl ContextStore {
         run: OrchestrationRunId,
         worker: &str,
     ) -> Result<Option<OwnershipRecord>> {
-        let mut statement = self.connection.prepare_cached(
-            "SELECT worker, worktree_path, branch, globs, updated_at
-             FROM ownership WHERE run_id = ?1 AND worker = ?2",
-        )?;
-        statement
-            .query_row(params![run.to_string(), worker], |row| {
-                let globs: String = row.get(3)?;
-                let updated_at: String = row.get(4)?;
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, Option<String>>(1)?,
-                    row.get::<_, Option<String>>(2)?,
-                    globs,
-                    updated_at,
-                ))
-            })
-            .optional()?
-            .map(|(worker, worktree_path, branch, globs, updated_at)| {
-                Ok(OwnershipRecord {
-                    worker,
-                    worktree_path,
-                    branch,
-                    globs: serde_json::from_str(&globs)?,
-                    updated_at: parse_time(&updated_at)?,
-                })
-            })
-            .transpose()
+        read_ownership_for_worker(&self.connection, run, worker)
     }
 
     fn handoff_previews(
@@ -975,6 +948,40 @@ fn ensure_ownership_preview_migration(connection: &mut Connection) -> Result<()>
     }
     transaction.commit()?;
     Ok(())
+}
+
+fn read_ownership_for_worker(
+    connection: &Connection,
+    run: OrchestrationRunId,
+    worker: &str,
+) -> Result<Option<OwnershipRecord>> {
+    let mut statement = connection.prepare_cached(
+        "SELECT worker, worktree_path, branch, globs, updated_at
+         FROM ownership WHERE run_id = ?1 AND worker = ?2",
+    )?;
+    statement
+        .query_row(params![run.to_string(), worker], |row| {
+            let globs: String = row.get(3)?;
+            let updated_at: String = row.get(4)?;
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                globs,
+                updated_at,
+            ))
+        })
+        .optional()?
+        .map(|(worker, worktree_path, branch, globs, updated_at)| {
+            Ok(OwnershipRecord {
+                worker,
+                worktree_path,
+                branch,
+                globs: serde_json::from_str(&globs)?,
+                updated_at: parse_time(&updated_at)?,
+            })
+        })
+        .transpose()
 }
 
 fn backfill_ownership_previews(connection: &Connection) -> Result<()> {
