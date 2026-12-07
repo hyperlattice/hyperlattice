@@ -3362,30 +3362,40 @@ fn focus(state: &Arc<ServerState>, session_target: Option<String>, target: &str)
                 }
             }
         }
-        let mut best: Option<(usize, Option<PaneId>)> = window_matches
-            .iter()
-            .min()
-            .map(|position| (*position, None));
+        let best_window = window_matches.iter().min().copied();
+        let mut best_pane: Option<(usize, PaneId)> = None;
         for pane_id in &pane_matches {
             if let Some(position) = session
                 .windows
                 .iter()
                 .position(|window| window.layout.contains(pane_id))
+                && best_pane
+                    .as_ref()
+                    .is_none_or(|(best_position, _)| position < *best_position)
             {
-                let better = match &best {
-                    None => true,
-                    Some((best_position, _)) => position < *best_position,
-                };
-                if better {
-                    best = Some((position, Some(pane_id.clone())));
-                }
+                best_pane = Some((position, pane_id.clone()));
             }
         }
-        if let Some((window_index, pane)) = best {
-            session.active_window = window_index;
+        let pane_wins = match (&best_window, &best_pane) {
+            (Some(window), Some((pane, _))) => pane < window,
+            (None, Some(_)) => true,
+            _ => false,
+        };
+        if pane_wins {
+            let (window_index, _) = best_pane.unwrap();
+            let pane = session.windows[window_index]
+                .layout
+                .pane_ids()
+                .into_iter()
+                .find(|id| pane_matches.contains(id));
             if let Some(pane) = pane {
+                session.active_window = window_index;
                 session.windows[window_index].focus_pane(&pane);
+                session.revision += 1;
+                return Ok(());
             }
+        } else if let Some(window_index) = best_window {
+            session.active_window = window_index;
             session.revision += 1;
             return Ok(());
         }
