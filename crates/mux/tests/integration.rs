@@ -1341,6 +1341,162 @@ async fn indexed_pane_targets_resolve_and_follow_renames() {
 }
 
 #[tokio::test]
+async fn indexed_session_targets_resolve_and_follow_renames() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("sesses".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.clone();
+    let prefix = session
+        .suffix()
+        .chars()
+        .filter(|ch| *ch != '-')
+        .take(6)
+        .collect::<String>();
+    for target in [session.short().to_owned(), prefix, "sesses".into()] {
+        let Response::Session(inspected) = client
+            .request(Request::InspectSession { target })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        assert_eq!(inspected.session.id, session);
+    }
+
+    let suffix = session.short().to_owned();
+    client
+        .request(Request::Rename {
+            target: session.to_string(),
+            session: None,
+            kind: Some("session".into()),
+            label: Some(suffix.clone()),
+        })
+        .await
+        .unwrap();
+    client
+        .request(Request::Rename {
+            target: session.to_string(),
+            session: None,
+            kind: Some("session".into()),
+            label: Some("newses".into()),
+        })
+        .await
+        .unwrap();
+    let Response::Session(by_suffix) = client
+        .request(Request::InspectSession { target: suffix })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert_eq!(by_suffix.session.id, session);
+    assert!(
+        client
+            .request(Request::InspectSession {
+                target: "sesses".into(),
+            })
+            .await
+            .is_err()
+    );
+    let Response::Session(inspected) = client
+        .request(Request::InspectSession {
+            target: "newses".into(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert_eq!(inspected.session.id, session);
+}
+
+#[tokio::test]
+async fn indexed_window_targets_resolve_and_follow_renames() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: None,
+            window_label: Some("winsix".into()),
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let window = created.window_id.clone();
+    let prefix = window
+        .suffix()
+        .chars()
+        .filter(|ch| *ch != '-')
+        .take(6)
+        .collect::<String>();
+    for target in [window.short().to_owned(), prefix, "winsix".into()] {
+        client
+            .request(Request::SetWindowLayout {
+                target: Some(target),
+                session: Some(session.clone()),
+                layout: hl_mux::model::WindowLayoutPreset::Rows,
+                main_ratio: 60,
+            })
+            .await
+            .unwrap();
+    }
+
+    let suffix = window.short().to_owned();
+    for label in [suffix.clone(), "newwin".into()] {
+        client
+            .request(Request::Rename {
+                target: window.to_string(),
+                session: Some(session.clone()),
+                kind: Some("window".into()),
+                label: Some(label),
+            })
+            .await
+            .unwrap();
+    }
+    client
+        .request(Request::SetWindowLayout {
+            target: Some(suffix),
+            session: Some(session.clone()),
+            layout: hl_mux::model::WindowLayoutPreset::Rows,
+            main_ratio: 60,
+        })
+        .await
+        .unwrap();
+    assert!(
+        client
+            .request(Request::SetWindowLayout {
+                target: Some("winsix".into()),
+                session: Some(session.clone()),
+                layout: hl_mux::model::WindowLayoutPreset::Rows,
+                main_ratio: 60,
+            })
+            .await
+            .is_err()
+    );
+    client
+        .request(Request::SetWindowLayout {
+            target: Some("newwin".into()),
+            session: Some(session),
+            layout: hl_mux::model::WindowLayoutPreset::Rows,
+            main_ratio: 60,
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn rename_updates_session_window_and_pane_labels() {
     let (_temp, client) = server_client().await;
     let Response::CreatedSession(created) = client
