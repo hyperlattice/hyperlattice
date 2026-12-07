@@ -175,7 +175,23 @@ pub(super) fn time(ms: i64) -> chrono::DateTime<chrono::Utc> {
 }
 
 pub(super) fn inline_text(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
+    let mut inlined = String::with_capacity(text.len());
+    let mut characters = text.chars().peekable();
+    while let Some(character) = characters.next() {
+        if character == '\r' {
+            if characters.peek() == Some(&'\n') {
+                characters.next();
+            }
+            inlined.push(' ');
+        } else if character == '\n' || character == '\t' {
+            inlined.push(' ');
+        } else if character.is_control() {
+            inlined.push('\u{fffd}');
+        } else {
+            inlined.push(character);
+        }
+    }
+    inlined
 }
 
 pub(super) fn inline_preview(text: &str) -> String {
@@ -404,6 +420,24 @@ mod tests {
         assert!(!preamble.contains("tail"), "{preamble}");
         assert!(!preamble.contains("second-not-injected"), "{preamble}");
         assert!(!preamble.lines().any(|line| line.len() > 220), "{preamble}");
+    }
+
+    #[test]
+    fn ownership_previews_preserve_consecutive_spaces() {
+        let (_dir, mut store) = store();
+        let ownership = OwnershipRecord {
+            worker: WorkerLabel::new("worker-a"),
+            worktree_path: None,
+            branch: None,
+            owned_globs: vec!["crates/foo  bar/**".into()],
+            updated_at: chrono::Utc::now(),
+        };
+        store.set_ownership(scope(), &ownership).unwrap();
+        let preamble = store.render_preamble(scope(), 4096).unwrap();
+        assert!(
+            preamble.contains("worker-a: crates/foo  bar/**"),
+            "{preamble}"
+        );
     }
 
     #[test]
