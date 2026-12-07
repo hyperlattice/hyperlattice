@@ -1978,141 +1978,156 @@ fn persist_session_batch_metadata(
 
 fn restore_sessions(state: &Arc<ServerState>, stored_sessions: Vec<StoredSession>) {
     for stored in stored_sessions {
-        let StoredSession {
-            id: session_id,
-            label,
-            windows: stored_windows,
-            active_window,
-            rows,
-            cols,
-            panes: stored_panes,
-        } = stored;
-        if stored_windows.is_empty() {
+        restore_stored_session(state, stored);
+    }
+}
+
+fn restore_stored_session(state: &Arc<ServerState>, stored: StoredSession) {
+    let StoredSession {
+        id: session_id,
+        label,
+        windows: stored_windows,
+        active_window,
+        rows,
+        cols,
+        panes: stored_panes,
+    } = stored;
+    if stored_windows.is_empty() {
+        return;
+    }
+
+    let mut handles = Vec::new();
+    let mut seen = HashSet::new();
+    for stored_pane in stored_panes {
+        if !seen.insert(stored_pane.id.clone()) {
             continue;
         }
-        let mut handles = Vec::new();
-        let mut seen = HashSet::new();
-        for stored_pane in stored_panes {
-            if !seen.insert(stored_pane.id.clone()) {
-                continue;
-            }
-            let pane_id = stored_pane.id.clone();
-            let spawn = stored_pane.spawn;
-            let handle = if spawn.should_restore() {
-                spawn_process_with_id(
-                    state,
-                    &session_id,
-                    &spawn,
-                    rows,
-                    cols,
-                    pane_id.clone(),
-                    true,
-                )
-                .unwrap_or_else(|error| {
-                    dead_pane(
-                        state,
-                        &session_id,
-                        &spawn,
-                        rows,
-                        cols,
-                        pane_id.clone(),
-                        stored_pane.input_locked,
-                        &format!("restore command failed to start: {error}"),
-                    )
-                })
-            } else {
-                dead_pane(
-                    state,
-                    &session_id,
-                    &spawn,
-                    rows,
-                    cols,
-                    pane_id.clone(),
-                    stored_pane.input_locked,
-                    "pane was not marked for restore",
-                )
-            };
-            handle
-                .input_locked
-                .store(stored_pane.input_locked, Ordering::Relaxed);
-            handles.push((pane_id, handle));
+        let pane_id = stored_pane.id.clone();
+        let handle = restored_pane_handle(state, &session_id, &stored_pane, rows, cols);
+        handle
+            .input_locked
+            .store(stored_pane.input_locked, Ordering::Relaxed);
+        handles.push((pane_id, handle));
+    }
+    for pane_id in layout_pane_ids(&stored_windows) {
+        if !seen.insert(pane_id.clone()) {
+            continue;
         }
+        let spawn = crate::wire::SpawnRequest::default();
+        handles.push((
+            pane_id.clone(),
+            dead_pane(
+                state,
+                &session_id,
+                &spawn,
+                rows,
+                cols,
+                pane_id,
+                false,
+                "pane metadata was missing from the restore file",
+            ),
+        ));
+    }
 
-        let mut layout_ids = Vec::new();
-        for window in &stored_windows {
-            for pane_id in window.layout.pane_ids() {
-                if !layout_ids.contains(&pane_id) {
-                    layout_ids.push(pane_id);
-                }
-            }
+    let windows = restored_windows(stored_windows);
+    if windows.is_empty() {
+        return;
+    }
+    let window_ids: Vec<_> = windows.iter().map(|window| window.id.clone()).collect();
+    let session = Session {
+        id: session_id.clone(),
+        label,
+        windows,
+        active_window: active_window.min(window_ids.len().saturating_sub(1)),
+        revision: 1,
+        rows,
+        cols,
+    };
+    {
+        let mut inner = state.inner.write().unwrap();
+        for (pane_id, handle) in handles {
+            inner.panes.insert(pane_id, handle);
         }
-        for pane_id in layout_ids {
-            if seen.contains(&pane_id) {
-                continue;
-            }
-            seen.insert(pane_id.clone());
-            let spawn = crate::wire::SpawnRequest::default();
-            handles.push((
-                pane_id.clone(),
+        inner.sessions.insert(session_id.clone(), session);
+    }
+    for window_id in window_ids {
+        resize_window_panes(state, &session_id, &window_id);
+    }
+}
+
+fn restored_pane_handle(
+    state: &Arc<ServerState>,
+    session_id: &SessionId,
+    stored_pane: &StoredPane,
+    rows: u16,
+    cols: u16,
+) -> Arc<PaneHandle> {
+    let pane_id = stored_pane.id.clone();
+    let spawn = &stored_pane.spawn;
+    if spawn.should_restore() {
+        spawn_process_with_id(state, session_id, spawn, rows, cols, pane_id.clone(), true)
+            .unwrap_or_else(|error| {
                 dead_pane(
                     state,
-                    &session_id,
-                    &spawn,
+                    session_id,
+                    spawn,
                     rows,
                     cols,
                     pane_id,
-                    false,
-                    "pane metadata was missing from the restore file",
-                ),
-            ));
-        }
-
-        let mut windows = Vec::new();
-        for stored_window in stored_windows {
-            let pane_ids = stored_window.layout.pane_ids();
-            if pane_ids.is_empty() {
-                continue;
-            }
-            let focused = if pane_ids.contains(&stored_window.focused) {
-                stored_window.focused
-            } else {
-                pane_ids[0].clone()
-            };
-            windows.push(Window {
-                id: stored_window.id,
-                label: stored_window.label,
-                layout: stored_window.layout,
-                focused,
-                previous_focused: stored_window
-                    .previous_focused
-                    .filter(|pane| pane_ids.contains(pane)),
-                zoomed: stored_window.zoomed.filter(|pane| pane_ids.contains(pane)),
-            });
-        }
-        if windows.is_empty() {
-            continue;
-        }
-        let window_ids: Vec<_> = windows.iter().map(|window| window.id.clone()).collect();
-        let session = Session {
-            id: session_id.clone(),
-            label,
-            windows,
-            active_window: active_window.min(window_ids.len().saturating_sub(1)),
-            revision: 1,
+                    stored_pane.input_locked,
+                    &format!("restore command failed to start: {error}"),
+                )
+            })
+    } else {
+        dead_pane(
+            state,
+            session_id,
+            spawn,
             rows,
             cols,
-        };
-        {
-            let mut inner = state.inner.write().unwrap();
-            for (pane_id, handle) in handles {
-                inner.panes.insert(pane_id, handle);
+            pane_id,
+            stored_pane.input_locked,
+            "pane was not marked for restore",
+        )
+    }
+}
+
+fn layout_pane_ids(windows: &[StoredWindow]) -> Vec<PaneId> {
+    let mut layout_ids = Vec::new();
+    for window in windows {
+        for pane_id in window.layout.pane_ids() {
+            if !layout_ids.contains(&pane_id) {
+                layout_ids.push(pane_id);
             }
-            inner.sessions.insert(session_id.clone(), session);
-        }
-        for window_id in window_ids {
-            resize_window_panes(state, &session_id, &window_id);
         }
     }
+    layout_ids
+}
+
+fn restored_windows(stored_windows: Vec<StoredWindow>) -> Vec<Window> {
+    let mut windows = Vec::new();
+    for stored_window in stored_windows {
+        let pane_ids = stored_window.layout.pane_ids();
+        if pane_ids.is_empty() {
+            continue;
+        }
+        let focused = if pane_ids.contains(&stored_window.focused) {
+            stored_window.focused
+        } else {
+            pane_ids[0].clone()
+        };
+        windows.push(Window {
+            id: stored_window.id,
+            label: stored_window.label,
+            layout: stored_window.layout,
+            focused,
+            previous_focused: stored_window
+                .previous_focused
+                .filter(|pane| pane_ids.contains(pane)),
+            zoomed: stored_window.zoomed.filter(|pane| pane_ids.contains(pane)),
+        });
+    }
+    windows
 }
 
 fn new_session(
