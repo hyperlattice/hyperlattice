@@ -779,7 +779,6 @@ async fn automations_survive_server_restart() {
         assert!(Instant::now() < deadline, "server did not stop");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-
     tokio::spawn(run_server(root.clone(), 100));
     let deadline = Instant::now() + Duration::from_secs(5);
     let restarted = loop {
@@ -807,7 +806,10 @@ async fn automations_survive_server_restart() {
 async fn session_layout_and_restore_commands_survive_server_restart() {
     let (temp, client) = server_client().await;
     let root = temp.path().to_path_buf();
+    let launch_dir = root.join("launch");
+    std::fs::create_dir(&launch_dir).unwrap();
     let mut restored_spawn = shell_spawn();
+    restored_spawn.cwd = Some(launch_dir.display().to_string());
     restored_spawn.restore = true;
     restored_spawn.resume_command = Some("echo resumed-from-command; exec /bin/bash -i".into());
     restored_spawn.label = Some("restored".into());
@@ -875,6 +877,12 @@ async fn session_layout_and_restore_commands_survive_server_restart() {
         assert!(Instant::now() < deadline, "server did not stop");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+    let persisted = hl_mux::persistence::load_persisted_sessions(&root);
+    assert_eq!(persisted.len(), 1);
+    assert_eq!(
+        persisted[0].panes[0].spawn.cwd.as_deref(),
+        Some(launch_dir.display().to_string().as_str())
+    );
 
     tokio::spawn(run_server(root.clone(), 100));
     let deadline = Instant::now() + Duration::from_secs(5);
