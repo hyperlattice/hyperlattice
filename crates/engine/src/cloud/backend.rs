@@ -87,7 +87,8 @@ impl DevinCloudBackend {
     /// after the first backfill it only asks the API for sessions changed since
     /// the previous successful scan (plus a small correctness overlap). Prefer
     /// immutable server-side filters and client-side worker selection for
-    /// mutable properties.
+    /// mutable properties. Startup scans only non-archived workers; later
+    /// unfiltered incremental scans preserve archive tombstones for eviction.
     pub async fn scan_session_directory(
         &self,
         query: &SessionsQuery,
@@ -116,7 +117,7 @@ impl DevinCloudBackend {
             .ok_or(CloudError::InvalidConfiguration(
                 "Devin API is not configured",
             ))?
-            .scan_changed_sessions(query, state, |session| {
+            .scan_changed_sessions(&directory_scan_query(query, state), state, |session| {
                 if include(&session) {
                     directory.observe(&session);
                 } else {
@@ -176,8 +177,7 @@ impl DevinCloudBackend {
         let api = self.api.as_ref().ok_or(CloudError::InvalidConfiguration(
             "Devin API is not configured",
         ))?;
-        let mut scan_query = query.clone();
-        scan_query.is_archived = state.is_initial().then_some(false);
+        let scan_query = directory_scan_query(query, state);
         let mut changed_order = Vec::new();
         let mut changed = HashMap::new();
         let directory_stats = api
@@ -254,6 +254,12 @@ impl DevinCloudBackend {
     {
         self.cli.ssh_command(session_id_or_url, extra_args)
     }
+}
+
+fn directory_scan_query(query: &SessionsQuery, state: &SessionsSyncState) -> SessionsQuery {
+    let mut query = query.clone();
+    query.is_archived = state.is_initial().then_some(false);
+    query
 }
 
 #[derive(Clone, Debug, PartialEq)]
