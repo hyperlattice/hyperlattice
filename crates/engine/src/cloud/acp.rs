@@ -233,48 +233,68 @@ impl DevinAcpClient {
 
                 let mut session_ids = Vec::new();
                 let mut setup_error = None;
-                for (index, prompt) in prompts.into_iter().enumerate() {
+                let mut new_requests = Vec::new();
+                for (index, prompt) in prompts.iter().enumerate() {
                     let mut new_session = schema::NewSessionRequest::new("/");
                     if let Some(org_id) = &org_id {
                         let mut meta = serde_json::Map::new();
                         meta.insert("cognition.ai/orgId".to_owned(), org_id.clone().into());
                         new_session = new_session.meta(meta);
                     }
-                    let opened = match cx
-                        .build_session_from(new_session)
-                        .start_session()
-                        .block_task()
-                        .await
-                    {
-                        Ok(opened) => opened,
-                        Err(error) => {
-                            setup_error = Some((index, error.to_string()));
-                            break;
+                    new_requests.push((
+                        index,
+                        prompt.clone(),
+                        cx.build_session_from(new_session).start_session(),
+                    ));
+                }
+
+                let mut created = Vec::new();
+                for (index, prompt, request) in new_requests {
+                    match request.block_task().await {
+                        Ok(opened) => {
+                            let session = opened.session;
+                            let session_id = session.session_id().to_string();
+                            if let Some(created_session) = &created_session
+                                && let Ok(mut created_session) = created_session.lock()
+                            {
+                                *created_session = Some(session_id.clone());
+                            }
+                            if let Ok(mut expected_sessions) = expected_sessions.lock() {
+                                expected_sessions.insert(session_id.clone());
+                            }
+                            session_ids.push(CloudStreamSession {
+                                prompt_index: index,
+                                session_id: session_id.clone(),
+                                prompt_accepted: false,
+                            });
+                            created.push((index, prompt, session));
                         }
-                    };
-                    let session = opened.session;
-                    let session_id = session.session_id().to_string();
-                    if let Some(created_session) = &created_session
-                        && let Ok(mut created_session) = created_session.lock()
-                    {
-                        *created_session = Some(session_id.clone());
-                    }
-                    if let Ok(mut expected_sessions) = expected_sessions.lock() {
-                        expected_sessions.insert(session_id.clone());
-                    }
-                    session_ids.push(CloudStreamSession {
-                        prompt_index: index,
-                        session_id: session_id.clone(),
-                        prompt_accepted: false,
-                    });
-                    if let Err(error) = session.send_prompt(prompt).block_task().await {
-                        setup_error = Some((index, error.to_string()));
-                        break;
-                    }
-                    if let Some(started) = session_ids.last_mut() {
-                        started.prompt_accepted = true;
+                        Err(error) => {
+                            setup_error.get_or_insert((index, error.to_string()));
+                        }
                     }
                 }
+                {
+                    let mut prompt_requests = Vec::new();
+                    for (created_index, (_, prompt, session)) in created.iter().enumerate() {
+                        prompt_requests
+                            .push((created_index, session.send_prompt(prompt).block_task()));
+                    }
+                    for (created_index, request) in prompt_requests {
+                        let (index, _, _) = &created[created_index];
+                        match request.await {
+                            Ok(_) => {
+                                if let Some(started) = session_ids.get_mut(created_index) {
+                                    started.prompt_accepted = true;
+                                }
+                            }
+                            Err(error) => {
+                                setup_error.get_or_insert((*index, error.to_string()));
+                            }
+                        }
+                    }
+                }
+
                 if let Some((index, message)) = setup_error {
                     return Ok((
                         session_ids,

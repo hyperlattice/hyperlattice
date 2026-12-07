@@ -478,3 +478,61 @@ async fn acp_batch_setup_error_reports_started_worker_ids() {
     }
     server.abort();
 }
+
+#[tokio::test]
+async fn acp_batch_publishes_session_setup_requests_concurrently() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut websocket = tokio_tungstenite::accept_async(socket).await.unwrap();
+        let mut delayed_new = None;
+        let mut new_sessions = 0;
+        while let Some(frame) = websocket.next().await {
+            let Ok(Message::Text(text)) = frame else {
+                continue;
+            };
+            let request: Value = serde_json::from_str(&text).unwrap();
+            let id = request["id"].clone();
+            match request["method"].as_str().unwrap() {
+                "initialize" => websocket.send(Message::Text(response(&id, json!({"protocolVersion":2,"info":{"name":"mock","version":"1"},"capabilities":{}})).into())).await.unwrap(),
+                "session/new" => {
+                    new_sessions += 1;
+                    if new_sessions == 1 {
+                        delayed_new = Some(id);
+                    } else {
+                        let first = delayed_new.take().unwrap();
+                        websocket.send(Message::Text(response(&first, json!({"sessionId":"devin-one"})).into())).await.unwrap();
+                        websocket.send(Message::Text(response(&id, json!({"sessionId":"devin-two"})).into())).await.unwrap();
+                    }
+                }
+                "session/prompt" => {
+                    websocket.send(Message::Text(response(&id, json!({"messageId":"user-message"})).into())).await.unwrap();
+                    let session_id = request["params"]["sessionId"].as_str().unwrap().to_owned();
+                    for update in [
+                        json!({"sessionUpdate":"state_update","state":"running"}),
+                        json!({"sessionUpdate":"state_update","state":"idle","stopReason":"end_turn"}),
+                    ] {
+                        websocket.send(Message::Text(notification(&session_id, update).into())).await.unwrap();
+                    }
+                }
+                other => panic!("unexpected ACP method {other}"),
+            }
+        }
+    });
+    let client = DevinAcpClient::with_url(
+        format!("ws://127.0.0.1:{port}/acp/live"),
+        "test-token",
+        Some("org-test"),
+    )
+    .unwrap();
+    let outcomes = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        client.stream_prompt_batch(vec!["one".to_owned(), "two".to_owned()], |_| {}),
+    )
+    .await
+    .expect("session setup remained serialized")
+    .unwrap();
+    assert_eq!(outcomes.len(), 2);
+    server.abort();
+}
