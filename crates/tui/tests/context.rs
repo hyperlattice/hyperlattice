@@ -264,6 +264,7 @@ fn handoff_write_options_without_summary_are_rejected() {
 fn ownership_round_trips_and_appears_in_preamble() {
     let dir = tempfile::tempdir().unwrap();
     let run = init_run(dir.path());
+    let long_glob = format!("crates/{}", "x".repeat(180));
     let output = context(
         dir.path(),
         &[
@@ -276,6 +277,8 @@ fn ownership_round_trips_and_appears_in_preamble() {
             "crates/engine/**",
             "--glob",
             "crates/tui/**",
+            "--glob",
+            &long_glob,
             "--worktree",
             "/tmp/worker-a",
             "--branch",
@@ -318,6 +321,14 @@ fn ownership_round_trips_and_appears_in_preamble() {
     assert_eq!(ownership["globs"][0], "crates/engine/**");
     assert_eq!(ownership["worktree_path"], "/tmp/worker-a");
     assert_eq!(ownership["branch"], "renamed-branch");
+    assert_eq!(ownership["globs"][2], long_glob);
+
+    let output = context(dir.path(), &["ownership", "--run", &run, "--json"]);
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let ownership: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(ownership["globs_preview"].as_array().unwrap().len(), 3);
+    assert!(!stdout.contains(&long_glob));
 
     let output = context(
         dir.path(),

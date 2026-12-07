@@ -1,7 +1,8 @@
 use chrono::{DateTime, Utc};
 use hl_core::{
     ContextUpdate, ContextUpdateKind, HandoffRecord, OrchestrationRunId, OwnershipRecord,
-    ProjectId, RunBrief, SharedContextEntry, SharedContextEntrySummary, VerificationStatus,
+    OwnershipSummary, ProjectId, RunBrief, SharedContextEntry, SharedContextEntrySummary,
+    VerificationStatus,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use std::error::Error;
@@ -181,7 +182,9 @@ impl ContextStore {
             CREATE INDEX IF NOT EXISTS handoffs_run_preamble
                 ON handoffs(run_id, updated_at DESC, worker, verification_status, summary_preview);
             CREATE INDEX IF NOT EXISTS ownership_run_preview
-                ON ownership(run_id, worker, globs_preview, branch);",
+                ON ownership(run_id, worker, globs_preview, branch);
+            CREATE INDEX IF NOT EXISTS ownership_run_summary
+                ON ownership(run_id, worker, worktree_path, branch, globs_preview, updated_at);",
         )?;
         Ok(Self { connection, path })
     }
@@ -708,6 +711,42 @@ impl ContextStore {
                     .map_err(Into::into)
             })
             .transpose()
+    }
+
+    pub fn ownership_summaries(&self, run: OrchestrationRunId) -> Result<Vec<OwnershipSummary>> {
+        let mut statement = self.connection.prepare_cached(
+            "SELECT worker, worktree_path, branch, globs_preview, updated_at
+             FROM ownership INDEXED BY ownership_run_summary
+             WHERE run_id = ?1 ORDER BY worker",
+        )?;
+        let rows = statement.query_map(params![run.to_string()], |row| {
+            let globs_preview: String = row.get(3)?;
+            let updated_at: String = row.get(4)?;
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                globs_preview,
+                updated_at,
+            ))
+        })?;
+        rows.map(|row| {
+            let (worker, worktree_path, branch, globs_preview, updated_at): (
+                String,
+                Option<String>,
+                Option<String>,
+                String,
+                String,
+            ) = row?;
+            Ok(OwnershipSummary {
+                worker,
+                worktree_path,
+                branch,
+                globs_preview: serde_json::from_str(&globs_preview)?,
+                updated_at: parse_time(&updated_at)?,
+            })
+        })
+        .collect()
     }
 
     pub fn ownership_for_worker(
@@ -1396,6 +1435,32 @@ mod tests {
         assert_eq!(ownership.worktree_path.as_deref(), Some("/tmp/worker"));
         assert_eq!(ownership.branch.as_deref(), Some("new"));
         assert_eq!(ownership.globs, vec!["crates/**"]);
+    }
+
+    #[test]
+    fn ownership_summaries_use_bounded_previews() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = ContextStore::open(dir.path().join("context.db")).unwrap();
+        let run = store.create_run(Some("test"), None, None).unwrap();
+        let long_glob = format!("crates/{}", "x".repeat(300));
+        store
+            .set_ownership(
+                run,
+                &OwnershipRecord {
+                    worker: "worker-a".into(),
+                    worktree_path: Some("/tmp/worker".into()),
+                    branch: Some("branch".into()),
+                    globs: vec![long_glob.clone(), "crates/engine/**".into()],
+                    updated_at: Utc::now(),
+                },
+            )
+            .unwrap();
+        let summaries = store.ownership_summaries(run).unwrap();
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].worker, "worker-a");
+        assert_eq!(summaries[0].globs_preview.len(), 2);
+        assert!(summaries[0].globs_preview[0].ends_with('…'));
+        assert!(!summaries[0].globs_preview.contains(&long_glob));
     }
 
     #[test]

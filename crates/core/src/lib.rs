@@ -17,8 +17,8 @@ pub use agent::{
 };
 pub use capabilities::{Capabilities, ModeInfo, ModelInfo, SlashCommand};
 pub use context::{
-    ContextUpdate, ContextUpdateKind, HandoffRecord, OrchestrationRunId, OwnershipRecord, RunBrief,
-    SharedContextEntry, SharedContextEntrySummary, VerificationStatus,
+    ContextUpdate, ContextUpdateKind, HandoffRecord, OrchestrationRunId, OwnershipRecord,
+    OwnershipSummary, RunBrief, SharedContextEntry, SharedContextEntrySummary, VerificationStatus,
 };
 pub use ids::{AccountId, ProjectId, RequestId, SessionId, ToolCallId};
 pub use protocol::{

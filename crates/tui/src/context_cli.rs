@@ -2,7 +2,7 @@ use chrono::Utc;
 use clap::{Args, Subcommand, ValueEnum};
 use eyre::{Result, eyre};
 use hl_core::{
-    ContextUpdate, HandoffRecord, OrchestrationRunId, OwnershipRecord, ProjectId,
+    ContextUpdate, HandoffRecord, OrchestrationRunId, OwnershipRecord, OwnershipSummary, ProjectId,
     VerificationStatus,
 };
 use hl_engine::context::{ContextStore, DEFAULT_PREAMBLE_BYTES, OwnershipPatch};
@@ -404,12 +404,12 @@ pub fn run(data: PathBuf, command: ContextCommand) -> Result<()> {
                     .ok_or_else(|| eyre!("no ownership for worker {worker} in run {run}"))?;
                 print_ownership(&ownership, json)?;
             } else {
-                let ownership = store.ownership(run)?;
+                let ownership = store.ownership_summaries(run)?;
                 if ownership.is_empty() {
                     return Err(eyre!("no ownership records in run {run}"));
                 }
                 for record in ownership {
-                    print_ownership(&record, json)?;
+                    print_ownership_summary(&record, json)?;
                 }
             }
         }
@@ -469,6 +469,22 @@ pub fn run(data: PathBuf, command: ContextCommand) -> Result<()> {
                 println!("{preamble}");
             }
         }
+    }
+    Ok(())
+}
+
+fn print_ownership_summary(ownership: &OwnershipSummary, json: bool) -> Result<()> {
+    if json {
+        return print_json(ownership);
+    }
+    println!(
+        "{}\t{}\t{}",
+        terminal_safe(&ownership.worker),
+        terminal_safe(ownership.worktree_path.as_deref().unwrap_or("-")),
+        terminal_safe(ownership.branch.as_deref().unwrap_or("-"))
+    );
+    for glob in &ownership.globs_preview {
+        println!("- {}", terminal_safe(glob));
     }
     Ok(())
 }

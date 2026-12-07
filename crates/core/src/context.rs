@@ -117,6 +117,15 @@ pub struct OwnershipRecord {
     pub updated_at: DateTime<Utc>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwnershipSummary {
+    pub worker: String,
+    pub worktree_path: Option<String>,
+    pub branch: Option<String>,
+    pub globs_preview: Vec<String>,
+    pub updated_at: DateTime<Utc>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ContextUpdateKind {
