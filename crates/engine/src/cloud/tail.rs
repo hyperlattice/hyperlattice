@@ -641,6 +641,7 @@ pub struct MessagePageParser {
     obj_depth: usize,
     arr_depth: usize,
     in_items: bool,
+    saw_items: bool,
     items_arr_depth: usize,
     item: Option<Vec<u8>>,
     item_overflow: bool,
@@ -672,6 +673,7 @@ impl MessagePageParser {
             obj_depth: 0,
             arr_depth: 0,
             in_items: false,
+            saw_items: false,
             items_arr_depth: 0,
             item: None,
             item_overflow: false,
@@ -776,6 +778,9 @@ impl MessagePageParser {
         }
         if self.obj_depth != 0 || self.arr_depth != 0 {
             return Err(self.error("unterminated JSON document"));
+        }
+        if !self.saw_items {
+            return Err(self.error("page omitted its items array"));
         }
         Ok(MessagePageMetadata {
             end_cursor: self.end_cursor,
@@ -902,6 +907,7 @@ impl MessagePageParser {
                     && self.current_key.as_deref() == Some("items")
                 {
                     self.in_items = true;
+                    self.saw_items = true;
                     self.items_arr_depth = self.arr_depth.saturating_add(1);
                 }
                 self.arr_depth = self.arr_depth.saturating_add(1);
@@ -1074,6 +1080,20 @@ mod tests {
             .find(|message| message.event_id == "small")
             .unwrap();
         assert!(small.text.capacity() < 512);
+    }
+
+    #[test]
+    fn pages_must_contain_an_items_array() {
+        let mut parser = MessagePageParser::new();
+        let mut tail = MessageTail::default();
+        parser
+            .feed(br#"{"has_next_page":false,"end_cursor":null}"#, &mut tail)
+            .unwrap();
+        assert!(
+            parser
+                .finish()
+                .is_err_and(|error| error.message.contains("items array"))
+        );
     }
 
     #[test]
