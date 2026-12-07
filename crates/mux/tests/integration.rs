@@ -83,6 +83,79 @@ async fn direct_input_frames_reach_panes() {
 }
 
 #[tokio::test]
+async fn conditional_session_lists_skip_unchanged_payloads() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("conditional-session-list".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+
+    let Response::SessionList(first) = client
+        .request(Request::ListSessionsConditional { since_revision: 0 })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert!(!first.unchanged);
+    assert_eq!(first.sessions.len(), 1);
+
+    client
+        .request(Request::AttachResize {
+            session: session.clone(),
+            rows: 30,
+            cols: 100,
+        })
+        .await
+        .unwrap();
+    let Response::SessionList(unchanged) = client
+        .request(Request::ListSessionsConditional {
+            since_revision: first.revision,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert!(unchanged.unchanged);
+    assert!(unchanged.sessions.is_empty());
+    assert_eq!(unchanged.revision, first.revision);
+
+    client
+        .request(Request::Rename {
+            target: session,
+            session: None,
+            kind: Some("session".into()),
+            label: Some("renamed-session".into()),
+        })
+        .await
+        .unwrap();
+    let Response::SessionList(changed) = client
+        .request(Request::ListSessionsConditional {
+            since_revision: first.revision,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert!(!changed.unchanged);
+    assert_eq!(
+        changed.sessions[0].label.as_deref(),
+        Some("renamed-session")
+    );
+    assert_ne!(changed.revision, first.revision);
+}
+
+#[tokio::test]
 async fn conditional_window_lists_skip_unchanged_payloads() {
     let (_temp, client) = server_client().await;
     let Response::CreatedSession(created) = client

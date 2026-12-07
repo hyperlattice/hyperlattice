@@ -50,6 +50,12 @@ pub enum MuxCommand {
     Ls {
         #[arg(long)]
         json: bool,
+        #[arg(
+            long,
+            requires = "json",
+            help = "Return only changes after this session-list revision"
+        )]
+        since_revision: Option<u64>,
         #[arg(long, short)]
         quiet: bool,
         #[arg(long, default_value_t = true, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
@@ -704,7 +710,22 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand, connection: ConnectionA
                 }
             }
         }
-        MuxCommand::Ls { json, quiet, short } => {
+        MuxCommand::Ls {
+            json,
+            since_revision,
+            quiet,
+            short,
+        } => {
+            if let Some(since_revision) = since_revision {
+                let Response::SessionList(result) = client
+                    .request(Request::ListSessionsConditional { since_revision })
+                    .await?
+                else {
+                    bail!("unexpected mux response");
+                };
+                println!("{}", serde_json::to_string_pretty(&result)?);
+                return Ok(());
+            }
             let Response::Sessions(mut sessions) = client.request(Request::ListSessions).await?
             else {
                 bail!("unexpected mux response");

@@ -91,6 +91,9 @@ pub enum Request {
         spawn: SpawnRequest,
     },
     ListSessions,
+    ListSessionsConditional {
+        since_revision: u64,
+    },
     InspectSession {
         target: String,
     },
@@ -362,6 +365,19 @@ pub struct WindowListResult {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SessionListResult {
+    #[serde(
+        serialize_with = "serialize_u64_token",
+        deserialize_with = "deserialize_u64_token"
+    )]
+    pub revision: u64,
+    #[serde(default)]
+    pub unchanged: bool,
+    #[serde(default)]
+    pub sessions: Vec<SessionInfo>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PaneListResult {
     #[serde(
         serialize_with = "serialize_u64_token",
@@ -416,6 +432,7 @@ pub enum Response {
     ServerStopped,
     CreatedSession(CreatedSession),
     Sessions(Vec<SessionInfo>),
+    SessionList(SessionListResult),
     Session(SessionInspection),
     CreatedPane(CreatedPane),
     Windows(Vec<WindowInfo>),

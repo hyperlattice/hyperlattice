@@ -9,7 +9,7 @@ use crate::render::{
 use crate::wire::{
     self, AttachAccept, ClipboardContents, CreatedPane, CreatedSession, Frame, MAX_CLIPBOARD_BYTES,
     PaneCwdResult, PaneListResult, RenameResult, Request, RequestEnvelope, Response,
-    ResponseEnvelope, ServerStatus, WaitResult, WindowListResult,
+    ResponseEnvelope, ServerStatus, SessionListResult, WaitResult, WindowListResult,
 };
 use base64::Engine as _;
 use eyre::{Context as _, Result, bail, eyre};
@@ -1094,6 +1094,9 @@ async fn handle_request(
             spawn,
         } => new_session(&state, label, window_label, spawn).map(Response::CreatedSession),
         Request::ListSessions => Ok(Response::Sessions(list_sessions(&state))),
+        Request::ListSessionsConditional { since_revision } => Ok(Response::SessionList(
+            list_sessions_conditional(&state, since_revision),
+        )),
         Request::InspectSession { target } => {
             inspect_session(&state, &target).map(Response::Session)
         }
@@ -1756,6 +1759,54 @@ fn list_sessions(state: &Arc<ServerState>) -> Vec<SessionInfo> {
                 .sum(),
         })
         .collect()
+}
+
+fn list_sessions_conditional(state: &Arc<ServerState>, since_revision: u64) -> SessionListResult {
+    let inner = state.inner.read().unwrap();
+    let mut revision = 0xcbf29ce484222325_u64;
+    revision = mux_list_mix_u64(revision, inner.sessions.len() as u64);
+    for session in inner.sessions.values() {
+        let mut item = 0x9e3779b97f4a7c15_u64;
+        item = mux_list_mix_bytes(item, session.id.as_str().as_bytes());
+        item = mux_list_mix_u64(item, u64::from(session.label.is_some()));
+        if let Some(label) = session.label.as_ref() {
+            item = mux_list_mix_bytes(item, label.as_bytes());
+        }
+        item = mux_list_mix_u64(item, session.windows.len() as u64);
+        let panes: usize = session
+            .windows
+            .iter()
+            .map(|window| window.layout.pane_ids().len())
+            .sum();
+        item = mux_list_mix_u64(item, panes as u64);
+        revision = revision.wrapping_add(item);
+    }
+    if since_revision == revision {
+        return SessionListResult {
+            revision,
+            unchanged: true,
+            sessions: Vec::new(),
+        };
+    }
+    let sessions = inner
+        .sessions
+        .values()
+        .map(|session| SessionInfo {
+            id: session.id.clone(),
+            label: session.label.clone(),
+            windows: session.windows.len(),
+            panes: session
+                .windows
+                .iter()
+                .map(|window| window.layout.pane_ids().len())
+                .sum(),
+        })
+        .collect();
+    SessionListResult {
+        revision,
+        unchanged: false,
+        sessions,
+    }
 }
 
 fn starts_with_ignoring_hyphens(value: &str, target: &str) -> bool {
