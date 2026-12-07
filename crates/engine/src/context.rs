@@ -652,9 +652,15 @@ impl ContextStore {
                 );
             }
         }
+        let scope_selection = match scope {
+            ContextScope::Run(run) => format!("--run {run}"),
+            ContextScope::Project(project) => format!("--project {project}"),
+        };
         push_bounded(
             &mut output,
-            "Context keys (fetch values on demand with `hyperlattice context get <key>`):\n",
+            &format!(
+                "Context keys (fetch values on demand with `hyperlattice context get <key> {scope_selection}`):\n"
+            ),
             max_bytes,
         );
         let mut statement = self
@@ -828,7 +834,7 @@ pub fn update_json(update: &ContextUpdated) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hl_core::OrchestrationRunId;
+    use hl_core::{OrchestrationRunId, ProjectId};
 
     fn scope() -> ContextScope {
         ContextScope::Run(OrchestrationRunId::from_u128(42))
@@ -934,6 +940,19 @@ mod tests {
         assert!(preamble.len() <= 240);
         assert!(preamble.contains("Goal: goal"));
         assert!(!preamble.contains("do-not-inject"));
+    }
+
+    #[test]
+    fn project_preamble_uses_project_scoped_lookup() {
+        let (_dir, mut store) = store();
+        let project = ProjectId::from_u128(4242);
+        let scope = ContextScope::Project(project);
+        store.set_entry(scope, "key", "value", None).unwrap();
+        let preamble = store.render_preamble(scope, 4096).unwrap();
+        assert!(
+            preamble.contains(&format!("hyperlattice context get <key> --project {project}")),
+            "{preamble}"
+        );
     }
 
     #[test]
