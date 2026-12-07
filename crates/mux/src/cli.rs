@@ -635,6 +635,19 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand, connection: ConnectionA
     if custom_scrollback {
         require_capability(&client, "pane_scrollback").await?;
     }
+    let idle_detection = match &command {
+        MuxCommand::New { spawn, .. } => spawn.idle_timeout_ms.is_some(),
+        MuxCommand::Run { pane, .. } | MuxCommand::Split { pane, .. } => {
+            pane.spawn.idle_timeout_ms.is_some()
+        }
+        MuxCommand::Window {
+            command: WindowCommand::New { spawn, .. },
+        } => spawn.idle_timeout_ms.is_some(),
+        _ => false,
+    };
+    if idle_detection {
+        require_capability(&client, "idle_detection").await?;
+    }
     match command {
         MuxCommand::New {
             label,
