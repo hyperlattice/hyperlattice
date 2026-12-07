@@ -778,7 +778,6 @@ where
             .map(|(_, sequence)| sequence);
         if let Some(sequence) = seen_sequence {
             self.completion_armed.insert(session_id.to_owned());
-            self.active.insert(session_id.to_owned());
             return self.take_deferred_completion(session_id, sequence);
         }
         self.pending_user_messages
@@ -809,7 +808,6 @@ where
             .is_some();
         if matched {
             self.completion_armed.insert(session_id.to_owned());
-            self.active.insert(session_id.to_owned());
             return self.take_deferred_completion(session_id, sequence);
         }
         if !self.completion_requires_user.contains(session_id) {
