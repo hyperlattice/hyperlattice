@@ -269,6 +269,7 @@ impl CloudWorkerCache {
 #[derive(Clone, Debug, Default)]
 pub struct CloudWorkerCacheSet {
     workers: Vec<(String, CloudWorkerCache)>,
+    indices: HashMap<String, usize>,
 }
 
 impl CloudWorkerCacheSet {
@@ -298,14 +299,21 @@ impl CloudWorkerCacheSet {
         if let Some(index) = self.position(session_id) {
             return &mut self.workers[index].1;
         }
+        let index = self.workers.len();
         self.workers
             .push((session_id.to_owned(), CloudWorkerCache::default()));
-        &mut self.workers.last_mut().expect("worker was just inserted").1
+        self.indices.insert(session_id.to_owned(), index);
+        &mut self.workers[index].1
     }
 
     pub fn remove(&mut self, session_id: &str) -> Option<CloudWorkerCache> {
-        self.position(session_id)
-            .map(|index| self.workers.swap_remove(index).1)
+        let index = self.indices.remove(session_id)?;
+        let (_, cache) = self.workers.swap_remove(index);
+        if index < self.workers.len() {
+            let swapped_id = self.workers[index].0.clone();
+            self.indices.insert(swapped_id, index);
+        }
+        Some(cache)
     }
 
     pub fn workers(&self) -> &[(String, CloudWorkerCache)] {
@@ -313,7 +321,7 @@ impl CloudWorkerCacheSet {
     }
 
     fn position(&self, session_id: &str) -> Option<usize> {
-        self.workers.iter().position(|(id, _)| id == session_id)
+        self.indices.get(session_id).copied()
     }
 
     pub(crate) fn targets_for_changed(
@@ -794,6 +802,20 @@ mod tests {
         let mut tail = MessageTail::with_message_limit(4, 1024, 5);
         assert!(tail.push("e1", MessageSource::Devin, "123456789", 1));
         assert_eq!(tail.latest().unwrap().text, "12345");
+    }
+
+    #[test]
+    fn cache_set_preserves_keyed_lookup_after_swap_removal() {
+        let mut caches = CloudWorkerCacheSet::default();
+        for index in 0..4 {
+            caches.ensure(&format!("devin-{index}"));
+        }
+        assert!(caches.remove("devin-1").is_some());
+        assert!(caches.get("devin-1").is_none());
+        for index in [0, 2, 3] {
+            assert!(caches.get(&format!("devin-{index}")).is_some());
+        }
+        assert_eq!(caches.len(), 3);
     }
 
     #[test]

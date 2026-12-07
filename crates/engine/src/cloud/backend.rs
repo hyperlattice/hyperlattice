@@ -5,6 +5,7 @@ use super::client::{CloudError, DevinCloudApi, SessionsSyncStats, WorkerPollOutc
 use super::directory::CloudSessionDirectory;
 use super::tail::{CloudWorkerCache, CloudWorkerCacheSet, WorkerStatusSnapshot};
 use super::types::{CreateSessionRequest, DevinSession, SessionsQuery, SessionsSyncState};
+use std::collections::HashMap;
 use std::ffi::OsStr;
 
 /// Cohesive Devin Cloud worker backend used by the orchestrator. API transport
@@ -172,7 +173,8 @@ impl DevinCloudBackend {
         let api = self.api.as_ref().ok_or(CloudError::InvalidConfiguration(
             "Devin API is not configured",
         ))?;
-        let mut changed = Vec::new();
+        let mut changed_order = Vec::new();
+        let mut changed = HashMap::new();
         let directory_stats = api
             .scan_changed_sessions(query, state, |session| {
                 if include(&session) && !session.is_archived {
@@ -181,15 +183,26 @@ impl DevinCloudBackend {
                         caches
                             .ensure(&session.session_id)
                             .begin_session_sync(snapshot);
-                        changed.push((session.session_id.clone(), snapshot));
+                        if !changed.contains_key(&session.session_id) {
+                            changed_order.push(session.session_id.clone());
+                        }
+                        changed.insert(session.session_id.clone(), snapshot);
                     }
                 } else {
                     directory.remove(&session.session_id);
                     caches.remove(&session.session_id);
-                    changed.retain(|(session_id, _)| session_id != &session.session_id);
+                    changed.remove(&session.session_id);
                 }
             })
             .await?;
+        let changed = changed_order
+            .into_iter()
+            .filter_map(|session_id| {
+                changed
+                    .remove(&session_id)
+                    .map(|snapshot| (session_id, snapshot))
+            })
+            .collect();
 
         let transcripts = api
             .sync_workers_tail_snapshots(caches.targets_for_changed(changed), max_in_flight)
