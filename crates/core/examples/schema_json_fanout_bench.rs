@@ -108,11 +108,11 @@ fn main() {
     let fanout = std::env::var("BENCH_FANOUT")
         .ok()
         .and_then(|value| value.parse().ok())
-        .unwrap_or(8192);
+        .unwrap_or(16384);
     let rounds = std::env::var("BENCH_ROUNDS")
         .ok()
         .and_then(|value| value.parse().ok())
-        .unwrap_or(16);
+        .unwrap_or(8);
 
     let cached_time = bench_cached(fanout, rounds);
     let serialized_time = bench_serialized(fanout, rounds);
