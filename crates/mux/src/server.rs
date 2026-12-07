@@ -762,6 +762,7 @@ pub struct ServerState {
     automation_inflight: Arc<AtomicUsize>,
     events: broadcast::Sender<Event>,
     output_event_subscribers: AtomicUsize,
+    output_event_automations: AtomicUsize,
     shutdown: Arc<Notify>,
     endpoint: String,
     token: String,
@@ -792,6 +793,10 @@ fn load_automations(root: &Path) -> HashMap<String, crate::wire::AutomationInfo>
     }
 }
 
+fn automation_matches_pane_output(automation: &crate::wire::AutomationInfo) -> bool {
+    automation.event == "pane_output"
+}
+
 impl ServerState {
     fn new(
         root: PathBuf,
@@ -802,6 +807,10 @@ impl ServerState {
     ) -> Self {
         let (events, _) = broadcast::channel(1024);
         let automations = load_automations(&root);
+        let output_event_automations = automations
+            .values()
+            .filter(|automation| automation_matches_pane_output(automation))
+            .count();
         Self {
             root,
             inner: RwLock::new(Inner {
@@ -814,6 +823,7 @@ impl ServerState {
             automation_inflight: Arc::new(AtomicUsize::new(0)),
             events,
             output_event_subscribers: AtomicUsize::new(0),
+            output_event_automations: AtomicUsize::new(output_event_automations),
             shutdown: Arc::new(Notify::new()),
             endpoint,
             token,
@@ -887,7 +897,8 @@ impl ServerState {
             .unwrap()
             .values()
             .filter(|automation| {
-                (automation.event == "*" || automation.event == event.kind)
+                (automation.event == event.kind
+                    || (automation.event == "*" && event.kind != "pane_output"))
                     && automation.session.as_ref().is_none_or(|filter| {
                         self.automation_session_matches(filter, event.session.as_ref())
                     })
@@ -904,8 +915,11 @@ impl ServerState {
             {
                 let mut stored_automations = self.automations.write().unwrap();
                 if automation.once {
-                    stored_automations.remove(&automation.id);
-                    removed_once = true;
+                    removed_once = stored_automations.remove(&automation.id).is_some();
+                    if removed_once && automation_matches_pane_output(&automation) {
+                        self.output_event_automations
+                            .fetch_sub(1, Ordering::Relaxed);
+                    }
                 } else if let Some(stored) = stored_automations.get_mut(&automation.id) {
                     stored.runs += 1;
                     automation.runs = stored.runs;
@@ -1359,6 +1373,11 @@ async fn handle_request(
                 .write()
                 .unwrap()
                 .insert(info.id.clone(), info.clone());
+            if automation_matches_pane_output(&info) {
+                state
+                    .output_event_automations
+                    .fetch_add(1, Ordering::Relaxed);
+            }
             state.persist_automations();
             Ok(Response::Automation(info))
         }
@@ -1391,7 +1410,13 @@ async fn handle_request(
                 match matches.len() {
                     0 => bail!("automation not found: {target}"),
                     1 => {
-                        automations.remove(&matches[0]);
+                        if let Some(removed) = automations.remove(&matches[0])
+                            && automation_matches_pane_output(&removed)
+                        {
+                            state
+                                .output_event_automations
+                                .fetch_sub(1, Ordering::Relaxed);
+                        }
                     }
                     _ => bail!("automation target is ambiguous: {target}"),
                 }
@@ -1571,11 +1596,15 @@ fn spawn_process(
                 let mut core = read_core.lock().unwrap();
                 core.parser.process(&bytes[..count]);
                 core.output_bytes += count as u64;
-                let schedule_output_event = if state_for_read
+                let output_event_enabled = state_for_read
                     .output_event_subscribers
                     .load(Ordering::Relaxed)
                     > 0
-                {
+                    || state_for_read
+                        .output_event_automations
+                        .load(Ordering::Relaxed)
+                        > 0;
+                let schedule_output_event = if output_event_enabled {
                     core.output_event_bytes += count as u64;
                     if core.output_event_scheduled {
                         false

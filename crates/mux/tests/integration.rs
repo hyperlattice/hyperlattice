@@ -2302,3 +2302,52 @@ async fn pane_output_events_keep_window_after_fast_exit() {
         }
     }
 }
+
+#[tokio::test]
+async fn pane_output_automations_run_without_event_subscribers() {
+    let (temp, client) = server_client().await;
+    let output_file = temp.path().join("pane-output-automation.log");
+    client
+        .request(Request::AutomationAdd {
+            name: "output-no-subscriber".into(),
+            event: "pane_output".into(),
+            session: None,
+            once: false,
+            command: vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                format!("echo automation-output >> {}", output_file.display()),
+            ],
+        })
+        .await
+        .unwrap();
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("output-automation".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    client
+        .input(&created.pane_ids[0], b"echo automation-input\n")
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if std::fs::read_to_string(&output_file)
+            .unwrap_or_default()
+            .contains("automation-output")
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "pane_output automation did not run"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
