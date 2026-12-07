@@ -1385,6 +1385,22 @@ fn utf8_prefix(bytes: &[u8]) -> Result<&str> {
     }
 }
 
+fn push_bounded_prefix(output: &mut String, text: &str, max_bytes: usize, truncated: bool) {
+    let remaining = max_bytes.saturating_sub(output.len());
+    if text.len() <= remaining {
+        output.push_str(text);
+    } else {
+        let mut end = remaining;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        output.push_str(&text[..end]);
+    }
+    if truncated && output.len() < max_bytes && !output.ends_with('\n') {
+        output.push('\n');
+    }
+}
+
 fn push_streamed_brief_section(
     connection: &Connection,
     scope_key: &str,
@@ -1410,10 +1426,11 @@ fn push_streamed_brief_section(
         if remaining > 0 {
             let blob = connection.blob_open("main", "brief_items", "value", rowid, true)?;
             let bytes_to_read = remaining.min(blob.len());
+            let truncated = blob.len() > bytes_to_read;
             let mut bytes = vec![0_u8; bytes_to_read];
             blob.read_at_exact(&mut bytes, 0)?;
             let value = utf8_prefix(&bytes)?;
-            push_bounded(output, value, max_bytes);
+            push_bounded_prefix(output, value, max_bytes, truncated);
         }
         push_bounded(output, "\n", max_bytes);
         if output.len() >= max_bytes {
@@ -3023,7 +3040,7 @@ mod tests {
             )
             .unwrap();
         let brief = store.brief(scope()).unwrap().unwrap();
-        for max_bytes in [16385, 16390, 16400, 20000, 32768] {
+        for max_bytes in (16385..17000).chain([20000, 32768]) {
             let actual = store.render_preamble(scope(), max_bytes).unwrap();
             let mut expected = String::new();
             push_bounded(&mut expected, "# Shared context\n", max_bytes);
