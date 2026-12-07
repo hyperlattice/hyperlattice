@@ -43,10 +43,10 @@ fn validate_endpoint(endpoint: &str) -> Result<()> {
         return Ok(());
     }
     let address = endpoint.strip_prefix("tcp://").unwrap_or(endpoint);
-    if address.is_empty()
-        || !address.contains(':')
-        || address.bytes().any(|byte| byte.is_ascii_whitespace())
-    {
+    let valid_tcp = address.rsplit_once(':').is_some_and(|(host, port)| {
+        !host.is_empty() && !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit())
+    }) && !address.bytes().any(|byte| byte.is_ascii_control());
+    if !valid_tcp {
         bail!("host endpoint must be ssh://[user@]host[:port][/addr:port] or tcp://host:port");
     }
     Ok(())
@@ -240,5 +240,17 @@ mod tests {
         assert!(add_host(temp.path(), "..", "ssh://example.com", None, false).is_err());
         assert!(add_host(temp.path(), "bad", "ssh://", None, false).is_err());
         assert!(add_host(temp.path(), "bad", "tcp://missing-port", None, false).is_err());
+        assert!(add_host(temp.path(), "bad", "tcp://127.0.0.1:", None, false).is_err());
+        assert!(add_host(temp.path(), "bad", "tcp://127.0.0.1:notaport", None, false).is_err());
+        assert!(
+            add_host(
+                temp.path(),
+                "bad",
+                "tcp://127.0.0.1:7411\u{1b}",
+                None,
+                false
+            )
+            .is_err()
+        );
     }
 }
