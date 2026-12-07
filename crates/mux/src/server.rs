@@ -760,8 +760,8 @@ fn scan_idle_panes(state: &Arc<ServerState>) {
             }
             continue;
         }
-        let age = pane.activity_age_ms();
         let generation = pane.activity_generation.load(Ordering::Relaxed);
+        let age = pane.activity_age_ms();
         if core.idle {
             if generation != core.idle_activity_generation {
                 core.idle = false;
