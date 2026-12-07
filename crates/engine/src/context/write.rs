@@ -17,7 +17,6 @@ impl ContextStore {
         Self::open_database(data_dir.join("context.sqlite3"))
     }
 
-
     pub fn open_database(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
         if let Some(parent) = path.parent() {
@@ -36,7 +35,6 @@ impl ContextStore {
             }
         }
     }
-
 
     pub(super) fn initialize(path: &Path) -> Result<Self> {
         ensure_private_file(path)?;
@@ -206,7 +204,6 @@ impl ContextStore {
         Ok(Self { connection })
     }
 
-
     pub fn set_brief(
         &mut self,
         scope: ContextScope,
@@ -254,7 +251,6 @@ impl ContextStore {
             updated_at: Some(time(now)),
         })
     }
-
 
     pub fn merge_brief(
         &mut self,
@@ -305,7 +301,6 @@ impl ContextStore {
         })
     }
 
-
     /// Merges a brief without materializing unchanged constraint or verification values.
     pub fn merge_brief_compact(
         &mut self,
@@ -355,7 +350,6 @@ impl ContextStore {
         Ok(())
     }
 
-
     pub fn set_entry(
         &mut self,
         scope: ContextScope,
@@ -403,7 +397,6 @@ impl ContextStore {
         })
     }
 
-
     pub fn set_entries(
         &mut self,
         scope: ContextScope,
@@ -446,7 +439,6 @@ impl ContextStore {
         Ok(count)
     }
 
-
     pub fn record_handoff(
         &mut self,
         scope: ContextScope,
@@ -456,7 +448,6 @@ impl ContextStore {
         self.record_handoff_with_overlaps(scope, handoff, worker_label)
             .map(|_| ())
     }
-
 
     pub fn record_handoff_with_overlaps(
         &mut self,
@@ -483,7 +474,6 @@ impl ContextStore {
         });
         Ok(overlaps)
     }
-
 
     /// Folds edit overlaps inside the handoff write transaction; keep the callback fast and nonblocking.
     pub fn record_handoff_with_overlap_fold<T>(
@@ -573,7 +563,6 @@ impl ContextStore {
         Ok(overlaps)
     }
 
-
     pub fn set_ownership(
         &mut self,
         scope: ContextScope,
@@ -581,7 +570,6 @@ impl ContextStore {
     ) -> Result<()> {
         self.claim_ownership(scope, ownership).map(|_| ())
     }
-
 
     pub fn claim_ownership(
         &mut self,
@@ -606,7 +594,6 @@ impl ContextStore {
         });
         Ok(overlaps)
     }
-
 
     /// Folds overlaps inside the ownership write transaction; keep the callback fast and nonblocking.
     pub fn claim_ownership_with_overlap_fold<T>(
@@ -722,5 +709,4 @@ impl ContextStore {
         transaction.commit()?;
         Ok(overlaps)
     }
-
 }
