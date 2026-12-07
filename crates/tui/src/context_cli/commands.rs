@@ -186,38 +186,27 @@ pub(super) fn own(store: &mut ContextStore, scope: ContextScopeArgs, globs: Vec<
                 branch: branch.map(Into::into),
                 globs: globs.into_iter().map(Into::into).collect(),
             };
+            let overlaps = store
+                .claim_ownership(scope, &ownership)
+                .map_err(|error| eyre!("{error}"))?;
             if json {
-                let overlaps = store
-                    .claim_ownership(scope, &ownership)
-                    .map_err(|error| eyre!("{error}"))?;
                 print_json_line(&serde_json::json!({
                     "ownership": ownership,
                     "overlaps": overlaps,
                 }))?;
             } else {
-                let written = store
-                    .claim_ownership_with_overlap_fold(
-                        scope,
-                        &ownership,
-                        Ok(()),
-                        |result: std::io::Result<()>, overlap| {
-                            result.and_then(|()| {
-                                writeln!(
-                                    std::io::stderr().lock(),
-                                    "warning: {} may overlap {} owned by {}",
-                                    terminal_safe(&overlap.requested_glob),
-                                    terminal_safe(&overlap.owned_glob),
-                                    terminal_safe(&overlap.label.to_string())
-                                )
-                            })
-                        },
-                    )
-                    .map_err(|error| eyre!("{error}"))?;
-                written?;
                 println!(
                     "Recorded ownership for {}",
                     terminal_safe(&label.to_string())
                 );
+                for overlap in &overlaps {
+                    eprintln!(
+                        "warning: {} may overlap {} owned by {}",
+                        terminal_safe(&overlap.requested_glob),
+                        terminal_safe(&overlap.owned_glob),
+                        terminal_safe(&overlap.label.to_string())
+                    );
+                }
             }
     Ok(())
 }
