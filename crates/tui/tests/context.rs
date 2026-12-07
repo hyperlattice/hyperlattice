@@ -292,6 +292,33 @@ fn ownership_overlaps_are_checked_and_reported() {
 }
 
 #[test]
+fn entry_json_list_defaults_to_previews_and_full_streams_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let value = "x".repeat(200);
+    assert_ok(&context(
+        dir.path(),
+        "worker-a",
+        &["set", "large", value.as_str(), "--run", RUN],
+    ));
+
+    let output = context(dir.path(), "reader", &["list", "--run", RUN, "--json"]);
+    assert_ok(&output);
+    let rows = json_lines(&output);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["value_preview"], "x".repeat(160));
+    assert!(rows[0].get("value").is_none());
+
+    let output = context(
+        dir.path(),
+        "reader",
+        &["list", "--run", RUN, "--json", "--full"],
+    );
+    assert_ok(&output);
+    let rows = json_lines(&output);
+    assert_eq!(rows[0]["value"], value);
+}
+
+#[test]
 fn handoffs_warn_when_changed_files_overlap_other_ownership() {
     let dir = tempfile::tempdir().unwrap();
     assert_ok(&context(

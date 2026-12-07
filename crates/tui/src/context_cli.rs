@@ -130,6 +130,11 @@ pub enum ContextCommand {
         scope: ContextScopeArgs,
         #[arg(long, help = "Print newline-delimited JSON")]
         json: bool,
+        #[arg(
+            long,
+            help = "Stream complete entry values instead of bounded previews"
+        )]
+        full: bool,
     },
     #[command(about = "Publish a structured worker handoff")]
     Handoff {
@@ -378,21 +383,36 @@ pub fn run(data_dir: PathBuf, command: ContextCommand) -> Result<()> {
                 println!("{}", terminal_safe(&entry.value));
             }
         }
-        ContextCommand::List { scope, json } => {
+        ContextCommand::List { scope, json, full } => {
             let scope = scope.resolve()?;
             if json {
-                let written = store
-                    .fold_entries(scope, Ok(()), |result: std::io::Result<()>, entry| {
-                        result.and_then(|()| {
-                            let stdout = std::io::stdout();
-                            let mut out = stdout.lock();
-                            serde_json::to_writer(&mut out, &entry)
-                                .map_err(std::io::Error::other)?;
-                            out.write_all(b"\n")?;
-                            out.flush()
+                let written = if full {
+                    store
+                        .fold_entries(scope, Ok(()), |result: std::io::Result<()>, entry| {
+                            result.and_then(|()| {
+                                let stdout = std::io::stdout();
+                                let mut out = stdout.lock();
+                                serde_json::to_writer(&mut out, &entry)
+                                    .map_err(std::io::Error::other)?;
+                                out.write_all(b"\n")?;
+                                out.flush()
+                            })
                         })
-                    })
-                    .map_err(|error| eyre!("{error}"))?;
+                        .map_err(|error| eyre!("{error}"))?
+                } else {
+                    store
+                        .fold_entry_previews(scope, Ok(()), |result: std::io::Result<()>, entry| {
+                            result.and_then(|()| {
+                                let stdout = std::io::stdout();
+                                let mut out = stdout.lock();
+                                serde_json::to_writer(&mut out, &entry)
+                                    .map_err(std::io::Error::other)?;
+                                out.write_all(b"\n")?;
+                                out.flush()
+                            })
+                        })
+                        .map_err(|error| eyre!("{error}"))?
+                };
                 written?;
             } else {
                 let written = store

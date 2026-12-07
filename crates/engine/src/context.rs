@@ -69,6 +69,15 @@ pub struct HandoffPreview {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct ContextEntryPreview {
+    pub key: String,
+    pub value_preview: String,
+    pub author_worker: Option<WorkerLabel>,
+    pub version: u64,
+    pub updated_at: chrono::DateTime<chrono::Utc>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct OwnershipOverlap {
     pub worker: WorkerLabel,
     pub owned_glob: String,
@@ -131,6 +140,7 @@ impl ContextStore {
                 scope TEXT NOT NULL,
                 key TEXT NOT NULL,
                 value TEXT NOT NULL,
+                value_preview TEXT NOT NULL DEFAULT '',
                 author_worker TEXT,
                 version INTEGER NOT NULL,
                 updated_at INTEGER NOT NULL,
@@ -181,7 +191,9 @@ impl ContextStore {
         )?;
         migrate_context_schema(&mut connection)?;
         connection.execute_batch(
-            "CREATE INDEX IF NOT EXISTS handoffs_scope_preamble
+            "CREATE INDEX IF NOT EXISTS entries_scope_preview
+                ON entries(scope, key, value_preview, author_worker, version, updated_at);
+            CREATE INDEX IF NOT EXISTS handoffs_scope_preamble
                 ON handoffs(scope, updated_at DESC, worker, verification_status, summary_preview);
             CREATE INDEX IF NOT EXISTS ownership_scope_preamble
                 ON ownership(scope, worker, owned_globs_preview);",
@@ -330,18 +342,20 @@ impl ContextStore {
         let transaction = self.connection.transaction()?;
         let version = transaction
             .prepare_cached(
-                "INSERT INTO entries(scope, key, value, author_worker, version, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, 1, ?5)
+                "INSERT INTO entries(scope, key, value, value_preview, author_worker, version, updated_at)
+                 VALUES (?1, ?2, ?3, ?6, ?4, 1, ?5)
                  ON CONFLICT(scope, key) DO UPDATE SET
                     value = excluded.value,
+                    value_preview = excluded.value_preview,
                     author_worker = excluded.author_worker,
                     version = entries.version + 1,
                     updated_at = excluded.updated_at
                  RETURNING version",
             )?
-            .query_row(params![scope_key, key, value, author, now], |row| {
-                row.get::<_, i64>(0)
-            })? as u64;
+            .query_row(
+                params![scope_key, key, value, author, now, inline_preview(value)],
+                |row| row.get::<_, i64>(0),
+            )? as u64;
         insert_event(
             &transaction,
             &scope_key,
@@ -373,10 +387,11 @@ impl ContextStore {
         let mut count = 0usize;
         {
             let mut upsert = transaction.prepare(
-                "INSERT INTO entries(scope, key, value, author_worker, version, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, 1, ?5)
+                "INSERT INTO entries(scope, key, value, value_preview, author_worker, version, updated_at)
+                 VALUES (?1, ?2, ?3, ?6, ?4, 1, ?5)
                  ON CONFLICT(scope, key) DO UPDATE SET
                     value = excluded.value,
+                    value_preview = excluded.value_preview,
                     author_worker = excluded.author_worker,
                     version = entries.version + 1,
                     updated_at = excluded.updated_at",
@@ -387,7 +402,14 @@ impl ContextStore {
             )?;
             for (key, value) in entries {
                 validate_key(&key)?;
-                upsert.execute(params![scope_key, key, value, author, now])?;
+                upsert.execute(params![
+                    scope_key,
+                    key,
+                    value,
+                    author,
+                    now,
+                    inline_preview(&value)
+                ])?;
                 event.execute(params![scope_key, key, author, now])?;
                 count += 1;
             }
@@ -430,6 +452,33 @@ impl ContextStore {
             let key = row.get_ref(0)?.as_str()?;
             let version = row.get_ref(1)?.as_i64()? as u64;
             acc = fold(acc, key, version);
+        }
+        Ok(acc)
+    }
+
+    pub fn fold_entry_previews<T>(
+        &self,
+        scope: ContextScope,
+        init: T,
+        mut fold: impl FnMut(T, ContextEntryPreview) -> T,
+    ) -> Result<T> {
+        let mut statement = self.connection.prepare_cached(
+            "SELECT key, value_preview, author_worker, version, updated_at
+             FROM entries WHERE scope = ?1 ORDER BY key",
+        )?;
+        let mut rows = statement.query(params![scope.storage_key()])?;
+        let mut acc = init;
+        while let Some(row) = rows.next()? {
+            acc = fold(
+                acc,
+                ContextEntryPreview {
+                    key: row.get(0)?,
+                    value_preview: row.get(1)?,
+                    author_worker: row.get::<_, Option<String>>(2)?.map(WorkerLabel::new),
+                    version: row.get::<_, i64>(3)? as u64,
+                    updated_at: time(row.get::<_, i64>(4)?),
+                },
+            );
         }
         Ok(acc)
     }
@@ -1251,7 +1300,7 @@ fn table_exists(connection: &Connection, table: &str) -> Result<bool> {
 fn migrate_context_schema(connection: &mut Connection) -> Result<()> {
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version: i64 = transaction.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    if version >= 3 {
+    if version >= 4 {
         transaction.commit()?;
         return Ok(());
     }
@@ -1315,7 +1364,33 @@ fn migrate_context_schema(connection: &mut Connection) -> Result<()> {
             insert_ownership_index_rows(&transaction, &scope, &worker, &globs)?;
         }
     }
-    transaction.pragma_update(None, "user_version", 3)?;
+    if version < 4 && table_exists(&transaction, "entries")? {
+        if !table_has_column(&transaction, "entries", "value_preview")? {
+            transaction.execute_batch(
+                "ALTER TABLE entries ADD COLUMN value_preview TEXT NOT NULL DEFAULT '';",
+            )?;
+        }
+        let keys: Vec<(String, String)> = {
+            let mut statement =
+                transaction.prepare("SELECT scope, key FROM entries ORDER BY scope, key")?;
+            let rows = statement.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            rows.collect::<std::result::Result<_, _>>()?
+        };
+        for (scope, key) in keys {
+            let value: String = transaction.query_row(
+                "SELECT value FROM entries WHERE scope = ?1 AND key = ?2",
+                params![scope, key],
+                |row| row.get(0),
+            )?;
+            transaction.execute(
+                "UPDATE entries SET value_preview = ?3 WHERE scope = ?1 AND key = ?2",
+                params![scope, key, inline_preview(&value)],
+            )?;
+        }
+    }
+    transaction.pragma_update(None, "user_version", 4)?;
     transaction.commit()?;
     Ok(())
 }
@@ -1529,6 +1604,43 @@ mod tests {
             .unwrap()
             .permissions();
         assert_eq!(permissions.mode() & 0o777, 0o600);
+    }
+
+    #[test]
+    fn entry_previews_are_bounded_and_backfilled() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("context.sqlite3");
+        {
+            let connection = rusqlite::Connection::open(&path).unwrap();
+            connection
+                .execute_batch(
+                    "CREATE TABLE entries (
+                        scope TEXT NOT NULL,
+                        key TEXT NOT NULL,
+                        value TEXT NOT NULL,
+                        author_worker TEXT,
+                        version INTEGER NOT NULL,
+                        updated_at INTEGER NOT NULL,
+                        PRIMARY KEY (scope, key)
+                    ) STRICT, WITHOUT ROWID;
+                    INSERT INTO entries VALUES ('run:00000000-0000-0000-0000-00000000002a', 'large', printf('%.200c', 'x'), 'worker-a', 1, 0);
+                    PRAGMA user_version = 3;",
+                )
+                .unwrap();
+        }
+        let store = ContextStore::open_database(&path).unwrap();
+        let previews = store
+            .fold_entry_previews(scope(), Vec::new(), |mut previews, preview| {
+                previews.push(preview);
+                previews
+            })
+            .unwrap();
+        assert_eq!(previews.len(), 1);
+        assert_eq!(previews[0].value_preview.len(), 160);
+        assert_eq!(
+            store.entry(scope(), "large").unwrap().unwrap().value.len(),
+            200
+        );
     }
 
     #[test]

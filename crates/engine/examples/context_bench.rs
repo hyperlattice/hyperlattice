@@ -55,11 +55,13 @@ fn main() {
         "collect-ownership-scan" => collect_ownership_scan(&root),
         "stream-handoff-scan" => stream_handoff_scan(&root),
         "collect-handoff-scan" => collect_handoff_scan(&root),
+        "preview-entry-list" => preview_entry_list(&root),
+        "collect-entry-list" => collect_entry_list(&root),
         "sqlite-list" => sqlite_list(&root),
         "naive-list" => naive_list(&root),
         _ => {
             eprintln!(
-                "usage: context_bench seed|seed-handoffs|seed-ownership|sqlite-write|sqlite-write-batch|sqlite-lookup|naive-lookup|sqlite-preamble|naive-preamble|sqlite-handoff-preamble|full-handoff-preamble|preview-handoff-list|sqlite-ownership-preamble|collect-ownership-preamble|indexed-edit-overlaps|collect-edit-overlaps|indexed-ownership-overlaps|collect-ownership-overlaps|stream-ownership-scan|collect-ownership-scan|stream-handoff-scan|collect-handoff-scan|sqlite-scan|naive-scan|sqlite-list|naive-list [dir]"
+                "usage: context_bench seed|seed-handoffs|seed-ownership|sqlite-write|sqlite-write-batch|sqlite-lookup|naive-lookup|sqlite-preamble|naive-preamble|sqlite-handoff-preamble|full-handoff-preamble|preview-handoff-list|sqlite-ownership-preamble|collect-ownership-preamble|indexed-edit-overlaps|collect-edit-overlaps|indexed-ownership-overlaps|collect-ownership-overlaps|stream-ownership-scan|collect-ownership-scan|stream-handoff-scan|collect-handoff-scan|preview-entry-list|collect-entry-list|sqlite-scan|naive-scan|sqlite-list|naive-list [dir]"
             );
             std::process::exit(2);
         }
@@ -123,8 +125,8 @@ fn seed(root: &Path, entries: usize, value_len: usize) -> Result<String, String>
     {
         let mut insert = transaction
             .prepare(
-                "INSERT INTO entries(scope, key, value, author_worker, version, updated_at)
-                 VALUES (?1, ?2, ?3, 'bench', 1, 0)",
+                "INSERT INTO entries(scope, key, value, value_preview, author_worker, version, updated_at)
+                 VALUES (?1, ?2, ?3, substr(?3, 1, 160), 'bench', 1, 0)",
             )
             .map_err(|error| error.to_string())?;
         let scope = scope().storage_key();
@@ -676,6 +678,52 @@ fn collect_ownership_scan(root: &Path) -> Result<String, String> {
         "collect_ownership_scan rows={} bytes={bytes} elapsed_ms={:.3}",
         ownership.len(),
         elapsed.as_secs_f64() * 1000.0
+    ))
+}
+
+fn preview_entry_list(root: &Path) -> Result<String, String> {
+    let store = ContextStore::open(&root.join("sqlite")).map_err(|error| error.to_string())?;
+    let started = Instant::now();
+    let mut rows = 0usize;
+    let mut bytes = 0usize;
+    for _ in 0..1000 {
+        let (scan_rows, scan_bytes) = store
+            .fold_entry_previews(scope(), (0usize, 0usize), |(rows, bytes), entry| {
+                (
+                    rows + 1,
+                    bytes + entry.key.len() + entry.value_preview.len(),
+                )
+            })
+            .map_err(|error| error.to_string())?;
+        rows += scan_rows;
+        bytes += scan_bytes;
+    }
+    let elapsed = started.elapsed();
+    Ok(format!(
+        "preview_entry_list scans=1000 rows={rows} bytes={bytes} total_ms={:.3} per_scan_us={:.3}",
+        elapsed.as_secs_f64() * 1000.0,
+        elapsed.as_secs_f64() * 1_000_000.0 / 1000.0
+    ))
+}
+
+fn collect_entry_list(root: &Path) -> Result<String, String> {
+    let store = ContextStore::open(&root.join("sqlite")).map_err(|error| error.to_string())?;
+    let started = Instant::now();
+    let mut rows = 0usize;
+    let mut bytes = 0usize;
+    for _ in 0..10 {
+        let entries = store.entries(scope()).map_err(|error| error.to_string())?;
+        rows += entries.len();
+        bytes += entries
+            .iter()
+            .map(|entry| entry.key.len() + entry.value.len())
+            .sum::<usize>();
+    }
+    let elapsed = started.elapsed();
+    Ok(format!(
+        "collect_entry_list scans=10 rows={rows} bytes={bytes} total_ms={:.3} per_scan_us={:.3}",
+        elapsed.as_secs_f64() * 1000.0,
+        elapsed.as_secs_f64() * 1_000_000.0 / 10.0
     ))
 }
 
