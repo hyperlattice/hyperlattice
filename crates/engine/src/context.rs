@@ -882,10 +882,10 @@ fn migrate_context_schema(connection: &mut Connection) -> Result<()> {
         }
         transaction.execute(
             "UPDATE ownership
-             SET owned_globs_preview = substr((
+             SET owned_globs_preview = COALESCE(substr((
                  SELECT group_concat(value, ', ')
                  FROM json_each(ownership.owned_globs_json)
-             ), 1, 160)
+             ), 1, 160), '')
              WHERE owned_globs_preview = '' AND owned_globs_json <> ''",
             [],
         )?;
@@ -1242,6 +1242,14 @@ mod tests {
                     params![scope().storage_key()],
                 )
                 .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO ownership(
+                        scope, worker, worktree_path, branch, owned_globs_json, updated_at
+                     ) VALUES (?1, 'empty-owner', NULL, NULL, '[]', 1)",
+                    params![scope().storage_key()],
+                )
+                .unwrap();
         }
         let store = ContextStore::open(dir.path()).unwrap();
         let preamble = store.render_preamble(scope(), 4096).unwrap();
@@ -1249,10 +1257,14 @@ mod tests {
             preamble.contains("legacy-owner: legacy-alpha, legacy-beta"),
             "{preamble}"
         );
-        assert_eq!(
-            store.ownership(scope()).unwrap()[0].owned_globs,
-            vec!["legacy-alpha", "legacy-beta"]
-        );
+        let ownership = store.ownership(scope()).unwrap();
+        assert!(ownership.iter().any(|record| {
+            record.worker.0.as_str() == "legacy-owner"
+                && record.owned_globs == vec!["legacy-alpha", "legacy-beta"]
+        }));
+        assert!(ownership.iter().any(|record| {
+            record.worker.0.as_str() == "empty-owner" && record.owned_globs.is_empty()
+        }));
     }
 
     #[test]
