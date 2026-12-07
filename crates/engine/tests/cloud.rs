@@ -672,7 +672,7 @@ async fn fleet_sync_uses_directory_snapshots_without_per_worker_status_requests(
         .unwrap();
     assert_eq!(second.directory.sessions, 1);
     assert_eq!(second.transcripts.len(), 1);
-    assert_eq!(second.transcripts[0].0, "devin-one");
+    assert_eq!(&*second.transcripts[0].0, "devin-one");
     let cache = caches.get("devin-one").unwrap();
     let ids: Vec<_> = cache
         .tail()

@@ -425,7 +425,7 @@ impl DevinCloudBackend {
         &self,
         workers: I,
         max_in_flight: usize,
-    ) -> Result<Vec<(String, Result<WorkerPollOutcome, CloudError>)>, CloudError>
+    ) -> Result<Vec<(S, Result<WorkerPollOutcome, CloudError>)>, CloudError>
     where
         I: IntoIterator<Item = (S, &'a mut CloudWorkerCache)>,
         S: AsRef<str>,
@@ -489,7 +489,7 @@ fn directory_scan_query(query: &SessionsQuery, state: &SessionsSyncState) -> Ses
 #[derive(Clone, Debug, PartialEq)]
 pub struct CloudFleetSyncOutcome {
     pub directory: SessionsSyncStats,
-    pub transcripts: Vec<(String, Result<WorkerPollOutcome, CloudError>)>,
+    pub transcripts: Vec<(Arc<str>, Result<WorkerPollOutcome, CloudError>)>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

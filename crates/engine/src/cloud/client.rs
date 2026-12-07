@@ -317,7 +317,7 @@ impl DevinCloudApi {
         &self,
         workers: I,
         max_in_flight: usize,
-    ) -> Vec<(String, Result<WorkerPollOutcome, CloudError>)>
+    ) -> Vec<(S, Result<WorkerPollOutcome, CloudError>)>
     where
         I: IntoIterator<Item = (S, &'a mut CloudWorkerCache)>,
         S: AsRef<str>,
@@ -325,12 +325,9 @@ impl DevinCloudApi {
         use futures_util::StreamExt as _;
 
         futures_util::stream::iter(workers)
-            .map(|(session_id, cache)| {
-                let session_id = session_id.as_ref().to_owned();
-                async move {
-                    let outcome = self.poll_worker_tail(&session_id, cache).await;
-                    (session_id, outcome)
-                }
+            .map(|(session_id, cache)| async move {
+                let outcome = self.poll_worker_tail(session_id.as_ref(), cache).await;
+                (session_id, outcome)
             })
             .buffer_unordered(max_in_flight.max(1))
             .collect()
@@ -404,7 +401,7 @@ impl DevinCloudApi {
         &self,
         workers: I,
         max_in_flight: usize,
-    ) -> Vec<(String, Result<WorkerPollOutcome, CloudError>)>
+    ) -> Vec<(S, Result<WorkerPollOutcome, CloudError>)>
     where
         I: IntoIterator<Item = (S, WorkerStatusSnapshot, &'a mut CloudWorkerCache)>,
         S: AsRef<str>,
@@ -412,14 +409,11 @@ impl DevinCloudApi {
         use futures_util::StreamExt as _;
 
         futures_util::stream::iter(workers)
-            .map(|(session_id, snapshot, cache)| {
-                let session_id = session_id.as_ref().to_owned();
-                async move {
-                    let outcome = self
-                        .sync_worker_tail_snapshot(&session_id, snapshot, cache)
-                        .await;
-                    (session_id, outcome)
-                }
+            .map(|(session_id, snapshot, cache)| async move {
+                let outcome = self
+                    .sync_worker_tail_snapshot(session_id.as_ref(), snapshot, cache)
+                    .await;
+                (session_id, outcome)
             })
             .buffer_unordered(max_in_flight.max(1))
             .collect()
