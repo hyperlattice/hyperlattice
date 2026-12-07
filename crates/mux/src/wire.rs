@@ -355,7 +355,7 @@ pub struct PaneListResult {
     pub revision: u64,
     #[serde(default)]
     pub unchanged: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub panes: Vec<PaneInfo>,
 }
 
@@ -535,5 +535,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(numeric.revision, u64::MAX);
+
+        let changed_empty = serde_json::to_string(&PaneListResult {
+            revision: 1,
+            unchanged: false,
+            panes: Vec::new(),
+        })
+        .unwrap();
+        assert!(changed_empty.contains("\"panes\":[]"));
     }
 }
