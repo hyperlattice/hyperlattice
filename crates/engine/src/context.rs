@@ -1,13 +1,12 @@
-#![allow(unused_imports)]
 use hl_core::{
-    ContextEntry, ContextScope, ContextUpdate, ContextUpdateKind, HandoffRecord, OwnershipRecord,
-    RunBrief, SharedContext, SharedText, VerificationStatus, WorkerId, WorkerLabel,
+    ContextEntry, ContextScope, ContextUpdateKind, ContextUpdated, HandoffRecord, OwnershipRecord,
+    RunBrief, SharedContext, VerificationStatus, WorkerLabel,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use serde::Serialize;
 use serde_json::json;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub type Result<T> = std::result::Result<T, ContextError>;
@@ -59,51 +58,769 @@ impl From<rusqlite::types::FromSqlError> for ContextError {
     }
 }
 
-pub(super) const PREAMBLE_HANDOFF_LIMIT: usize = 3;
+const PREAMBLE_HANDOFF_LIMIT: usize = 3;
 
-pub(super) fn deterministic_worker_id(label: &WorkerLabel) -> WorkerId {
-    WorkerId(uuid::Uuid::new_v5(
-        &uuid::Uuid::NAMESPACE_URL,
-        format!("hyperlattice-worker:{label}").as_bytes(),
-    ))
-}
-
-pub(super) fn shared_text(value: &str) -> SharedText {
-    Arc::from(value)
-}
-
-pub(super) fn shared_texts(values: &[String]) -> Vec<SharedText> {
-    values.iter().map(|value| shared_text(value)).collect()
-}
-
-pub(super) fn parse_worker_id(value: String) -> Result<WorkerId> {
-    value
-        .parse()
-        .map_err(|error| invalid(format!("invalid worker id in context store: {error}")))
-}
-
-pub(super) fn parse_optional_worker_id(value: Option<String>) -> Result<Option<WorkerId>> {
-    value.map(parse_worker_id).transpose()
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct HandoffPreview {
+    pub worker: WorkerLabel,
+    pub verification_status: VerificationStatus,
+    pub summary_preview: String,
+    pub updated_at: chrono::DateTime<chrono::Utc>,
 }
 
 pub struct ContextStore {
     connection: Connection,
 }
 
-mod migrate;
-mod preamble;
-mod read;
-mod write;
+impl ContextStore {
+    pub fn open(data_dir: &Path) -> Result<Self> {
+        std::fs::create_dir_all(data_dir)?;
+        Self::open_database(data_dir.join("context.sqlite3"))
+    }
 
-#[allow(unused_imports)]
-use migrate::{table_exists, table_has_column};
+    pub fn open_database(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let started = std::time::Instant::now();
+        loop {
+            match Self::initialize(path) {
+                Ok(store) => return Ok(store),
+                Err(ContextError::Sqlite(error))
+                    if is_lock_contention(&error) && started.elapsed() < Duration::from_secs(5) =>
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
 
+    fn initialize(path: &Path) -> Result<Self> {
+        ensure_private_file(path)?;
+        let mut connection = Connection::open(path)?;
+        connection.busy_timeout(Duration::from_secs(5))?;
+        connection.pragma_update(None, "journal_mode", "WAL")?;
+        connection.pragma_update(None, "synchronous", "NORMAL")?;
+        connection.pragma_update(None, "foreign_keys", true)?;
+        connection.pragma_update(None, "cache_size", -512)?;
+        connection.execute_batch(
+            "CREATE TABLE IF NOT EXISTS briefs (
+                scope TEXT PRIMARY KEY,
+                goal TEXT NOT NULL,
+                constraints_json TEXT NOT NULL,
+                verification_json TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
+            ) STRICT, WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS entries (
+                scope TEXT NOT NULL,
+                key TEXT NOT NULL,
+                value TEXT NOT NULL,
+                author_worker TEXT,
+                version INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (scope, key)
+            ) STRICT, WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS handoffs (
+                scope TEXT NOT NULL,
+                worker TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                summary_preview TEXT NOT NULL DEFAULT '',
+                changed_files_json TEXT NOT NULL,
+                branch TEXT,
+                verification_status TEXT NOT NULL,
+                open_questions_json TEXT NOT NULL,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (scope, worker)
+            ) STRICT, WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS ownership (
+                scope TEXT NOT NULL,
+                worker TEXT NOT NULL,
+                worktree_path TEXT,
+                branch TEXT,
+                owned_globs_json TEXT NOT NULL,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (scope, worker)
+            ) STRICT, WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS context_events (
+                id INTEGER PRIMARY KEY,
+                scope TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                key TEXT,
+                worker TEXT,
+                updated_at INTEGER NOT NULL
+            ) STRICT;
+            CREATE INDEX IF NOT EXISTS entries_key_versions
+                ON entries(scope, key, version);
+            CREATE INDEX IF NOT EXISTS context_events_scope_id
+                ON context_events(scope, id);",
+        )?;
+        ensure_handoff_summary_preview(&mut connection)?;
+        connection.execute_batch(
+            "CREATE INDEX IF NOT EXISTS handoffs_scope_preamble
+                ON handoffs(scope, updated_at DESC, worker, verification_status, summary_preview);",
+        )?;
+        Ok(Self { connection })
+    }
 
+    pub fn set_brief(
+        &mut self,
+        scope: ContextScope,
+        goal: &str,
+        constraints: &[String],
+        verification_commands: &[String],
+    ) -> Result<RunBrief> {
+        if goal.trim().is_empty() {
+            return Err(invalid("brief goal cannot be empty"));
+        }
+        let scope_key = scope.storage_key();
+        let now = now_ms();
+        let constraints_json = serde_json::to_string(constraints)?;
+        let verification_json = serde_json::to_string(verification_commands)?;
+        let transaction = self.connection.transaction()?;
+        transaction.execute(
+            "INSERT INTO briefs(scope, goal, constraints_json, verification_json, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(scope) DO UPDATE SET
+                goal = excluded.goal,
+                constraints_json = excluded.constraints_json,
+                verification_json = excluded.verification_json,
+                updated_at = excluded.updated_at",
+            params![scope_key, goal, constraints_json, verification_json, now],
+        )?;
+        insert_event(
+            &transaction,
+            &scope_key,
+            ContextUpdateKind::Brief,
+            None,
+            None,
+            now,
+        )?;
+        transaction.commit()?;
+        Ok(RunBrief {
+            goal: goal.to_owned(),
+            constraints: constraints.to_owned(),
+            verification_commands: verification_commands.to_owned(),
+            updated_at: time(now),
+        })
+    }
 
+    pub fn merge_brief(
+        &mut self,
+        scope: ContextScope,
+        goal: &str,
+        constraints: Option<&[String]>,
+        verification_commands: Option<&[String]>,
+    ) -> Result<RunBrief> {
+        if goal.trim().is_empty() {
+            return Err(invalid("brief goal cannot be empty"));
+        }
+        let scope_key = scope.storage_key();
+        let now = now_ms();
+        let constraints_json = constraints.map(serde_json::to_string).transpose()?;
+        let verification_json = verification_commands
+            .map(serde_json::to_string)
+            .transpose()?;
+        let transaction = self.connection.transaction()?;
+        transaction.execute(
+            "INSERT INTO briefs(scope, goal, constraints_json, verification_json, updated_at)
+             VALUES (?1, ?2, COALESCE(?3, '[]'), COALESCE(?4, '[]'), ?5)
+             ON CONFLICT(scope) DO UPDATE SET
+                goal = excluded.goal,
+                constraints_json = COALESCE(?3, briefs.constraints_json),
+                verification_json = COALESCE(?4, briefs.verification_json),
+                updated_at = excluded.updated_at",
+            params![scope_key, goal, constraints_json, verification_json, now],
+        )?;
+        insert_event(
+            &transaction,
+            &scope_key,
+            ContextUpdateKind::Brief,
+            None,
+            None,
+            now,
+        )?;
+        let (goal, constraints_json, verification_json, updated_at) = transaction.query_row(
+            "SELECT goal, constraints_json, verification_json, updated_at
+             FROM briefs WHERE scope = ?1",
+            params![scope_key],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
+                ))
+            },
+        )?;
+        transaction.commit()?;
+        Ok(RunBrief {
+            goal,
+            constraints: serde_json::from_str(&constraints_json)?,
+            verification_commands: serde_json::from_str(&verification_json)?,
+            updated_at: time(updated_at),
+        })
+    }
 
+    pub fn brief(&self, scope: ContextScope) -> Result<Option<RunBrief>> {
+        self.connection
+            .prepare_cached(
+                "SELECT goal, constraints_json, verification_json, updated_at
+                 FROM briefs WHERE scope = ?1",
+            )?
+            .query_row(params![scope.storage_key()], |row| {
+                let constraints_json: String = row.get(1)?;
+                let verification_json: String = row.get(2)?;
+                Ok((
+                    row.get::<_, String>(0)?,
+                    constraints_json,
+                    verification_json,
+                    row.get::<_, i64>(3)?,
+                ))
+            })
+            .optional()?
+            .map(|(goal, constraints_json, verification_json, updated_at)| {
+                Ok(RunBrief {
+                    goal,
+                    constraints: serde_json::from_str(&constraints_json)?,
+                    verification_commands: serde_json::from_str(&verification_json)?,
+                    updated_at: time(updated_at),
+                })
+            })
+            .transpose()
+    }
 
+    pub fn set_entry(
+        &mut self,
+        scope: ContextScope,
+        key: &str,
+        value: &str,
+        author_worker: Option<&WorkerLabel>,
+    ) -> Result<ContextEntry> {
+        validate_key(key)?;
+        let scope_key = scope.storage_key();
+        let author = author_worker.map(ToString::to_string);
+        let now = now_ms();
+        let transaction = self.connection.transaction()?;
+        let version = transaction
+            .prepare_cached(
+                "INSERT INTO entries(scope, key, value, author_worker, version, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, 1, ?5)
+                 ON CONFLICT(scope, key) DO UPDATE SET
+                    value = excluded.value,
+                    author_worker = excluded.author_worker,
+                    version = entries.version + 1,
+                    updated_at = excluded.updated_at
+                 RETURNING version",
+            )?
+            .query_row(params![scope_key, key, value, author, now], |row| {
+                row.get::<_, i64>(0)
+            })? as u64;
+        insert_event(
+            &transaction,
+            &scope_key,
+            ContextUpdateKind::Entry,
+            Some(key),
+            author.as_deref(),
+            now,
+        )?;
+        transaction.commit()?;
+        Ok(ContextEntry {
+            key: key.to_owned(),
+            value: value.to_owned(),
+            author_worker: author_worker.cloned(),
+            version,
+            updated_at: time(now),
+        })
+    }
 
-pub(super) fn ensure_private_file(path: &Path) -> Result<()> {
+    pub fn set_entries(
+        &mut self,
+        scope: ContextScope,
+        entries: impl IntoIterator<Item = (String, String)>,
+        author_worker: Option<&WorkerLabel>,
+    ) -> Result<usize> {
+        let scope_key = scope.storage_key();
+        let author = author_worker.map(ToString::to_string);
+        let now = now_ms();
+        let transaction = self.connection.transaction()?;
+        let mut count = 0usize;
+        {
+            let mut upsert = transaction.prepare(
+                "INSERT INTO entries(scope, key, value, author_worker, version, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, 1, ?5)
+                 ON CONFLICT(scope, key) DO UPDATE SET
+                    value = excluded.value,
+                    author_worker = excluded.author_worker,
+                    version = entries.version + 1,
+                    updated_at = excluded.updated_at",
+            )?;
+            let mut event = transaction.prepare(
+                "INSERT INTO context_events(scope, kind, key, worker, updated_at)
+                 VALUES (?1, 'entry', ?2, ?3, ?4)",
+            )?;
+            for (key, value) in entries {
+                validate_key(&key)?;
+                upsert.execute(params![scope_key, key, value, author, now])?;
+                event.execute(params![scope_key, key, author, now])?;
+                count += 1;
+            }
+        }
+        transaction.commit()?;
+        Ok(count)
+    }
+
+    pub fn entry(&self, scope: ContextScope, key: &str) -> Result<Option<ContextEntry>> {
+        validate_key(key)?;
+        self.connection
+            .prepare_cached(
+                "SELECT key, value, author_worker, version, updated_at
+                 FROM entries WHERE scope = ?1 AND key = ?2",
+            )?
+            .query_row(params![scope.storage_key(), key], entry_row)
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn entries(&self, scope: ContextScope) -> Result<Vec<ContextEntry>> {
+        self.fold_entries(scope, Vec::new(), |mut entries, entry| {
+            entries.push(entry);
+            entries
+        })
+    }
+
+    pub fn fold_entry_keys<T>(
+        &self,
+        scope: ContextScope,
+        init: T,
+        mut fold: impl FnMut(T, &str, u64) -> T,
+    ) -> Result<T> {
+        let mut statement = self
+            .connection
+            .prepare_cached("SELECT key, version FROM entries WHERE scope = ?1 ORDER BY key")?;
+        let mut rows = statement.query(params![scope.storage_key()])?;
+        let mut acc = init;
+        while let Some(row) = rows.next()? {
+            let key = row.get_ref(0)?.as_str()?;
+            let version = row.get_ref(1)?.as_i64()? as u64;
+            acc = fold(acc, key, version);
+        }
+        Ok(acc)
+    }
+
+    pub fn fold_entries<T>(
+        &self,
+        scope: ContextScope,
+        init: T,
+        mut fold: impl FnMut(T, ContextEntry) -> T,
+    ) -> Result<T> {
+        let mut statement = self.connection.prepare_cached(
+            "SELECT key, value, author_worker, version, updated_at
+             FROM entries WHERE scope = ?1 ORDER BY key",
+        )?;
+        let mut rows = statement.query(params![scope.storage_key()])?;
+        let mut acc = init;
+        while let Some(row) = rows.next()? {
+            acc = fold(acc, entry_row(row)?);
+        }
+        Ok(acc)
+    }
+
+    pub fn record_handoff(&mut self, scope: ContextScope, handoff: &HandoffRecord) -> Result<()> {
+        if handoff.worker.0.trim().is_empty() {
+            return Err(invalid("handoff worker cannot be empty"));
+        }
+        if handoff.summary.trim().is_empty() {
+            return Err(invalid("handoff summary cannot be empty"));
+        }
+        let scope_key = scope.storage_key();
+        let now = now_ms();
+        let changed_files_json = serde_json::to_string(&handoff.changed_files)?;
+        let open_questions_json = serde_json::to_string(&handoff.open_questions)?;
+        let status = status_name(handoff.verification_status);
+        let summary_preview = handoff_preview(&handoff.summary);
+        let worker = handoff.worker.to_string();
+        let transaction = self.connection.transaction()?;
+        transaction.execute(
+            "INSERT INTO handoffs(
+                scope, worker, summary, summary_preview, changed_files_json, branch,
+                verification_status, open_questions_json, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(scope, worker) DO UPDATE SET
+                summary = excluded.summary,
+                summary_preview = excluded.summary_preview,
+                changed_files_json = excluded.changed_files_json,
+                branch = excluded.branch,
+                verification_status = excluded.verification_status,
+                open_questions_json = excluded.open_questions_json,
+                updated_at = excluded.updated_at",
+            params![
+                scope_key,
+                worker,
+                handoff.summary,
+                summary_preview,
+                changed_files_json,
+                handoff.branch,
+                status,
+                open_questions_json,
+                now
+            ],
+        )?;
+        insert_event(
+            &transaction,
+            &scope_key,
+            ContextUpdateKind::Handoff,
+            None,
+            Some(&worker),
+            now,
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    pub fn handoffs(&self, scope: ContextScope) -> Result<Vec<HandoffRecord>> {
+        let mut statement = self.connection.prepare_cached(
+            "SELECT worker, summary, changed_files_json, branch, verification_status,
+                    open_questions_json, updated_at
+             FROM handoffs WHERE scope = ?1 ORDER BY worker",
+        )?;
+        let rows = statement.query_map(params![scope.storage_key()], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, i64>(6)?,
+            ))
+        })?;
+        rows.map(|row| {
+            let (worker, summary, files, branch, status, questions, updated_at) = row?;
+            Ok(HandoffRecord {
+                worker: WorkerLabel::new(worker),
+                summary,
+                changed_files: serde_json::from_str(&files)?,
+                branch,
+                verification_status: parse_status(&status)?,
+                open_questions: serde_json::from_str(&questions)?,
+                updated_at: time(updated_at),
+            })
+        })
+        .collect()
+    }
+
+    pub fn fold_handoffs<T>(
+        &self,
+        scope: ContextScope,
+        limit: usize,
+        init: T,
+        mut fold: impl FnMut(T, HandoffRecord) -> T,
+    ) -> Result<T> {
+        let limit = limit.min(i64::MAX as usize) as i64;
+        let mut statement = self.connection.prepare_cached(
+            "SELECT worker, summary, changed_files_json, branch, verification_status,
+                    open_questions_json, updated_at
+             FROM handoffs WHERE scope = ?1
+             ORDER BY updated_at DESC, worker
+             LIMIT ?2",
+        )?;
+        let mut rows = statement.query(params![scope.storage_key(), limit])?;
+        let mut acc = init;
+        while let Some(row) = rows.next()? {
+            let worker: String = row.get(0)?;
+            let summary: String = row.get(1)?;
+            let files: String = row.get(2)?;
+            let branch: Option<String> = row.get(3)?;
+            let status: String = row.get(4)?;
+            let questions: String = row.get(5)?;
+            let updated_at: i64 = row.get(6)?;
+            acc = fold(
+                acc,
+                HandoffRecord {
+                    worker: WorkerLabel::new(worker),
+                    summary,
+                    changed_files: serde_json::from_str(&files)?,
+                    branch,
+                    verification_status: parse_status(&status)?,
+                    open_questions: serde_json::from_str(&questions)?,
+                    updated_at: time(updated_at),
+                },
+            );
+        }
+        Ok(acc)
+    }
+
+    pub fn set_ownership(
+        &mut self,
+        scope: ContextScope,
+        ownership: &OwnershipRecord,
+    ) -> Result<()> {
+        if ownership.worker.0.trim().is_empty() {
+            return Err(invalid("ownership worker cannot be empty"));
+        }
+        let scope_key = scope.storage_key();
+        let now = now_ms();
+        let globs_json = serde_json::to_string(&ownership.owned_globs)?;
+        let worker = ownership.worker.to_string();
+        let transaction = self.connection.transaction()?;
+        transaction.execute(
+            "INSERT INTO ownership(scope, worker, worktree_path, branch, owned_globs_json, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(scope, worker) DO UPDATE SET
+                worktree_path = excluded.worktree_path,
+                branch = excluded.branch,
+                owned_globs_json = excluded.owned_globs_json,
+                updated_at = excluded.updated_at",
+            params![
+                scope_key,
+                worker,
+                ownership
+                    .worktree_path
+                    .as_ref()
+                    .map(|path| path.to_string_lossy().into_owned()),
+                ownership.branch,
+                globs_json,
+                now
+            ],
+        )?;
+        insert_event(
+            &transaction,
+            &scope_key,
+            ContextUpdateKind::Ownership,
+            None,
+            Some(&worker),
+            now,
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    pub fn ownership(&self, scope: ContextScope) -> Result<Vec<OwnershipRecord>> {
+        let mut statement = self.connection.prepare_cached(
+            "SELECT worker, worktree_path, branch, owned_globs_json, updated_at
+             FROM ownership WHERE scope = ?1 ORDER BY worker",
+        )?;
+        let rows = statement.query_map(params![scope.storage_key()], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, i64>(4)?,
+            ))
+        })?;
+        rows.map(|row| {
+            let (worker, worktree, branch, globs, updated_at) = row?;
+            Ok(OwnershipRecord {
+                worker: WorkerLabel::new(worker),
+                worktree_path: worktree.map(PathBuf::from),
+                branch,
+                owned_globs: serde_json::from_str(&globs)?,
+                updated_at: time(updated_at),
+            })
+        })
+        .collect()
+    }
+
+    pub fn shared_context(&self, scope: ContextScope) -> Result<SharedContext> {
+        Ok(SharedContext {
+            brief: self.brief(scope)?,
+            entries: self.entries(scope)?,
+            handoffs: self.handoffs(scope)?,
+            ownership: self.ownership(scope)?,
+        })
+    }
+
+    pub fn updates_since(
+        &self,
+        scope: ContextScope,
+        after_sequence: u64,
+        limit: usize,
+    ) -> Result<Vec<ContextUpdated>> {
+        let mut statement = self.connection.prepare_cached(
+            "SELECT id, kind, key, worker, updated_at
+             FROM context_events
+             WHERE scope = ?1 AND id > ?2
+             ORDER BY id
+             LIMIT ?3",
+        )?;
+        let rows = statement.query_map(
+            params![scope.storage_key(), after_sequence as i64, limit as i64],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, i64>(4)?,
+                ))
+            },
+        )?;
+        rows.map(|row| {
+            let (sequence, kind, key, worker, updated_at) = row?;
+            Ok(ContextUpdated {
+                sequence: sequence as u64,
+                scope,
+                kind: parse_update_kind(&kind)?,
+                key,
+                worker: worker.map(WorkerLabel::new),
+                updated_at: time(updated_at),
+            })
+        })
+        .collect()
+    }
+
+    pub fn latest_sequence(&self, scope: ContextScope) -> Result<u64> {
+        let sequence: Option<i64> = self.connection.query_row(
+            "SELECT MAX(id) FROM context_events WHERE scope = ?1",
+            params![scope.storage_key()],
+            |row| row.get(0),
+        )?;
+        Ok(sequence.unwrap_or(0) as u64)
+    }
+
+    pub fn handoff_previews(
+        &self,
+        scope: ContextScope,
+        limit: usize,
+    ) -> Result<Vec<HandoffPreview>> {
+        let mut statement = self.connection.prepare_cached(
+            "SELECT worker, verification_status, summary_preview, updated_at
+             FROM handoffs
+             WHERE scope = ?1
+             ORDER BY updated_at DESC, worker
+             LIMIT ?2",
+        )?;
+        let rows = statement.query_map(params![scope.storage_key(), limit as i64], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+            ))
+        })?;
+        rows.map(|row| {
+            let (worker, status, summary, updated_at) = row?;
+            Ok(HandoffPreview {
+                worker: WorkerLabel::new(worker),
+                verification_status: parse_status(&status)?,
+                summary_preview: inline_text(&summary),
+                updated_at: time(updated_at),
+            })
+        })
+        .collect()
+    }
+
+    pub fn render_preamble(&self, scope: ContextScope, max_bytes: usize) -> Result<String> {
+        let mut output = String::with_capacity(max_bytes.min(4096));
+        push_bounded(&mut output, "# Shared context\n", max_bytes);
+        push_bounded(&mut output, &format!("Scope: {scope}\n"), max_bytes);
+        if let Some(brief) = self.brief(scope)? {
+            push_bounded(&mut output, &format!("Goal: {}\n", brief.goal), max_bytes);
+            if !brief.constraints.is_empty() {
+                push_bounded(&mut output, "Constraints:\n", max_bytes);
+                for constraint in &brief.constraints {
+                    push_bounded(&mut output, &format!("- {constraint}\n"), max_bytes);
+                }
+            }
+            if !brief.verification_commands.is_empty() {
+                push_bounded(&mut output, "Verification commands:\n", max_bytes);
+                for command in &brief.verification_commands {
+                    push_bounded(&mut output, &format!("- {command}\n"), max_bytes);
+                }
+            }
+        }
+        let ownership = self.ownership(scope)?;
+        if !ownership.is_empty() {
+            push_bounded(&mut output, "Owned paths:\n", max_bytes);
+            for record in &ownership {
+                push_bounded(
+                    &mut output,
+                    &format!("- {}: {}\n", record.worker, record.owned_globs.join(", ")),
+                    max_bytes,
+                );
+            }
+        }
+        let handoffs = self.handoff_previews(scope, PREAMBLE_HANDOFF_LIMIT)?;
+        if !handoffs.is_empty() {
+            push_bounded(&mut output, "Recent handoffs:\n", max_bytes);
+            for handoff in handoffs {
+                push_bounded(
+                    &mut output,
+                    &format!(
+                        "- {} [{}]: {}\n",
+                        handoff.worker,
+                        status_name(handoff.verification_status),
+                        handoff.summary_preview
+                    ),
+                    max_bytes,
+                );
+            }
+        }
+        let scope_selection = match scope {
+            ContextScope::Run(run) => format!("--run {run}"),
+            ContextScope::Project(project) => format!("--project {project}"),
+        };
+        push_bounded(
+            &mut output,
+            &format!(
+                "Context keys (fetch values on demand with `hyperlattice context get <key> {scope_selection}`):\n"
+            ),
+            max_bytes,
+        );
+        let mut statement = self
+            .connection
+            .prepare_cached("SELECT key, version FROM entries WHERE scope = ?1 ORDER BY key")?;
+        let mut rows = statement.query(params![scope.storage_key()])?;
+        while output.len() < max_bytes {
+            let Some(row) = rows.next()? else {
+                break;
+            };
+            let key = row.get_ref(0)?.as_str()?;
+            let version = row.get_ref(1)?.as_i64()?;
+            push_bounded(&mut output, &format!("- {key} (v{version})\n"), max_bytes);
+        }
+        Ok(output)
+    }
+}
+
+fn ensure_handoff_summary_preview(connection: &mut Connection) -> Result<()> {
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let version: i64 = transaction.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if version >= 1 {
+        transaction.commit()?;
+        return Ok(());
+    }
+
+    let mut statement = transaction.prepare("PRAGMA table_info(handoffs)")?;
+    let mut rows = statement.query([])?;
+    let mut exists = false;
+    while let Some(row) = rows.next()? {
+        if row.get::<_, String>(1)? == "summary_preview" {
+            exists = true;
+            break;
+        }
+    }
+    drop(rows);
+    drop(statement);
+    if !exists {
+        transaction.execute_batch(
+            "ALTER TABLE handoffs ADD COLUMN summary_preview TEXT NOT NULL DEFAULT '';",
+        )?;
+    }
+    transaction.execute(
+        "UPDATE handoffs SET summary_preview = substr(summary, 1, 160)
+         WHERE summary_preview = '' AND summary <> ''",
+        [],
+    )?;
+    transaction.pragma_update(None, "user_version", 1)?;
+    transaction.commit()?;
+    Ok(())
+}
+
+fn ensure_private_file(path: &Path) -> Result<()> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true).write(true).create(true);
     #[cfg(unix)]
@@ -120,7 +837,7 @@ pub(super) fn ensure_private_file(path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn is_lock_contention(error: &rusqlite::Error) -> bool {
+fn is_lock_contention(error: &rusqlite::Error) -> bool {
     matches!(
         error,
         rusqlite::Error::SqliteFailure(
@@ -133,11 +850,11 @@ pub(super) fn is_lock_contention(error: &rusqlite::Error) -> bool {
     )
 }
 
-pub(super) fn invalid(message: impl Into<String>) -> ContextError {
-    ContextError::InvalidInput(message.into())
+fn invalid(message: &str) -> ContextError {
+    ContextError::InvalidInput(message.to_owned())
 }
 
-pub(super) fn validate_key(key: &str) -> Result<()> {
+fn validate_key(key: &str) -> Result<()> {
     if key.trim().is_empty() {
         return Err(invalid("context key cannot be empty"));
     }
@@ -147,7 +864,7 @@ pub(super) fn validate_key(key: &str) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn insert_event(
+fn insert_event(
     transaction: &Transaction<'_>,
     scope: &str,
     kind: ContextUpdateKind,
@@ -170,46 +887,36 @@ pub(super) fn insert_event(
     Ok(())
 }
 
-pub(super) fn entry_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ContextEntry> {
-    let key: String = row.get(0)?;
-    let value: String = row.get(1)?;
-    let author_worker = row
-        .get::<_, Option<String>>(2)?
-        .map(|worker| {
-            worker
-                .parse()
-                .map_err(|error: uuid::Error| rusqlite::types::FromSqlError::Other(error.into()))
-        })
-        .transpose()?;
+fn entry_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ContextEntry> {
     Ok(ContextEntry {
-        key: shared_text(&key),
-        value: shared_text(&value),
-        author_worker,
+        key: row.get(0)?,
+        value: row.get(1)?,
+        author_worker: row.get::<_, Option<String>>(2)?.map(WorkerLabel::new),
         version: row.get::<_, i64>(3)? as u64,
         updated_at: time(row.get(4)?),
     })
 }
 
-pub(super) fn now_ms() -> i64 {
+fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as i64
 }
 
-pub(super) fn time(ms: i64) -> chrono::DateTime<chrono::Utc> {
+fn time(ms: i64) -> chrono::DateTime<chrono::Utc> {
     chrono::DateTime::from_timestamp_millis(ms).unwrap_or_default()
 }
 
-pub(super) fn inline_text(text: &str) -> String {
+fn inline_text(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-pub(super) fn handoff_preview(summary: &str) -> String {
+fn handoff_preview(summary: &str) -> String {
     inline_text(&summary.chars().take(160).collect::<String>())
 }
 
-pub(super) fn push_bounded(output: &mut String, text: &str, max_bytes: usize) {
+fn push_bounded(output: &mut String, text: &str, max_bytes: usize) {
     let remaining = max_bytes.saturating_sub(output.len());
     if remaining == 0 {
         return;
@@ -225,18 +932,16 @@ pub(super) fn push_bounded(output: &mut String, text: &str, max_bytes: usize) {
     output.push_str(&text[..end]);
 }
 
-pub(super) fn status_name(status: VerificationStatus) -> &'static str {
+fn status_name(status: VerificationStatus) -> &'static str {
     match status {
-        VerificationStatus::Unknown => "unknown",
         VerificationStatus::Ok => "ok",
         VerificationStatus::Blocked => "blocked",
         VerificationStatus::Failed => "failed",
     }
 }
 
-pub(super) fn parse_status(status: &str) -> Result<VerificationStatus> {
+fn parse_status(status: &str) -> Result<VerificationStatus> {
     match status {
-        "unknown" => Ok(VerificationStatus::Unknown),
         "ok" => Ok(VerificationStatus::Ok),
         "blocked" => Ok(VerificationStatus::Blocked),
         "failed" => Ok(VerificationStatus::Failed),
@@ -244,22 +949,32 @@ pub(super) fn parse_status(status: &str) -> Result<VerificationStatus> {
     }
 }
 
-pub(super) fn update_kind_name(kind: ContextUpdateKind) -> &'static str {
-    kind.slug()
+fn update_kind_name(kind: ContextUpdateKind) -> &'static str {
+    match kind {
+        ContextUpdateKind::Brief => "brief",
+        ContextUpdateKind::Entry => "entry",
+        ContextUpdateKind::Handoff => "handoff",
+        ContextUpdateKind::Ownership => "ownership",
+    }
 }
 
-pub(super) fn parse_update_kind(kind: &str) -> Result<ContextUpdateKind> {
-    kind.parse()
-        .map_err(|_| invalid("unknown update kind in context store"))
+fn parse_update_kind(kind: &str) -> Result<ContextUpdateKind> {
+    match kind {
+        "brief" => Ok(ContextUpdateKind::Brief),
+        "entry" => Ok(ContextUpdateKind::Entry),
+        "handoff" => Ok(ContextUpdateKind::Handoff),
+        "ownership" => Ok(ContextUpdateKind::Ownership),
+        _ => Err(invalid("unknown update kind in context store")),
+    }
 }
 
-pub fn update_json(update: &ContextUpdate) -> serde_json::Value {
+pub fn update_json(update: &ContextUpdated) -> serde_json::Value {
     json!({
         "type": "context_updated",
         "sequence": update.sequence,
         "scope": update.scope.to_string(),
         "kind": update.kind,
-        "subject": update.subject,
+        "key": update.key,
         "worker": update.worker,
         "updated_at": update.updated_at,
     })
@@ -280,11 +995,6 @@ mod tests {
         (dir, store)
     }
 
-    fn labeled_worker(label: &'static str) -> (WorkerId, WorkerLabel) {
-        let label = WorkerLabel::new(label);
-        (deterministic_worker_id(&label), label)
-    }
-
     #[cfg(unix)]
     #[test]
     fn database_is_private_to_the_owner() {
@@ -300,8 +1010,7 @@ mod tests {
     #[test]
     fn entries_round_trip_and_version() {
         let (_dir, mut store) = store();
-        let (_worker_id, worker) = labeled_worker("worker-a");
-        let worker = deterministic_worker_id(&worker);
+        let worker = WorkerLabel::new("worker-a");
         let first = store
             .set_entry(scope(), "contract", "v1", Some(&worker))
             .unwrap();
@@ -311,7 +1020,7 @@ mod tests {
             .unwrap();
         assert_eq!(second.version, 2);
         let loaded = store.entry(scope(), "contract").unwrap().unwrap();
-        assert_eq!(loaded.value.as_ref(), "v2");
+        assert_eq!(loaded.value, "v2");
         assert_eq!(loaded.author_worker, Some(worker));
         assert_eq!(store.entries(scope()).unwrap().len(), 1);
     }
@@ -329,7 +1038,7 @@ mod tests {
             .unwrap();
         assert_eq!(store.brief(scope()).unwrap().unwrap(), brief);
         let handoff = HandoffRecord {
-            worker: labeled_worker("worker-a").0,
+            worker: WorkerLabel::new("worker-a"),
             summary: "store implemented".into(),
             changed_files: vec![PathBuf::from("crates/engine/src/context.rs")],
             branch: Some("branch".into()),
@@ -337,9 +1046,7 @@ mod tests {
             open_questions: vec!["ship it?".into()],
             updated_at: chrono::Utc::now(),
         };
-        store
-            .record_handoff(scope(), &handoff, &labeled_worker("worker-a").1)
-            .unwrap();
+        store.record_handoff(scope(), &handoff).unwrap();
         let loaded = store.handoffs(scope()).unwrap();
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].summary, handoff.summary);
@@ -364,12 +1071,9 @@ mod tests {
         let merged = store
             .merge_brief(scope(), "second goal", None, None)
             .unwrap();
-        assert_eq!(merged.goal.as_ref(), "second goal");
-        assert_eq!(merged.constraints, shared_texts(&["constraint".to_owned()]));
-        assert_eq!(
-            merged.verification_commands,
-            shared_texts(&["verify".to_owned()])
-        );
+        assert_eq!(merged.goal, "second goal");
+        assert_eq!(merged.constraints, vec!["constraint"]);
+        assert_eq!(merged.verification_commands, vec!["verify"]);
     }
 
     #[test]
@@ -391,17 +1095,15 @@ mod tests {
     fn preamble_uses_bounded_single_line_handoff_previews() {
         let (_dir, mut store) = store();
         let handoff = HandoffRecord {
-            worker: labeled_worker("worker-a").0,
-            summary: shared_text(&format!("start\n{}tail", "x".repeat(200))),
+            worker: WorkerLabel::new("worker-a"),
+            summary: format!("start\n{}tail", "x".repeat(200)),
             changed_files: vec![PathBuf::from("large-file-list-not-injected")],
             branch: None,
             verification_status: VerificationStatus::Blocked,
             open_questions: vec!["questions-not-injected".into()],
             updated_at: chrono::Utc::now(),
         };
-        store
-            .record_handoff(scope(), &handoff, &labeled_worker("worker-a").1)
-            .unwrap();
+        store.record_handoff(scope(), &handoff).unwrap();
         let preamble = store.render_preamble(scope(), 4096).unwrap();
         assert!(preamble.contains("worker-a [blocked]: start"), "{preamble}");
         assert!(!preamble.contains("tail"), "{preamble}");
@@ -452,7 +1154,7 @@ mod tests {
         );
         assert_eq!(
             store.handoffs(scope()).unwrap()[0].summary,
-            shared_text("legacy summary")
+            "legacy summary"
         );
     }
 
@@ -494,83 +1196,6 @@ mod tests {
     }
 
     #[test]
-    fn version_one_workers_are_migrated_to_canonical_ids() {
-        let dir = tempfile::tempdir().unwrap();
-        let database = dir.path().join("context.sqlite3");
-        {
-            let connection = Connection::open(&database).unwrap();
-            connection
-                .execute_batch(
-                    "CREATE TABLE entries (
-                        scope TEXT NOT NULL,
-                        key TEXT NOT NULL,
-                        value TEXT NOT NULL,
-                        author_worker TEXT,
-                        version INTEGER NOT NULL,
-                        updated_at INTEGER NOT NULL,
-                        PRIMARY KEY (scope, key)
-                    ) STRICT, WITHOUT ROWID;
-                    CREATE TABLE ownership (
-                        scope TEXT NOT NULL,
-                        worker TEXT NOT NULL,
-                        worktree_path TEXT,
-                        branch TEXT,
-                        owned_globs_json TEXT NOT NULL,
-                        updated_at INTEGER NOT NULL,
-                        PRIMARY KEY (scope, worker)
-                    ) STRICT, WITHOUT ROWID;
-                    CREATE TABLE context_events (
-                        id INTEGER PRIMARY KEY,
-                        scope TEXT NOT NULL,
-                        kind TEXT NOT NULL,
-                        key TEXT,
-                        worker TEXT,
-                        updated_at INTEGER NOT NULL
-                    ) STRICT;
-                    PRAGMA user_version = 1;",
-                )
-                .unwrap();
-            connection
-                .execute(
-                    "INSERT INTO entries VALUES (?1, 'contract', 'value', 'worker-a', 1, 0)",
-                    params![scope().storage_key()],
-                )
-                .unwrap();
-            connection
-                .execute(
-                    "INSERT INTO ownership VALUES (?1, 'owner-a', '/tmp/worktree', NULL, '[]', 0)",
-                    params![scope().storage_key()],
-                )
-                .unwrap();
-            connection
-                .execute(
-                    "INSERT INTO context_events(scope, kind, key, worker, updated_at)
-                     VALUES (?1, 'entry', 'contract', 'worker-a', 0)",
-                    params![scope().storage_key()],
-                )
-                .unwrap();
-        }
-        let store = ContextStore::open(dir.path()).unwrap();
-        let entry_worker = deterministic_worker_id(&WorkerLabel::new("worker-a"));
-        let owner_worker = deterministic_worker_id(&WorkerLabel::new("owner-a"));
-        assert_eq!(
-            store
-                .entry(scope(), "contract")
-                .unwrap()
-                .unwrap()
-                .author_worker,
-            Some(entry_worker)
-        );
-        let ownership = store.ownership(scope()).unwrap();
-        assert_eq!(ownership[0].worker, owner_worker);
-        assert_eq!(ownership[0].label, WorkerLabel::new("owner-a"));
-        assert_eq!(
-            store.updates_since(scope(), 0, 10).unwrap()[0].worker,
-            Some(entry_worker)
-        );
-    }
-
-    #[test]
     fn project_preamble_uses_project_scoped_lookup() {
         let (_dir, mut store) = store();
         let project = ProjectId::from_u128(4242);
@@ -591,14 +1216,8 @@ mod tests {
         let other = ContextScope::Run(OrchestrationRunId::from_u128(43));
         store.set_entry(scope(), "key", "one", None).unwrap();
         store.set_entry(other, "key", "two", None).unwrap();
-        assert_eq!(
-            store.entry(scope(), "key").unwrap().unwrap().value.as_ref(),
-            "one"
-        );
-        assert_eq!(
-            store.entry(other, "key").unwrap().unwrap().value.as_ref(),
-            "two"
-        );
+        assert_eq!(store.entry(scope(), "key").unwrap().unwrap().value, "one");
+        assert_eq!(store.entry(other, "key").unwrap().unwrap().value, "two");
         assert_eq!(store.updates_since(scope(), 0, 10).unwrap().len(), 1);
     }
 
@@ -610,10 +1229,7 @@ mod tests {
             ("b".to_owned(), "two".to_owned()),
         ];
         assert_eq!(store.set_entries(scope(), entries, None).unwrap(), 2);
-        assert_eq!(
-            store.entry(scope(), "a").unwrap().unwrap().value.as_ref(),
-            "one"
-        );
+        assert_eq!(store.entry(scope(), "a").unwrap().unwrap().value, "one");
         assert_eq!(store.updates_since(scope(), 0, 10).unwrap().len(), 2);
         let versions = store
             .fold_entry_keys(scope(), Vec::new(), |mut versions, key, version| {
@@ -627,20 +1243,19 @@ mod tests {
     #[test]
     fn ownership_round_trip() {
         let (_dir, mut store) = store();
-        let (worker, label) = labeled_worker("worker-a");
         let ownership = OwnershipRecord {
-            worker,
-            label,
-            worktree: PathBuf::from("/tmp/worktree"),
+            worker: WorkerLabel::new("worker-a"),
+            worktree_path: Some(PathBuf::from("/tmp/worktree")),
             branch: Some("worker-a".into()),
-            globs: vec!["crates/engine/**".into()],
+            owned_globs: vec!["crates/engine/**".into()],
+            updated_at: chrono::Utc::now(),
         };
         store.set_ownership(scope(), &ownership).unwrap();
         let loaded = store.ownership(scope()).unwrap();
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].worker, ownership.worker);
-        assert_eq!(loaded[0].worktree, ownership.worktree);
-        assert_eq!(loaded[0].globs, ownership.globs);
+        assert_eq!(loaded[0].worktree_path, ownership.worktree_path);
+        assert_eq!(loaded[0].owned_globs, ownership.owned_globs);
         assert_eq!(
             store.updates_since(scope(), 0, 10).unwrap()[0].kind,
             ContextUpdateKind::Ownership
@@ -656,8 +1271,7 @@ mod tests {
             let root = root.clone();
             handles.push(std::thread::spawn(move || {
                 let mut store = ContextStore::open(&root).unwrap();
-                let label = WorkerLabel::new(format!("writer-{writer}"));
-                let worker = deterministic_worker_id(&label);
+                let worker = WorkerLabel::new(format!("writer-{writer}"));
                 for index in 0..50 {
                     store
                         .set_entry(

@@ -4,16 +4,6 @@ use std::process::{Command, Output};
 
 const RUN: &str = "00000000-0000-0000-0000-000000000042";
 
-fn test_worker_id(worker: &str) -> String {
-    use std::hash::{Hash, Hasher};
-    let mut hash = std::collections::hash_map::DefaultHasher::new();
-    worker.hash(&mut hash);
-    format!(
-        "00000000-0000-0000-0000-{:012x}",
-        hash.finish() & 0xffff_ffff_ffff
-    )
-}
-
 fn context(dir: &Path, worker: &str, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_hyperlattice"))
         .arg("--config-dir")
@@ -22,8 +12,20 @@ fn context(dir: &Path, worker: &str, args: &[&str]) -> Output {
         .arg(dir.join("data"))
         .arg("context")
         .args(args)
-        .env("HYPERLATTICE_WORKER_LABEL", worker)
-        .env("HYPERLATTICE_WORKER_ID", test_worker_id(worker))
+        .env("HYPERLATTICE_WORKER_ID", worker)
+        .output()
+        .unwrap()
+}
+
+fn context_without_worker(dir: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_hyperlattice"))
+        .arg("--config-dir")
+        .arg(dir.join("config"))
+        .arg("--data-dir")
+        .arg(dir.join("data"))
+        .arg("context")
+        .args(args)
+        .env_remove("HYPERLATTICE_WORKER_ID")
         .output()
         .unwrap()
 }
@@ -83,18 +85,9 @@ fn context_round_trips_across_isolated_worker_processes() {
     let rows = json_lines(&output);
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0]["key"], "contract");
-    assert!(
-        rows[0]["author_worker"]
-            .as_str()
-            .is_some_and(|worker| !worker.is_empty())
-    );
+    assert_eq!(rows[0]["author_worker"], "worker-a");
     assert_eq!(rows[1]["key"], "verification");
-    assert!(
-        rows[1]["author_worker"]
-            .as_str()
-            .is_some_and(|worker| !worker.is_empty())
-    );
-    assert_ne!(rows[0]["author_worker"], rows[1]["author_worker"]);
+    assert_eq!(rows[1]["author_worker"], "worker-b");
 
     assert_ok(&context(
         dir.path(),
@@ -134,22 +127,10 @@ fn context_round_trips_across_isolated_worker_processes() {
 #[test]
 fn unidentified_workers_do_not_overwrite_each_others_handoffs() {
     let dir = tempfile::tempdir().unwrap();
-    for (summary, worker_id) in [
-        ("first handoff", "00000000-0000-0000-0000-000000000001"),
-        ("second handoff", "00000000-0000-0000-0000-000000000002"),
-    ] {
-        assert_ok(&context(
+    for summary in ["first handoff", "second handoff"] {
+        assert_ok(&context_without_worker(
             dir.path(),
-            "worker",
-            &[
-                "handoff",
-                "--run",
-                RUN,
-                "--summary",
-                summary,
-                "--worker-id",
-                worker_id,
-            ],
+            &["handoff", "--run", RUN, "--summary", summary],
         ));
     }
     let scope = hl_core::ContextScope::Run(RUN.parse().unwrap());
@@ -238,6 +219,52 @@ fn symlinked_project_directory_matches_its_project_uuid() {
 }
 
 #[test]
+fn handoffs_list_bounded_previews_or_stream_full_payloads() {
+    let dir = tempfile::tempdir().unwrap();
+    let summary = format!("start{}tail", "x".repeat(300));
+    assert_ok(&context(
+        dir.path(),
+        "worker-a",
+        &[
+            "handoff",
+            "--run",
+            RUN,
+            "--summary",
+            &summary,
+            "--files",
+            "crates/engine/src/context.rs",
+            "--question",
+            "open question",
+        ],
+    ));
+
+    let output = context(dir.path(), "reader", &["handoffs", "--run", RUN, "--json"]);
+    assert_ok(&output);
+    let rows = json_lines(&output);
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0]["summary_preview"].as_str().unwrap().len() <= 160);
+    assert!(
+        !rows[0]["summary_preview"]
+            .as_str()
+            .unwrap()
+            .ends_with("tail")
+    );
+    assert!(rows[0].get("changed_files").is_none());
+
+    let output = context(
+        dir.path(),
+        "reader",
+        &["handoffs", "--run", RUN, "--json", "--full"],
+    );
+    assert_ok(&output);
+    let rows = json_lines(&output);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["summary"], summary);
+    assert_eq!(rows[0]["changed_files"][0], "crates/engine/src/context.rs");
+    assert_eq!(rows[0]["open_questions"][0], "open question");
+}
+
+#[test]
 fn watch_once_drains_all_update_pages() {
     let dir = tempfile::tempdir().unwrap();
     let scope = hl_core::ContextScope::Run(RUN.parse().unwrap());
@@ -319,49 +346,6 @@ fn sanitized_preamble_remains_within_max_bytes() {
     assert_ok(&output);
     assert!(output.stdout.len() <= 250, "len: {}", output.stdout.len());
     assert!(!output.stdout.contains(&0x1b));
-}
-
-#[test]
-fn worker_authored_writes_require_a_canonical_worker_id() {
-    let dir = tempfile::tempdir().unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_hyperlattice"))
-        .arg("--config-dir")
-        .arg(dir.path().join("config"))
-        .arg("--data-dir")
-        .arg(dir.path().join("data"))
-        .arg("context")
-        .args(["set", "key", "value", "--run", RUN])
-        .env_remove("HYPERLATTICE_WORKER_ID")
-        .env_remove("HYPERLATTICE_WORKER_LABEL")
-        .output()
-        .unwrap();
-    assert_eq!(output.status.code(), Some(1));
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("pass --worker-id"), "{stderr}");
-}
-
-#[test]
-fn explicit_worker_id_overrides_invalid_environment_value() {
-    let dir = tempfile::tempdir().unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_hyperlattice"))
-        .arg("--config-dir")
-        .arg(dir.path().join("config"))
-        .arg("--data-dir")
-        .arg(dir.path().join("data"))
-        .arg("context")
-        .args([
-            "set",
-            "key",
-            "value",
-            "--run",
-            RUN,
-            "--worker-id",
-            "00000000-0000-0000-0000-000000000001",
-        ])
-        .env("HYPERLATTICE_WORKER_ID", "not-a-uuid")
-        .output()
-        .unwrap();
-    assert_ok(&output);
 }
 
 #[test]

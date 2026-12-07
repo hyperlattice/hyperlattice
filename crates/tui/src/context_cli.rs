@@ -3,8 +3,7 @@ use chrono::Utc;
 use clap::{Subcommand, ValueEnum};
 use eyre::{Result, bail, eyre};
 use hl_core::{
-    ContextScope, HandoffRecord, OrchestrationRunId, ProjectId, VerificationStatus, WorkerId,
-    WorkerLabel,
+    ContextScope, HandoffRecord, OrchestrationRunId, ProjectId, VerificationStatus, WorkerLabel,
 };
 use hl_engine::context::{ContextStore, update_json};
 use std::borrow::Cow;
@@ -113,14 +112,9 @@ pub enum ContextCommand {
         scope: ContextScopeArgs,
         #[arg(
             long,
-            help = "Author worker label (defaults to HYPERLATTICE_WORKER_LABEL)"
+            help = "Author worker label (defaults to HYPERLATTICE_WORKER_ID)"
         )]
         worker: Option<String>,
-        #[arg(
-            long,
-            help = "Canonical worker UUID (defaults to HYPERLATTICE_WORKER_ID)"
-        )]
-        worker_id: Option<String>,
         #[arg(long, help = "Print machine-readable JSON")]
         json: bool,
     },
@@ -158,16 +152,25 @@ pub enum ContextCommand {
         questions: Vec<String>,
         #[arg(
             long,
-            help = "Author worker label (defaults to HYPERLATTICE_WORKER_LABEL)"
+            help = "Author worker label (defaults to HYPERLATTICE_WORKER_ID)"
         )]
         worker: Option<String>,
-        #[arg(
-            long,
-            help = "Canonical worker UUID (defaults to HYPERLATTICE_WORKER_ID)"
-        )]
-        worker_id: Option<String>,
         #[arg(long, help = "Print machine-readable JSON")]
         json: bool,
+    },
+    #[command(about = "List structured worker handoffs")]
+    Handoffs {
+        #[command(flatten)]
+        scope: ContextScopeArgs,
+        #[arg(long, help = "Print newline-delimited JSON")]
+        json: bool,
+        #[arg(
+            long,
+            help = "Stream complete handoff payloads instead of bounded previews"
+        )]
+        full: bool,
+        #[arg(long, default_value_t = 100, help = "Maximum handoffs to print")]
+        limit: usize,
     },
     #[command(about = "Watch shared context updates")]
     Watch {
@@ -191,49 +194,18 @@ pub enum ContextCommand {
     },
 }
 
-fn context_worker(
-    explicit_label: Option<String>,
-    explicit_id: Option<String>,
-) -> Result<(WorkerLabel, WorkerId)> {
-    let explicit_id = explicit_id
-        .map(|worker| {
-            worker
-                .parse::<WorkerId>()
-                .map_err(|error| eyre!("invalid worker id: {error}"))
-        })
-        .transpose()?;
-    let env_id = if explicit_id.is_some() {
-        None
-    } else {
-        std::env::var("HYPERLATTICE_WORKER_ID")
-            .ok()
-            .filter(|worker| !worker.trim().is_empty())
-            .map(|worker| {
-                worker
-                    .parse::<WorkerId>()
-                    .map_err(|error| eyre!("invalid HYPERLATTICE_WORKER_ID: {error}"))
-            })
-            .transpose()?
-    };
-    if explicit_label
-        .as_deref()
-        .is_some_and(|worker| worker.trim().is_empty())
-    {
-        bail!("worker label cannot be empty");
+fn context_worker(explicit: Option<String>) -> Result<WorkerLabel> {
+    if let Some(worker) = explicit {
+        if worker.trim().is_empty() {
+            bail!("worker label cannot be empty");
+        }
+        return Ok(WorkerLabel::new(worker));
     }
-    let label = explicit_label
-        .or_else(|| std::env::var("HYPERLATTICE_WORKER_LABEL").ok())
+    let worker = std::env::var("HYPERLATTICE_WORKER_ID")
+        .ok()
         .filter(|worker| !worker.trim().is_empty())
-        .or_else(|| explicit_id.or(env_id).map(|worker| worker.to_string()))
         .unwrap_or_else(|| format!("cli-{}", std::process::id()));
-    if label.trim().is_empty() {
-        bail!("worker label cannot be empty");
-    }
-    let label = WorkerLabel::new(label);
-    let worker_id = explicit_id.or(env_id).ok_or_else(|| {
-        eyre!("pass --worker-id or set HYPERLATTICE_WORKER_ID for worker-authored writes")
-    })?;
-    Ok((label, worker_id))
+    Ok(WorkerLabel::new(worker))
 }
 
 fn terminal_safe(value: &str) -> Cow<'_, str> {
@@ -279,6 +251,14 @@ fn truncate_bytes(value: &str, max_bytes: usize) -> &str {
     &value[..end]
 }
 
+fn verification_status_name(status: VerificationStatus) -> &'static str {
+    match status {
+        VerificationStatus::Ok => "ok",
+        VerificationStatus::Blocked => "blocked",
+        VerificationStatus::Failed => "failed",
+    }
+}
+
 fn print_json_line(value: &impl serde::Serialize) -> Result<()> {
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
@@ -303,9 +283,8 @@ pub fn run(data_dir: PathBuf, command: ContextCommand) -> Result<()> {
             value,
             scope,
             worker,
-            worker_id,
             json,
-        } => commands::set(&mut store, key, value, scope, worker, worker_id, json),
+        } => commands::set(&mut store, key, value, scope, worker, json),
         ContextCommand::Get {
             key,
             scope,
@@ -323,9 +302,14 @@ pub fn run(data_dir: PathBuf, command: ContextCommand) -> Result<()> {
             status,
             questions,
             worker,
-            worker_id,
             json,
-        } => commands::handoff(&mut store, scope, summary, files, branch, status, questions, worker, worker_id, json),
+        } => commands::handoff(&mut store, scope, summary, files, branch, status, questions, worker, json),
+        ContextCommand::Handoffs {
+            scope,
+            json,
+            full,
+            limit,
+        } => commands::handoffs(&mut store, scope, json, full, limit),
         ContextCommand::Watch {
             scope,
             json,

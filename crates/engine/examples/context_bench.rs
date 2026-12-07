@@ -41,11 +41,14 @@ fn main() {
         "naive-preamble" => naive_preamble(&root),
         "sqlite-handoff-preamble" => sqlite_handoff_preamble(&root),
         "full-handoff-preamble" => full_handoff_preamble(&root),
+        "preview-handoff-list" => preview_handoff_list(&root),
+        "stream-handoff-scan" => stream_handoff_scan(&root),
+        "collect-handoff-scan" => collect_handoff_scan(&root),
         "sqlite-list" => sqlite_list(&root),
         "naive-list" => naive_list(&root),
         _ => {
             eprintln!(
-                "usage: context_bench seed|seed-handoffs|sqlite-write|sqlite-write-batch|sqlite-lookup|naive-lookup|sqlite-preamble|naive-preamble|sqlite-handoff-preamble|full-handoff-preamble|sqlite-scan|naive-scan|sqlite-list|naive-list [dir]"
+                "usage: context_bench seed|seed-handoffs|sqlite-write|sqlite-write-batch|sqlite-lookup|naive-lookup|sqlite-preamble|naive-preamble|sqlite-handoff-preamble|full-handoff-preamble|preview-handoff-list|stream-handoff-scan|collect-handoff-scan|sqlite-scan|naive-scan|sqlite-list|naive-list [dir]"
             );
             std::process::exit(2);
         }
@@ -196,7 +199,7 @@ fn lookup_keys(entries: usize, lookups: usize) -> impl Iterator<Item = String> {
 
 fn sqlite_write(root: &Path, entries: usize, value_len: usize) -> Result<String, String> {
     let mut store = ContextStore::open(&root.join("sqlite")).map_err(|error| error.to_string())?;
-    let worker = hl_core::WorkerId::from_u128(424242);
+    let worker = hl_core::WorkerLabel::new("bench-writer");
     let value = value(value_len);
     let started = Instant::now();
     for index in 0..entries {
@@ -214,7 +217,7 @@ fn sqlite_write(root: &Path, entries: usize, value_len: usize) -> Result<String,
 
 fn sqlite_write_batch(root: &Path, entries: usize, value_len: usize) -> Result<String, String> {
     let mut store = ContextStore::open(&root.join("sqlite")).map_err(|error| error.to_string())?;
-    let worker = hl_core::WorkerId::from_u128(424242);
+    let worker = hl_core::WorkerLabel::new("bench-writer");
     let value = value(value_len);
     let started = Instant::now();
     let written = store
@@ -380,6 +383,60 @@ fn full_handoff_preamble(root: &Path) -> Result<String, String> {
         "full_handoff_preamble renders=10 bytes={bytes} total_ms={:.3} per_render_us={:.3}",
         elapsed.as_secs_f64() * 1000.0,
         elapsed.as_secs_f64() * 100_000.0
+    ))
+}
+
+fn preview_handoff_list(root: &Path) -> Result<String, String> {
+    let store = ContextStore::open(&root.join("sqlite")).map_err(|error| error.to_string())?;
+    let started = Instant::now();
+    let mut bytes = 0usize;
+    for _ in 0..100 {
+        bytes += store
+            .handoff_previews(scope(), 4096)
+            .map_err(|error| error.to_string())?
+            .iter()
+            .map(|handoff| handoff.summary_preview.len())
+            .sum::<usize>();
+    }
+    let elapsed = started.elapsed();
+    Ok(format!(
+        "preview_handoff_list renders=100 bytes={bytes} total_ms={:.3} per_render_us={:.3}",
+        elapsed.as_secs_f64() * 1000.0,
+        elapsed.as_secs_f64() * 10_000.0
+    ))
+}
+
+fn stream_handoff_scan(root: &Path) -> Result<String, String> {
+    let store = ContextStore::open(&root.join("sqlite")).map_err(|error| error.to_string())?;
+    let started = Instant::now();
+    let (rows, bytes) = store
+        .fold_handoffs(
+            scope(),
+            usize::MAX,
+            (0usize, 0usize),
+            |(rows, bytes), handoff| (rows + 1, bytes + handoff.summary.len()),
+        )
+        .map_err(|error| error.to_string())?;
+    let elapsed = started.elapsed();
+    Ok(format!(
+        "stream_handoff_scan rows={rows} bytes={bytes} elapsed_ms={:.3}",
+        elapsed.as_secs_f64() * 1000.0
+    ))
+}
+
+fn collect_handoff_scan(root: &Path) -> Result<String, String> {
+    let store = ContextStore::open(&root.join("sqlite")).map_err(|error| error.to_string())?;
+    let started = Instant::now();
+    let handoffs = store.handoffs(scope()).map_err(|error| error.to_string())?;
+    let bytes = handoffs
+        .iter()
+        .map(|handoff| handoff.summary.len())
+        .sum::<usize>();
+    let elapsed = started.elapsed();
+    Ok(format!(
+        "collect_handoff_scan rows={} bytes={bytes} elapsed_ms={:.3}",
+        handoffs.len(),
+        elapsed.as_secs_f64() * 1000.0
     ))
 }
 
