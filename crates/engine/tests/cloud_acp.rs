@@ -1,8 +1,8 @@
 use futures_util::{SinkExt, StreamExt};
 use hl_engine::cloud::{
-    AcpStreamEvent, AcpStreamState, CloudError, CloudFleetDriver, CloudStreamPromptState,
-    CloudStreamSession, DevinAcpClient, DevinCloudBackend, DevinCloudCli, MessageSource,
-    SessionsQuery,
+    AcpPromptSubmission, AcpStreamEvent, AcpStreamState, CloudError, CloudFleetDriver,
+    CloudStreamPromptState, CloudStreamSession, DevinAcpClient, DevinCloudBackend, DevinCloudCli,
+    MessageSource, SessionsQuery,
 };
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
@@ -207,6 +207,10 @@ async fn acp_batch_multiplexes_independent_prompts_on_one_connection() {
                 }
                 "session/prompt" => {
                     let session_id = request["params"]["sessionId"].as_str().unwrap().to_owned();
+                    assert_eq!(
+                        request["params"]["idempotencyKey"].as_str().unwrap(),
+                        format!("key-{session_id}")
+                    );
                     websocket
                         .send(Message::Text(
                             response(&id, json!({"messageId":format!("user-{session_id}")})).into(),
@@ -246,8 +250,11 @@ async fn acp_batch_multiplexes_independent_prompts_on_one_connection() {
     let events = Arc::new(Mutex::new(Vec::new()));
     let captured = Arc::clone(&events);
     let outcomes = client
-        .stream_prompt_batch(
-            vec!["first".to_owned(), "second".to_owned()],
+        .stream_prompt_batch_submissions(
+            vec![
+                AcpPromptSubmission::with_idempotency_key("first", "key-devin-1").unwrap(),
+                AcpPromptSubmission::with_idempotency_key("second", "key-devin-2").unwrap(),
+            ],
             move |event| captured.lock().unwrap().push(event),
         )
         .await
@@ -281,6 +288,12 @@ async fn acp_batch_multiplexes_independent_prompts_on_one_connection() {
     }));
     drop(events);
     server.abort();
+}
+
+#[test]
+fn acp_rejects_invalid_idempotency_keys() {
+    assert!(AcpPromptSubmission::with_idempotency_key("prompt", "").is_err());
+    assert!(AcpPromptSubmission::with_idempotency_key("prompt", "x".repeat(256)).is_err());
 }
 
 #[test]

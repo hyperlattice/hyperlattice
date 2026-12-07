@@ -1,4 +1,6 @@
-use super::acp::{AcpCancellationOutcome, AcpPromptOutcome, AcpSessionEvent, DevinAcpClient};
+use super::acp::{
+    AcpCancellationOutcome, AcpPromptOutcome, AcpPromptSubmission, AcpSessionEvent, DevinAcpClient,
+};
 use super::cli::{
     CliSpawnResult, CloudCliPrompt, CloudCliSpawnOptions, CommandSpec, DevinCloudCli,
     InteractiveCommandOutcome,
@@ -119,6 +121,25 @@ impl DevinCloudBackend {
             .await
     }
 
+    /// Starts workers with optional prompt idempotency keys for safe
+    /// caller-controlled retry after an uncertain transport failure.
+    pub async fn stream_prompt_batch_submissions<F>(
+        &self,
+        prompts: Vec<AcpPromptSubmission>,
+        on_event: F,
+    ) -> Result<Vec<AcpPromptOutcome>, CloudError>
+    where
+        F: FnMut(AcpSessionEvent) + Send + 'static,
+    {
+        self.acp
+            .as_ref()
+            .ok_or(CloudError::InvalidConfiguration(
+                "Devin ACP streaming is not configured",
+            ))?
+            .stream_prompt_batch_submissions(prompts, on_event)
+            .await
+    }
+
     /// Resumes workers, sends one follow-up prompt to each, and multiplexes
     /// the resulting turns over one streaming connection.
     pub async fn stream_steered_prompts<F>(
@@ -135,6 +156,25 @@ impl DevinCloudBackend {
                 "Devin ACP streaming is not configured",
             ))?
             .stream_steered_prompts(prompts, on_event)
+            .await
+    }
+
+    /// Steers workers with optional prompt idempotency keys for safe
+    /// caller-controlled retry after an uncertain transport failure.
+    pub async fn stream_steered_prompt_submissions<F>(
+        &self,
+        prompts: Vec<(String, AcpPromptSubmission)>,
+        on_event: F,
+    ) -> Result<Vec<AcpPromptOutcome>, CloudError>
+    where
+        F: FnMut(AcpSessionEvent) + Send + 'static,
+    {
+        self.acp
+            .as_ref()
+            .ok_or(CloudError::InvalidConfiguration(
+                "Devin ACP streaming is not configured",
+            ))?
+            .stream_steered_prompt_submissions(prompts, on_event)
             .await
     }
 

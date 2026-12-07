@@ -8,8 +8,8 @@ mod tail;
 mod types;
 
 pub use acp::{
-    AcpCancellationOutcome, AcpPromptOutcome, AcpSessionEvent, AcpStreamEvent, AcpStreamState,
-    AcpStreamUsage, AcpStreamUsageCost, DevinAcpClient,
+    AcpCancellationOutcome, AcpPromptOutcome, AcpPromptSubmission, AcpSessionEvent, AcpStreamEvent,
+    AcpStreamState, AcpStreamUsage, AcpStreamUsageCost, DevinAcpClient,
 };
 pub use backend::{CloudFleetSyncOutcome, CloudWorkerSpawn, DevinCloudBackend};
 pub use cli::{
