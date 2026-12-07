@@ -124,6 +124,20 @@ hyperlattice automation log nightly-review --lines 50
 
 `automation add` accepts the same execution controls as one-shot runs, including `--cwd`, `--account`, `--model`, `--effort`, `--permission`, `--timeout`, `--worktree`, and `--branch`; use `-` as the prompt to read it from standard input. The scheduler stores automation definitions and run state in `automations.toml` under the Hyperlattice data directory, writes newline-delimited run logs under `automation-logs`, and avoids overlapping runs of the same automation. `automation enable`, `disable`, `remove`, `status`, `stop`, `log`, and foreground `daemon` cover lifecycle management.
 
+Orchestrated workers can share bounded structured context without copying raw transcripts into every prompt:
+
+```sh
+run=$(hyperlattice context init --name incident-fix --goal "fix the regression")
+hyperlattice context brief --run "$run" --set "fix the regression" --verify "cargo test --workspace"
+hyperlattice context set repro-command "cargo test -p hyperlattice --test context" --run "$run" --worker investigator
+hyperlattice context get repro-command --run "$run"
+hyperlattice context handoff --run "$run" --worker investigator --summary "found the failing path" --file crates/tui/src/main.rs --status ok
+hyperlattice context preamble --run "$run" --worker reviewer
+hyperlattice context watch --run "$run" --json
+```
+
+`context init` prints a run id; worker commands also accept `HYPERLATTICE_RUN_ID` instead of repeated `--run` flags, and `HYPERLATTICE_WORKER_ID` supplies the author label. `context list` shows versioned keys, `context handoff` records the worker summary/changed files/verification state/open questions, and `context preamble` renders a size-capped worker briefing with ownership, key previews, and recent handoffs (`--max-bytes`, default 4096). `context watch` streams pull-based `run_created`, `brief`, `entry`, `handoff`, and `ownership` update notifications without duplicating payloads; consumers fetch the current value only when they need it. State lives in `context.sqlite3` under the Hyperlattice data directory and is safe for concurrent local CLI workers.
+
 In assistant replies, wrap inline math in `$...$` or `\(...\)` and a standalone equation in `$$...$$` or
 `\[...\]`. A standalone equation may span several lines. For example,
 `$\alpha_i^2$` displays as αᵢ² and `$e^x$` as eˣ. The transcript draws Greek letters, operators, arrows,

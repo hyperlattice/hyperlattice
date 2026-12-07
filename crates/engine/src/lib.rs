@@ -2,6 +2,7 @@ pub mod accounts;
 mod acp;
 mod agent;
 mod codex_app;
+pub mod context;
 pub mod fake;
 pub mod history;
 pub mod live;

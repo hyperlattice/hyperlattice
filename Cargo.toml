@@ -44,7 +44,7 @@ rayon = "1.10"
 ratatui = { version = "0.30", default-features = false, features = ["crossterm", "layout-cache", "std"] }
 ratatui-textarea = "0.9"
 rpassword = "7.5"
-rusqlite = { version = "0.43", default-features = false, features = ["bundled"] }
+rusqlite = { version = "0.43", default-features = false, features = ["bundled", "cache"] }
 rustix = { version = "1.1", features = ["event", "fs", "process"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

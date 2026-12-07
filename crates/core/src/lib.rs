@@ -1,6 +1,7 @@
 pub mod account;
 pub mod agent;
 pub mod capabilities;
+pub mod context;
 pub mod ids;
 pub mod protocol;
 pub mod session;
@@ -15,6 +16,10 @@ pub use agent::{
     ToolStatus, ToolUpdate, append_event_search_text, event_matches_search, event_search_text,
 };
 pub use capabilities::{Capabilities, ModeInfo, ModelInfo, SlashCommand};
+pub use context::{
+    ContextUpdate, ContextUpdateKind, HandoffRecord, OrchestrationRunId, OwnershipRecord, RunBrief,
+    SharedContextEntry, VerificationStatus,
+};
 pub use ids::{AccountId, ProjectId, RequestId, SessionId, ToolCallId};
 pub use protocol::{
     Attachment, EngineCommand, EngineEvent, HistorySearchHit, NativeLaunch, Notice, NoticeLevel,

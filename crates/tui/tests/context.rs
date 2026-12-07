@@ -1,0 +1,179 @@
+use serde_json::Value;
+use std::path::Path;
+use std::process::{Command, Output};
+
+fn context(dir: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_hyperlattice"))
+        .arg("--config-dir")
+        .arg(dir.join("config"))
+        .arg("--data-dir")
+        .arg(dir.join("data"))
+        .arg("context")
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn init_run(dir: &Path) -> String {
+    let output = context(
+        dir,
+        &[
+            "init",
+            "--name",
+            "blackboard-test",
+            "--goal",
+            "ship shared context",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    stdout.trim().to_owned()
+}
+
+#[test]
+fn context_brief_entries_handoffs_and_watch_round_trip() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = init_run(dir.path());
+
+    let output = context(
+        dir.path(),
+        &[
+            "brief",
+            "--run",
+            &run,
+            "--set",
+            "coordinate workers",
+            "--constraints",
+            "stay bounded",
+            "--verify",
+            "cargo test --workspace",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap().trim(),
+        "coordinate workers"
+    );
+
+    let output = context(
+        dir.path(),
+        &[
+            "set",
+            "contract",
+            "use pull-based context",
+            "--run",
+            &run,
+            "--worker",
+            "worker-a",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(0));
+
+    let output = context(dir.path(), &["get", "contract", "--run", &run]);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap().trim(),
+        "use pull-based context"
+    );
+
+    let output = context(dir.path(), &["list", "--run", &run, "--json"]);
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let rows: Vec<Value> = stdout
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["key"], "contract");
+    assert_eq!(rows[0]["version"], 1);
+    assert_eq!(rows[0]["author_worker"], "worker-a");
+
+    let output = context(
+        dir.path(),
+        &[
+            "handoff",
+            "--run",
+            &run,
+            "--worker",
+            "worker-a",
+            "--summary",
+            "store implemented",
+            "--file",
+            "crates/engine/src/context.rs",
+            "--status",
+            "ok",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(0));
+
+    let output = context(
+        dir.path(),
+        &["watch", "--run", &run, "--all", "--timeout", "0", "--json"],
+    );
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let rows: Vec<Value> = stdout
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 4, "{stdout}");
+    assert_eq!(rows[0]["kind"], "run_created");
+    assert_eq!(rows[1]["kind"], "brief");
+    assert_eq!(rows[2]["kind"], "entry");
+    assert_eq!(rows[3]["kind"], "handoff");
+}
+
+#[test]
+fn preamble_is_bounded_and_worker_specific() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = init_run(dir.path());
+    let long_value = "x".repeat(4096);
+    let output = context(
+        dir.path(),
+        &[
+            "set",
+            "large",
+            &long_value,
+            "--run",
+            &run,
+            "--worker",
+            "worker-a",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(0));
+
+    let output = context(
+        dir.path(),
+        &[
+            "preamble",
+            "--run",
+            &run,
+            "--worker",
+            "worker-a",
+            "--max-bytes",
+            "512",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.trim().len() <= 512, "{}", stdout.len());
+    assert!(stdout.contains("Shared orchestration context"));
+}
+
+#[test]
+fn context_requires_a_run_selector_and_validates_missing_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = context(dir.path(), &["get", "missing"]);
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stderr.contains("pass --run or set HYPERLATTICE_RUN_ID"),
+        "{stderr}"
+    );
+
+    let run = init_run(dir.path());
+    let output = context(dir.path(), &["get", "missing", "--run", &run]);
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("no context key missing"), "{stderr}");
+}

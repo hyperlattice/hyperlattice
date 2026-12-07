@@ -10,6 +10,7 @@ use hl_engine::fake::{self, FakeOptions};
 use hl_engine::live::{self, LiveOptions};
 use hyperlattice::automation::{self, AutomationCommand};
 use hyperlattice::clipboard::{self, ClipboardEntry};
+use hyperlattice::context_cli::{self, ContextCommand};
 use hyperlattice::headless::{self, Permission as ExecPermission};
 use hyperlattice::paths::{Launch, Paths, launch_dir};
 use hyperlattice::settings_transfer;
@@ -108,6 +109,11 @@ enum CliCommand {
     Clipboard {
         #[command(subcommand)]
         command: ClipboardCommand,
+    },
+    #[command(about = "Manage shared orchestration-run context")]
+    Context {
+        #[command(subcommand)]
+        command: ContextCommand,
     },
     #[command(about = "Export machine-independent settings without credentials")]
     ExportSettings {
@@ -755,6 +761,10 @@ async fn run_cli(args: Args) -> Result<()> {
         Some(CliCommand::Clipboard { command }) => {
             let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
             return run_clipboard(paths.data, command);
+        }
+        Some(CliCommand::Context { command }) => {
+            let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
+            return context_cli::run(paths.data, command);
         }
         Some(CliCommand::ExportSettings { output, force }) => {
             let output = output.unwrap_or_else(|| PathBuf::from("hyperlattice-settings.json"));
