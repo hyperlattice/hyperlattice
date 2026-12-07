@@ -66,6 +66,7 @@ impl ContextStore {
             CREATE TABLE IF NOT EXISTS handoffs (
                 scope TEXT NOT NULL,
                 worker TEXT NOT NULL,
+                worker_label TEXT NOT NULL,
                 summary TEXT NOT NULL,
                 summary_preview TEXT NOT NULL DEFAULT '',
                 changed_files_json TEXT NOT NULL,
@@ -78,7 +79,8 @@ impl ContextStore {
             CREATE TABLE IF NOT EXISTS ownership (
                 scope TEXT NOT NULL,
                 worker TEXT NOT NULL,
-                worktree_path TEXT,
+                worker_label TEXT NOT NULL,
+                worktree_path TEXT NOT NULL,
                 branch TEXT,
                 owned_globs_json TEXT NOT NULL,
                 owned_globs_preview TEXT NOT NULL DEFAULT '',
@@ -109,7 +111,7 @@ impl ContextStore {
         migrate_context_schema(&mut connection)?;
         connection.execute_batch(
             "CREATE INDEX IF NOT EXISTS handoffs_scope_preamble
-                ON handoffs(scope, updated_at DESC, worker, verification_status, summary_preview);
+                ON handoffs(scope, updated_at DESC, worker, worker_label, verification_status, summary_preview);
             CREATE INDEX IF NOT EXISTS ownership_scope_preamble
                 ON ownership(scope, worker, owned_globs_preview);",
         )?;
@@ -152,10 +154,10 @@ impl ContextStore {
         )?;
         transaction.commit()?;
         Ok(RunBrief {
-            goal: goal.to_owned(),
-            constraints: constraints.to_owned(),
-            verification_commands: verification_commands.to_owned(),
-            updated_at: time(now),
+            goal: shared_text(goal),
+            constraints: shared_texts(constraints),
+            verification_commands: shared_texts(verification_commands),
+            updated_at: Some(time(now)),
         })
     }
 
@@ -209,11 +211,13 @@ impl ContextStore {
             },
         )?;
         transaction.commit()?;
+        let constraints: Vec<String> = serde_json::from_str(&constraints_json)?;
+        let verification_commands: Vec<String> = serde_json::from_str(&verification_json)?;
         Ok(RunBrief {
-            goal,
-            constraints: serde_json::from_str(&constraints_json)?,
-            verification_commands: serde_json::from_str(&verification_json)?,
-            updated_at: time(updated_at),
+            goal: shared_text(&goal),
+            constraints: shared_texts(&constraints),
+            verification_commands: shared_texts(&verification_commands),
+            updated_at: Some(time(updated_at)),
         })
     }
 
@@ -223,7 +227,7 @@ impl ContextStore {
         scope: ContextScope,
         key: &str,
         value: &str,
-        author_worker: Option<&WorkerLabel>,
+        author_worker: Option<&WorkerId>,
     ) -> Result<ContextEntry> {
         validate_key(key)?;
         let scope_key = scope.storage_key();
@@ -254,9 +258,9 @@ impl ContextStore {
         )?;
         transaction.commit()?;
         Ok(ContextEntry {
-            key: key.to_owned(),
-            value: value.to_owned(),
-            author_worker: author_worker.cloned(),
+            key: shared_text(key),
+            value: shared_text(value),
+            author_worker: author_worker.copied(),
             version,
             updated_at: time(now),
         })
@@ -267,7 +271,7 @@ impl ContextStore {
         &mut self,
         scope: ContextScope,
         entries: impl IntoIterator<Item = (String, String)>,
-        author_worker: Option<&WorkerLabel>,
+        author_worker: Option<&WorkerId>,
     ) -> Result<usize> {
         let scope_key = scope.storage_key();
         let author = author_worker.map(ToString::to_string);
@@ -300,9 +304,17 @@ impl ContextStore {
     }
 
 
-    pub fn record_handoff(&mut self, scope: ContextScope, handoff: &HandoffRecord) -> Result<()> {
-        if handoff.worker.0.trim().is_empty() {
-            return Err(invalid("handoff worker cannot be empty"));
+    pub fn record_handoff(
+        &mut self,
+        scope: ContextScope,
+        handoff: &HandoffRecord,
+        worker_label: &WorkerLabel,
+    ) -> Result<()> {
+        if handoff.worker.0.is_nil() {
+            return Err(invalid("handoff worker cannot be the nil UUID"));
+        }
+        if worker_label.0.trim().is_empty() {
+            return Err(invalid("handoff worker label cannot be empty"));
         }
         if handoff.summary.trim().is_empty() {
             return Err(invalid("handoff summary cannot be empty"));
@@ -317,10 +329,11 @@ impl ContextStore {
         let transaction = self.connection.transaction()?;
         transaction.execute(
             "INSERT INTO handoffs(
-                scope, worker, summary, summary_preview, changed_files_json, branch,
+                scope, worker, worker_label, summary, summary_preview, changed_files_json, branch,
                 verification_status, open_questions_json, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
              ON CONFLICT(scope, worker) DO UPDATE SET
+                worker_label = excluded.worker_label,
                 summary = excluded.summary,
                 summary_preview = excluded.summary_preview,
                 changed_files_json = excluded.changed_files_json,
@@ -331,10 +344,11 @@ impl ContextStore {
             params![
                 scope_key,
                 worker,
-                handoff.summary,
+                worker_label.to_string(),
+                handoff.summary.as_ref(),
                 summary_preview,
                 changed_files_json,
-                handoff.branch,
+                handoff.branch.as_deref(),
                 status,
                 open_questions_json,
                 now
@@ -367,43 +381,54 @@ impl ContextStore {
         scope: ContextScope,
         ownership: &OwnershipRecord,
     ) -> Result<Vec<OwnershipOverlap>> {
-        if ownership.worker.0.trim().is_empty() {
-            return Err(invalid("ownership worker cannot be empty"));
+        if ownership.worker.0.is_nil() {
+            return Err(invalid("ownership worker cannot be the nil UUID"));
+        }
+        if ownership.label.0.trim().is_empty() {
+            return Err(invalid("ownership worker label cannot be empty"));
         }
         let scope_key = scope.storage_key();
         let now = now_ms();
-        let globs_json = serde_json::to_string(&ownership.owned_globs)?;
-        for glob in &ownership.owned_globs {
+        let globs_json = serde_json::to_string(&ownership.globs)?;
+        for glob in &ownership.globs {
             if glob.trim().is_empty() {
                 return Err(invalid("ownership glob cannot be empty"));
             }
         }
-        let globs_preview = inline_preview(&ownership.owned_globs.join(", "));
+        let globs_preview = inline_preview(
+            &ownership
+                .globs
+                .iter()
+                .map(|glob| glob.as_ref())
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
         let worktree_path = ownership
-            .worktree_path
-            .as_ref()
-            .map(|path| {
-                path.to_str()
-                    .map(str::to_owned)
-                    .ok_or_else(|| invalid("ownership worktree path must be valid UTF-8"))
-            })
-            .transpose()?;
+            .worktree
+            .to_str()
+            .ok_or_else(|| invalid("ownership worktree path must be valid UTF-8"))?;
         let worker = ownership.worker.to_string();
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let requested_globs = ownership
+            .globs
+            .iter()
+            .map(|glob| glob.to_string())
+            .collect::<Vec<_>>();
         let overlaps = ownership_overlaps_in(
             &transaction,
             scope,
-            &ownership.owned_globs,
+            &requested_globs,
             Some(&ownership.worker),
         )?;
         transaction.execute(
             "INSERT INTO ownership(
-                scope, worker, worktree_path, branch, owned_globs_json,
+                scope, worker, worker_label, worktree_path, branch, owned_globs_json,
                 owned_globs_preview, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT(scope, worker) DO UPDATE SET
+                worker_label = excluded.worker_label,
                 worktree_path = excluded.worktree_path,
                 branch = excluded.branch,
                 owned_globs_json = excluded.owned_globs_json,
@@ -412,8 +437,9 @@ impl ContextStore {
             params![
                 scope_key,
                 worker,
+                ownership.label.to_string(),
                 worktree_path,
-                ownership.branch,
+                ownership.branch.as_deref(),
                 globs_json,
                 globs_preview,
                 now
@@ -423,7 +449,7 @@ impl ContextStore {
             "DELETE FROM ownership_glob_index WHERE scope = ?1 AND worker = ?2",
             params![scope_key, worker],
         )?;
-        insert_ownership_index_rows(&transaction, &scope_key, &worker, &ownership.owned_globs)?;
+        insert_ownership_index_rows(&transaction, &scope_key, &worker, &requested_globs)?;
         insert_event(
             &transaction,
             &scope_key,
