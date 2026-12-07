@@ -155,24 +155,35 @@ pub(super) fn ensure_canonical_event_workers(connection: &mut Connection) -> Res
         transaction.commit()?;
         return Ok(());
     }
-    let events: Vec<(i64, String)> = {
-        let mut statement = transaction
-            .prepare("SELECT id, worker FROM context_events WHERE worker IS NOT NULL")?;
-        let rows = statement.query_map([], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-        })?;
-        rows.collect::<std::result::Result<_, _>>()?
-    };
-    for (id, worker) in events {
-        let Ok(parsed) = worker.parse::<uuid::Uuid>() else {
-            continue;
-        };
-        let canonical = parsed.to_string();
-        if canonical != worker {
-            transaction.execute(
-                "UPDATE context_events SET worker = ?2 WHERE id = ?1",
-                params![id, canonical],
+    let mut after_id = i64::MIN;
+    loop {
+        let events: Vec<(i64, String)> = {
+            let mut statement = transaction.prepare(
+                "SELECT id, worker FROM context_events
+                 WHERE worker IS NOT NULL AND id > ?1
+                 ORDER BY id
+                 LIMIT 8192",
             )?;
+            let rows = statement.query_map(params![after_id], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })?;
+            rows.collect::<std::result::Result<_, _>>()?
+        };
+        let Some((last_id, _)) = events.last() else {
+            break;
+        };
+        after_id = *last_id;
+        for (id, worker) in events {
+            let Ok(parsed) = worker.parse::<uuid::Uuid>() else {
+                continue;
+            };
+            let canonical = parsed.to_string();
+            if canonical != worker {
+                transaction.execute(
+                    "UPDATE context_events SET worker = ?2 WHERE id = ?1",
+                    params![id, canonical],
+                )?;
+            }
         }
     }
     replace_latest_event_projection(&transaction)?;
