@@ -6,10 +6,16 @@ use futures_util::{SinkExt, StreamExt};
 use std::fmt;
 use std::io;
 use tokio::sync::mpsc::channel;
-use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::{Message, protocol::WebSocketConfig};
 
 pub const DEFAULT_ACP_URL: &str = "wss://api.devin.ai/acp/live";
+
+const ACP_READ_BUFFER_SIZE: usize = 16 * 1024;
+const ACP_WRITE_BUFFER_SIZE: usize = 16 * 1024;
+const ACP_MAX_WRITE_BUFFER_SIZE: usize = 1024 * 1024;
+const ACP_MAX_MESSAGE_SIZE: usize = 4 * 1024 * 1024;
+const ACP_MAX_FRAME_SIZE: usize = 1024 * 1024;
 
 /// Event-streaming Devin Cloud transport using the ACP WebSocket endpoint.
 ///
@@ -114,9 +120,18 @@ impl DevinAcpClient {
                 CloudError::InvalidConfiguration("Devin PAT cannot be used in a header")
             })?,
         );
-        let (websocket, _) = tokio_tungstenite::connect_async(request)
-            .await
-            .map_err(|_| CloudError::Transport("could not connect to the Devin ACP endpoint"))?;
+        let config = WebSocketConfig::default()
+            .read_buffer_size(ACP_READ_BUFFER_SIZE)
+            .write_buffer_size(ACP_WRITE_BUFFER_SIZE)
+            .max_write_buffer_size(ACP_MAX_WRITE_BUFFER_SIZE)
+            .max_message_size(Some(ACP_MAX_MESSAGE_SIZE))
+            .max_frame_size(Some(ACP_MAX_FRAME_SIZE));
+        let (websocket, _) =
+            tokio_tungstenite::connect_async_with_config(request, Some(config), false)
+                .await
+                .map_err(|_| {
+                    CloudError::Transport("could not connect to the Devin ACP endpoint")
+                })?;
         let (write, read) = websocket.split();
         let outgoing = write
             .sink_map_err(io::Error::other)
