@@ -100,6 +100,7 @@ pub enum WorkerDriver {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session_id: Option<SessionId>,
     },
+    #[serde(rename = "pty")]
     PtyMux {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         server: Option<SharedText>,
@@ -632,6 +633,16 @@ mod tests {
         assert!(WorkerStatus::Done.terminal());
         assert!(!WorkerStatus::Running.terminal());
         assert_eq!(worker().driver.kind(), "structured");
+
+        let pty = WorkerDriver::PtyMux {
+            server: None,
+            session: Arc::from("build"),
+            pane: None,
+            command: Arc::from("cargo test"),
+        };
+        let json = serde_json::to_string(&pty).unwrap();
+        assert!(json.contains("\"kind\":\"pty\""));
+        assert_eq!(serde_json::from_str::<WorkerDriver>(&json).unwrap(), pty);
     }
 
     #[test]
