@@ -137,6 +137,8 @@ pub enum MuxCommand {
         unwrap: bool,
         #[arg(long, help = "Return no payload when the pane revision is unchanged")]
         since_revision: Option<String>,
+        #[arg(long, help = "Capture only the last N rows")]
+        lines: Option<usize>,
         #[arg(long)]
         json: bool,
     },
@@ -827,8 +829,12 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand, connection: ConnectionA
             trim,
             unwrap,
             since_revision,
+            lines,
             json,
         } => {
+            if lines.is_some() {
+                require_capability(&client, "tail_capture").await?;
+            }
             let Response::Capture(capture) = client
                 .request(Request::Capture {
                     pane: block,
@@ -838,6 +844,7 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand, connection: ConnectionA
                     trim,
                     unwrap,
                     since_revision,
+                    lines,
                 })
                 .await?
             else {
@@ -1886,6 +1893,7 @@ mod tests {
                     trim: true,
                     unwrap: false,
                     since_revision: None,
+                    lines: None,
                 })
                 .await
                 .unwrap()

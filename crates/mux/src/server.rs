@@ -4,7 +4,8 @@ use crate::model::{
     WindowLayoutPreset, even_layout, layout_rects,
 };
 use crate::render::{
-    Snapshot, SnapshotPane, capture_html, capture_text, capture_vt, encode_snapshot, pane_rows,
+    Snapshot, SnapshotPane, capture_html_limited, capture_text_limited, capture_vt_limited,
+    encode_snapshot, pane_rows,
 };
 use crate::wire::{
     self, AttachAccept, ClipboardContents, CreatedPane, CreatedSession, Frame, MAX_CLIPBOARD_BYTES,
@@ -1197,7 +1198,11 @@ impl ServerState {
         let inner = self.inner.read().unwrap();
         ServerStatus {
             version: env!("CARGO_PKG_VERSION").into(),
-            capabilities: vec!["pane_scrollback".into(), "conditional_capture".into()],
+            capabilities: vec![
+                "pane_scrollback".into(),
+                "conditional_capture".into(),
+                "tail_capture".into(),
+            ],
             pid: std::process::id(),
             endpoint: self.endpoint.clone(),
             sessions: inner.sessions.len(),
@@ -1454,6 +1459,7 @@ async fn handle_request(
             trim,
             unwrap,
             since_revision,
+            lines,
         } => capture(
             &state,
             pane,
@@ -1464,6 +1470,7 @@ async fn handle_request(
                 trim,
                 unwrap,
                 since_revision,
+                lines,
             },
         )
         .map(Response::Capture),
@@ -3150,6 +3157,7 @@ struct CaptureOptions {
     trim: bool,
     unwrap: bool,
     since_revision: Option<String>,
+    lines: Option<usize>,
 }
 
 fn capture(
@@ -3164,6 +3172,7 @@ fn capture(
         trim,
         unwrap,
         since_revision,
+        lines,
     } = options;
     let pane = resolve_pane_with_window(
         state,
@@ -3180,20 +3189,25 @@ fn capture(
     // Revisions are opaque to clients. They include pane identity and rendering
     // options so focus or capture-option changes cannot reuse an incompatible payload.
     let revision = format!(
-        "{}:{}:{format_bits}:{}:{}",
+        "{}:{}:{format_bits}:{}:{}:{}",
         pane.id,
         pane.dirty.load(Ordering::Relaxed),
         u8::from(trim),
-        u8::from(unwrap)
+        u8::from(unwrap),
+        lines.map_or("all".into(), |lines| lines.to_string())
     );
     let unchanged = since_revision.as_deref() == Some(revision.as_str());
     let bytes = if unchanged {
         Vec::new()
     } else {
         match format {
-            CaptureFormat::Text => capture_text(core.parser.screen(), trim, unwrap).into_bytes(),
-            CaptureFormat::Vt => capture_vt(core.parser.screen(), trim, unwrap),
-            CaptureFormat::Html => capture_html(core.parser.screen(), trim, unwrap).into_bytes(),
+            CaptureFormat::Text => {
+                capture_text_limited(core.parser.screen(), trim, unwrap, lines).into_bytes()
+            }
+            CaptureFormat::Vt => capture_vt_limited(core.parser.screen(), trim, unwrap, lines),
+            CaptureFormat::Html => {
+                capture_html_limited(core.parser.screen(), trim, unwrap, lines).into_bytes()
+            }
         }
     };
     Ok(wire::CaptureResult {
