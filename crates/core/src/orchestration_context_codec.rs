@@ -319,14 +319,12 @@ pub fn encode_shared_context(context: &SharedContext) -> Result<Vec<u8>, Context
         .first()
         .map(|entry| entry.version)
         .unwrap_or(0);
-    let mut previous_version = first_version;
-    let mut version_deltas = Vec::with_capacity(context.entries.len());
+    let mut version_deltas = Vec::with_capacity(context.entries.len().saturating_sub(1));
     let mut maximum_version_delta = 0u64;
-    for entry in &context.entries {
-        let delta = zigzag(entry.version.wrapping_sub(previous_version) as i64);
+    for pair in context.entries.windows(2) {
+        let delta = zigzag(pair[1].version.wrapping_sub(pair[0].version) as i64);
         maximum_version_delta = maximum_version_delta.max(delta);
         version_deltas.push(delta);
-        previous_version = entry.version;
     }
     let constant_version_delta = if !version_deltas.is_empty()
         && version_deltas
@@ -346,19 +344,16 @@ pub fn encode_shared_context(context: &SharedContext) -> Result<Vec<u8>, Context
         .map(|entry| timestamp_nanos(entry.updated_at))
         .transpose()?
         .unwrap_or(0);
-    let mut previous_time = first_time;
-    let mut time_deltas = Vec::with_capacity(context.entries.len());
+    let mut time_deltas = Vec::with_capacity(context.entries.len().saturating_sub(1));
     let mut maximum_time_delta = 0u64;
-    for entry in &context.entries {
-        let nanos = timestamp_nanos(entry.updated_at)?;
+    for pair in context.entries.windows(2) {
         let delta = zigzag(
-            nanos
-                .checked_sub(previous_time)
+            timestamp_nanos(pair[1].updated_at)?
+                .checked_sub(timestamp_nanos(pair[0].updated_at)?)
                 .ok_or(ContextCodecError::TimestampOutOfRange)?,
         );
         maximum_time_delta = maximum_time_delta.max(delta);
         time_deltas.push(delta);
-        previous_time = nanos;
     }
     let constant_time_delta =
         if !time_deltas.is_empty() && time_deltas.iter().all(|delta| *delta == time_deltas[0]) {
@@ -720,14 +715,21 @@ pub fn decode_shared_context(bytes: &[u8]) -> Result<SharedContext, ContextCodec
     let mut key_reader = Reader::new(reader.bytes(column_len(key_width)?)?);
     let mut value_reader = Reader::new(reader.bytes(column_len(value_width)?)?);
     let mut worker_reader = Reader::new(reader.bytes(column_len(worker_width)?)?);
-    let mut version_reader = Reader::new(reader.bytes(column_len(version_width)?)?);
-    let mut time_reader = Reader::new(reader.bytes(column_len(time_width)?)?);
+    let delta_len = |width: u8| {
+        entry_count
+            .saturating_sub(1)
+            .checked_mul(usize::from(width))
+            .ok_or(ContextCodecError::InvalidVarInt)
+    };
+    let mut version_reader = Reader::new(reader.bytes(delta_len(version_width)?)?);
+    let mut time_reader = Reader::new(reader.bytes(delta_len(time_width)?)?);
 
     let mut entries = Vec::new();
     entries
         .try_reserve(entry_count)
         .map_err(|_| ContextCodecError::AllocationFailed)?;
-    for _ in 0..entry_count {
+    let mut nanos = previous_time;
+    for index in 0..entry_count {
         let key_index = usize::try_from(key_reader.fixed_uint(key_width)?)
             .map_err(|_| ContextCodecError::InvalidVarInt)?;
         let value_index = usize::try_from(value_reader.fixed_uint(value_width)?)
@@ -746,15 +748,23 @@ pub fn decode_shared_context(bytes: &[u8]) -> Result<SharedContext, ContextCodec
                     .ok_or(ContextCodecError::InvalidVarInt)?,
             )
         };
-        let delta = if time_width == 0 {
-            unzigzag(constant_time_delta)
-        } else {
-            unzigzag(time_reader.fixed_uint(time_width)?)
-        };
-        let nanos = previous_time
-            .checked_add(delta)
-            .ok_or(ContextCodecError::InvalidVarInt)?;
-        previous_time = nanos;
+        if index != 0 {
+            let delta = if time_width == 0 {
+                unzigzag(constant_time_delta)
+            } else {
+                unzigzag(time_reader.fixed_uint(time_width)?)
+            };
+            nanos = previous_time
+                .checked_add(delta)
+                .ok_or(ContextCodecError::InvalidVarInt)?;
+            previous_time = nanos;
+            let delta = if version_width == 0 {
+                unzigzag(constant_version_delta)
+            } else {
+                unzigzag(version_reader.fixed_uint(version_width)?)
+            };
+            previous_version = ((previous_version as i64).wrapping_add(delta)) as u64;
+        }
         entries.push(ContextEntry {
             key: strings
                 .get(key_index)
@@ -765,15 +775,7 @@ pub fn decode_shared_context(bytes: &[u8]) -> Result<SharedContext, ContextCodec
                 .cloned()
                 .ok_or(ContextCodecError::InvalidVarInt)?,
             author_worker,
-            version: {
-                let delta = if version_width == 0 {
-                    unzigzag(constant_version_delta)
-                } else {
-                    unzigzag(version_reader.fixed_uint(version_width)?)
-                };
-                previous_version = ((previous_version as i64).wrapping_add(delta)) as u64;
-                previous_version
-            },
+            version: previous_version,
             updated_at: DateTime::from_timestamp_nanos(nanos),
         });
     }
@@ -1121,7 +1123,8 @@ fn scan_entry_columns_fixed<
     } else {
         time_reader.bytes.chunks_exact(usize::from(TIME_WIDTH))
     };
-    for _ in 0..entry_count {
+    let mut nanos = previous_time;
+    for index in 0..entry_count {
         let key_index =
             chunk_index::<KEY_WIDTH>(key_chunks.next().ok_or(ContextCodecError::Truncated)?)?;
         let value_index =
@@ -1141,25 +1144,27 @@ fn scan_entry_columns_fixed<
                     .ok_or(ContextCodecError::InvalidVarInt)?,
             )
         };
-        let version_delta = if VERSION_WIDTH == 0 {
-            unzigzag(constant_version_delta)
-        } else {
-            unzigzag(chunk_uint::<VERSION_WIDTH>(
-                version_chunks.next().ok_or(ContextCodecError::Truncated)?,
-            ))
-        };
-        previous_version = ((previous_version as i64).wrapping_add(version_delta)) as u64;
-        let time_delta = if TIME_WIDTH == 0 {
-            unzigzag(constant_time_delta)
-        } else {
-            unzigzag(chunk_uint::<TIME_WIDTH>(
-                time_chunks.next().ok_or(ContextCodecError::Truncated)?,
-            ))
-        };
-        let nanos = previous_time
-            .checked_add(time_delta)
-            .ok_or(ContextCodecError::InvalidVarInt)?;
-        previous_time = nanos;
+        if index != 0 {
+            let version_delta = if VERSION_WIDTH == 0 {
+                unzigzag(constant_version_delta)
+            } else {
+                unzigzag(chunk_uint::<VERSION_WIDTH>(
+                    version_chunks.next().ok_or(ContextCodecError::Truncated)?,
+                ))
+            };
+            previous_version = ((previous_version as i64).wrapping_add(version_delta)) as u64;
+            let time_delta = if TIME_WIDTH == 0 {
+                unzigzag(constant_time_delta)
+            } else {
+                unzigzag(chunk_uint::<TIME_WIDTH>(
+                    time_chunks.next().ok_or(ContextCodecError::Truncated)?,
+                ))
+            };
+            nanos = previous_time
+                .checked_add(time_delta)
+                .ok_or(ContextCodecError::InvalidVarInt)?;
+            previous_time = nanos;
+        }
         visitor.context_entry(
             strings
                 .get(key_index)
@@ -1247,8 +1252,14 @@ fn scan_shared_context_entry_section<'a, V: ContextEntryVisitor>(
     let mut key_reader = Reader::new(reader.bytes(column_len(key_width)?)?);
     let mut value_reader = Reader::new(reader.bytes(column_len(value_width)?)?);
     let mut worker_reader = Reader::new(reader.bytes(column_len(worker_width)?)?);
-    let mut version_reader = Reader::new(reader.bytes(column_len(version_width)?)?);
-    let mut time_reader = Reader::new(reader.bytes(column_len(time_width)?)?);
+    let delta_len = |width: u8| {
+        entry_count
+            .saturating_sub(1)
+            .checked_mul(usize::from(width))
+            .ok_or(ContextCodecError::InvalidVarInt)
+    };
+    let mut version_reader = Reader::new(reader.bytes(delta_len(version_width)?)?);
+    let mut time_reader = Reader::new(reader.bytes(delta_len(time_width)?)?);
 
     macro_rules! scan_fixed {
         ($key:literal, $value:literal, $worker:literal, $version:literal, $time:literal) => {{
@@ -1293,7 +1304,8 @@ fn scan_shared_context_entry_section<'a, V: ContextEntryVisitor>(
         _ => {}
     }
 
-    for _ in 0..entry_count {
+    let mut nanos = previous_time;
+    for index in 0..entry_count {
         let key_index = usize::try_from(key_reader.fixed_uint(key_width)?)
             .map_err(|_| ContextCodecError::InvalidVarInt)?;
         let value_index = usize::try_from(value_reader.fixed_uint(value_width)?)
@@ -1312,21 +1324,23 @@ fn scan_shared_context_entry_section<'a, V: ContextEntryVisitor>(
                     .ok_or(ContextCodecError::InvalidVarInt)?,
             )
         };
-        let version_delta = if version_width == 0 {
-            unzigzag(constant_version_delta)
-        } else {
-            unzigzag(version_reader.fixed_uint(version_width)?)
-        };
-        previous_version = ((previous_version as i64).wrapping_add(version_delta)) as u64;
-        let time_delta = if time_width == 0 {
-            unzigzag(constant_time_delta)
-        } else {
-            unzigzag(time_reader.fixed_uint(time_width)?)
-        };
-        let nanos = previous_time
-            .checked_add(time_delta)
-            .ok_or(ContextCodecError::InvalidVarInt)?;
-        previous_time = nanos;
+        if index != 0 {
+            let version_delta = if version_width == 0 {
+                unzigzag(constant_version_delta)
+            } else {
+                unzigzag(version_reader.fixed_uint(version_width)?)
+            };
+            previous_version = ((previous_version as i64).wrapping_add(version_delta)) as u64;
+            let time_delta = if time_width == 0 {
+                unzigzag(constant_time_delta)
+            } else {
+                unzigzag(time_reader.fixed_uint(time_width)?)
+            };
+            nanos = previous_time
+                .checked_add(time_delta)
+                .ok_or(ContextCodecError::InvalidVarInt)?;
+            previous_time = nanos;
+        }
         visitor.context_entry(
             strings
                 .get(key_index)
