@@ -816,10 +816,10 @@ fn visit_string_vec<V: SharedContextVisitor>(
     Ok(())
 }
 
-pub fn scan_shared_context_metadata<V: SharedContextVisitor>(
-    bytes: &[u8],
+fn scan_shared_context_metadata_raw<'a, V: SharedContextVisitor>(
+    bytes: &'a [u8],
     visitor: &mut V,
-) -> Result<(), ContextCodecError> {
+) -> Result<(usize, Vec<&'a str>, Vec<WorkerId>), ContextCodecError> {
     let mut reader = Reader::new(bytes);
     if reader.bytes(MAGIC.len())? != MAGIC {
         return Err(ContextCodecError::InvalidMagic);
@@ -915,15 +915,23 @@ pub fn scan_shared_context_metadata<V: SharedContextVisitor>(
         }
         visitor.handoff_record(worker, summary, branch, verification_status, reader.time()?);
     }
-    Ok(())
+    Ok((reader.position, strings, workers))
+}
+
+pub fn scan_shared_context_metadata<V: SharedContextVisitor>(
+    bytes: &[u8],
+    visitor: &mut V,
+) -> Result<(), ContextCodecError> {
+    scan_shared_context_metadata_raw(bytes, visitor).map(|_| ())
 }
 
 pub fn scan_shared_context<V: SharedContextVisitor>(
     bytes: &[u8],
     visitor: &mut V,
 ) -> Result<(), ContextCodecError> {
-    scan_shared_context_metadata(bytes, visitor)?;
-    scan_shared_context_entries(bytes, visitor)
+    let (position, strings, workers) = scan_shared_context_metadata_raw(bytes, visitor)?;
+    let mut reader = Reader::new(&bytes[position..]);
+    scan_shared_context_entry_section(&mut reader, &strings, &workers, visitor)
 }
 
 fn read_borrowed_string_table<'a>(
@@ -1129,7 +1137,15 @@ pub fn scan_shared_context_entries<V: ContextEntryVisitor>(
     let strings = read_borrowed_string_table(&mut reader)?;
     let workers = read_worker_table(&mut reader)?;
     skip_before_entries(&mut reader, &strings, &workers, flags)?;
+    scan_shared_context_entry_section(&mut reader, &strings, &workers, visitor)
+}
 
+fn scan_shared_context_entry_section<'a, V: ContextEntryVisitor>(
+    reader: &mut Reader<'a>,
+    strings: &[&'a str],
+    workers: &[WorkerId],
+    visitor: &mut V,
+) -> Result<(), ContextCodecError> {
     let entry_count = reader.count()?;
     let key_width = reader.byte()?;
     let value_width = reader.byte()?;
