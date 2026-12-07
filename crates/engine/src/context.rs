@@ -762,8 +762,7 @@ impl ContextStore {
         } else {
             std::env::current_dir()?.join(worktree_path)
         };
-        let worktree_path = std::fs::canonicalize(&worktree_path)
-            .unwrap_or_else(|_| normalize_path_components(&worktree_path));
+        let worktree_path = canonicalize_worktree_path(&worktree_path);
         let worktree_path = worktree_path
             .to_str()
             .ok_or_else(|| invalid("ownership worktree path must be valid UTF-8"))?;
@@ -1350,6 +1349,10 @@ fn fold_ownership_overlaps_in<T>(
         }
     }
     Ok(acc)
+}
+
+pub fn canonicalize_worktree_path(path: &Path) -> PathBuf {
+    dunce::canonicalize(path).unwrap_or_else(|_| normalize_path_components(dunce::simplified(path)))
 }
 
 pub fn normalize_path_components(path: &Path) -> PathBuf {
@@ -2172,6 +2175,18 @@ mod tests {
             branch: None,
             globs: globs.iter().map(|glob| shared_text(glob)).collect(),
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn worktree_paths_use_user_facing_windows_form() {
+        let path = canonicalize_worktree_path(Path::new(
+            r"\\?\C:\hyperlattice-test-worktree-that-does-not-exist",
+        ));
+        assert_eq!(
+            path,
+            PathBuf::from(r"C:\hyperlattice-test-worktree-that-does-not-exist")
+        );
     }
 
     #[cfg(unix)]

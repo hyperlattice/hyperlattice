@@ -599,8 +599,7 @@ pub fn run(data_dir: PathBuf, command: ContextCommand) -> Result<()> {
                 None => std::env::current_dir()
                     .map_err(|error| eyre!("cannot resolve current worktree: {error}"))?,
             };
-            let worktree = std::fs::canonicalize(&worktree)
-                .unwrap_or_else(|_| hl_engine::context::normalize_path_components(&worktree));
+            let worktree = hl_engine::context::canonicalize_worktree_path(&worktree);
             let ownership = OwnershipRecord {
                 worker: worker_id,
                 label: label.clone(),
@@ -694,8 +693,8 @@ pub fn run(data_dir: PathBuf, command: ContextCommand) -> Result<()> {
                     } else {
                         std::env::current_dir()?.join(worktree)
                     };
-                    Ok::<PathBuf, std::io::Error>(std::fs::canonicalize(&worktree).unwrap_or_else(
-                        |_| hl_engine::context::normalize_path_components(&worktree),
+                    Ok::<PathBuf, std::io::Error>(hl_engine::context::canonicalize_worktree_path(
+                        &worktree,
                     ))
                 })
                 .transpose()

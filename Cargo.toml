@@ -29,6 +29,7 @@ clap_complete = { version = "4.6", features = ["unstable-dynamic"] }
 eyre = "0.6"
 crossterm = { version = "0.29", features = ["event-stream"] }
 dirs = "7"
+dunce = "1"
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 form_urlencoded = "1.2"
 image = { version = "0.25", default-features = false, features = ["png"] }
