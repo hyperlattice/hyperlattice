@@ -174,6 +174,18 @@ hyperlattice mux server connect-info --json
 hyperlattice mux --server tcp://host.example:7411 --token <token> attach build
 ``` The server also has one clipboard shared by every multiplexor session. `hyperlattice mux copy "text"` stores text (or standard input when no argument is given), `hyperlattice mux paste` writes it to standard output, and `hyperlattice mux paste --send --session <session>` types it into the focused pane. Programs running in panes can use OSC 52 clipboard sequences as well: copies update the same shared clipboard, and paste queries receive it in the requesting pane. The clipboard is intentionally selection-independent, so a copy made by one session or selection can be pasted anywhere else; payloads are capped at 8 MiB. `mux copy --clear` clears it.
 
+Named SSH hosts can be stored once and reused by mux commands:
+
+```sh
+hyperlattice hosts add builder ssh://builder@example.com/127.0.0.1:7411
+hyperlattice hosts ls --json
+hyperlattice hosts status builder
+hyperlattice mux --host builder ls
+hyperlattice hosts remove builder
+```
+
+SSH transport authenticates with the local OpenSSH client. When no `--token` is provided, Hyperlattice securely reads the running remote server's connection token through the same SSH account and reuses short-lived OpenSSH control connections to avoid repeated handshake cost.
+
 `HYPERLATTICE_MUX_ENDPOINT` and `HYPERLATTICE_MUX_TOKEN` can replace the two flags for scripts. The token authenticates clients, but the mux transport is not encrypted; use a private network or SSH transport when crossing an untrusted network. `ssh://[user@]host[:ssh-port][/remote-address:remote-port]` connects through the OpenSSH client using key or agent authentication; omit the path for the conventional `127.0.0.1:7411` remote address, for example `--server ssh://builder@example.com/127.0.0.1:7411`.
 
 ## Controls

@@ -40,12 +40,24 @@ impl MuxClient {
         Self::connect(&file.endpoint, &file.token).await
     }
 
+    pub async fn connect_ssh(endpoint: &str) -> Result<Self> {
+        let discovery = discover_ssh_token(endpoint);
+        let transport = open_transport(endpoint);
+        let (token, transport) = tokio::try_join!(discovery, transport)?;
+        Self::connect_transport(transport, &token).await
+    }
+
     pub async fn connect(endpoint: &str, token: &str) -> Result<Self> {
+        let transport = open_transport(endpoint).await?;
+        Self::connect_transport(transport, token).await
+    }
+
+    async fn connect_transport(transport: Transport, token: &str) -> Result<Self> {
         let Transport {
             mut reader,
             mut writer,
             _child,
-        } = open_transport(endpoint).await?;
+        } = transport;
         wire::write_frame(
             &mut writer,
             &Frame::json(
@@ -172,6 +184,10 @@ impl MuxClient {
     }
 }
 
+pub fn validate_ssh_endpoint(endpoint: &str) -> Result<()> {
+    parse_ssh_endpoint(endpoint).map(|_| ())
+}
+
 fn parse_ssh_endpoint(endpoint: &str) -> Result<(String, Option<String>, String)> {
     let Some(rest) = endpoint.strip_prefix("ssh://") else {
         bail!("not an ssh endpoint");
@@ -216,6 +232,56 @@ fn parse_ssh_endpoint(endpoint: &str) -> Result<(String, Option<String>, String)
     Ok((target, port, remote))
 }
 
+async fn discover_ssh_token(endpoint: &str) -> Result<String> {
+    let (target, port, _) = parse_ssh_endpoint(endpoint)?;
+    let mut command = tokio::process::Command::new("ssh");
+    command.arg("-T").arg("-o").arg("BatchMode=yes");
+    command.args(ssh_control_args());
+    if let Some(port) = port {
+        command.arg("-p").arg(port);
+    }
+    command
+        .arg(target)
+        .arg("hyperlattice mux server connect-info --json")
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let output = tokio::time::timeout(std::time::Duration::from_secs(10), command.output())
+        .await
+        .map_err(|_| eyre!("ssh mux connection-info lookup timed out"))??;
+    if !output.status.success() {
+        bail!("remote hyperlattice mux server is not running or hyperlattice is unavailable");
+    }
+    let info: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    info.get("token")
+        .and_then(|value| value.as_str())
+        .map(str::to_owned)
+        .ok_or_else(|| eyre!("remote mux connection info did not include a token"))
+}
+
+fn ssh_control_args() -> Vec<String> {
+    let root = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("/tmp"));
+    let user: String = std::env::var("USER")
+        .unwrap_or_else(|_| "user".into())
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'))
+        .take(32)
+        .collect();
+    vec![
+        "-o".into(),
+        "ControlMaster=auto".into(),
+        "-o".into(),
+        "ControlPersist=60".into(),
+        "-o".into(),
+        format!(
+            "ControlPath={}",
+            root.join(format!("hyperlattice-mux-ssh-{user}-%C"))
+                .display()
+        ),
+    ]
+}
+
 async fn open_transport(endpoint: &str) -> Result<Transport> {
     if endpoint.starts_with("ssh://") {
         let (target, port, remote) = parse_ssh_endpoint(endpoint)?;
@@ -224,6 +290,7 @@ async fn open_transport(endpoint: &str) -> Result<Transport> {
             .arg("-T")
             .arg("-o")
             .arg("BatchMode=yes")
+            .args(ssh_control_args())
             .arg("-W")
             .arg(remote);
         if let Some(port) = port {

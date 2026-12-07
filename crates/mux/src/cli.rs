@@ -26,6 +26,13 @@ pub struct ConnectionArgs {
     pub server: Option<String>,
     #[arg(long, value_name = "TOKEN", help = "Remote multiplexor server token")]
     pub token: Option<String>,
+    #[arg(
+        long,
+        value_name = "NAME",
+        conflicts_with_all = ["server", "token"],
+        help = "Use a named remote host from `hyperlattice hosts`"
+    )]
+    pub host: Option<String>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -1170,9 +1177,12 @@ async fn connect_mux(
         .or_else(|| std::env::var("HYPERLATTICE_MUX_TOKEN").ok());
     match (endpoint, token) {
         (Some(endpoint), Some(token)) => MuxClient::connect(&endpoint, &token).await,
+        (Some(endpoint), None) if endpoint.starts_with("ssh://") => {
+            MuxClient::connect_ssh(&endpoint).await
+        }
         (None, None) => MuxClient::connect_root(root, autostart).await,
         _ => bail!(
-            "remote mux connections need both --server and --token, or HYPERLATTICE_MUX_ENDPOINT and HYPERLATTICE_MUX_TOKEN"
+            "TCP mux connections need both --server and --token, or HYPERLATTICE_MUX_ENDPOINT and HYPERLATTICE_MUX_TOKEN"
         ),
     }
 }
