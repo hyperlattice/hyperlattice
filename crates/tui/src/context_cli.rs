@@ -212,9 +212,9 @@ pub enum ContextCommand {
         #[arg(
             long,
             conflicts_with = "key",
-            help = "Only print updates for entry keys with this prefix"
+            help = "Only print updates for entry keys with this prefix; repeat for multiple prefixes"
         )]
-        key_prefix: Option<String>,
+        key_prefix: Vec<String>,
         #[arg(
             long,
             help = "Only print handoff or ownership updates for this canonical worker UUID; repeat for multiple workers"

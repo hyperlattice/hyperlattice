@@ -866,3 +866,70 @@ fn watch_can_filter_multiple_worker_handoffs() {
     assert_eq!(events[0]["sequence"], 4);
     assert_eq!(events[1]["sequence"], 5);
 }
+
+#[test]
+fn watch_can_filter_multiple_entry_key_prefixes() {
+    let dir = tempfile::tempdir().unwrap();
+    for (key, value) in [
+        ("alpha-one", "first"),
+        ("beta", "skip"),
+        ("alpha-two", "first"),
+        ("alpha-one", "second"),
+        ("alpha-two", "second"),
+    ] {
+        assert_ok(&context(
+            dir.path(),
+            "worker-a",
+            &["set", key, value, "--run", RUN],
+        ));
+    }
+
+    let output = context(
+        dir.path(),
+        "reader",
+        &[
+            "watch",
+            "--run",
+            RUN,
+            "--after",
+            "0",
+            "--once",
+            "--json",
+            "--key-prefix",
+            "alpha-o",
+            "--key-prefix",
+            "alpha-t",
+        ],
+    );
+    assert_ok(&output);
+    let events = json_lines(&output);
+    assert_eq!(events.len(), 4);
+    assert_eq!(events[0]["sequence"], 1);
+    assert_eq!(events[1]["sequence"], 3);
+    assert_eq!(events[2]["sequence"], 4);
+    assert_eq!(events[3]["sequence"], 5);
+
+    let output = context(
+        dir.path(),
+        "reader",
+        &[
+            "watch",
+            "--run",
+            RUN,
+            "--after",
+            "0",
+            "--once",
+            "--json",
+            "--key-prefix",
+            "alpha-o",
+            "--key-prefix",
+            "alpha-t",
+            "--coalesce",
+        ],
+    );
+    assert_ok(&output);
+    let events = json_lines(&output);
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0]["sequence"], 4);
+    assert_eq!(events[1]["sequence"], 5);
+}

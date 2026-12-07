@@ -687,6 +687,108 @@ impl ContextStore {
     }
 
 
+    pub fn entry_updates_since_prefixes(
+        &self,
+        scope: ContextScope,
+        prefixes: &[String],
+        after_sequence: u64,
+        limit: usize,
+    ) -> Result<Vec<ContextUpdate>> {
+        let mut unique = std::collections::BTreeSet::new();
+        for prefix in prefixes {
+            unique.insert(prefix.as_str());
+        }
+        if unique.is_empty() {
+            return Ok(Vec::new());
+        }
+        for prefix in unique.iter().filter(|prefix| !prefix.is_empty()) {
+            validate_key(prefix)?;
+        }
+        if unique.iter().any(|prefix| prefix.is_empty()) {
+            return self.updates_since_kind(scope, ContextUpdateKind::Entry, after_sequence, limit);
+        }
+        if unique.len() == 1 {
+            return self.entry_updates_since_prefix(
+                scope,
+                unique.iter().next().expect("one unique prefix"),
+                after_sequence,
+                limit,
+            );
+        }
+        let _snapshot = ConsistentRead::begin(&self.connection)?;
+        let mut keys = std::collections::BTreeSet::new();
+        for prefix in unique {
+            keys.extend(self.entry_keys_in_prefix(scope, prefix)?);
+        }
+        let mut selected = Vec::new();
+        for key in keys {
+            selected.extend(self.entry_updates_since(scope, &key, after_sequence, limit)?);
+            if selected.len() > limit {
+                selected.sort_unstable_by_key(|update: &ContextUpdate| update.sequence);
+                selected.truncate(limit);
+            }
+        }
+        selected.sort_unstable_by_key(|update: &ContextUpdate| update.sequence);
+        Ok(selected)
+    }
+
+
+    pub fn coalesced_entry_updates_since_prefixes(
+        &self,
+        scope: ContextScope,
+        prefixes: &[String],
+        after_sequence: u64,
+        limit: usize,
+    ) -> Result<Vec<ContextUpdate>> {
+        let mut unique = std::collections::BTreeSet::new();
+        for prefix in prefixes {
+            unique.insert(prefix.as_str());
+        }
+        if unique.is_empty() {
+            return Ok(Vec::new());
+        }
+        for prefix in unique.iter().filter(|prefix| !prefix.is_empty()) {
+            validate_key(prefix)?;
+        }
+        if unique.iter().any(|prefix| prefix.is_empty()) {
+            return self.coalesced_updates_since_kind(
+                scope,
+                ContextUpdateKind::Entry,
+                after_sequence,
+                limit,
+            );
+        }
+        if unique.len() == 1 {
+            return self.coalesced_entry_updates_since_prefix(
+                scope,
+                unique.iter().next().expect("one unique prefix"),
+                after_sequence,
+                limit,
+            );
+        }
+        let _snapshot = ConsistentRead::begin(&self.connection)?;
+        let mut keys = std::collections::BTreeSet::new();
+        for prefix in unique {
+            keys.extend(self.entry_keys_in_prefix(scope, prefix)?);
+        }
+        let mut selected = Vec::new();
+        for key in keys {
+            selected.extend(self.coalesced_entry_updates_since(
+                scope,
+                &key,
+                after_sequence,
+                limit,
+            )?);
+            if selected.len() > limit {
+                selected.sort_unstable_by_key(|update: &ContextUpdate| update.sequence);
+                selected.truncate(limit);
+            }
+        }
+        selected.sort_unstable_by_key(|update: &ContextUpdate| update.sequence);
+        Ok(selected)
+    }
+
+
     pub fn coalesced_updates_since(
         &self,
         scope: ContextScope,
