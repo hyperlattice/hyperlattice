@@ -284,6 +284,25 @@ fn preamble_replaces_terminal_controls_from_handoffs() {
 }
 
 #[test]
+fn sanitized_preamble_remains_within_max_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let summary = format!("\u{1b}{}", "x".repeat(500));
+    assert_ok(&context(
+        dir.path(),
+        "worker-a",
+        &["handoff", "--run", RUN, "--summary", &summary],
+    ));
+    let output = context(
+        dir.path(),
+        "reader",
+        &["preamble", "--run", RUN, "--max-bytes", "250"],
+    );
+    assert_ok(&output);
+    assert!(output.stdout.len() <= 250, "len: {}", output.stdout.len());
+    assert!(!output.stdout.contains(&0x1b));
+}
+
+#[test]
 fn context_rejects_blank_explicit_worker_labels() {
     let dir = tempfile::tempdir().unwrap();
     let output = context(

@@ -223,6 +223,17 @@ fn terminal_safe(value: &str) -> Cow<'_, str> {
     Cow::Owned(sanitized)
 }
 
+fn truncate_bytes(value: &str, max_bytes: usize) -> &str {
+    if value.len() <= max_bytes {
+        return value;
+    }
+    let mut end = max_bytes;
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    &value[..end]
+}
+
 fn print_json_line(value: &impl serde::Serialize) -> Result<()> {
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
@@ -430,7 +441,7 @@ pub fn run(data_dir: PathBuf, command: ContextCommand) -> Result<()> {
             let preamble = store
                 .render_preamble(scope, max_bytes)
                 .map_err(|error| eyre!("{error}"))?;
-            print!("{}", terminal_safe(&preamble));
+            print!("{}", truncate_bytes(&terminal_safe(&preamble), max_bytes));
         }
     }
     Ok(())
