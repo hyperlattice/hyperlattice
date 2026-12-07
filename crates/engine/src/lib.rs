@@ -1,6 +1,7 @@
 pub mod accounts;
 mod acp;
 mod agent;
+pub mod cloud;
 mod codex_app;
 pub mod fake;
 pub mod history;
