@@ -74,7 +74,7 @@ pub struct HandoffPreview {
 pub struct ContextEntryPreview {
     pub key: String,
     pub value_preview: String,
-    pub author_worker: Option<WorkerLabel>,
+    pub author_worker: Option<WorkerId>,
     pub version: u64,
     pub updated_at: chrono::DateTime<chrono::Utc>,
 }
@@ -499,7 +499,7 @@ impl ContextStore {
     ) -> Result<T> {
         let mut statement = self.connection.prepare_cached(
             "SELECT key, value_preview, author_worker, version, updated_at
-             FROM entries WHERE scope = ?1 ORDER BY key",
+             FROM entries INDEXED BY entries_scope_preview WHERE scope = ?1 ORDER BY key",
         )?;
         let mut rows = statement.query(params![scope.storage_key()])?;
         let mut acc = init;
@@ -509,7 +509,10 @@ impl ContextStore {
                 ContextEntryPreview {
                     key: row.get(0)?,
                     value_preview: row.get(1)?,
-                    author_worker: row.get::<_, Option<String>>(2)?.map(WorkerLabel::new),
+                    author_worker: row
+                        .get::<_, Option<String>>(2)?
+                        .map(parse_worker_id)
+                        .transpose()?,
                     version: row.get::<_, i64>(3)? as u64,
                     updated_at: time(row.get::<_, i64>(4)?),
                 },
