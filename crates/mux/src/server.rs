@@ -269,7 +269,11 @@ pub async fn run_server_with_listen(
             }
         }
     }
-    state.persist_sessions();
+    if let Err(error) = state.persist_sessions() {
+        tracingless_eprintln(format_args!(
+            "could not persist mux sessions during shutdown: {error}\n"
+        ));
+    }
     state.persist_automations();
     let panes: Vec<Arc<PaneHandle>> = state
         .inner
@@ -1003,8 +1007,9 @@ impl ServerState {
         self.persist_notify.notify_one();
     }
 
-    fn persist_sessions(&self) {
+    fn persist_sessions(&self) -> Result<()> {
         let _guard = self.persist_lock.lock().unwrap();
+        let mut errors = Vec::new();
         let changed: Vec<(SessionId, u64)> = {
             let inner = self.inner.read().unwrap();
             let persisted = self.persisted_revisions.lock().unwrap();
@@ -1026,11 +1031,14 @@ impl ServerState {
             let Some(encoded) = encoded else {
                 continue;
             };
-            if write_session_store_file(&self.root, &id, &encoded).is_ok() {
-                self.persisted_revisions
-                    .lock()
-                    .unwrap()
-                    .insert(id, revision);
+            match write_session_store_file(&self.root, &id, &encoded) {
+                Ok(()) => {
+                    self.persisted_revisions
+                        .lock()
+                        .unwrap()
+                        .insert(id, revision);
+                }
+                Err(error) => errors.push(format!("{id}: {error}")),
             }
         }
         let stale_files: std::collections::HashSet<String> = {
@@ -1051,6 +1059,14 @@ impl ServerState {
                     let _ = std::fs::remove_file(entry.path());
                 }
             }
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            bail!(
+                "could not persist mux session backups: {}",
+                errors.join("; ")
+            )
         }
     }
 
@@ -1275,7 +1291,9 @@ fn spawn_session_store_worker(state: Arc<ServerState>) {
         loop {
             tokio::select! {
                 () = state.persist_notify.notified() => {
-                    state.persist_sessions();
+                    if let Err(error) = state.persist_sessions() {
+                        tracingless_eprintln(format_args!("could not persist mux sessions: {error}\n"));
+                    }
                 }
                 () = state.shutdown.notified() => break,
             }
@@ -1638,6 +1656,7 @@ async fn handle_request_inner(
         Request::Ping => Ok(Response::Pong),
         Request::ServerStatus => Ok(Response::ServerStatus(state.status())),
         Request::ServerStop => {
+            state.persist_sessions()?;
             let shutdown = &state.shutdown;
             shutdown.notify_waiters();
             Ok(Response::ServerStopped)

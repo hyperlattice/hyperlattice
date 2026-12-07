@@ -777,16 +777,6 @@ async fn automations_survive_server_restart() {
         assert!(Instant::now() < deadline, "server did not stop");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        for entry in std::fs::read_dir(root.join("sessions")).unwrap() {
-            assert_eq!(
-                entry.unwrap().metadata().unwrap().permissions().mode() & 0o777,
-                0o600
-            );
-        }
-    }
 
     tokio::spawn(run_server(root.clone(), 100));
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -874,6 +864,17 @@ async fn sessions_restore_layout_and_commands_after_server_restart() {
     while root.join("server.json").exists() {
         assert!(Instant::now() < deadline, "server did not stop");
         tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        for entry in std::fs::read_dir(root.join("sessions")).unwrap() {
+            assert_eq!(
+                entry.unwrap().metadata().unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
     }
 
     tokio::spawn(run_server(root.clone(), 100));

@@ -1815,7 +1815,7 @@ async fn server_command(
             }
         }
         ServerCommand::Stop => {
-            let _ = client.request(Request::ServerStop).await;
+            client.request(Request::ServerStop).await?;
             println!("mux server stopping");
         }
     }
