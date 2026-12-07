@@ -1636,10 +1636,18 @@ async fn pane_command(client: &Arc<MuxClient>, command: PaneCommand) -> Result<(
                 println!("ID\tLABEL\tSTATUS\tINPUT\tIDLE\tSIZE\tWINDOW");
                 for pane in panes {
                     println!(
-                        "{}\t{}\t{}\t{}x{}\t{}",
+                        "{}\t{}\t{}\t{}\t{}\t{}x{}\t{}",
                         pane.id.short(),
                         pane.label.unwrap_or_else(|| "-".into()),
                         status_text(&pane.status),
+                        if pane.input_locked { "locked" } else { "open" },
+                        if pane.idle_timeout_ms.is_none() {
+                            "-"
+                        } else if pane.idle {
+                            "idle"
+                        } else {
+                            "active"
+                        },
                         pane.cols,
                         pane.rows,
                         pane.window
