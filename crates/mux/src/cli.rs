@@ -449,6 +449,12 @@ pub enum AutomationCommand {
     },
     #[command(visible_alias = "list", about = "List server-side automations")]
     Ls {
+        #[arg(
+            long,
+            requires = "json",
+            help = "Return only changes after this automation-list revision"
+        )]
+        since_revision: Option<u64>,
         #[arg(long)]
         json: bool,
     },
@@ -1552,7 +1558,31 @@ async fn automation_command(client: &Arc<MuxClient>, command: AutomationCommand)
             };
             println!("{}", automation.id);
         }
-        AutomationCommand::Ls { json } => {
+        AutomationCommand::Ls {
+            since_revision,
+            json,
+        } => {
+            if let Some(since_revision) = since_revision {
+                let Response::ServerStatus(status) = client.request(Request::ServerStatus).await?
+                else {
+                    bail!("unexpected mux response");
+                };
+                if !status
+                    .capabilities
+                    .iter()
+                    .any(|capability| capability == "conditional_automation_lists")
+                {
+                    bail!("mux server does not support revisioned automation lists");
+                }
+                let Response::AutomationList(result) = client
+                    .request(Request::AutomationListConditional { since_revision })
+                    .await?
+                else {
+                    bail!("unexpected mux response");
+                };
+                println!("{}", serde_json::to_string_pretty(&result)?);
+                return Ok(());
+            }
             let Response::Automations(mut automations) =
                 client.request(Request::AutomationList).await?
             else {

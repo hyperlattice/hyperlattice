@@ -979,6 +979,7 @@ impl ServerState {
                 "conditional_session_lists".into(),
                 "conditional_session_inspection".into(),
                 "conditional_clipboard".into(),
+                "conditional_automation_lists".into(),
             ],
             pid: std::process::id(),
             endpoint: self.endpoint.clone(),
@@ -1392,17 +1393,10 @@ async fn handle_request(
             state.persist_automations();
             Ok(Response::Automation(info))
         }
-        Request::AutomationList => {
-            let mut automations: Vec<_> = state
-                .automations
-                .read()
-                .unwrap()
-                .values()
-                .cloned()
-                .collect();
-            automations.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
-            Ok(Response::Automations(automations))
-        }
+        Request::AutomationList => Ok(Response::Automations(list_automations(&state))),
+        Request::AutomationListConditional { since_revision } => Ok(Response::AutomationList(
+            list_automations_conditional(&state, since_revision),
+        )),
         Request::AutomationRemove { targets } => {
             if targets.is_empty() {
                 bail!("pass at least one automation id or name");
@@ -1457,6 +1451,64 @@ async fn handle_request(
             }
             Ok(Response::Done)
         }
+    }
+}
+
+fn automation_info_revision(automation: &crate::wire::AutomationInfo) -> u64 {
+    let mut revision = 0x9e3779b97f4a7c15_u64;
+    revision = mux_list_mix_bytes(revision, automation.id.as_bytes());
+    revision = mux_list_mix_bytes(revision, automation.name.as_bytes());
+    revision = mux_list_mix_bytes(revision, automation.event.as_bytes());
+    revision = mux_list_mix_optional_str(revision, automation.session.as_deref());
+    revision = mux_list_mix_u64(revision, u64::from(automation.once));
+    revision = mux_list_mix_u64(revision, automation.command.len() as u64);
+    for argument in &automation.command {
+        revision = mux_list_mix_bytes(revision, argument.as_bytes());
+    }
+    revision = mux_list_mix_u64(revision, automation.runs);
+    revision = mux_list_mix_u64(revision, u64::from(automation.last_exit_status.is_some()));
+    if let Some(status) = automation.last_exit_status {
+        revision = mux_list_mix_u64(revision, status as u32 as u64);
+    }
+    revision = mux_list_mix_optional_str(revision, automation.last_error.as_deref());
+    revision
+}
+
+fn sorted_automations(
+    automations: &HashMap<String, crate::wire::AutomationInfo>,
+) -> Vec<crate::wire::AutomationInfo> {
+    let mut automations: Vec<_> = automations.values().cloned().collect();
+    automations.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
+    automations
+}
+
+fn list_automations(state: &Arc<ServerState>) -> Vec<crate::wire::AutomationInfo> {
+    sorted_automations(&state.automations.read().unwrap())
+}
+
+fn list_automations_conditional(
+    state: &Arc<ServerState>,
+    since_revision: u64,
+) -> crate::wire::AutomationListResult {
+    let stored = state.automations.read().unwrap();
+    let mut entries: Vec<_> = stored.values().collect();
+    entries.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
+    let mut revision = 0xcbf29ce484222325_u64;
+    revision = mux_list_mix_u64(revision, entries.len() as u64);
+    for automation in &entries {
+        revision = mux_list_mix_u64(revision, automation_info_revision(automation));
+    }
+    if since_revision == revision {
+        return crate::wire::AutomationListResult {
+            revision,
+            unchanged: true,
+            automations: Vec::new(),
+        };
+    }
+    crate::wire::AutomationListResult {
+        revision,
+        unchanged: false,
+        automations: entries.into_iter().cloned().collect(),
     }
 }
 

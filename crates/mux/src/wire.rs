@@ -249,6 +249,9 @@ pub enum Request {
         command: Vec<String>,
     },
     AutomationList,
+    AutomationListConditional {
+        since_revision: u64,
+    },
     AutomationRemove {
         targets: Vec<String>,
     },
@@ -334,6 +337,19 @@ pub struct AutomationInfo {
     pub last_exit_status: Option<i32>,
     pub last_error: Option<String>,
 }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AutomationListResult {
+    #[serde(
+        serialize_with = "serialize_u64_token",
+        deserialize_with = "deserialize_u64_token"
+    )]
+    pub revision: u64,
+    #[serde(default)]
+    pub unchanged: bool,
+    #[serde(default)]
+    pub automations: Vec<AutomationInfo>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PaneCwdResult {
     pub pane: PaneId,
@@ -481,6 +497,7 @@ pub enum Response {
     EventsSubscribed,
     Automation(AutomationInfo),
     Automations(Vec<AutomationInfo>),
+    AutomationList(AutomationListResult),
     Done,
 }
 

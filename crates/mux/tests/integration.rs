@@ -1121,6 +1121,65 @@ async fn osc52_copies_into_the_shared_clipboard() {
 }
 
 #[tokio::test]
+async fn conditional_automation_lists_skip_unchanged_payloads() {
+    let (_temp, client) = server_client().await;
+    let Response::ServerStatus(status) = client.request(Request::ServerStatus).await.unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert!(
+        status
+            .capabilities
+            .iter()
+            .any(|capability| capability == "conditional_automation_lists")
+    );
+    let Response::AutomationList(first) = client
+        .request(Request::AutomationListConditional { since_revision: 0 })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert!(!first.unchanged);
+    assert!(first.automations.is_empty());
+    let Response::AutomationList(unchanged) = client
+        .request(Request::AutomationListConditional {
+            since_revision: first.revision,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert!(unchanged.unchanged);
+    assert!(unchanged.automations.is_empty());
+    assert_eq!(unchanged.revision, first.revision);
+
+    client
+        .request(Request::AutomationAdd {
+            name: "conditional-automation".into(),
+            event: "pane_created".into(),
+            session: None,
+            once: true,
+            command: vec!["/bin/true".into()],
+        })
+        .await
+        .unwrap();
+    let Response::AutomationList(changed) = client
+        .request(Request::AutomationListConditional {
+            since_revision: first.revision,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert!(!changed.unchanged);
+    assert_eq!(changed.automations.len(), 1);
+    assert_ne!(changed.revision, first.revision);
+}
+
+#[tokio::test]
 async fn server_automation_runs_for_matching_events() {
     let (temp, client) = server_client().await;
     let output = temp.path().join("automation.out");
