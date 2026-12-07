@@ -904,7 +904,7 @@ impl ServerState {
         ids.sort_by(|left, right| left.as_str().cmp(right.as_str()));
         let sessions: Vec<_> = ids
             .iter()
-            .filter_map(|id| stored_session(self, id, true))
+            .filter_map(|id| stored_session(self, id))
             .collect();
         if let Some(persistence) = self.persistence.as_ref()
             && let Err(error) = persistence.write_snapshot(&sessions)
@@ -1827,11 +1827,7 @@ fn dead_pane(
     })
 }
 
-fn stored_session(
-    state: &ServerState,
-    session_id: &SessionId,
-    live_cwd: bool,
-) -> Option<StoredSession> {
+fn stored_session(state: &ServerState, session_id: &SessionId) -> Option<StoredSession> {
     let inner = state.inner.read().unwrap();
     let session = inner.sessions.get(session_id)?;
     let mut seen = HashSet::new();
@@ -1846,12 +1842,6 @@ fn stored_session(
             };
             let mut spawn = handle.spawn.clone();
             spawn.label = handle.label.read().unwrap().clone();
-            if live_cwd
-                && let Some(pid) = handle.pid
-                && let Some(cwd) = process_cwd(pid)
-            {
-                spawn.cwd = Some(cwd);
-            }
             panes.push(StoredPane {
                 id: pane_id,
                 spawn,
@@ -1894,7 +1884,7 @@ fn flush_dirty_session_metadata(state: &ServerState) {
 }
 
 fn persist_session_metadata(state: &ServerState, session_id: &SessionId) {
-    let stored = stored_session(state, session_id, false);
+    let stored = stored_session(state, session_id);
     let Some(persistence) = state.persistence.as_ref() else {
         return;
     };
@@ -1920,7 +1910,7 @@ fn persist_session_batch_metadata(
     };
     let upserts: Vec<_> = upsert_ids
         .iter()
-        .filter_map(|id| stored_session(state, id, false))
+        .filter_map(|id| stored_session(state, id))
         .collect();
     if let Err(error) = persistence.write_session_batch(&upserts, remove_ids) {
         tracingless_eprintln(format_args!(
