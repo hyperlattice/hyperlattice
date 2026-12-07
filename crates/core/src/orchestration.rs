@@ -804,6 +804,9 @@ fn sorted_entry_order<T>(
 ) -> Box<[usize]> {
     let mut order: Vec<usize> = (0..entries.len()).collect();
     order.sort_by(|left, right| compare(&entries[*left], &entries[*right]));
+    order.dedup_by(|right, left| {
+        compare(&entries[*left], &entries[*right]) == std::cmp::Ordering::Equal
+    });
     order.into_boxed_slice()
 }
 
@@ -1181,6 +1184,54 @@ mod tests {
         assert!(snapshot.entry("missing").is_none());
         assert_eq!(snapshot.handoff(worker_b).unwrap().worker, worker_b);
         assert_eq!(snapshot.ownership(worker_a).unwrap().worker, worker_a);
+    }
+
+    #[test]
+    fn context_snapshot_duplicate_lookups_match_direct_context_order() {
+        let now = Utc::now();
+        let worker = WorkerId::from_u128(10);
+        let entry = |version| ContextEntry {
+            key: Arc::from("decision"),
+            value: Arc::from(format!("value-{version}")),
+            author_worker: None,
+            version,
+            updated_at: now,
+        };
+        let handoff = |summary: &str| HandoffRecord {
+            worker,
+            summary: Arc::from(summary),
+            changed_files: Vec::new(),
+            branch: None,
+            verification_status: VerificationStatus::Unknown,
+            open_questions: Vec::new(),
+            updated_at: now,
+        };
+        let ownership = |label: &str| OwnershipRecord {
+            worker,
+            label: WorkerLabel::new(label),
+            worktree: PathBuf::new(),
+            branch: None,
+            globs: Vec::new(),
+        };
+        let context = SharedContext {
+            entries: vec![entry(7), entry(8)],
+            handoffs: vec![handoff("first"), handoff("second")],
+            ownership: vec![ownership("first"), ownership("second")],
+            ..SharedContext::default()
+        };
+        let snapshot = context.clone().into_snapshot();
+        assert_eq!(
+            snapshot.entry("decision").unwrap().version,
+            context.entry("decision").unwrap().version
+        );
+        assert_eq!(
+            snapshot.handoff(worker).unwrap().summary,
+            context.handoff(worker).unwrap().summary
+        );
+        assert_eq!(
+            snapshot.ownership(worker).unwrap().label,
+            context.ownership(worker).unwrap().label
+        );
     }
 
     #[test]
