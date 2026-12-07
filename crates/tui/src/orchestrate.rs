@@ -142,6 +142,7 @@ pub struct OrchestrateContext {
     pub engine: &'static str,
     pub explicit_config: bool,
     pub explicit_data: bool,
+    pub adopt: bool,
 }
 
 impl OrchestrateContext {
@@ -628,7 +629,7 @@ fn attach_worker(context: &OrchestrateContext, worker: &WorkerRecord) -> Result<
         let Some(native) = worker.native_session_id() else {
             bail!("worker has no native provider session yet");
         };
-        let profiles = Profiles::load(context.data.clone(), false);
+        let profiles = Profiles::load(context.data.clone(), context.adopt);
         let wanted = account.as_deref().unwrap_or(provider);
         let Some(record) = profiles.accounts().iter().find(|record| {
             record.slug.eq_ignore_ascii_case(wanted)
