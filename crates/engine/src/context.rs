@@ -130,12 +130,6 @@ pub struct OwnershipStreamRecord {
     pub branch: Option<SharedText>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum OwnershipStreamPart {
-    Record(OwnershipStreamRecord),
-    Glob(SharedText),
-}
-
 pub struct ContextStore {
     connection: Connection,
 }
@@ -2410,16 +2404,21 @@ mod tests {
                 &ownership_record("worker-a", &["src/**", "docs/**"]),
             )
             .unwrap();
-        let parts = store
-            .fold_ownership_stream(scope(), Vec::new(), |mut parts, part| {
-                parts.push(part);
-                parts
-            })
+        let events = store
+            .fold_ownership_stream(
+                scope(),
+                Vec::new(),
+                |mut events, _record| {
+                    events.push("record".to_owned());
+                    events
+                },
+                |mut events, glob| {
+                    events.push(glob.to_owned());
+                    events
+                },
+            )
             .unwrap();
-        assert_eq!(parts.len(), 3);
-        assert!(matches!(parts[0], OwnershipStreamPart::Record(_)));
-        assert_eq!(parts[1], OwnershipStreamPart::Glob(shared_text("src/**")));
-        assert_eq!(parts[2], OwnershipStreamPart::Glob(shared_text("docs/**")));
+        assert_eq!(events, vec!["record", "src/**", "docs/**"]);
     }
 
     #[test]

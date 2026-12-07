@@ -216,7 +216,8 @@ impl ContextStore {
         &self,
         scope: ContextScope,
         init: T,
-        mut fold: impl FnMut(T, OwnershipStreamPart) -> T,
+        mut fold_record: impl FnMut(T, &OwnershipStreamRecord) -> T,
+        mut fold_glob: impl FnMut(T, &str) -> T,
     ) -> Result<T> {
         let scope_key = scope.storage_key();
         let _read_snapshot = ReadSnapshot::begin(&self.connection)?;
@@ -238,19 +239,18 @@ impl ContextStore {
             let label = row.get::<_, String>(1)?;
             let worktree = row.get::<_, String>(2)?;
             let branch = row.get::<_, Option<String>>(3)?;
-            acc = fold(
-                acc,
-                OwnershipStreamPart::Record(OwnershipStreamRecord {
-                    worker: parse_worker_id(worker.clone())?,
-                    label: WorkerLabel::new(label),
-                    worktree: PathBuf::from(worktree),
-                    branch: branch.map(|branch| shared_text(&branch)),
-                }),
-            );
+            let record = OwnershipStreamRecord {
+                worker: parse_worker_id(worker.clone())?,
+                label: WorkerLabel::new(label),
+                worktree: PathBuf::from(worktree),
+                branch: branch.map(|branch| shared_text(&branch)),
+            };
+            acc = fold_record(acc, &record);
             let mut glob_rows = glob_statement.query(params![scope_key, worker])?;
             while let Some(row) = glob_rows.next()? {
-                let glob = row.get::<_, String>(0)?;
-                acc = fold(acc, OwnershipStreamPart::Glob(shared_text(&glob)));
+                let glob = row.get_ref(0)?;
+                let glob = glob.as_str()?;
+                acc = fold_glob(acc, glob);
             }
         }
         Ok(acc)
@@ -267,25 +267,22 @@ impl ContextStore {
         let (mut acc, current) = self.fold_ownership_stream(
             scope,
             (init, None::<OwnershipRecord>),
-            |(mut acc, mut current), part| {
-                match part {
-                    OwnershipStreamPart::Record(record) => {
-                        let record = OwnershipRecord {
-                            worker: record.worker,
-                            label: record.label,
-                            worktree: record.worktree,
-                            branch: record.branch,
-                            globs: Vec::new(),
-                        };
-                        if let Some(previous) = current.replace(record) {
-                            acc = fold_ref(acc, previous);
-                        }
-                    }
-                    OwnershipStreamPart::Glob(glob) => {
-                        if let Some(record) = current.as_mut() {
-                            record.globs.push(glob);
-                        }
-                    }
+            |(mut acc, mut current), record| {
+                let record = OwnershipRecord {
+                    worker: record.worker,
+                    label: record.label.clone(),
+                    worktree: record.worktree.clone(),
+                    branch: record.branch.clone(),
+                    globs: Vec::new(),
+                };
+                if let Some(previous) = current.replace(record) {
+                    acc = fold_ref(acc, previous);
+                }
+                (acc, current)
+            },
+            |(acc, mut current), glob| {
+                if let Some(record) = current.as_mut() {
+                    record.globs.push(shared_text(glob));
                 }
                 (acc, current)
             },

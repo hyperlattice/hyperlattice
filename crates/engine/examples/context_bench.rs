@@ -6,7 +6,7 @@ use hl_core::{
     ContextScope, HandoffRecord, OrchestrationRunId, OwnershipRecord, VerificationStatus, WorkerId,
     WorkerLabel,
 };
-use hl_engine::context::{ContextStore, OwnershipStreamPart};
+use hl_engine::context::ContextStore;
 use rusqlite::params;
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -1559,10 +1559,8 @@ fn stream_ownership_parts(root: &Path) -> Result<String, String> {
         .fold_ownership_stream(
             scope(),
             (0usize, 0usize),
-            |(rows, bytes), part| match part {
-                OwnershipStreamPart::Record(_) => (rows + 1, bytes),
-                OwnershipStreamPart::Glob(glob) => (rows, bytes + glob.len()),
-            },
+            |(rows, bytes), _record| (rows + 1, bytes),
+            |(rows, bytes), glob| (rows, bytes + glob.len()),
         )
         .map_err(|error| error.to_string())?;
     let elapsed = started.elapsed();
