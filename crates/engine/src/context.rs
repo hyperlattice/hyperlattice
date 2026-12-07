@@ -85,6 +85,7 @@ impl ContextStore {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
+        secure_database_file(&path)?;
         let connection = Connection::open(&path)?;
         connection.pragma_update(None, "journal_mode", "WAL")?;
         connection.pragma_update(None, "synchronous", "NORMAL")?;
@@ -702,6 +703,25 @@ impl ContextStore {
     }
 }
 
+#[cfg(unix)]
+fn secure_database_file(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    if !path.exists() {
+        std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(path)?;
+    }
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+}
+
+#[cfg(not(unix))]
+fn secure_database_file(_path: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
 fn migrate_column(
     connection: &Connection,
     table: &str,
@@ -871,6 +891,17 @@ fn floor_char_boundary(text: &str, mut index: usize) -> usize {
 mod tests {
     use super::*;
     use hl_core::VerificationStatus;
+
+    #[cfg(unix)]
+    #[test]
+    fn database_files_are_owner_private() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("context.db");
+        let _store = ContextStore::open(&path).unwrap();
+        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    }
 
     #[test]
     fn entries_are_versioned_and_events_are_ordered() {
