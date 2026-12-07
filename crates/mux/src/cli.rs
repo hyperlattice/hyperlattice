@@ -657,6 +657,11 @@ pub async fn run_mux(
                 | ServerCommand::Stop
         }
     );
+    let remote_host = connection
+        .host
+        .as_ref()
+        .map(|name| hosts::resolve_host(&config_root, name))
+        .transpose()?;
     let client = Arc::new(connect_mux(&root, &config_root, autostart, &connection).await?);
     let custom_scrollback = match &command {
         MuxCommand::New { spawn, .. } => spawn.scrollback.is_some(),
@@ -1192,7 +1197,9 @@ pub async fn run_mux(
                 }
             }
         }
-        MuxCommand::Server { command } => server_command(&client, &root, command).await?,
+        MuxCommand::Server { command } => {
+            server_command(&client, &root, command, remote_host).await?
+        }
     }
     Ok(())
 }
@@ -1940,6 +1947,7 @@ async fn server_command(
     client: &Arc<MuxClient>,
     root: &Path,
     command: ServerCommand,
+    remote_host: Option<hosts::RemoteHost>,
 ) -> Result<()> {
     match command {
         ServerCommand::Run { .. } | ServerCommand::Start { .. } => unreachable!(),
@@ -1971,6 +1979,25 @@ async fn server_command(
             }
         }
         ServerCommand::ConnectInfo { json } => {
+            if let Some(host) = remote_host {
+                let token = host
+                    .token
+                    .or_else(|| std::env::var("HYPERLATTICE_MUX_TOKEN").ok())
+                    .ok_or_else(|| eyre!("remote host does not have a token"))?;
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "endpoint": host.endpoint,
+                            "token": token,
+                        }))?
+                    );
+                } else {
+                    println!("endpoint: {}", terminal_safe(&host.endpoint));
+                    println!("token: {token}");
+                }
+                return Ok(());
+            }
             let file = read_server_file(root).ok_or_else(|| eyre!("mux server is not running"))?;
             if json {
                 println!(
