@@ -12,7 +12,6 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 impl ContextStore {
-
     pub fn brief(&self, scope: ContextScope) -> Result<Option<RunBrief>> {
         let scope_key = scope.storage_key();
         let Some((goal, updated_at)) = self
@@ -36,7 +35,6 @@ impl ContextStore {
         }))
     }
 
-
     pub fn entry(&self, scope: ContextScope, key: &str) -> Result<Option<ContextEntry>> {
         validate_key(key)?;
         self.connection
@@ -49,14 +47,12 @@ impl ContextStore {
             .map_err(Into::into)
     }
 
-
     pub fn entries(&self, scope: ContextScope) -> Result<Vec<ContextEntry>> {
         self.fold_entries(scope, Vec::new(), |mut entries, entry| {
             entries.push(entry);
             entries
         })
     }
-
 
     pub fn fold_entry_keys<T>(
         &self,
@@ -76,7 +72,6 @@ impl ContextStore {
         }
         Ok(acc)
     }
-
 
     pub fn fold_entry_previews<T>(
         &self,
@@ -108,7 +103,6 @@ impl ContextStore {
         Ok(acc)
     }
 
-
     pub fn fold_entries<T>(
         &self,
         scope: ContextScope,
@@ -126,7 +120,6 @@ impl ContextStore {
         }
         Ok(acc)
     }
-
 
     pub fn handoffs(&self, scope: ContextScope) -> Result<Vec<HandoffRecord>> {
         let mut statement = self.connection.prepare_cached(
@@ -160,7 +153,6 @@ impl ContextStore {
         })
         .collect()
     }
-
 
     pub fn fold_handoffs<T>(
         &self,
@@ -203,14 +195,12 @@ impl ContextStore {
         Ok(acc)
     }
 
-
     pub fn ownership(&self, scope: ContextScope) -> Result<Vec<OwnershipRecord>> {
         self.fold_ownership(scope, Vec::new(), |mut ownership, record| {
             ownership.push(record);
             ownership
         })
     }
-
 
     pub fn fold_ownership_stream<T>(
         &self,
@@ -256,7 +246,6 @@ impl ContextStore {
         Ok(acc)
     }
 
-
     pub fn fold_ownership<T>(
         &self,
         scope: ContextScope,
@@ -293,7 +282,6 @@ impl ContextStore {
         Ok(acc)
     }
 
-
     pub fn ownership_workers_for_label(
         &self,
         scope: ContextScope,
@@ -309,7 +297,6 @@ impl ContextStore {
         rows.map(|row| parse_worker_id(row?)).collect()
     }
 
-
     /// Returns conservative potential overlaps. Wildcard-heavy patterns can produce false
     /// positives, which are surfaced as warnings rather than hard conflicts.
     pub fn ownership_overlaps(
@@ -320,7 +307,6 @@ impl ContextStore {
     ) -> Result<Vec<OwnershipOverlap>> {
         collect_ownership_overlaps_in(&self.connection, scope, requested_globs, exclude_worker)
     }
-
 
     pub fn fold_ownership_overlaps<T>(
         &self,
@@ -340,7 +326,6 @@ impl ContextStore {
         )
     }
 
-
     pub fn fold_ownership_edit_overlaps<T>(
         &self,
         scope: ContextScope,
@@ -359,7 +344,6 @@ impl ContextStore {
             fold,
         )
     }
-
 
     pub fn fold_ownership_edit_overlaps_with_worktree<T>(
         &self,
@@ -381,7 +365,6 @@ impl ContextStore {
         )
     }
 
-
     pub fn ownership_edit_overlaps(
         &self,
         scope: ContextScope,
@@ -396,7 +379,6 @@ impl ContextStore {
             exclude_worker,
         )
     }
-
 
     pub fn ownership_edit_overlaps_with_worktree(
         &self,
@@ -414,7 +396,6 @@ impl ContextStore {
         )
     }
 
-
     pub fn shared_context(&self, scope: ContextScope) -> Result<SharedContext> {
         let (run, project) = match scope {
             ContextScope::Run(run) => (Some(run), None),
@@ -429,7 +410,6 @@ impl ContextStore {
             ownership: self.ownership(scope)?,
         })
     }
-
 
     pub fn updates_since(
         &self,
@@ -470,7 +450,6 @@ impl ContextStore {
         .collect()
     }
 
-
     pub fn latest_sequence(&self, scope: ContextScope) -> Result<u64> {
         let sequence: Option<i64> = self.connection.query_row(
             "SELECT MAX(id) FROM context_events WHERE scope = ?1",
@@ -479,7 +458,6 @@ impl ContextStore {
         )?;
         Ok(sequence.unwrap_or(0) as u64)
     }
-
 
     pub fn handoff_previews(
         &self,
@@ -514,5 +492,4 @@ impl ContextStore {
         })
         .collect()
     }
-
 }
