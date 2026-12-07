@@ -1,6 +1,7 @@
 use hl_engine::cloud::{
     CloudSessionDirectory, CloudWorkerCache, CreateSessionRequest, DevinCloudApi,
-    DevinCloudBackend, MessageTail, SessionsQuery, SessionsSyncState, WorkerPollOutcome,
+    DevinCloudBackend, DevinSessionStatus, DevinSessionStatusDetail, MessageTail, SessionsQuery,
+    SessionsSyncState, WorkerPollOutcome, WorkerStatusSnapshot,
 };
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -56,6 +57,29 @@ async fn start_server(
         failures
     });
     (format!("http://127.0.0.1:{port}"), requests, handle)
+}
+
+async fn start_delayed_session_server(
+    delay: std::time::Duration,
+    requests: usize,
+) -> (String, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let handle = tokio::spawn(async move {
+        let mut tasks = Vec::new();
+        for _ in 0..requests {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            tasks.push(tokio::spawn(async move {
+                let _request = read_request(&mut stream).await;
+                tokio::time::sleep(delay).await;
+                write_response(&mut stream, 200, &session_json(10)).await;
+            }));
+        }
+        for task in tasks {
+            task.await.unwrap();
+        }
+    });
+    (format!("http://127.0.0.1:{port}"), handle)
 }
 
 async fn read_request(stream: &mut TcpStream) -> Request {
@@ -446,6 +470,57 @@ async fn worker_polling_deduplicates_incremental_pages_and_skips_unchanged_statu
             cursor_path
         ]
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn worker_polling_overlaps_independent_workers_with_bounded_concurrency() {
+    const WORKERS: usize = 50;
+    let delay = std::time::Duration::from_millis(20);
+    let (base, server) = start_delayed_session_server(delay, WORKERS * 2).await;
+    let client = DevinCloudApi::with_base_url(base, "org-test", "test-token").unwrap();
+    let snapshot = WorkerStatusSnapshot {
+        updated_at: 10,
+        status: DevinSessionStatus::Running,
+        status_detail: Some(DevinSessionStatusDetail::Working),
+    };
+    let mut caches: Vec<_> = (0..WORKERS)
+        .map(|index| {
+            let mut cache = CloudWorkerCache::default();
+            assert!(cache.begin_session_sync(snapshot));
+            cache.finish_message_sync();
+            (format!("devin-{index}"), cache)
+        })
+        .collect();
+
+    let sequential_start = std::time::Instant::now();
+    for (session_id, cache) in &mut caches {
+        let outcome = client.poll_worker_tail(session_id, cache).await.unwrap();
+        assert!(matches!(outcome, WorkerPollOutcome::Unchanged { .. }));
+    }
+    let sequential = sequential_start.elapsed();
+
+    let parallel_start = std::time::Instant::now();
+    let outcomes = client
+        .poll_workers_tail(
+            caches
+                .iter_mut()
+                .map(|(session_id, cache)| (session_id.as_str(), cache)),
+            WORKERS,
+        )
+        .await;
+    let parallel = parallel_start.elapsed();
+    assert_eq!(outcomes.len(), WORKERS);
+    assert!(
+        outcomes
+            .iter()
+            .all(|(_, outcome)| matches!(outcome, Ok(WorkerPollOutcome::Unchanged { .. })))
+    );
+    println!("sequential={sequential:?} parallel={parallel:?}");
+    assert!(
+        parallel < sequential / 2,
+        "parallel polling took {parallel:?}, sequential took {sequential:?}"
+    );
+    server.await.unwrap();
 }
 
 #[test]

@@ -139,6 +139,27 @@ impl DevinCloudBackend {
             .await
     }
 
+    /// Polls several cloud workers with bounded concurrency using the same
+    /// incremental cache discipline as single-worker polling.
+    pub async fn poll_workers_tail<'a, I, S>(
+        &self,
+        workers: I,
+        max_in_flight: usize,
+    ) -> Result<Vec<(String, Result<WorkerPollOutcome, CloudError>)>, CloudError>
+    where
+        I: IntoIterator<Item = (S, &'a mut CloudWorkerCache)>,
+        S: AsRef<str>,
+    {
+        Ok(self
+            .api
+            .as_ref()
+            .ok_or(CloudError::InvalidConfiguration(
+                "Devin API is not configured",
+            ))?
+            .poll_workers_tail(workers, max_in_flight)
+            .await)
+    }
+
     pub fn attach_command(&self, session_id_or_url: impl AsRef<OsStr>) -> CommandSpec {
         self.cli.attach_command(session_id_or_url)
     }

@@ -814,6 +814,7 @@ dependencies = [
  "chrono",
  "dirs",
  "form_urlencoded",
+ "futures-util",
  "hl-core",
  "memchr",
  "open",
