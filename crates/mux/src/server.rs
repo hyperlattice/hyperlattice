@@ -243,7 +243,6 @@ pub async fn run_server_with_listen(
         version: env!("CARGO_PKG_VERSION").into(),
         started: chrono::Utc::now(),
     };
-    write_server_file(&root, &file)?;
     let state = Arc::new(ServerState::new(
         root.clone(),
         endpoint,
@@ -253,6 +252,7 @@ pub async fn run_server_with_listen(
     ));
     restore_sessions(&state);
     spawn_session_store_worker(Arc::clone(&state));
+    write_server_file(&root, &file)?;
     loop {
         tokio::select! {
             accepted = listener.accept() => {
@@ -1291,12 +1291,13 @@ fn spawn_session_store_worker(state: Arc<ServerState>) {
     tokio::spawn(async move {
         loop {
             tokio::select! {
+                biased;
+                () = state.shutdown.notified() => break,
                 () = state.persist_notify.notified() => {
                     if let Err(error) = state.persist_sessions() {
                         tracingless_eprintln(format_args!("could not persist mux sessions: {error}\n"));
                     }
                 }
-                () = state.shutdown.notified() => break,
             }
         }
     });
