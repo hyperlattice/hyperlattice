@@ -289,6 +289,10 @@ pub(super) fn fold_ownership_overlaps_in<T>(
     Ok(acc)
 }
 
+pub fn canonicalize_worktree_path(path: &Path) -> PathBuf {
+    dunce::canonicalize(path).unwrap_or_else(|_| normalize_path_components(dunce::simplified(path)))
+}
+
 pub fn normalize_path_components(path: &Path) -> PathBuf {
     let mut normalized = PathBuf::new();
     for component in path.components() {
@@ -805,6 +809,18 @@ mod tests {
             branch: None,
             globs: globs.iter().map(|glob| shared_text(glob)).collect(),
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn worktree_paths_use_user_facing_windows_form() {
+        let path = canonicalize_worktree_path(Path::new(
+            r"\\?\C:\hyperlattice-test-worktree-that-does-not-exist",
+        ));
+        assert_eq!(
+            path,
+            PathBuf::from(r"C:\hyperlattice-test-worktree-that-does-not-exist")
+        );
     }
 
     #[cfg(unix)]

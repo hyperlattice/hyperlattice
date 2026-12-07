@@ -13,6 +13,7 @@ base64.workspace = true
 bincode.workspace = true
 chrono.workspace = true
 dirs.workspace = true
+dunce.workspace = true
 form_urlencoded.workspace = true
 globset.workspace = true
 hl-core.workspace = true

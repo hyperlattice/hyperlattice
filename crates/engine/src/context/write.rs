@@ -468,8 +468,7 @@ impl ContextStore {
         } else {
             std::env::current_dir()?.join(worktree_path)
         };
-        let worktree_path = std::fs::canonicalize(&worktree_path)
-            .unwrap_or_else(|_| normalize_path_components(&worktree_path));
+        let worktree_path = canonicalize_worktree_path(&worktree_path);
         let worktree_path = worktree_path
             .to_str()
             .ok_or_else(|| invalid("ownership worktree path must be valid UTF-8"))?;
