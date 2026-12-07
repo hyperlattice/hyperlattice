@@ -262,7 +262,7 @@ fn cache_lookup(indexed: bool) -> Result<(), String> {
             caches
                 .workers()
                 .iter()
-                .find(|(session_id, _)| session_id == &needle)
+                .find(|(session_id, _)| session_id.as_ref() == needle)
                 .is_some()
         };
         found += usize::from(hit);
