@@ -1235,6 +1235,18 @@ async fn connect_mux(
     }
 }
 
+fn terminal_safe(text: &str) -> String {
+    text.chars()
+        .flat_map(|character| {
+            if character.is_control() {
+                character.escape_default().collect::<Vec<_>>()
+            } else {
+                vec![character]
+            }
+        })
+        .collect()
+}
+
 pub async fn run_hosts(config_root: PathBuf, command: HostsCommand) -> Result<()> {
     match command {
         HostsCommand::Add {
@@ -1252,7 +1264,7 @@ pub async fn run_hosts(config_root: PathBuf, command: HostsCommand) -> Result<()
                 println!("{}", serde_json::to_string_pretty(&host_infos(&hosts))?);
             } else {
                 for host in host_infos(&hosts) {
-                    println!("{}\t{}", host.name, host.endpoint);
+                    println!("{}\t{}", host.name, terminal_safe(&host.endpoint));
                 }
             }
         }
@@ -1306,7 +1318,10 @@ pub async fn run_hosts(config_root: PathBuf, command: HostsCommand) -> Result<()
                 println!("{}", serde_json::to_string_pretty(&output)?);
             } else {
                 println!("name: {}", output["name"].as_str().unwrap());
-                println!("endpoint: {}", output["endpoint"].as_str().unwrap());
+                println!(
+                    "endpoint: {}",
+                    terminal_safe(output["endpoint"].as_str().unwrap())
+                );
                 println!(
                     "status: {}",
                     if output["online"].as_bool() == Some(true) {
@@ -1316,12 +1331,21 @@ pub async fn run_hosts(config_root: PathBuf, command: HostsCommand) -> Result<()
                     }
                 );
                 if output["online"].as_bool() == Some(true) {
-                    println!("server: {}", output["server"].as_str().unwrap());
-                    println!("version: {}", output["version"].as_str().unwrap());
+                    println!(
+                        "server: {}",
+                        terminal_safe(output["server"].as_str().unwrap())
+                    );
+                    println!(
+                        "version: {}",
+                        terminal_safe(output["version"].as_str().unwrap())
+                    );
                     println!("sessions: {}", output["sessions"]);
                     println!("panes: {}", output["panes"]);
                 } else {
-                    println!("error: {}", output["error"].as_str().unwrap());
+                    println!(
+                        "error: {}",
+                        terminal_safe(output["error"].as_str().unwrap())
+                    );
                 }
             }
         }
