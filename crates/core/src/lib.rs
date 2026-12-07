@@ -6,6 +6,7 @@ pub mod orchestration;
 pub mod orchestration_codec;
 pub mod orchestration_context_codec;
 pub mod orchestration_entry_codec;
+pub mod orchestration_update_codec;
 pub mod protocol;
 pub mod session;
 pub mod usage;
@@ -52,6 +53,13 @@ pub use orchestration_entry_codec::{
     encode_context_entry_journal, encode_context_entry_journal_lz4, scan_context_entry_journal,
     scan_context_entry_journal_lz4, scan_context_entry_journal_lz4_with_row_limit,
     scan_context_entry_journal_with_row_limit,
+};
+pub use orchestration_update_codec::{
+    ContextUpdateCodecError, ContextUpdateJournalVisitor, MAX_COMPRESSED_CONTEXT_UPDATE_EXPANSION,
+    decode_context_update_journal, decode_context_update_journal_lz4,
+    decode_context_update_journal_lz4_with_limit, encode_context_update_journal,
+    encode_context_update_journal_lz4, scan_context_update_journal,
+    scan_context_update_journal_lz4,
 };
 pub use protocol::{
     Attachment, EngineCommand, EngineEvent, HistorySearchHit, NativeLaunch, Notice, NoticeLevel,
