@@ -937,6 +937,45 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn ownership_edit_overlaps_resolve_symlinked_worktree_parents() {
+        use std::os::unix::fs::symlink;
+
+        let (dir, mut store) = store();
+        let target = dir.path().join("target/project");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::create_dir_all(dir.path().join("target/dir")).unwrap();
+        symlink(dir.path().join("target/dir"), dir.path().join("link")).unwrap();
+        let spelled_worktree = dir.path().join("link/../project");
+        store
+            .set_ownership(
+                scope(),
+                &OwnershipRecord {
+                    worker: WorkerLabel::new("worker-a"),
+                    worktree_path: Some(spelled_worktree),
+                    branch: None,
+                    owned_globs: vec!["src/**".into()],
+                    updated_at: chrono::Utc::now(),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .ownership_edit_overlaps(scope(), &[target.join("src/lib.rs")], None)
+                .unwrap()
+                .len(),
+            1
+        );
+        let lexical_parent_file = dir.path().join("project/src/lib.rs");
+        assert!(
+            store
+                .ownership_edit_overlaps(scope(), &[lexical_parent_file], None)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
     #[test]
     fn ownership_edit_overlaps_normalize_dot_globs_and_worktree_absolute_paths() {
         let (dir, mut store) = store();

@@ -409,7 +409,8 @@ impl ContextStore {
                 } else {
                     std::env::current_dir()?.join(path)
                 };
-                let path = normalize_path_components(&path);
+                let path = std::fs::canonicalize(&path)
+                    .unwrap_or_else(|_| normalize_path_components(&path));
                 path.to_str()
                     .map(str::to_owned)
                     .ok_or_else(|| invalid("ownership worktree path must be valid UTF-8"))
