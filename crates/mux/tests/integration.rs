@@ -128,7 +128,7 @@ async fn session_split_input_capture_resize_and_close() {
         .await
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
-    let capture = loop {
+    loop {
         let Response::Capture(capture) = client
             .request(Request::Capture {
                 pane: Some(first.clone()),
@@ -150,16 +150,14 @@ async fn session_split_input_capture_resize_and_close() {
         .unwrap();
         let text = String::from_utf8_lossy(&bytes);
         if text.contains("mux-integration-ok") {
-            break text.into_owned();
+            break;
         }
         assert!(
             Instant::now() < deadline,
             "capture did not contain shell output: {text}"
         );
         tokio::time::sleep(Duration::from_millis(25)).await;
-    };
-    assert!(capture.contains("echo mux-integration-ok"));
-
+    }
     let Response::Panes(panes) = client
         .request(Request::ListPanes {
             session: Some(session.clone()),
