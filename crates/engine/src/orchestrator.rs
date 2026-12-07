@@ -698,7 +698,7 @@ impl OrchestratorStore {
         let turn = worker.turn + 1;
         let launch_id = Uuid::new_v4().to_string();
         fs::create_dir_all(self.root.join("launches"))?;
-        let worker_file = fs::canonicalize(self.worker_path(worker.id))?;
+        let worker_file = std::path::absolute(self.worker_path(worker.id))?;
         let reservation = LaunchReservation {
             worker: worker.clone(),
             turn,
@@ -710,15 +710,12 @@ impl OrchestratorStore {
         let mut env = launch.env.clone();
         env.insert(LAUNCH_ID_ENV.into(), launch_id.clone());
         env.insert(LAUNCH_TURN_ENV.into(), turn.to_string());
-        env.insert(
-            LAUNCH_WORKER_FILE_ENV.into(),
-            worker_file.to_string_lossy().into_owned(),
-        );
         let pid = match spawn_detached(
             &launch.program,
             &launch.args,
             &worker.cwd,
             &env,
+            Some(&worker_file),
             &launch.stdout,
             &launch.stderr,
         ) {
@@ -1111,6 +1108,7 @@ pub fn spawn_detached(
     args: &[String],
     cwd: &Path,
     env: &BTreeMap<String, String>,
+    launch_worker_file: Option<&Path>,
     stdout: &Path,
     stderr: &Path,
 ) -> Result<u32> {
@@ -1133,6 +1131,9 @@ pub fn spawn_detached(
         .stderr(stderr);
     for (key, value) in env {
         command.env(key, value);
+    }
+    if let Some(path) = launch_worker_file {
+        command.env(LAUNCH_WORKER_FILE_ENV, path);
     }
     #[cfg(unix)]
     {
@@ -1412,6 +1413,67 @@ mod tests {
             after.process.as_ref().map(|process| process.stdout.clone()),
             Some(temporary.path().join("previous.stdout.ndjson"))
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn launch_worker_file_uses_the_native_symlink_path() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::os::unix::ffi::OsStringExt as _;
+
+        let temporary = tempfile::tempdir().unwrap();
+        let target = temporary
+            .path()
+            .join(OsString::from_vec(b"target-\xff".to_vec()));
+        std::fs::create_dir(&target).unwrap();
+        let link = temporary.path().join("data-link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let mut store = OrchestratorStore::init(
+            link.join("orchestrator"),
+            Some("test".into()),
+            None,
+            PathBuf::from("/tmp"),
+        )
+        .unwrap();
+        store
+            .add_worker(
+                WorkerLabel::new("worker"),
+                structured_driver(WorkerProvider::Hyperlattice, None, None, None),
+                Vec::new(),
+                PathBuf::from("/tmp"),
+                false,
+                None,
+            )
+            .unwrap();
+        let stdout = temporary.path().join("launch-path.stdout");
+        store
+            .start_worker_turn("worker", |_| {
+                Ok(ProcessLaunch {
+                    program: PathBuf::from("/bin/sh"),
+                    args: vec![
+                        "-c".into(),
+                        "printenv HYPERLATTICE_LAUNCH_WORKER_FILE".into(),
+                    ],
+                    env: BTreeMap::new(),
+                    stdout: stdout.clone(),
+                    stderr: temporary.path().join("launch-path.stderr"),
+                })
+            })
+            .unwrap();
+        let mut bytes = Vec::new();
+        for _ in 0..100 {
+            bytes = std::fs::read(&stdout).unwrap_or_default();
+            if !bytes.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let bytes = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
+        let worker = store.worker("worker").unwrap();
+        let expected = std::path::absolute(store.worker_path(worker.id)).unwrap();
+        assert_eq!(bytes, expected.as_os_str().as_bytes());
+        assert!(!bytes.windows(3).any(|bytes| bytes == [0xef, 0xbf, 0xbd]));
     }
 
     #[test]
