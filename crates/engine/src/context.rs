@@ -246,6 +246,30 @@ pub(super) fn insert_event(
     )
 }
 
+type ContextUpdateRow = (i64, String, Option<String>, Option<String>, i64);
+
+pub(super) fn update_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ContextUpdateRow> {
+    Ok((
+        row.get::<_, i64>(0)?,
+        row.get::<_, String>(1)?,
+        row.get::<_, Option<String>>(2)?,
+        row.get::<_, Option<String>>(3)?,
+        row.get::<_, i64>(4)?,
+    ))
+}
+
+pub(super) fn decode_update(scope: ContextScope, row: ContextUpdateRow) -> Result<ContextUpdate> {
+    let (sequence, kind, key, worker, updated_at) = row;
+    Ok(ContextUpdate {
+        sequence: sequence as u64,
+        scope,
+        kind: parse_update_kind(&kind)?,
+        subject: key.map(|key| shared_text(&key)),
+        worker: parse_optional_worker_id(worker)?,
+        updated_at: time(updated_at),
+    })
+}
+
 pub(super) fn entry_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ContextEntry> {
     let key: String = row.get(0)?;
     let value: String = row.get(1)?;
@@ -802,6 +826,40 @@ mod tests {
         let updates = store.coalesced_updates_since(scope(), 0, 10).unwrap();
         assert_eq!(updates.len(), 1);
         assert_eq!(updates[0].subject.as_deref(), Some("alpha"));
+    }
+
+    #[test]
+    fn key_filtered_updates_use_exact_entry_subjects() {
+        let (_dir, mut store) = store();
+        store.set_entry(scope(), "alpha", "first", None).unwrap();
+        store.set_entry(scope(), "beta", "value", None).unwrap();
+        store.set_entry(scope(), "alpha", "second", None).unwrap();
+
+        let updates = store.entry_updates_since(scope(), "alpha", 0, 10).unwrap();
+        assert_eq!(updates.len(), 2);
+        assert_eq!(updates[0].sequence, 1);
+        assert_eq!(updates[1].sequence, 3);
+        assert!(
+            updates
+                .iter()
+                .all(|update| update.subject.as_deref() == Some("alpha"))
+        );
+
+        let updates = store.entry_updates_since(scope(), "alpha", 1, 10).unwrap();
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].sequence, 3);
+
+        let updates = store
+            .coalesced_entry_updates_since(scope(), "alpha", 0, 10)
+            .unwrap();
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].sequence, 3);
+        assert!(
+            store
+                .coalesced_entry_updates_since(scope(), "alpha", 3, 10)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

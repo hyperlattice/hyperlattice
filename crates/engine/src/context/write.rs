@@ -112,6 +112,8 @@ impl ContextStore {
                 ON context_events(scope, id);
             CREATE INDEX IF NOT EXISTS context_events_scope_kind_id
                 ON context_events(scope, kind, id);
+            CREATE INDEX IF NOT EXISTS context_events_scope_key_id
+                ON context_events(scope, key, id);
             CREATE INDEX IF NOT EXISTS context_latest_events_scope_id
                 ON context_latest_events(scope, id);
             CREATE INDEX IF NOT EXISTS context_latest_events_scope_kind_id

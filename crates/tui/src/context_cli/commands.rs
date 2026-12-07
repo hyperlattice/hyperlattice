@@ -138,7 +138,7 @@ pub(super) fn handoff(store: &mut ContextStore, scope: ContextScopeArgs, summary
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn watch(store: &mut ContextStore, scope: ContextScopeArgs, json: bool, after: Option<u64>, once: bool, kind: Option<CliContextUpdateKind>, coalesce: bool, interval_ms: u64) -> Result<()> {
+pub(super) fn watch(store: &mut ContextStore, scope: ContextScopeArgs, json: bool, after: Option<u64>, once: bool, kind: Option<CliContextUpdateKind>, key: Option<String>, coalesce: bool, interval_ms: u64) -> Result<()> {
             let scope = scope.resolve()?;
             let mut sequence = match after {
                 Some(after) => after,
@@ -148,24 +148,46 @@ pub(super) fn watch(store: &mut ContextStore, scope: ContextScopeArgs, json: boo
             };
             const WATCH_BATCH_SIZE: usize = 100;
             loop {
-                let updates = match (kind, coalesce) {
-                    (Some(kind), true) => store
-                        .coalesced_updates_since_kind(
-                            scope,
-                            kind.into(),
-                            sequence,
-                            WATCH_BATCH_SIZE,
+                let updates = if let Some(key) = key.as_deref() {
+                    if matches!(
+                        kind,
+                        Some(
+                            CliContextUpdateKind::Brief
+                                | CliContextUpdateKind::Handoff
+                                | CliContextUpdateKind::Ownership
                         )
-                        .map_err(|error| eyre!("{error}"))?,
-                    (Some(kind), false) => store
-                        .updates_since_kind(scope, kind.into(), sequence, WATCH_BATCH_SIZE)
-                        .map_err(|error| eyre!("{error}"))?,
-                    (None, true) => store
-                        .coalesced_updates_since(scope, sequence, WATCH_BATCH_SIZE)
-                        .map_err(|error| eyre!("{error}"))?,
-                    (None, false) => store
-                        .updates_since(scope, sequence, WATCH_BATCH_SIZE)
-                        .map_err(|error| eyre!("{error}"))?,
+                    ) {
+                        bail!("--key can only be combined with --kind entry");
+                    }
+                    if coalesce {
+                        store
+                            .coalesced_entry_updates_since(scope, key, sequence, WATCH_BATCH_SIZE)
+                            .map_err(|error| eyre!("{error}"))?
+                    } else {
+                        store
+                            .entry_updates_since(scope, key, sequence, WATCH_BATCH_SIZE)
+                            .map_err(|error| eyre!("{error}"))?
+                    }
+                } else {
+                    match (kind, coalesce) {
+                        (Some(kind), true) => store
+                            .coalesced_updates_since_kind(
+                                scope,
+                                kind.into(),
+                                sequence,
+                                WATCH_BATCH_SIZE,
+                            )
+                            .map_err(|error| eyre!("{error}"))?,
+                        (Some(kind), false) => store
+                            .updates_since_kind(scope, kind.into(), sequence, WATCH_BATCH_SIZE)
+                            .map_err(|error| eyre!("{error}"))?,
+                        (None, true) => store
+                            .coalesced_updates_since(scope, sequence, WATCH_BATCH_SIZE)
+                            .map_err(|error| eyre!("{error}"))?,
+                        (None, false) => store
+                            .updates_since(scope, sequence, WATCH_BATCH_SIZE)
+                            .map_err(|error| eyre!("{error}"))?,
+                    }
                 };
                 let page_len = updates.len();
                 for update in updates {
