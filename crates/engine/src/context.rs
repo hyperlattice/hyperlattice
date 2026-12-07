@@ -134,8 +134,6 @@ mod write;
 #[allow(unused_imports)]
 use migrate::{table_exists, table_has_column};
 
-
-
 pub(super) fn brief_preamble_preview<S: AsRef<str>>(
     goal: &str,
     constraints: &[S],
@@ -179,8 +177,6 @@ pub(super) fn push_brief_preamble<S: AsRef<str>>(
         }
     }
 }
-
-
 
 pub(super) fn collect_ownership_overlaps_in(
     connection: &Connection,
@@ -562,7 +558,6 @@ pub(super) fn insert_ownership_index_rows(
     }
     Ok(())
 }
-
 
 pub(super) fn ensure_private_file(path: &Path) -> Result<()> {
     let mut options = std::fs::OpenOptions::new();
