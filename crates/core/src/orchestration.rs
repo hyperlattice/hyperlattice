@@ -34,6 +34,7 @@ impl fmt::Display for WorkerLabel {
 #[derive(
     Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
 )]
+#[serde(rename_all = "snake_case")]
 pub enum WorkerProvider {
     Codex,
     Claude,
@@ -80,12 +81,13 @@ impl WorkerProvider {
 #[derive(
     Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
 )]
+#[serde(rename_all = "snake_case")]
 pub enum CloudProvider {
     Devin,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "kind")]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum WorkerDriver {
     Structured {
         provider: WorkerProvider,
@@ -114,6 +116,16 @@ pub enum WorkerDriver {
     },
 }
 
+impl WorkerDriver {
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Structured { .. } => "structured",
+            Self::PtyMux { .. } => "pty",
+            Self::Cloud { .. } => "cloud",
+        }
+    }
+}
+
 #[derive(
     Clone,
     Copy,
@@ -128,6 +140,7 @@ pub enum WorkerDriver {
     Deserialize,
     JsonSchema,
 )]
+#[serde(rename_all = "snake_case")]
 pub enum WorkerStatus {
     #[default]
     Idle,
@@ -137,6 +150,30 @@ pub enum WorkerStatus {
     Done,
     Failed,
     Cancelled,
+}
+
+impl WorkerStatus {
+    pub fn terminal(self) -> bool {
+        matches!(self, Self::Done | Self::Failed | Self::Cancelled)
+    }
+
+    pub fn slug(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Running => "running",
+            Self::WaitingForApproval => "waiting_for_approval",
+            Self::WaitingForInput => "waiting_for_input",
+            Self::Done => "done",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
+impl fmt::Display for WorkerStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.slug())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -153,7 +190,7 @@ pub struct WorkerDescriptor {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "kind")]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum OrchestrationEventKind {
     WorkerSpawned {
         run: OrchestrationRunId,
@@ -321,6 +358,7 @@ pub struct OwnershipRecord {
     Deserialize,
     JsonSchema,
 )]
+#[serde(rename_all = "snake_case")]
 pub enum VerificationStatus {
     #[default]
     Unknown,
@@ -447,6 +485,17 @@ mod tests {
     }
 
     #[test]
+    fn status_and_driver_helpers_match_control_plane_slugs() {
+        assert_eq!(
+            WorkerStatus::WaitingForApproval.to_string(),
+            "waiting_for_approval"
+        );
+        assert!(WorkerStatus::Done.terminal());
+        assert!(!WorkerStatus::Running.terminal());
+        assert_eq!(worker().driver.kind(), "structured");
+    }
+
+    #[test]
     fn worker_label_clones_share_text_allocation() {
         let label = WorkerLabel::new("worker-with-a-long-shared-label");
         let cloned = label.clone();
@@ -483,7 +532,7 @@ mod tests {
         let json = serde_json::to_string(&event).unwrap();
         let decoded: OrchestrationEvent = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded, event);
-        assert!(json.contains("\"kind\":\"WorkerSpawned\""));
+        assert!(json.contains("\"kind\":\"worker_spawned\""));
     }
 
     #[test]
@@ -523,7 +572,7 @@ mod tests {
     fn json_schemas_are_exported() {
         let event_schema = serde_json::to_value(orchestration_event_json_schema()).unwrap();
         let context_schema = serde_json::to_value(shared_context_json_schema()).unwrap();
-        assert!(event_schema.to_string().contains("WorkerOutputDelta"));
+        assert!(event_schema.to_string().contains("worker_output_delta"));
         assert!(context_schema.to_string().contains("HandoffRecord"));
         assert!(std::ptr::eq(
             orchestration_event_json_schema(),
@@ -535,7 +584,7 @@ mod tests {
         ));
         let event_json = orchestration_event_json_schema_text();
         let context_json = shared_context_json_schema_text();
-        assert!(event_json.contains("WorkerOutputDelta"));
+        assert!(event_json.contains("worker_output_delta"));
         assert!(context_json.contains("HandoffRecord"));
         assert!(Arc::ptr_eq(
             &event_json,
