@@ -199,7 +199,7 @@ fn lookup_keys(entries: usize, lookups: usize) -> impl Iterator<Item = String> {
 
 fn sqlite_write(root: &Path, entries: usize, value_len: usize) -> Result<String, String> {
     let mut store = ContextStore::open(&root.join("sqlite")).map_err(|error| error.to_string())?;
-    let worker = hl_core::WorkerLabel::new("bench-writer");
+    let worker = hl_core::WorkerId::from_u128(424242);
     let value = value(value_len);
     let started = Instant::now();
     for index in 0..entries {
@@ -217,7 +217,7 @@ fn sqlite_write(root: &Path, entries: usize, value_len: usize) -> Result<String,
 
 fn sqlite_write_batch(root: &Path, entries: usize, value_len: usize) -> Result<String, String> {
     let mut store = ContextStore::open(&root.join("sqlite")).map_err(|error| error.to_string())?;
-    let worker = hl_core::WorkerLabel::new("bench-writer");
+    let worker = hl_core::WorkerId::from_u128(424242);
     let value = value(value_len);
     let started = Instant::now();
     let written = store
