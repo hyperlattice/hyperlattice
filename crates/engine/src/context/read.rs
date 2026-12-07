@@ -261,7 +261,6 @@ impl ContextStore {
             }
             canonical.push(prefix);
         }
-        let _snapshot = ConsistentRead::begin(&self.connection)?;
         let mut selected = Vec::new();
         if !unique_keys.is_empty() {
             let mut exact_statement = self.connection.prepare_cached(&format!(
@@ -311,12 +310,22 @@ impl ContextStore {
         after: Option<&str>,
         limit: usize,
     ) -> Result<Vec<ContextEntry>> {
-        let summaries =
-            self.entry_summary_page_keys_and_prefixes(scope, keys, prefixes, after, limit)?;
+        let _snapshot = ConsistentRead::begin(&self.connection)?;
+        let summaries = self.entry_page_keys_and_prefixes_projection(
+            scope,
+            EntryPageSelection {
+                keys,
+                prefixes,
+                after,
+                limit,
+            },
+            "key, author_worker, version, updated_at",
+            entry_summary_row,
+            |entry| entry.key.as_ref(),
+        )?;
         if summaries.is_empty() {
             return Ok(Vec::new());
         }
-        let _snapshot = ConsistentRead::begin(&self.connection)?;
         let mut statement = self.connection.prepare_cached(
             "SELECT key, value, author_worker, version, updated_at
              FROM entries INDEXED BY entries_scope_summary
@@ -357,6 +366,7 @@ impl ContextStore {
         after: Option<&str>,
         limit: usize,
     ) -> Result<Vec<ContextEntrySummary>> {
+        let _snapshot = ConsistentRead::begin(&self.connection)?;
         self.entry_page_keys_and_prefixes_projection(
             scope,
             EntryPageSelection {
