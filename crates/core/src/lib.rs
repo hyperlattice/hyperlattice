@@ -23,7 +23,8 @@ pub use orchestration::{
     CloudProvider, ContextEntry, HandoffRecord, ORCHESTRATION_SCHEMA_VERSION, OrchestrationEvent,
     OrchestrationEventKind, OwnershipRecord, RunBrief, SharedContext, SharedText,
     VerificationStatus, WorkerDescriptor, WorkerDriver, WorkerLabel, WorkerProvider, WorkerStatus,
-    orchestration_event_json_schema, shared_context_json_schema,
+    orchestration_event_json_schema, orchestration_event_json_schema_text,
+    shared_context_json_schema, shared_context_json_schema_text,
 };
 pub use protocol::{
     Attachment, EngineCommand, EngineEvent, HistorySearchHit, NativeLaunch, Notice, NoticeLevel,

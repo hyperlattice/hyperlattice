@@ -397,6 +397,32 @@ pub fn shared_context_json_schema() -> &'static schemars::Schema {
     SCHEMA.get_or_init(|| schemars::schema_for!(SharedContext))
 }
 
+/// Returns the cached canonical JSON encoding of the orchestration event schema.
+pub fn orchestration_event_json_schema_text() -> SharedText {
+    static SCHEMA_JSON: OnceLock<SharedText> = OnceLock::new();
+    SCHEMA_JSON
+        .get_or_init(|| {
+            Arc::from(
+                serde_json::to_string(orchestration_event_json_schema())
+                    .expect("orchestration event schema should serialize as JSON"),
+            )
+        })
+        .clone()
+}
+
+/// Returns the cached canonical JSON encoding of the shared-context schema.
+pub fn shared_context_json_schema_text() -> SharedText {
+    static SCHEMA_JSON: OnceLock<SharedText> = OnceLock::new();
+    SCHEMA_JSON
+        .get_or_init(|| {
+            Arc::from(
+                serde_json::to_string(shared_context_json_schema())
+                    .expect("shared-context schema should serialize as JSON"),
+            )
+        })
+        .clone()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -506,6 +532,18 @@ mod tests {
         assert!(std::ptr::eq(
             shared_context_json_schema(),
             shared_context_json_schema()
+        ));
+        let event_json = orchestration_event_json_schema_text();
+        let context_json = shared_context_json_schema_text();
+        assert!(event_json.contains("WorkerOutputDelta"));
+        assert!(context_json.contains("HandoffRecord"));
+        assert!(Arc::ptr_eq(
+            &event_json,
+            &orchestration_event_json_schema_text()
+        ));
+        assert!(Arc::ptr_eq(
+            &context_json,
+            &shared_context_json_schema_text()
         ));
     }
 }
