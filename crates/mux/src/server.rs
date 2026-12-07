@@ -76,7 +76,7 @@ struct StoredSessionRef<'a> {
     version: u32,
     id: &'a SessionId,
     label: &'a Option<String>,
-    active_window: u64,
+    active_window: &'a WindowId,
     revision: u64,
     rows: u16,
     cols: u16,
@@ -113,7 +113,7 @@ struct StoredSession {
     version: u32,
     id: SessionId,
     label: Option<String>,
-    active_window: u64,
+    active_window: WindowId,
     revision: u64,
     rows: u16,
     cols: u16,
@@ -1242,12 +1242,13 @@ fn encode_session_record(inner: &Inner, session: &Session) -> Option<Vec<u8>> {
             zoomed: &window.zoomed,
         })
         .collect();
+    let active_window = &session.windows.get(session.active_window)?.id;
     let record = StoredSessionRef {
         magic: SESSION_STORE_MAGIC,
         version: SESSION_STORE_VERSION,
         id: &session.id,
         label: &session.label,
-        active_window: session.active_window as u64,
+        active_window,
         revision: session.revision,
         rows: session.rows,
         cols: session.cols,
@@ -1449,9 +1450,10 @@ fn restore_session_record(state: &Arc<ServerState>, record: StoredSession) -> Re
         }
         bail!("stored session has no restorable panes");
     }
-    let active_window = usize::try_from(record.active_window)
-        .unwrap_or(usize::MAX)
-        .min(windows.len() - 1);
+    let active_window = windows
+        .iter()
+        .position(|window| window.id == record.active_window)
+        .unwrap_or(windows.len() - 1);
     let window_ids: Vec<WindowId> = windows.iter().map(|window| window.id.clone()).collect();
     let session = Session {
         id: session_id.clone(),
@@ -4598,7 +4600,7 @@ mod tests {
                 version: SESSION_STORE_VERSION,
                 id: session,
                 label: None,
-                active_window: 0,
+                active_window: WindowId::new(),
                 revision: 0,
                 rows: 24,
                 cols: 80,
