@@ -574,6 +574,23 @@ impl CloudWorkerCacheSet {
     }
 }
 
+fn parse_wire_message(bytes: &[u8], tail: &mut MessageTail) -> Result<(), String> {
+    let wire: WireMessage<'_> =
+        sonic_rs::from_slice(bytes).map_err(|error| format!("invalid message object: {error}"))?;
+    let source = match wire.source.as_ref() {
+        "devin" => MessageSource::Devin,
+        "user" => MessageSource::User,
+        _ => MessageSource::Unknown,
+    };
+    tail.push(
+        wire.event_id.as_ref(),
+        source,
+        wire.message.as_ref(),
+        wire.created_at,
+    );
+    Ok(())
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MessagePageMetadata {
     pub end_cursor: Option<String>,
@@ -627,6 +644,7 @@ pub struct MessagePageParser {
     items_arr_depth: usize,
     item: Option<Vec<u8>>,
     item_overflow: bool,
+    max_item_bytes: usize,
     spare_item: Option<Vec<u8>>,
     active_string: Option<Vec<u8>>,
     pending_string: Option<Vec<u8>>,
@@ -657,6 +675,7 @@ impl MessagePageParser {
             items_arr_depth: 0,
             item: None,
             item_overflow: false,
+            max_item_bytes: MAX_MESSAGE_OBJECT_BYTES,
             spare_item: None,
             active_string: None,
             pending_string: None,
@@ -671,7 +690,25 @@ impl MessagePageParser {
         }
     }
 
+    pub(crate) fn with_item_limit(max_item_bytes: usize) -> Self {
+        Self {
+            max_item_bytes: max_item_bytes.max(1),
+            ..Self::new()
+        }
+    }
+
     pub fn feed(&mut self, bytes: &[u8], tail: &mut MessageTail) -> Result<(), MessageParseError> {
+        self.feed_items(bytes, &mut |item| parse_wire_message(item, tail))
+    }
+
+    pub(crate) fn feed_items<F>(
+        &mut self,
+        bytes: &[u8],
+        parse_item: &mut F,
+    ) -> Result<(), MessageParseError>
+    where
+        F: FnMut(&[u8]) -> Result<(), String>,
+    {
         let mut position = 0;
         while position < bytes.len() {
             if self.in_string && !self.escaped {
@@ -688,7 +725,7 @@ impl MessagePageParser {
                 position += special;
             }
             let byte = bytes[position];
-            self.feed_byte(byte, tail)?;
+            self.feed_byte(byte, parse_item)?;
             self.offset = self.offset.saturating_add(1);
             position += 1;
         }
@@ -708,7 +745,7 @@ impl MessagePageParser {
 
     fn push_item_byte(&mut self, byte: u8) {
         if let Some(item) = &mut self.item {
-            if item.len() < MAX_MESSAGE_OBJECT_BYTES {
+            if item.len() < self.max_item_bytes {
                 item.push(byte);
             } else {
                 self.item_overflow = true;
@@ -718,7 +755,7 @@ impl MessagePageParser {
 
     fn append_item_slice(&mut self, bytes: &[u8]) {
         if let Some(item) = &mut self.item {
-            let remaining = MAX_MESSAGE_OBJECT_BYTES.saturating_sub(item.len());
+            let remaining = self.max_item_bytes.saturating_sub(item.len());
             let kept = remaining.min(bytes.len());
             item.extend_from_slice(&bytes[..kept]);
             if kept < bytes.len() {
@@ -756,7 +793,10 @@ impl MessagePageParser {
         }
     }
 
-    fn feed_byte(&mut self, byte: u8, tail: &mut MessageTail) -> Result<(), MessageParseError> {
+    fn feed_byte<F>(&mut self, byte: u8, parse_item: &mut F) -> Result<(), MessageParseError>
+    where
+        F: FnMut(&[u8]) -> Result<(), String>,
+    {
         if self.in_string {
             self.push_item_byte(byte);
             if let Some(active) = &mut self.active_string {
@@ -826,7 +866,7 @@ impl MessagePageParser {
 
         if self.in_items {
             if self.item.is_some() {
-                self.feed_item_byte(byte, tail)?;
+                self.feed_item_byte(byte, parse_item)?;
                 return Ok(());
             }
             if byte == b'{' && self.obj_depth == 1 && self.arr_depth == self.items_arr_depth {
@@ -939,11 +979,10 @@ impl MessagePageParser {
         Ok(())
     }
 
-    fn feed_item_byte(
-        &mut self,
-        byte: u8,
-        tail: &mut MessageTail,
-    ) -> Result<(), MessageParseError> {
+    fn feed_item_byte<F>(&mut self, byte: u8, parse_item: &mut F) -> Result<(), MessageParseError>
+    where
+        F: FnMut(&[u8]) -> Result<(), String>,
+    {
         self.push_item_byte(byte);
         match byte {
             b'{' => {
@@ -955,10 +994,10 @@ impl MessagePageParser {
                     let mut item = self.item.take().expect("item is present while feeding it");
                     if self.item_overflow {
                         self.oversized_items = self.oversized_items.saturating_add(1);
-                        self.items_seen = self.items_seen.saturating_add(1);
                     } else {
-                        self.parse_item(&item, tail)?;
+                        parse_item(&item).map_err(|message| self.error(message))?;
                     }
+                    self.items_seen = self.items_seen.saturating_add(1);
                     self.item_overflow = false;
                     item.clear();
                     self.spare_item = Some(item);
@@ -972,28 +1011,6 @@ impl MessagePageParser {
             }
             _ => {}
         }
-        Ok(())
-    }
-
-    fn parse_item(
-        &mut self,
-        bytes: &[u8],
-        tail: &mut MessageTail,
-    ) -> Result<(), MessageParseError> {
-        let wire: WireMessage<'_> = sonic_rs::from_slice(bytes)
-            .map_err(|error| self.error(format!("invalid message object: {error}")))?;
-        let source = match wire.source.as_ref() {
-            "devin" => MessageSource::Devin,
-            "user" => MessageSource::User,
-            _ => MessageSource::Unknown,
-        };
-        tail.push(
-            wire.event_id.as_ref(),
-            source,
-            wire.message.as_ref(),
-            wire.created_at,
-        );
-        self.items_seen = self.items_seen.saturating_add(1);
         Ok(())
     }
 }

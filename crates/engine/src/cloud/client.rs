@@ -11,6 +11,7 @@ use std::time::Duration;
 
 pub const DEFAULT_API_BASE: &str = "https://api.devin.ai";
 const MESSAGE_PAGE_SIZE: u32 = 200;
+const MAX_SESSION_OBJECT_BYTES: usize = 256 * 1024;
 
 #[derive(Clone)]
 pub struct DevinCloudApi {
@@ -130,13 +131,18 @@ impl DevinCloudApi {
         &self,
         query: &SessionsQuery,
     ) -> Result<Page<DevinSession>, CloudError> {
+        self.request_json("GET", &self.sessions_page_url(query), None)
+            .await
+    }
+
+    fn sessions_page_url(&self, query: &SessionsQuery) -> String {
         let mut url = self.sessions_url();
         let encoded = encode_sessions_query(query);
         if !encoded.is_empty() {
             url.push('?');
             url.push_str(&encoded);
         }
-        self.request_json("GET", &url, None).await
+        url
     }
 
     pub async fn send_message(
@@ -271,17 +277,21 @@ impl DevinCloudApi {
         let mut page_query = query;
         loop {
             page_query.after = after.clone();
-            let page = self.list_sessions(&page_query).await?;
+            let page = self
+                .stream_sessions_page(&page_query, &mut |session| {
+                    highest_updated_at = Some(
+                        highest_updated_at.map_or(session.updated_at, |current: i64| {
+                            current.max(session.updated_at)
+                        }),
+                    );
+                    visit(session);
+                })
+                .await?;
             stats.pages = stats.pages.saturating_add(1);
-            stats.sessions = stats.sessions.saturating_add(page.items.len());
-            for session in page.items {
-                highest_updated_at = Some(
-                    highest_updated_at.map_or(session.updated_at, |current: i64| {
-                        current.max(session.updated_at)
-                    }),
-                );
-                visit(session);
-            }
+            stats.sessions = stats.sessions.saturating_add(page.items_seen);
+            stats.oversized_sessions = stats
+                .oversized_sessions
+                .saturating_add(page.oversized_items);
             if page.has_next_page {
                 after = page.end_cursor;
                 if after.is_none() {
@@ -416,6 +426,47 @@ impl DevinCloudApi {
             .await
     }
 
+    /// Streams one session-directory page directly into the incremental item
+    /// parser. Sessions are projected and passed to `visit` one object at a
+    /// time; neither the raw page nor the page's item vector is materialized.
+    async fn stream_sessions_page<F>(
+        &self,
+        query: &SessionsQuery,
+        visit: &mut F,
+    ) -> Result<MessagePageMetadata, CloudError>
+    where
+        F: FnMut(DevinSession),
+    {
+        use futures_util::StreamExt as _;
+
+        let response = self
+            .request("GET", &self.sessions_page_url(query), None)?
+            .send()
+            .await
+            .map_err(|_| CloudError::Transport("could not reach the Devin API"))?;
+        let status = response.status().as_u16();
+        if status != 200 {
+            let error_preview = response_bytes_bounded(response, 4096)
+                .await
+                .unwrap_or_default();
+            return Err(api_error(status, &error_preview));
+        }
+
+        let mut parser = MessagePageParser::with_item_limit(MAX_SESSION_OBJECT_BYTES);
+        let mut stream = response.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk
+                .map_err(|_| CloudError::Transport("could not read the Devin API response"))?;
+            parser.feed_items(&chunk, &mut |item| {
+                let session: DevinSession = sonic_rs::from_slice(item)
+                    .map_err(|error| format!("invalid session object: {error}"))?;
+                visit(session);
+                Ok(())
+            })?;
+        }
+        Ok(parser.finish()?)
+    }
+
     /// Streams one message page directly into the incremental parser. Only the
     /// current network chunk and JSON object are held in memory; the response
     /// body itself is never materialized.
@@ -509,6 +560,7 @@ impl DevinCloudApi {
 pub struct SessionsSyncStats {
     pub pages: usize,
     pub sessions: usize,
+    pub oversized_sessions: usize,
     pub initial: bool,
 }
 
