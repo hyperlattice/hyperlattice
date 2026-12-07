@@ -1,7 +1,7 @@
 use hl_engine::cloud::{
-    CloudSessionDirectory, CloudWorkerCache, CreateSessionRequest, DevinCloudApi,
-    DevinCloudBackend, DevinSessionStatus, DevinSessionStatusDetail, MessageTail, SessionsQuery,
-    SessionsSyncState, WorkerPollOutcome, WorkerStatusSnapshot,
+    CloudSessionDirectory, CloudWorkerCache, CloudWorkerCacheSet, CreateSessionRequest,
+    DevinCloudApi, DevinCloudBackend, DevinSessionStatus, DevinSessionStatusDetail, MessageTail,
+    SessionsQuery, SessionsSyncState, WorkerPollOutcome, WorkerStatusSnapshot,
 };
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -469,6 +469,131 @@ async fn worker_polling_deduplicates_incremental_pages_and_skips_unchanged_statu
             session_path,
             cursor_path
         ]
+    );
+}
+
+#[tokio::test]
+async fn fleet_sync_uses_directory_snapshots_without_per_worker_status_requests() {
+    let sessions_path = "/v3/organizations/org-test/sessions?first=200";
+    let first_page = format!(
+        r#"{{"items":[{},{}],"has_next_page":false,"end_cursor":null}}"#,
+        listed_session_json("devin-one", 100),
+        listed_session_json("devin-two", 100)
+    );
+    let changed_page = format!(
+        r#"{{"items":[{}],"has_next_page":false,"end_cursor":null}}"#,
+        listed_session_json("devin-one", 101)
+    );
+    let one_messages = format!(
+        r#"{{"items":[{}],"has_next_page":false,"end_cursor":null,"total":null}}"#,
+        message("one-e1", 1)
+    );
+    let two_messages = format!(
+        r#"{{"items":[{}],"has_next_page":false,"end_cursor":null,"total":null}}"#,
+        message("two-e1", 1)
+    );
+    let one_updated_messages = format!(
+        r#"{{"items":[{},{}],"has_next_page":false,"end_cursor":null,"total":null}}"#,
+        message("one-e1", 1),
+        message("one-e2", 2)
+    );
+    let one_message_path = "/v3/organizations/org-test/sessions/devin-one/messages?first=200";
+    let two_message_path = "/v3/organizations/org-test/sessions/devin-two/messages?first=200";
+    let (base, requests, server) = start_server(vec![
+        Route {
+            method: "GET",
+            path: sessions_path.into(),
+            status: 200,
+            body: first_page,
+        },
+        Route {
+            method: "GET",
+            path: one_message_path.into(),
+            status: 200,
+            body: one_messages,
+        },
+        Route {
+            method: "GET",
+            path: two_message_path.into(),
+            status: 200,
+            body: two_messages,
+        },
+        Route {
+            method: "GET",
+            path: "*".into(),
+            status: 200,
+            body: changed_page,
+        },
+        Route {
+            method: "GET",
+            path: one_message_path.into(),
+            status: 200,
+            body: one_updated_messages,
+        },
+    ])
+    .await;
+    let client = DevinCloudApi::with_base_url(base, "org-test", "test-token").unwrap();
+    let backend = DevinCloudBackend::new(Some(client), Default::default());
+    let mut state = SessionsSyncState::default();
+    let mut directory = CloudSessionDirectory::default();
+    let mut caches = CloudWorkerCacheSet::default();
+
+    let first = backend
+        .sync_fleet(
+            &SessionsQuery::default(),
+            &mut state,
+            &mut directory,
+            &mut caches,
+            1,
+        )
+        .await
+        .unwrap();
+    assert_eq!(first.directory.sessions, 2);
+    assert_eq!(first.transcripts.len(), 2);
+    assert_eq!(caches.len(), 2);
+
+    let second = backend
+        .sync_fleet(
+            &SessionsQuery::default(),
+            &mut state,
+            &mut directory,
+            &mut caches,
+            1,
+        )
+        .await
+        .unwrap();
+    assert_eq!(second.directory.sessions, 1);
+    assert_eq!(second.transcripts.len(), 1);
+    assert_eq!(second.transcripts[0].0, "devin-one");
+    let cache = caches.get("devin-one").unwrap();
+    let ids: Vec<_> = cache
+        .tail()
+        .messages()
+        .map(|message| message.event_id.as_str())
+        .collect();
+    assert_eq!(ids, ["one-e1", "one-e2"]);
+    assert_eq!(cache.tail().stats().duplicate_messages, 1);
+
+    let failures = server.await.unwrap();
+    assert!(failures.is_empty(), "{failures:?}");
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 5);
+    assert!(requests.iter().all(|request| request.path
+        != "/v3/organizations/org-test/sessions/devin-one"
+        && request.path != "/v3/organizations/org-test/sessions/devin-two"));
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| request.path == one_message_path)
+            .count(),
+        2
+    );
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| request.path == two_message_path)
+            .count(),
+        1
     );
 }
 

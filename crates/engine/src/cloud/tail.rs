@@ -1,7 +1,7 @@
 use super::types::{DevinSession, DevinSessionStatus, DevinSessionStatusDetail, MessageSource};
 use serde::Deserialize;
 use std::borrow::Cow;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 
 const DEFAULT_MAX_MESSAGES: usize = 128;
@@ -252,6 +252,86 @@ impl CloudWorkerCache {
 
     pub fn set_message_cursor(&mut self, cursor: Option<String>) {
         self.message_cursor = cursor;
+    }
+}
+
+/// A fleet of per-worker transcript caches keyed by unique session id.
+///
+/// The vec-backed representation lets bounded-concurrency synchronization borrow
+/// disjoint worker caches mutably without unsafe code or locking. Lookup is linear,
+/// but fleet synchronization already scans the active worker set and cloud fleets
+/// are expected to be far smaller than the organization-wide session directory.
+#[derive(Clone, Debug, Default)]
+pub struct CloudWorkerCacheSet {
+    workers: Vec<(String, CloudWorkerCache)>,
+}
+
+impl CloudWorkerCacheSet {
+    pub fn len(&self) -> usize {
+        self.workers.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.workers.is_empty()
+    }
+
+    pub fn get(&self, session_id: &str) -> Option<&CloudWorkerCache> {
+        self.workers
+            .iter()
+            .find(|(id, _)| id == session_id)
+            .map(|(_, cache)| cache)
+    }
+
+    pub fn get_mut(&mut self, session_id: &str) -> Option<&mut CloudWorkerCache> {
+        self.workers
+            .iter_mut()
+            .find(|(id, _)| id == session_id)
+            .map(|(_, cache)| cache)
+    }
+
+    pub fn ensure(&mut self, session_id: &str) -> &mut CloudWorkerCache {
+        if let Some(index) = self.position(session_id) {
+            return &mut self.workers[index].1;
+        }
+        self.workers
+            .push((session_id.to_owned(), CloudWorkerCache::default()));
+        &mut self.workers.last_mut().expect("worker was just inserted").1
+    }
+
+    pub fn remove(&mut self, session_id: &str) -> Option<CloudWorkerCache> {
+        self.position(session_id)
+            .map(|index| self.workers.swap_remove(index).1)
+    }
+
+    pub fn workers(&self) -> &[(String, CloudWorkerCache)] {
+        &self.workers
+    }
+
+    fn position(&self, session_id: &str) -> Option<usize> {
+        self.workers.iter().position(|(id, _)| id == session_id)
+    }
+
+    pub(crate) fn targets_for_changed(
+        &mut self,
+        changed: Vec<(String, WorkerStatusSnapshot)>,
+    ) -> Vec<(String, WorkerStatusSnapshot, &mut CloudWorkerCache)> {
+        let mut changed: HashMap<String, WorkerStatusSnapshot> = changed.into_iter().collect();
+        let missing: Vec<String> = changed
+            .keys()
+            .filter(|session_id| self.position(session_id).is_none())
+            .cloned()
+            .collect();
+        for session_id in missing {
+            self.workers.push((session_id, CloudWorkerCache::default()));
+        }
+        self.workers
+            .iter_mut()
+            .filter_map(|(session_id, cache)| {
+                changed
+                    .remove(session_id)
+                    .map(|snapshot| (session_id.clone(), snapshot, cache))
+            })
+            .collect()
     }
 }
 

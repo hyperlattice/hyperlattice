@@ -3,7 +3,7 @@ use super::cli::{
 };
 use super::client::{CloudError, DevinCloudApi, SessionsSyncStats, WorkerPollOutcome};
 use super::directory::CloudSessionDirectory;
-use super::tail::CloudWorkerCache;
+use super::tail::{CloudWorkerCache, CloudWorkerCacheSet, WorkerStatusSnapshot};
 use super::types::{CreateSessionRequest, DevinSession, SessionsQuery, SessionsSyncState};
 use std::ffi::OsStr;
 
@@ -139,6 +139,65 @@ impl DevinCloudBackend {
             .await
     }
 
+    /// Synchronizes a fleet using one incremental directory scan plus transcript
+    /// syncs only for workers whose compact status fingerprint changed. This
+    /// avoids the naive pattern of one status request per worker on every tick.
+    /// Transcript requests are bounded by `max_in_flight`.
+    pub async fn sync_fleet(
+        &self,
+        query: &SessionsQuery,
+        state: &mut SessionsSyncState,
+        directory: &mut CloudSessionDirectory,
+        caches: &mut CloudWorkerCacheSet,
+        max_in_flight: usize,
+    ) -> Result<CloudFleetSyncOutcome, CloudError> {
+        self.sync_fleet_matching(query, state, directory, caches, max_in_flight, |_| true)
+            .await
+    }
+
+    /// `sync_fleet` with client-side worker selection. Use broad immutable
+    /// server-side filters in `query` and mutable worker selection here.
+    pub async fn sync_fleet_matching<F>(
+        &self,
+        query: &SessionsQuery,
+        state: &mut SessionsSyncState,
+        directory: &mut CloudSessionDirectory,
+        caches: &mut CloudWorkerCacheSet,
+        max_in_flight: usize,
+        mut include: F,
+    ) -> Result<CloudFleetSyncOutcome, CloudError>
+    where
+        F: FnMut(&DevinSession) -> bool,
+    {
+        let api = self.api.as_ref().ok_or(CloudError::InvalidConfiguration(
+            "Devin API is not configured",
+        ))?;
+        let mut changed = Vec::new();
+        let directory_stats = api
+            .scan_changed_sessions(query, state, |session| {
+                if include(&session) {
+                    if directory.observe(&session) {
+                        changed.push((
+                            session.session_id.clone(),
+                            WorkerStatusSnapshot::from(&session),
+                        ));
+                    }
+                } else {
+                    directory.remove(&session.session_id);
+                    caches.remove(&session.session_id);
+                }
+            })
+            .await?;
+
+        let transcripts = api
+            .sync_workers_tail_snapshots(caches.targets_for_changed(changed), max_in_flight)
+            .await;
+        Ok(CloudFleetSyncOutcome {
+            directory: directory_stats,
+            transcripts,
+        })
+    }
+
     /// Polls several cloud workers with bounded concurrency using the same
     /// incremental cache discipline as single-worker polling.
     pub async fn poll_workers_tail<'a, I, S>(
@@ -175,6 +234,12 @@ impl DevinCloudBackend {
     {
         self.cli.ssh_command(session_id_or_url, extra_args)
     }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CloudFleetSyncOutcome {
+    pub directory: SessionsSyncStats,
+    pub transcripts: Vec<(String, Result<WorkerPollOutcome, CloudError>)>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
