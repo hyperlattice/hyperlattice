@@ -166,6 +166,26 @@ fn project_scoped_context_is_isolated_from_run_context() {
 }
 
 #[test]
+fn human_readable_get_replaces_terminal_controls() {
+    let dir = tempfile::tempdir().unwrap();
+    assert_ok(&context(
+        dir.path(),
+        "worker-a",
+        &[
+            "set",
+            "control",
+            "before\u{1b}[2Jafter",
+            "--run",
+            RUN,
+        ],
+    ));
+    let output = context(dir.path(), "reader", &["get", "control", "--run", RUN]);
+    assert_ok(&output);
+    assert!(!output.stdout.contains(&0x1b));
+    assert_eq!(output.stdout, "before�[2Jafter\n".as_bytes());
+}
+
+#[test]
 fn context_rejects_missing_run_and_invalid_keys() {
     let dir = tempfile::tempdir().unwrap();
     let output = context(dir.path(), "worker", &["get", "missing"]);

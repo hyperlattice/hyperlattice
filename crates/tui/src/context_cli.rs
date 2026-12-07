@@ -5,6 +5,7 @@ use hl_core::{
     ContextScope, HandoffRecord, OrchestrationRunId, ProjectId, VerificationStatus, WorkerLabel,
 };
 use hl_engine::context::{ContextStore, update_json};
+use std::borrow::Cow;
 use std::io::Write;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -175,6 +176,27 @@ fn context_worker() -> WorkerLabel {
     WorkerLabel::new(worker)
 }
 
+fn terminal_safe(value: &str) -> Cow<'_, str> {
+    fn safe(character: char) -> bool {
+        character == '\n' || character == '\t' || !character.is_control()
+    }
+    if value.chars().all(safe) {
+        return Cow::Borrowed(value);
+    }
+    Cow::Owned(
+        value
+            .chars()
+            .map(|character| {
+                if safe(character) {
+                    character
+                } else {
+                    '\u{fffd}'
+                }
+            })
+            .collect(),
+    )
+}
+
 fn print_json_line(value: &impl serde::Serialize) -> Result<()> {
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
@@ -233,17 +255,17 @@ pub fn run(data_dir: PathBuf, command: ContextCommand) -> Result<()> {
             if json {
                 print_json_line(&brief)?;
             } else {
-                println!("{}", brief.goal);
+                println!("{}", terminal_safe(&brief.goal));
                 if !brief.constraints.is_empty() {
                     println!("Constraints:");
                     for constraint in brief.constraints {
-                        println!("- {constraint}");
+                        println!("- {}", terminal_safe(&constraint));
                     }
                 }
                 if !brief.verification_commands.is_empty() {
                     println!("Verification:");
                     for command in brief.verification_commands {
-                        println!("- {command}");
+                        println!("- {}", terminal_safe(&command));
                     }
                 }
             }
@@ -274,7 +296,7 @@ pub fn run(data_dir: PathBuf, command: ContextCommand) -> Result<()> {
             if json {
                 print_json_line(&entry)?;
             } else {
-                println!("{}", entry.value);
+                println!("{}", terminal_safe(&entry.value));
             }
         }
         ContextCommand::List { scope, json } => {
@@ -333,7 +355,7 @@ pub fn run(data_dir: PathBuf, command: ContextCommand) -> Result<()> {
             if json {
                 print_json_line(&handoff)?;
             } else {
-                println!("Recorded handoff for {}", handoff.worker);
+                println!("Recorded handoff for {}", terminal_safe(&handoff.worker.to_string()));
             }
         }
         ContextCommand::Watch {
@@ -368,6 +390,7 @@ pub fn run(data_dir: PathBuf, command: ContextCommand) -> Result<()> {
                                 .worker
                                 .as_ref()
                                 .map(ToString::to_string)
+                                .map(|worker| terminal_safe(&worker).into_owned())
                                 .unwrap_or_else(|| "-".into())
                         );
                     }
