@@ -1768,21 +1768,11 @@ fn normalized_glob_pattern(glob: &str) -> std::borrow::Cow<'_, str> {
 fn longest_required_glob_literal(glob: &str) -> Option<&str> {
     let mut runs = Vec::new();
     let mut run_start = None;
-    let mut in_class = false;
     let mut brace_depth = 0usize;
     let mut escaped = false;
     for (index, character) in glob.char_indices() {
         if escaped {
             escaped = false;
-            if let Some(start) = run_start.take() {
-                runs.push((start, index));
-            }
-            continue;
-        }
-        if in_class {
-            if character == ']' {
-                in_class = false;
-            }
             if let Some(start) = run_start.take() {
                 runs.push((start, index));
             }
@@ -1812,10 +1802,10 @@ fn longest_required_glob_literal(glob: &str) -> Option<&str> {
                 }
             }
             '[' => {
-                in_class = true;
                 if let Some(start) = run_start.take() {
                     runs.push((start, index));
                 }
+                break;
             }
             '{' => {
                 brace_depth = 1;
@@ -2950,6 +2940,10 @@ mod tests {
             Some("src")
         );
         assert_eq!(longest_required_glob_literal("**"), None);
+        assert_eq!(
+            longest_required_glob_literal("src/[[:digit:]abcdef]*.rs"),
+            Some("src")
+        );
     }
 
     #[test]
@@ -3610,6 +3604,21 @@ mod tests {
                 .ownership_overlaps(scope(), &[String::new()], None)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn ownership_edit_overlaps_do_not_require_character_class_text() {
+        let (_dir, mut store) = store();
+        store
+            .set_ownership(
+                scope(),
+                &ownership_record("worker-a", &["src/[[:digit:]abcdef]*.rs"]),
+            )
+            .unwrap();
+        let overlaps = store
+            .ownership_edit_overlaps(scope(), &[PathBuf::from("src/1.rs")], None)
+            .unwrap();
+        assert_eq!(overlaps.len(), 1);
     }
 
     #[test]
