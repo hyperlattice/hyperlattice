@@ -4,6 +4,7 @@ use crate::agent::{
 };
 use crate::capabilities::Capabilities;
 use crate::ids::{AccountId, ProjectId, RequestId, SessionId};
+use crate::orchestration::ContextUpdate;
 use crate::session::{Project, SessionConfig, SessionMeta, SessionStatus};
 use crate::usage::{TokenSpend, UsageState};
 use serde::{Deserialize, Serialize};
@@ -313,6 +314,7 @@ pub enum EngineEvent {
         spend: TokenSpend,
     },
     TokenSpendComplete,
+    ContextUpdated(ContextUpdate),
     Notice(Notice),
 }
 
