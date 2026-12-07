@@ -2305,3 +2305,74 @@ async fn osc_program_status_drives_structured_pane_activity() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
+
+#[tokio::test]
+async fn batched_pane_activity_reports_structured_status_for_a_session() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("batched-status".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let Response::CreatedPane(split) = client
+        .request(Request::CreatePane {
+            session: Some(session.clone()),
+            window: None,
+            anchor: None,
+            direction: Some(hl_mux::model::SplitDirection::Right),
+            ratio: 50,
+            new_window: false,
+            focus: true,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let first = created.pane_ids[0].clone();
+    client
+        .input(
+            &first,
+            b"printf '\\033]7501;state=blocked:kind=permission:msg=QXBwbHk/\\033\\\\'\n",
+        )
+        .await
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let Response::PaneActivities(activities) = client
+            .request(Request::ListPaneActivities {
+                session: Some(session.clone()),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        if activities.len() == 2
+            && activities.iter().any(|pane| {
+                pane.id == first
+                    && pane.activity == hl_mux::model::PaneActivity::WaitingForApproval
+                    && pane.program_records.iter().any(|record| {
+                        record.kind == Some(hl_mux::model::ProgramBlockedKind::Permission)
+                    })
+            })
+        {
+            assert!(activities.iter().any(|pane| pane.id == split.pane_ids[0]));
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "batched activities did not include blocked pane: {activities:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}

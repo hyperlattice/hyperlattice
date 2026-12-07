@@ -1,6 +1,6 @@
 use crate::model::{
-    CaptureFormat, CommandSpec, Event, LayoutPreset, PaneId, PaneInfo, SessionId, SessionInfo,
-    SessionInspection, SplitDirection, WindowId, WindowInfo, WindowLayoutPreset,
+    CaptureFormat, CommandSpec, Event, LayoutPreset, PaneActivityInfo, PaneId, PaneInfo, SessionId,
+    SessionInfo, SessionInspection, SplitDirection, WindowId, WindowInfo, WindowLayoutPreset,
 };
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
@@ -115,6 +115,9 @@ pub enum Request {
     },
     InspectPane {
         target: String,
+        session: Option<String>,
+    },
+    ListPaneActivities {
         session: Option<String>,
     },
     PaneCwd {
@@ -365,6 +368,7 @@ pub enum Response {
     Windows(Vec<WindowInfo>),
     Panes(Vec<PaneInfo>),
     Pane(PaneInfo),
+    PaneActivities(Vec<PaneActivityInfo>),
     PaneCwd(PaneCwdResult),
     Capture(CaptureResult),
     Clipboard(ClipboardContents),

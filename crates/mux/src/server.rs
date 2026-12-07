@@ -1,7 +1,7 @@
 use crate::model::{
-    CaptureFormat, DEFAULT_COLS, DEFAULT_ROWS, Event, Layout, PaneId, PaneInfo, PaneStatus, Rect,
-    SessionId, SessionInfo, SessionInspection, SplitAxis, SplitDirection, WindowId, WindowInfo,
-    WindowLayoutPreset, even_layout, layout_rects,
+    CaptureFormat, DEFAULT_COLS, DEFAULT_ROWS, Event, Layout, PaneActivityInfo, PaneId, PaneInfo,
+    PaneStatus, Rect, SessionId, SessionInfo, SessionInspection, SplitAxis, SplitDirection,
+    WindowId, WindowInfo, WindowLayoutPreset, even_layout, layout_rects,
 };
 use crate::render::{
     Snapshot, SnapshotPane, capture_html, capture_text, capture_vt, encode_snapshot, pane_rows,
@@ -1048,6 +1048,20 @@ impl PaneHandle {
         }
     }
 
+    fn activity_info(&self, window: Option<WindowId>) -> PaneActivityInfo {
+        let core = self.core.lock().unwrap();
+        PaneActivityInfo {
+            id: self.id.clone(),
+            session: self.session_id(),
+            window,
+            status: core.status.clone(),
+            activity: pane_activity(&core, self.idle_timeout),
+            program_records: program_records_with_inherited_apps(
+                &core.parser.callbacks().program_records,
+            ),
+        }
+    }
+
     fn write_input(&self, bytes: bytes::Bytes) -> Result<()> {
         if self.input_locked.load(Ordering::Relaxed) {
             bail!("pane {} input is locked", self.id);
@@ -1774,6 +1788,9 @@ async fn handle_request(
         Request::ListPanes { session } => list_panes(&state, session).map(Response::Panes),
         Request::InspectPane { target, session } => {
             inspect_pane(&state, &target, session).map(Response::Pane)
+        }
+        Request::ListPaneActivities { session } => {
+            list_pane_activities(&state, session).map(Response::PaneActivities)
         }
         Request::PaneCwd { pane, session } => {
             pane_cwd(&state, pane, session).map(Response::PaneCwd)
@@ -2902,7 +2919,10 @@ fn list_windows(
         .collect())
 }
 
-fn list_panes(state: &Arc<ServerState>, session_target: Option<String>) -> Result<Vec<PaneInfo>> {
+fn list_pane_handles(
+    state: &Arc<ServerState>,
+    session_target: Option<String>,
+) -> Result<Vec<(Arc<PaneHandle>, Option<WindowId>)>> {
     let needs_session = session_target.is_some() || state.inner.read().unwrap().sessions.len() == 1;
     let session_id = if needs_session {
         Some(resolve_session(state, session_target.as_deref())?)
@@ -2928,10 +2948,27 @@ fn list_panes(state: &Arc<ServerState>, session_target: Option<String>) -> Resul
                     .find(|window| window.layout.contains(&pane.id))
             })
             .map(|window| window.id.clone());
-        out.push(pane.info(window));
+        out.push((Arc::clone(pane), window));
     }
-    out.sort_by(|a, b| a.id.as_str().cmp(b.id.as_str()));
+    out.sort_by(|left, right| left.0.id.as_str().cmp(right.0.id.as_str()));
     Ok(out)
+}
+
+fn list_panes(state: &Arc<ServerState>, session_target: Option<String>) -> Result<Vec<PaneInfo>> {
+    Ok(list_pane_handles(state, session_target)?
+        .into_iter()
+        .map(|(pane, window)| pane.info(window))
+        .collect())
+}
+
+fn list_pane_activities(
+    state: &Arc<ServerState>,
+    session_target: Option<String>,
+) -> Result<Vec<PaneActivityInfo>> {
+    Ok(list_pane_handles(state, session_target)?
+        .into_iter()
+        .map(|(pane, window)| pane.activity_info(window))
+        .collect())
 }
 
 fn inspect_pane(

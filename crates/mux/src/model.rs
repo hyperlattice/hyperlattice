@@ -575,6 +575,18 @@ pub struct PaneInfo {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PaneActivityInfo {
+    pub id: PaneId,
+    pub session: SessionId,
+    pub window: Option<WindowId>,
+    pub status: PaneStatus,
+    #[serde(default)]
+    pub activity: PaneActivity,
+    #[serde(default)]
+    pub program_records: Vec<ProgramStatusRecord>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SessionInspection {
     pub session: SessionInfo,
     pub active_window: Option<WindowId>,
