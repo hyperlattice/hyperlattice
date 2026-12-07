@@ -77,6 +77,13 @@ impl ContextStore {
                 updated_at INTEGER NOT NULL,
                 PRIMARY KEY (scope, key)
             ) STRICT, WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS entry_value_chunks (
+                scope TEXT NOT NULL,
+                key TEXT NOT NULL,
+                chunk_index INTEGER NOT NULL,
+                value_chunk TEXT NOT NULL,
+                PRIMARY KEY (scope, key, chunk_index)
+            ) STRICT, WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS handoffs (
                 scope TEXT NOT NULL,
                 worker TEXT NOT NULL,
@@ -324,6 +331,7 @@ impl ContextStore {
                 params![scope_key, key, value, author, now, inline_preview(value)],
                 |row| row.get::<_, i64>(0),
             )? as u64;
+        replace_entry_value_chunks(&transaction, &scope_key, key, value)?;
         insert_event(
             &transaction,
             &scope_key,
@@ -379,6 +387,7 @@ impl ContextStore {
                     now,
                     inline_preview(&value)
                 ])?;
+                replace_entry_value_chunks(&transaction, &scope_key, &key, &value)?;
                 event.execute(params![scope_key, key, author, now])?;
                 count += 1;
             }

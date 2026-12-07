@@ -1375,6 +1375,56 @@ pub(super) fn literal_prefixes_overlap(first: &str, second: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
+pub(super) const ENTRY_VALUE_CHUNK_LEN: usize = 64 * 1024;
+
+pub(super) fn entry_value_chunk_end(value: &str, start: usize) -> usize {
+    let mut end = (start + ENTRY_VALUE_CHUNK_LEN).min(value.len());
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    if end < value.len() && end > start && value.as_bytes()[end - 1] == b'\r' {
+        end -= 1;
+    }
+    end
+}
+
+pub(super) fn insert_entry_value_chunks(
+    connection: &Connection,
+    scope: &str,
+    key: &str,
+    value: &str,
+) -> Result<()> {
+    if value.len() <= ENTRY_VALUE_CHUNK_LEN {
+        return Ok(());
+    }
+    let mut statement = connection.prepare_cached(
+        "INSERT INTO entry_value_chunks(scope, key, chunk_index, value_chunk)
+         VALUES (?1, ?2, ?3, ?4)",
+    )?;
+    let mut start = 0usize;
+    let mut index = 0i64;
+    while start < value.len() {
+        let end = entry_value_chunk_end(value, start);
+        statement.execute(params![scope, key, index, &value[start..end]])?;
+        start = end;
+        index += 1;
+    }
+    Ok(())
+}
+
+pub(super) fn replace_entry_value_chunks(
+    connection: &Connection,
+    scope: &str,
+    key: &str,
+    value: &str,
+) -> Result<()> {
+    connection.execute(
+        "DELETE FROM entry_value_chunks WHERE scope = ?1 AND key = ?2",
+        params![scope, key],
+    )?;
+    insert_entry_value_chunks(connection, scope, key, value)
+}
+
 pub(super) fn insert_ownership_index_rows(
     connection: &Connection,
     scope: &str,
@@ -1898,6 +1948,128 @@ mod tests {
                 ("b".to_owned(), 1, "beta".to_owned())
             ]
         );
+    }
+
+    #[test]
+    fn streamed_entry_chunks_reconstruct_large_values() {
+        let (_dir, mut store) = store();
+        let value = format!("{}\r\n{}", "x".repeat(70_000), "y".repeat(70_000));
+        store.set_entry(scope(), "large", &value, None).unwrap();
+        let (metadata_calls, chunks, rebuilt) = store
+            .stream_entry_chunks(
+                scope(),
+                "large",
+                (0usize, 0usize, String::new()),
+                |(metadata_calls, chunks, rebuilt), _metadata| {
+                    (metadata_calls + 1, chunks, rebuilt)
+                },
+                |(metadata_calls, mut chunks, mut rebuilt), chunk| {
+                    chunks += 1;
+                    rebuilt.push_str(chunk);
+                    (metadata_calls, chunks, rebuilt)
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(metadata_calls, 1);
+        assert!(chunks > 1);
+        assert_eq!(rebuilt, value);
+        assert!(
+            store
+                .stream_entry_chunks(
+                    scope(),
+                    "missing",
+                    0usize,
+                    |chunks, _metadata| chunks + 1,
+                    |chunks, _chunk| chunks + 1,
+                )
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn entry_chunks_preserve_empty_unicode_and_crlf_boundaries() {
+        let (_dir, mut store) = store();
+        store.set_entry(scope(), "empty", "", None).unwrap();
+        let empty_chunks = store
+            .stream_entry_chunks(
+                scope(),
+                "empty",
+                0usize,
+                |chunks, _metadata| chunks,
+                |chunks, _chunk| chunks + 1,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(empty_chunks, 0);
+
+        let value = format!("{}\r\n{}", "x".repeat(65_535), "é".repeat(40_000));
+        store.set_entry(scope(), "boundary", &value, None).unwrap();
+        let mut statement = store
+            .connection
+            .prepare(
+                "SELECT value_chunk FROM entry_value_chunks
+                 WHERE scope = ?1 AND key = 'boundary' ORDER BY chunk_index",
+            )
+            .unwrap();
+        let chunks = statement
+            .query_map(params![scope().storage_key()], |row| {
+                row.get::<_, String>(0)
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert!(chunks.len() > 2);
+        assert!(!chunks[0].ends_with('\r'));
+        assert!(chunks[1].starts_with("\r\n"));
+        assert_eq!(chunks.concat(), value);
+    }
+
+    #[test]
+    fn entry_chunks_are_backfilled_when_migrating() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = dir.path().join("context.sqlite3");
+        {
+            let connection = Connection::open(&database).unwrap();
+            connection
+                .execute_batch(
+                    "CREATE TABLE entries (
+                        scope TEXT NOT NULL,
+                        key TEXT NOT NULL,
+                        value TEXT NOT NULL,
+                        value_preview TEXT NOT NULL DEFAULT '',
+                        author_worker TEXT,
+                        version INTEGER NOT NULL,
+                        updated_at INTEGER NOT NULL,
+                        PRIMARY KEY (scope, key)
+                    ) STRICT, WITHOUT ROWID;
+                    PRAGMA user_version = 13;",
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO entries(scope, key, value, value_preview, author_worker, version, updated_at)
+                     VALUES (?1, 'legacy', ?2, '', NULL, 1, 0)",
+                    params![scope().storage_key(), "x".repeat(70_000)],
+                )
+                .unwrap();
+        }
+        let store = ContextStore::open_database(&database).unwrap();
+        let rebuilt = store
+            .stream_entry_chunks(
+                scope(),
+                "legacy",
+                String::new(),
+                |rebuilt, _metadata| rebuilt,
+                |mut rebuilt, chunk| {
+                    rebuilt.push_str(chunk);
+                    rebuilt
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(rebuilt, "x".repeat(70_000));
     }
 
     #[test]

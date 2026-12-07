@@ -84,6 +84,76 @@ impl ContextStore {
     }
 
 
+    pub fn stream_entry_chunks<T>(
+        &self,
+        scope: ContextScope,
+        key: &str,
+        init: T,
+        mut fold_metadata: impl FnMut(T, &ContextEntryMetadata) -> T,
+        mut fold_chunk: impl FnMut(T, &str) -> T,
+    ) -> Result<Option<T>> {
+        validate_key(key)?;
+        let scope_key = scope.storage_key();
+        let _read_snapshot = ReadSnapshot::begin(&self.connection)?;
+        let metadata = self
+            .connection
+            .prepare_cached(
+                "SELECT author_worker, version, updated_at
+                 FROM entries INDEXED BY entries_scope_preview
+                 WHERE scope = ?1 AND key = ?2",
+            )?
+            .query_row(params![scope_key, key], |row| {
+                let author_worker = row
+                    .get::<_, Option<String>>(0)?
+                    .map(|worker| {
+                        worker.parse().map_err(|error: uuid::Error| {
+                            rusqlite::types::FromSqlError::Other(error.into())
+                        })
+                    })
+                    .transpose()?;
+                Ok(ContextEntryMetadata {
+                    author_worker,
+                    version: row.get::<_, i64>(1)? as u64,
+                    updated_at: time(row.get::<_, i64>(2)?),
+                })
+            })
+            .optional()?;
+        let Some(metadata) = metadata else {
+            return Ok(None);
+        };
+        let mut acc = fold_metadata(init, &metadata);
+        let mut statement = self.connection.prepare_cached(
+            "SELECT value_chunk
+             FROM entry_value_chunks
+             WHERE scope = ?1 AND key = ?2
+             ORDER BY chunk_index",
+        )?;
+        let mut saw_chunk = false;
+        {
+            let mut rows = statement.query(params![scope_key, key])?;
+            while let Some(row) = rows.next()? {
+                saw_chunk = true;
+                let chunk = row.get_ref(0)?.as_str()?;
+                acc = fold_chunk(acc, chunk);
+            }
+        }
+        if !saw_chunk {
+            let value = self
+                .connection
+                .prepare_cached(
+                    "SELECT value FROM entries
+                     WHERE scope = ?1 AND key = ?2",
+                )?
+                .query_row(params![scope_key, key], |row| row.get::<_, String>(0))
+                .optional()?;
+            if let Some(value) = value.filter(|value| !value.is_empty()) {
+                acc = fold_chunk(acc, &value);
+            }
+        }
+        Ok(Some(acc))
+    }
+
+
     pub fn entries(&self, scope: ContextScope) -> Result<Vec<ContextEntry>> {
         self.fold_entries(scope, Vec::new(), |mut entries, entry| {
             entries.push(entry);

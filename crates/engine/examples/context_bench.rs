@@ -49,6 +49,7 @@ fn main() {
         "sqlite-write-batch" => sqlite_write_batch(&root, entries, value_len),
         "sqlite-lookup" => sqlite_lookup(&root, entries, lookups),
         "borrowed-entry-lookup" => borrowed_entry_lookup(&root, entries, lookups),
+        "chunked-entry-lookup" => chunked_entry_lookup(&root, entries, lookups),
         "naive-lookup" => naive_lookup(&root, entries, lookups),
         "sqlite-scan" => sqlite_scan(&root),
         "naive-scan" => naive_scan(&root),
@@ -97,7 +98,7 @@ fn main() {
         "naive-list" => naive_list(&root),
         _ => {
             eprintln!(
-                "usage: context_bench seed|seed-handoffs|seed-ownership|seed-brief|seed-edit-overlaps|seed-selective-overlaps|sqlite-write|sqlite-write-batch|sqlite-lookup|borrowed-entry-lookup|naive-lookup|sqlite-preamble|naive-preamble|sqlite-handoff-preamble|full-handoff-preamble|preview-handoff-list|sqlite-brief-preamble|full-brief-preamble|merge-brief-full|merge-brief-compact|sqlite-ownership-preamble|collect-ownership-preamble|indexed-edit-overlaps|indexed-selective-edit-overlaps|batch-edit-overlaps|json-selective-edit-overlaps|collect-edit-overlaps|collect-large-edit-overlaps|stream-large-edit-overlaps|unrooted-absolute-edit-overlaps|rooted-absolute-edit-overlaps|indexed-ownership-overlaps|collect-ownership-overlaps|collect-large-ownership-overlaps|stream-large-ownership-overlaps|collect-claim-overlaps|stream-claim-overlaps|collect-handoff-overlaps|stream-handoff-overlaps|stream-ownership-scan|stream-ownership-parts|collect-ownership-scan|stream-handoff-scan|collect-handoff-scan|preview-entry-list|collect-entry-list|borrowed-entry-list|sqlite-scan|naive-scan|sqlite-list|naive-list [dir]"
+                "usage: context_bench seed|seed-handoffs|seed-ownership|seed-brief|seed-edit-overlaps|seed-selective-overlaps|sqlite-write|sqlite-write-batch|sqlite-lookup|borrowed-entry-lookup|chunked-entry-lookup|naive-lookup|sqlite-preamble|naive-preamble|sqlite-handoff-preamble|full-handoff-preamble|preview-handoff-list|sqlite-brief-preamble|full-brief-preamble|merge-brief-full|merge-brief-compact|sqlite-ownership-preamble|collect-ownership-preamble|indexed-edit-overlaps|indexed-selective-edit-overlaps|batch-edit-overlaps|json-selective-edit-overlaps|collect-edit-overlaps|collect-large-edit-overlaps|stream-large-edit-overlaps|unrooted-absolute-edit-overlaps|rooted-absolute-edit-overlaps|indexed-ownership-overlaps|collect-ownership-overlaps|collect-large-ownership-overlaps|stream-large-ownership-overlaps|collect-claim-overlaps|stream-claim-overlaps|collect-handoff-overlaps|stream-handoff-overlaps|stream-ownership-scan|stream-ownership-parts|collect-ownership-scan|stream-handoff-scan|collect-handoff-scan|preview-entry-list|collect-entry-list|borrowed-entry-list|sqlite-scan|naive-scan|sqlite-list|naive-list [dir]"
             );
             std::process::exit(2);
         }
@@ -818,6 +819,30 @@ fn borrowed_entry_lookup(root: &Path, entries: usize, lookups: usize) -> Result<
     let elapsed = started.elapsed();
     Ok(format!(
         "borrowed_entry_lookup lookups={lookups} bytes={bytes} total_ms={:.3} per_lookup_us={:.3}",
+        elapsed.as_secs_f64() * 1000.0,
+        elapsed.as_secs_f64() * 1_000_000.0 / lookups as f64
+    ))
+}
+
+fn chunked_entry_lookup(root: &Path, entries: usize, lookups: usize) -> Result<String, String> {
+    let store = ContextStore::open(&root.join("sqlite")).map_err(|error| error.to_string())?;
+    let started = Instant::now();
+    let mut bytes = 0usize;
+    for key in lookup_keys(entries, lookups) {
+        bytes += store
+            .stream_entry_chunks(
+                scope(),
+                &key,
+                0usize,
+                |bytes, _metadata| bytes,
+                |bytes, chunk| bytes + chunk.len(),
+            )
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| format!("missing {key}"))?;
+    }
+    let elapsed = started.elapsed();
+    Ok(format!(
+        "chunked_entry_lookup lookups={lookups} bytes={bytes} total_ms={:.3} per_lookup_us={:.3}",
         elapsed.as_secs_f64() * 1000.0,
         elapsed.as_secs_f64() * 1_000_000.0 / lookups as f64
     ))

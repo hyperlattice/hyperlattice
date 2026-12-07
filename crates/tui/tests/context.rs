@@ -465,6 +465,26 @@ fn check_edits_relativizes_absolute_files_with_worktree_root() {
 }
 
 #[test]
+fn entry_json_get_streams_large_escaped_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let value = format!("{}\r\n\t\"\\{}", "x".repeat(35_000), "y".repeat(35_000));
+    assert_ok(&context(
+        dir.path(),
+        "worker-a",
+        &["set", "large", &value, "--run", RUN],
+    ));
+    let output = context(
+        dir.path(),
+        "reader",
+        &["get", "large", "--run", RUN, "--json"],
+    );
+    assert_ok(&output);
+    let rows = json_lines(&output);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["value"], value);
+}
+
+#[test]
 fn handoffs_warn_when_changed_files_overlap_other_ownership() {
     let dir = tempfile::tempdir().unwrap();
     assert_ok(&context(

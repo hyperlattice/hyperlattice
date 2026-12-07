@@ -33,7 +33,7 @@ pub(super) fn table_has_column(connection: &Connection, table: &str, column: &st
 pub(super) fn migrate_context_schema(connection: &mut Connection) -> Result<()> {
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version: i64 = transaction.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    if version >= 13 {
+    if version >= 14 {
         transaction.commit()?;
         return Ok(());
     }
@@ -68,7 +68,8 @@ pub(super) fn migrate_context_schema(connection: &mut Connection) -> Result<()> 
     migrate_step_1c82cf91(&transaction, version)?;
     migrate_step_b119daf6(&transaction, version)?;
     migrate_step_d76a0e64(&transaction, version)?;
-    transaction.pragma_update(None, "user_version", 13)?;
+    migrate_step_4a6c8bbb(&transaction, version)?;
+    transaction.pragma_update(None, "user_version", 14)?;
     transaction.commit()?;
     Ok(())
 }
@@ -490,6 +491,25 @@ fn migrate_step_d76a0e64(transaction: &Transaction<'_>, version: i64) -> Result<
                 "ALTER TABLE briefs DROP COLUMN constraints_json;
                  ALTER TABLE briefs DROP COLUMN verification_json;",
             )?;
+        }
+    }
+    Ok(())
+}
+
+#[allow(unused_variables)]
+fn migrate_step_4a6c8bbb(transaction: &Transaction<'_>, version: i64) -> Result<()> {
+    if version < 14 && table_exists(transaction, "entries")? {
+        transaction.execute("DELETE FROM entry_value_chunks", [])?;
+        let mut statement =
+            transaction.prepare("SELECT scope, key, value FROM entries ORDER BY scope, key")?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            let scope = row.get::<_, String>(0)?;
+            let key = row.get::<_, String>(1)?;
+            let value = row.get::<_, String>(2)?;
+            if value.len() > ENTRY_VALUE_CHUNK_LEN {
+                insert_entry_value_chunks(transaction, &scope, &key, &value)?;
+            }
         }
     }
     Ok(())

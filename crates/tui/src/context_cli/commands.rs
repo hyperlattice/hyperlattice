@@ -70,31 +70,76 @@ pub(super) fn set(store: &mut ContextStore, key: String, value: String, scope: C
 #[allow(clippy::too_many_arguments)]
 pub(super) fn get(store: &mut ContextStore, key: String, scope: ContextScopeArgs, json: bool) -> Result<()> {
             let scope = scope.resolve()?;
+            struct EntryOutputState {
+                result: std::io::Result<()>,
+                metadata: Option<ContextEntryMetadata>,
+            }
             let written = store
-                .with_entry(scope, &key, |metadata, value| {
-                    let stdout = std::io::stdout();
-                    let mut out = stdout.lock();
-                    if json {
-                        serde_json::to_writer(
-                            &mut out,
-                            &BorrowedContextEntry {
-                                key: &key,
-                                value,
-                                author_worker: metadata.author_worker.as_ref(),
-                                version: metadata.version,
-                                updated_at: &metadata.updated_at,
-                            },
-                        )
-                        .map_err(std::io::Error::other)?;
-                        out.write_all(b"\n")?;
-                        out.flush()
-                    } else {
-                        writeln!(out, "{}", terminal_safe(value))
-                    }
-                })
+                .stream_entry_chunks(
+                    scope,
+                    &key,
+                    EntryOutputState {
+                        result: Ok(()),
+                        metadata: None,
+                    },
+                    |mut state, metadata| {
+                        state.result = state.result.and_then(|()| {
+                            if json {
+                                let stdout = std::io::stdout();
+                                let mut out = stdout.lock();
+                                out.write_all(b"{\"key\":")?;
+                                serde_json::to_writer(&mut out, &key)
+                                    .map_err(std::io::Error::other)?;
+                                out.write_all(b",\"value\":\"")?;
+                                out.flush()
+                            } else {
+                                Ok(())
+                            }
+                        });
+                        state.metadata = Some(metadata.clone());
+                        state
+                    },
+                    |mut state, chunk| {
+                        state.result = state.result.and_then(|()| {
+                            let stdout = std::io::stdout();
+                            let mut out = stdout.lock();
+                            if json {
+                                let encoded =
+                                    serde_json::to_string(chunk).map_err(std::io::Error::other)?;
+                                out.write_all(&encoded.as_bytes()[1..encoded.len() - 1])?;
+                            } else {
+                                write!(out, "{}", terminal_safe(chunk))?;
+                            }
+                            out.flush()
+                        });
+                        state
+                    },
+                )
                 .map_err(|error| eyre!("{error}"))?
                 .ok_or_else(|| eyre!("no context entry named {key}"))?;
-            written?;
+            written.result.and_then(|()| {
+                let stdout = std::io::stdout();
+                let mut out = stdout.lock();
+                if json {
+                    let metadata = written
+                        .metadata
+                        .as_ref()
+                        .ok_or_else(|| std::io::Error::other("missing entry metadata"))?;
+                    out.write_all(b"\"")?;
+                    if let Some(author_worker) = &metadata.author_worker {
+                        out.write_all(b",\"author_worker\":")?;
+                        serde_json::to_writer(&mut out, author_worker)
+                            .map_err(std::io::Error::other)?;
+                    }
+                    write!(out, ",\"version\":{},\"updated_at\":", metadata.version)?;
+                    serde_json::to_writer(&mut out, &metadata.updated_at)
+                        .map_err(std::io::Error::other)?;
+                    out.write_all(b"}\n")?;
+                } else {
+                    out.write_all(b"\n")?;
+                }
+                out.flush()
+            })?;
     Ok(())
 }
 
