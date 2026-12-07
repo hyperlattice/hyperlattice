@@ -41,10 +41,25 @@ impl MuxClient {
     }
 
     pub async fn connect_ssh(endpoint: &str) -> Result<Self> {
-        let discovery = discover_ssh_token(endpoint);
-        let transport = open_transport(endpoint);
-        let (token, transport) = tokio::try_join!(discovery, transport)?;
-        Self::connect_transport(transport, &token).await
+        match connect_ssh_once(endpoint).await {
+            Ok(client) => Ok(client),
+            Err(error) => {
+                if discover_ssh_token(endpoint).await.is_ok() || !start_ssh_server(endpoint).await {
+                    return Err(error);
+                }
+                let mut token = None;
+                for _ in 0..50 {
+                    if let Ok(found) = discover_ssh_token(endpoint).await {
+                        token = Some(found);
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+                let token = token.ok_or(error)?;
+                let transport = open_transport(endpoint).await?;
+                Self::connect_transport(transport, &token).await
+            }
+        }
     }
 
     pub async fn connect(endpoint: &str, token: &str) -> Result<Self> {
@@ -230,6 +245,50 @@ fn parse_ssh_endpoint(endpoint: &str) -> Result<(String, Option<String>, String)
         None => host.to_owned(),
     };
     Ok((target, port, remote))
+}
+
+async fn connect_ssh_once(endpoint: &str) -> Result<MuxClient> {
+    let discovery = discover_ssh_token(endpoint);
+    let transport = open_transport(endpoint);
+    let (token, transport) = tokio::try_join!(discovery, transport)?;
+    MuxClient::connect_transport(transport, &token).await
+}
+
+async fn start_ssh_server(endpoint: &str) -> bool {
+    let Ok((target, port, remote)) = parse_ssh_endpoint(endpoint) else {
+        return false;
+    };
+    let Some((host, listen_port)) = remote.rsplit_once(':') else {
+        return false;
+    };
+    let host = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host);
+    if host.parse::<std::net::IpAddr>().is_err()
+        || listen_port.parse::<u16>().is_err()
+        || !listen_port.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return false;
+    }
+    let mut command = tokio::process::Command::new("ssh");
+    command.arg("-T").arg("-o").arg("BatchMode=yes");
+    command.args(ssh_control_args());
+    if let Some(port) = port {
+        command.arg("-p").arg(port);
+    }
+    command
+        .arg(target)
+        .arg(format!(
+            "hyp=$(command -v hyperlattice 2>/dev/null || printf '%s' \"$HOME/.local/bin/hyperlattice\"); \"$hyp\" mux server start --host {host} --port {listen_port} >/dev/null 2>&1"
+        ))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    matches!(
+        tokio::time::timeout(std::time::Duration::from_secs(10), command.status()).await,
+        Ok(Ok(status)) if status.success()
+    )
 }
 
 async fn discover_ssh_token(endpoint: &str) -> Result<String> {

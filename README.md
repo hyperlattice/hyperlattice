@@ -184,7 +184,7 @@ hyperlattice mux --host builder ls
 hyperlattice hosts remove builder
 ```
 
-SSH transport authenticates with the local OpenSSH client. When no `--token` is provided, Hyperlattice securely reads the running remote server's connection token through the same SSH account and reuses short-lived OpenSSH control connections to avoid repeated handshake cost.
+SSH transport authenticates with the local OpenSSH client. When no `--token` is provided, Hyperlattice securely reads the remote server's connection token through the same SSH account, starts the remote server on the configured loopback address when it is missing, and reuses short-lived OpenSSH control connections to avoid repeated handshake cost.
 
 `HYPERLATTICE_MUX_ENDPOINT` and `HYPERLATTICE_MUX_TOKEN` can replace the two flags for scripts. The token authenticates clients, but the mux transport is not encrypted; use a private network or SSH transport when crossing an untrusted network. `ssh://[user@]host[:ssh-port][/remote-address:remote-port]` connects through the OpenSSH client using key or agent authentication; omit the path for the conventional `127.0.0.1:7411` remote address, for example `--server ssh://builder@example.com/127.0.0.1:7411`.
 
