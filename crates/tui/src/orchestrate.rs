@@ -618,6 +618,29 @@ fn parse_duration(value: &str) -> Result<Duration> {
     Ok(Duration::from_secs(seconds))
 }
 
+fn reconcile_native_sessions(context: &OrchestrateContext) -> Result<()> {
+    let config = context.config.to_string_lossy().into_owned();
+    let data = context.data.to_string_lossy().into_owned();
+    let mut args = vec!["--engine", context.engine];
+    if context.explicit_config {
+        args.extend(["--config-dir", &config]);
+    }
+    if context.explicit_data {
+        args.extend(["--data-dir", &data]);
+    }
+    args.extend(["sessions", "--limit", "1"]);
+    let status = std::process::Command::new(std::env::current_exe()?)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()?;
+    if !status.success() {
+        bail!("native session reconciliation exited with {status}");
+    }
+    Ok(())
+}
+
 fn attach_worker(context: &OrchestrateContext, worker: &WorkerRecord) -> Result<()> {
     let WorkerDriver::Structured {
         provider, account, ..
@@ -657,6 +680,7 @@ fn attach_worker(context: &OrchestrateContext, worker: &WorkerRecord) -> Result<
         if !status.success() {
             bail!("native attach exited with {status}");
         }
+        reconcile_native_sessions(context)?;
         return Ok(());
     }
     let Some(session) = worker.session_id() else {
