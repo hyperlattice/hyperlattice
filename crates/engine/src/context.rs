@@ -207,7 +207,7 @@ impl ContextStore {
             "CREATE INDEX IF NOT EXISTS handoffs_scope_preamble
                 ON handoffs(scope, updated_at DESC, worker, worker_label, verification_status, summary_preview);
             CREATE INDEX IF NOT EXISTS ownership_scope_preamble
-                ON ownership(scope, worker, owned_globs_preview);",
+                ON ownership(scope, worker, worker_label, owned_globs_preview);",
         )?;
         Ok(Self { connection })
     }
@@ -1134,7 +1134,7 @@ fn insert_ownership_index_rows(
 fn migrate_context_schema(connection: &mut Connection) -> Result<()> {
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version: i64 = transaction.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    if version >= 5 {
+    if version >= 6 {
         transaction.commit()?;
         return Ok(());
     }
@@ -1301,6 +1301,9 @@ fn migrate_context_schema(connection: &mut Connection) -> Result<()> {
     if version < 3 && table_exists(&transaction, "handoffs")? {
         transaction.execute_batch("DROP INDEX IF EXISTS handoffs_scope_preamble;")?;
     }
+    if version < 5 && table_exists(&transaction, "ownership")? {
+        transaction.execute_batch("DROP INDEX IF EXISTS ownership_scope_preamble;")?;
+    }
     transaction.execute_batch(
         "CREATE TABLE IF NOT EXISTS ownership_glob_index (
             scope TEXT NOT NULL,
@@ -1311,7 +1314,7 @@ fn migrate_context_schema(connection: &mut Connection) -> Result<()> {
             PRIMARY KEY (scope, root_component, worker, glob_index)
         ) STRICT, WITHOUT ROWID;",
     )?;
-    if version < 5 && table_exists(&transaction, "ownership")? {
+    if version < 6 && table_exists(&transaction, "ownership")? {
         transaction.execute("DELETE FROM ownership_glob_index", [])?;
         let keys: Vec<(String, String)> = {
             let mut statement = transaction
@@ -1331,7 +1334,7 @@ fn migrate_context_schema(connection: &mut Connection) -> Result<()> {
             insert_ownership_index_rows(&transaction, &scope, &worker, &globs)?;
         }
     }
-    transaction.pragma_update(None, "user_version", 5)?;
+    transaction.pragma_update(None, "user_version", 6)?;
     transaction.commit()?;
     Ok(())
 }
