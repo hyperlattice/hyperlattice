@@ -131,6 +131,8 @@ pub enum ContextCommand {
         scope: ContextScopeArgs,
         #[arg(long, help = "Print machine-readable JSON")]
         json: bool,
+        #[arg(long, help = "Print key metadata without loading the value")]
+        metadata: bool,
     },
     #[command(about = "List shared context keys")]
     List {
@@ -329,7 +331,8 @@ pub fn run(data_dir: PathBuf, command: ContextCommand) -> Result<()> {
             key,
             scope,
             json,
-        } => commands::get(&mut store, key, scope, json),
+            metadata,
+        } => commands::get(&mut store, key, scope, json, metadata),
         ContextCommand::List {
             scope,
             json,

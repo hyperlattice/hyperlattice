@@ -78,6 +78,18 @@ fn context_round_trips_across_isolated_worker_processes() {
     assert_ok(&output);
     assert_eq!(output.stdout, b"sqlite-backed\n");
 
+    let output = context(
+        dir.path(),
+        "reader",
+        &["get", "contract", "--run", RUN, "--metadata", "--json"],
+    );
+    assert_ok(&output);
+    let rows = json_lines(&output);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["key"], "contract");
+    assert_eq!(rows[0]["version"], 1);
+    assert!(rows[0].get("value").is_none());
+
     let output = context(dir.path(), "reader", &["list", "--run", RUN, "--json"]);
     assert_ok(&output);
     let rows = json_lines(&output);

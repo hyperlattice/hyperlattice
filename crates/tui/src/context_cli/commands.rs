@@ -65,8 +65,25 @@ pub(super) fn set(store: &mut ContextStore, key: String, value: String, scope: C
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn get(store: &mut ContextStore, key: String, scope: ContextScopeArgs, json: bool) -> Result<()> {
+pub(super) fn get(store: &mut ContextStore, key: String, scope: ContextScopeArgs, json: bool, metadata: bool) -> Result<()> {
             let scope = scope.resolve()?;
+            if metadata {
+                let entry = store
+                    .entry_summary(scope, &key)
+                    .map_err(|error| eyre!("{error}"))?
+                    .ok_or_else(|| eyre!("no context entry named {key}"))?;
+                if json {
+                    print_json_line(&entry)?;
+                } else {
+                    writeln!(
+                        std::io::stdout().lock(),
+                        "{}\tv{}",
+                        entry.key,
+                        entry.version
+                    )?;
+                }
+                return Ok(());
+            }
             let entry = store
                 .entry(scope, &key)
                 .map_err(|error| eyre!("{error}"))?
