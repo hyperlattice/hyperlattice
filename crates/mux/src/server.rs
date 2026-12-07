@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Notify, broadcast, mpsc};
+use tokio::sync::{Notify, broadcast, mpsc, watch};
 use uuid::Uuid;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -123,7 +123,10 @@ pub async fn run_server_with_listen(
     flush_dirty_session_metadata(&state);
     state.persist_metadata_snapshot();
     state.persist_automations();
-    let _ = std::fs::remove_file(server_file(&root));
+    if read_server_file(&root).is_some_and(|current| current.token == state.token) {
+        let _ = std::fs::remove_file(server_file(&root));
+    }
+    state.shutdown_complete.send_replace(true);
     Ok(())
 }
 
@@ -770,6 +773,7 @@ pub struct ServerState {
     automation_inflight: Arc<AtomicUsize>,
     events: broadcast::Sender<Event>,
     shutdown: Arc<Notify>,
+    shutdown_complete: watch::Sender<bool>,
     endpoint: String,
     token: String,
     scrollback: usize,
@@ -818,6 +822,7 @@ impl ServerState {
         started: chrono::DateTime<chrono::Utc>,
     ) -> Self {
         let (events, _) = broadcast::channel(1024);
+        let (shutdown_complete, _) = watch::channel(false);
         let automations = load_automations(&root);
         let persistence = MetadataPersistence::open(&root)
             .map_err(|error| {
@@ -836,6 +841,7 @@ impl ServerState {
             automation_inflight: Arc::new(AtomicUsize::new(0)),
             events,
             shutdown: Arc::new(Notify::new()),
+            shutdown_complete,
             endpoint,
             token,
             scrollback,
@@ -1157,8 +1163,11 @@ async fn handle_request(
         Request::Ping => Ok(Response::Pong),
         Request::ServerStatus => Ok(Response::ServerStatus(state.status())),
         Request::ServerStop => {
-            let shutdown = &state.shutdown;
-            shutdown.notify_waiters();
+            let mut complete = state.shutdown_complete.subscribe();
+            state.shutdown.notify_waiters();
+            if !*complete.borrow_and_update() {
+                let _ = complete.changed().await;
+            }
             Ok(Response::ServerStopped)
         }
         Request::NewSession {
