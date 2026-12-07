@@ -371,6 +371,20 @@ fn focused_input_locked(snapshot: &Snapshot) -> bool {
         .is_some_and(|pane| pane.input_locked)
 }
 
+fn fit_status(status: &str, cols: u16) -> String {
+    let mut fitted = String::new();
+    let mut width = 0_usize;
+    for ch in status.chars() {
+        let ch_width = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+        if width + ch_width > usize::from(cols) {
+            break;
+        }
+        width += ch_width;
+        fitted.push(ch);
+    }
+    fitted
+}
+
 fn draw_status(out: &mut Vec<u8>, snapshot: &Snapshot) -> std::io::Result<()> {
     let status_y = snapshot.rows;
     write_move(out, 0, status_y)?;
@@ -382,7 +396,7 @@ fn draw_status(out: &mut Vec<u8>, snapshot: &Snapshot) -> std::io::Result<()> {
         snapshot.window_label,
         if locked { "  LOCKED" } else { "" }
     );
-    out.write_all(status.as_bytes())?;
+    out.write_all(fit_status(&status, snapshot.cols).as_bytes())?;
     out.write_all(b"\x1b[m")?;
     Ok(())
 }
@@ -566,6 +580,12 @@ mod tests {
         assert!(!text.contains("stable"));
         assert_eq!(text.matches("\x1b[K").count(), 1);
         assert!(!text.contains("Ctrl-B"));
+    }
+
+    #[test]
+    fn status_text_is_truncated_to_terminal_width() {
+        assert_eq!(fit_status("session/window", 7), "session");
+        assert_eq!(fit_status("abＣd", 3), "ab");
     }
 
     #[test]
