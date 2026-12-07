@@ -938,6 +938,7 @@ pub struct ServerState {
     started: chrono::DateTime<chrono::Utc>,
     clipboard: SharedClipboard,
     event_frames: Mutex<HashMap<u64, Frame>>,
+    snapshot_frames: Mutex<HashMap<SessionId, (u64, bytes::Bytes)>>,
 }
 
 fn automations_file(root: &Path) -> PathBuf {
@@ -992,7 +993,12 @@ impl ServerState {
             started,
             clipboard: Arc::new(RwLock::new(None)),
             event_frames: Mutex::new(HashMap::new()),
+            snapshot_frames: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn remove_snapshot_frame(&self, session: &SessionId) {
+        self.snapshot_frames.lock().unwrap().remove(session);
     }
 
     fn event_for(
@@ -2278,6 +2284,7 @@ fn kill_sessions(state: &Arc<ServerState>, targets: &[String]) -> Result<()> {
             inner.remove_session(&id)
         };
         if removed.is_some() {
+            state.remove_snapshot_frame(&id);
             state.event_for(
                 "session_destroyed",
                 Some(&id),
@@ -2707,6 +2714,7 @@ fn move_pane(
         .ok_or_else(|| eyre!("moved pane is not placed in a window"))?;
     resize_window_panes(state, &target_session_id, &target_window_id);
     if source_empty && target_session_id != source_session_id {
+        state.remove_snapshot_frame(&source_session_id);
         state.event_for(
             "session_destroyed",
             Some(&source_session_id),
@@ -2958,6 +2966,7 @@ fn close_pane_by_id(state: &Arc<ServerState>, pane_id: &PaneId, explicit: bool) 
             close_session = session.windows.is_empty();
             if close_session {
                 inner.remove_session(&session_id);
+                state.remove_snapshot_frame(&session_id);
             }
         }
         let removed = inner.panes.remove(pane_id);
@@ -3855,6 +3864,23 @@ fn subscribe_events(
     Ok(())
 }
 
+fn cached_snapshot_frame(
+    state: &Arc<ServerState>,
+    session_id: &SessionId,
+    version: u64,
+    snapshot: &Snapshot,
+) -> bytes::Bytes {
+    let mut cache = state.snapshot_frames.lock().unwrap();
+    if let Some((cached_version, bytes)) = cache.get(session_id)
+        && *cached_version == version
+    {
+        return bytes.clone();
+    }
+    let bytes = encode_snapshot(snapshot);
+    cache.insert(session_id.clone(), (version, bytes.clone()));
+    bytes
+}
+
 pub async fn render_attached(
     state: Arc<ServerState>,
     session_id: SessionId,
@@ -3873,7 +3899,7 @@ pub async fn render_attached(
                 last = Some(version);
                 let frame = Frame {
                     kind: wire::FRAME_SNAPSHOT,
-                    payload: encode_snapshot(&snapshot),
+                    payload: cached_snapshot_frame(&state, &session_id, version, &snapshot),
                 };
                 if outgoing.try_send(frame).is_err() {
                     tokio::time::sleep(std::time::Duration::from_millis(16)).await;
@@ -4021,6 +4047,32 @@ mod tests {
         let first = first.recv().await.unwrap();
         let second = second.recv().await.unwrap();
         assert!(Arc::ptr_eq(&first, &second));
+    }
+
+    #[test]
+    fn snapshot_frames_are_shared_by_session_dirty_version() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = Arc::new(ServerState::new(
+            temp.path().to_path_buf(),
+            "test".into(),
+            "token".into(),
+            100,
+            chrono::Utc::now(),
+        ));
+        let session = SessionId::new();
+        let snapshot = Snapshot {
+            revision: 1,
+            cols: 80,
+            rows: 24,
+            session_label: "test".into(),
+            window_label: "main".into(),
+            panes: Vec::new(),
+        };
+        let first = cached_snapshot_frame(&state, &session, 1, &snapshot);
+        let second = cached_snapshot_frame(&state, &session, 1, &snapshot);
+        assert_eq!(first.as_ptr(), second.as_ptr());
+        let third = cached_snapshot_frame(&state, &session, 2, &snapshot);
+        assert_ne!(first.as_ptr(), third.as_ptr());
     }
 
     #[test]
