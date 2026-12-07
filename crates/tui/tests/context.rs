@@ -745,3 +745,63 @@ fn watch_can_filter_multiple_entry_keys() {
     assert_eq!(events[0]["sequence"], 4);
     assert_eq!(events[1]["sequence"], 5);
 }
+
+#[test]
+fn watch_can_filter_multiple_update_kinds() {
+    let dir = tempfile::tempdir().unwrap();
+    assert_ok(&context(
+        dir.path(),
+        "lead",
+        &["brief", "--run", RUN, "--set", "goal"],
+    ));
+    assert_ok(&context(
+        dir.path(),
+        "worker-a",
+        &["set", "contract", "value", "--run", RUN],
+    ));
+    assert_ok(&context(
+        dir.path(),
+        "worker-a",
+        &["handoff", "--run", RUN, "--summary", "done"],
+    ));
+
+    let output = context(
+        dir.path(),
+        "reader",
+        &[
+            "watch", "--run", RUN, "--after", "0", "--once", "--json", "--kind", "entry", "--kind",
+            "handoff",
+        ],
+    );
+    assert_ok(&output);
+    let events = json_lines(&output);
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0]["sequence"], 2);
+    assert_eq!(events[0]["kind"], "entry");
+    assert_eq!(events[1]["sequence"], 3);
+    assert_eq!(events[1]["kind"], "handoff");
+
+    let output = context(
+        dir.path(),
+        "reader",
+        &[
+            "watch",
+            "--run",
+            RUN,
+            "--after",
+            "0",
+            "--once",
+            "--json",
+            "--kind",
+            "entry",
+            "--kind",
+            "handoff",
+            "--coalesce",
+        ],
+    );
+    assert_ok(&output);
+    let events = json_lines(&output);
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0]["sequence"], 2);
+    assert_eq!(events[1]["sequence"], 3);
+}

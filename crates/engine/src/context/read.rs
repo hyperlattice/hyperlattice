@@ -231,6 +231,77 @@ impl ContextStore {
     }
 
 
+    pub fn updates_since_kinds(
+        &self,
+        scope: ContextScope,
+        kinds: &[ContextUpdateKind],
+        after_sequence: u64,
+        limit: usize,
+    ) -> Result<Vec<ContextUpdate>> {
+        let unique: std::collections::BTreeSet<ContextUpdateKind> = kinds.iter().copied().collect();
+        if unique.is_empty() {
+            return Ok(Vec::new());
+        }
+        if unique.len() == 1 {
+            return self.updates_since_kind(
+                scope,
+                *unique.iter().next().expect("one unique kind"),
+                after_sequence,
+                limit,
+            );
+        }
+        let _snapshot = ConsistentRead::begin(&self.connection)?;
+        let mut selected = Vec::new();
+        for kind in unique {
+            selected.extend(self.updates_since_kind(scope, kind, after_sequence, limit)?);
+            if selected.len() > limit {
+                selected.sort_unstable_by_key(|update: &ContextUpdate| update.sequence);
+                selected.truncate(limit);
+            }
+        }
+        selected.sort_unstable_by_key(|update: &ContextUpdate| update.sequence);
+        Ok(selected)
+    }
+
+
+    pub fn coalesced_updates_since_kinds(
+        &self,
+        scope: ContextScope,
+        kinds: &[ContextUpdateKind],
+        after_sequence: u64,
+        limit: usize,
+    ) -> Result<Vec<ContextUpdate>> {
+        let unique: std::collections::BTreeSet<ContextUpdateKind> = kinds.iter().copied().collect();
+        if unique.is_empty() {
+            return Ok(Vec::new());
+        }
+        if unique.len() == 1 {
+            return self.coalesced_updates_since_kind(
+                scope,
+                *unique.iter().next().expect("one unique kind"),
+                after_sequence,
+                limit,
+            );
+        }
+        let _snapshot = ConsistentRead::begin(&self.connection)?;
+        let mut selected = Vec::new();
+        for kind in unique {
+            selected.extend(self.coalesced_updates_since_kind(
+                scope,
+                kind,
+                after_sequence,
+                limit,
+            )?);
+            if selected.len() > limit {
+                selected.sort_unstable_by_key(|update: &ContextUpdate| update.sequence);
+                selected.truncate(limit);
+            }
+        }
+        selected.sort_unstable_by_key(|update: &ContextUpdate| update.sequence);
+        Ok(selected)
+    }
+
+
     pub fn entry_updates_since(
         &self,
         scope: ContextScope,

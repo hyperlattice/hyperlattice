@@ -84,7 +84,7 @@ impl From<CliVerificationStatus> for VerificationStatus {
     }
 }
 
-#[derive(Clone, Copy, Debug, ValueEnum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum CliContextUpdateKind {
     Brief,
     Entry,
@@ -198,8 +198,12 @@ pub enum ContextCommand {
         after: Option<u64>,
         #[arg(long, help = "Exit after printing currently available updates")]
         once: bool,
-        #[arg(long, value_enum, help = "Only print this update kind")]
-        kind: Option<CliContextUpdateKind>,
+        #[arg(
+            long,
+            value_enum,
+            help = "Only print this update kind; repeat for multiple kinds"
+        )]
+        kind: Vec<CliContextUpdateKind>,
         #[arg(
             long,
             help = "Only print updates for this entry key; repeat for multiple keys"
