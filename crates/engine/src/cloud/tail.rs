@@ -42,6 +42,7 @@ pub struct MessageTail {
     max_seen_ids: usize,
     messages: VecDeque<TailMessage>,
     retired: Vec<TailMessage>,
+    retired_capacity: usize,
     seen_hashes: HashSet<u64>,
     seen_order: VecDeque<u64>,
     live_positions: HashMap<u64, usize>,
@@ -79,6 +80,7 @@ impl MessageTail {
             max_seen_ids: DEFAULT_SEEN_IDS.max(max_messages.saturating_mul(2)).max(1),
             messages: VecDeque::new(),
             retired: Vec::new(),
+            retired_capacity: 0,
             seen_hashes: HashSet::new(),
             seen_order: VecDeque::new(),
             live_positions: HashMap::new(),
@@ -119,11 +121,13 @@ impl MessageTail {
                 self.seen_hashes.remove(&old);
             }
         }
-        let mut slot = self.retired.pop().unwrap_or_default();
+        let mut slot = self.take_retired_slot();
         slot.event_id.clear();
+        Self::prepare_retained_text(&mut slot.event_id, event_id.len());
         slot.event_id.push_str(event_id);
         slot.source = source;
         slot.text.clear();
+        Self::prepare_retained_text(&mut slot.text, text.len());
         slot.text.push_str(text);
         slot.created_at = created_at;
         self.live_positions.insert(hash, self.next_position);
@@ -188,11 +192,13 @@ impl MessageTail {
             .bytes
             .saturating_add(event_id.len())
             .saturating_add(text.len());
-        let mut slot = self.retired.pop().unwrap_or_default();
+        let mut slot = self.take_retired_slot();
         slot.event_id.clear();
+        Self::prepare_retained_text(&mut slot.event_id, event_id.len());
         slot.event_id.push_str(event_id);
         slot.source = source;
         slot.text.clear();
+        Self::prepare_retained_text(&mut slot.text, text.len());
         slot.text.push_str(text);
         slot.created_at = created_at;
         self.live_positions.insert(hash, self.next_position);
@@ -228,9 +234,7 @@ impl MessageTail {
                     .saturating_sub(message.event_id.len() + message.text.len());
                 message.event_id.clear();
                 message.text.clear();
-                if self.retired.len() < self.max_messages {
-                    self.retired.push(message);
-                }
+                self.retire_slot(message);
             }
             self.live_positions.remove(&hash);
             self.forget_seen(hash);
@@ -255,6 +259,7 @@ impl MessageTail {
                     .saturating_add(text.len());
                 message.source = source;
                 message.text.clear();
+                Self::prepare_retained_text(&mut message.text, text.len());
                 message.text.push_str(text);
                 message.created_at = created_at;
             }
@@ -263,11 +268,13 @@ impl MessageTail {
                 .bytes
                 .saturating_add(event_id.len())
                 .saturating_add(text.len());
-            let mut slot = self.retired.pop().unwrap_or_default();
+            let mut slot = self.take_retired_slot();
             slot.event_id.clear();
+            Self::prepare_retained_text(&mut slot.event_id, event_id.len());
             slot.event_id.push_str(event_id);
             slot.source = source;
             slot.text.clear();
+            Self::prepare_retained_text(&mut slot.text, text.len());
             slot.text.push_str(text);
             slot.created_at = created_at;
             self.live_positions.insert(hash, self.next_position);
@@ -276,6 +283,32 @@ impl MessageTail {
         }
         self.evict();
         true
+    }
+
+    fn take_retired_slot(&mut self) -> TailMessage {
+        let Some(slot) = self.retired.pop() else {
+            return TailMessage::default();
+        };
+        self.retired_capacity = self
+            .retired_capacity
+            .saturating_sub(message_capacity(&slot));
+        slot
+    }
+
+    fn retire_slot(&mut self, message: TailMessage) {
+        let capacity = message_capacity(&message);
+        if self.retired.len() < self.max_messages
+            && self.retired_capacity.saturating_add(capacity) <= self.max_bytes
+        {
+            self.retired_capacity = self.retired_capacity.saturating_add(capacity);
+            self.retired.push(message);
+        }
+    }
+
+    fn prepare_retained_text(value: &mut String, needed: usize) {
+        if value.capacity() > needed.saturating_mul(2).max(256) {
+            value.shrink_to(needed);
+        }
     }
 
     fn forget_seen(&mut self, hash: u64) {
@@ -311,9 +344,7 @@ impl MessageTail {
                 .saturating_sub(message.event_id.len() + message.text.len());
             self.live_positions.remove(&event_hash(&message.event_id));
             self.base_position = self.base_position.saturating_add(1);
-            if self.retired.len() < self.max_messages {
-                self.retired.push(message);
-            }
+            self.retire_slot(message);
         }
     }
 
@@ -341,6 +372,13 @@ impl MessageTail {
     pub fn is_empty(&self) -> bool {
         self.messages.is_empty()
     }
+}
+
+fn message_capacity(message: &TailMessage) -> usize {
+    message
+        .event_id
+        .capacity()
+        .saturating_add(message.text.capacity())
 }
 
 fn event_hash(event_id: &str) -> u64 {
@@ -992,6 +1030,23 @@ mod tests {
             assert!(messages[0].text.contains("hello"));
             assert_eq!(messages[1].created_at, 11);
         }
+    }
+
+    #[test]
+    fn retired_slot_pool_bounds_and_shrinks_reused_capacity() {
+        let large = "x".repeat(4096);
+        let mut tail = MessageTail::with_message_limit(2, 8192, 4096);
+        tail.push("large-one", MessageSource::Devin, &large, 1);
+        tail.push("large-two", MessageSource::Devin, &large, 2);
+        tail.push("large-three", MessageSource::Devin, &large, 3);
+        assert!(tail.retired_capacity <= 8192);
+
+        tail.push("small", MessageSource::Devin, "x", 4);
+        let small = tail
+            .messages()
+            .find(|message| message.event_id == "small")
+            .unwrap();
+        assert!(small.text.capacity() < 512);
     }
 
     #[test]
