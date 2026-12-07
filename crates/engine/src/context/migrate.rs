@@ -33,7 +33,7 @@ pub(super) fn table_has_column(connection: &Connection, table: &str, column: &st
 pub(super) fn migrate_context_schema(connection: &mut Connection) -> Result<()> {
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version: i64 = transaction.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    if version >= 5 {
+    if version >= 6 {
         transaction.commit()?;
         return Ok(());
     }
@@ -42,6 +42,7 @@ pub(super) fn migrate_context_schema(connection: &mut Connection) -> Result<()> 
     migrate_step_15fd2911(&transaction, version)?;
     migrate_step_90045424(&transaction, version)?;
     migrate_step_80766327(&transaction, version)?;
+    migrate_step_1beb8ec2(&transaction, version)?;
     transaction.execute_batch(
         "CREATE TABLE IF NOT EXISTS ownership_glob_index (
             scope TEXT NOT NULL,
@@ -52,8 +53,8 @@ pub(super) fn migrate_context_schema(connection: &mut Connection) -> Result<()> 
             PRIMARY KEY (scope, root_component, worker, glob_index)
         ) STRICT, WITHOUT ROWID;",
     )?;
-    migrate_step_1beb8ec2(&transaction, version)?;
-    transaction.pragma_update(None, "user_version", 5)?;
+    migrate_step_b25235f3(&transaction, version)?;
+    transaction.pragma_update(None, "user_version", 6)?;
     transaction.commit()?;
     Ok(())
 }
@@ -244,6 +245,14 @@ fn migrate_step_80766327(transaction: &Transaction<'_>, version: i64) -> Result<
 #[allow(unused_variables)]
 fn migrate_step_1beb8ec2(transaction: &Transaction<'_>, version: i64) -> Result<()> {
     if version < 5 && table_exists(transaction, "ownership")? {
+        transaction.execute_batch("DROP INDEX IF EXISTS ownership_scope_preamble;")?;
+    }
+    Ok(())
+}
+
+#[allow(unused_variables)]
+fn migrate_step_b25235f3(transaction: &Transaction<'_>, version: i64) -> Result<()> {
+    if version < 6 && table_exists(transaction, "ownership")? {
         transaction.execute("DELETE FROM ownership_glob_index", [])?;
         let keys: Vec<(String, String)> = {
             let mut statement = transaction
