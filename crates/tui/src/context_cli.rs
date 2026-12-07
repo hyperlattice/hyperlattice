@@ -311,12 +311,16 @@ pub fn run(data: PathBuf, command: ContextCommand) -> Result<()> {
             let interval = Duration::from_millis(interval_ms.max(10));
             loop {
                 let updates = store.events_after(run, after, 256)?;
+                let full_batch = updates.len() == 256;
                 for update in updates {
                     after = after.max(update.sequence);
                     print_update(&update, json)?;
                 }
                 if replay_target.is_some_and(|target| after >= target) {
                     break;
+                }
+                if full_batch {
+                    continue;
                 }
                 let remaining = timeout
                     .map(|seconds| Duration::from_secs(seconds).saturating_sub(started.elapsed()));
