@@ -297,12 +297,37 @@ type SharedClipboard = Arc<RwLock<Option<ClipboardData>>>;
 #[derive(Clone, Debug)]
 struct ClipboardData {
     selection: String,
-    bytes: bytes::Bytes,
+    encoded: Arc<str>,
+    byte_len: usize,
+    paste_cache: Arc<Mutex<Option<(u8, bytes::Bytes)>>>,
     updated_at: chrono::DateTime<chrono::Utc>,
+}
+
+fn clipboard_data(selection: String, encoded: &str) -> Result<ClipboardData> {
+    let decoded = base64::engine::general_purpose::STANDARD.decode(encoded)?;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(&decoded);
+    Ok(ClipboardData {
+        selection,
+        encoded: encoded.into(),
+        byte_len: decoded.len(),
+        paste_cache: Arc::new(Mutex::new(None)),
+        updated_at: chrono::Utc::now(),
+    })
+}
+
+fn clipboard_paste_payload(encoded: &str, selection: u8) -> bytes::Bytes {
+    let mut payload = Vec::with_capacity(encoded.len() + 8);
+    payload.extend_from_slice(b"\x1b]52;");
+    payload.push(selection);
+    payload.push(b';');
+    payload.extend_from_slice(encoded.as_bytes());
+    payload.push(b'\x07');
+    payload.into()
 }
 
 struct PaneCallbacks {
     replies: Vec<u8>,
+    reply_chunks: Vec<bytes::Bytes>,
     title: Option<Option<Vec<u8>>>,
     window_title: Option<Vec<u8>>,
     icon_title: Option<Vec<u8>>,
@@ -340,6 +365,7 @@ impl PaneCallbacks {
             resize: None,
             clipboard,
             copied: None,
+            reply_chunks: Vec::new(),
         }
     }
 }
@@ -509,38 +535,42 @@ impl vt100::Callbacks for PaneCallbacks {
         {
             return;
         }
-        let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(data) else {
+        let selection = String::from_utf8_lossy(ty).into_owned();
+        let Ok(data) = clipboard_data(selection.clone(), encoded) else {
             return;
         };
-        let selection = String::from_utf8_lossy(ty).into_owned();
-        let byte_len = decoded.len();
-        *self.clipboard.write().unwrap() = Some(ClipboardData {
-            selection: selection.clone(),
-            bytes: bytes::Bytes::from(decoded),
-            updated_at: chrono::Utc::now(),
-        });
+        let byte_len = data.byte_len;
+        *self.clipboard.write().unwrap() = Some(data);
         self.copied = Some((selection, byte_len));
     }
 
     fn paste_from_clipboard(&mut self, _: &mut vt100::Screen, ty: &[u8]) {
-        let bytes = self
-            .clipboard
-            .read()
-            .unwrap()
-            .as_ref()
-            .map(|clipboard| clipboard.bytes.clone())
-            .unwrap_or_default();
-        let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes[..]);
+        let clipboard = self.clipboard.read().unwrap().clone();
         let selection = ty
             .iter()
             .copied()
             .find(|byte| b"cpqs01234567".contains(byte))
             .unwrap_or(b'c');
-        self.replies.extend_from_slice(b"\x1b]52;");
-        self.replies.push(selection);
-        self.replies.push(b';');
-        self.replies.extend_from_slice(encoded.as_bytes());
-        self.replies.push(b'\x07');
+        let payload = if let Some(clipboard) = clipboard {
+            let mut cache = clipboard.paste_cache.lock().unwrap();
+            if cache
+                .as_ref()
+                .is_none_or(|(cached, _)| *cached != selection)
+            {
+                *cache = Some((
+                    selection,
+                    clipboard_paste_payload(&clipboard.encoded, selection),
+                ));
+            }
+            cache.as_ref().unwrap().1.clone()
+        } else {
+            clipboard_paste_payload("", selection)
+        };
+        if !self.replies.is_empty() {
+            self.reply_chunks
+                .push(bytes::Bytes::from(std::mem::take(&mut self.replies)));
+        }
+        self.reply_chunks.push(payload);
     }
 
     fn color_palette_query(&mut self, _: &mut vt100::Screen, index: u8, bel_terminated: bool) {
@@ -1500,13 +1530,9 @@ fn set_clipboard(state: &Arc<ServerState>, selection: &str, data_base64: &str) -
     if decoded_len > MAX_CLIPBOARD_BYTES {
         bail!("clipboard payload exceeds {MAX_CLIPBOARD_BYTES} bytes");
     }
-    let bytes = base64::engine::general_purpose::STANDARD.decode(data_base64)?;
-    let byte_len = bytes.len();
-    *state.clipboard.write().unwrap() = Some(ClipboardData {
-        selection: selection.to_owned(),
-        bytes: bytes::Bytes::from(bytes),
-        updated_at: chrono::Utc::now(),
-    });
+    let data = clipboard_data(selection.to_owned(), data_base64)?;
+    let byte_len = data.byte_len;
+    *state.clipboard.write().unwrap() = Some(data);
     state.event_for(
         "clipboard_changed",
         None,
@@ -1529,8 +1555,8 @@ fn get_clipboard(state: &Arc<ServerState>, selection: Option<&str>) -> Result<Re
     };
     Ok(Response::Clipboard(ClipboardContents {
         selection: clipboard.selection,
-        bytes_base64: base64::engine::general_purpose::STANDARD.encode(&clipboard.bytes[..]),
-        byte_len: clipboard.bytes.len(),
+        bytes_base64: clipboard.encoded.to_string(),
+        byte_len: clipboard.byte_len,
         updated_at: clipboard.updated_at,
     }))
 }
@@ -1631,7 +1657,10 @@ fn spawn_process(
                 core.parser.process(&bytes[..count]);
                 core.output_bytes += count as u64;
                 let callbacks = core.parser.callbacks_mut();
-                let replies = std::mem::take(&mut callbacks.replies);
+                let mut replies = std::mem::take(&mut callbacks.reply_chunks);
+                if !callbacks.replies.is_empty() {
+                    replies.push(bytes::Bytes::from(std::mem::take(&mut callbacks.replies)));
+                }
                 let title = callbacks.title.take();
                 let resize = callbacks.resize.take();
                 let clipboard_copy = callbacks.copied.take();
@@ -1642,8 +1671,8 @@ fn spawn_process(
                 }
                 (replies, title, resize, clipboard_copy)
             };
-            if !replies.is_empty() {
-                let _ = read_input.send(bytes::Bytes::from(replies));
+            for reply in replies {
+                let _ = read_input.send(reply);
             }
             if let Some((rows, cols)) = resize {
                 let mut core = read_core.lock().unwrap();
@@ -4036,11 +4065,9 @@ mod tests {
 
     #[test]
     fn osc52_paste_replies_with_the_shared_clipboard() {
-        let clipboard = Arc::new(RwLock::new(Some(ClipboardData {
-            selection: "c".into(),
-            bytes: bytes::Bytes::from_static(b"paste me"),
-            updated_at: chrono::Utc::now(),
-        })));
+        let clipboard = Arc::new(RwLock::new(Some(
+            clipboard_data("c".into(), "cGFzdGUgbWU=").unwrap(),
+        )));
         let mut parser = vt100::Parser::new_with_callbacks(
             24,
             80,
@@ -4048,8 +4075,17 @@ mod tests {
             PaneCallbacks::new(Arc::clone(&clipboard)),
         );
         parser.process(b"\x1b]52;c;?\x07");
-        let replies = std::mem::take(&mut parser.callbacks_mut().replies);
-        assert_eq!(replies, b"\x1b]52;c;cGFzdGUgbWU=\x07");
+        let callbacks = parser.callbacks_mut();
+        let chunks = std::mem::take(&mut callbacks.reply_chunks);
+        assert!(callbacks.replies.is_empty());
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(&chunks[0][..], b"\x1b]52;c;cGFzdGUgbWU=\x07");
+
+        parser.process(b"\x1b]52;c;?\x07");
+        let callbacks = parser.callbacks_mut();
+        let repeated = std::mem::take(&mut callbacks.reply_chunks);
+        assert_eq!(repeated.len(), 1);
+        assert_eq!(repeated[0].as_ptr(), chunks[0].as_ptr());
     }
 
     #[test]
