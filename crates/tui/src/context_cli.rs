@@ -1,7 +1,10 @@
 use chrono::Utc;
 use clap::{Args, Subcommand, ValueEnum};
 use eyre::{Result, eyre};
-use hl_core::{ContextUpdate, HandoffRecord, OrchestrationRunId, ProjectId, VerificationStatus};
+use hl_core::{
+    ContextUpdate, HandoffRecord, OrchestrationRunId, OwnershipRecord, ProjectId,
+    VerificationStatus,
+};
 use hl_engine::context::{ContextStore, DEFAULT_PREAMBLE_BYTES};
 use serde::Serialize;
 use serde_json::json;
@@ -104,6 +107,30 @@ pub enum ContextCommand {
             help = "Open question; repeat for multiple questions"
         )]
         questions: Vec<String>,
+        #[arg(long, help = "Print machine-readable JSON")]
+        json: bool,
+    },
+    #[command(about = "Show or update worker ownership")]
+    Ownership {
+        #[command(flatten)]
+        run: RunSelection,
+        #[arg(
+            long,
+            help = "Worker label (defaults to HYPERLATTICE_WORKER_ID when reading)"
+        )]
+        worker: Option<String>,
+        #[arg(
+            long = "glob",
+            action = clap::ArgAction::Append,
+            help = "Owned glob; repeat for multiple globs"
+        )]
+        globs: Vec<String>,
+        #[arg(long, help = "Worker worktree path")]
+        worktree: Option<String>,
+        #[arg(long)]
+        branch: Option<String>,
+        #[arg(long, help = "Write ownership even when no other fields are supplied")]
+        set: bool,
         #[arg(long, help = "Print machine-readable JSON")]
         json: bool,
     },
@@ -307,6 +334,50 @@ pub fn run(data: PathBuf, command: ContextCommand) -> Result<()> {
                 }
             }
         }
+        ContextCommand::Ownership {
+            run,
+            worker,
+            globs,
+            worktree,
+            branch,
+            set,
+            json,
+        } => {
+            let run = resolve_run(run.run.as_deref())?;
+            ensure_context_run(&store, run)?;
+            let writing = set || !globs.is_empty() || worktree.is_some() || branch.is_some();
+            let selected_worker = worker.or_else(worker_env);
+            if writing {
+                let worker = selected_worker
+                    .ok_or_else(|| eyre!("pass --worker or set HYPERLATTICE_WORKER_ID"))?;
+                let ownership = OwnershipRecord {
+                    worker,
+                    worktree_path: worktree,
+                    branch,
+                    globs,
+                    updated_at: Utc::now(),
+                };
+                let update = store.set_ownership(run, &ownership)?;
+                if json {
+                    print_json(&json!({ "ownership": ownership, "update": update }))?;
+                } else {
+                    println!("ownership\t{}\t{}", ownership.worker, update.sequence);
+                }
+            } else if let Some(worker) = selected_worker {
+                let ownership = store
+                    .ownership_for_worker(run, &worker)?
+                    .ok_or_else(|| eyre!("no ownership for worker {worker} in run {run}"))?;
+                print_ownership(&ownership, json)?;
+            } else {
+                let ownership = store.ownership(run)?;
+                if ownership.is_empty() {
+                    return Err(eyre!("no ownership records in run {run}"));
+                }
+                for record in ownership {
+                    print_ownership(&record, json)?;
+                }
+            }
+        }
         ContextCommand::Watch {
             run,
             json,
@@ -363,6 +434,22 @@ pub fn run(data: PathBuf, command: ContextCommand) -> Result<()> {
                 println!("{preamble}");
             }
         }
+    }
+    Ok(())
+}
+
+fn print_ownership(ownership: &OwnershipRecord, json: bool) -> Result<()> {
+    if json {
+        return print_json(ownership);
+    }
+    println!(
+        "{}\t{}\t{}",
+        terminal_safe(&ownership.worker),
+        terminal_safe(ownership.worktree_path.as_deref().unwrap_or("-")),
+        terminal_safe(ownership.branch.as_deref().unwrap_or("-"))
+    );
+    for glob in &ownership.globs {
+        println!("- {}", terminal_safe(glob));
     }
     Ok(())
 }

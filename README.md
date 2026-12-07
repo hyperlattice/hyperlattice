@@ -132,11 +132,12 @@ hyperlattice context brief --run "$run" --set "fix the regression" --verify "car
 hyperlattice context set repro-command "cargo test -p hyperlattice --test context" --run "$run" --worker investigator
 hyperlattice context get repro-command --run "$run"
 hyperlattice context handoff --run "$run" --worker investigator --summary "found the failing path" --file crates/tui/src/main.rs --status ok
+hyperlattice context ownership --run "$run" --worker investigator --glob "crates/tui/**" --branch investigator-fix
 hyperlattice context preamble --run "$run" --worker reviewer
 hyperlattice context watch --run "$run" --json
 ```
 
-`context init` prints a run id; worker commands also accept `HYPERLATTICE_RUN_ID` instead of repeated `--run` flags, and `HYPERLATTICE_WORKER_ID` supplies the author label. `context list` shows versioned keys and bounded previews without loading full values, `context handoff` records the worker summary/changed files/verification state/open questions, and `context preamble` renders a size-capped worker briefing with ownership, key previews, and recent handoffs (`--max-bytes`, default 4096). `context watch` streams pull-based `run_created`, `brief`, `entry`, `handoff`, and `ownership` update notifications without duplicating payloads; consumers fetch the current value only when they need it. State lives in `context.sqlite3` under the Hyperlattice data directory and is safe for concurrent local CLI workers.
+`context init` prints a run id; worker commands also accept `HYPERLATTICE_RUN_ID` instead of repeated `--run` flags, and `HYPERLATTICE_WORKER_ID` supplies the author label. `context list` shows versioned keys and bounded previews without loading full values, `context handoff` records or reads the worker summary/changed files/verification state/open questions, `context ownership` records or reads worker-owned globs/worktrees/branches, and `context preamble` renders a size-capped worker briefing with ownership, key previews, and recent handoffs (`--max-bytes`, default 4096). `context watch` streams pull-based `run_created`, `brief`, `entry`, `handoff`, and `ownership` update notifications without duplicating payloads; consumers fetch the current value only when they need it. State lives in `context.sqlite3` under the Hyperlattice data directory and is safe for concurrent local CLI workers.
 
 In assistant replies, wrap inline math in `$...$` or `\(...\)` and a standalone equation in `$$...$$` or
 `\[...\]`. A standalone equation may span several lines. For example,

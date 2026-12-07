@@ -131,6 +131,7 @@ impl ContextStore {
                 worktree_path TEXT,
                 branch TEXT,
                 globs TEXT NOT NULL,
+                globs_preview TEXT NOT NULL,
                 updated_at TEXT NOT NULL,
                 PRIMARY KEY (run_id, worker)
             );
@@ -142,15 +143,7 @@ impl ContextStore {
                 worker TEXT,
                 created_at TEXT NOT NULL
             );
-            CREATE INDEX IF NOT EXISTS context_events_run_sequence
-                ON context_events(run_id, id);
-            CREATE INDEX IF NOT EXISTS context_entries_run_preamble
-                ON context_entries(run_id, updated_at DESC, key, value_preview, author_worker, version);
-            CREATE INDEX IF NOT EXISTS context_entries_run_summary
-                ON context_entries(run_id, key, value_preview, author_worker, version, updated_at);
-            CREATE INDEX IF NOT EXISTS handoffs_run_preamble
-                ON handoffs(run_id, updated_at DESC, worker, verification_status, summary_preview);
-            PRAGMA user_version = 2;",
+            PRAGMA user_version = 3;",
         )?;
         migrate_column(
             &connection,
@@ -165,6 +158,27 @@ impl ContextStore {
             "summary_preview",
             "ALTER TABLE handoffs ADD COLUMN summary_preview TEXT NOT NULL DEFAULT ''",
             "UPDATE handoffs SET summary_preview = substr(summary, 1, 160) WHERE summary_preview = ''",
+        )?;
+        if migrate_column(
+            &connection,
+            "ownership",
+            "globs_preview",
+            "ALTER TABLE ownership ADD COLUMN globs_preview TEXT NOT NULL DEFAULT '[]'",
+            "",
+        )? {
+            backfill_ownership_previews(&connection)?;
+        }
+        connection.execute_batch(
+            "CREATE INDEX IF NOT EXISTS context_events_run_sequence
+                ON context_events(run_id, id);
+            CREATE INDEX IF NOT EXISTS context_entries_run_preamble
+                ON context_entries(run_id, updated_at DESC, key, value_preview, author_worker, version);
+            CREATE INDEX IF NOT EXISTS context_entries_run_summary
+                ON context_entries(run_id, key, value_preview, author_worker, version, updated_at);
+            CREATE INDEX IF NOT EXISTS handoffs_run_preamble
+                ON handoffs(run_id, updated_at DESC, worker, verification_status, summary_preview);
+            CREATE INDEX IF NOT EXISTS ownership_run_preview
+                ON ownership(run_id, worker, globs_preview, branch);",
         )?;
         Ok(Self { connection, path })
     }
@@ -560,12 +574,13 @@ impl ContextStore {
         self.ensure_run(run)?;
         let transaction = self.connection.transaction()?;
         transaction.execute(
-            "INSERT INTO ownership (run_id, worker, worktree_path, branch, globs, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            "INSERT INTO ownership (run_id, worker, worktree_path, branch, globs, globs_preview, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT(run_id, worker) DO UPDATE SET
                 worktree_path = excluded.worktree_path,
                 branch = excluded.branch,
                 globs = excluded.globs,
+                globs_preview = excluded.globs_preview,
                 updated_at = excluded.updated_at",
             params![
                 run.to_string(),
@@ -573,6 +588,7 @@ impl ContextStore {
                 ownership.worktree_path,
                 ownership.branch,
                 serde_json::to_string(&ownership.globs)?,
+                serde_json::to_string(&globs_preview(&ownership.globs))?,
                 ownership.updated_at.to_rfc3339(),
             ],
         )?;
@@ -622,7 +638,30 @@ impl ContextStore {
         .collect()
     }
 
-    fn ownership_for_worker(
+    fn ownership_preview_for_worker(
+        &self,
+        run: OrchestrationRunId,
+        worker: &str,
+    ) -> Result<Option<(Vec<String>, Option<String>)>> {
+        let mut statement = self.connection.prepare_cached(
+            "SELECT globs_preview, branch
+             FROM ownership INDEXED BY ownership_run_preview
+             WHERE run_id = ?1 AND worker = ?2",
+        )?;
+        statement
+            .query_row(params![run.to_string(), worker], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+            })
+            .optional()?
+            .map(|(globs, branch)| {
+                serde_json::from_str(&globs)
+                    .map(|globs| (globs, branch))
+                    .map_err(Into::into)
+            })
+            .transpose()
+    }
+
+    pub fn ownership_for_worker(
         &self,
         run: OrchestrationRunId,
         worker: &str,
@@ -742,13 +781,13 @@ impl ContextStore {
         }
 
         if let Some(worker) = worker
-            && let Some(record) = self.ownership_for_worker(run, worker)?
+            && let Some((globs, branch)) = self.ownership_preview_for_worker(run, worker)?
         {
             preamble.push_str("Owned paths:\n");
-            for glob in record.globs.iter().take(16) {
+            for glob in &globs {
                 preamble.push_str(&format!("- {}\n", first_line(glob, 120)));
             }
-            if let Some(branch) = &record.branch {
+            if let Some(branch) = &branch {
                 preamble.push_str(&format!("Branch: {}\n", first_line(branch, 120)));
             }
         }
@@ -839,15 +878,54 @@ fn migrate_column(
     column: &str,
     alter: &str,
     backfill: &str,
-) -> rusqlite::Result<()> {
+) -> rusqlite::Result<bool> {
     let mut statement = connection.prepare(&format!("PRAGMA table_info({table})"))?;
     let exists = statement
         .query_map([], |row| row.get::<_, String>(1))?
         .any(|name| name.is_ok_and(|name| name == column));
     if !exists {
-        connection.execute_batch(&format!("{alter};{backfill};"))?;
+        let migration = if backfill.is_empty() {
+            format!("{alter};")
+        } else {
+            format!("{alter};{backfill};")
+        };
+        connection.execute_batch(&migration)?;
+    }
+    Ok(!exists)
+}
+
+fn backfill_ownership_previews(connection: &Connection) -> Result<()> {
+    let mut select = connection.prepare("SELECT run_id, worker, globs FROM ownership")?;
+    let updates = {
+        let rows = select.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        let mut updates = Vec::new();
+        for row in rows {
+            let (run, worker, globs) = row?;
+            let globs: Vec<String> = serde_json::from_str(&globs)?;
+            updates.push((run, worker, serde_json::to_string(&globs_preview(&globs))?));
+        }
+        updates
+    };
+    let mut update = connection
+        .prepare("UPDATE ownership SET globs_preview = ?3 WHERE run_id = ?1 AND worker = ?2")?;
+    for (run, worker, preview) in updates {
+        update.execute(params![run, worker, preview])?;
     }
     Ok(())
+}
+
+fn globs_preview(globs: &[String]) -> Vec<String> {
+    globs
+        .iter()
+        .take(16)
+        .map(|glob| preview(glob, 120))
+        .collect()
 }
 
 fn preview(text: &str, max_chars: usize) -> String {
@@ -1135,6 +1213,67 @@ mod tests {
         assert_eq!(brief.goal, "goal");
         assert_eq!(brief.constraints, "constraints");
         assert_eq!(brief.verification_commands, commands);
+    }
+
+    #[test]
+    fn legacy_ownership_databases_gain_bounded_previews() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("context.db");
+        let run = OrchestrationRunId::random();
+        let long_glob = format!("crates/{}**", "x".repeat(200));
+        {
+            let connection = Connection::open(&path).unwrap();
+            connection
+                .execute_batch(
+                    "CREATE TABLE runs (
+                        run_id TEXT PRIMARY KEY,
+                        project_id TEXT,
+                        name TEXT NOT NULL DEFAULT '',
+                        goal TEXT NOT NULL DEFAULT '',
+                        constraints TEXT NOT NULL DEFAULT '',
+                        verification_commands TEXT NOT NULL DEFAULT '[]',
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL
+                    );
+                    CREATE TABLE ownership (
+                        run_id TEXT NOT NULL,
+                        worker TEXT NOT NULL,
+                        worktree_path TEXT,
+                        branch TEXT,
+                        globs TEXT NOT NULL,
+                        updated_at TEXT NOT NULL,
+                        PRIMARY KEY (run_id, worker)
+                    );",
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO runs (run_id, created_at, updated_at) VALUES (?1, ?2, ?2)",
+                    params![run.to_string(), Utc::now().to_rfc3339()],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO ownership (run_id, worker, branch, globs, updated_at)
+                     VALUES (?1, 'worker-a', 'main', ?2, ?3)",
+                    params![
+                        run.to_string(),
+                        serde_json::to_string(&vec![long_glob.clone()]).unwrap(),
+                        Utc::now().to_rfc3339()
+                    ],
+                )
+                .unwrap();
+        }
+
+        let store = ContextStore::open(&path).unwrap();
+        let preamble = store.render_preamble(run, Some("worker-a"), 4096).unwrap();
+        assert!(preamble.contains(&"x".repeat(100)));
+        assert!(!preamble.contains(&long_glob));
+        let ownership = store
+            .ownership_for_worker(run, "worker-a")
+            .unwrap()
+            .unwrap();
+        assert_eq!(ownership.globs, vec![long_glob]);
     }
 
     #[test]

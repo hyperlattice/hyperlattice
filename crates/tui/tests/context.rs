@@ -259,3 +259,48 @@ fn handoff_write_options_without_summary_are_rejected() {
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(stderr.contains("require --summary"), "{stderr}");
 }
+
+#[test]
+fn ownership_round_trips_and_appears_in_preamble() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = init_run(dir.path());
+    let output = context(
+        dir.path(),
+        &[
+            "ownership",
+            "--run",
+            &run,
+            "--worker",
+            "worker-a",
+            "--glob",
+            "crates/engine/**",
+            "--glob",
+            "crates/tui/**",
+            "--worktree",
+            "/tmp/worker-a",
+            "--branch",
+            "worker-a-branch",
+            "--json",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(0));
+
+    let output = context(
+        dir.path(),
+        &["ownership", "--run", &run, "--worker", "worker-a", "--json"],
+    );
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let ownership: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(ownership["globs"][0], "crates/engine/**");
+    assert_eq!(ownership["branch"], "worker-a-branch");
+
+    let output = context(
+        dir.path(),
+        &["preamble", "--run", &run, "--worker", "worker-a"],
+    );
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("crates/engine/**"), "{stdout}");
+    assert!(stdout.contains("worker-a-branch"), "{stdout}");
+}
