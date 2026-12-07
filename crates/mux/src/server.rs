@@ -2802,7 +2802,7 @@ struct CaptureOptions {
     format: CaptureFormat,
     trim: bool,
     unwrap: bool,
-    since_revision: Option<u64>,
+    since_revision: Option<String>,
 }
 
 fn capture(
@@ -2830,13 +2830,16 @@ fn capture(
         CaptureFormat::Vt => 1,
         CaptureFormat::Html => 2,
     };
-    // Revisions are opaque to clients. The low bits include the rendering options
-    // so changing format, trim, or unwrap cannot reuse an incompatible payload.
-    let revision = (pane.dirty.load(Ordering::Relaxed) << 4)
-        | format_bits
-        | u64::from(trim) << 2
-        | u64::from(unwrap) << 3;
-    let unchanged = since_revision == Some(revision);
+    // Revisions are opaque to clients. They include pane identity and rendering
+    // options so focus or capture-option changes cannot reuse an incompatible payload.
+    let revision = format!(
+        "{}:{}:{format_bits}:{}:{}",
+        pane.id,
+        pane.dirty.load(Ordering::Relaxed),
+        u8::from(trim),
+        u8::from(unwrap)
+    );
+    let unchanged = since_revision.as_deref() == Some(revision.as_str());
     let bytes = if unchanged {
         Vec::new()
     } else {

@@ -23,7 +23,7 @@ async fn capture(
     client: &MuxClient,
     pane: &hl_mux::model::PaneId,
     session: &str,
-    since_revision: Option<u64>,
+    since_revision: Option<String>,
 ) -> hl_mux::wire::CaptureResult {
     let Response::Capture(capture) = client
         .request(Request::Capture {
@@ -130,7 +130,7 @@ async fn main() {
     let mut unchanged = 0usize;
     for _ in 0..rounds {
         for (pane, revision) in pane_ids.iter().zip(&revisions) {
-            let capture = capture(&client, pane, &session, Some(*revision)).await;
+            let capture = capture(&client, pane, &session, Some(revision.clone())).await;
             conditional_memory += serde_json::to_vec(&capture).unwrap().len();
             unchanged += usize::from(capture.unchanged);
         }

@@ -2044,7 +2044,7 @@ async fn conditional_capture_returns_empty_payload_until_revision_changes() {
     };
     let pane = created.pane_ids[0].clone();
     let session = created.session_id.to_string();
-    let capture = async |since_revision: Option<u64>| {
+    let capture = async |since_revision: Option<String>| {
         let Response::Capture(capture) = client
             .request(Request::Capture {
                 pane: Some(pane.to_string()),
@@ -2086,9 +2086,9 @@ async fn conditional_capture_returns_empty_payload_until_revision_changes() {
     };
     tokio::time::sleep(Duration::from_millis(100)).await;
     let settled = capture(None).await;
-    assert!(settled.revision >= initial.revision);
+    assert!(!initial.revision.is_empty());
 
-    let unchanged = capture(Some(settled.revision)).await;
+    let unchanged = capture(Some(settled.revision.clone())).await;
     assert!(unchanged.unchanged);
     assert_eq!(unchanged.revision, settled.revision);
     assert!(unchanged.bytes_base64.is_empty());
@@ -2101,7 +2101,7 @@ async fn conditional_capture_returns_empty_payload_until_revision_changes() {
             format: hl_mux::model::CaptureFormat::Vt,
             trim: true,
             unwrap: false,
-            since_revision: Some(settled.revision),
+            since_revision: Some(settled.revision.clone()),
         })
         .await
         .unwrap()
@@ -2110,13 +2110,47 @@ async fn conditional_capture_returns_empty_payload_until_revision_changes() {
     };
     assert!(!different_format.unchanged);
 
+    let Response::CreatedPane(_) = client
+        .request(Request::CreatePane {
+            session: Some(session.clone()),
+            window: None,
+            anchor: None,
+            direction: Some(hl_mux::model::SplitDirection::Right),
+            ratio: 50,
+            new_window: false,
+            focus: true,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let Response::Capture(focus_changed) = client
+        .request(Request::Capture {
+            pane: None,
+            session: Some(session.clone()),
+            window: None,
+            format: hl_mux::model::CaptureFormat::Text,
+            trim: true,
+            unwrap: false,
+            since_revision: Some(settled.revision.clone()),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert_ne!(focus_changed.pane, pane);
+    assert!(!focus_changed.unchanged);
+
     client
         .input(&pane, b"echo conditional-second\n")
         .await
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     let changed = loop {
-        let capture = capture(Some(settled.revision)).await;
+        let capture = capture(Some(settled.revision.clone())).await;
         if !capture.unchanged {
             let text = String::from_utf8_lossy(
                 &base64::Engine::decode(
@@ -2136,5 +2170,5 @@ async fn conditional_capture_returns_empty_payload_until_revision_changes() {
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     };
-    assert!(changed.revision > settled.revision);
+    assert_ne!(changed.revision, settled.revision);
 }

@@ -136,7 +136,7 @@ pub enum MuxCommand {
         #[arg(long)]
         unwrap: bool,
         #[arg(long, help = "Return no payload when the pane revision is unchanged")]
-        since_revision: Option<u64>,
+        since_revision: Option<String>,
         #[arg(long)]
         json: bool,
     },
