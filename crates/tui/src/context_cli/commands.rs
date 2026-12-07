@@ -181,7 +181,7 @@ pub(super) fn ownership(store: &mut ContextStore, scope: ContextScopeArgs, json:
                                 out,
                                 "{}\t{}\t",
                                 terminal_safe(&ownership.worker.to_string()),
-                                ownership.branch.as_deref().unwrap_or("-")
+                                terminal_safe(ownership.branch.as_deref().unwrap_or("-"))
                             )?;
                             for (index, glob) in ownership.owned_globs.iter().enumerate() {
                                 if index > 0 {
