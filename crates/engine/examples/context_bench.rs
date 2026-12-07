@@ -1,0 +1,335 @@
+//! Manual large-context benchmark comparing the SQLite blackboard with a
+//! structured-file blackboard that materializes the full JSON document.
+//! Run with `cargo run --release -p hl-engine --example context_bench -- <mode>`.
+
+use hl_core::{ContextScope, OrchestrationRunId};
+use hl_engine::context::ContextStore;
+use rusqlite::params;
+use serde::Deserialize;
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{BufWriter, Write};
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+#[derive(Deserialize)]
+struct NaiveContext {
+    entries: BTreeMap<String, String>,
+}
+
+fn main() {
+    let mode = std::env::args().nth(1).unwrap_or_else(|| "help".into());
+    let root = std::env::args()
+        .nth(2)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp/hyperlattice-context-bench"));
+    let entries = env_usize("CONTEXT_BENCH_ENTRIES", 50_000);
+    let value_len = env_usize("CONTEXT_BENCH_VALUE_LEN", 4096);
+    let lookups = env_usize("CONTEXT_BENCH_LOOKUPS", 20);
+    let result = match mode.as_str() {
+        "seed" => seed(&root, entries, value_len),
+        "sqlite-write" => sqlite_write(&root, entries, value_len),
+        "sqlite-write-batch" => sqlite_write_batch(&root, entries, value_len),
+        "sqlite-lookup" => sqlite_lookup(&root, entries, lookups),
+        "naive-lookup" => naive_lookup(&root, entries, lookups),
+        "sqlite-scan" => sqlite_scan(&root),
+        "naive-scan" => naive_scan(&root),
+        "sqlite-preamble" => sqlite_preamble(&root),
+        "naive-preamble" => naive_preamble(&root),
+        "sqlite-list" => sqlite_list(&root),
+        "naive-list" => naive_list(&root),
+        _ => {
+            eprintln!(
+                "usage: context_bench seed|sqlite-write|sqlite-write-batch|sqlite-lookup|naive-lookup|sqlite-preamble|naive-preamble|sqlite-scan|naive-scan|sqlite-list|naive-list [dir]"
+            );
+            std::process::exit(2);
+        }
+    };
+    match result {
+        Ok(report) => println!("{report} peak_rss_kib={}", peak_rss_kib()),
+        Err(error) => {
+            eprintln!("{mode} failed: {error}");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn env_usize(name: &str, default: usize) -> usize {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(default)
+}
+
+fn scope() -> ContextScope {
+    ContextScope::Run(OrchestrationRunId::from_u128(424242))
+}
+
+fn key(index: usize) -> String {
+    format!("contract-{index:08}")
+}
+
+fn value(len: usize) -> String {
+    "x".repeat(len)
+}
+
+fn sqlite_db(root: &Path) -> PathBuf {
+    root.join("sqlite/context.sqlite3")
+}
+
+fn naive_file(root: &Path) -> PathBuf {
+    root.join("naive-context.json")
+}
+
+fn seed(root: &Path, entries: usize, value_len: usize) -> Result<String, String> {
+    let started = Instant::now();
+    if root.exists() {
+        fs::remove_dir_all(root).map_err(|error| error.to_string())?;
+    }
+    fs::create_dir_all(root.join("sqlite")).map_err(|error| error.to_string())?;
+    let store = ContextStore::open(&root.join("sqlite")).map_err(|error| error.to_string())?;
+    drop(store);
+    let connection =
+        rusqlite::Connection::open(sqlite_db(root)).map_err(|error| error.to_string())?;
+    let transaction = connection
+        .unchecked_transaction()
+        .map_err(|error| error.to_string())?;
+    {
+        let mut insert = transaction
+            .prepare(
+                "INSERT INTO entries(scope, key, value, author_worker, version, updated_at)
+                 VALUES (?1, ?2, ?3, 'bench', 1, 0)",
+            )
+            .map_err(|error| error.to_string())?;
+        let scope = scope().storage_key();
+        let value = value(value_len);
+        for index in 0..entries {
+            insert
+                .execute(params![scope, key(index), value])
+                .map_err(|error| error.to_string())?;
+        }
+    }
+    transaction.commit().map_err(|error| error.to_string())?;
+    drop(connection);
+
+    let output = fs::File::create(naive_file(root)).map_err(|error| error.to_string())?;
+    let mut writer = BufWriter::with_capacity(1024 * 1024, output);
+    writer
+        .write_all(b"{\"entries\":{")
+        .map_err(|error| error.to_string())?;
+    let value = value(value_len);
+    for index in 0..entries {
+        if index != 0 {
+            writer.write_all(b",").map_err(|error| error.to_string())?;
+        }
+        write!(writer, "\"{}\":\"{}\"", key(index), value).map_err(|error| error.to_string())?;
+    }
+    writer
+        .write_all(b"}}\n")
+        .map_err(|error| error.to_string())?;
+    writer.flush().map_err(|error| error.to_string())?;
+    Ok(format!(
+        "seeded entries={entries} value_len={value_len} elapsed_ms={:.3}",
+        started.elapsed().as_secs_f64() * 1000.0
+    ))
+}
+
+fn lookup_keys(entries: usize, lookups: usize) -> impl Iterator<Item = String> {
+    let stride = (entries / lookups.max(1)).max(1);
+    (0..lookups).map(move |index| key((index * stride) % entries))
+}
+
+fn sqlite_write(root: &Path, entries: usize, value_len: usize) -> Result<String, String> {
+    let mut store = ContextStore::open(&root.join("sqlite")).map_err(|error| error.to_string())?;
+    let worker = hl_core::WorkerLabel::new("bench-writer");
+    let value = value(value_len);
+    let started = Instant::now();
+    for index in 0..entries {
+        store
+            .set_entry(scope(), &format!("write-{index:08}"), &value, Some(&worker))
+            .map_err(|error| error.to_string())?;
+    }
+    let elapsed = started.elapsed();
+    Ok(format!(
+        "sqlite_write writes={entries} total_ms={:.3} per_write_us={:.3}",
+        elapsed.as_secs_f64() * 1000.0,
+        elapsed.as_secs_f64() * 1_000_000.0 / entries as f64
+    ))
+}
+
+fn sqlite_write_batch(root: &Path, entries: usize, value_len: usize) -> Result<String, String> {
+    let mut store = ContextStore::open(&root.join("sqlite")).map_err(|error| error.to_string())?;
+    let worker = hl_core::WorkerLabel::new("bench-writer");
+    let value = value(value_len);
+    let started = Instant::now();
+    let written = store
+        .set_entries(
+            scope(),
+            (0..entries).map(|index| (format!("batch-{index:08}"), value.clone())),
+            Some(&worker),
+        )
+        .map_err(|error| error.to_string())?;
+    let elapsed = started.elapsed();
+    Ok(format!(
+        "sqlite_write_batch writes={written} total_ms={:.3} per_write_us={:.3}",
+        elapsed.as_secs_f64() * 1000.0,
+        elapsed.as_secs_f64() * 1_000_000.0 / written.max(1) as f64
+    ))
+}
+
+fn sqlite_lookup(root: &Path, entries: usize, lookups: usize) -> Result<String, String> {
+    let store = ContextStore::open(&root.join("sqlite")).map_err(|error| error.to_string())?;
+    let started = Instant::now();
+    let mut bytes = 0usize;
+    for key in lookup_keys(entries, lookups) {
+        bytes += store
+            .entry(scope(), &key)
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| format!("missing {key}"))?
+            .value
+            .len();
+    }
+    let elapsed = started.elapsed();
+    Ok(format!(
+        "sqlite_lookup lookups={lookups} bytes={bytes} total_ms={:.3} per_lookup_us={:.3}",
+        elapsed.as_secs_f64() * 1000.0,
+        elapsed.as_secs_f64() * 1_000_000.0 / lookups as f64
+    ))
+}
+
+fn naive_lookup(root: &Path, entries: usize, lookups: usize) -> Result<String, String> {
+    let started = Instant::now();
+    let mut bytes = 0usize;
+    for key in lookup_keys(entries, lookups) {
+        let data = fs::read(naive_file(root)).map_err(|error| error.to_string())?;
+        let context: NaiveContext =
+            serde_json::from_slice(&data).map_err(|error| error.to_string())?;
+        bytes += context
+            .entries
+            .get(&key)
+            .ok_or_else(|| format!("missing {key}"))?
+            .len();
+    }
+    let elapsed = started.elapsed();
+    Ok(format!(
+        "naive_lookup lookups={lookups} bytes={bytes} total_ms={:.3} per_lookup_us={:.3}",
+        elapsed.as_secs_f64() * 1000.0,
+        elapsed.as_secs_f64() * 1_000_000.0 / lookups as f64
+    ))
+}
+
+fn sqlite_scan(root: &Path) -> Result<String, String> {
+    let store = ContextStore::open(&root.join("sqlite")).map_err(|error| error.to_string())?;
+    let started = Instant::now();
+    let (rows, bytes) = store
+        .fold_entries(scope(), (0usize, 0usize), |(rows, bytes), entry| {
+            (rows + 1, bytes + entry.key.len() + entry.value.len())
+        })
+        .map_err(|error| error.to_string())?;
+    let elapsed = started.elapsed();
+    Ok(format!(
+        "sqlite_scan rows={rows} bytes={bytes} elapsed_ms={:.3}",
+        elapsed.as_secs_f64() * 1000.0
+    ))
+}
+
+fn naive_scan(root: &Path) -> Result<String, String> {
+    let started = Instant::now();
+    let data = fs::read(naive_file(root)).map_err(|error| error.to_string())?;
+    let context: NaiveContext = serde_json::from_slice(&data).map_err(|error| error.to_string())?;
+    let bytes = context
+        .entries
+        .iter()
+        .map(|(key, value)| key.len() + value.len())
+        .sum::<usize>();
+    let elapsed = started.elapsed();
+    Ok(format!(
+        "naive_scan rows={} bytes={bytes} elapsed_ms={:.3}",
+        context.entries.len(),
+        elapsed.as_secs_f64() * 1000.0
+    ))
+}
+
+fn sqlite_preamble(root: &Path) -> Result<String, String> {
+    let store = ContextStore::open(&root.join("sqlite")).map_err(|error| error.to_string())?;
+    let started = Instant::now();
+    let mut bytes = 0usize;
+    for _ in 0..100 {
+        bytes += store
+            .render_preamble(scope(), 4096)
+            .map_err(|error| error.to_string())?
+            .len();
+    }
+    let elapsed = started.elapsed();
+    Ok(format!(
+        "sqlite_preamble renders=100 bytes={bytes} total_ms={:.3} per_render_us={:.3}",
+        elapsed.as_secs_f64() * 1000.0,
+        elapsed.as_secs_f64() * 10_000.0
+    ))
+}
+
+fn naive_preamble(root: &Path) -> Result<String, String> {
+    let started = Instant::now();
+    let data = fs::read(naive_file(root)).map_err(|error| error.to_string())?;
+    let context: NaiveContext = serde_json::from_slice(&data).map_err(|error| error.to_string())?;
+    let mut preamble = String::with_capacity(4096);
+    for key in context.entries.keys() {
+        if preamble.len() >= 4096 {
+            break;
+        }
+        preamble.push_str(key);
+        preamble.push('\n');
+    }
+    preamble.truncate(4096);
+    let elapsed = started.elapsed();
+    Ok(format!(
+        "naive_preamble renders=1 bytes={} total_ms={:.3} per_render_us={:.3}",
+        preamble.len(),
+        elapsed.as_secs_f64() * 1000.0,
+        elapsed.as_secs_f64() * 1_000_000.0
+    ))
+}
+
+fn sqlite_list(root: &Path) -> Result<String, String> {
+    let store = ContextStore::open(&root.join("sqlite")).map_err(|error| error.to_string())?;
+    let started = Instant::now();
+    let (rows, bytes) = store
+        .fold_entry_keys(scope(), (0usize, 0usize), |(rows, bytes), key, _version| {
+            (rows + 1, bytes + key.len())
+        })
+        .map_err(|error| error.to_string())?;
+    let elapsed = started.elapsed();
+    Ok(format!(
+        "sqlite_list rows={rows} key_bytes={bytes} elapsed_ms={:.3}",
+        elapsed.as_secs_f64() * 1000.0
+    ))
+}
+
+fn naive_list(root: &Path) -> Result<String, String> {
+    let started = Instant::now();
+    let data = fs::read(naive_file(root)).map_err(|error| error.to_string())?;
+    let context: NaiveContext = serde_json::from_slice(&data).map_err(|error| error.to_string())?;
+    let bytes = context.entries.keys().map(String::len).sum::<usize>();
+    let elapsed = started.elapsed();
+    Ok(format!(
+        "naive_list rows={} key_bytes={bytes} elapsed_ms={:.3}",
+        context.entries.len(),
+        elapsed.as_secs_f64() * 1000.0
+    ))
+}
+
+fn peak_rss_kib() -> usize {
+    fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|status| {
+            status
+                .lines()
+                .find_map(|line| line.strip_prefix("VmHWM:").map(str::to_owned))
+        })
+        .and_then(|line| {
+            line.split_whitespace()
+                .next()
+                .and_then(|value| value.parse().ok())
+        })
+        .unwrap_or(0)
+}

@@ -1,0 +1,190 @@
+use serde_json::Value;
+use std::path::Path;
+use std::process::{Command, Output};
+
+const RUN: &str = "00000000-0000-0000-0000-000000000042";
+
+fn context(dir: &Path, worker: &str, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_hyperlattice"))
+        .arg("--config-dir")
+        .arg(dir.join("config"))
+        .arg("--data-dir")
+        .arg(dir.join("data"))
+        .arg("context")
+        .args(args)
+        .env("HYPERLATTICE_WORKER_ID", worker)
+        .output()
+        .unwrap()
+}
+
+fn assert_ok(output: &Output) {
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn json_lines(output: &Output) -> Vec<Value> {
+    String::from_utf8(output.stdout.clone())
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+#[test]
+fn context_round_trips_across_isolated_worker_processes() {
+    let dir = tempfile::tempdir().unwrap();
+    assert_ok(&context(
+        dir.path(),
+        "lead",
+        &[
+            "brief",
+            "--run",
+            RUN,
+            "--set",
+            "build the blackboard",
+            "--constraint",
+            "bounded context",
+            "--verify",
+            "cargo test --workspace",
+        ],
+    ));
+    assert_ok(&context(
+        dir.path(),
+        "worker-a",
+        &["set", "contract", "sqlite-backed", "--run", RUN],
+    ));
+    assert_ok(&context(
+        dir.path(),
+        "worker-b",
+        &["set", "verification", "passing", "--run", RUN],
+    ));
+
+    let output = context(dir.path(), "reader", &["get", "contract", "--run", RUN]);
+    assert_ok(&output);
+    assert_eq!(output.stdout, b"sqlite-backed\n");
+
+    let output = context(dir.path(), "reader", &["list", "--run", RUN, "--json"]);
+    assert_ok(&output);
+    let rows = json_lines(&output);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["key"], "contract");
+    assert_eq!(rows[0]["author_worker"], "worker-a");
+    assert_eq!(rows[1]["key"], "verification");
+    assert_eq!(rows[1]["author_worker"], "worker-b");
+
+    assert_ok(&context(
+        dir.path(),
+        "worker-a",
+        &[
+            "handoff",
+            "--run",
+            RUN,
+            "--summary",
+            "store implemented",
+            "--files",
+            "crates/engine/src/context.rs",
+            "--status",
+            "blocked",
+            "--question",
+            "review?",
+        ],
+    ));
+
+    let output = context(
+        dir.path(),
+        "reader",
+        &["watch", "--run", RUN, "--after", "0", "--once", "--json"],
+    );
+    assert_ok(&output);
+    let events = json_lines(&output);
+    assert_eq!(events.len(), 4);
+    assert_eq!(events[0]["kind"], "brief");
+    assert_eq!(events[1]["kind"], "entry");
+    assert_eq!(events[2]["kind"], "entry");
+    assert_eq!(events[3]["kind"], "handoff");
+    assert!(events.windows(2).all(|pair| {
+        pair[0]["sequence"].as_u64().unwrap() < pair[1]["sequence"].as_u64().unwrap()
+    }));
+}
+
+#[test]
+fn preamble_is_bounded_and_omits_entry_values() {
+    let dir = tempfile::tempdir().unwrap();
+    assert_ok(&context(
+        dir.path(),
+        "lead",
+        &["brief", "--run", RUN, "--set", "small preamble"],
+    ));
+    assert_ok(&context(
+        dir.path(),
+        "worker-a",
+        &["set", "contract", "large-value-not-injected", "--run", RUN],
+    ));
+    let output = context(
+        dir.path(),
+        "worker-b",
+        &["preamble", "--run", RUN, "--max-bytes", "240"],
+    );
+    assert_ok(&output);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.len() <= 240, "{stdout}");
+    assert!(stdout.contains("small preamble"), "{stdout}");
+    assert!(stdout.contains("contract"), "{stdout}");
+    assert!(!stdout.contains("large-value-not-injected"), "{stdout}");
+}
+
+#[test]
+fn project_scoped_context_is_isolated_from_run_context() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let project_arg = project.path().to_string_lossy().into_owned();
+    assert_ok(&context(
+        dir.path(),
+        "worker-a",
+        &["set", "shared", "project", "--project", &project_arg],
+    ));
+    assert_ok(&context(
+        dir.path(),
+        "worker-a",
+        &["set", "shared", "run", "--run", RUN],
+    ));
+
+    let output = context(
+        dir.path(),
+        "reader",
+        &["get", "shared", "--project", &project_arg],
+    );
+    assert_ok(&output);
+    assert_eq!(output.stdout, b"project\n");
+    let output = context(dir.path(), "reader", &["get", "shared", "--run", RUN]);
+    assert_ok(&output);
+    assert_eq!(output.stdout, b"run\n");
+}
+
+#[test]
+fn context_rejects_missing_run_and_invalid_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = context(dir.path(), "worker", &["get", "missing"]);
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("pass --run or set HYPERLATTICE_RUN_ID"),
+        "{stderr}"
+    );
+
+    let output = context(
+        dir.path(),
+        "worker",
+        &["set", "bad\nkey", "value", "--run", RUN],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("context key cannot contain control characters"),
+        "{stderr}"
+    );
+}

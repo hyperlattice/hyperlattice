@@ -1,0 +1,395 @@
+use chrono::Utc;
+use clap::{Subcommand, ValueEnum};
+use eyre::{Result, bail, eyre};
+use hl_core::{
+    ContextScope, HandoffRecord, OrchestrationRunId, ProjectId, VerificationStatus, WorkerLabel,
+};
+use hl_engine::context::{ContextStore, update_json};
+use std::io::Write;
+use std::path::PathBuf;
+use std::time::Duration;
+
+#[derive(Debug, Clone, clap::Args)]
+pub struct ContextScopeArgs {
+    #[arg(
+        long,
+        help = "Orchestration run UUID (defaults to HYPERLATTICE_RUN_ID)"
+    )]
+    run: Option<String>,
+    #[arg(
+        long,
+        conflicts_with = "run",
+        help = "Project UUID or project directory for project-scoped context"
+    )]
+    project: Option<String>,
+}
+
+impl ContextScopeArgs {
+    fn resolve(&self) -> Result<ContextScope> {
+        if let Some(project) = &self.project {
+            let project = project.trim();
+            if project.is_empty() {
+                bail!("--project cannot be empty");
+            }
+            if let Ok(id) = project.parse::<ProjectId>() {
+                return Ok(ContextScope::Project(id));
+            }
+            let path = PathBuf::from(project);
+            if path.is_dir() {
+                let path = path
+                    .canonicalize()
+                    .map_err(|error| eyre!("cannot resolve project directory: {error}"))?;
+                return Ok(ContextScope::Project(hl_engine::history::project_id(&path)));
+            }
+            bail!("--project must be a project UUID or an existing directory");
+        }
+        let run = self
+            .run
+            .clone()
+            .or_else(|| std::env::var("HYPERLATTICE_RUN_ID").ok())
+            .ok_or_else(|| eyre!("pass --run or set HYPERLATTICE_RUN_ID"))?;
+        let run = run
+            .trim()
+            .strip_prefix("run:")
+            .unwrap_or(run.trim())
+            .to_owned();
+        if run.is_empty() {
+            bail!("run id cannot be empty");
+        }
+        let run = run
+            .parse::<OrchestrationRunId>()
+            .map_err(|error| eyre!("invalid run id: {error}"))?;
+        Ok(ContextScope::Run(run))
+    }
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum CliVerificationStatus {
+    Ok,
+    Blocked,
+    Failed,
+}
+
+impl From<CliVerificationStatus> for VerificationStatus {
+    fn from(value: CliVerificationStatus) -> Self {
+        match value {
+            CliVerificationStatus::Ok => Self::Ok,
+            CliVerificationStatus::Blocked => Self::Blocked,
+            CliVerificationStatus::Failed => Self::Failed,
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ContextCommand {
+    #[command(about = "Print or update the shared run brief")]
+    Brief {
+        #[command(flatten)]
+        scope: ContextScopeArgs,
+        #[arg(long, help = "Set the run goal/brief text")]
+        set: Option<String>,
+        #[arg(
+            long = "constraint",
+            help = "Constraint to include when setting the brief"
+        )]
+        constraints: Vec<String>,
+        #[arg(
+            long = "verify",
+            help = "Verification command to include when setting the brief"
+        )]
+        verification: Vec<String>,
+        #[arg(long, help = "Print machine-readable JSON")]
+        json: bool,
+    },
+    #[command(about = "Set a shared context key")]
+    Set {
+        key: String,
+        value: String,
+        #[command(flatten)]
+        scope: ContextScopeArgs,
+        #[arg(long, help = "Print machine-readable JSON")]
+        json: bool,
+    },
+    #[command(about = "Get a shared context key")]
+    Get {
+        key: String,
+        #[command(flatten)]
+        scope: ContextScopeArgs,
+        #[arg(long, help = "Print machine-readable JSON")]
+        json: bool,
+    },
+    #[command(about = "List shared context keys")]
+    List {
+        #[command(flatten)]
+        scope: ContextScopeArgs,
+        #[arg(long, help = "Print newline-delimited JSON")]
+        json: bool,
+    },
+    #[command(about = "Publish a structured worker handoff")]
+    Handoff {
+        #[command(flatten)]
+        scope: ContextScopeArgs,
+        #[arg(long)]
+        summary: String,
+        #[arg(long = "files", help = "Changed file path; repeat for multiple files")]
+        files: Vec<PathBuf>,
+        #[arg(long)]
+        branch: Option<String>,
+        #[arg(long, value_enum, default_value_t = CliVerificationStatus::Ok)]
+        status: CliVerificationStatus,
+        #[arg(
+            long = "question",
+            help = "Open question; repeat for multiple questions"
+        )]
+        questions: Vec<String>,
+        #[arg(long, help = "Print machine-readable JSON")]
+        json: bool,
+    },
+    #[command(about = "Watch shared context updates")]
+    Watch {
+        #[command(flatten)]
+        scope: ContextScopeArgs,
+        #[arg(long, help = "Print newline-delimited JSON")]
+        json: bool,
+        #[arg(long, help = "Start after this update sequence")]
+        after: Option<u64>,
+        #[arg(long, help = "Exit after printing currently available updates")]
+        once: bool,
+        #[arg(long, default_value_t = 250, help = "Polling interval in milliseconds")]
+        interval_ms: u64,
+    },
+    #[command(about = "Render the bounded worker preamble")]
+    Preamble {
+        #[command(flatten)]
+        scope: ContextScopeArgs,
+        #[arg(long, default_value_t = 4096, help = "Maximum preamble size in bytes")]
+        max_bytes: usize,
+    },
+}
+
+fn context_worker() -> WorkerLabel {
+    let worker = std::env::var("HYPERLATTICE_WORKER_ID")
+        .ok()
+        .filter(|worker| !worker.trim().is_empty())
+        .unwrap_or_else(|| "cli".to_owned());
+    WorkerLabel::new(worker)
+}
+
+fn print_json_line(value: &impl serde::Serialize) -> Result<()> {
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    serde_json::to_writer(&mut out, value)?;
+    out.write_all(b"\n")?;
+    out.flush()?;
+    Ok(())
+}
+
+pub fn run(data_dir: PathBuf, command: ContextCommand) -> Result<()> {
+    let mut store = ContextStore::open(&data_dir).map_err(|error| eyre!("{error}"))?;
+    match command {
+        ContextCommand::Brief {
+            scope,
+            set,
+            constraints,
+            verification,
+            json,
+        } => {
+            let scope = scope.resolve()?;
+            if let Some(goal) = set {
+                if goal.trim().is_empty() {
+                    bail!("--set cannot be empty");
+                }
+                let existing = store.brief(scope).map_err(|error| eyre!("{error}"))?;
+                let constraints = if constraints.is_empty() {
+                    existing
+                        .as_ref()
+                        .map(|brief| brief.constraints.clone())
+                        .unwrap_or_default()
+                } else {
+                    constraints
+                };
+                let verification = if verification.is_empty() {
+                    existing
+                        .as_ref()
+                        .map(|brief| brief.verification_commands.clone())
+                        .unwrap_or_default()
+                } else {
+                    verification
+                };
+                let brief = store
+                    .set_brief(scope, &goal, &constraints, &verification)
+                    .map_err(|error| eyre!("{error}"))?;
+                if json {
+                    print_json_line(&brief)?;
+                } else {
+                    println!("Updated shared brief");
+                }
+                return Ok(());
+            }
+            let brief = store
+                .brief(scope)
+                .map_err(|error| eyre!("{error}"))?
+                .ok_or_else(|| eyre!("no shared brief exists for {scope}"))?;
+            if json {
+                print_json_line(&brief)?;
+            } else {
+                println!("{}", brief.goal);
+                if !brief.constraints.is_empty() {
+                    println!("Constraints:");
+                    for constraint in brief.constraints {
+                        println!("- {constraint}");
+                    }
+                }
+                if !brief.verification_commands.is_empty() {
+                    println!("Verification:");
+                    for command in brief.verification_commands {
+                        println!("- {command}");
+                    }
+                }
+            }
+        }
+        ContextCommand::Set {
+            key,
+            value,
+            scope,
+            json,
+        } => {
+            let scope = scope.resolve()?;
+            let worker = context_worker();
+            let entry = store
+                .set_entry(scope, &key, &value, Some(&worker))
+                .map_err(|error| eyre!("{error}"))?;
+            if json {
+                print_json_line(&entry)?;
+            } else {
+                println!("Set {} (v{})", entry.key, entry.version);
+            }
+        }
+        ContextCommand::Get { key, scope, json } => {
+            let scope = scope.resolve()?;
+            let entry = store
+                .entry(scope, &key)
+                .map_err(|error| eyre!("{error}"))?
+                .ok_or_else(|| eyre!("no context entry named {key}"))?;
+            if json {
+                print_json_line(&entry)?;
+            } else {
+                println!("{}", entry.value);
+            }
+        }
+        ContextCommand::List { scope, json } => {
+            let scope = scope.resolve()?;
+            if json {
+                let written = store
+                    .fold_entries(scope, Ok(()), |result: std::io::Result<()>, entry| {
+                        result.and_then(|()| {
+                            let stdout = std::io::stdout();
+                            let mut out = stdout.lock();
+                            serde_json::to_writer(&mut out, &entry)
+                                .map_err(std::io::Error::other)?;
+                            out.write_all(b"\n")?;
+                            out.flush()
+                        })
+                    })
+                    .map_err(|error| eyre!("{error}"))?;
+                written?;
+            } else {
+                let written = store
+                    .fold_entry_keys(
+                        scope,
+                        Ok(()),
+                        |result: std::io::Result<()>, key, version| {
+                            result.and_then(|()| {
+                                writeln!(std::io::stdout().lock(), "{key}\tv{version}")
+                            })
+                        },
+                    )
+                    .map_err(|error| eyre!("{error}"))?;
+                written?;
+            }
+        }
+        ContextCommand::Handoff {
+            scope,
+            summary,
+            files,
+            branch,
+            status,
+            questions,
+            json,
+        } => {
+            let scope = scope.resolve()?;
+            let handoff = HandoffRecord {
+                worker: context_worker(),
+                summary,
+                changed_files: files,
+                branch,
+                verification_status: status.into(),
+                open_questions: questions,
+                updated_at: Utc::now(),
+            };
+            store
+                .record_handoff(scope, &handoff)
+                .map_err(|error| eyre!("{error}"))?;
+            if json {
+                print_json_line(&handoff)?;
+            } else {
+                println!("Recorded handoff for {}", handoff.worker);
+            }
+        }
+        ContextCommand::Watch {
+            scope,
+            json,
+            after,
+            once,
+            interval_ms,
+        } => {
+            let scope = scope.resolve()?;
+            let mut sequence = match after {
+                Some(after) => after,
+                None => store
+                    .latest_sequence(scope)
+                    .map_err(|error| eyre!("{error}"))?,
+            };
+            loop {
+                let updates = store
+                    .updates_since(scope, sequence, 100)
+                    .map_err(|error| eyre!("{error}"))?;
+                for update in updates {
+                    sequence = sequence.max(update.sequence);
+                    if json {
+                        print_json_line(&update_json(&update))?;
+                    } else {
+                        println!(
+                            "{}\t{:?}\t{}\t{}",
+                            update.sequence,
+                            update.kind,
+                            update.key.as_deref().unwrap_or("-"),
+                            update
+                                .worker
+                                .as_ref()
+                                .map(ToString::to_string)
+                                .unwrap_or_else(|| "-".into())
+                        );
+                    }
+                }
+                if once {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(interval_ms.max(10)));
+            }
+        }
+        ContextCommand::Preamble { scope, max_bytes } => {
+            let scope = scope.resolve()?;
+            if max_bytes == 0 {
+                bail!("--max-bytes must be at least 1");
+            }
+            print!(
+                "{}",
+                store
+                    .render_preamble(scope, max_bytes)
+                    .map_err(|error| eyre!("{error}"))?
+            );
+        }
+    }
+    Ok(())
+}

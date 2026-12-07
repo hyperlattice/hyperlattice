@@ -3,6 +3,7 @@ use crate::agent::{
     AgentEvent, McpServerStatus, PlanDecision, RevertScope, ReviewTarget, SessionGoal, TokenUsage,
 };
 use crate::capabilities::Capabilities;
+use crate::context::ContextUpdated;
 use crate::ids::{AccountId, ProjectId, RequestId, SessionId};
 use crate::session::{Project, SessionConfig, SessionMeta, SessionStatus};
 use crate::usage::{TokenSpend, UsageState};
@@ -313,6 +314,7 @@ pub enum EngineEvent {
         spend: TokenSpend,
     },
     TokenSpendComplete,
+    ContextUpdated(ContextUpdated),
     Notice(Notice),
 }
 

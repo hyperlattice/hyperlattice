@@ -479,6 +479,7 @@ impl Model {
                 self.spend.insert(account, spend);
             }
             EngineEvent::TokenSpendComplete
+            | EngineEvent::ContextUpdated(_)
             | EngineEvent::Notice(_)
             | EngineEvent::HistoryMatchCounts { .. } => {}
         }
