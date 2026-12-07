@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 const MAGIC: &[u8; 4] = b"HLSC";
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
 const MAX_VARINT_BYTES: usize = 10;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -124,6 +124,231 @@ fn path_str(path: &std::path::Path) -> Result<&str, ContextCodecError> {
     path.to_str().ok_or(ContextCodecError::InvalidPath)
 }
 
+const DELTA_COLUMN: u8 = 0x80;
+
+fn modular_delta(previous: u64, current: u64, modulus: u64) -> i64 {
+    let forward = if current >= previous {
+        current - previous
+    } else {
+        modulus - (previous - current)
+    };
+    if forward <= modulus / 2 {
+        forward as i64
+    } else {
+        forward as i64 - modulus as i64
+    }
+}
+
+struct ReferenceColumn {
+    width_byte: u8,
+    first: u64,
+    base: u64,
+    modulus: u64,
+    constant_delta: u64,
+    deltas: Vec<u64>,
+}
+
+fn analyze_reference_column(
+    entry_count: usize,
+    reference_at: &impl Fn(usize) -> u64,
+    absolute_width: u8,
+) -> ReferenceColumn {
+    if entry_count < 2 {
+        return ReferenceColumn {
+            width_byte: absolute_width,
+            first: 0,
+            base: 0,
+            modulus: 0,
+            constant_delta: 0,
+            deltas: Vec::new(),
+        };
+    }
+    let mut base = u64::MAX;
+    let mut maximum_reference = 0u64;
+    for index in 0..entry_count {
+        let reference = reference_at(index);
+        base = base.min(reference);
+        maximum_reference = maximum_reference.max(reference);
+    }
+    let ring = maximum_reference - base + 1;
+    let mut maximum_delta = 0u64;
+    let mut first_delta = None;
+    let mut constant = true;
+    let mut previous = reference_at(0) - base;
+    for index in 1..entry_count {
+        let current = reference_at(index) - base;
+        let delta = zigzag(modular_delta(previous, current, ring));
+        maximum_delta = maximum_delta.max(delta);
+        if let Some(first) = first_delta {
+            constant &= delta == first;
+        } else {
+            first_delta = Some(delta);
+        }
+        previous = current;
+    }
+    let constant_delta = constant.then_some(first_delta.unwrap_or(0));
+    let deltas = if constant_delta.is_some() {
+        Vec::new()
+    } else {
+        let mut deltas = Vec::with_capacity(entry_count - 1);
+        let mut previous = reference_at(0) - base;
+        for index in 1..entry_count {
+            let current = reference_at(index) - base;
+            deltas.push(zigzag(modular_delta(previous, current, ring)));
+            previous = current;
+        }
+        deltas
+    };
+    let delta_width = constant_delta
+        .map(|_| 0)
+        .unwrap_or_else(|| integer_width(maximum_delta));
+    if delta_width < absolute_width {
+        ReferenceColumn {
+            width_byte: DELTA_COLUMN | delta_width,
+            first: reference_at(0),
+            base,
+            modulus: ring,
+            constant_delta: constant_delta.unwrap_or(0),
+            deltas,
+        }
+    } else {
+        ReferenceColumn {
+            width_byte: absolute_width,
+            first: 0,
+            base: 0,
+            modulus: 0,
+            constant_delta: 0,
+            deltas: Vec::new(),
+        }
+    }
+}
+
+fn write_reference_header(out: &mut Vec<u8>, column: &ReferenceColumn) {
+    if column.width_byte & DELTA_COLUMN == 0 {
+        return;
+    }
+    write_uvarint(out, column.first);
+    write_uvarint(out, column.base);
+    write_uvarint(out, column.modulus);
+    if column.width_byte & !DELTA_COLUMN == 0 {
+        write_uvarint(out, column.constant_delta);
+    }
+}
+
+fn write_reference_column(
+    out: &mut Vec<u8>,
+    entry_count: usize,
+    reference_at: &impl Fn(usize) -> u64,
+    column: &ReferenceColumn,
+) {
+    let width = column.width_byte & !DELTA_COLUMN;
+    if column.width_byte & DELTA_COLUMN != 0 {
+        if width != 0 {
+            for delta in &column.deltas {
+                write_fixed_uint(out, *delta, width);
+            }
+        }
+    } else {
+        for index in 0..entry_count {
+            write_fixed_uint(out, reference_at(index), width);
+        }
+    }
+}
+
+fn split_reference_width(width_byte: u8) -> Result<(bool, u8), ContextCodecError> {
+    let delta = width_byte & DELTA_COLUMN != 0;
+    let width = width_byte & !DELTA_COLUMN;
+    if !matches!(width, 0 | 1 | 2 | 4 | 8) || (!delta && width == 0) {
+        return Err(ContextCodecError::InvalidVarInt);
+    }
+    Ok((delta, width))
+}
+
+fn read_reference_header(
+    reader: &mut Reader<'_>,
+    width_byte: u8,
+) -> Result<(u64, u64, u64, u64), ContextCodecError> {
+    let (delta, width) = split_reference_width(width_byte)?;
+    if !delta {
+        return Ok((0, 0, 0, 0));
+    }
+    let first = reader.uvarint()?;
+    let base = reader.uvarint()?;
+    let modulus = reader.uvarint()?;
+    let constant_delta = if width == 0 { reader.uvarint()? } else { 0 };
+    Ok((first, base, modulus, constant_delta))
+}
+
+fn validate_reference_header(
+    first: u64,
+    base: u64,
+    modulus: u64,
+    maximum_inclusive: u64,
+) -> Result<(), ContextCodecError> {
+    let Some(end) = modulus
+        .checked_sub(1)
+        .and_then(|offset| base.checked_add(offset))
+    else {
+        return Err(ContextCodecError::InvalidVarInt);
+    };
+    if end > maximum_inclusive
+        || first < base
+        || first
+            .checked_sub(base)
+            .ok_or(ContextCodecError::InvalidVarInt)?
+            >= modulus
+    {
+        return Err(ContextCodecError::InvalidVarInt);
+    }
+    Ok(())
+}
+
+fn advance_reference(
+    current: &mut u64,
+    reader: &mut Reader<'_>,
+    width_byte: u8,
+    constant_delta: u64,
+    base: u64,
+    modulus: u64,
+) -> Result<(), ContextCodecError> {
+    let width = width_byte & !DELTA_COLUMN;
+    let delta = if width == 0 {
+        unzigzag(constant_delta)
+    } else {
+        unzigzag(reader.fixed_uint(width)?)
+    };
+    if modulus == 0 {
+        return Err(ContextCodecError::InvalidVarInt);
+    }
+    let normalized = i128::from(*current - base);
+    *current = ((normalized + i128::from(delta)).rem_euclid(i128::from(modulus)) + i128::from(base))
+        as u64;
+    Ok(())
+}
+
+fn reference_column_len(entry_count: usize, width_byte: u8) -> Result<usize, ContextCodecError> {
+    let (delta, width) = split_reference_width(width_byte)?;
+    let rows = if delta {
+        entry_count.saturating_sub(1)
+    } else {
+        entry_count
+    };
+    rows.checked_mul(usize::from(width))
+        .ok_or(ContextCodecError::InvalidVarInt)
+}
+
+fn positive_modular_step(delta: i64, modulus: u64) -> u64 {
+    (i128::from(delta).rem_euclid(i128::from(modulus))) as u64
+}
+
+fn advance_positive_reference(current: &mut u64, base: u64, modulus: u64, step: u64) {
+    let mut next = *current - base + step;
+    if next >= modulus {
+        next -= modulus;
+    }
+    *current = base + next;
+}
+
 #[derive(Default)]
 struct Interner<'a> {
     indices: HashMap<&'a str, u32>,
@@ -196,7 +421,11 @@ fn collect_strings<'a>(
         if let Some(worker) = entry.author_worker {
             intern_worker(worker, &mut workers);
         }
+    }
+    for entry in &context.entries {
         interner.intern(&entry.key);
+    }
+    for entry in &context.entries {
         interner.intern(&entry.value);
     }
     Ok((interner, workers))
@@ -364,8 +593,16 @@ pub fn encode_shared_context(context: &SharedContext) -> Result<Vec<u8>, Context
     let time_width = constant_time_delta
         .map(|_| 0)
         .unwrap_or_else(|| integer_width(maximum_time_delta));
-    out.push(string_width);
-    out.push(string_width);
+    let key_reference_at =
+        |index: usize| u64::from(interner.indices[context.entries[index].key.as_ref()]);
+    let value_reference_at =
+        |index: usize| u64::from(interner.indices[context.entries[index].value.as_ref()]);
+    let key_column =
+        analyze_reference_column(context.entries.len(), &key_reference_at, string_width);
+    let value_column =
+        analyze_reference_column(context.entries.len(), &value_reference_at, string_width);
+    out.push(key_column.width_byte);
+    out.push(value_column.width_byte);
     out.push(worker_width);
     out.push(version_width);
     out.push(time_width);
@@ -377,21 +614,20 @@ pub fn encode_shared_context(context: &SharedContext) -> Result<Vec<u8>, Context
     if time_width == 0 {
         write_uvarint(&mut out, constant_time_delta.unwrap_or(0));
     }
-
-    for entry in &context.entries {
-        write_fixed_uint(
-            &mut out,
-            u64::from(interner.indices[entry.key.as_ref()]),
-            string_width,
-        );
-    }
-    for entry in &context.entries {
-        write_fixed_uint(
-            &mut out,
-            u64::from(interner.indices[entry.value.as_ref()]),
-            string_width,
-        );
-    }
+    write_reference_header(&mut out, &key_column);
+    write_reference_header(&mut out, &value_column);
+    write_reference_column(
+        &mut out,
+        context.entries.len(),
+        &key_reference_at,
+        &key_column,
+    );
+    write_reference_column(
+        &mut out,
+        context.entries.len(),
+        &value_reference_at,
+        &value_column,
+    );
     for entry in &context.entries {
         let encoded_worker = entry
             .author_worker
@@ -685,10 +921,10 @@ pub fn decode_shared_context(bytes: &[u8]) -> Result<SharedContext, ContextCodec
     let worker_width = reader.byte()?;
     let version_width = reader.byte()?;
     let time_width = reader.byte()?;
-    for width in [key_width, value_width, worker_width] {
-        if !matches!(width, 1 | 2 | 4 | 8) {
-            return Err(ContextCodecError::InvalidVarInt);
-        }
+    split_reference_width(key_width)?;
+    split_reference_width(value_width)?;
+    if !matches!(worker_width, 1 | 2 | 4 | 8) {
+        return Err(ContextCodecError::InvalidVarInt);
     }
     for width in [version_width, time_width] {
         if !matches!(width, 0 | 1 | 2 | 4 | 8) {
@@ -707,13 +943,33 @@ pub fn decode_shared_context(bytes: &[u8]) -> Result<SharedContext, ContextCodec
     } else {
         0
     };
+    let (first_key, key_base, key_modulus, constant_key_delta) =
+        read_reference_header(&mut reader, key_width)?;
+    let (first_value, value_base, value_modulus, constant_value_delta) =
+        read_reference_header(&mut reader, value_width)?;
+    if (key_width & DELTA_COLUMN != 0 || value_width & DELTA_COLUMN != 0) && strings.is_empty() {
+        return Err(ContextCodecError::InvalidVarInt);
+    }
+    let maximum_string_reference = strings.len().saturating_sub(1) as u64;
+    if key_width & DELTA_COLUMN != 0 {
+        validate_reference_header(first_key, key_base, key_modulus, maximum_string_reference)?;
+    }
+    if value_width & DELTA_COLUMN != 0 {
+        validate_reference_header(
+            first_value,
+            value_base,
+            value_modulus,
+            maximum_string_reference,
+        )?;
+    }
     let column_len = |width: u8| {
         entry_count
             .checked_mul(usize::from(width))
             .ok_or(ContextCodecError::InvalidVarInt)
     };
-    let mut key_reader = Reader::new(reader.bytes(column_len(key_width)?)?);
-    let mut value_reader = Reader::new(reader.bytes(column_len(value_width)?)?);
+    let mut key_reader = Reader::new(reader.bytes(reference_column_len(entry_count, key_width)?)?);
+    let mut value_reader =
+        Reader::new(reader.bytes(reference_column_len(entry_count, value_width)?)?);
     let mut worker_reader = Reader::new(reader.bytes(column_len(worker_width)?)?);
     let delta_len = |width: u8| {
         entry_count
@@ -729,11 +985,43 @@ pub fn decode_shared_context(bytes: &[u8]) -> Result<SharedContext, ContextCodec
         .try_reserve(entry_count)
         .map_err(|_| ContextCodecError::AllocationFailed)?;
     let mut nanos = previous_time;
+    let mut key_reference = first_key;
+    let mut value_reference = first_value;
     for index in 0..entry_count {
-        let key_index = usize::try_from(key_reader.fixed_uint(key_width)?)
-            .map_err(|_| ContextCodecError::InvalidVarInt)?;
-        let value_index = usize::try_from(value_reader.fixed_uint(value_width)?)
-            .map_err(|_| ContextCodecError::InvalidVarInt)?;
+        let key_index_raw = if key_width & DELTA_COLUMN != 0 {
+            if index != 0 {
+                advance_reference(
+                    &mut key_reference,
+                    &mut key_reader,
+                    key_width,
+                    constant_key_delta,
+                    key_base,
+                    key_modulus,
+                )?;
+            }
+            key_reference
+        } else {
+            key_reader.fixed_uint(key_width)?
+        };
+        let value_index_raw = if value_width & DELTA_COLUMN != 0 {
+            if index != 0 {
+                advance_reference(
+                    &mut value_reference,
+                    &mut value_reader,
+                    value_width,
+                    constant_value_delta,
+                    value_base,
+                    value_modulus,
+                )?;
+            }
+            value_reference
+        } else {
+            value_reader.fixed_uint(value_width)?
+        };
+        let key_index =
+            usize::try_from(key_index_raw).map_err(|_| ContextCodecError::InvalidVarInt)?;
+        let value_index =
+            usize::try_from(value_index_raw).map_err(|_| ContextCodecError::InvalidVarInt)?;
         let encoded_worker = worker_reader.fixed_uint(worker_width)?;
         let author_worker = if encoded_worker == 0 {
             None
@@ -1210,6 +1498,74 @@ pub fn scan_shared_context_entries<V: ContextEntryVisitor>(
     scan_shared_context_entry_section(&mut reader, &strings, &workers, visitor)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn scan_constant_reference_entries<'a, V: ContextEntryVisitor>(
+    entry_count: usize,
+    worker_reader: &mut Reader<'a>,
+    strings: &[&'a str],
+    workers: &[WorkerId],
+    first_key: u64,
+    key_base: u64,
+    key_modulus: u64,
+    constant_key_delta: u64,
+    first_value: u64,
+    value_base: u64,
+    value_modulus: u64,
+    constant_value_delta: u64,
+    first_version: u64,
+    first_time: i64,
+    constant_version_delta: u64,
+    constant_time_delta: u64,
+    visitor: &mut V,
+) -> Result<(), ContextCodecError> {
+    let key_step = positive_modular_step(unzigzag(constant_key_delta), key_modulus);
+    let value_step = positive_modular_step(unzigzag(constant_value_delta), value_modulus);
+    let version_delta = unzigzag(constant_version_delta);
+    let time_delta = unzigzag(constant_time_delta);
+    let mut key_index = first_key;
+    let mut value_index = first_value;
+    let mut version = first_version;
+    let mut nanos = first_time;
+    for index in 0..entry_count {
+        if index != 0 {
+            advance_positive_reference(&mut key_index, key_base, key_modulus, key_step);
+            advance_positive_reference(&mut value_index, value_base, value_modulus, value_step);
+            version = ((version as i64).wrapping_add(version_delta)) as u64;
+            nanos = nanos
+                .checked_add(time_delta)
+                .ok_or(ContextCodecError::InvalidVarInt)?;
+        }
+        let encoded_worker = u64::from(worker_reader.byte()?);
+        let author_worker = if encoded_worker == 0 {
+            None
+        } else {
+            Some(
+                workers
+                    .get(
+                        usize::try_from(encoded_worker - 1)
+                            .map_err(|_| ContextCodecError::InvalidVarInt)?,
+                    )
+                    .copied()
+                    .ok_or(ContextCodecError::InvalidVarInt)?,
+            )
+        };
+        visitor.context_entry(
+            strings
+                .get(usize::try_from(key_index).map_err(|_| ContextCodecError::InvalidVarInt)?)
+                .copied()
+                .ok_or(ContextCodecError::InvalidVarInt)?,
+            strings
+                .get(usize::try_from(value_index).map_err(|_| ContextCodecError::InvalidVarInt)?)
+                .copied()
+                .ok_or(ContextCodecError::InvalidVarInt)?,
+            author_worker,
+            version,
+            CompactTimestamp(nanos),
+        );
+    }
+    Ok(())
+}
+
 fn scan_shared_context_entry_section<'a, V: ContextEntryVisitor>(
     reader: &mut Reader<'a>,
     strings: &[&'a str],
@@ -1222,10 +1578,10 @@ fn scan_shared_context_entry_section<'a, V: ContextEntryVisitor>(
     let worker_width = reader.byte()?;
     let version_width = reader.byte()?;
     let time_width = reader.byte()?;
-    for width in [key_width, value_width, worker_width] {
-        if !matches!(width, 1 | 2 | 4 | 8) {
-            return Err(ContextCodecError::InvalidVarInt);
-        }
+    split_reference_width(key_width)?;
+    split_reference_width(value_width)?;
+    if !matches!(worker_width, 1 | 2 | 4 | 8) {
+        return Err(ContextCodecError::InvalidVarInt);
     }
     for width in [version_width, time_width] {
         if !matches!(width, 0 | 1 | 2 | 4 | 8) {
@@ -1244,13 +1600,33 @@ fn scan_shared_context_entry_section<'a, V: ContextEntryVisitor>(
     } else {
         0
     };
+    let (first_key, key_base, key_modulus, constant_key_delta) =
+        read_reference_header(reader, key_width)?;
+    let (first_value, value_base, value_modulus, constant_value_delta) =
+        read_reference_header(reader, value_width)?;
+    if (key_width & DELTA_COLUMN != 0 || value_width & DELTA_COLUMN != 0) && strings.is_empty() {
+        return Err(ContextCodecError::InvalidVarInt);
+    }
+    let maximum_string_reference = strings.len().saturating_sub(1) as u64;
+    if key_width & DELTA_COLUMN != 0 {
+        validate_reference_header(first_key, key_base, key_modulus, maximum_string_reference)?;
+    }
+    if value_width & DELTA_COLUMN != 0 {
+        validate_reference_header(
+            first_value,
+            value_base,
+            value_modulus,
+            maximum_string_reference,
+        )?;
+    }
     let column_len = |width: u8| {
         entry_count
             .checked_mul(usize::from(width))
             .ok_or(ContextCodecError::InvalidVarInt)
     };
-    let mut key_reader = Reader::new(reader.bytes(column_len(key_width)?)?);
-    let mut value_reader = Reader::new(reader.bytes(column_len(value_width)?)?);
+    let mut key_reader = Reader::new(reader.bytes(reference_column_len(entry_count, key_width)?)?);
+    let mut value_reader =
+        Reader::new(reader.bytes(reference_column_len(entry_count, value_width)?)?);
     let mut worker_reader = Reader::new(reader.bytes(column_len(worker_width)?)?);
     let delta_len = |width: u8| {
         entry_count
@@ -1291,6 +1667,31 @@ fn scan_shared_context_entry_section<'a, V: ContextEntryVisitor>(
         version_width,
         time_width,
     ) {
+        (DELTA_COLUMN, DELTA_COLUMN, 1, 0, 0) => {
+            scan_constant_reference_entries(
+                entry_count,
+                &mut worker_reader,
+                strings,
+                workers,
+                first_key,
+                key_base,
+                key_modulus,
+                constant_key_delta,
+                first_value,
+                value_base,
+                value_modulus,
+                constant_value_delta,
+                previous_version,
+                previous_time,
+                constant_version_delta,
+                constant_time_delta,
+                visitor,
+            )?;
+            if reader.remaining() != 0 {
+                return Err(ContextCodecError::TrailingBytes(reader.remaining()));
+            }
+            return Ok(());
+        }
         (2, 2, 1, 1, 1) => scan_fixed!(2, 2, 1, 1, 1),
         (1, 1, 1, 1, 1) => scan_fixed!(1, 1, 1, 1, 1),
         (2, 2, 1, 2, 1) => scan_fixed!(2, 2, 1, 2, 1),
@@ -1305,11 +1706,43 @@ fn scan_shared_context_entry_section<'a, V: ContextEntryVisitor>(
     }
 
     let mut nanos = previous_time;
+    let mut key_reference = first_key;
+    let mut value_reference = first_value;
     for index in 0..entry_count {
-        let key_index = usize::try_from(key_reader.fixed_uint(key_width)?)
-            .map_err(|_| ContextCodecError::InvalidVarInt)?;
-        let value_index = usize::try_from(value_reader.fixed_uint(value_width)?)
-            .map_err(|_| ContextCodecError::InvalidVarInt)?;
+        let key_index_raw = if key_width & DELTA_COLUMN != 0 {
+            if index != 0 {
+                advance_reference(
+                    &mut key_reference,
+                    &mut key_reader,
+                    key_width,
+                    constant_key_delta,
+                    key_base,
+                    key_modulus,
+                )?;
+            }
+            key_reference
+        } else {
+            key_reader.fixed_uint(key_width)?
+        };
+        let value_index_raw = if value_width & DELTA_COLUMN != 0 {
+            if index != 0 {
+                advance_reference(
+                    &mut value_reference,
+                    &mut value_reader,
+                    value_width,
+                    constant_value_delta,
+                    value_base,
+                    value_modulus,
+                )?;
+            }
+            value_reference
+        } else {
+            value_reader.fixed_uint(value_width)?
+        };
+        let key_index =
+            usize::try_from(key_index_raw).map_err(|_| ContextCodecError::InvalidVarInt)?;
+        let value_index =
+            usize::try_from(value_index_raw).map_err(|_| ContextCodecError::InvalidVarInt)?;
         let encoded_worker = worker_reader.fixed_uint(worker_width)?;
         let author_worker = if encoded_worker == 0 {
             None
@@ -1458,6 +1891,22 @@ mod tests {
     #[test]
     fn shared_context_round_trips() {
         let context = sample_context();
+        let encoded = encode_shared_context(&context).unwrap();
+        assert_eq!(decode_shared_context(&encoded).unwrap(), context);
+    }
+
+    #[test]
+    fn cyclic_entry_references_round_trip() {
+        let mut context = sample_context();
+        context.entries = (0..24)
+            .map(|index| ContextEntry {
+                key: Arc::from(format!("key/{}", index % 4)),
+                value: Arc::from(format!("value/{}", index % 5)),
+                author_worker: Some(WorkerId::from_u128(1)),
+                version: index as u64 + 1,
+                updated_at: time(),
+            })
+            .collect();
         let encoded = encode_shared_context(&context).unwrap();
         assert_eq!(decode_shared_context(&encoded).unwrap(), context);
     }
