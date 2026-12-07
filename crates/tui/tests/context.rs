@@ -510,3 +510,41 @@ fn import_rejects_positional_array_entries() {
     assert_ok(&output);
     assert_eq!(output.stdout, b"");
 }
+
+#[test]
+fn paused_import_input_does_not_hold_the_context_write_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut import = Command::new(env!("CARGO_BIN_EXE_hyperlattice"))
+        .arg("--config-dir")
+        .arg(dir.path().join("config"))
+        .arg("--data-dir")
+        .arg(dir.path().join("data"))
+        .arg("context")
+        .args(["import", "--run", RUN])
+        .env("HYPERLATTICE_WORKER_LABEL", "importer")
+        .env("HYPERLATTICE_WORKER_ID", test_worker_id("importer"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    import
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"{\"key\":\"imported\",\"value\":\"done\"}\n")
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(100));
+
+    assert_ok(&context(
+        dir.path(),
+        "writer",
+        &["set", "other", "write", "--run", RUN],
+    ));
+    drop(import.stdin.take());
+    let output = import.wait_with_output().unwrap();
+    assert_ok(&output);
+    let output = context(dir.path(), "reader", &["get", "imported", "--run", RUN]);
+    assert_ok(&output);
+    assert_eq!(output.stdout, b"done\n");
+}

@@ -72,6 +72,19 @@ pub(super) fn import(store: &mut ContextStore, scope: ContextScopeArgs, file: Op
             } else {
                 &mut stdin
             };
+            let mut spool = tempfile::NamedTempFile::new()
+                .map_err(|error| eyre!("cannot create context import spool: {error}"))?;
+            std::io::copy(input, spool.as_file_mut())
+                .map_err(|error| eyre!("cannot spool context import input: {error}"))?;
+            spool
+                .as_file_mut()
+                .flush()
+                .map_err(|error| eyre!("cannot spool context import input: {error}"))?;
+            let input = BufReader::new(
+                spool
+                    .reopen()
+                    .map_err(|error| eyre!("cannot reread context import input: {error}"))?,
+            );
             let entries = input.lines().enumerate().filter_map(|(index, line)| {
                 let line = match line {
                     Ok(line) => line,
