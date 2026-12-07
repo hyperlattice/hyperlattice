@@ -213,10 +213,12 @@ fn seed_ownership(root: &Path, workers: usize, glob_len: usize) -> Result<String
         let mut insert = transaction
             .prepare(
                 "INSERT INTO ownership(
-                    scope, worker, worktree_path, branch, owned_globs_json,
+                    scope, worker, worker_label, worktree_path, branch, owned_globs_json,
                     owned_globs_preview, updated_at
-                 ) VALUES (?1, ?2, NULL, NULL, ?3, ?4, ?5)
+                 ) VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?6, ?7)
                  ON CONFLICT(scope, worker) DO UPDATE SET
+                    worker_label = excluded.worker_label,
+                    worktree_path = excluded.worktree_path,
                     owned_globs_json = excluded.owned_globs_json,
                     owned_globs_preview = excluded.owned_globs_preview,
                     updated_at = excluded.updated_at",
@@ -230,7 +232,9 @@ fn seed_ownership(root: &Path, workers: usize, glob_len: usize) -> Result<String
             insert
                 .execute(params![
                     scope,
+                    format!("00000000-0000-0000-0000-{index:012x}"),
                     format!("worker-{index:08}"),
+                    format!("/tmp/worktree-{index:08}"),
                     globs_json,
                     globs_preview,
                     index as i64
