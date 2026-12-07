@@ -1356,6 +1356,91 @@ async fn indexed_session_targets_resolve_and_follow_renames() {
 }
 
 #[tokio::test]
+async fn indexed_rename_resolution_matches_and_preserves_ambiguity() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: None,
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let pane = created.pane_ids[0].clone();
+
+    for target in [pane.short().to_owned(), {
+        pane.suffix()
+            .chars()
+            .filter(|ch| *ch != '-')
+            .take(6)
+            .collect::<String>()
+    }] {
+        assert_eq!(target.len(), 6);
+        client
+            .request(Request::Rename {
+                target,
+                session: Some(session.clone()),
+                kind: Some("pane".into()),
+                label: Some("worker".into()),
+            })
+            .await
+            .unwrap();
+    }
+    client
+        .request(Request::Rename {
+            target: "worker".into(),
+            session: Some(session.clone()),
+            kind: None,
+            label: Some("unique".into()),
+        })
+        .await
+        .unwrap();
+
+    client
+        .request(Request::Rename {
+            target: created.window_id.to_string(),
+            session: Some(session.clone()),
+            kind: Some("window".into()),
+            label: Some("shared".into()),
+        })
+        .await
+        .unwrap();
+    client
+        .request(Request::Rename {
+            target: pane.to_string(),
+            session: Some(session.clone()),
+            kind: Some("pane".into()),
+            label: Some("shared".into()),
+        })
+        .await
+        .unwrap();
+    assert!(
+        client
+            .request(Request::Rename {
+                target: "shared".into(),
+                session: Some(session.clone()),
+                kind: None,
+                label: Some("other".into()),
+            })
+            .await
+            .is_err()
+    );
+    client
+        .request(Request::Rename {
+            target: "shared".into(),
+            session: Some(session),
+            kind: Some("window".into()),
+            label: Some("window".into()),
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn indexed_window_targets_resolve_and_follow_renames() {
     let (_temp, client) = server_client().await;
     let Response::CreatedSession(created) = client
