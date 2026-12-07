@@ -144,6 +144,8 @@ pub enum ContextCommand {
             help = "Include full entry values in JSON output"
         )]
         values: bool,
+        #[arg(long, help = "Only list this exact key; repeat for multiple keys")]
+        key: Vec<String>,
         #[arg(
             long,
             help = "Only list keys with this prefix; repeat for multiple prefixes"
@@ -343,10 +345,11 @@ pub fn run(data_dir: PathBuf, command: ContextCommand) -> Result<()> {
             scope,
             json,
             values,
+            key,
             prefix,
             after,
             limit,
-        } => commands::list(&mut store, scope, json, values, prefix, after, limit),
+        } => commands::list(&mut store, scope, json, values, key, prefix, after, limit),
         ContextCommand::Handoff {
             scope,
             summary,

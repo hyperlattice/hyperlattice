@@ -80,21 +80,31 @@ pub(super) fn get(store: &mut ContextStore, key: String, scope: ContextScopeArgs
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn list(store: &mut ContextStore, scope: ContextScopeArgs, json: bool, values: bool, prefix: Vec<String>, after: Option<String>, limit: Option<usize>) -> Result<()> {
+pub(super) fn list(store: &mut ContextStore, scope: ContextScopeArgs, json: bool, values: bool, key: Vec<String>, prefix: Vec<String>, after: Option<String>, limit: Option<usize>) -> Result<()> {
             let scope = scope.resolve()?;
-            let paged = !prefix.is_empty() || after.is_some() || limit.is_some();
+            let paged = !key.is_empty() || !prefix.is_empty() || after.is_some() || limit.is_some();
             if paged {
                 if values {
-                    bail!("--values cannot be combined with --prefix, --after, or --limit");
+                    bail!("--values cannot be combined with --key, --prefix, --after, or --limit");
                 }
-                let entries = if prefix.is_empty() {
+                let entries = if key.is_empty() && prefix.is_empty() {
                     store
                         .entry_summary_page(scope, None, after.as_deref(), limit.unwrap_or(100))
                         .map_err(|error| eyre!("{error}"))?
-                } else {
+                } else if key.is_empty() {
                     store
                         .entry_summary_page_prefixes(
                             scope,
+                            &prefix,
+                            after.as_deref(),
+                            limit.unwrap_or(100),
+                        )
+                        .map_err(|error| eyre!("{error}"))?
+                } else {
+                    store
+                        .entry_summary_page_keys_and_prefixes(
+                            scope,
+                            &key,
                             &prefix,
                             after.as_deref(),
                             limit.unwrap_or(100),

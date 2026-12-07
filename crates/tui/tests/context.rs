@@ -456,3 +456,38 @@ fn list_can_filter_multiple_key_prefixes() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["key"], "beta");
 }
+
+#[test]
+fn list_can_combine_exact_keys_and_prefixes() {
+    let dir = tempfile::tempdir().unwrap();
+    for key in ["alpha-one", "beta", "gamma", "gamma-extra"] {
+        assert_ok(&context(
+            dir.path(),
+            "worker-a",
+            &["set", key, "value", "--run", RUN],
+        ));
+    }
+
+    let output = context(
+        dir.path(),
+        "reader",
+        &[
+            "list", "--run", RUN, "--json", "--key", "gamma", "--prefix", "alpha",
+        ],
+    );
+    assert_ok(&output);
+    let rows = json_lines(&output);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["key"], "alpha-one");
+    assert_eq!(rows[1]["key"], "gamma");
+
+    let output = context(
+        dir.path(),
+        "reader",
+        &["list", "--run", RUN, "--json", "--key", "gamma"],
+    );
+    assert_ok(&output);
+    let rows = json_lines(&output);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["key"], "gamma");
+}

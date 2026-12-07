@@ -181,6 +181,79 @@ impl ContextStore {
     }
 
 
+    pub fn entry_summary_page_keys_and_prefixes(
+        &self,
+        scope: ContextScope,
+        keys: &[String],
+        prefixes: &[String],
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ContextEntrySummary>> {
+        if limit == 0 {
+            return Err(invalid("entry page limit cannot be zero"));
+        }
+        let unique_keys: std::collections::BTreeSet<&str> =
+            keys.iter().map(String::as_str).collect();
+        let unique_prefixes: std::collections::BTreeSet<&str> =
+            prefixes.iter().map(String::as_str).collect();
+        for key in &unique_keys {
+            validate_key(key)?;
+        }
+        for prefix in unique_prefixes.iter().filter(|prefix| !prefix.is_empty()) {
+            validate_key_prefix(prefix)?;
+        }
+        if unique_keys.is_empty() && unique_prefixes.is_empty() {
+            return Ok(Vec::new());
+        }
+        if unique_prefixes.iter().any(|prefix| prefix.is_empty()) {
+            return self.entry_summary_page(scope, None, after, limit);
+        }
+        if unique_keys.is_empty() {
+            return self.entry_summary_page_prefixes(scope, prefixes, after, limit);
+        }
+        let mut canonical = Vec::new();
+        'prefixes: for prefix in unique_prefixes.iter().copied() {
+            for other in unique_prefixes.iter().copied() {
+                if other.len() < prefix.len() && prefix.starts_with(other) {
+                    continue 'prefixes;
+                }
+            }
+            canonical.push(prefix);
+        }
+        let _snapshot = ConsistentRead::begin(&self.connection)?;
+        let mut selected = Vec::new();
+        let mut exact_statement = self.connection.prepare_cached(
+            "SELECT key, author_worker, version, updated_at
+             FROM entries INDEXED BY entries_scope_summary
+             WHERE scope = ?1 AND key = ?2",
+        )?;
+        for key in unique_keys {
+            if after.is_some_and(|after| key <= after) {
+                continue;
+            }
+            if let Some(summary) = exact_statement
+                .query_row(params![scope.storage_key(), key], entry_summary_row)
+                .optional()?
+            {
+                selected.push(summary);
+            }
+        }
+        drop(exact_statement);
+        for prefix in canonical {
+            selected.extend(self.entry_summary_page(scope, Some(prefix), after, limit)?);
+            if selected.len() > limit {
+                selected.sort_unstable_by(|left, right| left.key.cmp(&right.key));
+                selected.dedup_by(|right, left| right.key == left.key);
+                selected.truncate(limit);
+            }
+        }
+        selected.sort_unstable_by(|left, right| left.key.cmp(&right.key));
+        selected.dedup_by(|right, left| right.key == left.key);
+        selected.truncate(limit);
+        Ok(selected)
+    }
+
+
     pub fn fold_entry_keys<T>(
         &self,
         scope: ContextScope,
