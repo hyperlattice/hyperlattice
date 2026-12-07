@@ -1612,7 +1612,8 @@ fn spawn_process(
                 let event_dirty = Arc::clone(&dirty);
                 let event_state = Arc::clone(&state_for_read);
                 let event_pane = pane_for_read.clone();
-                let event_handle = Arc::clone(&handle_for_read);
+                let event_session = handle_for_read.session_id();
+                let event_window = window_for_pane(&state_for_read, &event_session, &event_pane);
                 runtime.spawn(async move {
                     tokio::time::sleep(std::time::Duration::from_millis(25)).await;
                     let bytes = {
@@ -1623,10 +1624,14 @@ fn spawn_process(
                     if bytes == 0 {
                         return;
                     }
-                    let session = event_handle.session_id();
-                    let window = window_for_pane(&event_state, &session, &event_pane);
                     let dirty = event_dirty.load(Ordering::Relaxed);
-                    event_state.output_event(&session, window.as_ref(), &event_pane, bytes, dirty);
+                    event_state.output_event(
+                        &event_session,
+                        event_window.as_ref(),
+                        &event_pane,
+                        bytes,
+                        dirty,
+                    );
                 });
             }
             if !replies.is_empty() {

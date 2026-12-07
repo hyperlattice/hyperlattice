@@ -2241,3 +2241,64 @@ async fn pane_output_events_report_coalesced_output_invalidations() {
     }
     assert!(extra_events <= 2, "output events were not coalesced");
 }
+
+#[tokio::test]
+async fn pane_output_events_keep_window_after_fast_exit() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("output-event-exit".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let mut events = client.events();
+    client
+        .request(Request::SubscribeEvents {
+            session: Some(session.clone()),
+            all: false,
+            kinds: vec!["pane_output".into()],
+        })
+        .await
+        .unwrap();
+    let exiting = SpawnRequest {
+        argv: vec![
+            "/bin/bash".into(),
+            "-lc".into(),
+            "printf output-before-exit".into(),
+        ],
+        ..shell_spawn()
+    };
+    let Response::CreatedPane(split) = client
+        .request(Request::CreatePane {
+            session: Some(session.clone()),
+            window: None,
+            anchor: None,
+            direction: Some(hl_mux::model::SplitDirection::Right),
+            ratio: 50,
+            new_window: false,
+            focus: true,
+            spawn: exiting,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let pane = split.pane_ids[0].clone();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match tokio::time::timeout(Duration::from_millis(100), events.recv()).await {
+            Ok(Ok(event)) if event.kind == "pane_output" && event.pane.as_ref() == Some(&pane) => {
+                assert!(event.window.is_some());
+                break;
+            }
+            _ => assert!(Instant::now() < deadline, "missing pane_output event"),
+        }
+    }
+}
