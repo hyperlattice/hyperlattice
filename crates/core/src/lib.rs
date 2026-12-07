@@ -3,6 +3,7 @@ pub mod agent;
 pub mod capabilities;
 pub mod ids;
 pub mod orchestration;
+pub mod orchestration_codec;
 pub mod protocol;
 pub mod session;
 pub mod usage;
@@ -25,6 +26,12 @@ pub use orchestration::{
     VerificationStatus, WorkerDescriptor, WorkerDriver, WorkerLabel, WorkerProvider, WorkerStatus,
     orchestration_event_json_schema, orchestration_event_json_schema_text,
     shared_context_json_schema, shared_context_json_schema_text,
+};
+pub use orchestration_codec::{
+    CompactEvent, CompactEventBatch, CompactEventIter, CompactEventVisitor, CompactTimestamp,
+    EventCodecError, MAX_COMPRESSED_EVENT_BATCH_EXPANSION, decode_event_batch,
+    decode_event_batch_lz4, decode_event_batch_lz4_with_limit, encode_event_batch,
+    encode_event_batch_lz4, scan_event_batch, scan_event_batch_lz4,
 };
 pub use protocol::{
     Attachment, EngineCommand, EngineEvent, HistorySearchHit, NativeLaunch, Notice, NoticeLevel,
