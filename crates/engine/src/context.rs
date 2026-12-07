@@ -162,10 +162,22 @@ impl ContextStore {
             "CREATE TABLE IF NOT EXISTS briefs (
                 scope TEXT PRIMARY KEY,
                 goal TEXT NOT NULL,
-                constraints_json TEXT NOT NULL,
-                verification_json TEXT NOT NULL,
                 preamble_preview TEXT NOT NULL DEFAULT '',
                 updated_at INTEGER NOT NULL
+            ) STRICT, WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS brief_items (
+                scope TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                item_index INTEGER NOT NULL,
+                value TEXT NOT NULL,
+                PRIMARY KEY (scope, kind, item_index)
+            ) STRICT, WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS brief_item_previews (
+                scope TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                item_index INTEGER NOT NULL,
+                value_preview TEXT NOT NULL,
+                PRIMARY KEY (scope, kind, item_index)
             ) STRICT, WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS entries (
                 scope TEXT NOT NULL,
@@ -249,27 +261,23 @@ impl ContextStore {
         }
         let scope_key = scope.storage_key();
         let now = now_ms();
-        let constraints_json = serde_json::to_string(constraints)?;
-        let verification_json = serde_json::to_string(verification_commands)?;
         let preamble_preview = brief_preamble_preview(goal, constraints, verification_commands);
         let transaction = self.connection.transaction()?;
         transaction.execute(
-            "INSERT INTO briefs(scope, goal, constraints_json, verification_json, preamble_preview, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            "INSERT INTO briefs(scope, goal, preamble_preview, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(scope) DO UPDATE SET
                 goal = excluded.goal,
-                constraints_json = excluded.constraints_json,
-                verification_json = excluded.verification_json,
                 preamble_preview = excluded.preamble_preview,
                 updated_at = excluded.updated_at",
-            params![
-                scope_key,
-                goal,
-                constraints_json,
-                verification_json,
-                preamble_preview,
-                now
-            ],
+            params![scope_key, goal, preamble_preview, now],
+        )?;
+        replace_brief_items(&transaction, &scope_key, "constraint", constraints)?;
+        replace_brief_items(
+            &transaction,
+            &scope_key,
+            "verification",
+            verification_commands,
         )?;
         insert_event(
             &transaction,
@@ -300,21 +308,19 @@ impl ContextStore {
         }
         let scope_key = scope.storage_key();
         let now = now_ms();
-        let constraints_json = constraints.map(serde_json::to_string).transpose()?;
-        let verification_json = verification_commands
-            .map(serde_json::to_string)
-            .transpose()?;
         let transaction = self.connection.transaction()?;
-        transaction.execute(
-            "INSERT INTO briefs(scope, goal, constraints_json, verification_json, updated_at)
-             VALUES (?1, ?2, COALESCE(?3, '[]'), COALESCE(?4, '[]'), ?5)
-             ON CONFLICT(scope) DO UPDATE SET
-                goal = excluded.goal,
-                constraints_json = COALESCE(?3, briefs.constraints_json),
-                verification_json = COALESCE(?4, briefs.verification_json),
-                updated_at = excluded.updated_at",
-            params![scope_key, goal, constraints_json, verification_json, now],
-        )?;
+        merge_brief_row(&transaction, &scope_key, goal, now)?;
+        if let Some(constraints) = constraints {
+            replace_brief_items(&transaction, &scope_key, "constraint", constraints)?;
+        }
+        if let Some(verification_commands) = verification_commands {
+            replace_brief_items(
+                &transaction,
+                &scope_key,
+                "verification",
+                verification_commands,
+            )?;
+        }
         insert_event(
             &transaction,
             &scope_key,
@@ -323,63 +329,92 @@ impl ContextStore {
             None,
             now,
         )?;
-        let (goal, constraints_json, verification_json, updated_at) = transaction.query_row(
-            "SELECT goal, constraints_json, verification_json, updated_at
-             FROM briefs WHERE scope = ?1",
-            params![scope_key],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, i64>(3)?,
-                ))
-            },
-        )?;
-        let constraints: Vec<String> = serde_json::from_str(&constraints_json)?;
-        let verification_commands: Vec<String> = serde_json::from_str(&verification_json)?;
-        let preamble_preview = brief_preamble_preview(&goal, &constraints, &verification_commands);
+        let constraints = brief_item_values(&transaction, &scope_key, "constraint")?;
+        let verification_commands = brief_item_values(&transaction, &scope_key, "verification")?;
+        let preamble_preview = brief_preamble_preview(goal, &constraints, &verification_commands);
         transaction.execute(
             "UPDATE briefs SET preamble_preview = ?2 WHERE scope = ?1",
             params![scope_key, preamble_preview],
         )?;
         transaction.commit()?;
         Ok(RunBrief {
+            goal: shared_text(goal),
+            constraints: shared_texts(&constraints),
+            verification_commands: shared_texts(&verification_commands),
+            updated_at: Some(time(now)),
+        })
+    }
+
+    /// Merges a brief without materializing unchanged constraint or verification values.
+    pub fn merge_brief_compact(
+        &mut self,
+        scope: ContextScope,
+        goal: &str,
+        constraints: Option<&[String]>,
+        verification_commands: Option<&[String]>,
+    ) -> Result<()> {
+        if goal.trim().is_empty() {
+            return Err(invalid("brief goal cannot be empty"));
+        }
+        let scope_key = scope.storage_key();
+        let now = now_ms();
+        let transaction = self.connection.transaction()?;
+        merge_brief_row(&transaction, &scope_key, goal, now)?;
+        if let Some(constraints) = constraints {
+            replace_brief_items(&transaction, &scope_key, "constraint", constraints)?;
+        }
+        if let Some(verification_commands) = verification_commands {
+            replace_brief_items(
+                &transaction,
+                &scope_key,
+                "verification",
+                verification_commands,
+            )?;
+        }
+        insert_event(
+            &transaction,
+            &scope_key,
+            ContextUpdateKind::Brief,
+            None,
+            None,
+            now,
+        )?;
+        let preamble_preview = merged_brief_preamble_preview(
+            &transaction,
+            &scope_key,
+            goal,
+            constraints,
+            verification_commands,
+        )?;
+        transaction.execute(
+            "UPDATE briefs SET preamble_preview = ?2 WHERE scope = ?1",
+            params![scope_key, preamble_preview],
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    pub fn brief(&self, scope: ContextScope) -> Result<Option<RunBrief>> {
+        let scope_key = scope.storage_key();
+        let Some((goal, updated_at)) = self
+            .connection
+            .prepare_cached("SELECT goal, updated_at FROM briefs WHERE scope = ?1")?
+            .query_row(params![scope_key], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        let constraints = brief_item_values(&self.connection, &scope_key, "constraint")?;
+        let verification_commands =
+            brief_item_values(&self.connection, &scope_key, "verification")?;
+        Ok(Some(RunBrief {
             goal: shared_text(&goal),
             constraints: shared_texts(&constraints),
             verification_commands: shared_texts(&verification_commands),
             updated_at: Some(time(updated_at)),
-        })
-    }
-
-    pub fn brief(&self, scope: ContextScope) -> Result<Option<RunBrief>> {
-        self.connection
-            .prepare_cached(
-                "SELECT goal, constraints_json, verification_json, updated_at
-                 FROM briefs WHERE scope = ?1",
-            )?
-            .query_row(params![scope.storage_key()], |row| {
-                let constraints_json: String = row.get(1)?;
-                let verification_json: String = row.get(2)?;
-                Ok((
-                    row.get::<_, String>(0)?,
-                    constraints_json,
-                    verification_json,
-                    row.get::<_, i64>(3)?,
-                ))
-            })
-            .optional()?
-            .map(|(goal, constraints_json, verification_json, updated_at)| {
-                let constraints: Vec<String> = serde_json::from_str(&constraints_json)?;
-                let verification_commands: Vec<String> = serde_json::from_str(&verification_json)?;
-                Ok(RunBrief {
-                    goal: shared_text(&goal),
-                    constraints: shared_texts(&constraints),
-                    verification_commands: shared_texts(&verification_commands),
-                    updated_at: Some(time(updated_at)),
-                })
-            })
-            .transpose()
+        }))
     }
 
     pub fn set_entry(
@@ -1246,6 +1281,156 @@ impl ContextStore {
     }
 }
 
+fn brief_item_preview(value: &str) -> String {
+    cap_utf8(value, BRIEF_PREAMBLE_PREVIEW_BYTES + 1).to_owned()
+}
+
+fn replace_brief_items(
+    connection: &Connection,
+    scope_key: &str,
+    kind: &str,
+    values: &[String],
+) -> Result<()> {
+    connection.execute(
+        "DELETE FROM brief_items WHERE scope = ?1 AND kind = ?2",
+        params![scope_key, kind],
+    )?;
+    connection.execute(
+        "DELETE FROM brief_item_previews WHERE scope = ?1 AND kind = ?2",
+        params![scope_key, kind],
+    )?;
+    let mut insert = connection.prepare_cached(
+        "INSERT INTO brief_items(scope, kind, item_index, value)
+         VALUES (?1, ?2, ?3, ?4)",
+    )?;
+    let mut insert_preview = connection.prepare_cached(
+        "INSERT INTO brief_item_previews(scope, kind, item_index, value_preview)
+         VALUES (?1, ?2, ?3, ?4)",
+    )?;
+    for (index, value) in values.iter().enumerate() {
+        let index = index as i64;
+        insert.execute(params![scope_key, kind, index, value])?;
+        insert_preview.execute(params![scope_key, kind, index, brief_item_preview(value)])?;
+    }
+    Ok(())
+}
+
+fn brief_item_values(connection: &Connection, scope_key: &str, kind: &str) -> Result<Vec<String>> {
+    let mut statement = connection.prepare_cached(
+        "SELECT value FROM brief_items
+         WHERE scope = ?1 AND kind = ?2 ORDER BY item_index",
+    )?;
+    let rows = statement.query_map(params![scope_key, kind], |row| row.get::<_, String>(0))?;
+    Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+}
+
+fn merge_brief_row(connection: &Connection, scope_key: &str, goal: &str, now: i64) -> Result<()> {
+    connection.execute(
+        "INSERT INTO briefs(scope, goal, updated_at)
+         VALUES (?1, ?2, ?3)
+         ON CONFLICT(scope) DO UPDATE SET
+            goal = excluded.goal,
+            updated_at = excluded.updated_at",
+        params![scope_key, goal, now],
+    )?;
+    Ok(())
+}
+
+fn push_brief_section_values<S: AsRef<str>>(
+    output: &mut String,
+    heading: &str,
+    values: &[S],
+    max_bytes: usize,
+) {
+    let mut first = true;
+    for value in values {
+        if first {
+            push_bounded(output, heading, max_bytes);
+            first = false;
+        }
+        push_bounded(output, "- ", max_bytes);
+        push_bounded(output, value.as_ref(), max_bytes);
+        push_bounded(output, "\n", max_bytes);
+        if output.len() >= max_bytes {
+            break;
+        }
+    }
+}
+
+fn push_stored_brief_section(
+    connection: &Connection,
+    scope_key: &str,
+    kind: &str,
+    output: &mut String,
+    heading: &str,
+    max_bytes: usize,
+) -> Result<()> {
+    let mut statement = connection.prepare_cached(
+        "SELECT value_preview FROM brief_item_previews
+         WHERE scope = ?1 AND kind = ?2 ORDER BY item_index",
+    )?;
+    let mut rows = statement.query(params![scope_key, kind])?;
+    let mut first = true;
+    while let Some(row) = rows.next()? {
+        let value = row.get_ref(0)?.as_str()?;
+        if first {
+            push_bounded(output, heading, max_bytes);
+            first = false;
+        }
+        push_bounded(output, "- ", max_bytes);
+        push_bounded(output, value, max_bytes);
+        push_bounded(output, "\n", max_bytes);
+        if output.len() >= max_bytes {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn merged_brief_preamble_preview(
+    connection: &Connection,
+    scope_key: &str,
+    goal: &str,
+    constraints: Option<&[String]>,
+    verification_commands: Option<&[String]>,
+) -> Result<String> {
+    let mut output = String::new();
+    let max_bytes = BRIEF_PREAMBLE_PREVIEW_BYTES;
+    push_bounded(&mut output, "Goal: ", max_bytes);
+    push_bounded(&mut output, goal, max_bytes);
+    push_bounded(&mut output, "\n", max_bytes);
+    if let Some(constraints) = constraints {
+        push_brief_section_values(&mut output, "Constraints:\n", constraints, max_bytes);
+    } else {
+        push_stored_brief_section(
+            connection,
+            scope_key,
+            "constraint",
+            &mut output,
+            "Constraints:\n",
+            max_bytes,
+        )?;
+    }
+    if let Some(verification_commands) = verification_commands {
+        push_brief_section_values(
+            &mut output,
+            "Verification commands:\n",
+            verification_commands,
+            max_bytes,
+        );
+    } else {
+        push_stored_brief_section(
+            connection,
+            scope_key,
+            "verification",
+            &mut output,
+            "Verification commands:\n",
+            max_bytes,
+        )?;
+    }
+    Ok(output)
+}
+
 fn brief_preamble_preview<S: AsRef<str>>(
     goal: &str,
     constraints: &[S],
@@ -1816,7 +2001,7 @@ fn insert_ownership_index_rows(
 fn migrate_context_schema(connection: &mut Connection) -> Result<()> {
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version: i64 = transaction.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    if version >= 11 {
+    if version >= 12 {
         transaction.commit()?;
         return Ok(());
     }
@@ -2130,34 +2315,79 @@ fn migrate_context_schema(connection: &mut Connection) -> Result<()> {
             )?;
         }
     }
-    if version < 9 && table_exists(&transaction, "briefs")? {
-        if !table_has_column(&transaction, "briefs", "preamble_preview")? {
-            transaction.execute_batch(
-                "ALTER TABLE briefs ADD COLUMN preamble_preview TEXT NOT NULL DEFAULT '';",
-            )?;
-        }
+    if version < 9
+        && table_exists(&transaction, "briefs")?
+        && !table_has_column(&transaction, "briefs", "preamble_preview")?
+    {
+        transaction.execute_batch(
+            "ALTER TABLE briefs ADD COLUMN preamble_preview TEXT NOT NULL DEFAULT '';",
+        )?;
+    }
+    if version < 12 && table_exists(&transaction, "briefs")? {
         let scopes: Vec<String> = {
             let mut statement = transaction.prepare("SELECT scope FROM briefs ORDER BY scope")?;
             let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
             rows.collect::<std::result::Result<_, _>>()?
         };
         for scope in scopes {
-            let (goal, constraints_json, verification_json): (String, String, String) = transaction
-                .query_row(
-                    "SELECT goal, constraints_json, verification_json FROM briefs WHERE scope = ?1",
-                    params![scope],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            for (kind, column) in [
+                ("constraint", "constraints_json"),
+                ("verification", "verification_json"),
+            ] {
+                transaction.execute(
+                    "DELETE FROM brief_items WHERE scope = ?1 AND kind = ?2",
+                    params![scope, kind],
                 )?;
-            let constraints: Vec<String> = serde_json::from_str(&constraints_json)?;
-            let verification_commands: Vec<String> = serde_json::from_str(&verification_json)?;
-            let preview = brief_preamble_preview(&goal, &constraints, &verification_commands);
+                transaction.execute(
+                    "DELETE FROM brief_item_previews WHERE scope = ?1 AND kind = ?2",
+                    params![scope, kind],
+                )?;
+                let query = format!(
+                    "SELECT json_each.value FROM briefs, json_each(briefs.{column})
+                     WHERE scope = ?1 ORDER BY json_each.key"
+                );
+                let mut statement = transaction.prepare(&query)?;
+                let mut rows = statement.query(params![scope])?;
+                let mut insert = transaction.prepare(
+                    "INSERT INTO brief_items(scope, kind, item_index, value)
+                     VALUES (?1, ?2, ?3, ?4)",
+                )?;
+                let mut insert_preview = transaction.prepare(
+                    "INSERT INTO brief_item_previews(scope, kind, item_index, value_preview)
+                     VALUES (?1, ?2, ?3, ?4)",
+                )?;
+                let mut index = 0_i64;
+                while let Some(row) = rows.next()? {
+                    let value = row.get::<_, String>(0)?;
+                    insert.execute(params![scope, kind, index, value])?;
+                    insert_preview.execute(params![
+                        scope,
+                        kind,
+                        index,
+                        brief_item_preview(&value)
+                    ])?;
+                    index += 1;
+                }
+            }
+            let goal: String = transaction.query_row(
+                "SELECT goal FROM briefs WHERE scope = ?1",
+                params![scope],
+                |row| row.get(0),
+            )?;
+            let preview = merged_brief_preamble_preview(&transaction, &scope, &goal, None, None)?;
             transaction.execute(
                 "UPDATE briefs SET preamble_preview = ?2 WHERE scope = ?1",
                 params![scope, preview],
             )?;
         }
+        if table_has_column(&transaction, "briefs", "constraints_json")? {
+            transaction.execute_batch(
+                "ALTER TABLE briefs DROP COLUMN constraints_json;
+                 ALTER TABLE briefs DROP COLUMN verification_json;",
+            )?;
+        }
     }
-    transaction.pragma_update(None, "user_version", 11)?;
+    transaction.pragma_update(None, "user_version", 12)?;
     transaction.commit()?;
     Ok(())
 }
@@ -2442,6 +2672,19 @@ mod tests {
             store.brief(scope()).unwrap().unwrap().constraints,
             shared_texts(&["legacy constraint".to_owned()])
         );
+        assert!(!table_has_column(&store.connection, "briefs", "constraints_json").unwrap());
+        assert!(!table_has_column(&store.connection, "briefs", "verification_json").unwrap());
+        for table in ["brief_items", "brief_item_previews"] {
+            let rows: i64 = store
+                .connection
+                .query_row(
+                    &format!("SELECT count(*) FROM {table} WHERE scope = ?1"),
+                    params![scope().storage_key()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(rows, 2);
+        }
     }
 
     #[test]
@@ -2602,6 +2845,63 @@ mod tests {
         assert!(preamble.contains("Goal: second goal"), "{preamble}");
         assert!(preamble.contains("- constraint"), "{preamble}");
         assert!(preamble.contains("- verify"), "{preamble}");
+    }
+
+    #[test]
+    fn compact_brief_merge_preserves_unspecified_items() {
+        let (_dir, mut store) = store();
+        let constraint = format!("constraint-{}-tail", "x".repeat(20000));
+        store
+            .set_brief(
+                scope(),
+                "first goal",
+                std::slice::from_ref(&constraint),
+                &["verify".to_owned()],
+            )
+            .unwrap();
+        store
+            .merge_brief_compact(scope(), "second goal", None, None)
+            .unwrap();
+        let brief = store.brief(scope()).unwrap().unwrap();
+        assert_eq!(
+            brief.constraints,
+            shared_texts(std::slice::from_ref(&constraint))
+        );
+        assert_eq!(
+            brief.verification_commands,
+            shared_texts(&["verify".to_owned()])
+        );
+        let preview: String = store
+            .connection
+            .query_row(
+                "SELECT preamble_preview FROM briefs WHERE scope = ?1",
+                params![scope().storage_key()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            preview,
+            brief_preamble_preview(
+                "second goal",
+                &brief.constraints,
+                &brief.verification_commands
+            )
+        );
+
+        store
+            .merge_brief_compact(
+                scope(),
+                "third goal",
+                Some(&["replacement".to_owned()]),
+                None,
+            )
+            .unwrap();
+        let brief = store.brief(scope()).unwrap().unwrap();
+        assert_eq!(brief.constraints, shared_texts(&["replacement".to_owned()]));
+        assert_eq!(
+            brief.verification_commands,
+            shared_texts(&["verify".to_owned()])
+        );
     }
 
     #[test]

@@ -426,12 +426,15 @@ pub fn run(data_dir: PathBuf, command: ContextCommand) -> Result<()> {
                 }
                 let constraints = (!constraints.is_empty()).then_some(constraints.as_slice());
                 let verification = (!verification.is_empty()).then_some(verification.as_slice());
-                let brief = store
-                    .merge_brief(scope, &goal, constraints, verification)
-                    .map_err(|error| eyre!("{error}"))?;
                 if json {
+                    let brief = store
+                        .merge_brief(scope, &goal, constraints, verification)
+                        .map_err(|error| eyre!("{error}"))?;
                     print_json_line(&brief)?;
                 } else {
+                    store
+                        .merge_brief_compact(scope, &goal, constraints, verification)
+                        .map_err(|error| eyre!("{error}"))?;
                     println!("Updated shared brief");
                 }
                 return Ok(());

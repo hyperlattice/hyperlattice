@@ -52,6 +52,8 @@ fn main() {
         "full-handoff-preamble" => full_handoff_preamble(&root),
         "sqlite-brief-preamble" => sqlite_brief_preamble(&root),
         "full-brief-preamble" => full_brief_preamble(&root),
+        "merge-brief-full" => merge_brief_full(&root),
+        "merge-brief-compact" => merge_brief_compact(&root),
         "preview-handoff-list" => preview_handoff_list(&root),
         "sqlite-ownership-preamble" => sqlite_ownership_preamble(&root),
         "collect-ownership-preamble" => collect_ownership_preamble(&root),
@@ -81,7 +83,7 @@ fn main() {
         "naive-list" => naive_list(&root),
         _ => {
             eprintln!(
-                "usage: context_bench seed|seed-handoffs|seed-ownership|seed-brief|seed-edit-overlaps|sqlite-write|sqlite-write-batch|sqlite-lookup|naive-lookup|sqlite-preamble|naive-preamble|sqlite-handoff-preamble|full-handoff-preamble|preview-handoff-list|sqlite-brief-preamble|full-brief-preamble|sqlite-ownership-preamble|collect-ownership-preamble|indexed-edit-overlaps|collect-edit-overlaps|collect-large-edit-overlaps|stream-large-edit-overlaps|unrooted-absolute-edit-overlaps|rooted-absolute-edit-overlaps|indexed-ownership-overlaps|collect-ownership-overlaps|collect-large-ownership-overlaps|stream-large-ownership-overlaps|collect-claim-overlaps|stream-claim-overlaps|collect-handoff-overlaps|stream-handoff-overlaps|stream-ownership-scan|collect-ownership-scan|stream-handoff-scan|collect-handoff-scan|preview-entry-list|collect-entry-list|sqlite-scan|naive-scan|sqlite-list|naive-list [dir]"
+                "usage: context_bench seed|seed-handoffs|seed-ownership|seed-brief|seed-edit-overlaps|sqlite-write|sqlite-write-batch|sqlite-lookup|naive-lookup|sqlite-preamble|naive-preamble|sqlite-handoff-preamble|full-handoff-preamble|preview-handoff-list|sqlite-brief-preamble|full-brief-preamble|merge-brief-full|merge-brief-compact|sqlite-ownership-preamble|collect-ownership-preamble|indexed-edit-overlaps|collect-edit-overlaps|collect-large-edit-overlaps|stream-large-edit-overlaps|unrooted-absolute-edit-overlaps|rooted-absolute-edit-overlaps|indexed-ownership-overlaps|collect-ownership-overlaps|collect-large-ownership-overlaps|stream-large-ownership-overlaps|collect-claim-overlaps|stream-claim-overlaps|collect-handoff-overlaps|stream-handoff-overlaps|stream-ownership-scan|collect-ownership-scan|stream-handoff-scan|collect-handoff-scan|preview-entry-list|collect-entry-list|sqlite-scan|naive-scan|sqlite-list|naive-list [dir]"
             );
             std::process::exit(2);
         }
@@ -311,28 +313,100 @@ fn seed_brief(root: &Path, brief_len: usize) -> Result<String, String> {
     let connection =
         rusqlite::Connection::open(sqlite_db(root)).map_err(|error| error.to_string())?;
     let huge_constraint = "x".repeat(brief_len);
-    let constraints_json = format!("[\"{huge_constraint}\"]");
+    let item_preview = "x".repeat(16_385.min(brief_len));
     let mut preamble_preview = format!(
         "Goal: bench goal\nConstraints:\n- {huge_constraint}\nVerification commands:\n- cargo test\n"
     );
     preamble_preview.truncate(16384);
-    connection
+    let transaction = connection
+        .unchecked_transaction()
+        .map_err(|error| error.to_string())?;
+    transaction
         .execute(
-            "INSERT INTO briefs(
-                scope, goal, constraints_json, verification_json, preamble_preview, updated_at
-             ) VALUES (?1, 'bench goal', ?2, '[\"cargo test\"]', ?3, 0)
+            "INSERT INTO briefs(scope, goal, preamble_preview, updated_at)
+             VALUES (?1, 'bench goal', ?2, 0)
              ON CONFLICT(scope) DO UPDATE SET
                 goal = excluded.goal,
-                constraints_json = excluded.constraints_json,
-                verification_json = excluded.verification_json,
                 preamble_preview = excluded.preamble_preview,
                 updated_at = excluded.updated_at",
-            params![scope().storage_key(), constraints_json, preamble_preview],
+            params![scope().storage_key(), preamble_preview],
         )
         .map_err(|error| error.to_string())?;
+    for table in ["brief_items", "brief_item_previews"] {
+        transaction
+            .execute(
+                &format!("DELETE FROM {table} WHERE scope = ?1"),
+                params![scope().storage_key()],
+            )
+            .map_err(|error| error.to_string())?;
+    }
+    transaction
+        .execute(
+            "INSERT INTO brief_items(scope, kind, item_index, value)
+             VALUES (?1, 'constraint', 0, ?2)",
+            params![scope().storage_key(), huge_constraint],
+        )
+        .map_err(|error| error.to_string())?;
+    transaction
+        .execute(
+            "INSERT INTO brief_item_previews(scope, kind, item_index, value_preview)
+             VALUES (?1, 'constraint', 0, ?2)",
+            params![scope().storage_key(), item_preview],
+        )
+        .map_err(|error| error.to_string())?;
+    transaction
+        .execute(
+            "INSERT INTO brief_items(scope, kind, item_index, value)
+             VALUES (?1, 'verification', 0, 'cargo test')",
+            params![scope().storage_key()],
+        )
+        .map_err(|error| error.to_string())?;
+    transaction
+        .execute(
+            "INSERT INTO brief_item_previews(scope, kind, item_index, value_preview)
+             VALUES (?1, 'verification', 0, 'cargo test')",
+            params![scope().storage_key()],
+        )
+        .map_err(|error| error.to_string())?;
+    transaction.commit().map_err(|error| error.to_string())?;
     Ok(format!(
         "seeded brief_len={brief_len} elapsed_ms={:.3}",
         started.elapsed().as_secs_f64() * 1000.0
+    ))
+}
+
+fn merge_brief_full(root: &Path) -> Result<String, String> {
+    let mut store = ContextStore::open(&root.join("sqlite")).map_err(|error| error.to_string())?;
+    let started = Instant::now();
+    let brief = store
+        .merge_brief(scope(), "bench goal updated", None, None)
+        .map_err(|error| error.to_string())?;
+    let elapsed = started.elapsed().as_secs_f64() * 1000.0;
+    let bytes = brief
+        .constraints
+        .iter()
+        .chain(brief.verification_commands.iter())
+        .map(|value| value.len())
+        .sum::<usize>();
+    Ok(format!(
+        "merge_brief_full goal_len={} bytes={bytes} elapsed_ms={elapsed:.3}",
+        brief.goal.len()
+    ))
+}
+
+fn merge_brief_compact(root: &Path) -> Result<String, String> {
+    let mut store = ContextStore::open(&root.join("sqlite")).map_err(|error| error.to_string())?;
+    let started = Instant::now();
+    store
+        .merge_brief_compact(scope(), "bench goal updated", None, None)
+        .map_err(|error| error.to_string())?;
+    let elapsed = started.elapsed().as_secs_f64() * 1000.0;
+    let preamble = store
+        .render_preamble(scope(), 16_384)
+        .map_err(|error| error.to_string())?;
+    Ok(format!(
+        "merge_brief_compact preamble_len={} elapsed_ms={elapsed:.3}",
+        preamble.len()
     ))
 }
 
