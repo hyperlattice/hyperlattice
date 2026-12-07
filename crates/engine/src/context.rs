@@ -189,6 +189,19 @@ pub(super) fn invalid(message: impl Into<String>) -> ContextError {
     ContextError::InvalidInput(message.into())
 }
 
+pub(super) fn validate_worker_update_kind(kind: ContextUpdateKind) -> Result<()> {
+    if matches!(
+        kind,
+        ContextUpdateKind::Handoff | ContextUpdateKind::Ownership
+    ) {
+        Ok(())
+    } else {
+        Err(invalid(
+            "worker-filtered updates require the handoff or ownership kind",
+        ))
+    }
+}
+
 pub(super) fn validate_key(key: &str) -> Result<()> {
     if key.trim().is_empty() {
         return Err(invalid("context key cannot be empty"));
@@ -867,6 +880,84 @@ mod tests {
         let updates = store.coalesced_updates_since(scope(), 0, 10).unwrap();
         assert_eq!(updates.len(), 1);
         assert_eq!(updates[0].subject.as_deref(), Some("alpha"));
+    }
+
+    #[test]
+    fn worker_filtered_updates_match_handoff_and_ownership_subjects() {
+        let (_dir, mut store) = store();
+        let (worker_a, label_a) = labeled_worker("worker-a");
+        let (worker_b, label_b) = labeled_worker("worker-b");
+        for (worker, label, summary) in [
+            (worker_a, &label_a, "first a"),
+            (worker_b, &label_b, "first b"),
+            (worker_a, &label_a, "second a"),
+        ] {
+            let handoff = HandoffRecord {
+                worker,
+                summary: summary.into(),
+                changed_files: vec![],
+                branch: None,
+                verification_status: VerificationStatus::Ok,
+                open_questions: vec![],
+                updated_at: chrono::Utc::now(),
+            };
+            store.record_handoff(scope(), &handoff, label).unwrap();
+        }
+        for (worker, label) in [
+            (worker_a, &label_a),
+            (worker_b, &label_b),
+            (worker_a, &label_a),
+        ] {
+            let ownership = OwnershipRecord {
+                worker,
+                label: label.clone(),
+                worktree: PathBuf::from("/tmp/worktree"),
+                branch: None,
+                globs: vec![],
+            };
+            store.set_ownership(scope(), &ownership).unwrap();
+        }
+
+        let handoffs = store
+            .worker_updates_since(scope(), ContextUpdateKind::Handoff, worker_a, 0, 10)
+            .unwrap();
+        assert_eq!(
+            handoffs
+                .iter()
+                .map(|update| update.sequence)
+                .collect::<Vec<_>>(),
+            vec![1, 3]
+        );
+        assert!(
+            handoffs
+                .iter()
+                .all(|update| update.worker == Some(worker_a))
+        );
+        let handoffs = store
+            .coalesced_worker_updates_since(scope(), ContextUpdateKind::Handoff, worker_a, 0, 10)
+            .unwrap();
+        assert_eq!(handoffs.len(), 1);
+        assert_eq!(handoffs[0].sequence, 3);
+        let ownership = store
+            .worker_updates_since(scope(), ContextUpdateKind::Ownership, worker_a, 0, 10)
+            .unwrap();
+        assert_eq!(
+            ownership
+                .iter()
+                .map(|update| update.sequence)
+                .collect::<Vec<_>>(),
+            vec![4, 6]
+        );
+        let ownership = store
+            .coalesced_worker_updates_since(scope(), ContextUpdateKind::Ownership, worker_a, 0, 10)
+            .unwrap();
+        assert_eq!(ownership.len(), 1);
+        assert_eq!(ownership[0].sequence, 6);
+        assert!(
+            store
+                .worker_updates_since(scope(), ContextUpdateKind::Entry, worker_a, 0, 10)
+                .is_err()
+        );
     }
 
     #[test]

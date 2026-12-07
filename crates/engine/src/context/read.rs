@@ -292,6 +292,71 @@ impl ContextStore {
     }
 
 
+    pub fn worker_updates_since(
+        &self,
+        scope: ContextScope,
+        kind: ContextUpdateKind,
+        worker: WorkerId,
+        after_sequence: u64,
+        limit: usize,
+    ) -> Result<Vec<ContextUpdate>> {
+        validate_worker_update_kind(kind)?;
+        let mut statement = self.connection.prepare_cached(
+            "SELECT id, kind, key, worker, updated_at
+             FROM context_events INDEXED BY context_events_scope_worker_id
+             WHERE scope = ?1 AND worker = ?2 AND kind = ?3 AND id > ?4
+             ORDER BY id
+             LIMIT ?5",
+        )?;
+        let rows = statement.query_map(
+            params![
+                scope.storage_key(),
+                worker.to_string(),
+                kind.slug(),
+                after_sequence as i64,
+                limit as i64
+            ],
+            update_row,
+        )?;
+        rows.map(|row| decode_update(scope, row?)).collect()
+    }
+
+
+    pub fn coalesced_worker_updates_since(
+        &self,
+        scope: ContextScope,
+        kind: ContextUpdateKind,
+        worker: WorkerId,
+        after_sequence: u64,
+        limit: usize,
+    ) -> Result<Vec<ContextUpdate>> {
+        validate_worker_update_kind(kind)?;
+        let mut statement = self.connection.prepare_cached(
+            "SELECT e.id, e.kind, e.key, e.worker, e.updated_at
+             FROM context_latest_events latest
+             JOIN context_events e ON e.id = latest.id
+             WHERE latest.scope = ?1
+                AND latest.kind = ?2
+                AND latest.subject_key = ''
+                AND latest.subject_worker = ?3
+                AND latest.id > ?4
+             ORDER BY e.id
+             LIMIT ?5",
+        )?;
+        let rows = statement.query_map(
+            params![
+                scope.storage_key(),
+                kind.slug(),
+                worker.to_string(),
+                after_sequence as i64,
+                limit as i64
+            ],
+            update_row,
+        )?;
+        rows.map(|row| decode_update(scope, row?)).collect()
+    }
+
+
     pub(super) fn entry_keys_in_prefix(&self, scope: ContextScope, prefix: &str) -> Result<Vec<String>> {
         let upper = update_prefix_successor(prefix);
         let mut sql = String::from(

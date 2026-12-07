@@ -613,3 +613,72 @@ fn watch_can_filter_entry_key_prefixes() {
     assert_eq!(events[0]["subject"], "alpha");
     assert_eq!(events[1]["subject"], "alphabet");
 }
+
+#[test]
+fn watch_can_filter_worker_handoffs() {
+    let dir = tempfile::tempdir().unwrap();
+    for (worker, summary) in [
+        ("worker-a", "first a"),
+        ("worker-b", "first b"),
+        ("worker-a", "second a"),
+    ] {
+        assert_ok(&context(
+            dir.path(),
+            worker,
+            &["handoff", "--run", RUN, "--summary", summary],
+        ));
+    }
+    let worker_a = test_worker_id("worker-a");
+
+    let output = context(
+        dir.path(),
+        "reader",
+        &[
+            "watch", "--run", RUN, "--after", "0", "--once", "--json", "--kind", "handoff",
+            "--worker", &worker_a,
+        ],
+    );
+    assert_ok(&output);
+    let events = json_lines(&output);
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0]["sequence"], 1);
+    assert_eq!(events[1]["sequence"], 3);
+    assert!(events.iter().all(|event| event["worker"] == worker_a));
+
+    let output = context(
+        dir.path(),
+        "reader",
+        &[
+            "watch",
+            "--run",
+            RUN,
+            "--after",
+            "0",
+            "--once",
+            "--json",
+            "--kind",
+            "handoff",
+            "--worker",
+            &worker_a,
+            "--coalesce",
+        ],
+    );
+    assert_ok(&output);
+    let events = json_lines(&output);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["sequence"], 3);
+
+    let output = context(
+        dir.path(),
+        "reader",
+        &[
+            "watch", "--run", RUN, "--after", "0", "--once", "--worker", &worker_a,
+        ],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("--worker requires --kind handoff or --kind ownership"),
+        "{stderr}"
+    );
+}
