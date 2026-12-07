@@ -440,16 +440,8 @@ pub fn run(data_dir: PathBuf, command: ContextCommand) -> Result<()> {
             worker_id,
             json,
         } => commands::set(&mut store, key, value, scope, worker, worker_id, json),
-        ContextCommand::Get {
-            key,
-            scope,
-            json,
-        } => commands::get(&mut store, key, scope, json),
-        ContextCommand::List {
-            scope,
-            json,
-            full,
-        } => commands::list(&mut store, scope, json, full),
+        ContextCommand::Get { key, scope, json } => commands::get(&mut store, key, scope, json),
+        ContextCommand::List { scope, json, full } => commands::list(&mut store, scope, json, full),
         ContextCommand::Handoff {
             scope,
             summary,
@@ -460,7 +452,9 @@ pub fn run(data_dir: PathBuf, command: ContextCommand) -> Result<()> {
             worker,
             worker_id,
             json,
-        } => commands::handoff(&mut store, scope, summary, files, branch, status, questions, worker, worker_id, json),
+        } => commands::handoff(
+            &mut store, scope, summary, files, branch, status, questions, worker, worker_id, json,
+        ),
         ContextCommand::Own {
             scope,
             globs,
@@ -469,7 +463,9 @@ pub fn run(data_dir: PathBuf, command: ContextCommand) -> Result<()> {
             worker,
             worker_id,
             json,
-        } => commands::own(&mut store, scope, globs, worktree, branch, worker, worker_id, json),
+        } => commands::own(
+            &mut store, scope, globs, worktree, branch, worker, worker_id, json,
+        ),
         ContextCommand::Overlaps {
             scope,
             globs,
@@ -485,11 +481,10 @@ pub fn run(data_dir: PathBuf, command: ContextCommand) -> Result<()> {
             worker_id,
             json,
             fail,
-        } => commands::check_edits(&mut store, scope, files, worktree, worker, worker_id, json, fail),
-        ContextCommand::Ownership {
-            scope,
-            json,
-        } => commands::ownership(&mut store, scope, json),
+        } => commands::check_edits(
+            &mut store, scope, files, worktree, worker, worker_id, json, fail,
+        ),
+        ContextCommand::Ownership { scope, json } => commands::ownership(&mut store, scope, json),
         ContextCommand::Handoffs {
             scope,
             json,
@@ -503,9 +498,8 @@ pub fn run(data_dir: PathBuf, command: ContextCommand) -> Result<()> {
             once,
             interval_ms,
         } => commands::watch(&mut store, scope, json, after, once, interval_ms),
-        ContextCommand::Preamble {
-            scope,
-            max_bytes,
-        } => commands::preamble(&mut store, scope, max_bytes),
+        ContextCommand::Preamble { scope, max_bytes } => {
+            commands::preamble(&mut store, scope, max_bytes)
+        }
     }
 }

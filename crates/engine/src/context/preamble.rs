@@ -12,7 +12,6 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 impl ContextStore {
-
     pub fn render_preamble(&self, scope: ContextScope, max_bytes: usize) -> Result<String> {
         let mut output = String::with_capacity(max_bytes.min(4096));
         push_bounded(&mut output, "# Shared context\n", max_bytes);
@@ -115,5 +114,4 @@ impl ContextStore {
         }
         Ok(output)
     }
-
 }
