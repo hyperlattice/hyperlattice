@@ -1,6 +1,7 @@
 use crate::attach;
 use crate::client::MuxClient;
-use crate::hosts::{self, host_infos};
+use crate::hosts::{self, terminal_safe};
+pub use crate::hosts::{HostsCommand, run_hosts};
 use crate::model::{CaptureFormat, PaneStatus, SplitDirection, WindowLayoutPreset};
 use crate::server::{
     ListenOptions, read_server_file, run_server_with_listen, start_detached_with_listen,
@@ -330,36 +331,6 @@ pub struct SpawnArgs {
     pub scrollback: Option<usize>,
     #[arg(long, help = "Start COMMAND directly instead of through a shell", num_args = 0..=1, require_equals = true, default_missing_value = "none")]
     pub shell_none: Option<String>,
-}
-
-#[derive(Debug, Subcommand)]
-pub enum HostsCommand {
-    #[command(about = "Add or replace a named remote multiplexor host")]
-    Add {
-        name: String,
-        endpoint: String,
-        #[arg(
-            long,
-            value_name = "TOKEN",
-            help = "Multiplexor server token for this host"
-        )]
-        token: Option<String>,
-        #[arg(long, help = "Replace an existing host with the same name")]
-        replace: bool,
-    },
-    #[command(visible_alias = "list", about = "List named remote multiplexor hosts")]
-    Ls {
-        #[arg(long)]
-        json: bool,
-    },
-    #[command(about = "Check a named remote multiplexor host")]
-    Status {
-        name: String,
-        #[arg(long)]
-        json: bool,
-    },
-    #[command(about = "Remove a named remote multiplexor host")]
-    Remove { name: String },
 }
 
 impl SpawnArgs {
@@ -1240,128 +1211,6 @@ async fn connect_mux(
             "remote mux connections need both --server and --token, or HYPERLATTICE_MUX_ENDPOINT and HYPERLATTICE_MUX_TOKEN"
         ),
     }
-}
-
-fn terminal_safe(text: &str) -> String {
-    text.chars()
-        .flat_map(|character| {
-            if character.is_control() {
-                character.escape_default().collect::<Vec<_>>()
-            } else {
-                vec![character]
-            }
-        })
-        .collect()
-}
-
-pub async fn run_hosts(config_root: PathBuf, command: HostsCommand) -> Result<()> {
-    match command {
-        HostsCommand::Add {
-            name,
-            endpoint,
-            token,
-            replace,
-        } => {
-            hosts::add_host(&config_root, &name, &endpoint, token, replace)?;
-            println!("{name}");
-        }
-        HostsCommand::Ls { json } => {
-            let hosts = hosts::load_hosts(&config_root)?;
-            if json {
-                println!("{}", serde_json::to_string_pretty(&host_infos(&hosts))?);
-            } else {
-                for host in host_infos(&hosts) {
-                    println!("{}\t{}", host.name, terminal_safe(&host.endpoint));
-                }
-            }
-        }
-        HostsCommand::Status { name, json } => {
-            let host = hosts::resolve_host(&config_root, &name)?;
-            let token = host
-                .token
-                .clone()
-                .or_else(|| std::env::var("HYPERLATTICE_MUX_TOKEN").ok());
-            let status = async {
-                let Some(token) = token else {
-                    bail!("host does not have a token");
-                };
-                let client = MuxClient::connect(&host.endpoint, &token).await?;
-                client.request(Request::ServerStatus).await
-            };
-            let status = tokio::time::timeout(std::time::Duration::from_secs(5), status).await;
-            let output = match status {
-                Ok(Ok(Response::ServerStatus(status))) => json!({
-                    "name": name,
-                    "endpoint": host.endpoint,
-                    "online": true,
-                    "server": status.endpoint,
-                    "version": status.version,
-                    "pid": status.pid,
-                    "sessions": status.sessions,
-                    "panes": status.panes,
-                    "memory_bytes": status.memory_bytes,
-                    "started": status.started,
-                }),
-                Ok(Ok(_)) => json!({
-                    "name": name,
-                    "endpoint": host.endpoint,
-                    "online": false,
-                    "error": "unexpected mux response",
-                }),
-                Ok(Err(error)) => json!({
-                    "name": name,
-                    "endpoint": host.endpoint,
-                    "online": false,
-                    "error": error.to_string(),
-                }),
-                Err(_) => json!({
-                    "name": name,
-                    "endpoint": host.endpoint,
-                    "online": false,
-                    "error": "connection timed out",
-                }),
-            };
-            if json {
-                println!("{}", serde_json::to_string_pretty(&output)?);
-            } else {
-                println!("name: {}", output["name"].as_str().unwrap());
-                println!(
-                    "endpoint: {}",
-                    terminal_safe(output["endpoint"].as_str().unwrap())
-                );
-                println!(
-                    "status: {}",
-                    if output["online"].as_bool() == Some(true) {
-                        "online"
-                    } else {
-                        "offline"
-                    }
-                );
-                if output["online"].as_bool() == Some(true) {
-                    println!(
-                        "server: {}",
-                        terminal_safe(output["server"].as_str().unwrap())
-                    );
-                    println!(
-                        "version: {}",
-                        terminal_safe(output["version"].as_str().unwrap())
-                    );
-                    println!("sessions: {}", output["sessions"]);
-                    println!("panes: {}", output["panes"]);
-                } else {
-                    println!(
-                        "error: {}",
-                        terminal_safe(output["error"].as_str().unwrap())
-                    );
-                }
-            }
-        }
-        HostsCommand::Remove { name } => {
-            hosts::remove_host(&config_root, &name)?;
-            println!("{name}");
-        }
-    }
-    Ok(())
 }
 
 async fn run_or_split(
