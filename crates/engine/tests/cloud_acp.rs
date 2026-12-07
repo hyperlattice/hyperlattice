@@ -536,3 +536,46 @@ async fn acp_batch_publishes_session_setup_requests_concurrently() {
     assert_eq!(outcomes.len(), 2);
     server.abort();
 }
+
+#[tokio::test]
+async fn acp_resume_synchronizes_current_state_without_replay() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut websocket = tokio_tungstenite::accept_async(socket).await.unwrap();
+        while let Some(frame) = websocket.next().await {
+            let Ok(Message::Text(text)) = frame else {
+                continue;
+            };
+            let request: Value = serde_json::from_str(&text).unwrap();
+            let id = request["id"].clone();
+            match request["method"].as_str().unwrap() {
+                "initialize" => websocket.send(Message::Text(response(&id, json!({"protocolVersion":2,"info":{"name":"mock","version":"1"},"capabilities":{}})).into())).await.unwrap(),
+                "session/resume" => {
+                    let session_id = request["params"]["sessionId"].as_str().unwrap().to_owned();
+                    websocket.send(Message::Text(notification(&session_id, json!({"sessionUpdate":"state_update","state":"idle","stopReason":"end_turn"})).into())).await.unwrap();
+                    websocket.send(Message::Text(response(&id, json!({})).into())).await.unwrap();
+                }
+                other => panic!("unexpected ACP method {other}"),
+            }
+        }
+    });
+    let client = DevinAcpClient::with_url(
+        format!("ws://127.0.0.1:{port}/acp/live"),
+        "test-token",
+        Some("org-test"),
+    )
+    .unwrap();
+    let outcomes = client
+        .stream_resumed_sessions(vec!["devin-one".to_owned(), "devin-two".to_owned()], |_| {})
+        .await
+        .unwrap();
+    assert_eq!(outcomes.len(), 2);
+    assert!(
+        outcomes
+            .iter()
+            .all(|outcome| outcome.stop_reason == "end_turn")
+    );
+    server.abort();
+}

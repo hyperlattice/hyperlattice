@@ -1,7 +1,7 @@
 use super::client::{CloudError, CloudStreamSession};
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v2::{ConnectionTo, schema};
-use agent_client_protocol::{Agent, Client, Error, Lines};
+use agent_client_protocol::{Agent, Client, ConnectTo, Error, Lines};
 use futures_util::{SinkExt, StreamExt};
 use std::fmt;
 use std::io;
@@ -102,6 +102,37 @@ impl DevinAcpClient {
         Self::with_url(url, token, org_id)
     }
 
+    async fn connect_transport(&self) -> Result<impl ConnectTo<Client>, CloudError> {
+        let mut request = self
+            .url
+            .as_str()
+            .into_client_request()
+            .map_err(|_| CloudError::InvalidConfiguration("invalid Devin ACP URL"))?;
+        request.headers_mut().insert(
+            "Authorization",
+            format!("Bearer {}", self.token).parse().map_err(|_| {
+                CloudError::InvalidConfiguration("Devin PAT cannot be used in a header")
+            })?,
+        );
+        let (websocket, _) = tokio_tungstenite::connect_async(request)
+            .await
+            .map_err(|_| CloudError::Transport("could not connect to the Devin ACP endpoint"))?;
+        let (write, read) = websocket.split();
+        let outgoing = write
+            .sink_map_err(io::Error::other)
+            .with(|line: String| async move {
+                Ok::<_, io::Error>(Message::Text(line.trim_end().into()))
+            });
+        let incoming = read.filter_map(|frame| async move {
+            match frame {
+                Ok(Message::Text(text)) => Some(Ok(text.to_string())),
+                Err(error) => Some(Err(io::Error::other(error))),
+                _ => None,
+            }
+        });
+        Ok(Lines::new(outgoing, incoming))
+    }
+
     /// Starts a cloud session, sends its first prompt, and invokes `on_event`
     /// as websocket updates arrive until the first active/idle turn boundary.
     /// The cloud session is left running/available after the websocket detaches.
@@ -134,6 +165,116 @@ impl DevinAcpClient {
         Ok(outcomes.remove(0))
     }
 
+    /// Resumes existing cloud sessions over one websocket and streams updates
+    /// until each session reaches an idle boundary. Resume synchronizes the
+    /// current foreground state without replaying conversation history, so
+    /// event counts cover only updates observed after this attachment.
+    pub async fn stream_resumed_sessions<F>(
+        &self,
+        session_ids: Vec<String>,
+        on_event: F,
+    ) -> Result<Vec<AcpPromptOutcome>, CloudError>
+    where
+        F: FnMut(AcpSessionEvent) + Send + 'static,
+    {
+        if session_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let transport = self.connect_transport().await?;
+        let (completion_tx, mut completion_rx) = channel(session_ids.len());
+        let expected_sessions = std::sync::Arc::new(std::sync::Mutex::new(
+            session_ids
+                .iter()
+                .cloned()
+                .collect::<std::collections::HashSet<_>>(),
+        ));
+        let processor = std::sync::Arc::new(std::sync::Mutex::new(AcpStreamProcessor::new(
+            on_event,
+            std::sync::Arc::clone(&expected_sessions),
+        )));
+        if let Ok(mut processor_guard) = processor.lock() {
+            for session_id in &session_ids {
+                processor_guard.active.insert(session_id.clone());
+            }
+        }
+
+        let requested_ids = session_ids.clone();
+        let mut completions = Client
+            .v2()
+            .on_receive_notification(
+                async move |notification: schema::UpdateSessionNotification,
+                            _cx: ConnectionTo<Agent>| {
+                    let completion = processor
+                        .lock()
+                        .map_err(|_| {
+                            Error::into_internal_error(io::Error::other(
+                                "ACP event processor poisoned",
+                            ))
+                        })?
+                        .handle(notification);
+                    if let Some(completion) = completion {
+                        completion_tx
+                            .send(completion)
+                            .await
+                            .map_err(Error::into_internal_error)?;
+                    }
+                    Ok(())
+                },
+                agent_client_protocol::on_receive_notification!(),
+            )
+            .connect_with(transport, async move |cx| {
+                cx.send_request(schema::InitializeRequest::new(
+                    ProtocolVersion::V2,
+                    schema::Implementation::new("hyperlattice", env!("CARGO_PKG_VERSION")),
+                ))
+                .block_task()
+                .await?;
+
+                let mut resume_requests = Vec::new();
+                for session_id in &requested_ids {
+                    resume_requests
+                        .push(cx.resume_session(session_id.as_str(), "/").start_session());
+                }
+                for request in resume_requests {
+                    request.block_task().await?;
+                }
+
+                let mut remaining: std::collections::HashSet<_> =
+                    requested_ids.iter().cloned().collect();
+                let mut completions = std::collections::HashMap::new();
+                while !remaining.is_empty() {
+                    let completion = tokio::select! {
+                        _ = cx.incoming_closed() => None,
+                        completion = completion_rx.recv() => completion,
+                    };
+                    let Some((session_id, stop_reason, events)) = completion else {
+                        break;
+                    };
+                    if remaining.remove(&session_id) {
+                        completions.insert(session_id, (stop_reason, events));
+                    }
+                }
+                Ok(completions)
+            })
+            .await
+            .map_err(|_| CloudError::Transport("Devin ACP resume stream failed"))?;
+
+        let mut outcomes = Vec::new();
+        for session_id in session_ids {
+            let Some((stop_reason, events)) = completions.remove(&session_id) else {
+                return Err(CloudError::InvalidResponse(
+                    "Devin ACP resume stream ended before every session synchronized",
+                ));
+            };
+            outcomes.push(AcpPromptOutcome {
+                session_id,
+                events,
+                stop_reason,
+            });
+        }
+        Ok(outcomes)
+    }
+
     /// Starts several cloud sessions over one websocket and streams all of
     /// their updates concurrently. Multiplexing the fleet on one connection
     /// avoids one websocket or repeated REST polling loop per worker. Events
@@ -163,33 +304,7 @@ impl DevinAcpClient {
         if prompts.is_empty() {
             return Ok(Vec::new());
         }
-        let mut request = self
-            .url
-            .as_str()
-            .into_client_request()
-            .map_err(|_| CloudError::InvalidConfiguration("invalid Devin ACP URL"))?;
-        request.headers_mut().insert(
-            "Authorization",
-            format!("Bearer {}", self.token).parse().map_err(|_| {
-                CloudError::InvalidConfiguration("Devin PAT cannot be used in a header")
-            })?,
-        );
-        let (websocket, _) = tokio_tungstenite::connect_async(request)
-            .await
-            .map_err(|_| CloudError::Transport("could not connect to the Devin ACP endpoint"))?;
-        let (write, read) = websocket.split();
-        let outgoing = write
-            .sink_map_err(io::Error::other)
-            .with(|line: String| async move {
-                Ok::<_, io::Error>(Message::Text(line.trim_end().into()))
-            });
-        let incoming = read.filter_map(|frame| async move {
-            match frame {
-                Ok(Message::Text(text)) => Some(Ok(text.to_string())),
-                Err(error) => Some(Err(io::Error::other(error))),
-                _ => None,
-            }
-        });
+        let transport = self.connect_transport().await?;
         let (completion_tx, mut completion_rx) = channel(prompts.len());
         let expected_sessions = std::sync::Arc::new(std::sync::Mutex::new(
             std::collections::HashSet::<String>::new(),
@@ -223,7 +338,7 @@ impl DevinAcpClient {
                 },
                 agent_client_protocol::on_receive_notification!(),
             )
-            .connect_with(Lines::new(outgoing, incoming), async move |cx| {
+            .connect_with(transport, async move |cx| {
                 cx.send_request(schema::InitializeRequest::new(
                     ProtocolVersion::V2,
                     schema::Implementation::new("hyperlattice", env!("CARGO_PKG_VERSION")),
