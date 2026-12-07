@@ -45,10 +45,13 @@ pub use orchestration_context_codec::{
     scan_shared_context_lz4, scan_shared_context_metadata,
 };
 pub use orchestration_entry_codec::{
-    ContextEntryJournalVisitor, EntryJournalCodecError, MAX_COMPRESSED_ENTRY_JOURNAL_EXPANSION,
-    decode_context_entry_journal, decode_context_entry_journal_lz4,
-    decode_context_entry_journal_lz4_with_limit, encode_context_entry_journal,
-    encode_context_entry_journal_lz4, scan_context_entry_journal, scan_context_entry_journal_lz4,
+    ContextEntryJournalVisitor, DEFAULT_ENTRY_JOURNAL_ROW_LIMIT, EntryJournalCodecError,
+    MAX_COMPRESSED_ENTRY_JOURNAL_EXPANSION, decode_context_entry_journal,
+    decode_context_entry_journal_lz4, decode_context_entry_journal_lz4_with_limit,
+    decode_context_entry_journal_lz4_with_row_limit, decode_context_entry_journal_with_row_limit,
+    encode_context_entry_journal, encode_context_entry_journal_lz4, scan_context_entry_journal,
+    scan_context_entry_journal_lz4, scan_context_entry_journal_lz4_with_row_limit,
+    scan_context_entry_journal_with_row_limit,
 };
 pub use protocol::{
     Attachment, EngineCommand, EngineEvent, HistorySearchHit, NativeLaunch, Notice, NoticeLevel,

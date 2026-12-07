@@ -9,6 +9,7 @@ use std::sync::Arc;
 const MAGIC: &[u8; 4] = b"HLCE";
 const VERSION: u8 = 2;
 const MAX_VARINT_BYTES: usize = 10;
+pub const DEFAULT_ENTRY_JOURNAL_ROW_LIMIT: usize = 1_048_576;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EntryJournalCodecError {
@@ -23,6 +24,10 @@ pub enum EntryJournalCodecError {
         maximum_bytes: usize,
     },
     AllocationFailed,
+    TooManyEntries {
+        entry_count: usize,
+        maximum_entries: usize,
+    },
     TrailingBytes(usize),
     TimestampOutOfRange,
 }
@@ -46,6 +51,13 @@ impl fmt::Display for EntryJournalCodecError {
                 "compressed context entry journal expands to {uncompressed_bytes} bytes, above the {maximum_bytes} byte limit"
             ),
             Self::AllocationFailed => write!(f, "unable to allocate context entry journal tables"),
+            Self::TooManyEntries {
+                entry_count,
+                maximum_entries,
+            } => write!(
+                f,
+                "context entry journal has {entry_count} entries, above the {maximum_entries} entry limit"
+            ),
             Self::TrailingBytes(count) => {
                 write!(f, "{count} trailing bytes after context entry journal")
             }
@@ -247,6 +259,12 @@ fn collect_tables<'a>(entries: &'a [ContextEntry]) -> (Interner<'a>, Vec<WorkerI
 pub fn encode_context_entry_journal(
     entries: &[ContextEntry],
 ) -> Result<Vec<u8>, EntryJournalCodecError> {
+    if entries.len() > DEFAULT_ENTRY_JOURNAL_ROW_LIMIT {
+        return Err(EntryJournalCodecError::TooManyEntries {
+            entry_count: entries.len(),
+            maximum_entries: DEFAULT_ENTRY_JOURNAL_ROW_LIMIT,
+        });
+    }
     let (interner, workers) = collect_tables(entries);
     let mut worker_indices = HashMap::new();
     for (index, worker) in workers.iter().enumerate() {
@@ -576,6 +594,7 @@ struct JournalHeader<'a> {
 
 fn read_header<'a>(
     bytes: &'a [u8],
+    maximum_entries: usize,
 ) -> Result<(Reader<'a>, JournalHeader<'a>), EntryJournalCodecError> {
     let mut reader = Reader::new(bytes);
     if reader.bytes(MAGIC.len())? != MAGIC {
@@ -589,6 +608,12 @@ fn read_header<'a>(
     let workers = read_worker_table(&mut reader)?;
     let entry_count =
         usize::try_from(reader.uvarint()?).map_err(|_| EntryJournalCodecError::InvalidVarInt)?;
+    if entry_count > maximum_entries {
+        return Err(EntryJournalCodecError::TooManyEntries {
+            entry_count,
+            maximum_entries,
+        });
+    }
     let key_width = reader.byte()?;
     let value_width = reader.byte()?;
     let worker_width = reader.byte()?;
@@ -620,14 +645,25 @@ fn read_header<'a>(
         read_reference_header(&mut reader, value_width)?;
     let (first_worker, worker_base, worker_modulus, constant_worker_delta) =
         read_reference_header(&mut reader, worker_width)?;
+    let maximum_string_reference = strings.len().saturating_sub(1) as u64;
     if key_width & DELTA_COLUMN != 0 {
-        validate_reference_header(first_key, key_base, key_modulus)?;
+        validate_reference_header(first_key, key_base, key_modulus, maximum_string_reference)?;
     }
     if value_width & DELTA_COLUMN != 0 {
-        validate_reference_header(first_value, value_base, value_modulus)?;
+        validate_reference_header(
+            first_value,
+            value_base,
+            value_modulus,
+            maximum_string_reference,
+        )?;
     }
     if worker_width & DELTA_COLUMN != 0 {
-        validate_reference_header(first_worker, worker_base, worker_modulus)?;
+        validate_reference_header(
+            first_worker,
+            worker_base,
+            worker_modulus,
+            workers.len() as u64,
+        )?;
     }
     Ok((
         reader,
@@ -764,9 +800,15 @@ fn validate_reference_header(
     first: u64,
     base: u64,
     modulus: u64,
+    maximum_inclusive: u64,
 ) -> Result<(), EntryJournalCodecError> {
-    if modulus == 0
-        || base.checked_add(modulus - 1).is_none()
+    let Some(end) = modulus
+        .checked_sub(1)
+        .and_then(|offset| base.checked_add(offset))
+    else {
+        return Err(EntryJournalCodecError::InvalidVarInt);
+    };
+    if end > maximum_inclusive
         || first < base
         || first
             .checked_sub(base)
@@ -779,7 +821,7 @@ fn validate_reference_header(
 }
 
 fn positive_modular_step(delta: i64, modulus: u64) -> u64 {
-    delta.rem_euclid(modulus as i64) as u64
+    (i128::from(delta).rem_euclid(i128::from(modulus))) as u64
 }
 
 fn advance_positive_reference(current: &mut u64, base: u64, modulus: u64, step: u64) {
@@ -935,7 +977,15 @@ pub fn scan_context_entry_journal<V: ContextEntryJournalVisitor>(
     bytes: &[u8],
     visitor: &mut V,
 ) -> Result<(), EntryJournalCodecError> {
-    let (mut reader, header) = read_header(bytes)?;
+    scan_context_entry_journal_with_row_limit(bytes, visitor, DEFAULT_ENTRY_JOURNAL_ROW_LIMIT)
+}
+
+pub fn scan_context_entry_journal_with_row_limit<V: ContextEntryJournalVisitor>(
+    bytes: &[u8],
+    visitor: &mut V,
+    maximum_entries: usize,
+) -> Result<(), EntryJournalCodecError> {
+    let (mut reader, header) = read_header(bytes, maximum_entries)?;
     let mut columns = read_columns(&mut reader, &header)?;
     macro_rules! scan_fixed {
         ($key:literal, $value:literal, $worker:literal, $version:literal, $time:literal) => {{
@@ -1064,6 +1114,13 @@ pub fn scan_context_entry_journal<V: ContextEntryJournalVisitor>(
 pub fn decode_context_entry_journal(
     bytes: &[u8],
 ) -> Result<Vec<ContextEntry>, EntryJournalCodecError> {
+    decode_context_entry_journal_with_row_limit(bytes, DEFAULT_ENTRY_JOURNAL_ROW_LIMIT)
+}
+
+pub fn decode_context_entry_journal_with_row_limit(
+    bytes: &[u8],
+    maximum_entries: usize,
+) -> Result<Vec<ContextEntry>, EntryJournalCodecError> {
     struct DecodeVisitor {
         entries: Vec<ContextEntry>,
         strings: HashMap<Arc<str>, Arc<str>>,
@@ -1099,7 +1156,7 @@ pub fn decode_context_entry_journal(
         }
     }
     let entry_count = {
-        let (_, header) = read_header(bytes)?;
+        let (_, header) = read_header(bytes, maximum_entries)?;
         header.entry_count
     };
     let mut entries = Vec::new();
@@ -1110,7 +1167,7 @@ pub fn decode_context_entry_journal(
         entries,
         strings: HashMap::new(),
     };
-    scan_context_entry_journal(bytes, &mut visitor)?;
+    scan_context_entry_journal_with_row_limit(bytes, &mut visitor, maximum_entries)?;
     Ok(visitor.entries)
 }
 
@@ -1145,18 +1202,33 @@ pub fn decode_context_entry_journal_lz4_with_limit(
 pub fn decode_context_entry_journal_lz4(
     bytes: &[u8],
 ) -> Result<Vec<ContextEntry>, EntryJournalCodecError> {
+    decode_context_entry_journal_lz4_with_row_limit(bytes, DEFAULT_ENTRY_JOURNAL_ROW_LIMIT)
+}
+
+pub fn decode_context_entry_journal_lz4_with_row_limit(
+    bytes: &[u8],
+    maximum_entries: usize,
+) -> Result<Vec<ContextEntry>, EntryJournalCodecError> {
     let raw =
         decode_context_entry_journal_lz4_with_limit(bytes, MAX_COMPRESSED_ENTRY_JOURNAL_EXPANSION)?;
-    decode_context_entry_journal(&raw)
+    decode_context_entry_journal_with_row_limit(&raw, maximum_entries)
 }
 
 pub fn scan_context_entry_journal_lz4<V: ContextEntryJournalVisitor>(
     bytes: &[u8],
     visitor: &mut V,
 ) -> Result<(), EntryJournalCodecError> {
+    scan_context_entry_journal_lz4_with_row_limit(bytes, visitor, DEFAULT_ENTRY_JOURNAL_ROW_LIMIT)
+}
+
+pub fn scan_context_entry_journal_lz4_with_row_limit<V: ContextEntryJournalVisitor>(
+    bytes: &[u8],
+    visitor: &mut V,
+    maximum_entries: usize,
+) -> Result<(), EntryJournalCodecError> {
     let raw =
         decode_context_entry_journal_lz4_with_limit(bytes, MAX_COMPRESSED_ENTRY_JOURNAL_EXPANSION)?;
-    scan_context_entry_journal(&raw, visitor)
+    scan_context_entry_journal_with_row_limit(&raw, visitor, maximum_entries)
 }
 
 #[cfg(test)]
@@ -1293,6 +1365,81 @@ mod tests {
         ];
         let encoded = encode_context_entry_journal(&entries).unwrap();
         assert_eq!(decode_context_entry_journal(&encoded).unwrap(), entries);
+    }
+
+    #[test]
+    fn row_limit_is_enforced_before_scanning_or_decoding() {
+        struct Visitor;
+        impl ContextEntryJournalVisitor for Visitor {}
+        let entries = sample_entries();
+        let encoded = encode_context_entry_journal(&entries).unwrap();
+        assert!(matches!(
+            decode_context_entry_journal_with_row_limit(&encoded, entries.len() - 1),
+            Err(EntryJournalCodecError::TooManyEntries { .. })
+        ));
+        let mut visitor = Visitor;
+        assert!(matches!(
+            scan_context_entry_journal_with_row_limit(&encoded, &mut visitor, entries.len() - 1),
+            Err(EntryJournalCodecError::TooManyEntries { .. })
+        ));
+        assert!(decode_context_entry_journal(&encoded).is_ok());
+    }
+
+    #[test]
+    fn positive_modular_step_handles_extreme_corrupt_values() {
+        assert_eq!(
+            positive_modular_step(i64::MIN, u64::MAX),
+            (i128::from(i64::MIN).rem_euclid(i128::from(u64::MAX))) as u64
+        );
+    }
+
+    #[test]
+    fn corrupt_reference_ring_is_rejected() {
+        let entries = (0..12)
+            .map(|index| ContextEntry {
+                key: Arc::from(format!("key/{}", index % 4)),
+                value: Arc::from(format!("value/{}", index % 5)),
+                author_worker: Some(WorkerId::from_u128((index % 3) as u128 + 1)),
+                version: index as u64 + 1,
+                updated_at: time(),
+            })
+            .collect::<Vec<_>>();
+        let encoded = encode_context_entry_journal(&entries).unwrap();
+        let mut reader = Reader::new(&encoded);
+        reader.bytes(MAGIC.len()).unwrap();
+        reader.byte().unwrap();
+        read_borrowed_string_table(&mut reader).unwrap();
+        read_worker_table(&mut reader).unwrap();
+        reader.uvarint().unwrap();
+        let key_width = reader.byte().unwrap();
+        reader.byte().unwrap();
+        reader.byte().unwrap();
+        let version_width = reader.byte().unwrap();
+        let time_width = reader.byte().unwrap();
+        reader.uvarint().unwrap();
+        if version_width == 0 {
+            reader.uvarint().unwrap();
+        }
+        reader.svarint().unwrap();
+        if time_width == 0 {
+            reader.uvarint().unwrap();
+        }
+        assert_ne!(key_width & DELTA_COLUMN, 0);
+        reader.uvarint().unwrap();
+        reader.uvarint().unwrap();
+        let modulus_start = reader.position;
+        reader.uvarint().unwrap();
+        let modulus_end = reader.position;
+        let mut corrupt = encoded[..modulus_start].to_vec();
+        write_uvarint(&mut corrupt, u64::MAX);
+        corrupt.extend_from_slice(&encoded[modulus_end..]);
+        struct Visitor;
+        impl ContextEntryJournalVisitor for Visitor {}
+        let mut visitor = Visitor;
+        assert!(matches!(
+            scan_context_entry_journal(&corrupt, &mut visitor),
+            Err(EntryJournalCodecError::InvalidVarInt)
+        ));
     }
 
     #[test]
