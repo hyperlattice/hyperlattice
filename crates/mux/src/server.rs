@@ -1021,16 +1021,21 @@ impl ServerState {
                     .insert(id, revision);
             }
         }
-        let active_files: std::collections::HashSet<String> = {
+        let stale_files: std::collections::HashSet<String> = {
             let inner = self.inner.read().unwrap();
             let mut persisted = self.persisted_revisions.lock().unwrap();
+            let stale: std::collections::HashSet<String> = persisted
+                .keys()
+                .filter(|id| !inner.sessions.contains_key(*id))
+                .map(session_store_file_name)
+                .collect();
             persisted.retain(|id, _| inner.sessions.contains_key(id));
-            inner.sessions.keys().map(session_store_file_name).collect()
+            stale
         };
         if let Ok(entries) = std::fs::read_dir(session_store_dir(&self.root)) {
             for entry in entries.filter_map(std::result::Result::ok) {
                 let name = entry.file_name().to_string_lossy().into_owned();
-                if name.ends_with(".bin") && !active_files.contains(&name) {
+                if name.ends_with(".bin") && stale_files.contains(&name) {
                     let _ = std::fs::remove_file(entry.path());
                 }
             }
