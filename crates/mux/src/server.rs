@@ -744,9 +744,11 @@ struct Tombstone {
 }
 
 type PaneTargetIndex = hashbrown::HashMap<String, Vec<PaneId>>;
+type SessionTargetIndex = hashbrown::HashMap<String, Vec<SessionId>>;
 
 struct Inner {
     sessions: HashMap<SessionId, Session>,
+    session_target_index: SessionTargetIndex,
     panes: HashMap<PaneId, Arc<PaneHandle>>,
     pane_target_index: PaneTargetIndex,
     tombstones: HashMap<String, Tombstone>,
@@ -754,13 +756,21 @@ struct Inner {
 }
 
 impl Inner {
-    fn insert_indexed(index: &mut PaneTargetIndex, key: String, pane: &PaneId) {
-        index.entry(key).or_default().push(pane.clone());
+    fn insert_indexed<T: Clone + PartialEq>(
+        index: &mut hashbrown::HashMap<String, Vec<T>>,
+        key: String,
+        id: &T,
+    ) {
+        index.entry(key).or_default().push(id.clone());
     }
 
-    fn remove_indexed(index: &mut PaneTargetIndex, key: &str, pane: &PaneId) {
+    fn remove_indexed<T: PartialEq>(
+        index: &mut hashbrown::HashMap<String, Vec<T>>,
+        key: &str,
+        id: &T,
+    ) {
         if let Some(entries) = index.get_mut(key) {
-            if let Some(position) = entries.iter().position(|entry| entry == pane) {
+            if let Some(position) = entries.iter().position(|entry| entry == id) {
                 entries.remove(position);
             }
             if entries.is_empty() {
@@ -816,6 +826,71 @@ impl Inner {
         {
             Self::insert_indexed(&mut self.pane_target_index, new, &pane.id);
         }
+    }
+
+    fn session_prefix_key(session: &SessionId) -> String {
+        session
+            .suffix()
+            .chars()
+            .filter(|ch| *ch != '-')
+            .take(6)
+            .collect()
+    }
+
+    fn index_session(&mut self, session: &Session) {
+        Self::insert_indexed(
+            &mut self.session_target_index,
+            session.id.short().to_owned(),
+            &session.id,
+        );
+        Self::insert_indexed(
+            &mut self.session_target_index,
+            Self::session_prefix_key(&session.id),
+            &session.id,
+        );
+        if let Some(label) = &session.label
+            && label.len() == 6
+        {
+            Self::insert_indexed(&mut self.session_target_index, label.clone(), &session.id);
+        }
+    }
+
+    fn unindex_session(&mut self, session: &Session) {
+        Self::remove_indexed(
+            &mut self.session_target_index,
+            session.id.short(),
+            &session.id,
+        );
+        let prefix = Self::session_prefix_key(&session.id);
+        Self::remove_indexed(&mut self.session_target_index, &prefix, &session.id);
+        if let Some(label) = &session.label {
+            Self::remove_indexed(&mut self.session_target_index, label, &session.id);
+        }
+    }
+
+    fn reindex_session_label(
+        &mut self,
+        session: &SessionId,
+        old: Option<String>,
+        new: Option<String>,
+    ) {
+        if old == new {
+            return;
+        }
+        if let Some(old) = old {
+            Self::remove_indexed(&mut self.session_target_index, &old, session);
+        }
+        if let Some(new) = new
+            && new.len() == 6
+        {
+            Self::insert_indexed(&mut self.session_target_index, new, session);
+        }
+    }
+
+    fn remove_session(&mut self, id: &SessionId) -> Option<Session> {
+        let session = self.sessions.remove(id)?;
+        self.unindex_session(&session);
+        Some(session)
     }
 
     fn insert_tombstone(&mut self, id: String, kind: String, status: Option<i32>) {
@@ -901,6 +976,7 @@ impl ServerState {
             root,
             inner: RwLock::new(Inner {
                 sessions: HashMap::new(),
+                session_target_index: SessionTargetIndex::default(),
                 panes: HashMap::new(),
                 pane_target_index: PaneTargetIndex::default(),
                 tombstones: HashMap::new(),
@@ -1829,6 +1905,7 @@ fn new_session(
         let mut inner = state.inner.write().unwrap();
         inner.index_pane(&pane);
         inner.panes.insert(pane_id.clone(), pane);
+        inner.index_session(&session);
         inner.sessions.insert(session_id.clone(), session);
     }
     state.event_for(
@@ -1890,24 +1967,48 @@ fn matches_id(id: &str, target: &str) -> bool {
             .is_some_and(|(_, suffix)| starts_with_ignoring_hyphens(suffix, target))
 }
 
+fn indexed_session_matches(inner: &Inner, target: &str) -> Option<Vec<SessionId>> {
+    if target.len() != 6 {
+        return None;
+    }
+    let mut ids = Vec::new();
+    if let Some(matches) = inner.session_target_index.get(target) {
+        for id in matches {
+            if !ids.contains(id) {
+                ids.push(id.clone());
+            }
+        }
+    }
+    Some(
+        ids.into_iter()
+            .filter(|id| inner.sessions.contains_key(id))
+            .collect(),
+    )
+}
+
 fn resolve_session(state: &Arc<ServerState>, target: Option<&str>) -> Result<SessionId> {
     let inner = state.inner.read().unwrap();
     if let Some(target) = target {
         if let Some(session) = inner.sessions.get(target) {
             return Ok(session.id.clone());
         }
-        let matches: Vec<_> = inner
-            .sessions
-            .values()
-            .filter(|session| {
-                session.id.as_str() == target
-                    || session.label.as_deref() == Some(target)
-                    || matches_id(session.id.as_str(), target)
-            })
-            .collect();
+        let matches: Vec<_> = if let Some(indexed) = indexed_session_matches(&inner, target) {
+            indexed
+        } else {
+            inner
+                .sessions
+                .values()
+                .filter(|session| {
+                    session.id.as_str() == target
+                        || session.label.as_deref() == Some(target)
+                        || matches_id(session.id.as_str(), target)
+                })
+                .map(|session| session.id.clone())
+                .collect()
+        };
         return match matches.len() {
             0 => Err(eyre!("session not found: {target}")),
-            1 => Ok(matches[0].id.clone()),
+            1 => Ok(matches[0].clone()),
             _ => Err(eyre!("session target is ambiguous: {target}")),
         };
     }
@@ -2174,7 +2275,7 @@ fn kill_sessions(state: &Arc<ServerState>, targets: &[String]) -> Result<()> {
         }
         let removed = {
             let mut inner = state.inner.write().unwrap();
-            inner.sessions.remove(&id)
+            inner.remove_session(&id)
         };
         if removed.is_some() {
             state.event_for(
@@ -2578,7 +2679,7 @@ fn move_pane(
                 .insert(target_session_id.clone(), target_session.clone());
         } else {
             if source_empty {
-                inner.sessions.remove(&source_session_id);
+                inner.remove_session(&source_session_id);
             } else {
                 inner
                     .sessions
@@ -2856,7 +2957,7 @@ fn close_pane_by_id(state: &Arc<ServerState>, pane_id: &PaneId, explicit: bool) 
             session.revision += 1;
             close_session = session.windows.is_empty();
             if close_session {
-                inner.sessions.remove(&session_id);
+                inner.remove_session(&session_id);
             }
         }
         let removed = inner.panes.remove(pane_id);
@@ -3483,8 +3584,11 @@ fn rename_target(
                     .sessions
                     .get_mut(&selected.session)
                     .ok_or_else(|| eyre!("session closed before it could be renamed"))?;
+                let session_id = session.id.clone();
+                let old_label = session.label.clone();
                 session.label = label.clone();
                 session.revision += 1;
+                inner.reindex_session_label(&session_id, old_label, label.clone());
             }
         }
     }
@@ -4179,6 +4283,7 @@ mod tests {
     fn tombstone_reclamation_evicts_oldest_entries() {
         let mut inner = Inner {
             sessions: HashMap::new(),
+            session_target_index: SessionTargetIndex::default(),
             panes: HashMap::new(),
             pane_target_index: PaneTargetIndex::default(),
             tombstones: HashMap::new(),
