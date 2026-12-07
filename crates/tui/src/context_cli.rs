@@ -202,6 +202,19 @@ pub enum ContextCommand {
         #[arg(long, help = "Print newline-delimited JSON")]
         json: bool,
     },
+    #[command(about = "Check whether changed files overlap existing ownership")]
+    CheckEdits {
+        #[command(flatten)]
+        scope: ContextScopeArgs,
+        #[arg(long = "file", help = "Changed file path; repeat for multiple files")]
+        files: Vec<PathBuf>,
+        #[arg(long, help = "Worker label (defaults to HYPERLATTICE_WORKER_ID)")]
+        worker: Option<String>,
+        #[arg(long, help = "Print newline-delimited JSON")]
+        json: bool,
+        #[arg(long, help = "Exit nonzero when any overlap is found")]
+        fail: bool,
+    },
     #[command(about = "List worker ownership records")]
     Ownership {
         #[command(flatten)]
@@ -550,6 +563,37 @@ pub fn run(data_dir: PathBuf, command: ContextCommand) -> Result<()> {
                         terminal_safe(&overlap.requested_glob)
                     );
                 }
+            }
+        }
+        ContextCommand::CheckEdits {
+            scope,
+            files,
+            worker,
+            json,
+            fail,
+        } => {
+            let scope = scope.resolve()?;
+            if files.is_empty() {
+                bail!("pass at least one --file");
+            }
+            let worker = context_worker(worker)?;
+            let overlaps = store
+                .ownership_edit_overlaps(scope, &files, Some(&worker))
+                .map_err(|error| eyre!("{error}"))?;
+            for overlap in &overlaps {
+                if json {
+                    print_json_line(overlap)?;
+                } else {
+                    println!(
+                        "{}\t{}\t{}",
+                        terminal_safe(&overlap.worker.to_string()),
+                        terminal_safe(&overlap.owned_glob),
+                        terminal_safe(&overlap.changed_file)
+                    );
+                }
+            }
+            if fail && !overlaps.is_empty() {
+                bail!("changed files overlap existing ownership");
             }
         }
         ContextCommand::Ownership { scope, json } => {

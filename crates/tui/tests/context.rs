@@ -322,6 +322,77 @@ fn entry_json_list_defaults_to_previews_and_full_streams_values() {
 }
 
 #[test]
+fn check_edits_preflights_overlap_warnings_and_can_fail() {
+    let dir = tempfile::tempdir().unwrap();
+    assert_ok(&context(
+        dir.path(),
+        "worker-a",
+        &["own", "--run", RUN, "--glob", "crates/engine/**"],
+    ));
+    let output = context(
+        dir.path(),
+        "worker-b",
+        &[
+            "check-edits",
+            "--run",
+            RUN,
+            "--file",
+            "crates/engine/src/context.rs",
+        ],
+    );
+    assert_ok(&output);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("worker-a"), "{stdout}");
+    assert!(stdout.contains("crates/engine/**"), "{stdout}");
+    assert!(stdout.contains("crates/engine/src/context.rs"), "{stdout}");
+
+    let json = context(
+        dir.path(),
+        "worker-b",
+        &[
+            "check-edits",
+            "--run",
+            RUN,
+            "--file",
+            "crates/engine/src/context.rs",
+            "--json",
+        ],
+    );
+    assert_ok(&json);
+    let rows = json_lines(&json);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["worker"], "worker-a");
+
+    let failing = context(
+        dir.path(),
+        "worker-b",
+        &[
+            "check-edits",
+            "--run",
+            RUN,
+            "--file",
+            "crates/engine/src/context.rs",
+            "--fail",
+        ],
+    );
+    assert_eq!(failing.status.code(), Some(1));
+
+    let outside = context(
+        dir.path(),
+        "worker-b",
+        &[
+            "check-edits",
+            "--run",
+            RUN,
+            "--file",
+            "crates/core/src/lib.rs",
+            "--fail",
+        ],
+    );
+    assert_ok(&outside);
+}
+
+#[test]
 fn handoffs_warn_when_changed_files_overlap_other_ownership() {
     let dir = tempfile::tempdir().unwrap();
     assert_ok(&context(
