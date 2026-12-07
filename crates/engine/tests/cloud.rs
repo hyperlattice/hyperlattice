@@ -1,6 +1,6 @@
 use hl_engine::cloud::{
-    CloudWorkerCache, CreateSessionRequest, DevinCloudApi, DevinCloudBackend, MessageTail,
-    WorkerPollOutcome,
+    CloudSessionDirectory, CloudWorkerCache, CreateSessionRequest, DevinCloudApi,
+    DevinCloudBackend, MessageTail, SessionsQuery, SessionsSyncState, WorkerPollOutcome,
 };
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -44,7 +44,7 @@ async fn start_server(
                     route.method, request.method, request.path
                 ));
             }
-            if request.path != route.path {
+            if route.path != "*" && request.path != route.path {
                 failures.push(format!(
                     "expected path {} but got {}",
                     route.path, request.path
@@ -130,7 +130,13 @@ async fn write_response(stream: &mut TcpStream, status: u16, body: &str) {
 
 fn session_json(updated_at: i64) -> String {
     format!(
-        r#"{{"session_id":"devin-one","url":"https://app.devin.ai/sessions/devin-one","status":"running","status_detail":"working","tags":[],"org_id":"org-test","created_at":1,"updated_at":{updated_at},"acus_consumed":0.1,"pull_requests":[]}}"#
+        r#"{{"session_id":"devin-one","url":"https://app.devin.ai/sessions/devin-one","status":"running","status_detail":"working","tags":[],"org_id":"org-test","created_at":1,"updated_at":{updated_at},"acus_consumed":0.1,"pull_requests":[],"is_archived":false}}"#
+    )
+}
+
+fn listed_session_json(id: &str, updated_at: i64) -> String {
+    format!(
+        r#"{{"session_id":"{id}","url":"https://app.devin.ai/sessions/{id}","status":"running","status_detail":"working","tags":[],"org_id":"org-test","created_at":1,"updated_at":{updated_at},"acus_consumed":0.1,"pull_requests":[],"is_archived":false}}"#
     )
 }
 
@@ -205,6 +211,133 @@ async fn api_client_constructs_and_executes_session_requests() {
         serde_json::from_str::<serde_json::Value>(&requests[2].body).unwrap()["message"],
         "continue"
     );
+}
+
+#[tokio::test]
+async fn session_directory_scan_pages_once_then_uses_updated_after_overlap() {
+    let page_one = format!(
+        r#"{{"items":[{},{}],"has_next_page":true,"end_cursor":"cursor-a"}}"#,
+        listed_session_json("devin-one", 100),
+        listed_session_json("devin-two", 101)
+    );
+    let page_two = format!(
+        r#"{{"items":[{}],"has_next_page":false,"end_cursor":null}}"#,
+        listed_session_json("devin-three", 102)
+    );
+    let changed_page = format!(
+        r#"{{"items":[{},{}],"has_next_page":false,"end_cursor":null}}"#,
+        listed_session_json("devin-three", 103),
+        listed_session_json("devin-four", 104)
+    );
+    let sessions_path = "/v3/organizations/org-test/sessions?first=200";
+    let cursor_path = "/v3/organizations/org-test/sessions?first=200&after=cursor-a";
+    let (base, requests, server) = start_server(vec![
+        Route {
+            method: "GET",
+            path: sessions_path.into(),
+            status: 200,
+            body: page_one,
+        },
+        Route {
+            method: "GET",
+            path: cursor_path.into(),
+            status: 200,
+            body: page_two,
+        },
+        Route {
+            method: "GET",
+            path: "*".into(),
+            status: 200,
+            body: changed_page,
+        },
+    ])
+    .await;
+    let client = DevinCloudApi::with_base_url(base, "org-test", "test-token").unwrap();
+    let mut state = SessionsSyncState::default();
+    let mut ids = Vec::new();
+
+    let first = client
+        .scan_changed_sessions(&SessionsQuery::default(), &mut state, |session| {
+            ids.push((session.session_id, session.updated_at));
+        })
+        .await
+        .unwrap();
+    assert!(first.initial);
+    assert_eq!((first.pages, first.sessions), (2, 3));
+    assert_eq!(ids.len(), 3);
+    let refresh_after = state.refresh_after().unwrap();
+
+    ids.clear();
+    let second = client
+        .scan_changed_sessions(&SessionsQuery::default(), &mut state, |session| {
+            ids.push((session.session_id, session.updated_at));
+        })
+        .await
+        .unwrap();
+    assert!(!second.initial);
+    assert_eq!((second.pages, second.sessions), (1, 2));
+    assert_eq!(
+        ids,
+        [
+            ("devin-three".to_owned(), 103),
+            ("devin-four".to_owned(), 104)
+        ]
+    );
+
+    let failures = server.await.unwrap();
+    assert!(failures.is_empty(), "{failures:?}");
+    let requests = requests.lock().unwrap();
+    let incremental_path = &requests[2].path;
+    let (_, query) = incremental_path.split_once('?').unwrap();
+    let updated_after = form_urlencoded::parse(query.as_bytes())
+        .find_map(|(key, value)| (key == "updated_after").then(|| value.parse::<i64>().unwrap()))
+        .unwrap();
+    assert_eq!(updated_after, refresh_after - 2);
+    assert_eq!(state.highest_updated_at(), Some(104));
+    assert_eq!(state.completed_scans(), 2);
+}
+
+#[tokio::test]
+async fn backend_scan_session_directory_projects_and_evicts_archived_sessions() {
+    let running = listed_session_json("devin-one", 100);
+    let archived = running.replace("\"is_archived\":false", "\"is_archived\":true");
+    let first_page = format!(r#"{{"items":[{running}],"has_next_page":false,"end_cursor":null}}"#);
+    let archive_page =
+        format!(r#"{{"items":[{archived}],"has_next_page":false,"end_cursor":null}}"#);
+    let (base, _requests, server) = start_server(vec![
+        Route {
+            method: "GET",
+            path: "*".into(),
+            status: 200,
+            body: first_page,
+        },
+        Route {
+            method: "GET",
+            path: "*".into(),
+            status: 200,
+            body: archive_page,
+        },
+    ])
+    .await;
+    let client = DevinCloudApi::with_base_url(base, "org-test", "test-token").unwrap();
+    let backend = DevinCloudBackend::new(Some(client), Default::default());
+    let mut state = SessionsSyncState::default();
+    let mut directory = CloudSessionDirectory::default();
+
+    backend
+        .scan_session_directory(&SessionsQuery::default(), &mut state, &mut directory)
+        .await
+        .unwrap();
+    assert_eq!(directory.len(), 1);
+    assert!(directory.get("devin-one").is_some());
+
+    backend
+        .scan_session_directory(&SessionsQuery::default(), &mut state, &mut directory)
+        .await
+        .unwrap();
+    assert!(directory.is_empty());
+    let failures = server.await.unwrap();
+    assert!(failures.is_empty(), "{failures:?}");
 }
 
 #[tokio::test]

@@ -1,6 +1,6 @@
 use hl_engine::cloud::{
-    CloudWorkerCache, DevinMessage, DevinSessionStatus, MessagePageMetadata, MessagePageParser,
-    MessageTail, Page, WorkerStatusSnapshot,
+    CloudSessionDirectory, CloudWorkerCache, DevinMessage, DevinSessionStatus, MessagePageMetadata,
+    MessagePageParser, MessageTail, Page, WorkerStatusSnapshot,
 };
 use std::fs::{self, File};
 use std::hint::black_box;
@@ -43,9 +43,37 @@ fn main() {
                 .unwrap_or(100),
             true,
         ),
+        "sessions-generate" => sessions_generate(
+            args.get(2)
+                .map(PathBuf::from)
+                .expect("sessions-generate needs a directory"),
+        ),
+        "sessions-naive" => sessions_naive(
+            Path::new(args.get(2).expect("sessions-naive needs a directory")),
+            args.get(3)
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(100),
+        ),
+        "sessions-optimized" => sessions_optimized(
+            Path::new(args.get(2).expect("sessions-optimized needs a directory")),
+            args.get(3)
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(100),
+            false,
+        ),
+        "sessions-optimized-steady" => sessions_optimized(
+            Path::new(
+                args.get(2)
+                    .expect("sessions-optimized-steady needs a directory"),
+            ),
+            args.get(3)
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(100),
+            true,
+        ),
         _ => {
             eprintln!(
-                "usage: cloud_sync_bench generate <dir> | naive <full.json> [rounds] | naive-value <full.json> [rounds] | optimized <dir> [rounds] | optimized-steady <dir> [rounds]"
+                "usage: cloud_sync_bench generate <dir> | naive <full.json> [rounds] | naive-value <full.json> [rounds] | optimized <dir> [rounds] | optimized-steady <dir> [rounds] | sessions-generate <dir> | sessions-naive <dir> [rounds] | sessions-optimized <dir> [rounds] | sessions-optimized-steady <dir> [rounds]"
             );
             std::process::exit(2);
         }
@@ -200,6 +228,194 @@ fn optimized(dir: &Path, rounds: usize, steady_state: bool) -> Result<(), String
         stats.kept_messages,
         stats.kept_bytes,
         stats.duplicate_messages,
+        start.elapsed().as_secs_f64() * 1000.0
+    );
+    Ok(())
+}
+
+fn sessions_generate(dir: PathBuf) -> Result<(), String> {
+    let sessions = usize_env("HL_CLOUD_BENCH_SESSIONS", 100_000);
+    let rounds = usize_env("HL_CLOUD_BENCH_ROUNDS", 500);
+    let page_size = usize_env("HL_CLOUD_BENCH_SESSION_PAGE_SIZE", 200).max(1);
+    let updates_per_round = usize_env("HL_CLOUD_BENCH_SESSION_UPDATES_PER_ROUND", 20);
+    let overlap = usize_env("HL_CLOUD_BENCH_SESSION_OVERLAP", 20);
+    let active_percent = usize_env("HL_CLOUD_BENCH_ACTIVE_PERCENT", 1);
+    fs::create_dir_all(&dir)
+        .map_err(|error| format!("could not create bench directory: {error}"))?;
+
+    let pages = sessions.div_ceil(page_size);
+    for page in 0..pages {
+        let start = page * page_size;
+        let end = (start + page_size).min(sessions);
+        write_session_page(
+            &dir.join(format!("sess-full-{page:04}.json")),
+            start,
+            end,
+            active_percent,
+            1_800_000_000,
+        )?;
+    }
+    for round in 0..rounds {
+        write_session_update_page(
+            &dir.join(format!("sess-inc-{round:04}.json")),
+            round,
+            updates_per_round,
+            overlap,
+            1_800_000_000 + round as i64,
+        )?;
+    }
+    println!(
+        "sessions generated dir={} sessions={sessions} pages={pages} rounds={rounds} page_size={page_size} updates_per_round={updates_per_round} overlap={overlap} active_percent={active_percent}",
+        dir.display()
+    );
+    Ok(())
+}
+
+fn write_session_page(
+    path: &Path,
+    start: usize,
+    end: usize,
+    active_percent: usize,
+    base_time: i64,
+) -> Result<(), String> {
+    let mut file = File::create(path)
+        .map_err(|error| format!("could not create {}: {error}", path.display()))?;
+    file.write_all(b"{\"items\":[").map_err(write_error)?;
+    for index in start..end {
+        if index != start {
+            file.write_all(b",").map_err(write_error)?;
+        }
+        let active = active_percent != 0 && index % (100 / active_percent.clamp(1, 100)) == 0;
+        let status = if active { "running" } else { "exit" };
+        let detail = if active { "working" } else { "finished" };
+        write!(
+            file,
+            "{{\"session_id\":\"devin-{index}\",\"url\":\"https://app.devin.ai/sessions/devin-{index}\",\"status\":\"{status}\",\"status_detail\":\"{detail}\",\"title\":\"orchestrated worker {index}\",\"tags\":[\"orchestrated\"],\"org_id\":\"org-bench\",\"user_id\":\"user-bench\",\"child_session_ids\":[],\"created_at\":{},\"updated_at\":{},\"acus_consumed\":1.25,\"pull_requests\":[],\"is_archived\":{}}}",
+            base_time + index as i64,
+            base_time + index as i64,
+            !active
+        )
+        .map_err(write_error)?;
+    }
+    file.write_all(b"],\"has_next_page\":false,\"end_cursor\":null}")
+        .map_err(write_error)?;
+    Ok(())
+}
+
+fn write_session_update_page(
+    path: &Path,
+    _round: usize,
+    updates_per_round: usize,
+    overlap: usize,
+    updated_at: i64,
+) -> Result<(), String> {
+    let mut file = File::create(path)
+        .map_err(|error| format!("could not create {}: {error}", path.display()))?;
+    file.write_all(b"{\"items\":[").map_err(write_error)?;
+    let count = updates_per_round + overlap;
+    for index in 0..count {
+        if index != 0 {
+            file.write_all(b",").map_err(write_error)?;
+        }
+        // Incremental scans mostly report repeated updates to existing workers.
+        // Keeping the id space bounded models that steady-state overlap instead
+        // of incorrectly treating every changed session as a newly spawned worker.
+        let serial = index % (updates_per_round + overlap).max(1);
+        write!(
+            file,
+            "{{\"session_id\":\"devin-update-{serial}\",\"url\":\"https://app.devin.ai/sessions/devin-update-{serial}\",\"status\":\"running\",\"status_detail\":\"working\",\"title\":\"changed worker {serial}\",\"tags\":[\"orchestrated\"],\"org_id\":\"org-bench\",\"created_at\":{updated_at},\"updated_at\":{updated_at},\"acus_consumed\":0.25,\"pull_requests\":[],\"is_archived\":false}}"
+        )
+        .map_err(write_error)?;
+    }
+    file.write_all(b"],\"has_next_page\":false,\"end_cursor\":null}")
+        .map_err(write_error)?;
+    Ok(())
+}
+
+fn session_full_pages(dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut pages: Vec<_> = fs::read_dir(dir)
+        .map_err(|error| format!("could not read bench directory: {error}"))?
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("sess-full-"))
+        })
+        .collect();
+    pages.sort();
+    Ok(pages)
+}
+
+fn read_session_page(path: &Path) -> Result<Page<hl_engine::cloud::DevinSession>, String> {
+    let bytes = fs::read(path).map_err(|error| format!("could not read fixture: {error}"))?;
+    sonic_rs::from_slice(&bytes).map_err(|error| format!("could not parse fixture: {error}"))
+}
+
+fn sessions_naive(dir: &Path, rounds: usize) -> Result<(), String> {
+    let start = Instant::now();
+    let pages = session_full_pages(dir)?;
+    let mut checksum = 0usize;
+    let mut kept = 0usize;
+    for _ in 0..rounds {
+        let mut directory = Vec::new();
+        for path in &pages {
+            let page = read_session_page(path)?;
+            checksum ^= page.items.len();
+            directory.extend(page.items);
+        }
+        kept = directory.len();
+        black_box((&directory, checksum));
+    }
+    println!(
+        "sessions_naive rounds={rounds} pages_per_round={} sessions_per_round={kept} checksum={checksum} elapsed_ms={:.3}",
+        pages.len(),
+        start.elapsed().as_secs_f64() * 1000.0
+    );
+    Ok(())
+}
+
+fn sessions_optimized(dir: &Path, rounds: usize, steady_state: bool) -> Result<(), String> {
+    let start = Instant::now();
+    let pages = session_full_pages(dir)?;
+    let mut active_workers = CloudSessionDirectory::default();
+    let mut scanned_pages = 0usize;
+    let mut scanned_sessions = 0usize;
+    for path in &pages {
+        let page = read_session_page(path)?;
+        scanned_pages += 1;
+        scanned_sessions += page.items.len();
+        for session in page.items {
+            active_workers.observe(&session);
+        }
+    }
+    let initial_workers = active_workers.len();
+    let mut incremental_bytes = 0u64;
+    let mut unchanged_updates = 0usize;
+    for round in 0..rounds {
+        if steady_state {
+            continue;
+        }
+        let file = dir.join(format!("sess-inc-{:04}.json", round % rounds.max(1)));
+        incremental_bytes = incremental_bytes.saturating_add(
+            file.metadata()
+                .map_err(|error| format!("could not stat incremental fixture: {error}"))?
+                .len(),
+        );
+        scanned_pages += 1;
+        let page = read_session_page(&file)?;
+        scanned_sessions += page.items.len();
+        for session in page.items {
+            if !active_workers.observe(&session) {
+                unchanged_updates += 1;
+            }
+        }
+    }
+    black_box((&active_workers, scanned_sessions));
+    println!(
+        "sessions_optimized mode={} rounds={rounds} initial_pages={} initial_workers={initial_workers} active_workers={} scanned_pages={scanned_pages} scanned_sessions={scanned_sessions} incremental_bytes={incremental_bytes} unchanged_updates={unchanged_updates} elapsed_ms={:.3}",
+        if steady_state { "steady" } else { "active" },
+        pages.len(),
+        active_workers.len(),
         start.elapsed().as_secs_f64() * 1000.0
     );
     Ok(())

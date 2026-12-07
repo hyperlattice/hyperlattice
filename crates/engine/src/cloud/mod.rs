@@ -1,6 +1,7 @@
 mod backend;
 mod cli;
 mod client;
+mod directory;
 mod tail;
 mod types;
 
@@ -9,7 +10,8 @@ pub use cli::{
     CliSpawnResult, CloudCliPrompt, CloudCliSpawnOptions, CommandSpec, DevinCloudCli,
     extract_session_id, extract_session_url,
 };
-pub use client::{CloudError, DevinCloudApi, WorkerPollOutcome};
+pub use client::{CloudError, DevinCloudApi, SessionsSyncStats, WorkerPollOutcome};
+pub use directory::{CloudSessionDirectory, CloudSessionSummary};
 pub use tail::{
     CloudWorkerCache, MessagePageMetadata, MessagePageParser, MessageParseError, MessageTail,
     TailMessage, TailStats, WorkerStatusSnapshot,
@@ -17,5 +19,5 @@ pub use tail::{
 pub use types::{
     CloudWorkerState, CreateSessionRequest, DevinMessage, DevinSession, DevinSessionStatus,
     DevinSessionStatusDetail, MessageSource, Page, SecurityProfile, SessionPullRequest,
-    SessionSecret, SessionsQuery,
+    SessionSecret, SessionsQuery, SessionsSyncState, cloud_worker_state,
 };
