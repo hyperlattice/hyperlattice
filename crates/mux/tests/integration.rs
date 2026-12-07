@@ -16,6 +16,8 @@ fn shell_spawn() -> SpawnRequest {
         env: Vec::new(),
         label: None,
         scrollback: None,
+        restore: false,
+        resume_command: None,
     }
 }
 
@@ -455,6 +457,8 @@ async fn wait_reports_command_exit_status() {
         env: Vec::new(),
         label: Some("waiter".into()),
         scrollback: None,
+        restore: false,
+        resume_command: None,
     };
     let Response::CreatedSession(created) = client
         .request(Request::NewSession {
@@ -797,6 +801,167 @@ async fn automations_survive_server_restart() {
                 && automation.event == "pane_exited"
                 && automation.command.ends_with(&[":".into()]))
     );
+}
+
+#[tokio::test]
+async fn session_layout_and_restore_commands_survive_server_restart() {
+    let (temp, client) = server_client().await;
+    let root = temp.path().to_path_buf();
+    let mut restored_spawn = shell_spawn();
+    restored_spawn.restore = true;
+    restored_spawn.resume_command = Some("echo resumed-from-command; exec /bin/bash -i".into());
+    restored_spawn.label = Some("restored".into());
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("restore-test".into()),
+            window_label: Some("main".into()),
+            spawn: restored_spawn,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let restored_pane = created.pane_ids[0].to_string();
+
+    let mut metadata_only_spawn = shell_spawn();
+    metadata_only_spawn.label = Some("metadata-only".into());
+    let Response::CreatedPane(split) = client
+        .request(Request::CreatePane {
+            session: Some(session.clone()),
+            window: None,
+            anchor: None,
+            direction: Some(hl_mux::model::SplitDirection::Right),
+            ratio: 40,
+            new_window: false,
+            focus: true,
+            spawn: metadata_only_spawn,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let metadata_only_pane = split.pane_ids[0].to_string();
+    for pane in [&restored_pane, &metadata_only_pane] {
+        client
+            .request(Request::SetPaneInputLock {
+                pane: Some(pane.clone()),
+                session: Some(session.clone()),
+                locked: true,
+            })
+            .await
+            .unwrap();
+    }
+    let Response::Panes(before_stop) = client
+        .request(Request::ListPanes {
+            session: Some(session.clone()),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert_eq!(
+        before_stop.len(),
+        2,
+        "panes missing before restart: {before_stop:?}"
+    );
+
+    client.request(Request::ServerStop).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while root.join("server.json").exists() {
+        assert!(Instant::now() < deadline, "server did not stop");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    tokio::spawn(run_server(root.clone(), 100));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let restarted = loop {
+        if let Ok(client) = MuxClient::connect_root(&root, false).await {
+            break client;
+        }
+        assert!(Instant::now() < deadline, "server did not restart");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    let Response::Session(inspection) = restarted
+        .request(Request::InspectSession {
+            target: "restore-test".into(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert_eq!(inspection.session.id.to_string(), session);
+    assert_eq!(inspection.windows.len(), 1);
+    assert_eq!(inspection.windows[0].label.as_deref(), Some("main"));
+    assert_eq!(
+        inspection.windows[0]
+            .focused_pane
+            .as_ref()
+            .map(ToString::to_string),
+        Some(metadata_only_pane.clone())
+    );
+    assert_eq!(
+        inspection.windows[0]
+            .panes
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
+        vec![restored_pane.clone(), metadata_only_pane.clone()]
+    );
+    assert_eq!(inspection.panes.len(), 2);
+    let restored = inspection
+        .panes
+        .iter()
+        .find(|pane| pane.label.as_deref() == Some("restored"))
+        .expect("restored pane missing");
+    assert_eq!(restored.id.to_string(), restored_pane);
+    assert!(matches!(
+        restored.status,
+        hl_mux::model::PaneStatus::Running
+    ));
+    assert!(restored.pid.is_some());
+    assert!(restored.input_locked);
+    assert_eq!((restored.rows, restored.cols), (24, 47));
+    restarted
+        .request(Request::SetPaneInputLock {
+            pane: Some(restored_pane.clone()),
+            session: Some(session.clone()),
+            locked: false,
+        })
+        .await
+        .unwrap();
+    let metadata_only = inspection
+        .panes
+        .iter()
+        .find(|pane| pane.label.as_deref() == Some("metadata-only"))
+        .expect("metadata-only pane missing");
+    assert_eq!(metadata_only.id.to_string(), metadata_only_pane);
+    assert!(matches!(
+        metadata_only.status,
+        hl_mux::model::PaneStatus::Exited(129)
+    ));
+    assert!(metadata_only.pid.is_none());
+    assert!(metadata_only.input_locked);
+    assert_eq!((metadata_only.rows, metadata_only.cols), (24, 32));
+    capture_contains(&restarted, &session, &restored_pane, "resumed-from-command").await;
+
+    restarted
+        .request(Request::Input {
+            pane: restored_pane.clone(),
+            session: Some(session.clone()),
+            data_base64: base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                b"echo restart-restore-ok:$HL_MUX_RESTORED\n",
+            ),
+        })
+        .await
+        .unwrap();
+    capture_contains(&restarted, &session, &restored_pane, "restart-restore-ok:1").await;
+    restarted.request(Request::ServerStop).await.unwrap();
 }
 
 async fn capture_contains(client: &MuxClient, session: &str, pane: &str, needle: &str) {
@@ -1977,6 +2142,8 @@ os.write(1, data.hex().encode())
                 env: Vec::new(),
                 label: None,
                 scrollback: None,
+                restore: false,
+                resume_command: None,
             },
         })
         .await

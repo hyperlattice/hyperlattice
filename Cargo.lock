@@ -835,6 +835,7 @@ name = "hl-mux"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "bincode",
  "bytes",
  "chrono",
  "clap",

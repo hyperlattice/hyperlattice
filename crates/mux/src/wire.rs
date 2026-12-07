@@ -243,7 +243,7 @@ pub enum Request {
     },
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct SpawnRequest {
     pub argv: Vec<String>,
     pub cwd: Option<String>,
@@ -255,6 +255,10 @@ pub struct SpawnRequest {
     pub label: Option<String>,
     #[serde(default)]
     pub scrollback: Option<usize>,
+    #[serde(default)]
+    pub restore: bool,
+    #[serde(default)]
+    pub resume_command: Option<String>,
 }
 
 impl SpawnRequest {
@@ -265,7 +269,27 @@ impl SpawnRequest {
             shell_none: self.shell_none,
             interactive: self.interactive,
             env: self.env.clone(),
+            raw_shell_command: false,
         }
+    }
+
+    pub fn restore_command_spec(&self) -> CommandSpec {
+        if let Some(command) = &self.resume_command {
+            CommandSpec {
+                argv: vec![command.clone()],
+                shell: self.shell.clone(),
+                shell_none: false,
+                interactive: self.interactive,
+                env: self.env.clone(),
+                raw_shell_command: true,
+            }
+        } else {
+            self.command_spec()
+        }
+    }
+
+    pub fn should_restore(&self) -> bool {
+        self.restore || self.resume_command.is_some()
     }
 }
 

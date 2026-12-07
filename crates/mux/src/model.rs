@@ -476,6 +476,8 @@ pub struct CommandSpec {
     pub shell_none: bool,
     pub interactive: bool,
     pub env: Vec<String>,
+    #[serde(default)]
+    pub raw_shell_command: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

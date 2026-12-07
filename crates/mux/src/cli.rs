@@ -323,6 +323,17 @@ pub struct SpawnArgs {
     pub scrollback: Option<usize>,
     #[arg(long, help = "Start COMMAND directly instead of through a shell", num_args = 0..=1, require_equals = true, default_missing_value = "none")]
     pub shell_none: Option<String>,
+    #[arg(
+        long,
+        help = "Restart this pane when the multiplexor server is restored"
+    )]
+    pub restore: bool,
+    #[arg(
+        long,
+        value_name = "COMMAND",
+        help = "Shell command to run instead of COMMAND when restoring this pane; implies --restore"
+    )]
+    pub resume_command: Option<String>,
 }
 
 impl SpawnArgs {
@@ -342,6 +353,8 @@ impl SpawnArgs {
             env: self.env.clone(),
             label: self.pane_label.clone(),
             scrollback: self.scrollback,
+            restore: self.restore,
+            resume_command: self.resume_command.clone(),
         }
     }
 }
@@ -1850,6 +1863,8 @@ mod tests {
                     env: Vec::new(),
                     label: Some("shell".into()),
                     scrollback: None,
+                    restore: false,
+                    resume_command: None,
                 },
             })
             .await

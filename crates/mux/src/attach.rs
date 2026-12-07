@@ -162,6 +162,8 @@ async fn handle_prefix(
                         env: Vec::new(),
                         label: None,
                         scrollback: None,
+                        restore: false,
+                        resume_command: None,
                     },
                 })
                 .await?;
