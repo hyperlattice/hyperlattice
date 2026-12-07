@@ -156,6 +156,7 @@ async fn handle_prefix(
                         argv: Vec::new(),
                         cwd: None,
                         keep_open: false,
+                        resume: false,
                         shell: None,
                         shell_none: false,
                         interactive: false,

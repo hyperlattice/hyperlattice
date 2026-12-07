@@ -101,6 +101,7 @@ struct StoredPaneRef<'a> {
     cwd: &'a Option<String>,
     command: &'a CommandSpec,
     keep_open: bool,
+    resume: bool,
     scrollback: Option<usize>,
     input_locked: bool,
     running: bool,
@@ -137,6 +138,7 @@ struct StoredPane {
     cwd: Option<String>,
     command: CommandSpec,
     keep_open: bool,
+    resume: bool,
     scrollback: Option<usize>,
     input_locked: bool,
     running: bool,
@@ -148,6 +150,7 @@ impl StoredPane {
             argv: self.command.argv.clone(),
             cwd: self.cwd.clone(),
             keep_open: self.keep_open,
+            resume: self.resume,
             shell: self.command.shell.clone(),
             shell_none: self.command.shell_none,
             interactive: self.command.interactive,
@@ -768,6 +771,7 @@ struct PaneHandle {
     argv: Vec<String>,
     command: CommandSpec,
     keep_open: bool,
+    resume: bool,
     scrollback: Option<usize>,
     core: Arc<Mutex<PaneCore>>,
     input: Mutex<Option<std::sync::mpsc::SyncSender<Vec<u8>>>>,
@@ -1186,6 +1190,7 @@ fn encode_session_record(inner: &Inner, session: &Session) -> Option<Vec<u8>> {
                 cwd: &pane.cwd,
                 command: &pane.command,
                 keep_open: pane.keep_open,
+                resume: pane.resume,
                 scrollback: pane.scrollback,
                 input_locked: pane.input_locked.load(Ordering::Relaxed),
                 running,
@@ -1294,7 +1299,8 @@ fn restore_session_record(state: &Arc<ServerState>, record: StoredSession) -> Re
                 missing.push(pane_id);
                 continue;
             };
-            if !stored_pane.running {
+            if !stored_pane.running || (!stored_pane.resume && !stored_pane.command.argv.is_empty())
+            {
                 missing.push(pane_id);
                 continue;
             }
@@ -1995,6 +2001,7 @@ fn spawn_process_with_id(
         argv: spawn.argv.clone(),
         command: command_spec,
         keep_open: spawn.keep_open,
+        resume: spawn.resume,
         scrollback: spawn.scrollback,
         core: Arc::new(Mutex::new(PaneCore {
             parser: vt100::Parser::new_with_callbacks(

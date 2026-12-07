@@ -10,6 +10,7 @@ fn shell_spawn() -> SpawnRequest {
         argv: vec!["/bin/bash".into()],
         cwd: None,
         keep_open: false,
+        resume: false,
         shell: None,
         shell_none: true,
         interactive: false,
@@ -449,6 +450,7 @@ async fn wait_reports_command_exit_status() {
         argv: vec!["/bin/bash".into(), "-lc".into(), "exit 23".into()],
         cwd: None,
         keep_open: false,
+        resume: false,
         shell: None,
         shell_none: true,
         interactive: false,
@@ -807,7 +809,11 @@ async fn sessions_restore_layout_and_commands_after_server_restart() {
         .request(Request::NewSession {
             label: Some("restore-me".into()),
             window_label: Some("main".into()),
-            spawn: shell_spawn(),
+            spawn: {
+                let mut spawn = shell_spawn();
+                spawn.resume = true;
+                spawn
+            },
         })
         .await
         .unwrap()
@@ -817,6 +823,7 @@ async fn sessions_restore_layout_and_commands_after_server_restart() {
     let session = created.session_id.to_string();
     let left_id = created.pane_ids[0].clone();
     let mut right_spawn = shell_spawn();
+    right_spawn.resume = true;
     right_spawn.label = Some("right".into());
     let Response::CreatedPane(split) = client
         .request(Request::CreatePane {
@@ -919,6 +926,46 @@ async fn sessions_restore_layout_and_commands_after_server_restart() {
     .await;
 
     restarted.request(Request::ServerStop).await.unwrap();
+}
+
+#[tokio::test]
+async fn non_resumable_panes_do_not_restart_after_server_restart() {
+    let (temp, client) = server_client().await;
+    let root = temp.path().to_path_buf();
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("not-resumed".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert_eq!(created.pane_ids.len(), 1);
+
+    client.request(Request::ServerStop).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while root.join("server.json").exists() {
+        assert!(Instant::now() < deadline, "server did not stop");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    tokio::spawn(run_server(root.clone(), 100));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let restarted = loop {
+        if let Ok(client) = MuxClient::connect_root(&root, false).await {
+            break client;
+        }
+        assert!(Instant::now() < deadline, "server did not restart");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    let Response::Sessions(sessions) = restarted.request(Request::ListSessions).await.unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert!(sessions.is_empty());
 }
 
 #[tokio::test]
@@ -2138,6 +2185,7 @@ os.write(1, data.hex().encode())
                 argv: vec!["python3".into(), script.display().to_string()],
                 cwd: None,
                 keep_open: true,
+                resume: false,
                 shell: None,
                 shell_none: true,
                 interactive: false,
