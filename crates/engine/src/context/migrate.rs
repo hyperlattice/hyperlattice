@@ -41,6 +41,7 @@ pub(super) fn migrate_context_schema(connection: &mut Connection) -> Result<()> 
     migrate_step_a981f196(&transaction, version)?;
     migrate_step_15fd2911(&transaction, version)?;
     migrate_step_90045424(&transaction, version)?;
+    migrate_step_80766327(&transaction, version)?;
     transaction.pragma_update(None, "user_version", 4)?;
     transaction.commit()?;
     Ok(())
@@ -211,6 +212,14 @@ fn migrate_step_90045424(transaction: &Transaction<'_>, version: i64) -> Result<
                 params![id, worker_id],
             )?;
         }
+    }
+    Ok(())
+}
+
+#[allow(unused_variables)]
+fn migrate_step_80766327(transaction: &Transaction<'_>, version: i64) -> Result<()> {
+    if version < 3 && table_exists(transaction, "handoffs")? {
+        transaction.execute_batch("DROP INDEX IF EXISTS handoffs_scope_preamble;")?;
     }
     Ok(())
 }

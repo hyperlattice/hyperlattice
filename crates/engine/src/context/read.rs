@@ -315,7 +315,7 @@ impl ContextStore {
         limit: usize,
     ) -> Result<Vec<HandoffPreview>> {
         let mut statement = self.connection.prepare_cached(
-            "SELECT worker_label, verification_status, summary_preview, updated_at
+            "SELECT worker, worker_label, verification_status, summary_preview, updated_at
              FROM handoffs
              WHERE scope = ?1
              ORDER BY updated_at DESC, worker
@@ -326,13 +326,15 @@ impl ContextStore {
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, String>(2)?,
-                row.get::<_, i64>(3)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, i64>(4)?,
             ))
         })?;
         rows.map(|row| {
-            let (worker, status, summary, updated_at) = row?;
+            let (worker, label, status, summary, updated_at) = row?;
             Ok(HandoffPreview {
-                worker: WorkerLabel::new(worker),
+                worker: parse_worker_id(worker)?,
+                label: WorkerLabel::new(label),
                 verification_status: parse_status(&status)?,
                 summary_preview: inline_text(&summary),
                 updated_at: time(updated_at),

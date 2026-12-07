@@ -64,7 +64,8 @@ pub(super) const PREAMBLE_HANDOFF_LIMIT: usize = 3;
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct HandoffPreview {
-    pub worker: WorkerLabel,
+    pub worker: WorkerId,
+    pub label: WorkerLabel,
     pub verification_status: VerificationStatus,
     pub summary_preview: String,
     pub updated_at: chrono::DateTime<chrono::Utc>,

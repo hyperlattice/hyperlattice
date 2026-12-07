@@ -301,6 +301,8 @@ fn handoffs_list_bounded_previews_or_stream_full_payloads() {
             .ends_with("tail")
     );
     assert!(rows[0].get("changed_files").is_none());
+    assert_eq!(rows[0]["worker"], test_worker_id("worker-a"));
+    assert_eq!(rows[0]["label"], "worker-a");
 
     let output = context(
         dir.path(),
@@ -313,6 +315,7 @@ fn handoffs_list_bounded_previews_or_stream_full_payloads() {
     assert_eq!(rows[0]["summary"], summary);
     assert_eq!(rows[0]["changed_files"][0], "crates/engine/src/context.rs");
     assert_eq!(rows[0]["open_questions"][0], "open question");
+    assert_eq!(rows[0]["worker"], test_worker_id("worker-a"));
 }
 
 #[test]

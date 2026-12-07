@@ -57,7 +57,7 @@ impl ContextStore {
                     &mut output,
                     &format!(
                         "- {} [{}]: {}\n",
-                        handoff.worker,
+                        handoff.label,
                         status_name(handoff.verification_status),
                         handoff.summary_preview
                     ),

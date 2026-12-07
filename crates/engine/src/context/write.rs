@@ -103,7 +103,7 @@ impl ContextStore {
         migrate_context_schema(&mut connection)?;
         connection.execute_batch(
             "CREATE INDEX IF NOT EXISTS handoffs_scope_preamble
-                ON handoffs(scope, updated_at DESC, worker, verification_status, summary_preview);
+                ON handoffs(scope, updated_at DESC, worker, worker_label, verification_status, summary_preview);
             CREATE INDEX IF NOT EXISTS ownership_scope_preamble
                 ON ownership(scope, worker, owned_globs_preview);",
         )?;
