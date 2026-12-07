@@ -781,16 +781,17 @@ impl ContextStore {
 
 #[cfg(unix)]
 fn secure_database_file(path: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    use std::os::unix::fs::OpenOptionsExt;
 
-    if !path.exists() {
-        std::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o600)
-            .open(path)?;
-    }
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+        .open(path)?;
+    rustix::fs::fchmod(&file, rustix::fs::Mode::from_raw_mode(0o600))
+        .map_err(|error| std::io::Error::from_raw_os_error(error.raw_os_error()))
 }
 
 #[cfg(not(unix))]
@@ -977,6 +978,17 @@ mod tests {
         let path = dir.path().join("context.db");
         let _store = ContextStore::open(&path).unwrap();
         assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+
+        let target = dir.path().join("target");
+        std::fs::write(&target, "unrelated").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let link = dir.path().join("linked.db");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(ContextStore::open(&link).is_err());
+        assert_eq!(
+            target.metadata().unwrap().permissions().mode() & 0o777,
+            0o644
+        );
     }
 
     #[test]
