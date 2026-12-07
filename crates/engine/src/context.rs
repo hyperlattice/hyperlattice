@@ -175,6 +175,20 @@ pub(super) fn ownership_overlaps_in(
     Ok(overlaps)
 }
 
+pub(super) fn normalize_path_components(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            component => normalized.push(component.as_os_str()),
+        }
+    }
+    normalized
+}
+
 pub(super) fn normalized_changed_file(path: &Path) -> Result<String> {
     let mut components = Vec::new();
     for component in path.components() {
@@ -241,7 +255,11 @@ pub(super) fn ownership_edit_overlaps_in(
     )?;
     for changed_path in changed_files {
         let changed_file = normalized_changed_file(changed_path)?;
-        let changed_prefix = ownership_literal_prefix(&changed_file);
+        let changed_prefix = if changed_path.is_absolute() {
+            String::new()
+        } else {
+            ownership_literal_prefix(&changed_file)
+        };
         let changed_root = ownership_root_component(&changed_prefix);
         let mut rows = candidates.query(params![scope_key, changed_root])?;
         while let Some(row) = rows.next()? {
@@ -891,6 +909,32 @@ mod tests {
             .unwrap();
         assert_eq!(overlaps.len(), 1);
         assert_eq!(store.handoffs(scope()).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn ownership_edit_overlaps_resolve_parent_components_in_worktrees() {
+        let (dir, mut store) = store();
+        let worktree = dir.path().join("project");
+        store
+            .set_ownership(
+                scope(),
+                &OwnershipRecord {
+                    worker: WorkerLabel::new("worker-a"),
+                    worktree_path: Some(worktree.join("nested/..")),
+                    branch: None,
+                    owned_globs: vec!["src/**".into()],
+                    updated_at: chrono::Utc::now(),
+                },
+            )
+            .unwrap();
+        let absolute = worktree.join("src/lib.rs");
+        assert_eq!(
+            store
+                .ownership_edit_overlaps(scope(), &[absolute], None)
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[test]
