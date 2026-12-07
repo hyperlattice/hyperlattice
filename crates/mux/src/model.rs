@@ -568,6 +568,8 @@ pub enum CaptureFormat {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Event {
+    #[serde(skip)]
+    pub sequence: u64,
     pub at: chrono::DateTime<chrono::Utc>,
     pub kind: String,
     pub session: Option<SessionId>,
@@ -576,9 +578,12 @@ pub struct Event {
     pub data: serde_json::Value,
 }
 
+static EVENT_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 impl Event {
     pub fn new(kind: impl Into<String>) -> Self {
         Self {
+            sequence: EVENT_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             at: chrono::Utc::now(),
             kind: kind.into(),
             session: None,

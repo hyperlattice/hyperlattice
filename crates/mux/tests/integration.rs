@@ -979,6 +979,98 @@ async fn capture_honors_window_targets() {
 }
 
 #[tokio::test]
+async fn indexed_pane_targets_resolve_and_follow_renames() {
+    let (_temp, client) = server_client().await;
+    let spawn = SpawnRequest {
+        label: Some("lblsix".into()),
+        ..shell_spawn()
+    };
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: None,
+            window_label: None,
+            spawn,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let pane = created.pane_ids[0].clone();
+    let prefix = pane
+        .suffix()
+        .chars()
+        .filter(|ch| *ch != '-')
+        .take(6)
+        .collect::<String>();
+    for target in [pane.short().to_owned(), prefix, "lblsix".into()] {
+        let Response::Pane(inspected) = client
+            .request(Request::InspectPane {
+                target,
+                session: Some(session.clone()),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        assert_eq!(inspected.id, pane);
+    }
+
+    let suffix = pane.short().to_owned();
+    client
+        .request(Request::Rename {
+            target: pane.to_string(),
+            session: Some(session.clone()),
+            kind: Some("pane".into()),
+            label: Some(suffix.clone()),
+        })
+        .await
+        .unwrap();
+    client
+        .request(Request::Rename {
+            target: pane.to_string(),
+            session: Some(session.clone()),
+            kind: Some("pane".into()),
+            label: Some("newlbl".into()),
+        })
+        .await
+        .unwrap();
+    let Response::Pane(by_suffix) = client
+        .request(Request::InspectPane {
+            target: suffix,
+            session: Some(session.clone()),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert_eq!(by_suffix.id, pane);
+    assert!(
+        client
+            .request(Request::InspectPane {
+                target: "lblsix".into(),
+                session: Some(session.clone()),
+            })
+            .await
+            .is_err()
+    );
+    let Response::Pane(inspected) = client
+        .request(Request::InspectPane {
+            target: "newlbl".into(),
+            session: Some(session),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert_eq!(inspected.id, pane);
+}
+
+#[tokio::test]
 async fn rename_updates_session_window_and_pane_labels() {
     let (_temp, client) = server_client().await;
     let Response::CreatedSession(created) = client
