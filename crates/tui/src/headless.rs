@@ -85,7 +85,8 @@ pub fn load_attachments(images: &[PathBuf], files: &[PathBuf]) -> Result<Vec<Att
 }
 
 fn account_matches(account: &hl_core::Account, wanted: &str) -> bool {
-    account.slug() == wanted
+    wanted.parse::<AccountId>().ok() == Some(account.id)
+        || account.slug() == wanted
         || account.display_name().eq_ignore_ascii_case(wanted)
         || account.provider.slug() == wanted
 }
@@ -568,11 +569,13 @@ async fn select_account(
     let accounts = &snapshot.accounts;
     let requested = if let Some(requested) = requested {
         let wanted = requested.trim().to_ascii_lowercase();
+        let wanted_id = wanted.parse::<AccountId>().ok();
         Some(
             accounts
                 .iter()
                 .find(|account| {
-                    account.slug() == wanted
+                    wanted_id == Some(account.id)
+                        || account.slug() == wanted
                         || account.display_name().eq_ignore_ascii_case(&wanted)
                         || account.provider.slug() == wanted
                 })
@@ -682,7 +685,29 @@ fn permission_mode(capabilities: Option<&Capabilities>, requested: Permission) -
 
 #[cfg(test)]
 mod tests {
-    use super::{image_mime, load_attachments};
+    use super::{account_matches, image_mime, load_attachments};
+
+    #[test]
+    fn account_matches_accepts_canonical_ids() {
+        let account = hl_core::Account {
+            id: hl_core::AccountSlot::ClaudeMain.id(),
+            provider: hl_core::ProviderId::Claude,
+            label: "Main".into(),
+            identity: None,
+            profile: hl_core::Profile::Adopted,
+            login: Vec::new(),
+            removable: false,
+        };
+        assert!(account_matches(
+            &account,
+            &hl_core::AccountSlot::ClaudeMain.id().to_string()
+        ));
+        assert!(account_matches(&account, "claude-main"));
+        assert!(!account_matches(
+            &account,
+            &hl_core::AccountSlot::CodexMain.id().to_string()
+        ));
+    }
 
     #[test]
     fn image_mime_reads_common_magic_bytes() {

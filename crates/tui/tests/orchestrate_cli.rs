@@ -79,3 +79,44 @@ fn idle_worker_can_be_cancelled() {
     assert_success(&status);
     assert!(String::from_utf8_lossy(&status.stdout).contains("idle-worker\tcancelled"));
 }
+
+#[test]
+fn structured_provider_accounts_use_canonical_schema_ids() {
+    let temporary = tempfile::tempdir().unwrap();
+    let home = temporary.path();
+    assert_success(&hyperlattice(home, &["orchestrate", "init"]));
+    assert_success(&hyperlattice(
+        home,
+        &[
+            "orchestrate",
+            "spawn",
+            "claude-worker",
+            "--provider",
+            "claude",
+            "--prompt",
+            "test canonical accounts",
+        ],
+    ));
+    let status = hyperlattice(home, &["orchestrate", "status", "claude-worker", "--json"]);
+    assert_success(&status);
+    let worker: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(worker["driver"]["kind"], "structured");
+    assert_eq!(worker["driver"]["provider"], "claude");
+    assert!(
+        worker["driver"]["account"]
+            .as_str()
+            .is_some_and(|id| { uuid::Uuid::parse_str(id).is_ok() }),
+        "{}",
+        worker["driver"]["account"]
+    );
+    let wait = hyperlattice(
+        home,
+        &["orchestrate", "wait", "claude-worker", "--timeout", "20s"],
+    );
+    assert_success(&wait);
+    assert!(
+        String::from_utf8_lossy(&wait.stdout).contains("claude-worker	done"),
+        "{}",
+        String::from_utf8_lossy(&wait.stdout)
+    );
+}

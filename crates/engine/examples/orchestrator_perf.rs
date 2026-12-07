@@ -1,7 +1,8 @@
 use chrono::Utc;
+use hl_core::{WorkerLabel, WorkerProvider};
 use hl_engine::orchestrator::{
-    OrchestratorStore, OutputCursor, WorkerDriver, WorkerRecord, WorkerStatus,
-    scan_headless_output, worker_id_for,
+    OrchestratorStore, OutputCursor, WorkerRecord, WorkerStatus, scan_headless_output,
+    worker_id_for,
 };
 use std::io::Write as _;
 use std::path::PathBuf;
@@ -33,8 +34,13 @@ fn make_worker(index: usize, run: hl_engine::orchestrator::OrchestrationRunId) -
     WorkerRecord {
         id: worker_id_for(run, &format!("worker-{index:05}")),
         run,
-        label: format!("worker-{index:05}"),
-        driver: WorkerDriver::structured("hyperlattice", None, None, None),
+        label: WorkerLabel::new(format!("worker-{index:05}")),
+        driver: hl_engine::orchestrator::structured_driver(
+            WorkerProvider::Hyperlattice,
+            None,
+            None,
+            None,
+        ),
         status: WorkerStatus::Idle,
         owns: Vec::new(),
         cwd: PathBuf::from("/tmp"),
@@ -56,8 +62,8 @@ fn naive_lookup(store: &OrchestratorStore, label: &str) -> Option<usize> {
             continue;
         }
         let worker: WorkerRecord = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
-        if worker.label == label {
-            return Some(worker.label.len());
+        if &*worker.label.0 == label {
+            return Some(worker.label.0.len());
         }
     }
     None
@@ -108,12 +114,12 @@ fn main() {
     let lookup_once = started.elapsed();
     println!("worker_lookup_scan_once\t{lookup_once:?}\tworkers={workers}");
     let started = Instant::now();
-    assert_eq!(store.worker(&label).unwrap().label, label);
+    assert_eq!(&*store.worker(&label).unwrap().label.0, label);
     let lookup_indexed = started.elapsed();
     println!("worker_lookup_indexed_once\t{lookup_indexed:?}\tworkers={workers}");
     let started = Instant::now();
     for _ in 0..100 {
-        assert_eq!(store.worker(&label).unwrap().label, label);
+        assert_eq!(&*store.worker(&label).unwrap().label.0, label);
     }
     let lookup_cached = started.elapsed() / 100;
     println!("worker_lookup_cached_once\t{lookup_cached:?}\tworkers={workers}");
@@ -129,11 +135,9 @@ fn main() {
     let started = Instant::now();
     for _ in 0..200 {
         store
-            .append_event(
-                hl_engine::orchestrator::OrchestrationEvent::ContextUpdated {
-                    key: "benchmark".into(),
-                },
-            )
+            .append_event(hl_engine::orchestrator::ControlPlaneEvent::ContextUpdated {
+                key: "benchmark".into(),
+            })
             .unwrap();
     }
     let event_append = started.elapsed() / 200;

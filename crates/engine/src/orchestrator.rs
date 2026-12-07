@@ -1,5 +1,9 @@
 use chrono::{DateTime, Utc};
-use hl_core::{AgentEvent, SessionId};
+pub use hl_core::{
+    AccountId, OrchestrationRunId, WorkerDriver, WorkerId, WorkerLabel, WorkerProvider,
+    WorkerStatus,
+};
+use hl_core::{AgentEvent, SessionId, SharedText};
 use serde::{Deserialize, Serialize};
 use sha2::Digest as _;
 use std::cell::RefCell;
@@ -55,117 +59,18 @@ fn invalid(message: impl Into<String>) -> OrchestratorError {
     OrchestratorError::Invalid(message.into())
 }
 
-macro_rules! uuid_id {
-    ($name:ident) => {
-        #[derive(
-            Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
-        )]
-        #[serde(transparent)]
-        pub struct $name(pub Uuid);
-
-        impl $name {
-            pub fn random() -> Self {
-                Self(Uuid::new_v4())
-            }
-        }
-
-        impl fmt::Display for $name {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                self.0.fmt(f)
-            }
-        }
-
-        impl std::str::FromStr for $name {
-            type Err = uuid::Error;
-
-            fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
-                value.parse().map(Self)
-            }
-        }
-    };
-}
-
-uuid_id!(OrchestrationRunId);
-uuid_id!(WorkerId);
-
-pub type WorkerLabel = String;
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum WorkerDriver {
-    Structured {
-        provider: String,
-        account: Option<String>,
-        model: Option<String>,
-        effort: Option<String>,
-    },
-    PtyMux {
-        server: Option<String>,
-        session: Option<String>,
-        pane: Option<String>,
-        command: Vec<String>,
-    },
-    Cloud {
-        provider: String,
-        remote_session_id: Option<String>,
-        remote_url: Option<String>,
-    },
-}
-
-impl WorkerDriver {
-    pub fn structured(
-        provider: impl Into<String>,
-        account: Option<String>,
-        model: Option<String>,
-        effort: Option<String>,
-    ) -> Self {
-        Self::Structured {
-            provider: provider.into(),
-            account,
-            model,
-            effort,
-        }
-    }
-
-    pub fn kind(&self) -> &'static str {
-        match self {
-            Self::Structured { .. } => "structured",
-            Self::PtyMux { .. } => "pty",
-            Self::Cloud { .. } => "cloud",
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum WorkerStatus {
-    Idle,
-    Running,
-    WaitingForApproval,
-    WaitingForInput,
-    Done,
-    Failed,
-    Cancelled,
-}
-
-impl WorkerStatus {
-    pub fn terminal(self) -> bool {
-        matches!(self, Self::Done | Self::Failed | Self::Cancelled)
-    }
-}
-
-impl fmt::Display for WorkerStatus {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let text = match self {
-            Self::Idle => "idle",
-            Self::Running => "running",
-            Self::WaitingForApproval => "waiting_for_approval",
-            Self::WaitingForInput => "waiting_for_input",
-            Self::Done => "done",
-            Self::Failed => "failed",
-            Self::Cancelled => "cancelled",
-        };
-        f.write_str(text)
+pub fn structured_driver(
+    provider: WorkerProvider,
+    account: Option<AccountId>,
+    model: Option<String>,
+    effort: Option<String>,
+) -> WorkerDriver {
+    WorkerDriver::Structured {
+        provider,
+        account,
+        model: model.map(SharedText::from),
+        effort: effort.map(SharedText::from),
+        session_id: None,
     }
 }
 
@@ -239,7 +144,7 @@ impl WorkerRecord {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
-pub enum OrchestrationEvent {
+pub enum ControlPlaneEvent {
     WorkerSpawned {
         worker: WorkerId,
         label: WorkerLabel,
@@ -268,7 +173,7 @@ pub struct EventEnvelope {
     pub sequence: u64,
     pub run: OrchestrationRunId,
     pub at: DateTime<Utc>,
-    pub event: OrchestrationEvent,
+    pub event: ControlPlaneEvent,
 }
 
 pub struct OrchestratorStore {
@@ -499,7 +404,7 @@ impl OrchestratorStore {
         }
         fs::create_dir_all(self.root.join("by-label"))?;
         for worker in self.scan_worker_files()? {
-            self.write_label_ref(&worker.label, worker.id)?;
+            self.write_label_ref(&worker.label.0, worker.id)?;
         }
         fs::write(marker, b"")?;
         Ok(())
@@ -514,14 +419,14 @@ impl OrchestratorStore {
         worktree: bool,
         branch: Option<String>,
     ) -> Result<WorkerRecord> {
-        validate_label(&label)?;
+        validate_label(&label.0)?;
         let _lock = self.lock()?;
-        if self.find_worker_unlocked(&label)?.is_some() {
+        if self.find_worker_unlocked(&label.0)?.is_some() {
             return Err(invalid(format!("worker label {label:?} already exists")));
         }
         let now = Utc::now();
         let worker = WorkerRecord {
-            id: worker_id_for(self.run.id, &label),
+            id: worker_id_for(self.run.id, &label.0),
             run: self.run.id,
             label: label.clone(),
             driver,
@@ -538,9 +443,9 @@ impl OrchestratorStore {
             error: None,
         };
         self.save_worker(&worker)?;
-        self.write_label_ref(&label, worker.id)?;
+        self.write_label_ref(&label.0, worker.id)?;
         drop(_lock);
-        self.append_event(OrchestrationEvent::WorkerSpawned {
+        self.append_event(ControlPlaneEvent::WorkerSpawned {
             worker: worker.id,
             label,
         })?;
@@ -567,7 +472,7 @@ impl OrchestratorStore {
         Ok(self
             .scan_worker_files()?
             .into_iter()
-            .find(|worker| worker.label == label))
+            .find(|worker| &*worker.label.0 == label))
     }
 
     pub fn find_worker(&self, label: &str) -> Result<Option<WorkerRecord>> {
@@ -592,7 +497,7 @@ impl OrchestratorStore {
         Ok(())
     }
 
-    pub fn append_event(&mut self, event: OrchestrationEvent) -> Result<EventEnvelope> {
+    pub fn append_event(&mut self, event: ControlPlaneEvent) -> Result<EventEnvelope> {
         let _lock = self.lock()?;
         let path = self.root.join("events.jsonl");
         let length = path.metadata().map(|metadata| metadata.len()).unwrap_or(0);
@@ -671,19 +576,19 @@ impl OrchestratorStore {
         self.save_worker(&worker)?;
         drop(_lock);
         if output_bytes > 0 {
-            self.append_event(OrchestrationEvent::WorkerOutputDelta {
+            self.append_event(ControlPlaneEvent::WorkerOutputDelta {
                 worker: worker.id,
                 bytes: output_bytes,
             })?;
         }
         if old_status != worker.status {
-            self.append_event(OrchestrationEvent::WorkerStatusChanged {
+            self.append_event(ControlPlaneEvent::WorkerStatusChanged {
                 worker: worker.id,
                 from: old_status,
                 to: worker.status,
             })?;
             if worker.status.terminal() {
-                self.append_event(OrchestrationEvent::WorkerCompleted {
+                self.append_event(ControlPlaneEvent::WorkerCompleted {
                     worker: worker.id,
                     success: worker.status == WorkerStatus::Done,
                     error: worker.error.clone(),
@@ -742,7 +647,7 @@ impl OrchestratorStore {
         self.save_worker(&worker)?;
         drop(_lock);
         if old_status != worker.status {
-            self.append_event(OrchestrationEvent::WorkerStatusChanged {
+            self.append_event(ControlPlaneEvent::WorkerStatusChanged {
                 worker: worker.id,
                 from: old_status,
                 to: worker.status,
@@ -769,7 +674,7 @@ impl OrchestratorStore {
         self.save_worker(&worker)?;
         drop(_lock);
         if old_status != worker.status {
-            self.append_event(OrchestrationEvent::WorkerStatusChanged {
+            self.append_event(ControlPlaneEvent::WorkerStatusChanged {
                 worker: worker.id,
                 from: old_status,
                 to: worker.status,
@@ -807,7 +712,7 @@ impl OrchestratorStore {
         self.save_worker(&worker)?;
         drop(_lock);
         if old_status != worker.status {
-            self.append_event(OrchestrationEvent::WorkerStatusChanged {
+            self.append_event(ControlPlaneEvent::WorkerStatusChanged {
                 worker: worker.id,
                 from: old_status,
                 to: worker.status,
@@ -834,12 +739,12 @@ impl OrchestratorStore {
         self.save_worker(&worker)?;
         drop(_lock);
         if old_status != WorkerStatus::Cancelled {
-            self.append_event(OrchestrationEvent::WorkerStatusChanged {
+            self.append_event(ControlPlaneEvent::WorkerStatusChanged {
                 worker: worker.id,
                 from: old_status,
                 to: WorkerStatus::Cancelled,
             })?;
-            self.append_event(OrchestrationEvent::WorkerCompleted {
+            self.append_event(ControlPlaneEvent::WorkerCompleted {
                 worker: worker.id,
                 success: false,
                 error: Some("cancelled".into()),
@@ -1106,6 +1011,9 @@ fn scan_process_output(worker: &mut WorkerRecord) -> Result<()> {
     };
     scan_headless_output(&process.stdout, &mut worker.output)?;
     scan_stderr(&process.stderr, &mut worker.output)?;
+    if let WorkerDriver::Structured { session_id, .. } = &mut worker.driver {
+        *session_id = worker.output.session_id;
+    }
     if let Some(session_cwd) = worker.output.session_cwd.clone() {
         worker.cwd = session_cwd;
     }
@@ -1356,8 +1264,8 @@ mod tests {
         .unwrap();
         let worker = store
             .add_worker(
-                "worker".into(),
-                WorkerDriver::structured("hyperlattice", None, None, None),
+                WorkerLabel::new("worker"),
+                structured_driver(WorkerProvider::Hyperlattice, None, None, None),
                 Vec::new(),
                 PathBuf::from("/tmp"),
                 false,
@@ -1395,8 +1303,8 @@ mod tests {
         .unwrap();
         store
             .add_worker(
-                "worker".into(),
-                WorkerDriver::structured("hyperlattice", None, None, None),
+                WorkerLabel::new("worker"),
+                structured_driver(WorkerProvider::Hyperlattice, None, None, None),
                 Vec::new(),
                 PathBuf::from("/tmp"),
                 false,
@@ -1421,7 +1329,7 @@ mod tests {
         )
         .unwrap();
         store
-            .append_event(OrchestrationEvent::ContextUpdated { key: "test".into() })
+            .append_event(ControlPlaneEvent::ContextUpdated { key: "test".into() })
             .unwrap();
         let run_dir = temporary.path().join(store.run().id.to_string());
         assert_eq!(
