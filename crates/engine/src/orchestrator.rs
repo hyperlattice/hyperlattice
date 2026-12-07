@@ -17,7 +17,9 @@ use uuid::Uuid;
 
 pub type Result<T> = std::result::Result<T, OrchestratorError>;
 
-pub const LAUNCH_GATE_ENV: &str = "HYPERLATTICE_LAUNCH_GATE";
+pub const LAUNCH_ID_ENV: &str = "HYPERLATTICE_LAUNCH_ID";
+pub const LAUNCH_TURN_ENV: &str = "HYPERLATTICE_LAUNCH_TURN";
+pub const LAUNCH_WORKER_FILE_ENV: &str = "HYPERLATTICE_LAUNCH_WORKER_FILE";
 
 #[derive(Debug)]
 pub enum OrchestratorError {
@@ -90,6 +92,8 @@ pub struct RunRecord {
 pub struct ProcessRecord {
     pub pid: u32,
     pub turn: u64,
+    #[serde(default)]
+    pub launch_id: String,
     pub started_at: DateTime<Utc>,
     pub stdout: PathBuf,
     pub stderr: PathBuf,
@@ -109,8 +113,8 @@ pub struct ProcessLaunch {
 struct LaunchReservation {
     worker: WorkerRecord,
     turn: u64,
+    launch_id: String,
     owner_pid: u32,
-    gate: PathBuf,
     created_at: DateTime<Utc>,
 }
 
@@ -662,17 +666,6 @@ impl OrchestratorStore {
         if pid_alive(reservation.owner_pid) {
             return Ok(());
         }
-        let release_gate = worker
-            .process
-            .as_ref()
-            .is_some_and(|process| process.turn == reservation.turn)
-            || Utc::now()
-                .signed_duration_since(reservation.created_at)
-                .num_seconds()
-                > 35;
-        if release_gate {
-            let _ = fs::remove_file(&reservation.gate);
-        }
         let _ = fs::remove_file(self.launch_reservation_path(worker.id));
         Ok(())
     }
@@ -703,26 +696,24 @@ impl OrchestratorStore {
         }
         let launch = build_launch(&worker)?;
         let turn = worker.turn + 1;
+        let launch_id = Uuid::new_v4().to_string();
         fs::create_dir_all(self.root.join("launches"))?;
-        let gate = self.root.join("launches").join(format!(
-            "{}.{turn}.{}.gate",
-            worker.id,
-            Uuid::new_v4()
-        ));
-        fs::write(&gate, b"locked")?;
+        let worker_file = fs::canonicalize(self.worker_path(worker.id))?;
         let reservation = LaunchReservation {
             worker: worker.clone(),
             turn,
+            launch_id: launch_id.clone(),
             owner_pid: std::process::id(),
-            gate: gate.clone(),
             created_at: Utc::now(),
         };
-        if let Err(error) = write_json(&self.launch_reservation_path(worker.id), &reservation) {
-            let _ = fs::remove_file(&gate);
-            return Err(error);
-        }
+        write_json(&self.launch_reservation_path(worker.id), &reservation)?;
         let mut env = launch.env.clone();
-        env.insert(LAUNCH_GATE_ENV.into(), gate.to_string_lossy().into_owned());
+        env.insert(LAUNCH_ID_ENV.into(), launch_id.clone());
+        env.insert(LAUNCH_TURN_ENV.into(), turn.to_string());
+        env.insert(
+            LAUNCH_WORKER_FILE_ENV.into(),
+            worker_file.to_string_lossy().into_owned(),
+        );
         let pid = match spawn_detached(
             &launch.program,
             &launch.args,
@@ -734,13 +725,13 @@ impl OrchestratorStore {
             Ok(pid) => pid,
             Err(error) => {
                 let _ = fs::remove_file(self.launch_reservation_path(worker.id));
-                let _ = fs::remove_file(&gate);
                 return Err(error);
             }
         };
         let process = ProcessRecord {
             pid,
             turn,
+            launch_id,
             started_at: Utc::now(),
             stdout: launch.stdout,
             stderr: launch.stderr,
@@ -769,18 +760,6 @@ impl OrchestratorStore {
             }
             let _ = fs::remove_file(self.launch_reservation_path(worker.id));
             return Err(error);
-        }
-        if let Err(error) = fs::remove_file(&gate) {
-            let _ = terminate_pid(pid);
-            for _ in 0..200 {
-                if !pid_alive(pid) {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            let _ = self.save_worker(&reservation.worker);
-            let _ = fs::remove_file(self.launch_reservation_path(worker.id));
-            return Err(error.into());
         }
         let _ = fs::remove_file(self.launch_reservation_path(worker.id));
         drop(_lock);
@@ -1406,6 +1385,7 @@ mod tests {
         worker.process = Some(ProcessRecord {
             pid: (i32::MAX - 1) as u32,
             turn: 1,
+            launch_id: "test-launch".into(),
             started_at: Utc::now(),
             stdout: temporary.path().join("previous.stdout.ndjson"),
             stderr: temporary.path().join("previous.stderr.log"),
@@ -1457,8 +1437,8 @@ mod tests {
         let reservation = LaunchReservation {
             worker: worker.clone(),
             turn: 1,
+            launch_id: "active-launch".into(),
             owner_pid: std::process::id(),
-            gate: temporary.path().join("active.gate"),
             created_at: Utc::now(),
         };
         write_json(&store.launch_reservation_path(worker.id), &reservation).unwrap();
@@ -1477,7 +1457,7 @@ mod tests {
     }
 
     #[test]
-    fn dead_uncommitted_launch_reservation_is_reconciled_without_release() {
+    fn dead_uncommitted_launch_reservation_is_discarded() {
         let temporary = tempfile::tempdir().unwrap();
         let mut store = OrchestratorStore::init(
             temporary.path(),
@@ -1496,33 +1476,20 @@ mod tests {
                 None,
             )
             .unwrap();
-        let gate = temporary.path().join("uncommitted.gate");
-        std::fs::write(&gate, b"locked").unwrap();
         let reservation = LaunchReservation {
             worker: worker.clone(),
             turn: 1,
+            launch_id: "test-launch".into(),
             owner_pid: (i32::MAX - 1) as u32,
-            gate: gate.clone(),
             created_at: Utc::now(),
         };
         write_json(&store.launch_reservation_path(worker.id), &reservation).unwrap();
-        let _ = store
-            .start_worker_turn("worker", |_| {
-                Ok(ProcessLaunch {
-                    program: PathBuf::from("/definitely/missing/hyperlattice"),
-                    args: Vec::new(),
-                    env: BTreeMap::new(),
-                    stdout: temporary.path().join("next.stdout"),
-                    stderr: temporary.path().join("next.stderr"),
-                })
-            })
-            .unwrap_err();
+        let _ = store.refresh_worker("worker").unwrap();
         assert!(!store.launch_reservation_path(worker.id).exists());
-        assert!(gate.exists());
     }
 
     #[test]
-    fn dead_committed_launch_reservation_releases_the_gate() {
+    fn dead_committed_launch_reservation_is_discarded() {
         let temporary = tempfile::tempdir().unwrap();
         let mut store = OrchestratorStore::init(
             temporary.path(),
@@ -1545,6 +1512,7 @@ mod tests {
         worker.process = Some(ProcessRecord {
             pid: (i32::MAX - 1) as u32,
             turn: 1,
+            launch_id: "test-launch".into(),
             started_at: Utc::now(),
             stdout: temporary.path().join("worker.stdout"),
             stderr: temporary.path().join("worker.stderr"),
@@ -1552,13 +1520,11 @@ mod tests {
             args: vec!["-c".into(), "true".into()],
         });
         store.save_worker(&worker).unwrap();
-        let gate = temporary.path().join("committed.gate");
-        std::fs::write(&gate, b"locked").unwrap();
         let reservation = LaunchReservation {
             worker,
             turn: 1,
+            launch_id: "test-launch".into(),
             owner_pid: (i32::MAX - 1) as u32,
-            gate: gate.clone(),
             created_at: Utc::now(),
         };
         write_json(
@@ -1566,8 +1532,8 @@ mod tests {
             &reservation,
         )
         .unwrap();
-        let _ = store.refresh_worker("worker").unwrap();
-        assert!(!gate.exists());
+        let refreshed = store.refresh_worker("worker").unwrap();
+        assert_eq!(refreshed.process.as_ref().unwrap().launch_id, "test-launch");
         assert!(
             !store
                 .launch_reservation_path(reservation.worker.id)
