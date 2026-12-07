@@ -1,3 +1,4 @@
+mod acp;
 mod backend;
 mod cli;
 mod client;
@@ -6,6 +7,7 @@ mod fleet;
 mod tail;
 mod types;
 
+pub use acp::{AcpPromptOutcome, AcpStreamEvent, AcpStreamState, DevinAcpClient};
 pub use backend::{CloudFleetSyncOutcome, CloudWorkerSpawn, DevinCloudBackend};
 pub use cli::{
     CliSpawnResult, CloudCliPrompt, CloudCliSpawnOptions, CommandSpec, DevinCloudCli,
