@@ -174,6 +174,12 @@ pub enum MuxCommand {
         session: Option<String>,
         #[arg(long, help = "Type the clipboard into the target pane")]
         send: bool,
+        #[arg(
+            long,
+            requires = "json",
+            help = "Return only changes after this clipboard revision"
+        )]
+        since_revision: Option<u64>,
         #[arg(long)]
         json: bool,
     },
@@ -954,14 +960,36 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand, connection: ConnectionA
             block,
             session,
             send,
+            since_revision,
             json,
         } => {
-            let Response::Clipboard(contents) = client
+            if since_revision.is_some() {
+                let Response::ServerStatus(status) = client.request(Request::ServerStatus).await?
+                else {
+                    bail!("unexpected mux response");
+                };
+                if !status
+                    .capabilities
+                    .iter()
+                    .any(|capability| capability == "conditional_clipboard")
+                {
+                    bail!("mux server does not support revisioned clipboard polling");
+                }
+            }
+            let response = client
                 .request(Request::GetClipboard {
                     selection: Some(selection),
+                    since_revision,
                 })
-                .await?
-            else {
+                .await?;
+            if since_revision.is_some() {
+                let Response::ClipboardPoll(result) = response else {
+                    bail!("unexpected mux response");
+                };
+                println!("{}", serde_json::to_string(&result)?);
+                return Ok(());
+            }
+            let Response::Clipboard(contents) = response else {
                 bail!("unexpected mux response");
             };
             if json {

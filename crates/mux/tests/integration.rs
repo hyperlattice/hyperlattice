@@ -935,6 +935,100 @@ async fn configured_listener_accepts_remote_style_clients() {
 }
 
 #[tokio::test]
+async fn conditional_clipboard_polling_skips_unchanged_payloads() {
+    let (_temp, client) = server_client().await;
+    let Response::ServerStatus(status) = client.request(Request::ServerStatus).await.unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert!(
+        status
+            .capabilities
+            .iter()
+            .any(|capability| capability == "conditional_clipboard")
+    );
+
+    let Response::ClipboardPoll(empty) = client
+        .request(Request::GetClipboard {
+            selection: Some("c".into()),
+            since_revision: Some(0),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert!(!empty.unchanged);
+    assert!(empty.contents.is_none());
+
+    let Response::ClipboardPoll(unchanged_empty) = client
+        .request(Request::GetClipboard {
+            selection: Some("c".into()),
+            since_revision: Some(empty.revision),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert!(unchanged_empty.unchanged);
+    assert!(unchanged_empty.contents.is_none());
+    assert_eq!(unchanged_empty.revision, empty.revision);
+
+    let bytes = vec![b'x'; 4096];
+    client
+        .request(Request::SetClipboard {
+            selection: "c".into(),
+            data_base64: base64::engine::general_purpose::STANDARD.encode(&bytes),
+        })
+        .await
+        .unwrap();
+    let Response::ClipboardPoll(full) = client
+        .request(Request::GetClipboard {
+            selection: Some("c".into()),
+            since_revision: Some(empty.revision),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert!(!full.unchanged);
+    let contents = full.contents.unwrap();
+    assert_eq!(contents.byte_len, bytes.len());
+    assert_ne!(full.revision, empty.revision);
+
+    let Response::ClipboardPoll(unchanged_full) = client
+        .request(Request::GetClipboard {
+            selection: Some("c".into()),
+            since_revision: Some(full.revision),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert!(unchanged_full.unchanged);
+    assert!(unchanged_full.contents.is_none());
+    assert_eq!(unchanged_full.revision, full.revision);
+
+    client.request(Request::ClearClipboard).await.unwrap();
+    let Response::ClipboardPoll(cleared) = client
+        .request(Request::GetClipboard {
+            selection: Some("c".into()),
+            since_revision: Some(full.revision),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert!(!cleared.unchanged);
+    assert!(cleared.contents.is_none());
+    assert_ne!(cleared.revision, full.revision);
+}
+
+#[tokio::test]
 async fn shared_clipboard_copy_paste_and_clear() {
     let (_temp, client) = server_client().await;
     client
@@ -949,6 +1043,7 @@ async fn shared_clipboard_copy_paste_and_clear() {
         .unwrap();
     let Response::Clipboard(contents) = client
         .request(Request::GetClipboard {
+            since_revision: None,
             selection: Some("p".into()),
         })
         .await
@@ -968,7 +1063,10 @@ async fn shared_clipboard_copy_paste_and_clear() {
     client.request(Request::ClearClipboard).await.unwrap();
     assert!(
         client
-            .request(Request::GetClipboard { selection: None })
+            .request(Request::GetClipboard {
+                since_revision: None,
+                selection: None
+            })
             .await
             .is_err()
     );
@@ -1004,6 +1102,7 @@ async fn osc52_copies_into_the_shared_clipboard() {
     loop {
         if let Ok(Response::Clipboard(contents)) = client
             .request(Request::GetClipboard {
+                since_revision: None,
                 selection: Some("c".into()),
             })
             .await

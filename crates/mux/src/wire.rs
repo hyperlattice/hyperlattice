@@ -237,6 +237,8 @@ pub enum Request {
     },
     GetClipboard {
         selection: Option<String>,
+        #[serde(default)]
+        since_revision: Option<u64>,
     },
     ClearClipboard,
     AutomationAdd {
@@ -306,6 +308,19 @@ pub struct ClipboardContents {
     pub bytes_base64: String,
     pub byte_len: usize,
     pub updated_at: chrono::DateTime<chrono::Utc>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ClipboardResult {
+    #[serde(
+        serialize_with = "serialize_u64_token",
+        deserialize_with = "deserialize_u64_token"
+    )]
+    pub revision: u64,
+    #[serde(default)]
+    pub unchanged: bool,
+    #[serde(default)]
+    pub contents: Option<ClipboardContents>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AutomationInfo {
@@ -459,6 +474,7 @@ pub enum Response {
     PaneCwd(PaneCwdResult),
     Capture(CaptureResult),
     Clipboard(ClipboardContents),
+    ClipboardPoll(ClipboardResult),
     Attach(AttachAccept),
     Wait(WaitResult),
     Renamed(RenameResult),

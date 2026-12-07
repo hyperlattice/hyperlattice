@@ -293,7 +293,22 @@ impl TitleStack {
     }
 }
 
-type SharedClipboard = Arc<RwLock<Option<ClipboardData>>>;
+type SharedClipboard = Arc<RwLock<ClipboardStore>>;
+
+#[derive(Debug)]
+struct ClipboardStore {
+    data: Option<ClipboardData>,
+    revision: u64,
+}
+
+impl Default for ClipboardStore {
+    fn default() -> Self {
+        Self {
+            data: None,
+            revision: 1,
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 struct ClipboardData {
@@ -359,7 +374,7 @@ impl Window {
 
 impl Default for PaneCallbacks {
     fn default() -> Self {
-        Self::new(Arc::new(RwLock::new(None)))
+        Self::new(Arc::new(RwLock::new(ClipboardStore::default())))
     }
 }
 
@@ -515,11 +530,13 @@ impl vt100::Callbacks for PaneCallbacks {
         };
         let selection = String::from_utf8_lossy(ty).into_owned();
         let byte_len = decoded.len();
-        *self.clipboard.write().unwrap() = Some(ClipboardData {
+        let mut clipboard = self.clipboard.write().unwrap();
+        clipboard.data = Some(ClipboardData {
             selection: selection.clone(),
             bytes: bytes::Bytes::from(decoded),
             updated_at: chrono::Utc::now(),
         });
+        clipboard.revision += 1;
         self.copied = Some((selection, byte_len));
     }
 
@@ -528,6 +545,7 @@ impl vt100::Callbacks for PaneCallbacks {
             .clipboard
             .read()
             .unwrap()
+            .data
             .as_ref()
             .map(|clipboard| clipboard.bytes.clone())
             .unwrap_or_default();
@@ -816,7 +834,7 @@ impl ServerState {
             token,
             scrollback,
             started,
-            clipboard: Arc::new(RwLock::new(None)),
+            clipboard: Arc::new(RwLock::new(ClipboardStore::default())),
         }
     }
 
@@ -945,6 +963,7 @@ impl ServerState {
                 "pane_scrollback".into(),
                 "conditional_session_lists".into(),
                 "conditional_session_inspection".into(),
+                "conditional_clipboard".into(),
             ],
             pid: std::process::id(),
             endpoint: self.endpoint.clone(),
@@ -1403,10 +1422,22 @@ async fn handle_request(
             set_clipboard(&state, &selection, &data_base64)?;
             Ok(Response::Done)
         }
-        Request::GetClipboard { selection } => get_clipboard(&state, selection.as_deref()),
+        Request::GetClipboard {
+            selection,
+            since_revision,
+        } => {
+            if let Some(since_revision) = since_revision {
+                get_clipboard_conditional(&state, selection.as_deref(), since_revision)
+            } else {
+                get_clipboard(&state, selection.as_deref())
+            }
+        }
         Request::ClearClipboard => {
-            let existed = state.clipboard.write().unwrap().take().is_some();
+            let mut clipboard = state.clipboard.write().unwrap();
+            let existed = clipboard.data.take().is_some();
             if existed {
+                clipboard.revision += 1;
+                drop(clipboard);
                 state.event_for("clipboard_cleared", None, None, None, serde_json::json!({}));
             }
             Ok(Response::Done)
@@ -1436,11 +1467,13 @@ fn set_clipboard(state: &Arc<ServerState>, selection: &str, data_base64: &str) -
     }
     let bytes = base64::engine::general_purpose::STANDARD.decode(data_base64)?;
     let byte_len = bytes.len();
-    *state.clipboard.write().unwrap() = Some(ClipboardData {
+    let mut clipboard = state.clipboard.write().unwrap();
+    clipboard.data = Some(ClipboardData {
         selection: selection.to_owned(),
         bytes: bytes::Bytes::from(bytes),
         updated_at: chrono::Utc::now(),
     });
+    clipboard.revision += 1;
     state.event_for(
         "clipboard_changed",
         None,
@@ -1457,7 +1490,7 @@ fn get_clipboard(state: &Arc<ServerState>, selection: Option<&str>) -> Result<Re
     {
         bail!("clipboard selection must use only c, p, q, s, or digits 0 through 7");
     }
-    let clipboard = state.clipboard.read().unwrap().clone();
+    let clipboard = state.clipboard.read().unwrap().data.clone();
     let Some(clipboard) = clipboard else {
         bail!("the shared multiplexor clipboard is empty");
     };
@@ -1466,6 +1499,38 @@ fn get_clipboard(state: &Arc<ServerState>, selection: Option<&str>) -> Result<Re
         bytes_base64: base64::engine::general_purpose::STANDARD.encode(&clipboard.bytes[..]),
         byte_len: clipboard.bytes.len(),
         updated_at: clipboard.updated_at,
+    }))
+}
+
+fn get_clipboard_conditional(
+    state: &Arc<ServerState>,
+    selection: Option<&str>,
+    since_revision: u64,
+) -> Result<Response> {
+    if let Some(selection) = selection
+        && !valid_clipboard_selection(selection)
+    {
+        bail!("clipboard selection must use only c, p, q, s, or digits 0 through 7");
+    }
+    let clipboard = state.clipboard.read().unwrap();
+    let revision = clipboard.revision;
+    if since_revision == revision {
+        return Ok(Response::ClipboardPoll(crate::wire::ClipboardResult {
+            revision,
+            unchanged: true,
+            contents: None,
+        }));
+    }
+    let contents = clipboard.data.as_ref().map(|clipboard| ClipboardContents {
+        selection: clipboard.selection.clone(),
+        bytes_base64: base64::engine::general_purpose::STANDARD.encode(&clipboard.bytes[..]),
+        byte_len: clipboard.bytes.len(),
+        updated_at: clipboard.updated_at,
+    });
+    Ok(Response::ClipboardPoll(crate::wire::ClipboardResult {
+        revision,
+        unchanged: false,
+        contents,
     }))
 }
 
@@ -4203,11 +4268,14 @@ mod tests {
 
     #[test]
     fn osc52_paste_replies_with_the_shared_clipboard() {
-        let clipboard = Arc::new(RwLock::new(Some(ClipboardData {
-            selection: "c".into(),
-            bytes: bytes::Bytes::from_static(b"paste me"),
-            updated_at: chrono::Utc::now(),
-        })));
+        let clipboard = Arc::new(RwLock::new(ClipboardStore {
+            data: Some(ClipboardData {
+                selection: "c".into(),
+                bytes: bytes::Bytes::from_static(b"paste me"),
+                updated_at: chrono::Utc::now(),
+            }),
+            revision: 1,
+        }));
         let mut parser = vt100::Parser::new_with_callbacks(
             24,
             80,
@@ -4221,7 +4289,7 @@ mod tests {
 
     #[test]
     fn oversized_osc52_copies_are_ignored() {
-        let clipboard = Arc::new(RwLock::new(None));
+        let clipboard = Arc::new(RwLock::new(ClipboardStore::default()));
         let mut parser = vt100::Parser::new_with_callbacks(
             24,
             80,
@@ -4234,7 +4302,7 @@ mod tests {
         sequence.extend_from_slice(payload.as_bytes());
         sequence.push(b'\x07');
         parser.process(&sequence);
-        assert!(clipboard.read().unwrap().is_none());
+        assert!(clipboard.read().unwrap().data.is_none());
     }
 
     #[test]
