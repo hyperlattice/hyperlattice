@@ -12,7 +12,6 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 impl ContextStore {
-
     pub fn brief(&self, scope: ContextScope) -> Result<Option<RunBrief>> {
         self.connection
             .prepare_cached(
@@ -43,7 +42,6 @@ impl ContextStore {
             .transpose()
     }
 
-
     pub fn entry(&self, scope: ContextScope, key: &str) -> Result<Option<ContextEntry>> {
         validate_key(key)?;
         self.connection
@@ -56,7 +54,6 @@ impl ContextStore {
             .map_err(Into::into)
     }
 
-
     pub fn entries(&self, scope: ContextScope) -> Result<Vec<ContextEntry>> {
         self.fold_entries(scope, Vec::new(), |mut entries, entry| {
             entries.push(entry);
@@ -64,14 +61,12 @@ impl ContextStore {
         })
     }
 
-
     pub fn entry_summaries(&self, scope: ContextScope) -> Result<Vec<ContextEntrySummary>> {
         self.fold_entry_summaries(scope, Vec::new(), |mut entries, entry| {
             entries.push(entry);
             entries
         })
     }
-
 
     pub fn fold_entry_summaries<T>(
         &self,
@@ -91,7 +86,6 @@ impl ContextStore {
         }
         Ok(acc)
     }
-
 
     pub fn entry_summary_page(
         &self,
@@ -132,7 +126,6 @@ impl ContextStore {
         rows.collect::<std::result::Result<Vec<_>, _>>()
             .map_err(Into::into)
     }
-
 
     pub fn entry_summary_page_prefixes(
         &self,
@@ -179,7 +172,6 @@ impl ContextStore {
         selected.sort_unstable_by(|left, right| left.key.cmp(&right.key));
         Ok(selected)
     }
-
 
     pub fn entry_summary_page_keys_and_prefixes(
         &self,
@@ -252,7 +244,6 @@ impl ContextStore {
         selected.truncate(limit);
         Ok(selected)
     }
-
 
     pub fn count_entry_keys_and_prefixes(
         &self,
@@ -327,7 +318,6 @@ impl ContextStore {
         Ok(total)
     }
 
-
     pub fn fold_entry_keys<T>(
         &self,
         scope: ContextScope,
@@ -347,7 +337,6 @@ impl ContextStore {
         Ok(acc)
     }
 
-
     pub fn fold_entries<T>(
         &self,
         scope: ContextScope,
@@ -365,7 +354,6 @@ impl ContextStore {
         }
         Ok(acc)
     }
-
 
     pub fn handoffs(&self, scope: ContextScope) -> Result<Vec<HandoffRecord>> {
         let mut statement = self.connection.prepare_cached(
@@ -400,7 +388,6 @@ impl ContextStore {
         .collect()
     }
 
-
     pub fn ownership(&self, scope: ContextScope) -> Result<Vec<OwnershipRecord>> {
         let mut statement = self.connection.prepare_cached(
             "SELECT worker, worker_label, worktree_path, branch, owned_globs_json
@@ -429,7 +416,6 @@ impl ContextStore {
         .collect()
     }
 
-
     pub fn shared_context(&self, scope: ContextScope) -> Result<SharedContext> {
         let (run, project) = match scope {
             ContextScope::Run(run) => (Some(run), None),
@@ -444,7 +430,6 @@ impl ContextStore {
             ownership: self.ownership(scope)?,
         })
     }
-
 
     pub fn updates_since(
         &self,
@@ -485,7 +470,6 @@ impl ContextStore {
         .collect()
     }
 
-
     pub fn latest_sequence(&self, scope: ContextScope) -> Result<u64> {
         let sequence: Option<i64> = self.connection.query_row(
             "SELECT MAX(id) FROM context_events WHERE scope = ?1",
@@ -494,7 +478,6 @@ impl ContextStore {
         )?;
         Ok(sequence.unwrap_or(0) as u64)
     }
-
 
     pub(super) fn handoff_previews(
         &self,
@@ -521,5 +504,4 @@ impl ContextStore {
         })
         .collect()
     }
-
 }

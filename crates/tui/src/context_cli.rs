@@ -338,11 +338,7 @@ pub fn run(data_dir: PathBuf, command: ContextCommand) -> Result<()> {
             worker_id,
             json,
         } => commands::set(&mut store, key, value, scope, worker, worker_id, json),
-        ContextCommand::Get {
-            key,
-            scope,
-            json,
-        } => commands::get(&mut store, key, scope, json),
+        ContextCommand::Get { key, scope, json } => commands::get(&mut store, key, scope, json),
         ContextCommand::List {
             scope,
             json,
@@ -352,7 +348,9 @@ pub fn run(data_dir: PathBuf, command: ContextCommand) -> Result<()> {
             after,
             limit,
             count,
-        } => commands::list(&mut store, scope, json, values, key, prefix, after, limit, count),
+        } => commands::list(
+            &mut store, scope, json, values, key, prefix, after, limit, count,
+        ),
         ContextCommand::Handoff {
             scope,
             summary,
@@ -363,7 +361,9 @@ pub fn run(data_dir: PathBuf, command: ContextCommand) -> Result<()> {
             worker,
             worker_id,
             json,
-        } => commands::handoff(&mut store, scope, summary, files, branch, status, questions, worker, worker_id, json),
+        } => commands::handoff(
+            &mut store, scope, summary, files, branch, status, questions, worker, worker_id, json,
+        ),
         ContextCommand::Watch {
             scope,
             json,
@@ -371,9 +371,8 @@ pub fn run(data_dir: PathBuf, command: ContextCommand) -> Result<()> {
             once,
             interval_ms,
         } => commands::watch(&mut store, scope, json, after, once, interval_ms),
-        ContextCommand::Preamble {
-            scope,
-            max_bytes,
-        } => commands::preamble(&mut store, scope, max_bytes),
+        ContextCommand::Preamble { scope, max_bytes } => {
+            commands::preamble(&mut store, scope, max_bytes)
+        }
     }
 }
