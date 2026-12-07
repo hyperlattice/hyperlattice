@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::ops::Deref;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 pub const ORCHESTRATION_SCHEMA_VERSION: u32 = 1;
 
@@ -385,12 +385,16 @@ impl SharedContext {
     }
 }
 
-pub fn orchestration_event_json_schema() -> schemars::Schema {
-    schemars::schema_for!(OrchestrationEvent)
+/// Returns the process-wide cached orchestration event schema.
+pub fn orchestration_event_json_schema() -> &'static schemars::Schema {
+    static SCHEMA: OnceLock<schemars::Schema> = OnceLock::new();
+    SCHEMA.get_or_init(|| schemars::schema_for!(OrchestrationEvent))
 }
 
-pub fn shared_context_json_schema() -> schemars::Schema {
-    schemars::schema_for!(SharedContext)
+/// Returns the process-wide cached shared-context schema.
+pub fn shared_context_json_schema() -> &'static schemars::Schema {
+    static SCHEMA: OnceLock<schemars::Schema> = OnceLock::new();
+    SCHEMA.get_or_init(|| schemars::schema_for!(SharedContext))
 }
 
 #[cfg(test)]
@@ -495,5 +499,13 @@ mod tests {
         let context_schema = serde_json::to_value(shared_context_json_schema()).unwrap();
         assert!(event_schema.to_string().contains("WorkerOutputDelta"));
         assert!(context_schema.to_string().contains("HandoffRecord"));
+        assert!(std::ptr::eq(
+            orchestration_event_json_schema(),
+            orchestration_event_json_schema()
+        ));
+        assert!(std::ptr::eq(
+            shared_context_json_schema(),
+            shared_context_json_schema()
+        ));
     }
 }
