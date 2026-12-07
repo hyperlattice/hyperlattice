@@ -61,4 +61,24 @@ fn main() {
     measure("html_capture", iterations, || {
         base64::engine::general_purpose::STANDARD.encode(capture_html(screen, false, false))
     });
+
+    let payload: std::sync::Arc<str> = base64::engine::general_purpose::STANDARD
+        .encode(capture_text(screen, false, false))
+        .into();
+    let full = hl_mux::wire::CaptureResult {
+        pane: hl_mux::model::PaneId::new(),
+        bytes_base64: payload,
+        status: hl_mux::model::PaneStatus::Running,
+        revision: 7,
+        unchanged: false,
+    };
+    let mut unchanged = full.clone();
+    unchanged.bytes_base64 = "".into();
+    unchanged.unchanged = true;
+    let full_len = serde_json::to_vec(&full).unwrap().len();
+    let unchanged_len = serde_json::to_vec(&unchanged).unwrap().len();
+    println!(
+        "conditional_capture: full_response_bytes={full_len} unchanged_response_bytes={unchanged_len} payload_reduction={:.1}x",
+        full_len as f64 / unchanged_len as f64
+    );
 }

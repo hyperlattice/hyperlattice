@@ -166,6 +166,8 @@ pub enum Request {
         format: CaptureFormat,
         trim: bool,
         unwrap: bool,
+        #[serde(default)]
+        since_revision: Option<u64>,
     },
     SwapPanes {
         first: String,
@@ -284,11 +286,18 @@ pub struct CreatedPane {
     pub revision: u64,
 }
 
+fn capture_bytes_empty(bytes: &std::sync::Arc<str>) -> bool {
+    bytes.is_empty()
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CaptureResult {
     pub pane: PaneId,
+    #[serde(default, skip_serializing_if = "capture_bytes_empty")]
     pub bytes_base64: std::sync::Arc<str>,
     pub status: crate::model::PaneStatus,
+    pub revision: u64,
+    pub unchanged: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

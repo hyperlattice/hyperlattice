@@ -612,6 +612,7 @@ struct PaneCore {
     rows: u16,
     cols: u16,
     output_bytes: u64,
+    capture_revision: u64,
     title: Option<String>,
     formatted_rows: Option<(u64, u16, u16, Vec<bytes::Bytes>)>,
     formatted_capture: Option<CaptureCache>,
@@ -681,6 +682,7 @@ impl PaneHandle {
             core.rows = rows;
             core.cols = cols;
             core.parser.screen_mut().set_size(rows, cols);
+            core.capture_revision += 1;
         }
         if let Some(master) = self.master.lock().unwrap().as_ref() {
             master
@@ -1210,7 +1212,20 @@ async fn handle_request(
             format,
             trim,
             unwrap,
-        } => capture(&state, pane, session, window, format, trim, unwrap).map(Response::Capture),
+            since_revision,
+        } => capture(
+            &state,
+            CaptureOptions {
+                pane,
+                session,
+                window,
+                format,
+                trim,
+                unwrap,
+                since_revision,
+            },
+        )
+        .map(Response::Capture),
         Request::SwapPanes { first, second } => {
             swap_panes(&state, &first, &second)?;
             Ok(Response::Done)
@@ -1516,6 +1531,7 @@ fn spawn_process(
             rows,
             cols,
             output_bytes: 0,
+            capture_revision: 1,
             title: None,
             formatted_rows: None,
             formatted_capture: None,
@@ -1544,6 +1560,7 @@ fn spawn_process(
                 let mut core = read_core.lock().unwrap();
                 core.parser.process(&bytes[..count]);
                 core.output_bytes += count as u64;
+                core.capture_revision += 1;
                 let callbacks = core.parser.callbacks_mut();
                 let replies = std::mem::take(&mut callbacks.replies);
                 let title = callbacks.title.take();
@@ -1564,6 +1581,7 @@ fn spawn_process(
                 core.rows = rows;
                 core.cols = cols;
                 core.parser.screen_mut().set_size(rows, cols);
+                core.capture_revision += 1;
             }
             dirty.fetch_add(1, Ordering::Relaxed);
             if let Some(title) = title {
@@ -2797,15 +2815,26 @@ fn resolve_pane_with_window(
     Ok(pane)
 }
 
-fn capture(
-    state: &Arc<ServerState>,
+struct CaptureOptions {
     pane: Option<String>,
     session: Option<String>,
     window: Option<String>,
     format: CaptureFormat,
     trim: bool,
     unwrap: bool,
-) -> Result<wire::CaptureResult> {
+    since_revision: Option<u64>,
+}
+
+fn capture(state: &Arc<ServerState>, options: CaptureOptions) -> Result<wire::CaptureResult> {
+    let CaptureOptions {
+        pane,
+        session,
+        window,
+        format,
+        trim,
+        unwrap,
+        since_revision,
+    } = options;
     let pane = resolve_pane_with_window(
         state,
         pane.as_deref(),
@@ -2813,8 +2842,17 @@ fn capture(
         window.as_deref(),
     )?;
     let mut core = pane.core.lock().unwrap();
-    let revision = pane.dirty.load(Ordering::Relaxed);
+    let revision = core.capture_revision;
     let key = (revision, core.rows, core.cols, format, trim, unwrap);
+    if since_revision == Some(revision) {
+        return Ok(wire::CaptureResult {
+            pane: pane.id.clone(),
+            bytes_base64: "".into(),
+            status: core.status.clone(),
+            revision,
+            unchanged: true,
+        });
+    }
     let bytes_base64 = match &core.formatted_capture {
         Some((
             cached_revision,
@@ -2866,6 +2904,8 @@ fn capture(
         pane: pane.id.clone(),
         bytes_base64,
         status: core.status.clone(),
+        revision,
+        unchanged: false,
     })
 }
 

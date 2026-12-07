@@ -135,6 +135,10 @@ pub enum MuxCommand {
         trim: bool,
         #[arg(long)]
         unwrap: bool,
+        #[arg(long, help = "Omit the payload when the pane revision is unchanged")]
+        since_revision: Option<u64>,
+        #[arg(long)]
+        json: bool,
     },
     #[command(about = "Copy text or standard input into the shared multiplexor clipboard")]
     Copy {
@@ -822,6 +826,8 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand, connection: ConnectionA
             format,
             trim,
             unwrap,
+            since_revision,
+            json,
         } => {
             let Response::Capture(capture) = client
                 .request(Request::Capture {
@@ -831,15 +837,20 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand, connection: ConnectionA
                     format: format.into(),
                     trim,
                     unwrap,
+                    since_revision,
                 })
                 .await?
             else {
                 bail!("unexpected mux response");
             };
-            let bytes =
-                base64::engine::general_purpose::STANDARD.decode(capture.bytes_base64.as_ref())?;
-            std::io::stdout().write_all(&bytes)?;
-            std::io::stdout().flush()?;
+            if json {
+                println!("{}", serde_json::to_string(&capture)?);
+            } else {
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(capture.bytes_base64.as_ref())?;
+                std::io::stdout().write_all(&bytes)?;
+                std::io::stdout().flush()?;
+            }
         }
         MuxCommand::Copy {
             text,
@@ -1874,6 +1885,7 @@ mod tests {
                     format: crate::model::CaptureFormat::Text,
                     trim: true,
                     unwrap: false,
+                    since_revision: None,
                 })
                 .await
                 .unwrap()
