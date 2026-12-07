@@ -3671,8 +3671,13 @@ pub async fn render_attached(
             retry_frame = false;
         } else {
             if !first_frame {
-                if activity.changed().await.is_err() {
-                    break;
+                tokio::select! {
+                    changed = activity.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                    }
+                    () = outgoing.closed() => break,
                 }
                 activity.borrow_and_update();
                 let elapsed = last_frame.elapsed();
