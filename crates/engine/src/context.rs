@@ -100,7 +100,6 @@ mod write;
 #[allow(unused_imports)]
 use migrate::{table_exists, table_has_column};
 
-
 struct ConsistentRead<'conn> {
     connection: &'conn Connection,
 }
@@ -117,9 +116,6 @@ impl Drop for ConsistentRead<'_> {
         let _ = self.connection.execute_batch("ROLLBACK");
     }
 }
-
-
-
 
 pub(super) fn replace_latest_event_projection(transaction: &Transaction<'_>) -> Result<()> {
     transaction.execute("DELETE FROM context_latest_events", [])?;
@@ -212,7 +208,6 @@ pub(super) fn ensure_latest_event_projection(connection: &mut Connection) -> Res
     transaction.commit()?;
     Ok(())
 }
-
 
 pub(super) fn ensure_private_file(path: &Path) -> Result<()> {
     let mut options = std::fs::OpenOptions::new();
