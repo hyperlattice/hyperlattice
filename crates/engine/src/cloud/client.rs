@@ -522,12 +522,26 @@ pub enum WorkerPollOutcome {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CloudStreamSession {
+    pub prompt_index: usize,
+    pub session_id: String,
+    pub prompt_accepted: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum CloudError {
     InvalidConfiguration(&'static str),
     InvalidRequest(&'static str),
     Transport(&'static str),
     InvalidResponse(&'static str),
-    Api { status: u16, message: String },
+    Stream {
+        message: String,
+        started_sessions: Vec<CloudStreamSession>,
+    },
+    Api {
+        status: u16,
+        message: String,
+    },
     MessageParse(String),
 }
 
@@ -540,6 +554,23 @@ impl fmt::Display for CloudError {
             Self::InvalidRequest(message) => write!(f, "invalid Devin Cloud request: {message}"),
             Self::Transport(message) => write!(f, "Devin Cloud transport failed: {message}"),
             Self::InvalidResponse(message) => write!(f, "invalid Devin Cloud response: {message}"),
+            Self::Stream {
+                message,
+                started_sessions,
+            } => {
+                write!(f, "Devin Cloud stream failed: {message}")?;
+                if !started_sessions.is_empty() {
+                    write!(f, "; started prompt indexes/session ids:")?;
+                    for session in started_sessions {
+                        write!(
+                            f,
+                            " {}/{}(prompt_accepted={})",
+                            session.prompt_index, session.session_id, session.prompt_accepted
+                        )?;
+                    }
+                }
+                Ok(())
+            }
             Self::Api { status, message } => {
                 write!(f, "Devin API returned HTTP {status}: {message}")
             }

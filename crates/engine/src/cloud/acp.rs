@@ -1,4 +1,4 @@
-use super::client::CloudError;
+use super::client::{CloudError, CloudStreamSession};
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v2::{ConnectionTo, schema};
 use agent_client_protocol::{Agent, Client, Error, Lines};
@@ -114,10 +114,22 @@ impl DevinAcpClient {
         F: FnMut(AcpStreamEvent) + Send + 'static,
     {
         let mut on_event = on_event;
+        let parent_session = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
+        let observed_parent = std::sync::Arc::clone(&parent_session);
         let mut outcomes = self
-            .stream_prompt_batch(vec![prompt.to_owned()], move |event| {
-                on_event(event.event);
-            })
+            .stream_prompt_batch_inner(
+                vec![prompt.to_owned()],
+                move |event| {
+                    let is_parent = parent_session
+                        .lock()
+                        .map(|parent| parent.as_ref() == Some(&event.session_id))
+                        .unwrap_or(false);
+                    if is_parent {
+                        on_event(event.event);
+                    }
+                },
+                Some(observed_parent),
+            )
             .await?;
         Ok(outcomes.remove(0))
     }
@@ -131,6 +143,19 @@ impl DevinAcpClient {
         &self,
         prompts: Vec<String>,
         on_event: F,
+    ) -> Result<Vec<AcpPromptOutcome>, CloudError>
+    where
+        F: FnMut(AcpSessionEvent) + Send + 'static,
+    {
+        self.stream_prompt_batch_inner(prompts, on_event, None)
+            .await
+    }
+
+    async fn stream_prompt_batch_inner<F>(
+        &self,
+        prompts: Vec<String>,
+        on_event: F,
+        created_session: Option<std::sync::Arc<std::sync::Mutex<Option<String>>>>,
     ) -> Result<Vec<AcpPromptOutcome>, CloudError>
     where
         F: FnMut(AcpSessionEvent) + Send + 'static,
@@ -166,11 +191,16 @@ impl DevinAcpClient {
             }
         });
         let (completion_tx, mut completion_rx) = channel(prompts.len());
-        let processor =
-            std::sync::Arc::new(std::sync::Mutex::new(AcpStreamProcessor::new(on_event)));
+        let expected_sessions = std::sync::Arc::new(std::sync::Mutex::new(
+            std::collections::HashSet::<String>::new(),
+        ));
+        let processor = std::sync::Arc::new(std::sync::Mutex::new(AcpStreamProcessor::new(
+            on_event,
+            std::sync::Arc::clone(&expected_sessions),
+        )));
 
         let org_id = self.org_id.clone();
-        let (session_ids, mut completions) = Client
+        let (session_ids, mut completions, setup_error) = Client
             .v2()
             .on_receive_notification(
                 async move |notification: schema::UpdateSessionNotification,
@@ -202,26 +232,61 @@ impl DevinAcpClient {
                 .await?;
 
                 let mut session_ids = Vec::new();
-                for prompt in prompts {
+                let mut setup_error = None;
+                for (index, prompt) in prompts.into_iter().enumerate() {
                     let mut new_session = schema::NewSessionRequest::new("/");
                     if let Some(org_id) = &org_id {
                         let mut meta = serde_json::Map::new();
                         meta.insert("cognition.ai/orgId".to_owned(), org_id.clone().into());
                         new_session = new_session.meta(meta);
                     }
-                    let opened = cx
+                    let opened = match cx
                         .build_session_from(new_session)
                         .start_session()
                         .block_task()
-                        .await?;
+                        .await
+                    {
+                        Ok(opened) => opened,
+                        Err(error) => {
+                            setup_error = Some((index, error.to_string()));
+                            break;
+                        }
+                    };
                     let session = opened.session;
                     let session_id = session.session_id().to_string();
-                    session.send_prompt(prompt).block_task().await?;
-                    session_ids.push(session_id);
+                    if let Some(created_session) = &created_session
+                        && let Ok(mut created_session) = created_session.lock()
+                    {
+                        *created_session = Some(session_id.clone());
+                    }
+                    if let Ok(mut expected_sessions) = expected_sessions.lock() {
+                        expected_sessions.insert(session_id.clone());
+                    }
+                    session_ids.push(CloudStreamSession {
+                        prompt_index: index,
+                        session_id: session_id.clone(),
+                        prompt_accepted: false,
+                    });
+                    if let Err(error) = session.send_prompt(prompt).block_task().await {
+                        setup_error = Some((index, error.to_string()));
+                        break;
+                    }
+                    if let Some(started) = session_ids.last_mut() {
+                        started.prompt_accepted = true;
+                    }
+                }
+                if let Some((index, message)) = setup_error {
+                    return Ok((
+                        session_ids,
+                        std::collections::HashMap::new(),
+                        Some((index, message)),
+                    ));
                 }
 
-                let mut remaining: std::collections::HashSet<_> =
-                    session_ids.iter().cloned().collect();
+                let mut remaining: std::collections::HashSet<_> = session_ids
+                    .iter()
+                    .map(|started| started.session_id.clone())
+                    .collect();
                 let mut completions = std::collections::HashMap::new();
                 while !remaining.is_empty() {
                     let completion = tokio::select! {
@@ -235,20 +300,28 @@ impl DevinAcpClient {
                         completions.insert(session_id, (stop_reason, events));
                     }
                 }
-                Ok((session_ids, completions))
+                Ok((session_ids, completions, None))
             })
             .await
             .map_err(|_| CloudError::Transport("Devin ACP streaming session failed"))?;
 
+        if let Some((_, message)) = setup_error {
+            return Err(CloudError::Stream {
+                message,
+                started_sessions: session_ids,
+            });
+        }
+
         let mut outcomes = Vec::new();
-        for session_id in session_ids {
-            let Some((stop_reason, events)) = completions.remove(&session_id) else {
-                return Err(CloudError::InvalidResponse(
-                    "Devin ACP stream ended before every turn completed",
-                ));
+        for started in &session_ids {
+            let Some((stop_reason, events)) = completions.remove(&started.session_id) else {
+                return Err(CloudError::Stream {
+                    message: "stream ended before every turn completed".to_owned(),
+                    started_sessions: session_ids,
+                });
             };
             outcomes.push(AcpPromptOutcome {
-                session_id,
+                session_id: started.session_id.clone(),
                 events,
                 stop_reason,
             });
@@ -261,17 +334,22 @@ struct AcpStreamProcessor<F> {
     on_event: F,
     active: std::collections::HashSet<String>,
     counts: std::collections::HashMap<String, usize>,
+    expected_sessions: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
 }
 
 impl<F> AcpStreamProcessor<F>
 where
     F: FnMut(AcpSessionEvent),
 {
-    fn new(on_event: F) -> Self {
+    fn new(
+        on_event: F,
+        expected_sessions: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    ) -> Self {
         Self {
             on_event,
             active: std::collections::HashSet::new(),
             counts: std::collections::HashMap::new(),
+            expected_sessions,
         }
     }
 
@@ -284,7 +362,13 @@ where
         let mut completion = None;
         match &event {
             AcpStreamEvent::State(AcpStreamState::Idle { stop_reason }) => {
-                if self.active.remove(&session_id) {
+                if self.active.remove(&session_id)
+                    && self
+                        .expected_sessions
+                        .lock()
+                        .map(|expected| expected.contains(&session_id))
+                        .unwrap_or(false)
+                {
                     completion = Some(stop_reason.clone());
                 }
             }
