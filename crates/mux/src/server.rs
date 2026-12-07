@@ -46,16 +46,16 @@ pub fn read_server_file(root: &Path) -> Option<ServerFile> {
     serde_json::from_slice(&std::fs::read(server_file(root)).ok()?).ok()
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ListenOptions {
-    pub host: std::net::IpAddr,
+    pub host: String,
     pub port: u16,
 }
 
 impl Default for ListenOptions {
     fn default() -> Self {
         Self {
-            host: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            host: "127.0.0.1".into(),
             port: 0,
         }
     }
@@ -72,7 +72,7 @@ pub async fn run_server_with_listen(
 ) -> Result<()> {
     std::fs::create_dir_all(&root)
         .with_context(|| format!("could not create {}", root.display()))?;
-    let listener = TcpListener::bind((listen.host, listen.port)).await?;
+    let listener = TcpListener::bind((listen.host.as_str(), listen.port)).await?;
     let endpoint = format!("tcp://{}", listener.local_addr()?);
     let file = ServerFile {
         pid: std::process::id(),

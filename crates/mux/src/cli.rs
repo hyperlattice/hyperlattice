@@ -12,7 +12,6 @@ use clap::{Args, Subcommand, ValueEnum};
 use eyre::{Result, bail, eyre};
 use serde_json::json;
 use std::io::{Read as _, Write as _};
-use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -554,14 +553,14 @@ pub enum ServerCommand {
         root: Option<PathBuf>,
         #[arg(long, default_value_t = crate::model::DEFAULT_SCROLLBACK)]
         scrollback: usize,
-        #[arg(long, default_value_t = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))]
-        host: IpAddr,
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
         #[arg(long, default_value_t = 0)]
         port: u16,
     },
     Start {
-        #[arg(long, default_value_t = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))]
-        host: IpAddr,
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
         #[arg(long, default_value_t = 0)]
         port: u16,
     },
@@ -589,7 +588,10 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand, connection: ConnectionA
     } = command
     {
         let root = server_root.unwrap_or(root);
-        let listen = ListenOptions { host, port };
+        let listen = ListenOptions {
+            host: host.clone(),
+            port,
+        };
         #[cfg(unix)]
         if server_executable_is_companion() {
             use std::os::unix::process::CommandExt as _;

@@ -280,17 +280,15 @@ async fn start_ssh_server(endpoint: &str) -> bool {
         .strip_prefix('[')
         .and_then(|host| host.strip_suffix(']'))
         .unwrap_or(host);
-    let host = if host.eq_ignore_ascii_case("localhost") {
-        "127.0.0.1"
-    } else {
-        host
-    };
-    let Ok(address) = host.parse::<std::net::IpAddr>() else {
-        return false;
-    };
-    if !address.is_loopback()
-        || listen_port.parse::<u16>().is_err()
-        || !listen_port.bytes().all(|byte| byte.is_ascii_digit())
+    if !host.eq_ignore_ascii_case("localhost") {
+        let Ok(address) = host.parse::<std::net::IpAddr>() else {
+            return false;
+        };
+        if !address.is_loopback() {
+            return false;
+        }
+    }
+    if listen_port.parse::<u16>().is_err() || !listen_port.bytes().all(|byte| byte.is_ascii_digit())
     {
         return false;
     }
