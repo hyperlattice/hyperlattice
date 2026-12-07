@@ -50,11 +50,11 @@ pub(super) fn brief(store: &mut ContextStore, scope: ContextScopeArgs, set: Opti
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn set(store: &mut ContextStore, key: String, value: String, scope: ContextScopeArgs, worker: Option<String>, json: bool) -> Result<()> {
+pub(super) fn set(store: &mut ContextStore, key: String, value: String, scope: ContextScopeArgs, worker: Option<String>, worker_id: Option<String>, json: bool) -> Result<()> {
             let scope = scope.resolve()?;
-            let worker = context_worker(worker)?;
+            let (_label, worker_id) = context_worker(worker, worker_id)?;
             let entry = store
-                .set_entry(scope, &key, &value, Some(&worker))
+                .set_entry(scope, &key, &value, Some(&worker_id))
                 .map_err(|error| eyre!("{error}"))?;
             if json {
                 print_json_line(&entry)?;
@@ -114,19 +114,20 @@ pub(super) fn list(store: &mut ContextStore, scope: ContextScopeArgs, json: bool
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn handoff(store: &mut ContextStore, scope: ContextScopeArgs, summary: String, files: Vec<PathBuf>, branch: Option<String>, status: CliVerificationStatus, questions: Vec<String>, worker: Option<String>, json: bool) -> Result<()> {
+pub(super) fn handoff(store: &mut ContextStore, scope: ContextScopeArgs, summary: String, files: Vec<PathBuf>, branch: Option<String>, status: CliVerificationStatus, questions: Vec<String>, worker: Option<String>, worker_id: Option<String>, json: bool) -> Result<()> {
             let scope = scope.resolve()?;
+            let (label, worker_id) = context_worker(worker, worker_id)?;
             let handoff = HandoffRecord {
-                worker: context_worker(worker)?,
-                summary,
+                worker: worker_id,
+                summary: summary.into(),
                 changed_files: files,
-                branch,
+                branch: branch.map(Into::into),
                 verification_status: status.into(),
-                open_questions: questions,
+                open_questions: questions.into_iter().map(Into::into).collect(),
                 updated_at: Utc::now(),
             };
             let overlaps = store
-                .record_handoff_with_overlaps(scope, &handoff)
+                .record_handoff_with_overlaps(scope, &handoff, &label)
                 .map_err(|error| eyre!("{error}"))?;
             if json {
                 print_json_line(&serde_json::json!({
@@ -134,16 +135,13 @@ pub(super) fn handoff(store: &mut ContextStore, scope: ContextScopeArgs, summary
                     "overlaps": overlaps,
                 }))?;
             } else {
-                println!(
-                    "Recorded handoff for {}",
-                    terminal_safe(&handoff.worker.to_string())
-                );
+                println!("Recorded handoff for {}", terminal_safe(&label.to_string()));
                 for overlap in &overlaps {
                     eprintln!(
                         "warning: {} overlaps {} owned by {}",
                         terminal_safe(&overlap.changed_file),
                         terminal_safe(&overlap.owned_glob),
-                        terminal_safe(&overlap.worker.to_string())
+                        terminal_safe(&overlap.label.to_string())
                     );
                 }
             }
@@ -151,23 +149,23 @@ pub(super) fn handoff(store: &mut ContextStore, scope: ContextScopeArgs, summary
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn own(store: &mut ContextStore, scope: ContextScopeArgs, globs: Vec<String>, worktree: Option<PathBuf>, branch: Option<String>, worker: Option<String>, json: bool) -> Result<()> {
+pub(super) fn own(store: &mut ContextStore, scope: ContextScopeArgs, globs: Vec<String>, worktree: Option<PathBuf>, branch: Option<String>, worker: Option<String>, worker_id: Option<String>, json: bool) -> Result<()> {
             let scope = scope.resolve()?;
             if globs.is_empty() {
                 bail!("pass at least one --glob");
             }
-            let worker = context_worker(worker)?;
-            let worktree_path = match worktree {
-                Some(path) if path.is_absolute() => path,
-                Some(path) => std::env::current_dir()?.join(path),
-                None => std::env::current_dir()?,
+            let (label, worker_id) = context_worker(worker, worker_id)?;
+            let worktree = match worktree {
+                Some(worktree) => worktree,
+                None => std::env::current_dir()
+                    .map_err(|error| eyre!("cannot resolve current worktree: {error}"))?,
             };
             let ownership = OwnershipRecord {
-                worker,
-                worktree_path: Some(worktree_path),
-                branch,
-                owned_globs: globs,
-                updated_at: Utc::now(),
+                worker: worker_id,
+                label: label.clone(),
+                worktree,
+                branch: branch.map(Into::into),
+                globs: globs.into_iter().map(Into::into).collect(),
             };
             let overlaps = store
                 .claim_ownership(scope, &ownership)
@@ -178,13 +176,16 @@ pub(super) fn own(store: &mut ContextStore, scope: ContextScopeArgs, globs: Vec<
                     "overlaps": overlaps,
                 }))?;
             } else {
-                println!("Recorded ownership for {}", ownership.worker);
+                println!(
+                    "Recorded ownership for {}",
+                    terminal_safe(&label.to_string())
+                );
                 for overlap in &overlaps {
                     eprintln!(
                         "warning: {} may overlap {} owned by {}",
                         terminal_safe(&overlap.requested_glob),
                         terminal_safe(&overlap.owned_glob),
-                        terminal_safe(&overlap.worker.to_string())
+                        terminal_safe(&overlap.label.to_string())
                     );
                 }
             }
@@ -192,19 +193,16 @@ pub(super) fn own(store: &mut ContextStore, scope: ContextScopeArgs, globs: Vec<
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn overlaps(store: &mut ContextStore, scope: ContextScopeArgs, globs: Vec<String>, worker: Option<String>, json: bool) -> Result<()> {
+pub(super) fn overlaps(store: &mut ContextStore, scope: ContextScopeArgs, globs: Vec<String>, worker: Option<String>, worker_id: Option<String>, json: bool) -> Result<()> {
             let scope = scope.resolve()?;
             if globs.is_empty() {
                 bail!("pass at least one --glob");
             }
-            let exclude_worker = worker
-                .map(|worker| {
-                    if worker.trim().is_empty() {
-                        bail!("worker label cannot be empty");
-                    }
-                    Ok(WorkerLabel::new(worker))
-                })
-                .transpose()?;
+            let exclude_worker = if worker.is_some() || worker_id.is_some() {
+                Some(context_worker(worker, worker_id)?.1)
+            } else {
+                None
+            };
             let overlaps = store
                 .ownership_overlaps(scope, &globs, exclude_worker.as_ref())
                 .map_err(|error| eyre!("{error}"))?;
@@ -214,7 +212,7 @@ pub(super) fn overlaps(store: &mut ContextStore, scope: ContextScopeArgs, globs:
                 } else {
                     println!(
                         "{}\t{}\t{}",
-                        terminal_safe(&overlap.worker.to_string()),
+                        terminal_safe(&overlap.label.to_string()),
                         terminal_safe(&overlap.owned_glob),
                         terminal_safe(&overlap.requested_glob)
                     );
@@ -240,10 +238,10 @@ pub(super) fn ownership(store: &mut ContextStore, scope: ContextScopeArgs, json:
                             write!(
                                 out,
                                 "{}\t{}\t",
-                                terminal_safe(&ownership.worker.to_string()),
+                                terminal_safe(&ownership.label.to_string()),
                                 terminal_safe(ownership.branch.as_deref().unwrap_or("-"))
                             )?;
-                            for (index, glob) in ownership.owned_globs.iter().enumerate() {
+                            for (index, glob) in ownership.globs.iter().enumerate() {
                                 if index > 0 {
                                     out.write_all(b",")?;
                                 }
@@ -307,7 +305,7 @@ pub(super) fn handoffs(store: &mut ContextStore, scope: ContextScopeArgs, json: 
                         writeln!(
                             out,
                             "{}\t{}\t{}\t{}",
-                            terminal_safe(&handoff.worker.to_string()),
+                            terminal_safe(&handoff.label.to_string()),
                             verification_status_name(handoff.verification_status),
                             terminal_safe(&handoff.summary_preview),
                             handoff.updated_at.to_rfc3339()
@@ -343,7 +341,7 @@ pub(super) fn watch(store: &mut ContextStore, scope: ContextScopeArgs, json: boo
                             "{}\t{:?}\t{}\t{}",
                             update.sequence,
                             update.kind,
-                            update.key.as_deref().unwrap_or("-"),
+                            update.subject.as_deref().unwrap_or("-"),
                             update
                                 .worker
                                 .as_ref()
