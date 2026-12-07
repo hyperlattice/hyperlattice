@@ -254,6 +254,80 @@ impl ContextStore {
     }
 
 
+    pub fn count_entry_keys_and_prefixes(
+        &self,
+        scope: ContextScope,
+        keys: &[String],
+        prefixes: &[String],
+    ) -> Result<u64> {
+        let unique_keys: std::collections::BTreeSet<&str> =
+            keys.iter().map(String::as_str).collect();
+        let unique_prefixes: std::collections::BTreeSet<&str> =
+            prefixes.iter().map(String::as_str).collect();
+        for key in &unique_keys {
+            validate_key(key)?;
+        }
+        for prefix in unique_prefixes.iter().filter(|prefix| !prefix.is_empty()) {
+            validate_key_prefix(prefix)?;
+        }
+        if unique_keys.is_empty() && unique_prefixes.is_empty() {
+            return Ok(0);
+        }
+        if unique_prefixes.iter().any(|prefix| prefix.is_empty()) {
+            let count: i64 = self.connection.query_row(
+                "SELECT COUNT(*) FROM entries INDEXED BY entries_scope_summary WHERE scope = ?1",
+                params![scope.storage_key()],
+                |row| row.get(0),
+            )?;
+            return Ok(count as u64);
+        }
+        let mut canonical = Vec::new();
+        'prefixes: for prefix in unique_prefixes.iter().copied() {
+            for other in unique_prefixes.iter().copied() {
+                if other.len() < prefix.len() && prefix.starts_with(other) {
+                    continue 'prefixes;
+                }
+            }
+            canonical.push(prefix);
+        }
+        let _snapshot = ConsistentRead::begin(&self.connection)?;
+        let mut total = 0_u64;
+        let mut exact_statement = self.connection.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM entries INDEXED BY entries_scope_summary WHERE scope = ?1 AND key = ?2)",
+        )?;
+        for key in unique_keys {
+            if canonical.iter().any(|prefix| key.starts_with(prefix)) {
+                continue;
+            }
+            if exact_statement.query_row(params![scope.storage_key(), key], |row| {
+                row.get::<_, bool>(0)
+            })? {
+                total += 1;
+            }
+        }
+        drop(exact_statement);
+        for prefix in canonical {
+            let upper = prefix_successor(prefix);
+            let mut sql = String::from(
+                "SELECT COUNT(*) FROM entries INDEXED BY entries_scope_summary
+                 WHERE scope = ?1 AND key >= ?2",
+            );
+            let mut bindings = vec![
+                rusqlite::types::Value::from(scope.storage_key()),
+                rusqlite::types::Value::from(prefix.to_owned()),
+            ];
+            if let Some(upper) = upper {
+                sql.push_str(&format!(" AND key < ?{}", bindings.len() + 1));
+                bindings.push(upper.into());
+            }
+            let mut statement = self.connection.prepare_cached(&sql)?;
+            let count: i64 = statement.query_row(params_from_iter(bindings), |row| row.get(0))?;
+            total += count as u64;
+        }
+        Ok(total)
+    }
+
+
     pub fn fold_entry_keys<T>(
         &self,
         scope: ContextScope,

@@ -80,8 +80,28 @@ pub(super) fn get(store: &mut ContextStore, key: String, scope: ContextScopeArgs
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn list(store: &mut ContextStore, scope: ContextScopeArgs, json: bool, values: bool, key: Vec<String>, prefix: Vec<String>, after: Option<String>, limit: Option<usize>) -> Result<()> {
+pub(super) fn list(store: &mut ContextStore, scope: ContextScopeArgs, json: bool, values: bool, key: Vec<String>, prefix: Vec<String>, after: Option<String>, limit: Option<usize>, count: bool) -> Result<()> {
             let scope = scope.resolve()?;
+            if count {
+                if values || after.is_some() || limit.is_some() {
+                    bail!("--count cannot be combined with --values, --after, or --limit");
+                }
+                let all = [String::new()];
+                let prefixes = if key.is_empty() && prefix.is_empty() {
+                    &all[..]
+                } else {
+                    &prefix[..]
+                };
+                let count = store
+                    .count_entry_keys_and_prefixes(scope, &key, prefixes)
+                    .map_err(|error| eyre!("{error}"))?;
+                if json {
+                    print_json_line(&serde_json::json!({ "count": count }))?;
+                } else {
+                    println!("{count}");
+                }
+                return Ok(());
+            }
             let paged = !key.is_empty() || !prefix.is_empty() || after.is_some() || limit.is_some();
             if paged {
                 if values {

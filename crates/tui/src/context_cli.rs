@@ -155,6 +155,8 @@ pub enum ContextCommand {
         after: Option<String>,
         #[arg(long, help = "Maximum entries to print")]
         limit: Option<usize>,
+        #[arg(long, help = "Print only the number of matching entries")]
+        count: bool,
     },
     #[command(about = "Publish a structured worker handoff")]
     Handoff {
@@ -349,7 +351,8 @@ pub fn run(data_dir: PathBuf, command: ContextCommand) -> Result<()> {
             prefix,
             after,
             limit,
-        } => commands::list(&mut store, scope, json, values, key, prefix, after, limit),
+            count,
+        } => commands::list(&mut store, scope, json, values, key, prefix, after, limit, count),
         ContextCommand::Handoff {
             scope,
             summary,

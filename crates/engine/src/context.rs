@@ -444,6 +444,62 @@ mod tests {
     }
 
     #[test]
+    fn entry_key_counts_combine_exact_keys_and_prefixes_without_duplicates() {
+        let (_dir, mut store) = store();
+        for key in [
+            "alpha-one",
+            "alpha-two",
+            "beta",
+            "manual",
+            "manual-extra",
+            " plan",
+        ] {
+            store.set_entry(scope(), key, "value", None).unwrap();
+        }
+        let keys = vec!["manual".to_owned(), "missing".to_owned()];
+        let prefixes = vec!["alpha".to_owned()];
+        assert_eq!(
+            store
+                .count_entry_keys_and_prefixes(scope(), &keys, &prefixes)
+                .unwrap(),
+            3
+        );
+        assert_eq!(
+            store
+                .count_entry_keys_and_prefixes(
+                    scope(),
+                    &["manual".to_owned()],
+                    &["man".to_owned()],
+                )
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            store
+                .count_entry_keys_and_prefixes(scope(), &[], &[" ".to_owned()])
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            store
+                .count_entry_keys_and_prefixes(scope(), &[], &[String::new()])
+                .unwrap(),
+            6
+        );
+        assert_eq!(
+            store
+                .count_entry_keys_and_prefixes(scope(), &[], &[])
+                .unwrap(),
+            0
+        );
+        assert!(
+            store
+                .count_entry_keys_and_prefixes(scope(), &["bad\nkey".to_owned()], &[])
+                .is_err()
+        );
+    }
+
+    #[test]
     fn entry_summary_pages_merge_exact_keys_and_prefixes_without_duplicates() {
         let (_dir, mut store) = store();
         for key in [
