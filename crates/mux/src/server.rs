@@ -940,7 +940,7 @@ impl ServerState {
         let inner = self.inner.read().unwrap();
         ServerStatus {
             version: env!("CARGO_PKG_VERSION").into(),
-            capabilities: vec!["pane_scrollback".into()],
+            capabilities: vec!["pane_scrollback".into(), "conditional_session_lists".into()],
             pid: std::process::id(),
             endpoint: self.endpoint.clone(),
             sessions: inner.sessions.len(),

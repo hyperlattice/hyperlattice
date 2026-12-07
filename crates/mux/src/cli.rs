@@ -717,6 +717,17 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand, connection: ConnectionA
             short,
         } => {
             if let Some(since_revision) = since_revision {
+                let Response::ServerStatus(status) = client.request(Request::ServerStatus).await?
+                else {
+                    bail!("unexpected mux response");
+                };
+                if !status
+                    .capabilities
+                    .iter()
+                    .any(|capability| capability == "conditional_session_lists")
+                {
+                    bail!("mux server does not support revisioned session lists");
+                }
                 let Response::SessionList(result) = client
                     .request(Request::ListSessionsConditional { since_revision })
                     .await?

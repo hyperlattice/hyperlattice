@@ -98,6 +98,17 @@ async fn conditional_session_lists_skip_unchanged_payloads() {
     };
     let session = created.session_id.to_string();
 
+    let Response::ServerStatus(status) = client.request(Request::ServerStatus).await.unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert!(
+        status
+            .capabilities
+            .iter()
+            .any(|capability| capability == "conditional_session_lists")
+    );
+
     let Response::SessionList(first) = client
         .request(Request::ListSessionsConditional { since_revision: 0 })
         .await
