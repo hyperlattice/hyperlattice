@@ -99,8 +99,33 @@ impl DevinAcpClient {
         on_event: F,
     ) -> Result<AcpPromptOutcome, CloudError>
     where
-        F: FnMut(AcpStreamEvent),
+        F: FnMut(AcpStreamEvent) + Send + 'static,
     {
+        let mut on_event = on_event;
+        let mut outcomes = self
+            .stream_prompt_batch(vec![prompt.to_owned()], move |event| {
+                on_event(event.event);
+            })
+            .await?;
+        Ok(outcomes.remove(0))
+    }
+
+    /// Starts several cloud sessions over one websocket and streams all of
+    /// their updates concurrently. Multiplexing the fleet on one connection
+    /// avoids one websocket or repeated REST polling loop per worker. Events
+    /// are processed while additional sessions are still being started, so a
+    /// fast worker cannot back up the bounded protocol queue behind slow setup.
+    pub async fn stream_prompt_batch<F>(
+        &self,
+        prompts: Vec<String>,
+        on_event: F,
+    ) -> Result<Vec<AcpPromptOutcome>, CloudError>
+    where
+        F: FnMut(AcpSessionEvent) + Send + 'static,
+    {
+        if prompts.is_empty() {
+            return Ok(Vec::new());
+        }
         let mut request = self
             .url
             .as_str()
@@ -128,12 +153,52 @@ impl DevinAcpClient {
                 _ => None,
             }
         });
-        let (update_tx, mut update_rx) = channel(128);
-        let org_id = self.org_id.clone();
-        let prompt = prompt.to_owned();
+        let (update_tx, mut update_rx) = channel::<schema::UpdateSessionNotification>(128);
+        let (completion_tx, mut completion_rx) = channel(prompts.len());
         let mut on_event = on_event;
+        let processor = tokio::spawn(async move {
+            let mut active = std::collections::HashSet::new();
+            let mut counts = std::collections::HashMap::new();
+            while let Some(notification) = update_rx.recv().await {
+                let session_id = notification.session_id.to_string();
+                let Some(event) = AcpStreamEvent::from_update(notification.update) else {
+                    continue;
+                };
+                let mut completion = None;
+                match &event {
+                    AcpStreamEvent::State(AcpStreamState::Idle { stop_reason }) => {
+                        if active.remove(&session_id) {
+                            completion = Some(stop_reason.clone());
+                        }
+                    }
+                    AcpStreamEvent::State(_) => {
+                        active.insert(session_id.clone());
+                    }
+                    AcpStreamEvent::UserText(_) => {}
+                    AcpStreamEvent::AgentText(_) | AcpStreamEvent::AgentThought(_) => {
+                        active.insert(session_id.clone());
+                    }
+                }
+                let count = counts.entry(session_id.clone()).or_insert(0usize);
+                *count = count.saturating_add(1);
+                let count = *count;
+                on_event(AcpSessionEvent {
+                    session_id: session_id.clone(),
+                    event,
+                });
+                if let Some(stop_reason) = completion
+                    && completion_tx
+                        .send((session_id, stop_reason, count))
+                        .await
+                        .is_err()
+                {
+                    break;
+                }
+            }
+        });
 
-        let (session_id, events, stop_reason) = Client
+        let org_id = self.org_id.clone();
+        let (session_ids, mut completions) = Client
             .v2()
             .on_receive_notification(
                 async move |notification: schema::UpdateSessionNotification,
@@ -153,67 +218,56 @@ impl DevinAcpClient {
                 .block_task()
                 .await?;
 
-                let mut new_session = schema::NewSessionRequest::new("/");
-                if let Some(org_id) = org_id {
-                    let mut meta = serde_json::Map::new();
-                    meta.insert("cognition.ai/orgId".to_owned(), org_id.into());
-                    new_session = new_session.meta(meta);
+                let mut session_ids = Vec::new();
+                for prompt in prompts {
+                    let mut new_session = schema::NewSessionRequest::new("/");
+                    if let Some(org_id) = &org_id {
+                        let mut meta = serde_json::Map::new();
+                        meta.insert("cognition.ai/orgId".to_owned(), org_id.clone().into());
+                        new_session = new_session.meta(meta);
+                    }
+                    let opened = cx
+                        .build_session_from(new_session)
+                        .start_session()
+                        .block_task()
+                        .await?;
+                    let session = opened.session;
+                    let session_id = session.session_id().to_string();
+                    session.send_prompt(prompt).block_task().await?;
+                    session_ids.push(session_id);
                 }
-                let opened = cx
-                    .build_session_from(new_session)
-                    .start_session()
-                    .block_task()
-                    .await?;
-                let session = opened.session;
-                let session_id = session.session_id().to_string();
-                session.send_prompt(prompt).block_task().await?;
 
-                let mut events = 0usize;
-                let mut stop_reason = None;
-                let mut observed_active = false;
-                while let Some(notification) = update_rx.recv().await {
-                    if notification.session_id.to_string() != session_id {
-                        continue;
-                    }
-                    if let Some(event) = AcpStreamEvent::from_update(notification.update) {
-                        let mut terminal = false;
-                        if let AcpStreamEvent::State(state) = &event {
-                            match state {
-                                AcpStreamState::Idle {
-                                    stop_reason: reason,
-                                } if observed_active => {
-                                    stop_reason = Some(reason.clone());
-                                    terminal = true;
-                                }
-                                AcpStreamState::Idle { .. } => {}
-                                _ => observed_active = true,
-                            }
-                        } else if !matches!(event, AcpStreamEvent::UserText(_)) {
-                            observed_active = true;
-                        }
-                        events = events.saturating_add(1);
-                        on_event(event);
-                        if terminal {
-                            break;
-                        }
+                let mut remaining: std::collections::HashSet<_> =
+                    session_ids.iter().cloned().collect();
+                let mut completions = std::collections::HashMap::new();
+                while !remaining.is_empty() {
+                    let Some((session_id, stop_reason, events)) = completion_rx.recv().await else {
+                        break;
+                    };
+                    if remaining.remove(&session_id) {
+                        completions.insert(session_id, (stop_reason, events));
                     }
                 }
-                Ok((Some(session_id), events, stop_reason))
+                Ok((session_ids, completions))
             })
             .await
             .map_err(|_| CloudError::Transport("Devin ACP streaming session failed"))?;
+        processor.abort();
 
-        let session_id = session_id.ok_or(CloudError::InvalidResponse(
-            "Devin ACP session did not return a session id",
-        ))?;
-        let stop_reason = stop_reason.ok_or(CloudError::InvalidResponse(
-            "Devin ACP stream ended before the turn completed",
-        ))?;
-        Ok(AcpPromptOutcome {
-            session_id,
-            events,
-            stop_reason,
-        })
+        let mut outcomes = Vec::new();
+        for session_id in session_ids {
+            let Some((stop_reason, events)) = completions.remove(&session_id) else {
+                return Err(CloudError::InvalidResponse(
+                    "Devin ACP stream ended before every turn completed",
+                ));
+            };
+            outcomes.push(AcpPromptOutcome {
+                session_id,
+                events,
+                stop_reason,
+            });
+        }
+        Ok(outcomes)
     }
 }
 
@@ -222,6 +276,12 @@ pub struct AcpPromptOutcome {
     pub session_id: String,
     pub events: usize,
     pub stop_reason: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AcpSessionEvent {
+    pub session_id: String,
+    pub event: AcpStreamEvent,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

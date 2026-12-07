@@ -14,12 +14,12 @@ fn response(id: &Value, result: Value) -> String {
     .to_string()
 }
 
-fn notification(update: Value) -> String {
+fn notification(session_id: &str, update: Value) -> String {
     json!({
         "jsonrpc": "2.0",
         "method": "session/update",
         "params": {
-            "sessionId": "devin-one",
+            "sessionId": session_id,
             "update": update,
         },
     })
@@ -93,7 +93,7 @@ async fn acp_streaming_prompt_receives_text_and_turn_completion() {
                         }),
                     ] {
                         websocket
-                            .send(Message::Text(notification(update).into()))
+                            .send(Message::Text(notification("devin-one", update).into()))
                             .await
                             .unwrap();
                     }
@@ -131,6 +131,118 @@ async fn acp_streaming_prompt_receives_text_and_turn_completion() {
             stop_reason: "end_turn".to_owned()
         })
     );
+    drop(events);
+    server.abort();
+}
+
+#[tokio::test]
+async fn acp_batch_multiplexes_independent_prompts_on_one_connection() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut websocket = tokio_tungstenite::accept_async(socket).await.unwrap();
+        let mut next_session = 1;
+        while let Some(frame) = websocket.next().await {
+            let Ok(Message::Text(text)) = frame else {
+                continue;
+            };
+            let request: Value = serde_json::from_str(&text).unwrap();
+            let method = request["method"].as_str().unwrap();
+            let id = request["id"].clone();
+            match method {
+                "initialize" => {
+                    websocket
+                        .send(Message::Text(
+                            response(
+                                &id,
+                                json!({
+                                    "protocolVersion": 2,
+                                    "info": {"name":"mock-devin","version":"1"},
+                                    "capabilities": {}
+                                }),
+                            )
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                }
+                "session/new" => {
+                    let session_id = format!("devin-{next_session}");
+                    next_session += 1;
+                    websocket
+                        .send(Message::Text(
+                            response(&id, json!({"sessionId":session_id})).into(),
+                        ))
+                        .await
+                        .unwrap();
+                }
+                "session/prompt" => {
+                    let session_id = request["params"]["sessionId"].as_str().unwrap().to_owned();
+                    websocket
+                        .send(Message::Text(
+                            response(&id, json!({"messageId":format!("user-{session_id}")})).into(),
+                        ))
+                        .await
+                        .unwrap();
+                    for update in [
+                        json!({"sessionUpdate":"state_update","state":"running"}),
+                        json!({
+                            "sessionUpdate":"agent_message_chunk",
+                            "messageId":format!("agent-{session_id}"),
+                            "content":{"type":"text","text":format!("done {session_id}")}
+                        }),
+                        json!({
+                            "sessionUpdate":"state_update",
+                            "state":"idle",
+                            "stopReason":"end_turn"
+                        }),
+                    ] {
+                        websocket
+                            .send(Message::Text(notification(&session_id, update).into()))
+                            .await
+                            .unwrap();
+                    }
+                }
+                other => panic!("unexpected ACP method {other}"),
+            }
+        }
+    });
+
+    let client = DevinAcpClient::with_url(
+        format!("ws://127.0.0.1:{port}/acp/live"),
+        "test-token",
+        Some("org-test"),
+    )
+    .unwrap();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let captured = Arc::clone(&events);
+    let outcomes = client
+        .stream_prompt_batch(
+            vec!["first".to_owned(), "second".to_owned()],
+            move |event| captured.lock().unwrap().push(event),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(outcomes.len(), 2);
+    assert_eq!(outcomes[0].session_id, "devin-1");
+    assert_eq!(outcomes[1].session_id, "devin-2");
+    assert!(
+        outcomes
+            .iter()
+            .all(|outcome| outcome.stop_reason == "end_turn")
+    );
+    let events = events.lock().unwrap();
+    assert_eq!(events.len(), 6);
+    assert!(events.iter().any(|event| {
+        event.session_id == "devin-1"
+            && event.event == AcpStreamEvent::AgentText("done devin-1".to_owned())
+    }));
+    assert!(events.iter().any(|event| {
+        event.session_id == "devin-2"
+            && event.event == AcpStreamEvent::AgentText("done devin-2".to_owned())
+    }));
     drop(events);
     server.abort();
 }
