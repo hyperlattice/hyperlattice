@@ -386,7 +386,7 @@ impl DevinCloudBackend {
                     let snapshot = WorkerStatusSnapshot::from(&session);
                     if let Some(session_id) = directory.observe_scan(session) {
                         caches
-                            .ensure_shared(session_id.clone())
+                            .ensure_shared(&session_id)
                             .begin_session_sync(snapshot);
                         if !changed.contains_key(&session_id) {
                             changed_order.push(session_id.clone());

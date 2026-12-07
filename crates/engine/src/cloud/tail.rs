@@ -516,17 +516,17 @@ impl CloudWorkerCacheSet {
         if let Some(index) = self.position(session_id) {
             return &mut self.workers[index].1;
         }
-        self.ensure_shared(session_id.into())
+        self.ensure_shared(&session_id.into())
     }
 
-    pub(crate) fn ensure_shared(&mut self, key: Arc<str>) -> &mut CloudWorkerCache {
-        if let Some(index) = self.position(&key) {
+    pub(crate) fn ensure_shared(&mut self, key: &Arc<str>) -> &mut CloudWorkerCache {
+        if let Some(index) = self.position(key) {
             return &mut self.workers[index].1;
         }
         let index = self.workers.len();
         self.workers
             .push((key.clone(), CloudWorkerCache::default()));
-        self.indices.insert(key, index);
+        self.indices.insert(key.clone(), index);
         &mut self.workers[index].1
     }
 

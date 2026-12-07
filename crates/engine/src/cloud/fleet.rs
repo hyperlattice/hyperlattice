@@ -120,13 +120,19 @@ fn record_streamed_usage(event: &AcpSessionEvent, usage: &mut HashMap<Arc<str>, 
     snapshot.context_size = update.size;
     snapshot.updated_at = unix_timestamp_now();
     match &update.cost {
-        super::acp::AcpStreamUsageCost::Unchanged => {}
-        super::acp::AcpStreamUsageCost::Cleared => snapshot.cost = None,
-        super::acp::AcpStreamUsageCost::Amount { amount, currency } => {
-            snapshot.cost = Some(CloudUsageCost {
-                amount: *amount,
-                currency: currency.clone(),
-            });
+        crate::cloud::acp::AcpStreamUsageCost::Unchanged => {}
+        crate::cloud::acp::AcpStreamUsageCost::Cleared => snapshot.cost = None,
+        crate::cloud::acp::AcpStreamUsageCost::Amount { amount, currency } => {
+            if let Some(existing) = &mut snapshot.cost
+                && existing.currency == *currency
+            {
+                existing.amount = *amount;
+            } else {
+                snapshot.cost = Some(CloudUsageCost {
+                    amount: *amount,
+                    currency: currency.clone(),
+                });
+            }
         }
     }
 }
@@ -134,7 +140,7 @@ fn record_streamed_usage(event: &AcpSessionEvent, usage: &mut HashMap<Arc<str>, 
 fn append_streamed_message(
     caches: &mut CloudWorkerCacheSet,
     key_scratch: &mut String,
-    session_id: &str,
+    session_id: &Arc<str>,
     kind: StreamMessageKind,
     message_id: &str,
     text: &str,
@@ -144,26 +150,30 @@ fn append_streamed_message(
         return;
     }
     let event_id = write_streamed_event_id(key_scratch, session_id, kind, message_id);
-    caches
-        .ensure(session_id)
-        .tail_mut()
-        .append_live(event_id, source, text, unix_timestamp_now());
+    caches.ensure_shared(session_id).tail_mut().append_live(
+        event_id,
+        source,
+        text,
+        unix_timestamp_now(),
+    );
 }
 
 fn replace_streamed_message(
     caches: &mut CloudWorkerCacheSet,
     key_scratch: &mut String,
-    session_id: &str,
+    session_id: &Arc<str>,
     kind: StreamMessageKind,
     message_id: &str,
     text: &str,
     source: MessageSource,
 ) {
     let event_id = write_streamed_event_id(key_scratch, session_id, kind, message_id);
-    caches
-        .ensure(session_id)
-        .tail_mut()
-        .replace_live(event_id, source, text, unix_timestamp_now());
+    caches.ensure_shared(session_id).tail_mut().replace_live(
+        event_id,
+        source,
+        text,
+        unix_timestamp_now(),
+    );
 }
 
 fn write_streamed_event_id<'a>(
@@ -636,7 +646,7 @@ mod tests {
             append_streamed_message(
                 &mut caches,
                 &mut scratch,
-                "devin-one",
+                &"devin-one".into(),
                 StreamMessageKind::AgentMessage,
                 &format!("message-{index}"),
                 "partial",
@@ -646,7 +656,7 @@ mod tests {
         append_streamed_message(
             &mut caches,
             &mut scratch,
-            "devin-one",
+            &"devin-one".into(),
             StreamMessageKind::AgentMessage,
             "message-0",
             "suffix",
@@ -655,7 +665,7 @@ mod tests {
         replace_streamed_message(
             &mut caches,
             &mut scratch,
-            "devin-one",
+            &"devin-one".into(),
             StreamMessageKind::AgentMessage,
             "message-0",
             "complete",
@@ -682,7 +692,7 @@ mod tests {
             append_streamed_message(
                 &mut caches,
                 &mut scratch,
-                "devin-one",
+                &"devin-one".into(),
                 StreamMessageKind::AgentMessage,
                 "message",
                 text,
@@ -701,7 +711,7 @@ mod tests {
         append_streamed_message(
             &mut caches,
             &mut scratch,
-            "devin-one",
+            &"devin-one".into(),
             StreamMessageKind::AgentMessage,
             "message",
             "draft",
@@ -710,7 +720,7 @@ mod tests {
         replace_streamed_message(
             &mut caches,
             &mut scratch,
-            "devin-one",
+            &"devin-one".into(),
             StreamMessageKind::AgentMessage,
             "message",
             "final",
@@ -732,7 +742,7 @@ mod tests {
         append_streamed_message(
             &mut caches,
             &mut scratch,
-            "devin-one",
+            &"devin-one".into(),
             StreamMessageKind::UserMessage,
             "same",
             "user",
@@ -741,7 +751,7 @@ mod tests {
         append_streamed_message(
             &mut caches,
             &mut scratch,
-            "devin-one",
+            &"devin-one".into(),
             StreamMessageKind::AgentMessage,
             "same",
             "agent",
@@ -763,7 +773,7 @@ mod tests {
         append_streamed_message(
             &mut caches,
             &mut scratch,
-            "devin-one",
+            &"devin-one".into(),
             StreamMessageKind::AgentMessage,
             "message",
             "stale output",
@@ -772,7 +782,7 @@ mod tests {
         replace_streamed_message(
             &mut caches,
             &mut scratch,
-            "devin-one",
+            &"devin-one".into(),
             StreamMessageKind::AgentMessage,
             "message",
             "",
@@ -789,7 +799,7 @@ mod tests {
         replace_streamed_message(
             &mut caches,
             &mut scratch,
-            "devin-one",
+            &"devin-one".into(),
             StreamMessageKind::AgentMessage,
             "absent",
             "",
@@ -799,7 +809,7 @@ mod tests {
         append_streamed_message(
             &mut caches,
             &mut scratch,
-            "devin-one",
+            &"devin-one".into(),
             StreamMessageKind::AgentMessage,
             "absent",
             "new output",
@@ -814,6 +824,48 @@ mod tests {
                 .map(|message| message.text.as_str()),
             Some("new output")
         );
+    }
+
+    #[test]
+    fn repeated_usage_updates_reuse_currency_allocation() {
+        let session_id: Arc<str> = "devin-one".into();
+        let mut usage = HashMap::new();
+        for amount in [1.0, 2.0] {
+            record_streamed_usage(
+                &AcpSessionEvent {
+                    session_id: session_id.clone(),
+                    event: AcpStreamEvent::Usage(crate::cloud::acp::AcpStreamUsage {
+                        used: 10,
+                        size: 100,
+                        cost: crate::cloud::acp::AcpStreamUsageCost::Amount {
+                            amount,
+                            currency: "USD".into(),
+                        },
+                    }),
+                },
+                &mut usage,
+            );
+        }
+        let cost = usage[&*session_id].cost.as_ref().unwrap();
+        assert_eq!(cost.amount, 2.0);
+        let first_ptr = cost.currency.as_ptr();
+        record_streamed_usage(
+            &AcpSessionEvent {
+                session_id: session_id.clone(),
+                event: AcpStreamEvent::Usage(crate::cloud::acp::AcpStreamUsage {
+                    used: 11,
+                    size: 100,
+                    cost: crate::cloud::acp::AcpStreamUsageCost::Amount {
+                        amount: 3.0,
+                        currency: "USD".into(),
+                    },
+                }),
+            },
+            &mut usage,
+        );
+        let cost = usage[&*session_id].cost.as_ref().unwrap();
+        assert_eq!(cost.amount, 3.0);
+        assert_eq!(cost.currency.as_ptr(), first_ptr);
     }
 
     #[test]
@@ -835,7 +887,7 @@ mod tests {
             append_streamed_message(
                 &mut projection.caches,
                 &mut scratch,
-                "devin-one",
+                &"devin-one".into(),
                 StreamMessageKind::AgentMessage,
                 "message",
                 "partial output",
