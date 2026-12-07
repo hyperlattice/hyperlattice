@@ -82,6 +82,13 @@ pub struct OwnershipPatch {
     pub globs: Option<Vec<String>>,
 }
 
+struct PreambleBrief {
+    name: String,
+    goal: String,
+    constraints: String,
+    verification_commands: Vec<String>,
+}
+
 pub struct ContextStore {
     connection: Connection,
     path: PathBuf,
@@ -108,6 +115,9 @@ impl ContextStore {
                 goal TEXT NOT NULL DEFAULT '',
                 constraints TEXT NOT NULL DEFAULT '',
                 verification_commands TEXT NOT NULL DEFAULT '[]',
+                goal_preview TEXT NOT NULL DEFAULT '',
+                constraints_preview TEXT NOT NULL DEFAULT '',
+                verification_preview TEXT NOT NULL DEFAULT '[]',
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
@@ -172,9 +182,12 @@ impl ContextStore {
             "UPDATE handoffs SET summary_preview = substr(summary, 1, 160) WHERE summary_preview = ''",
         )?;
         ensure_ownership_preview_migration(&mut connection)?;
+        ensure_brief_preview_migration(&mut connection)?;
         connection.execute_batch(
             "CREATE INDEX IF NOT EXISTS context_events_run_sequence
                 ON context_events(run_id, id);
+            CREATE INDEX IF NOT EXISTS runs_brief_preview
+                ON runs(run_id, goal_preview, constraints_preview, verification_preview);
             CREATE INDEX IF NOT EXISTS context_entries_run_preamble
                 ON context_entries(run_id, updated_at DESC, key, value_preview, author_worker, version);
             CREATE INDEX IF NOT EXISTS context_entries_run_summary
@@ -209,13 +222,15 @@ impl ContextStore {
         transaction.execute(
             "INSERT INTO runs (
                 run_id, project_id, name, goal, constraints, verification_commands,
+                goal_preview, constraints_preview, verification_preview,
                 created_at, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, '', '[]', ?5, ?5)",
+             ) VALUES (?1, ?2, ?3, ?4, '', '[]', ?5, '', '[]', ?6, ?6)",
             params![
                 run.to_string(),
                 project.map(|project| project.to_string()),
                 name.unwrap_or_default(),
                 goal.unwrap_or_default(),
+                goal.map(|goal| first_line(goal, 240)).unwrap_or_default(),
                 now.to_rfc3339(),
             ],
         )?;
@@ -282,13 +297,23 @@ impl ContextStore {
         self.ensure_run(run)?;
         let transaction = self.connection.transaction()?;
         transaction.execute(
-            "UPDATE runs SET goal = ?2, constraints = ?3, verification_commands = ?4, updated_at = ?5
+            "UPDATE runs SET
+                goal = ?2,
+                constraints = ?3,
+                verification_commands = ?4,
+                goal_preview = ?5,
+                constraints_preview = ?6,
+                verification_preview = ?7,
+                updated_at = ?8
              WHERE run_id = ?1",
             params![
                 run.to_string(),
                 brief.goal,
                 brief.constraints,
                 serde_json::to_string(&brief.verification_commands)?,
+                first_line(&brief.goal, 240),
+                first_line(&brief.constraints, 240),
+                serde_json::to_string(&commands_preview(&brief.verification_commands))?,
                 brief.updated_at.to_rfc3339(),
             ],
         )?;
@@ -309,8 +334,11 @@ impl ContextStore {
         verification_commands: Option<&[String]>,
     ) -> Result<(RunBrief, ContextUpdate)> {
         self.ensure_run(run)?;
-        let verification_commands = verification_commands
+        let verification_commands_json = verification_commands
             .map(serde_json::to_string)
+            .transpose()?;
+        let verification_preview = verification_commands
+            .map(|commands| serde_json::to_string(&commands_preview(commands)))
             .transpose()?;
         let updated_at = Utc::now();
         let transaction = self.connection.transaction()?;
@@ -319,14 +347,20 @@ impl ContextStore {
                 goal = COALESCE(?2, goal),
                 constraints = COALESCE(?3, constraints),
                 verification_commands = COALESCE(?4, verification_commands),
+                goal_preview = COALESCE(?6, goal_preview),
+                constraints_preview = COALESCE(?7, constraints_preview),
+                verification_preview = COALESCE(?8, verification_preview),
                 updated_at = ?5
              WHERE run_id = ?1",
             params![
                 run.to_string(),
                 goal,
                 constraints,
-                verification_commands,
+                verification_commands_json,
                 updated_at.to_rfc3339(),
+                goal.map(|goal| first_line(goal, 240)),
+                constraints.map(|constraints| first_line(constraints, 240)),
+                verification_preview,
             ],
         )?;
         let update = write_event(&transaction, run, ContextUpdateKind::Brief, None, None)?;
@@ -747,6 +781,33 @@ impl ContextStore {
         .collect()
     }
 
+    fn run_preamble_brief(&self, run: OrchestrationRunId) -> Result<Option<PreambleBrief>> {
+        let mut statement = self.connection.prepare_cached(
+            "SELECT name, goal_preview, constraints_preview, verification_preview
+             FROM runs INDEXED BY runs_brief_preview WHERE run_id = ?1",
+        )?;
+        statement
+            .query_row(params![run.to_string()], |row| {
+                let verification_preview: String = row.get(3)?;
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    verification_preview,
+                ))
+            })
+            .optional()?
+            .map(|(name, goal, constraints, verification_preview)| {
+                Ok(PreambleBrief {
+                    name,
+                    goal,
+                    constraints,
+                    verification_commands: serde_json::from_str(&verification_preview)?,
+                })
+            })
+            .transpose()
+    }
+
     fn ownership_preview_for_worker(
         &self,
         run: OrchestrationRunId,
@@ -872,10 +933,12 @@ impl ContextStore {
         worker: Option<&str>,
         max_bytes: usize,
     ) -> Result<String> {
-        let info = self.run(run)?.ok_or(ContextError::RunNotFound(run))?;
+        let info = self
+            .run_preamble_brief(run)?
+            .ok_or(ContextError::RunNotFound(run))?;
         let mut preamble = String::with_capacity(max_bytes.min(8192));
         preamble.push_str("# Shared orchestration context\n");
-        preamble.push_str(&format!("Run: {}", info.id));
+        preamble.push_str(&format!("Run: {run}"));
         if !info.name.is_empty() {
             preamble.push_str(&format!(" ({})", first_line(&info.name, 80)));
         }
@@ -883,18 +946,18 @@ impl ContextStore {
         if let Some(worker) = worker {
             preamble.push_str(&format!("Worker: {}\n", first_line(worker, 80)));
         }
-        if !info.brief.goal.is_empty() {
-            preamble.push_str(&format!("Goal: {}\n", first_line(&info.brief.goal, 240)));
+        if !info.goal.is_empty() {
+            preamble.push_str(&format!("Goal: {}\n", first_line(&info.goal, 240)));
         }
-        if !info.brief.constraints.is_empty() {
+        if !info.constraints.is_empty() {
             preamble.push_str(&format!(
                 "Constraints: {}\n",
-                first_line(&info.brief.constraints, 240)
+                first_line(&info.constraints, 240)
             ));
         }
-        if !info.brief.verification_commands.is_empty() {
+        if !info.verification_commands.is_empty() {
             preamble.push_str("Verification:\n");
-            for command in info.brief.verification_commands.iter().take(8) {
+            for command in info.verification_commands.iter().take(8) {
                 preamble.push_str(&format!("- {}\n", first_line(command, 160)));
             }
         }
@@ -1020,6 +1083,72 @@ fn column_exists(connection: &Connection, table: &str, column: &str) -> rusqlite
         .any(|name| name.is_ok_and(|name| name == column)))
 }
 
+fn ensure_brief_preview_migration(connection: &mut Connection) -> Result<()> {
+    const MIGRATION: &str = "run_brief_previews_v1";
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let done = transaction
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM context_migrations WHERE name = ?1)",
+            params![MIGRATION],
+            |row| row.get::<_, i64>(0),
+        )
+        .map(|exists| exists != 0)?;
+    if !done {
+        for (column, alter) in [
+            (
+                "goal_preview",
+                "ALTER TABLE runs ADD COLUMN goal_preview TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "constraints_preview",
+                "ALTER TABLE runs ADD COLUMN constraints_preview TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "verification_preview",
+                "ALTER TABLE runs ADD COLUMN verification_preview TEXT NOT NULL DEFAULT '[]'",
+            ),
+        ] {
+            if !column_exists(&transaction, "runs", column)? {
+                transaction.execute_batch(alter)?;
+            }
+        }
+        let updates = {
+            let mut select = transaction
+                .prepare("SELECT run_id, goal, constraints, verification_commands FROM runs")?;
+            let mut rows = select.query([])?;
+            let mut updates = Vec::new();
+            while let Some(row) = rows.next()? {
+                let run: String = row.get(0)?;
+                let goal: String = row.get(1)?;
+                let constraints: String = row.get(2)?;
+                let verification: String = row.get(3)?;
+                let verification: Vec<String> = serde_json::from_str(&verification)?;
+                updates.push((
+                    run,
+                    first_line(&goal, 240),
+                    first_line(&constraints, 240),
+                    serde_json::to_string(&commands_preview(&verification))?,
+                ));
+            }
+            updates
+        };
+        let mut update = transaction.prepare(
+            "UPDATE runs SET goal_preview = ?2, constraints_preview = ?3, verification_preview = ?4
+             WHERE run_id = ?1",
+        )?;
+        for (run, goal, constraints, verification) in updates {
+            update.execute(params![run, goal, constraints, verification])?;
+        }
+        drop(update);
+        transaction.execute(
+            "INSERT INTO context_migrations (name, completed_at) VALUES (?1, ?2)",
+            params![MIGRATION, Utc::now().to_rfc3339()],
+        )?;
+    }
+    transaction.commit()?;
+    Ok(())
+}
+
 fn ensure_ownership_preview_migration(connection: &mut Connection) -> Result<()> {
     const MIGRATION: &str = "ownership_globs_preview_v1";
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1104,6 +1233,14 @@ fn backfill_ownership_previews(connection: &Connection) -> Result<()> {
         update.execute(params![run, worker, preview])?;
     }
     Ok(())
+}
+
+fn commands_preview(commands: &[String]) -> Vec<String> {
+    commands
+        .iter()
+        .take(8)
+        .map(|command| first_line(command, 160))
+        .collect()
 }
 
 fn globs_preview(globs: &[String]) -> Vec<String> {
@@ -1407,6 +1544,10 @@ mod tests {
         let path = dir.path().join("context.db");
         let run = OrchestrationRunId::random();
         let long_glob = format!("crates/{}**", "x".repeat(200));
+        let long_goal = format!("goal-{}", "g".repeat(500));
+        let commands: Vec<String> = (0..12)
+            .map(|index| format!("command-{index}-{}", "c".repeat(220)))
+            .collect();
         {
             let connection = Connection::open(&path).unwrap();
             connection
@@ -1434,8 +1575,14 @@ mod tests {
                 .unwrap();
             connection
                 .execute(
-                    "INSERT INTO runs (run_id, created_at, updated_at) VALUES (?1, ?2, ?2)",
-                    params![run.to_string(), Utc::now().to_rfc3339()],
+                    "INSERT INTO runs (run_id, goal, verification_commands, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?4)",
+                    params![
+                        run.to_string(),
+                        long_goal,
+                        serde_json::to_string(&commands).unwrap(),
+                        Utc::now().to_rfc3339()
+                    ],
                 )
                 .unwrap();
             connection
@@ -1456,6 +1603,9 @@ mod tests {
         assert!(preamble.contains(&"x".repeat(100)));
         assert!(preamble.contains('…'));
         assert!(!preamble.contains(&long_glob));
+        assert!(!preamble.contains(&long_goal));
+        assert!(preamble.matches("Verification:\n").count() <= 1);
+        assert_eq!(preamble.matches("command-").count(), 8);
         let ownership = store
             .ownership_for_worker(run, "worker-a")
             .unwrap()
