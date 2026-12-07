@@ -718,9 +718,13 @@ async fn fleet_driver_uses_configured_streaming_backend() {
         .await
         .unwrap();
     assert_eq!(outcomes[0].session_id, "devin-one");
-    let cache = driver.cache("devin-one").unwrap();
+    assert!(driver.cache("devin-one").is_none());
+    let cache = driver.stream_cache("devin-one").unwrap();
     let message = cache.tail().latest().unwrap();
-    assert_eq!(message.event_id, "acp:devin-one:agent-message");
+    assert_eq!(
+        message.event_id,
+        "acp:devin-one:agent-message:agent-message"
+    );
     assert_eq!(message.source, MessageSource::Devin);
     assert_eq!(message.text, "hello world");
     server.abort();
