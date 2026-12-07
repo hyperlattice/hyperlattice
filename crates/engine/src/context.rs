@@ -130,6 +130,16 @@ pub struct ContextEntryMetadata {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HandoffStreamMetadata {
+    pub worker: WorkerId,
+    pub changed_files: Vec<PathBuf>,
+    pub branch: Option<SharedText>,
+    pub verification_status: VerificationStatus,
+    pub open_questions: Vec<SharedText>,
+    pub updated_at: chrono::DateTime<chrono::Utc>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OwnershipStreamRecord {
     pub worker: WorkerId,
     pub label: WorkerLabel,
@@ -1433,6 +1443,52 @@ pub(super) fn replace_entry_value_chunks(
     insert_entry_value_chunks(connection, scope, key, entry_version, value)
 }
 
+pub(super) fn insert_handoff_summary_chunks(
+    connection: &Connection,
+    scope: &str,
+    worker: &str,
+    summary_revision: u64,
+    summary: &str,
+) -> Result<()> {
+    if summary.len() <= ENTRY_VALUE_CHUNK_LEN {
+        return Ok(());
+    }
+    let mut statement = connection.prepare_cached(
+        "INSERT INTO handoff_summary_chunks(
+            scope, worker, chunk_index, summary_revision, value_chunk
+         ) VALUES (?1, ?2, ?3, ?4, ?5)",
+    )?;
+    let mut start = 0;
+    let mut chunk_index = 0_i64;
+    while start < summary.len() {
+        let end = entry_value_chunk_end(summary, start);
+        statement.execute(params![
+            scope,
+            worker,
+            chunk_index,
+            summary_revision as i64,
+            &summary[start..end],
+        ])?;
+        start = end;
+        chunk_index += 1;
+    }
+    Ok(())
+}
+
+pub(super) fn replace_handoff_summary_chunks(
+    connection: &Connection,
+    scope: &str,
+    worker: &str,
+    summary_revision: u64,
+    summary: &str,
+) -> Result<()> {
+    connection.execute(
+        "DELETE FROM handoff_summary_chunks WHERE scope = ?1 AND worker = ?2",
+        params![scope, worker],
+    )?;
+    insert_handoff_summary_chunks(connection, scope, worker, summary_revision, summary)
+}
+
 pub(super) fn insert_ownership_index_rows(
     connection: &Connection,
     scope: &str,
@@ -2149,6 +2205,58 @@ mod tests {
     }
 
     #[test]
+    fn handoff_chunks_are_backfilled_when_migrating() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = dir.path().join("context.sqlite3");
+        let worker = labeled_worker("worker-a").0.to_string();
+        let summary = format!("{}\r\n{}", "x".repeat(65_535), "é".repeat(40_000));
+        {
+            let connection = Connection::open(&database).unwrap();
+            connection
+                .execute_batch(
+                    "CREATE TABLE handoffs (
+                        scope TEXT NOT NULL,
+                        worker TEXT NOT NULL,
+                        worker_label TEXT NOT NULL,
+                        summary TEXT NOT NULL,
+                        summary_preview TEXT NOT NULL DEFAULT '',
+                        changed_files_json TEXT NOT NULL,
+                        branch TEXT,
+                        verification_status TEXT NOT NULL,
+                        open_questions_json TEXT NOT NULL,
+                        updated_at INTEGER NOT NULL,
+                        PRIMARY KEY (scope, worker)
+                    ) STRICT, WITHOUT ROWID;
+                    PRAGMA user_version = 14;",
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO handoffs(
+                        scope, worker, worker_label, summary, summary_preview, changed_files_json,
+                        branch, verification_status, open_questions_json, updated_at
+                     ) VALUES (?1, ?2, 'worker-a', ?3, '', '[]', NULL, 'ok', '[]', 0)",
+                    params![scope().storage_key(), worker, summary],
+                )
+                .unwrap();
+        }
+        let store = ContextStore::open_database(&database).unwrap();
+        let rebuilt = store
+            .fold_handoff_chunk_streams(
+                scope(),
+                10,
+                String::new(),
+                |rebuilt, _metadata| rebuilt,
+                |mut rebuilt, chunk| {
+                    rebuilt.push_str(chunk);
+                    rebuilt
+                },
+            )
+            .unwrap();
+        assert_eq!(rebuilt, summary);
+    }
+
+    #[test]
     fn entry_previews_are_bounded_and_backfilled() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("context.sqlite3");
@@ -2236,6 +2344,86 @@ mod tests {
         assert_eq!(updates.len(), 2);
         assert_eq!(updates[0].kind, ContextUpdateKind::Brief);
         assert_eq!(updates[1].kind, ContextUpdateKind::Handoff);
+    }
+
+    #[test]
+    fn handoff_chunk_streams_rebuild_large_summaries() {
+        let (_dir, mut store) = store();
+        let (worker, label) = labeled_worker("worker-a");
+        let summary = format!("{}\r\n{}", "x".repeat(65_535), "é".repeat(40_000));
+        let handoff = HandoffRecord {
+            worker,
+            summary: summary.clone().into(),
+            changed_files: vec![PathBuf::from("src/lib.rs")],
+            branch: Some("main".into()),
+            verification_status: VerificationStatus::Ok,
+            open_questions: vec!["done?".into()],
+            updated_at: Utc::now(),
+        };
+        store.record_handoff(scope(), &handoff, &label).unwrap();
+        let (metadata_calls, chunks, rebuilt) = store
+            .fold_handoff_chunk_streams(
+                scope(),
+                10,
+                (0usize, 0usize, String::new()),
+                |(metadata_calls, chunks, rebuilt), metadata| {
+                    assert_eq!(metadata.worker, worker);
+                    assert_eq!(metadata.changed_files, handoff.changed_files);
+                    assert_eq!(metadata.branch, handoff.branch);
+                    assert_eq!(metadata.open_questions, handoff.open_questions);
+                    (metadata_calls + 1, chunks, rebuilt)
+                },
+                |(metadata_calls, mut chunks, mut rebuilt), chunk| {
+                    chunks += 1;
+                    rebuilt.push_str(chunk);
+                    (metadata_calls, chunks, rebuilt)
+                },
+            )
+            .unwrap();
+        assert_eq!(metadata_calls, 1);
+        assert!(chunks > 1);
+        assert_eq!(rebuilt, summary);
+    }
+
+    #[test]
+    fn handoff_chunks_ignore_stale_revisions_after_legacy_writes() {
+        let (_dir, mut store) = store();
+        let (worker, label) = labeled_worker("worker-a");
+        let handoff = HandoffRecord {
+            worker,
+            summary: "x".repeat(70_000).into(),
+            changed_files: Vec::new(),
+            branch: None,
+            verification_status: VerificationStatus::Ok,
+            open_questions: Vec::new(),
+            updated_at: Utc::now(),
+        };
+        store.record_handoff(scope(), &handoff, &label).unwrap();
+        store
+            .connection
+            .execute(
+                "UPDATE handoffs SET summary = 'fresh legacy write', updated_at = updated_at + 1
+                 WHERE scope = ?1 AND worker = ?2",
+                params![scope().storage_key(), worker.to_string()],
+            )
+            .unwrap();
+        let (_, chunks, rebuilt) = store
+            .fold_handoff_chunk_streams(
+                scope(),
+                10,
+                (0usize, 0usize, String::new()),
+                |(metadata_calls, chunks, rebuilt), _metadata| {
+                    (metadata_calls + 1, chunks, rebuilt)
+                },
+                |(metadata_calls, mut chunks, mut rebuilt), chunk| {
+                    chunks += 1;
+                    rebuilt.push_str(chunk);
+                    (metadata_calls, chunks, rebuilt)
+                },
+            )
+            .unwrap();
+        assert_eq!(chunks, 1);
+        assert_eq!(rebuilt, "fresh legacy write");
     }
 
     #[test]

@@ -33,7 +33,7 @@ pub(super) fn table_has_column(connection: &Connection, table: &str, column: &st
 pub(super) fn migrate_context_schema(connection: &mut Connection) -> Result<()> {
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version: i64 = transaction.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    if version >= 14 {
+    if version >= 15 {
         transaction.commit()?;
         return Ok(());
     }
@@ -69,7 +69,8 @@ pub(super) fn migrate_context_schema(connection: &mut Connection) -> Result<()> 
     migrate_step_b119daf6(&transaction, version)?;
     migrate_step_d76a0e64(&transaction, version)?;
     migrate_step_4a6c8bbb(&transaction, version)?;
-    transaction.pragma_update(None, "user_version", 14)?;
+    migrate_step_3a68e023(&transaction, version)?;
+    transaction.pragma_update(None, "user_version", 15)?;
     transaction.commit()?;
     Ok(())
 }
@@ -510,6 +511,40 @@ fn migrate_step_4a6c8bbb(transaction: &Transaction<'_>, version: i64) -> Result<
             let value = row.get::<_, String>(3)?;
             if value.len() > ENTRY_VALUE_CHUNK_LEN {
                 insert_entry_value_chunks(transaction, &scope, &key, version, &value)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(unused_variables)]
+fn migrate_step_3a68e023(transaction: &Transaction<'_>, version: i64) -> Result<()> {
+    if version < 15 && table_exists(transaction, "handoffs")? {
+        if !table_has_column(transaction, "handoffs", "summary_revision")? {
+            transaction.execute_batch(
+                "ALTER TABLE handoffs ADD COLUMN summary_revision INTEGER NOT NULL DEFAULT 0;",
+            )?;
+        }
+        transaction.execute_batch(
+            "CREATE TRIGGER IF NOT EXISTS handoffs_summary_revision
+            AFTER UPDATE OF summary ON handoffs
+            BEGIN
+                UPDATE handoffs SET summary_revision = summary_revision + 1
+                WHERE scope = OLD.scope AND worker = OLD.worker;
+            END;",
+        )?;
+        transaction.execute("DELETE FROM handoff_summary_chunks", [])?;
+        let mut statement = transaction.prepare(
+            "SELECT scope, worker, summary_revision, summary FROM handoffs ORDER BY scope, worker",
+        )?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            let scope = row.get::<_, String>(0)?;
+            let worker = row.get::<_, String>(1)?;
+            let revision = row.get::<_, i64>(2)? as u64;
+            let summary = row.get::<_, String>(3)?;
+            if summary.len() > ENTRY_VALUE_CHUNK_LEN {
+                insert_handoff_summary_chunks(transaction, &scope, &worker, revision, &summary)?;
             }
         }
     }

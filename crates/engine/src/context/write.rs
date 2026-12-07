@@ -96,7 +96,16 @@ impl ContextStore {
                 verification_status TEXT NOT NULL,
                 open_questions_json TEXT NOT NULL,
                 updated_at INTEGER NOT NULL,
+                summary_revision INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (scope, worker)
+            ) STRICT, WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS handoff_summary_chunks (
+                scope TEXT NOT NULL,
+                worker TEXT NOT NULL,
+                chunk_index INTEGER NOT NULL,
+                summary_revision INTEGER NOT NULL,
+                value_chunk TEXT NOT NULL,
+                PRIMARY KEY (scope, worker, chunk_index)
             ) STRICT, WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS ownership (
                 scope TEXT NOT NULL,
@@ -147,6 +156,8 @@ impl ContextStore {
                 ON entries(scope, key, value_preview, author_worker, version, updated_at);
             CREATE INDEX IF NOT EXISTS handoffs_scope_preamble
                 ON handoffs(scope, updated_at DESC, worker, worker_label, verification_status, summary_preview);
+            CREATE INDEX IF NOT EXISTS handoffs_scope_stream
+                ON handoffs(scope, updated_at DESC, worker, changed_files_json, branch, verification_status, open_questions_json, summary_revision);
             CREATE INDEX IF NOT EXISTS ownership_scope_preamble
                 ON ownership(scope, worker, worker_label, owned_globs_preview);
             CREATE INDEX IF NOT EXISTS ownership_scope_record
@@ -496,6 +507,18 @@ impl ContextStore {
                 open_questions_json,
                 now
             ],
+        )?;
+        let summary_revision = transaction.query_row(
+            "SELECT summary_revision FROM handoffs WHERE scope = ?1 AND worker = ?2",
+            params![scope_key, worker],
+            |row| row.get::<_, i64>(0),
+        )? as u64;
+        replace_handoff_summary_chunks(
+            &transaction,
+            &scope_key,
+            &worker,
+            summary_revision,
+            handoff.summary.as_ref(),
         )?;
         insert_event(
             &transaction,

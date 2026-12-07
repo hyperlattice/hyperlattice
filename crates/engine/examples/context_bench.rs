@@ -90,6 +90,7 @@ fn main() {
         "stream-ownership-parts" => stream_ownership_parts(&root),
         "collect-ownership-scan" => collect_ownership_scan(&root),
         "stream-handoff-scan" => stream_handoff_scan(&root),
+        "chunked-handoff-scan" => chunked_handoff_scan(&root),
         "collect-handoff-scan" => collect_handoff_scan(&root),
         "preview-entry-list" => preview_entry_list(&root),
         "collect-entry-list" => collect_entry_list(&root),
@@ -99,7 +100,7 @@ fn main() {
         "naive-list" => naive_list(&root),
         _ => {
             eprintln!(
-                "usage: context_bench seed|seed-handoffs|seed-ownership|seed-brief|seed-edit-overlaps|seed-selective-overlaps|sqlite-write|sqlite-write-batch|sqlite-lookup|borrowed-entry-lookup|chunked-entry-lookup|naive-lookup|sqlite-preamble|naive-preamble|sqlite-handoff-preamble|full-handoff-preamble|preview-handoff-list|sqlite-brief-preamble|full-brief-preamble|merge-brief-full|merge-brief-compact|sqlite-ownership-preamble|collect-ownership-preamble|indexed-edit-overlaps|indexed-selective-edit-overlaps|batch-edit-overlaps|json-selective-edit-overlaps|collect-edit-overlaps|collect-large-edit-overlaps|stream-large-edit-overlaps|unrooted-absolute-edit-overlaps|rooted-absolute-edit-overlaps|indexed-ownership-overlaps|collect-ownership-overlaps|collect-large-ownership-overlaps|stream-large-ownership-overlaps|collect-claim-overlaps|stream-claim-overlaps|collect-handoff-overlaps|stream-handoff-overlaps|stream-ownership-scan|stream-ownership-parts|collect-ownership-scan|stream-handoff-scan|collect-handoff-scan|preview-entry-list|collect-entry-list|borrowed-entry-list|chunked-entry-list|sqlite-scan|naive-scan|sqlite-list|naive-list [dir]"
+                "usage: context_bench seed|seed-handoffs|seed-ownership|seed-brief|seed-edit-overlaps|seed-selective-overlaps|sqlite-write|sqlite-write-batch|sqlite-lookup|borrowed-entry-lookup|chunked-entry-lookup|naive-lookup|sqlite-preamble|naive-preamble|sqlite-handoff-preamble|full-handoff-preamble|preview-handoff-list|sqlite-brief-preamble|full-brief-preamble|merge-brief-full|merge-brief-compact|sqlite-ownership-preamble|collect-ownership-preamble|indexed-edit-overlaps|indexed-selective-edit-overlaps|batch-edit-overlaps|json-selective-edit-overlaps|collect-edit-overlaps|collect-large-edit-overlaps|stream-large-edit-overlaps|unrooted-absolute-edit-overlaps|rooted-absolute-edit-overlaps|indexed-ownership-overlaps|collect-ownership-overlaps|collect-large-ownership-overlaps|stream-large-ownership-overlaps|collect-claim-overlaps|stream-claim-overlaps|collect-handoff-overlaps|stream-handoff-overlaps|stream-ownership-scan|stream-ownership-parts|collect-ownership-scan|stream-handoff-scan|chunked-handoff-scan|collect-handoff-scan|preview-entry-list|collect-entry-list|borrowed-entry-list|chunked-entry-list|sqlite-scan|naive-scan|sqlite-list|naive-list [dir]"
             );
             std::process::exit(2);
         }
@@ -203,6 +204,36 @@ fn seed(root: &Path, entries: usize, value_len: usize) -> Result<String, String>
 fn seed_handoffs(root: &Path, handoffs: usize, summary_len: usize) -> Result<String, String> {
     let started = Instant::now();
     fs::create_dir_all(root.join("sqlite")).map_err(|error| error.to_string())?;
+    if summary_len > 65_536 {
+        let mut store =
+            ContextStore::open(&root.join("sqlite")).map_err(|error| error.to_string())?;
+        let summary = format!("worker handoff start {}", "x".repeat(summary_len));
+        for index in 0..handoffs {
+            let worker_index = index + 1;
+            let worker = WorkerId(
+                format!("00000000-0000-0000-0000-{worker_index:012x}")
+                    .parse()
+                    .map_err(|error: uuid::Error| error.to_string())?,
+            );
+            let label = WorkerLabel::new(format!("worker-{index:08}"));
+            let handoff = HandoffRecord {
+                worker,
+                summary: summary.clone().into(),
+                changed_files: Vec::new(),
+                branch: None,
+                verification_status: VerificationStatus::Ok,
+                open_questions: Vec::new(),
+                updated_at: chrono::Utc::now(),
+            };
+            store
+                .record_handoff(scope(), &handoff, &label)
+                .map_err(|error| error.to_string())?;
+        }
+        return Ok(format!(
+            "seeded handoffs={handoffs} summary_len={summary_len} elapsed_ms={:.3}",
+            started.elapsed().as_secs_f64() * 1000.0
+        ));
+    }
     let store = ContextStore::open(&root.join("sqlite")).map_err(|error| error.to_string())?;
     drop(store);
     let connection =
@@ -1068,6 +1099,25 @@ fn stream_handoff_scan(root: &Path) -> Result<String, String> {
     let elapsed = started.elapsed();
     Ok(format!(
         "stream_handoff_scan rows={rows} bytes={bytes} elapsed_ms={:.3}",
+        elapsed.as_secs_f64() * 1000.0
+    ))
+}
+
+fn chunked_handoff_scan(root: &Path) -> Result<String, String> {
+    let store = ContextStore::open(&root.join("sqlite")).map_err(|error| error.to_string())?;
+    let started = Instant::now();
+    let (rows, bytes) = store
+        .fold_handoff_chunk_streams(
+            scope(),
+            usize::MAX,
+            (0usize, 0usize),
+            |(rows, bytes), _metadata| (rows + 1, bytes),
+            |(rows, bytes), chunk| (rows, bytes + chunk.len()),
+        )
+        .map_err(|error| error.to_string())?;
+    let elapsed = started.elapsed();
+    Ok(format!(
+        "chunked_handoff_scan rows={rows} bytes={bytes} elapsed_ms={:.3}",
         elapsed.as_secs_f64() * 1000.0
     ))
 }

@@ -421,6 +421,116 @@ impl ContextStore {
     }
 
 
+    pub fn fold_handoff_chunk_streams<T>(
+        &self,
+        scope: ContextScope,
+        limit: usize,
+        init: T,
+        mut fold_handoff: impl FnMut(T, &HandoffStreamMetadata) -> T,
+        mut fold_chunk: impl FnMut(T, &str) -> T,
+    ) -> Result<T> {
+        let scope_key = scope.storage_key();
+        let has_chunks: bool = self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM handoff_summary_chunks WHERE scope = ?1 LIMIT 1)",
+            params![scope_key],
+            |row| row.get(0),
+        )?;
+        if !has_chunks {
+            return self.fold_handoffs(scope, limit, init, |acc, handoff| {
+                let HandoffRecord {
+                    worker,
+                    summary,
+                    changed_files,
+                    branch,
+                    verification_status,
+                    open_questions,
+                    updated_at,
+                } = handoff;
+                let metadata = HandoffStreamMetadata {
+                    worker,
+                    changed_files,
+                    branch,
+                    verification_status,
+                    open_questions,
+                    updated_at,
+                };
+                let acc = fold_handoff(acc, &metadata);
+                if summary.is_empty() {
+                    acc
+                } else {
+                    fold_chunk(acc, &summary)
+                }
+            });
+        }
+
+        let limit = limit.min(i64::MAX as usize) as i64;
+        let _read_snapshot = ReadSnapshot::begin(&self.connection)?;
+        let rows = {
+            let mut statement = self.connection.prepare_cached(
+                "SELECT worker, changed_files_json, branch, verification_status,
+                        open_questions_json, updated_at, summary_revision
+                 FROM handoffs INDEXED BY handoffs_scope_stream
+                 WHERE scope = ?1
+                 ORDER BY updated_at DESC, worker
+                 LIMIT ?2",
+            )?;
+            statement
+                .query_map(params![scope_key, limit], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, i64>(5)?,
+                        row.get::<_, i64>(6)?,
+                    ))
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        let mut acc = init;
+        let mut chunks = self.connection.prepare_cached(
+            "SELECT value_chunk
+             FROM handoff_summary_chunks
+             WHERE scope = ?1 AND worker = ?2 AND summary_revision = ?3
+             ORDER BY chunk_index",
+        )?;
+        let mut fallback = self.connection.prepare_cached(
+            "SELECT summary FROM handoffs
+             WHERE scope = ?1 AND worker = ?2",
+        )?;
+        for (worker, files, branch, status, questions, updated_at, revision) in rows {
+            let metadata = HandoffStreamMetadata {
+                worker: parse_worker_id(worker.clone())?,
+                changed_files: serde_json::from_str(&files)?,
+                branch: branch.map(|branch| shared_text(&branch)),
+                verification_status: parse_status(&status)?,
+                open_questions: shared_texts(&serde_json::from_str::<Vec<String>>(&questions)?),
+                updated_at: time(updated_at),
+            };
+            acc = fold_handoff(acc, &metadata);
+            let mut saw_chunk = false;
+            {
+                let mut chunk_rows = chunks.query(params![scope_key, worker, revision])?;
+                while let Some(row) = chunk_rows.next()? {
+                    saw_chunk = true;
+                    let chunk = row.get_ref(0)?.as_str()?;
+                    acc = fold_chunk(acc, chunk);
+                }
+            }
+            if !saw_chunk {
+                let summary = fallback
+                    .query_row(params![scope_key, worker], |row| row.get::<_, String>(0))
+                    .optional()?;
+                if let Some(summary) = summary.filter(|summary| !summary.is_empty()) {
+                    acc = fold_chunk(acc, &summary);
+                }
+            }
+        }
+        Ok(acc)
+    }
+
+
     pub fn ownership(&self, scope: ContextScope) -> Result<Vec<OwnershipRecord>> {
         self.fold_ownership(scope, Vec::new(), |mut ownership, record| {
             ownership.push(record);
@@ -705,7 +815,7 @@ impl ContextStore {
     ) -> Result<Vec<HandoffPreview>> {
         let mut statement = self.connection.prepare_cached(
             "SELECT worker, worker_label, verification_status, summary_preview, updated_at
-             FROM handoffs
+             FROM handoffs INDEXED BY handoffs_scope_preamble
              WHERE scope = ?1
              ORDER BY updated_at DESC, worker
              LIMIT ?2",

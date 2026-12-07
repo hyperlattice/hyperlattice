@@ -495,6 +495,42 @@ fn entry_json_get_streams_large_escaped_values() {
 }
 
 #[test]
+fn handoff_json_list_streams_large_escaped_summaries() {
+    let dir = tempfile::tempdir().unwrap();
+    let summary = format!("{}\\\"\n\x1b[31m{}", "x".repeat(35_000), "y".repeat(35_000));
+    assert_ok(&context(
+        dir.path(),
+        "worker-a",
+        &[
+            "handoff",
+            "--run",
+            RUN,
+            "--summary",
+            summary.as_str(),
+            "--files",
+            "src/lib.rs",
+            "--branch",
+            "main",
+            "--question",
+            "done?",
+        ],
+    ));
+
+    let output = context(
+        dir.path(),
+        "reader",
+        &["handoffs", "--run", RUN, "--json", "--full"],
+    );
+    assert_ok(&output);
+    let rows = json_lines(&output);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["summary"], summary);
+    assert_eq!(rows[0]["changed_files"], serde_json::json!(["src/lib.rs"]));
+    assert_eq!(rows[0]["branch"], "main");
+    assert_eq!(rows[0]["open_questions"], serde_json::json!(["done?"]));
+}
+
+#[test]
 fn handoffs_warn_when_changed_files_overlap_other_ownership() {
     let dir = tempfile::tempdir().unwrap();
     assert_ok(&context(

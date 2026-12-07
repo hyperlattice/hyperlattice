@@ -637,34 +637,169 @@ pub(super) fn handoffs(store: &mut ContextStore, scope: ContextScopeArgs, json: 
                 bail!("--limit must be at least 1");
             }
             if full {
-                let written = store
-                    .fold_handoffs(
-                        scope,
-                        limit,
-                        Ok(()),
-                        |result: std::io::Result<()>, handoff| {
-                            result.and_then(|()| {
-                                let stdout = std::io::stdout();
-                                let mut out = stdout.lock();
-                                if json {
-                                    serde_json::to_writer(&mut out, &handoff)
+                if json {
+                    fn close_handoff_json(
+                        out: &mut impl Write,
+                        metadata: &HandoffStreamMetadata,
+                        in_summary: bool,
+                    ) -> std::io::Result<()> {
+                        if in_summary {
+                            out.write_all(b"\"")?;
+                        }
+                        if !metadata.changed_files.is_empty() {
+                            out.write_all(b",\"changed_files\":")?;
+                            serde_json::to_writer(&mut *out, &metadata.changed_files)
+                                .map_err(std::io::Error::other)?;
+                        }
+                        if let Some(branch) = &metadata.branch {
+                            out.write_all(b",\"branch\":")?;
+                            serde_json::to_writer(&mut *out, branch)
+                                .map_err(std::io::Error::other)?;
+                        }
+                        out.write_all(b",\"verification_status\":")?;
+                        serde_json::to_writer(&mut *out, &metadata.verification_status)
+                            .map_err(std::io::Error::other)?;
+                        if !metadata.open_questions.is_empty() {
+                            out.write_all(b",\"open_questions\":")?;
+                            serde_json::to_writer(&mut *out, &metadata.open_questions)
+                                .map_err(std::io::Error::other)?;
+                        }
+                        out.write_all(b",\"updated_at\":")?;
+                        serde_json::to_writer(&mut *out, &metadata.updated_at)
+                            .map_err(std::io::Error::other)?;
+                        out.write_all(b"}")
+                    }
+                    struct HandoffListOutputState {
+                        result: std::io::Result<()>,
+                        open: bool,
+                        in_summary: bool,
+                        metadata: Option<HandoffStreamMetadata>,
+                    }
+                    let written = store
+                        .fold_handoff_chunk_streams(
+                            scope,
+                            limit,
+                            HandoffListOutputState {
+                                result: Ok(()),
+                                open: false,
+                                in_summary: false,
+                                metadata: None,
+                            },
+                            |state, metadata| {
+                                let HandoffListOutputState {
+                                    result,
+                                    open,
+                                    in_summary,
+                                    metadata: previous_metadata,
+                                } = state;
+                                let result = result.and_then(|()| {
+                                    let stdout = std::io::stdout();
+                                    let mut out = stdout.lock();
+                                    if open {
+                                        let previous_metadata =
+                                            previous_metadata.as_ref().ok_or_else(|| {
+                                                std::io::Error::other("missing handoff metadata")
+                                            })?;
+                                        close_handoff_json(
+                                            &mut out,
+                                            previous_metadata,
+                                            in_summary,
+                                        )?;
+                                        out.write_all(b"\n")?;
+                                    }
+                                    out.write_all(b"{\"worker\":")?;
+                                    serde_json::to_writer(&mut out, &metadata.worker)
                                         .map_err(std::io::Error::other)?;
-                                    out.write_all(b"\n")?;
+                                    out.write_all(b",\"summary\":\"")?;
                                     out.flush()
-                                } else {
-                                    writeln!(
-                                        out,
-                                        "{}\t{}\t{}",
-                                        terminal_safe(&handoff.worker.to_string()),
-                                        verification_status_name(handoff.verification_status),
-                                        terminal_safe(&handoff.summary)
-                                    )
+                                });
+                                HandoffListOutputState {
+                                    result,
+                                    open: true,
+                                    in_summary: true,
+                                    metadata: Some(metadata.clone()),
                                 }
-                            })
-                        },
-                    )
-                    .map_err(|error| eyre!("{error}"))?;
-                written?;
+                            },
+                            |mut state, chunk| {
+                                state.result = state.result.and_then(|()| {
+                                    let stdout = std::io::stdout();
+                                    let mut out = stdout.lock();
+                                    let encoded = serde_json::to_string(chunk)
+                                        .map_err(std::io::Error::other)?;
+                                    out.write_all(&encoded.as_bytes()[1..encoded.len() - 1])?;
+                                    out.flush()
+                                });
+                                state
+                            },
+                        )
+                        .map_err(|error| eyre!("{error}"))?;
+                    if written.open {
+                        written.result.and_then(|()| {
+                            let stdout = std::io::stdout();
+                            let mut out = stdout.lock();
+                            let metadata = written
+                                .metadata
+                                .as_ref()
+                                .ok_or_else(|| std::io::Error::other("missing handoff metadata"))?;
+                            close_handoff_json(&mut out, metadata, written.in_summary)?;
+                            out.write_all(b"\n")?;
+                            out.flush()
+                        })?;
+                    } else {
+                        written.result?;
+                    }
+                } else {
+                    struct HandoffHumanOutputState {
+                        result: std::io::Result<()>,
+                        open: bool,
+                    }
+                    let written = store
+                        .fold_handoff_chunk_streams(
+                            scope,
+                            limit,
+                            HandoffHumanOutputState {
+                                result: Ok(()),
+                                open: false,
+                            },
+                            |state, metadata| {
+                                let result = state.result.and_then(|()| {
+                                    let stdout = std::io::stdout();
+                                    let mut out = stdout.lock();
+                                    if state.open {
+                                        out.write_all(b"\n")?;
+                                    }
+                                    write!(
+                                        out,
+                                        "{}\t{}\t",
+                                        terminal_safe(&metadata.worker.to_string()),
+                                        verification_status_name(metadata.verification_status)
+                                    )?;
+                                    out.flush()
+                                });
+                                HandoffHumanOutputState { result, open: true }
+                            },
+                            |mut state, chunk| {
+                                state.result = state.result.and_then(|()| {
+                                    let stdout = std::io::stdout();
+                                    let mut out = stdout.lock();
+                                    out.write_all(terminal_safe(chunk).as_bytes())?;
+                                    out.flush()
+                                });
+                                state
+                            },
+                        )
+                        .map_err(|error| eyre!("{error}"))?;
+                    if written.open {
+                        written.result.and_then(|()| {
+                            let stdout = std::io::stdout();
+                            let mut out = stdout.lock();
+                            out.write_all(b"\n")?;
+                            out.flush()
+                        })?;
+                    } else {
+                        written.result?;
+                    }
+                }
             } else {
                 let stdout = std::io::stdout();
                 let mut out = stdout.lock();
