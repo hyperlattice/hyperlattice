@@ -179,6 +179,7 @@ impl ContextStore {
                 ON context_events(scope, id);",
         )?;
         ensure_handoff_summary_preview(&mut connection)?;
+        ensure_canonical_entry_workers(&mut connection)?;
         connection.execute_batch(
             "CREATE INDEX IF NOT EXISTS handoffs_scope_preamble
                 ON handoffs(scope, updated_at DESC, worker, verification_status, summary_preview);",
@@ -896,6 +897,39 @@ fn ensure_handoff_summary_preview(connection: &mut Connection) -> Result<()> {
     Ok(())
 }
 
+fn ensure_canonical_entry_workers(connection: &mut Connection) -> Result<()> {
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let version: i64 = transaction.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if version >= 2 {
+        transaction.commit()?;
+        return Ok(());
+    }
+    let workers: Vec<String> = {
+        let mut statement = transaction.prepare(
+            "SELECT DISTINCT author_worker FROM entries WHERE author_worker IS NOT NULL",
+        )?;
+        let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+        rows.collect::<std::result::Result<_, _>>()?
+    };
+    for worker in workers {
+        if worker.parse::<uuid::Uuid>().is_ok() {
+            continue;
+        }
+        let worker_id = deterministic_worker_id(&WorkerLabel::new(&worker)).to_string();
+        transaction.execute(
+            "UPDATE entries SET author_worker = ?2 WHERE author_worker = ?1",
+            params![worker, worker_id],
+        )?;
+        transaction.execute(
+            "UPDATE context_events SET worker = ?2 WHERE worker = ?1",
+            params![worker, worker_id],
+        )?;
+    }
+    transaction.pragma_update(None, "user_version", 2)?;
+    transaction.commit()?;
+    Ok(())
+}
+
 fn ensure_private_file(path: &Path) -> Result<()> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true).write(true).create(true);
@@ -1106,6 +1140,41 @@ mod tests {
             .unwrap()
             .permissions();
         assert_eq!(permissions.mode() & 0o777, 0o600);
+    }
+
+    #[test]
+    fn legacy_entry_worker_labels_are_migrated_for_summaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = dir.path().join("context.sqlite3");
+        {
+            let connection = Connection::open(&database).unwrap();
+            connection
+                .execute_batch(
+                    "CREATE TABLE entries (
+                        scope TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL,
+                        author_worker TEXT, version INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+                        PRIMARY KEY (scope, key)
+                    ) STRICT, WITHOUT ROWID;
+                    CREATE TABLE context_events (
+                        id INTEGER PRIMARY KEY, scope TEXT NOT NULL, kind TEXT NOT NULL,
+                        key TEXT, worker TEXT, updated_at INTEGER NOT NULL
+                    ) STRICT;
+                    PRAGMA user_version = 1;",
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO entries VALUES (?1, 'contract', 'value', 'worker-a', 1, 1)",
+                    params![scope().storage_key()],
+                )
+                .unwrap();
+        }
+        let store = ContextStore::open_database(&database).unwrap();
+        let summaries = store.entry_summaries(scope()).unwrap();
+        assert_eq!(
+            summaries[0].author_worker,
+            Some(deterministic_worker_id(&WorkerLabel::new("worker-a")))
+        );
     }
 
     #[test]
