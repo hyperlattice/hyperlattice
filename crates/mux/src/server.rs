@@ -834,6 +834,15 @@ impl ServerState {
         event.window = window.cloned();
         event.pane = pane.cloned();
         event.data = data;
+        if self.events.receiver_count() > 0
+            && let Ok(frame) = wire::encode_event(&event)
+        {
+            let mut cache = self.event_frames.lock().unwrap();
+            if cache.len() >= 128 {
+                cache.clear();
+            }
+            cache.insert(event.sequence, frame);
+        }
         let _ = self.events.send(event.clone());
         self.run_automations(&event);
     }
