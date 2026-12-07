@@ -747,9 +747,16 @@ async fn fleet_driver_steers_resumed_workers_over_streaming() {
                 "initialize" => websocket.send(Message::Text(response(&id, json!({"protocolVersion":2,"info":{"name":"mock","version":"1"},"capabilities":{}})).into())).await.unwrap(),
                 "session/resume" => {
                     assert_eq!(request["params"]["sessionId"], "devin-one");
+                    websocket.send(Message::Text(notification("devin-one", json!({"sessionUpdate":"state_update","state":"running"})).into())).await.unwrap();
                     websocket.send(Message::Text(response(&id, json!({"sessionId":"devin-one"})).into())).await.unwrap();
                 }
                 "session/prompt" => {
+                    for update in [
+                        json!({"sessionUpdate":"state_update","state":"idle","stopReason":"end_turn"}),
+                        json!({"sessionUpdate":"user_message","messageId":"user-two","content":[{"type":"text","text":"continue"}]}),
+                    ] {
+                        websocket.send(Message::Text(notification("devin-one", update).into())).await.unwrap();
+                    }
                     websocket.send(Message::Text(response(&id, json!({"messageId":"user-two"})).into())).await.unwrap();
                     for update in [
                         json!({"sessionUpdate":"state_update","state":"running"}),
