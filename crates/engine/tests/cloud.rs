@@ -1,7 +1,8 @@
 use hl_engine::cloud::{
-    CloudSessionDirectory, CloudWorkerCache, CloudWorkerCacheSet, CreateSessionRequest,
-    DevinCloudApi, DevinCloudBackend, DevinSessionStatus, DevinSessionStatusDetail, MessageTail,
-    SessionsQuery, SessionsSyncState, WorkerPollOutcome, WorkerStatusSnapshot,
+    CloudFleetDriver, CloudSessionDirectory, CloudWorkerCache, CloudWorkerCacheSet,
+    CreateSessionRequest, DevinCloudApi, DevinCloudBackend, DevinSessionStatus,
+    DevinSessionStatusDetail, MessageTail, SessionsQuery, SessionsSyncState, WorkerPollOutcome,
+    WorkerStatusSnapshot,
 };
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -776,6 +777,67 @@ async fn fleet_sync_evicts_archived_workers_without_transcript_requests() {
     assert_eq!(requests.len(), 3);
     assert!(requests[0].path.contains("is_archived=false"));
     assert!(!requests[2].path.contains("is_archived="));
+}
+
+#[tokio::test]
+async fn fleet_driver_tracks_spawned_workers_before_directory_indexing() {
+    let sessions_path = "/v3/organizations/org-test/sessions";
+    let initial_scan_path = "/v3/organizations/org-test/sessions?first=200&is_archived=false";
+    let message_path = "/v3/organizations/org-test/sessions/devin-one/messages?first=200";
+    let empty_page = r#"{"items":[],"has_next_page":false,"end_cursor":null}"#.to_owned();
+    let messages = format!(
+        r#"{{"items":[{}],"has_next_page":false,"end_cursor":null,"total":null}}"#,
+        message("e1", 1)
+    );
+    let (base, _requests, server) = start_server(vec![
+        Route {
+            method: "POST",
+            path: sessions_path.into(),
+            status: 200,
+            body: session_json(100),
+        },
+        Route {
+            method: "GET",
+            path: initial_scan_path.into(),
+            status: 200,
+            body: empty_page,
+        },
+        Route {
+            method: "GET",
+            path: message_path.into(),
+            status: 200,
+            body: messages,
+        },
+    ])
+    .await;
+    let client = DevinCloudApi::with_base_url(base, "org-test", "test-token").unwrap();
+    let backend = DevinCloudBackend::new(Some(client), Default::default());
+    let mut driver = CloudFleetDriver::new(backend, SessionsQuery::default()).with_max_in_flight(1);
+
+    let spawn = driver.spawn_prompt("fix the flaky test").await.unwrap();
+    assert_eq!(spawn.session_id(), Some("devin-one"));
+    assert_eq!(driver.workers().count(), 1);
+    assert_eq!(
+        driver
+            .cache("devin-one")
+            .and_then(|cache| cache.status())
+            .map(|snapshot| snapshot.updated_at),
+        Some(100)
+    );
+
+    let sync = driver.sync().await.unwrap();
+    assert_eq!(sync.transcripts.len(), 1);
+    assert!(matches!(
+        sync.transcripts[0].1,
+        Ok(WorkerPollOutcome::Updated { .. })
+    ));
+    assert_eq!(
+        driver.cache("devin-one").unwrap().tail().len(),
+        1,
+        "spawned worker transcript should sync even before directory indexing"
+    );
+    let failures = server.await.unwrap();
+    assert!(failures.is_empty(), "{failures:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

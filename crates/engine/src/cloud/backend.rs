@@ -82,6 +82,30 @@ impl DevinCloudBackend {
         self.cli.spawn(options).await
     }
 
+    pub async fn send_message(
+        &self,
+        session_id: &str,
+        message: &str,
+    ) -> Result<DevinSession, CloudError> {
+        self.api
+            .as_ref()
+            .ok_or(CloudError::InvalidConfiguration(
+                "Devin API is not configured",
+            ))?
+            .send_message(session_id, message)
+            .await
+    }
+
+    pub async fn terminate_session(&self, session_id: &str) -> Result<DevinSession, CloudError> {
+        self.api
+            .as_ref()
+            .ok_or(CloudError::InvalidConfiguration(
+                "Devin API is not configured",
+            ))?
+            .terminate_session(session_id)
+            .await
+    }
+
     /// Incrementally scans the cloud session directory into the compact worker
     /// projection. This is the multi-worker counterpart of `poll_worker_tail`:
     /// after the first backfill it only asks the API for sessions changed since
