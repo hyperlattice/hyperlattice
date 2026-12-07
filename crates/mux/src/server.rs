@@ -198,10 +198,59 @@ struct Session {
     id: SessionId,
     label: Option<String>,
     windows: Vec<Window>,
+    window_target_index: WindowTargetIndex,
     active_window: usize,
     revision: u64,
     rows: u16,
     cols: u16,
+}
+
+impl Session {
+    fn window_prefix_key(window: &WindowId) -> String {
+        window
+            .suffix()
+            .chars()
+            .filter(|ch| *ch != '-')
+            .take(6)
+            .collect()
+    }
+
+    fn index_window(&mut self, index: usize) {
+        let window = &self.windows[index];
+        let entries = [
+            window.id.short().to_owned(),
+            Self::window_prefix_key(&window.id),
+        ];
+        for key in entries {
+            Inner::insert_indexed(&mut self.window_target_index, key, &index);
+        }
+        if let Some(label) = &window.label
+            && label.len() == 6
+        {
+            Inner::insert_indexed(&mut self.window_target_index, label.clone(), &index);
+        }
+    }
+
+    fn rebuild_window_target_index(&mut self) {
+        self.window_target_index.clear();
+        for index in 0..self.windows.len() {
+            self.index_window(index);
+        }
+    }
+
+    fn reindex_window_label(&mut self, index: usize, old: Option<String>, new: Option<String>) {
+        if old == new {
+            return;
+        }
+        if let Some(old) = old {
+            Inner::remove_indexed(&mut self.window_target_index, &old, &index);
+        }
+        if let Some(new) = new
+            && new.len() == 6
+        {
+            Inner::insert_indexed(&mut self.window_target_index, new, &index);
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -745,6 +794,7 @@ struct Tombstone {
 
 type PaneTargetIndex = hashbrown::HashMap<String, Vec<PaneId>>;
 type SessionTargetIndex = hashbrown::HashMap<String, Vec<SessionId>>;
+type WindowTargetIndex = hashbrown::HashMap<String, Vec<usize>>;
 
 struct Inner {
     sessions: HashMap<SessionId, Session>,
@@ -1892,15 +1942,17 @@ fn new_session(
         previous_focused: None,
         zoomed: None,
     };
-    let session = Session {
+    let mut session = Session {
         id: session_id.clone(),
         label,
         windows: vec![window],
+        window_target_index: WindowTargetIndex::default(),
         active_window: 0,
         revision: 1,
         rows: DEFAULT_ROWS,
         cols: DEFAULT_COLS,
     };
+    session.rebuild_window_target_index();
     {
         let mut inner = state.inner.write().unwrap();
         inner.index_pane(&pane);
@@ -2018,6 +2070,21 @@ fn resolve_session(state: &Arc<ServerState>, target: Option<&str>) -> Result<Ses
     Err(eyre!("no session selected"))
 }
 
+fn indexed_window_matches(session: &Session, target: &str) -> Option<Vec<usize>> {
+    if target.len() != 6 {
+        return None;
+    }
+    let mut matches = Vec::new();
+    if let Some(indexed) = session.window_target_index.get(target) {
+        for index in indexed {
+            if *index < session.windows.len() && !matches.contains(index) {
+                matches.push(*index);
+            }
+        }
+    }
+    Some(matches)
+}
+
 fn resolve_window_in(session: &Session, target: Option<&str>) -> Result<usize> {
     if session.windows.is_empty() {
         bail!("session has no windows");
@@ -2030,19 +2097,24 @@ fn resolve_window_in(session: &Session, target: Option<&str>) -> Result<usize> {
     {
         return Ok(index - 1);
     }
-    let matches: Vec<_> = session
-        .windows
-        .iter()
-        .enumerate()
-        .filter(|(_, window)| {
-            window.id.as_str() == target
-                || window.label.as_deref() == Some(target)
-                || matches_id(window.id.as_str(), target)
-        })
-        .collect();
+    let matches: Vec<usize> = if let Some(indexed) = indexed_window_matches(session, target) {
+        indexed
+    } else {
+        session
+            .windows
+            .iter()
+            .enumerate()
+            .filter(|(_, window)| {
+                window.id.as_str() == target
+                    || window.label.as_deref() == Some(target)
+                    || matches_id(window.id.as_str(), target)
+            })
+            .map(|(index, _)| index)
+            .collect()
+    };
     match matches.len() {
         0 => Err(eyre!("window not found: {target}")),
-        1 => Ok(matches[0].0),
+        1 => Ok(matches[0]),
         _ => Err(eyre!("window target is ambiguous: {target}")),
     }
 }
@@ -2314,7 +2386,9 @@ fn create_pane(
             .sessions
             .get_mut(&session_id)
             .ok_or_else(|| eyre!("session not found"))?;
+        let mut windows_changed = false;
         let window_id = if new_window || session.windows.is_empty() {
+            windows_changed = true;
             let window_id = WindowId::new();
             session.windows.push(Window {
                 id: window_id.clone(),
@@ -2358,6 +2432,9 @@ fn create_pane(
             }
             window.id.clone()
         };
+        if windows_changed {
+            session.rebuild_window_target_index();
+        }
         session.revision += 1;
         let revision = session.revision;
         inner.index_pane(&pane);
@@ -2547,6 +2624,9 @@ fn remove_pane_from_session(session: &mut Session, pane_id: &PaneId) -> Result<W
             window.zoomed = None;
         }
     }
+    if was_root {
+        session.rebuild_window_target_index();
+    }
     session.revision += 1;
     Ok(window_id)
 }
@@ -2559,6 +2639,7 @@ fn insert_pane_into_session(
     ratio: u8,
     focus: bool,
 ) -> Result<WindowId> {
+    let mut windows_changed = false;
     let window_index = if let Some(target_window) = target_window {
         session
             .windows
@@ -2566,6 +2647,7 @@ fn insert_pane_into_session(
             .position(|window| window.id == *target_window)
             .ok_or_else(|| eyre!("target window not found"))?
     } else {
+        windows_changed = true;
         session.windows.push(Window {
             id: WindowId::new(),
             label: None,
@@ -2589,6 +2671,9 @@ fn insert_pane_into_session(
         session.active_window = window_index;
     }
     let window_id = window.id.clone();
+    if windows_changed {
+        session.rebuild_window_target_index();
+    }
     session.revision += 1;
     Ok(window_id)
 }
@@ -2786,6 +2871,7 @@ fn move_window(
         let window = session.windows.remove(from);
         let window_id = window.id.clone();
         session.windows.insert(to, window);
+        session.rebuild_window_target_index();
         if let Some(active_id) = active_id {
             session.active_window = session
                 .windows
@@ -2954,6 +3040,7 @@ fn close_pane_by_id(state: &Arc<ServerState>, pane_id: &PaneId, explicit: bool) 
                     session.active_window = session.windows.len().saturating_sub(1);
                 }
             }
+            session.rebuild_window_target_index();
             session.revision += 1;
             close_session = session.windows.is_empty();
             if close_session {
@@ -3571,12 +3658,14 @@ fn rename_target(
                     .sessions
                     .get_mut(&selected.session)
                     .ok_or_else(|| eyre!("session closed before it could be renamed"))?;
-                let window = session
+                let window_index = session
                     .windows
-                    .iter_mut()
-                    .find(|window| selected.window.as_ref() == Some(&window.id))
+                    .iter()
+                    .position(|window| selected.window.as_ref() == Some(&window.id))
                     .ok_or_else(|| eyre!("window closed before it could be renamed"))?;
-                window.label = label.clone();
+                let old_label = session.windows[window_index].label.clone();
+                session.windows[window_index].label = label.clone();
+                session.reindex_window_label(window_index, old_label, label.clone());
                 session.revision += 1;
             }
             _ => {
