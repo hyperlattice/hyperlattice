@@ -315,15 +315,18 @@ impl CloudWorkerCacheSet {
         &mut self,
         changed: Vec<(String, WorkerStatusSnapshot)>,
     ) -> Vec<(String, WorkerStatusSnapshot, &mut CloudWorkerCache)> {
-        let mut changed: HashMap<String, WorkerStatusSnapshot> = changed.into_iter().collect();
-        let missing: Vec<String> = changed
-            .keys()
-            .filter(|session_id| self.position(session_id).is_none())
-            .cloned()
-            .collect();
+        let mut changed_map = HashMap::with_capacity(changed.len());
+        let mut missing = Vec::new();
+        for (session_id, snapshot) in changed {
+            if self.position(&session_id).is_none() && !changed_map.contains_key(&session_id) {
+                missing.push(session_id.clone());
+            }
+            changed_map.insert(session_id, snapshot);
+        }
         for session_id in missing {
             self.workers.push((session_id, CloudWorkerCache::default()));
         }
+        let mut changed = changed_map;
         self.workers
             .iter_mut()
             .filter_map(|(session_id, cache)| {
