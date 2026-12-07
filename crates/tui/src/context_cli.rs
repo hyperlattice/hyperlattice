@@ -73,6 +73,8 @@ pub enum ContextCommand {
     List {
         #[command(flatten)]
         run: RunSelection,
+        #[arg(long, help = "Only list keys with this prefix")]
+        prefix: Option<String>,
         #[arg(long, help = "Print newline-delimited JSON")]
         json: bool,
     },
@@ -261,7 +263,7 @@ pub fn run(data: PathBuf, command: ContextCommand) -> Result<()> {
             if json {
                 print_json(&json!({ "entry": entry, "update": update }))?;
             } else {
-                println!("{}\tv{}", entry.key, entry.version);
+                println!("{}\tv{}", terminal_safe(&entry.key), entry.version);
             }
         }
         ContextCommand::Get { key, run, json } => {
@@ -276,18 +278,26 @@ pub fn run(data: PathBuf, command: ContextCommand) -> Result<()> {
                 println!("{}", entry.value);
             }
         }
-        ContextCommand::List { run, json } => {
+        ContextCommand::List { run, prefix, json } => {
             let run = resolve_run(run.run.as_deref())?;
             ensure_context_run(&store, run)?;
-            for entry in store.entry_summaries(run)? {
+            if prefix.as_deref() == Some("") {
+                return Err(eyre!("context list prefix cannot be empty"));
+            }
+            let entries = if let Some(prefix) = prefix {
+                store.entry_summaries_with_prefix(run, &prefix)?
+            } else {
+                store.entry_summaries(run)?
+            };
+            for entry in entries {
                 if json {
                     print_json(&entry)?;
                 } else {
                     println!(
                         "{}\tv{}\t{}\t{}",
-                        entry.key,
+                        terminal_safe(&entry.key),
                         entry.version,
-                        entry.author_worker.as_deref().unwrap_or("-"),
+                        terminal_safe(entry.author_worker.as_deref().unwrap_or("-")),
                         entry.updated_at.to_rfc3339()
                     );
                 }

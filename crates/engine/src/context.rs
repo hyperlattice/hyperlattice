@@ -440,6 +440,35 @@ impl ContextStore {
         .collect()
     }
 
+    pub fn entry_summaries_with_prefix(
+        &self,
+        run: OrchestrationRunId,
+        prefix: &str,
+    ) -> Result<Vec<SharedContextEntrySummary>> {
+        let mut statement = self.connection.prepare_cached(
+            "SELECT key, value_preview, author_worker, version, updated_at
+             FROM context_entries INDEXED BY context_entries_run_summary
+             WHERE run_id = ?1 AND key >= ?2 ORDER BY key",
+        )?;
+        let mut rows = statement.query(params![run.to_string(), prefix])?;
+        let mut summaries = Vec::new();
+        while let Some(row) = rows.next()? {
+            let key: String = row.get(0)?;
+            if !key.starts_with(prefix) {
+                break;
+            }
+            let updated_at: String = row.get(4)?;
+            summaries.push(SharedContextEntrySummary {
+                key,
+                value_preview: row.get(1)?,
+                author_worker: row.get(2)?,
+                version: row.get::<_, i64>(3)? as u64,
+                updated_at: parse_time(&updated_at)?,
+            });
+        }
+        Ok(summaries)
+    }
+
     pub fn record_handoff(
         &mut self,
         run: OrchestrationRunId,
@@ -1461,6 +1490,19 @@ mod tests {
         assert_eq!(summaries[0].globs_preview.len(), 2);
         assert!(summaries[0].globs_preview[0].ends_with('…'));
         assert!(!summaries[0].globs_preview.contains(&long_glob));
+    }
+
+    #[test]
+    fn entry_prefixes_use_ordered_index_ranges() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = ContextStore::open(dir.path().join("context.db")).unwrap();
+        let run = store.create_run(Some("test"), None, None).unwrap();
+        for key in ["alpha", "alphabet", "beta", "alps"] {
+            store.set_entry(run, key, "value", None).unwrap();
+        }
+        let summaries = store.entry_summaries_with_prefix(run, "alph").unwrap();
+        let keys: Vec<_> = summaries.iter().map(|entry| entry.key.as_str()).collect();
+        assert_eq!(keys, ["alpha", "alphabet"]);
     }
 
     #[test]
