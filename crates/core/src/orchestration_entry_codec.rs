@@ -151,32 +151,27 @@ pub fn encode_context_entry_journal(
     }
 
     let first_version = entries.first().map(|entry| entry.version).unwrap_or(0);
-    let mut previous_version = first_version;
-    let mut version_deltas = Vec::with_capacity(entries.len());
+    let mut version_deltas = Vec::with_capacity(entries.len().saturating_sub(1));
     let mut maximum_version_delta = 0u64;
     let first_time = entries
         .first()
         .map(|entry| timestamp_nanos(entry.updated_at))
         .transpose()?
         .unwrap_or(0);
-    let mut previous_time = first_time;
-    let mut time_deltas = Vec::with_capacity(entries.len());
+    let mut time_deltas = Vec::with_capacity(entries.len().saturating_sub(1));
     let mut maximum_time_delta = 0u64;
-    for entry in entries {
-        let version_delta = zigzag(entry.version.wrapping_sub(previous_version) as i64);
+    for pair in entries.windows(2) {
+        let version_delta = zigzag(pair[1].version.wrapping_sub(pair[0].version) as i64);
         maximum_version_delta = maximum_version_delta.max(version_delta);
         version_deltas.push(version_delta);
-        previous_version = entry.version;
 
-        let nanos = timestamp_nanos(entry.updated_at)?;
         let time_delta = zigzag(
-            nanos
-                .checked_sub(previous_time)
+            timestamp_nanos(pair[1].updated_at)?
+                .checked_sub(timestamp_nanos(pair[0].updated_at)?)
                 .ok_or(EntryJournalCodecError::TimestampOutOfRange)?,
         );
         maximum_time_delta = maximum_time_delta.max(time_delta);
         time_deltas.push(time_delta);
-        previous_time = nanos;
     }
 
     let string_width = integer_width(interner.values.len().saturating_sub(1) as u64);
@@ -480,8 +475,24 @@ fn read_columns<'a>(
         keys: Reader::new(reader.bytes(column_len(header.key_width)?)?),
         values: Reader::new(reader.bytes(column_len(header.value_width)?)?),
         workers: Reader::new(reader.bytes(column_len(header.worker_width)?)?),
-        versions: Reader::new(reader.bytes(column_len(header.version_width)?)?),
-        times: Reader::new(reader.bytes(column_len(header.time_width)?)?),
+        versions: Reader::new(
+            reader.bytes(
+                header
+                    .entry_count
+                    .saturating_sub(1)
+                    .checked_mul(usize::from(header.version_width))
+                    .ok_or(EntryJournalCodecError::InvalidVarInt)?,
+            )?,
+        ),
+        times: Reader::new(
+            reader.bytes(
+                header
+                    .entry_count
+                    .saturating_sub(1)
+                    .checked_mul(usize::from(header.time_width))
+                    .ok_or(EntryJournalCodecError::InvalidVarInt)?,
+            )?,
+        ),
     })
 }
 
@@ -574,7 +585,8 @@ fn scan_columns_fixed<
     } else {
         columns.times.bytes.chunks_exact(usize::from(TIME_WIDTH))
     };
-    for _ in 0..header.entry_count {
+    let mut nanos = previous_time;
+    for index in 0..header.entry_count {
         let key_index =
             chunk_index::<KEY_WIDTH>(key_chunks.next().ok_or(EntryJournalCodecError::Truncated)?)?;
         let value_index = chunk_index::<VALUE_WIDTH>(
@@ -590,29 +602,31 @@ fn scan_columns_fixed<
                     .ok_or(EntryJournalCodecError::Truncated)?,
             ),
         )?;
-        let version_delta = if VERSION_WIDTH == 0 {
-            unzigzag(header.constant_version_delta)
-        } else {
-            unzigzag(chunk_uint::<VERSION_WIDTH>(
-                version_chunks
-                    .next()
-                    .ok_or(EntryJournalCodecError::Truncated)?,
-            ))
-        };
-        previous_version = ((previous_version as i64).wrapping_add(version_delta)) as u64;
-        let time_delta = if TIME_WIDTH == 0 {
-            unzigzag(header.constant_time_delta)
-        } else {
-            unzigzag(chunk_uint::<TIME_WIDTH>(
-                time_chunks
-                    .next()
-                    .ok_or(EntryJournalCodecError::Truncated)?,
-            ))
-        };
-        let nanos = previous_time
-            .checked_add(time_delta)
-            .ok_or(EntryJournalCodecError::InvalidVarInt)?;
-        previous_time = nanos;
+        if index != 0 {
+            let version_delta = if VERSION_WIDTH == 0 {
+                unzigzag(header.constant_version_delta)
+            } else {
+                unzigzag(chunk_uint::<VERSION_WIDTH>(
+                    version_chunks
+                        .next()
+                        .ok_or(EntryJournalCodecError::Truncated)?,
+                ))
+            };
+            previous_version = ((previous_version as i64).wrapping_add(version_delta)) as u64;
+            let time_delta = if TIME_WIDTH == 0 {
+                unzigzag(header.constant_time_delta)
+            } else {
+                unzigzag(chunk_uint::<TIME_WIDTH>(
+                    time_chunks
+                        .next()
+                        .ok_or(EntryJournalCodecError::Truncated)?,
+                ))
+            };
+            nanos = previous_time
+                .checked_add(time_delta)
+                .ok_or(EntryJournalCodecError::InvalidVarInt)?;
+            previous_time = nanos;
+        }
         visitor.context_entry(
             string_at(&header.strings, key_index as u64)?,
             string_at(&header.strings, value_index as u64)?,
@@ -665,28 +679,31 @@ pub fn scan_context_entry_journal<V: ContextEntryJournalVisitor>(
 
     let mut previous_version = header.first_version;
     let mut previous_time = header.first_time;
-    for _ in 0..header.entry_count {
+    let mut nanos = previous_time;
+    for index in 0..header.entry_count {
         let key_index = columns.keys.fixed_uint(header.key_width)?;
         let value_index = columns.values.fixed_uint(header.value_width)?;
         let author_worker = worker_at(
             &header.workers,
             columns.workers.fixed_uint(header.worker_width)?,
         )?;
-        let version_delta = if header.version_width == 0 {
-            unzigzag(header.constant_version_delta)
-        } else {
-            unzigzag(columns.versions.fixed_uint(header.version_width)?)
-        };
-        previous_version = ((previous_version as i64).wrapping_add(version_delta)) as u64;
-        let time_delta = if header.time_width == 0 {
-            unzigzag(header.constant_time_delta)
-        } else {
-            unzigzag(columns.times.fixed_uint(header.time_width)?)
-        };
-        let nanos = previous_time
-            .checked_add(time_delta)
-            .ok_or(EntryJournalCodecError::InvalidVarInt)?;
-        previous_time = nanos;
+        if index != 0 {
+            let version_delta = if header.version_width == 0 {
+                unzigzag(header.constant_version_delta)
+            } else {
+                unzigzag(columns.versions.fixed_uint(header.version_width)?)
+            };
+            previous_version = ((previous_version as i64).wrapping_add(version_delta)) as u64;
+            let time_delta = if header.time_width == 0 {
+                unzigzag(header.constant_time_delta)
+            } else {
+                unzigzag(columns.times.fixed_uint(header.time_width)?)
+            };
+            nanos = previous_time
+                .checked_add(time_delta)
+                .ok_or(EntryJournalCodecError::InvalidVarInt)?;
+            previous_time = nanos;
+        }
         visitor.context_entry(
             string_at(&header.strings, key_index)?,
             string_at(&header.strings, value_index)?,
