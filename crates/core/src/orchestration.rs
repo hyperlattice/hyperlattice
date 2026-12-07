@@ -634,6 +634,25 @@ pub fn orchestration_event_json_schema_text() -> SharedText {
         .clone()
 }
 
+/// Returns the process-wide cached shared-context update schema.
+pub fn context_update_json_schema() -> &'static schemars::Schema {
+    static SCHEMA: OnceLock<schemars::Schema> = OnceLock::new();
+    SCHEMA.get_or_init(|| schemars::schema_for!(ContextUpdate))
+}
+
+/// Returns the cached canonical JSON encoding of the shared-context update schema.
+pub fn context_update_json_schema_text() -> SharedText {
+    static SCHEMA_JSON: OnceLock<SharedText> = OnceLock::new();
+    SCHEMA_JSON
+        .get_or_init(|| {
+            Arc::from(
+                serde_json::to_string(context_update_json_schema())
+                    .expect("context update schema should serialize as JSON"),
+            )
+        })
+        .clone()
+}
+
 /// Returns the cached canonical JSON encoding of the shared-context schema.
 pub fn shared_context_json_schema_text() -> SharedText {
     static SCHEMA_JSON: OnceLock<SharedText> = OnceLock::new();
@@ -827,6 +846,12 @@ mod tests {
         let context_json = shared_context_json_schema_text();
         assert!(event_json.contains("worker_output_delta"));
         assert!(context_json.contains("HandoffRecord"));
+        let update_json = context_update_json_schema_text();
+        assert!(update_json.contains("run_created"));
+        assert!(Arc::ptr_eq(
+            &update_json,
+            &context_update_json_schema_text()
+        ));
         assert!(Arc::ptr_eq(
             &event_json,
             &orchestration_event_json_schema_text()
