@@ -14,33 +14,26 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 impl ContextStore {
 
     pub fn brief(&self, scope: ContextScope) -> Result<Option<RunBrief>> {
-        self.connection
-            .prepare_cached(
-                "SELECT goal, constraints_json, verification_json, updated_at
-                 FROM briefs WHERE scope = ?1",
-            )?
-            .query_row(params![scope.storage_key()], |row| {
-                let constraints_json: String = row.get(1)?;
-                let verification_json: String = row.get(2)?;
-                Ok((
-                    row.get::<_, String>(0)?,
-                    constraints_json,
-                    verification_json,
-                    row.get::<_, i64>(3)?,
-                ))
+        let scope_key = scope.storage_key();
+        let Some((goal, updated_at)) = self
+            .connection
+            .prepare_cached("SELECT goal, updated_at FROM briefs WHERE scope = ?1")?
+            .query_row(params![scope_key], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
             })
             .optional()?
-            .map(|(goal, constraints_json, verification_json, updated_at)| {
-                let constraints: Vec<String> = serde_json::from_str(&constraints_json)?;
-                let verification_commands: Vec<String> = serde_json::from_str(&verification_json)?;
-                Ok(RunBrief {
-                    goal: shared_text(&goal),
-                    constraints: shared_texts(&constraints),
-                    verification_commands: shared_texts(&verification_commands),
-                    updated_at: Some(time(updated_at)),
-                })
-            })
-            .transpose()
+        else {
+            return Ok(None);
+        };
+        let constraints = brief_item_values(&self.connection, &scope_key, "constraint")?;
+        let verification_commands =
+            brief_item_values(&self.connection, &scope_key, "verification")?;
+        Ok(Some(RunBrief {
+            goal: shared_text(&goal),
+            constraints: shared_texts(&constraints),
+            verification_commands: shared_texts(&verification_commands),
+            updated_at: Some(time(updated_at)),
+        }))
     }
 
 

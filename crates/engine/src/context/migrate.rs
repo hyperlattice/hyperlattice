@@ -33,7 +33,7 @@ pub(super) fn table_has_column(connection: &Connection, table: &str, column: &st
 pub(super) fn migrate_context_schema(connection: &mut Connection) -> Result<()> {
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version: i64 = transaction.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    if version >= 11 {
+    if version >= 12 {
         transaction.commit()?;
         return Ok(());
     }
@@ -57,8 +57,9 @@ pub(super) fn migrate_context_schema(connection: &mut Connection) -> Result<()> 
     )?;
     migrate_step_79e4cf4a(&transaction, version)?;
     migrate_step_1c82cf91(&transaction, version)?;
-    migrate_step_90408f65(&transaction, version)?;
-    transaction.pragma_update(None, "user_version", 11)?;
+    migrate_step_b119daf6(&transaction, version)?;
+    migrate_step_d76a0e64(&transaction, version)?;
+    transaction.pragma_update(None, "user_version", 12)?;
     transaction.commit()?;
     Ok(())
 }
@@ -402,31 +403,81 @@ fn migrate_step_1c82cf91(transaction: &Transaction<'_>, version: i64) -> Result<
 }
 
 #[allow(unused_variables)]
-fn migrate_step_90408f65(transaction: &Transaction<'_>, version: i64) -> Result<()> {
-    if version < 9 && table_exists(transaction, "briefs")? {
-        if !table_has_column(transaction, "briefs", "preamble_preview")? {
-            transaction.execute_batch(
-                "ALTER TABLE briefs ADD COLUMN preamble_preview TEXT NOT NULL DEFAULT '';",
-            )?;
-        }
+fn migrate_step_b119daf6(transaction: &Transaction<'_>, version: i64) -> Result<()> {
+    if version < 9
+        && table_exists(transaction, "briefs")?
+        && !table_has_column(transaction, "briefs", "preamble_preview")?
+    {
+        transaction.execute_batch(
+            "ALTER TABLE briefs ADD COLUMN preamble_preview TEXT NOT NULL DEFAULT '';",
+        )?;
+    }
+    Ok(())
+}
+
+#[allow(unused_variables)]
+fn migrate_step_d76a0e64(transaction: &Transaction<'_>, version: i64) -> Result<()> {
+    if version < 12 && table_exists(transaction, "briefs")? {
         let scopes: Vec<String> = {
             let mut statement = transaction.prepare("SELECT scope FROM briefs ORDER BY scope")?;
             let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
             rows.collect::<std::result::Result<_, _>>()?
         };
         for scope in scopes {
-            let (goal, constraints_json, verification_json): (String, String, String) = transaction
-                .query_row(
-                    "SELECT goal, constraints_json, verification_json FROM briefs WHERE scope = ?1",
-                    params![scope],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            for (kind, column) in [
+                ("constraint", "constraints_json"),
+                ("verification", "verification_json"),
+            ] {
+                transaction.execute(
+                    "DELETE FROM brief_items WHERE scope = ?1 AND kind = ?2",
+                    params![scope, kind],
                 )?;
-            let constraints: Vec<String> = serde_json::from_str(&constraints_json)?;
-            let verification_commands: Vec<String> = serde_json::from_str(&verification_json)?;
-            let preview = brief_preamble_preview(&goal, &constraints, &verification_commands);
+                transaction.execute(
+                    "DELETE FROM brief_item_previews WHERE scope = ?1 AND kind = ?2",
+                    params![scope, kind],
+                )?;
+                let query = format!(
+                    "SELECT json_each.value FROM briefs, json_each(briefs.{column})
+                     WHERE scope = ?1 ORDER BY json_each.key"
+                );
+                let mut statement = transaction.prepare(&query)?;
+                let mut rows = statement.query(params![scope])?;
+                let mut insert = transaction.prepare(
+                    "INSERT INTO brief_items(scope, kind, item_index, value)
+                     VALUES (?1, ?2, ?3, ?4)",
+                )?;
+                let mut insert_preview = transaction.prepare(
+                    "INSERT INTO brief_item_previews(scope, kind, item_index, value_preview)
+                     VALUES (?1, ?2, ?3, ?4)",
+                )?;
+                let mut index = 0_i64;
+                while let Some(row) = rows.next()? {
+                    let value = row.get::<_, String>(0)?;
+                    insert.execute(params![scope, kind, index, value])?;
+                    insert_preview.execute(params![
+                        scope,
+                        kind,
+                        index,
+                        brief_item_preview(&value)
+                    ])?;
+                    index += 1;
+                }
+            }
+            let goal: String = transaction.query_row(
+                "SELECT goal FROM briefs WHERE scope = ?1",
+                params![scope],
+                |row| row.get(0),
+            )?;
+            let preview = merged_brief_preamble_preview(transaction, &scope, &goal, None, None)?;
             transaction.execute(
                 "UPDATE briefs SET preamble_preview = ?2 WHERE scope = ?1",
                 params![scope, preview],
+            )?;
+        }
+        if table_has_column(transaction, "briefs", "constraints_json")? {
+            transaction.execute_batch(
+                "ALTER TABLE briefs DROP COLUMN constraints_json;
+                 ALTER TABLE briefs DROP COLUMN verification_json;",
             )?;
         }
     }

@@ -50,10 +50,22 @@ impl ContextStore {
             "CREATE TABLE IF NOT EXISTS briefs (
                 scope TEXT PRIMARY KEY,
                 goal TEXT NOT NULL,
-                constraints_json TEXT NOT NULL,
-                verification_json TEXT NOT NULL,
                 preamble_preview TEXT NOT NULL DEFAULT '',
                 updated_at INTEGER NOT NULL
+            ) STRICT, WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS brief_items (
+                scope TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                item_index INTEGER NOT NULL,
+                value TEXT NOT NULL,
+                PRIMARY KEY (scope, kind, item_index)
+            ) STRICT, WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS brief_item_previews (
+                scope TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                item_index INTEGER NOT NULL,
+                value_preview TEXT NOT NULL,
+                PRIMARY KEY (scope, kind, item_index)
             ) STRICT, WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS entries (
                 scope TEXT NOT NULL,
@@ -138,27 +150,23 @@ impl ContextStore {
         }
         let scope_key = scope.storage_key();
         let now = now_ms();
-        let constraints_json = serde_json::to_string(constraints)?;
-        let verification_json = serde_json::to_string(verification_commands)?;
         let preamble_preview = brief_preamble_preview(goal, constraints, verification_commands);
         let transaction = self.connection.transaction()?;
         transaction.execute(
-            "INSERT INTO briefs(scope, goal, constraints_json, verification_json, preamble_preview, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            "INSERT INTO briefs(scope, goal, preamble_preview, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(scope) DO UPDATE SET
                 goal = excluded.goal,
-                constraints_json = excluded.constraints_json,
-                verification_json = excluded.verification_json,
                 preamble_preview = excluded.preamble_preview,
                 updated_at = excluded.updated_at",
-            params![
-                scope_key,
-                goal,
-                constraints_json,
-                verification_json,
-                preamble_preview,
-                now
-            ],
+            params![scope_key, goal, preamble_preview, now],
+        )?;
+        replace_brief_items(&transaction, &scope_key, "constraint", constraints)?;
+        replace_brief_items(
+            &transaction,
+            &scope_key,
+            "verification",
+            verification_commands,
         )?;
         insert_event(
             &transaction,
@@ -190,21 +198,19 @@ impl ContextStore {
         }
         let scope_key = scope.storage_key();
         let now = now_ms();
-        let constraints_json = constraints.map(serde_json::to_string).transpose()?;
-        let verification_json = verification_commands
-            .map(serde_json::to_string)
-            .transpose()?;
         let transaction = self.connection.transaction()?;
-        transaction.execute(
-            "INSERT INTO briefs(scope, goal, constraints_json, verification_json, updated_at)
-             VALUES (?1, ?2, COALESCE(?3, '[]'), COALESCE(?4, '[]'), ?5)
-             ON CONFLICT(scope) DO UPDATE SET
-                goal = excluded.goal,
-                constraints_json = COALESCE(?3, briefs.constraints_json),
-                verification_json = COALESCE(?4, briefs.verification_json),
-                updated_at = excluded.updated_at",
-            params![scope_key, goal, constraints_json, verification_json, now],
-        )?;
+        merge_brief_row(&transaction, &scope_key, goal, now)?;
+        if let Some(constraints) = constraints {
+            replace_brief_items(&transaction, &scope_key, "constraint", constraints)?;
+        }
+        if let Some(verification_commands) = verification_commands {
+            replace_brief_items(
+                &transaction,
+                &scope_key,
+                "verification",
+                verification_commands,
+            )?;
+        }
         insert_event(
             &transaction,
             &scope_key,
@@ -213,33 +219,70 @@ impl ContextStore {
             None,
             now,
         )?;
-        let (goal, constraints_json, verification_json, updated_at) = transaction.query_row(
-            "SELECT goal, constraints_json, verification_json, updated_at
-             FROM briefs WHERE scope = ?1",
-            params![scope_key],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, i64>(3)?,
-                ))
-            },
-        )?;
-        let constraints: Vec<String> = serde_json::from_str(&constraints_json)?;
-        let verification_commands: Vec<String> = serde_json::from_str(&verification_json)?;
-        let preamble_preview = brief_preamble_preview(&goal, &constraints, &verification_commands);
+        let constraints = brief_item_values(&transaction, &scope_key, "constraint")?;
+        let verification_commands = brief_item_values(&transaction, &scope_key, "verification")?;
+        let preamble_preview = brief_preamble_preview(goal, &constraints, &verification_commands);
         transaction.execute(
             "UPDATE briefs SET preamble_preview = ?2 WHERE scope = ?1",
             params![scope_key, preamble_preview],
         )?;
         transaction.commit()?;
         Ok(RunBrief {
-            goal: shared_text(&goal),
+            goal: shared_text(goal),
             constraints: shared_texts(&constraints),
             verification_commands: shared_texts(&verification_commands),
-            updated_at: Some(time(updated_at)),
+            updated_at: Some(time(now)),
         })
+    }
+
+
+    /// Merges a brief without materializing unchanged constraint or verification values.
+    pub fn merge_brief_compact(
+        &mut self,
+        scope: ContextScope,
+        goal: &str,
+        constraints: Option<&[String]>,
+        verification_commands: Option<&[String]>,
+    ) -> Result<()> {
+        if goal.trim().is_empty() {
+            return Err(invalid("brief goal cannot be empty"));
+        }
+        let scope_key = scope.storage_key();
+        let now = now_ms();
+        let transaction = self.connection.transaction()?;
+        merge_brief_row(&transaction, &scope_key, goal, now)?;
+        if let Some(constraints) = constraints {
+            replace_brief_items(&transaction, &scope_key, "constraint", constraints)?;
+        }
+        if let Some(verification_commands) = verification_commands {
+            replace_brief_items(
+                &transaction,
+                &scope_key,
+                "verification",
+                verification_commands,
+            )?;
+        }
+        insert_event(
+            &transaction,
+            &scope_key,
+            ContextUpdateKind::Brief,
+            None,
+            None,
+            now,
+        )?;
+        let preamble_preview = merged_brief_preamble_preview(
+            &transaction,
+            &scope_key,
+            goal,
+            constraints,
+            verification_commands,
+        )?;
+        transaction.execute(
+            "UPDATE briefs SET preamble_preview = ?2 WHERE scope = ?1",
+            params![scope_key, preamble_preview],
+        )?;
+        transaction.commit()?;
+        Ok(())
     }
 
 

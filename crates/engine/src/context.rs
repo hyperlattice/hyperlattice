@@ -136,6 +136,156 @@ use migrate::{table_exists, table_has_column};
 
 
 
+pub(super) fn brief_item_preview(value: &str) -> String {
+    cap_utf8(value, BRIEF_PREAMBLE_PREVIEW_BYTES + 1).to_owned()
+}
+
+pub(super) fn replace_brief_items(
+    connection: &Connection,
+    scope_key: &str,
+    kind: &str,
+    values: &[String],
+) -> Result<()> {
+    connection.execute(
+        "DELETE FROM brief_items WHERE scope = ?1 AND kind = ?2",
+        params![scope_key, kind],
+    )?;
+    connection.execute(
+        "DELETE FROM brief_item_previews WHERE scope = ?1 AND kind = ?2",
+        params![scope_key, kind],
+    )?;
+    let mut insert = connection.prepare_cached(
+        "INSERT INTO brief_items(scope, kind, item_index, value)
+         VALUES (?1, ?2, ?3, ?4)",
+    )?;
+    let mut insert_preview = connection.prepare_cached(
+        "INSERT INTO brief_item_previews(scope, kind, item_index, value_preview)
+         VALUES (?1, ?2, ?3, ?4)",
+    )?;
+    for (index, value) in values.iter().enumerate() {
+        let index = index as i64;
+        insert.execute(params![scope_key, kind, index, value])?;
+        insert_preview.execute(params![scope_key, kind, index, brief_item_preview(value)])?;
+    }
+    Ok(())
+}
+
+pub(super) fn brief_item_values(connection: &Connection, scope_key: &str, kind: &str) -> Result<Vec<String>> {
+    let mut statement = connection.prepare_cached(
+        "SELECT value FROM brief_items
+         WHERE scope = ?1 AND kind = ?2 ORDER BY item_index",
+    )?;
+    let rows = statement.query_map(params![scope_key, kind], |row| row.get::<_, String>(0))?;
+    Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+}
+
+pub(super) fn merge_brief_row(connection: &Connection, scope_key: &str, goal: &str, now: i64) -> Result<()> {
+    connection.execute(
+        "INSERT INTO briefs(scope, goal, updated_at)
+         VALUES (?1, ?2, ?3)
+         ON CONFLICT(scope) DO UPDATE SET
+            goal = excluded.goal,
+            updated_at = excluded.updated_at",
+        params![scope_key, goal, now],
+    )?;
+    Ok(())
+}
+
+pub(super) fn push_brief_section_values<S: AsRef<str>>(
+    output: &mut String,
+    heading: &str,
+    values: &[S],
+    max_bytes: usize,
+) {
+    let mut first = true;
+    for value in values {
+        if first {
+            push_bounded(output, heading, max_bytes);
+            first = false;
+        }
+        push_bounded(output, "- ", max_bytes);
+        push_bounded(output, value.as_ref(), max_bytes);
+        push_bounded(output, "\n", max_bytes);
+        if output.len() >= max_bytes {
+            break;
+        }
+    }
+}
+
+pub(super) fn push_stored_brief_section(
+    connection: &Connection,
+    scope_key: &str,
+    kind: &str,
+    output: &mut String,
+    heading: &str,
+    max_bytes: usize,
+) -> Result<()> {
+    let mut statement = connection.prepare_cached(
+        "SELECT value_preview FROM brief_item_previews
+         WHERE scope = ?1 AND kind = ?2 ORDER BY item_index",
+    )?;
+    let mut rows = statement.query(params![scope_key, kind])?;
+    let mut first = true;
+    while let Some(row) = rows.next()? {
+        let value = row.get_ref(0)?.as_str()?;
+        if first {
+            push_bounded(output, heading, max_bytes);
+            first = false;
+        }
+        push_bounded(output, "- ", max_bytes);
+        push_bounded(output, value, max_bytes);
+        push_bounded(output, "\n", max_bytes);
+        if output.len() >= max_bytes {
+            break;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn merged_brief_preamble_preview(
+    connection: &Connection,
+    scope_key: &str,
+    goal: &str,
+    constraints: Option<&[String]>,
+    verification_commands: Option<&[String]>,
+) -> Result<String> {
+    let mut output = String::new();
+    let max_bytes = BRIEF_PREAMBLE_PREVIEW_BYTES;
+    push_bounded(&mut output, "Goal: ", max_bytes);
+    push_bounded(&mut output, goal, max_bytes);
+    push_bounded(&mut output, "\n", max_bytes);
+    if let Some(constraints) = constraints {
+        push_brief_section_values(&mut output, "Constraints:\n", constraints, max_bytes);
+    } else {
+        push_stored_brief_section(
+            connection,
+            scope_key,
+            "constraint",
+            &mut output,
+            "Constraints:\n",
+            max_bytes,
+        )?;
+    }
+    if let Some(verification_commands) = verification_commands {
+        push_brief_section_values(
+            &mut output,
+            "Verification commands:\n",
+            verification_commands,
+            max_bytes,
+        );
+    } else {
+        push_stored_brief_section(
+            connection,
+            scope_key,
+            "verification",
+            &mut output,
+            "Verification commands:\n",
+            max_bytes,
+        )?;
+    }
+    Ok(output)
+}
+
 pub(super) fn brief_preamble_preview<S: AsRef<str>>(
     goal: &str,
     constraints: &[S],
@@ -965,6 +1115,19 @@ mod tests {
             store.brief(scope()).unwrap().unwrap().constraints,
             shared_texts(&["legacy constraint".to_owned()])
         );
+        assert!(!table_has_column(&store.connection, "briefs", "constraints_json").unwrap());
+        assert!(!table_has_column(&store.connection, "briefs", "verification_json").unwrap());
+        for table in ["brief_items", "brief_item_previews"] {
+            let rows: i64 = store
+                .connection
+                .query_row(
+                    &format!("SELECT count(*) FROM {table} WHERE scope = ?1"),
+                    params![scope().storage_key()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(rows, 2);
+        }
     }
 
     #[test]
@@ -1125,6 +1288,63 @@ mod tests {
         assert!(preamble.contains("Goal: second goal"), "{preamble}");
         assert!(preamble.contains("- constraint"), "{preamble}");
         assert!(preamble.contains("- verify"), "{preamble}");
+    }
+
+    #[test]
+    fn compact_brief_merge_preserves_unspecified_items() {
+        let (_dir, mut store) = store();
+        let constraint = format!("constraint-{}-tail", "x".repeat(20000));
+        store
+            .set_brief(
+                scope(),
+                "first goal",
+                std::slice::from_ref(&constraint),
+                &["verify".to_owned()],
+            )
+            .unwrap();
+        store
+            .merge_brief_compact(scope(), "second goal", None, None)
+            .unwrap();
+        let brief = store.brief(scope()).unwrap().unwrap();
+        assert_eq!(
+            brief.constraints,
+            shared_texts(std::slice::from_ref(&constraint))
+        );
+        assert_eq!(
+            brief.verification_commands,
+            shared_texts(&["verify".to_owned()])
+        );
+        let preview: String = store
+            .connection
+            .query_row(
+                "SELECT preamble_preview FROM briefs WHERE scope = ?1",
+                params![scope().storage_key()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            preview,
+            brief_preamble_preview(
+                "second goal",
+                &brief.constraints,
+                &brief.verification_commands
+            )
+        );
+
+        store
+            .merge_brief_compact(
+                scope(),
+                "third goal",
+                Some(&["replacement".to_owned()]),
+                None,
+            )
+            .unwrap();
+        let brief = store.brief(scope()).unwrap().unwrap();
+        assert_eq!(brief.constraints, shared_texts(&["replacement".to_owned()]));
+        assert_eq!(
+            brief.verification_commands,
+            shared_texts(&["verify".to_owned()])
+        );
     }
 
     #[test]
