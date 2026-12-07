@@ -528,15 +528,27 @@ impl CloudFleetDriver {
 
     /// Performs one incremental fleet synchronization tick.
     pub async fn sync(&mut self) -> Result<CloudFleetSyncOutcome, CloudError> {
-        self.backend
-            .sync_fleet(
+        let mut externally_removed = Vec::new();
+        let outcome = self
+            .backend
+            .sync_fleet_matching(
                 &self.query,
                 &mut self.sync_state,
                 &mut self.directory,
                 &mut self.caches,
                 self.max_in_flight,
+                |session| {
+                    if session.is_archived {
+                        externally_removed.push(session.session_id.clone());
+                    }
+                    true
+                },
             )
-            .await
+            .await?;
+        for session_id in externally_removed {
+            self.stream_caches.remove(&session_id);
+        }
+        Ok(outcome)
     }
 
     pub fn attach_command(&self, session_id_or_url: impl AsRef<OsStr>) -> CommandSpec {
