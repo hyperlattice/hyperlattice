@@ -78,11 +78,11 @@ fn replay_file(path: &Path) -> Vec<StoredSession> {
     replay_reader(file)
 }
 
-fn scan_reader(file: File) -> (Vec<StoredSession>, u64) {
+fn scan_reader(file: File) -> io::Result<(Vec<StoredSession>, u64)> {
     let mut reader = BufReader::new(file);
     let mut magic = [0_u8; 8];
     if reader.read_exact(&mut magic).is_err() || magic != *MAGIC {
-        return (Vec::new(), 0);
+        return Ok((Vec::new(), 0));
     }
     let mut valid_end = MAGIC.len() as u64;
     let mut sessions: HashMap<SessionId, StoredSession> = HashMap::new();
@@ -90,19 +90,24 @@ fn scan_reader(file: File) -> (Vec<StoredSession>, u64) {
         let mut len_bytes = [0_u8; 4];
         match reader.read_exact(&mut len_bytes) {
             Ok(()) => {}
-            Err(_) => break,
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => break,
+            Err(error) => return Err(error),
         }
         let len = u32::from_le_bytes(len_bytes);
         if !(2..=MAX_OP_BYTES).contains(&len) {
             break;
         }
         let mut tag = [0_u8; 1];
-        if reader.read_exact(&mut tag).is_err() {
-            break;
+        match reader.read_exact(&mut tag) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => break,
+            Err(error) => return Err(error),
         }
         let mut payload = vec![0_u8; len as usize - 1];
-        if reader.read_exact(&mut payload).is_err() {
-            break;
+        match reader.read_exact(&mut payload) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => break,
+            Err(error) => return Err(error),
         }
         match tag[0] {
             OP_SNAPSHOT => {
@@ -145,11 +150,13 @@ fn scan_reader(file: File) -> (Vec<StoredSession>, u64) {
     }
     let mut sessions: Vec<_> = sessions.into_values().collect();
     sessions.sort_by(|left, right| left.id.as_str().cmp(right.id.as_str()));
-    (sessions, valid_end)
+    Ok((sessions, valid_end))
 }
 
 fn replay_reader(file: File) -> Vec<StoredSession> {
-    scan_reader(file).0
+    scan_reader(file)
+        .map(|(sessions, _)| sessions)
+        .unwrap_or_default()
 }
 
 pub fn load_persisted_sessions(root: &Path) -> Vec<StoredSession> {
@@ -187,7 +194,7 @@ impl MetadataPersistence {
             file.flush()?;
             offset = MAGIC.len() as u64;
         } else {
-            let (_, valid_end) = scan_reader(File::open(&path)?);
+            let (_, valid_end) = scan_reader(File::open(&path)?)?;
             if valid_end < offset {
                 file.set_len(valid_end)?;
                 offset = valid_end;
