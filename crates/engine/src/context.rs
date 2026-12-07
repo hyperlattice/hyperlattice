@@ -87,6 +87,7 @@ impl ContextStore {
     }
 
     fn initialize(path: &Path) -> Result<Self> {
+        ensure_private_file(path)?;
         let connection = Connection::open(path)?;
         connection.busy_timeout(Duration::from_secs(5))?;
         connection.pragma_update(None, "journal_mode", "WAL")?;
@@ -613,6 +614,23 @@ impl ContextStore {
     }
 }
 
+fn ensure_private_file(path: &Path) -> Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
 fn is_lock_contention(error: &rusqlite::Error) -> bool {
     matches!(
         error,
@@ -761,6 +779,18 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = ContextStore::open(dir.path()).unwrap();
         (dir, store)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn database_is_private_to_the_owner() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, _store) = store();
+        let permissions = std::fs::metadata(dir.path().join("context.sqlite3"))
+            .unwrap()
+            .permissions();
+        assert_eq!(permissions.mode() & 0o777, 0o600);
     }
 
     #[test]
