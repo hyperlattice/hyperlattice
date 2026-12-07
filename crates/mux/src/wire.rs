@@ -546,7 +546,7 @@ pub fn encode_input(pane: &PaneId, bytes: &[u8]) -> Bytes {
     Bytes::from(out)
 }
 
-pub fn decode_input(payload: &[u8]) -> Option<(String, &[u8])> {
+pub fn decode_input(payload: &Bytes) -> Option<(&str, Bytes)> {
     if payload.len() < 2 {
         return None;
     }
@@ -554,8 +554,8 @@ pub fn decode_input(payload: &[u8]) -> Option<(String, &[u8])> {
     if payload.len() < 2 + len {
         return None;
     }
-    let id = std::str::from_utf8(&payload[2..2 + len]).ok()?.to_owned();
-    Some((id, &payload[2 + len..]))
+    let id = std::str::from_utf8(&payload[2..2 + len]).ok()?;
+    Some((id, payload.slice(2 + len..)))
 }
 
 pub fn encode_event(event: &Event) -> std::io::Result<Frame> {

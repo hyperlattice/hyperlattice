@@ -297,12 +297,37 @@ type SharedClipboard = Arc<RwLock<Option<ClipboardData>>>;
 #[derive(Clone, Debug)]
 struct ClipboardData {
     selection: String,
-    bytes: bytes::Bytes,
+    encoded: Arc<str>,
+    byte_len: usize,
+    paste_cache: Arc<Mutex<Option<(u8, bytes::Bytes)>>>,
     updated_at: chrono::DateTime<chrono::Utc>,
+}
+
+fn clipboard_data(selection: String, encoded: &str) -> Result<ClipboardData> {
+    let decoded = base64::engine::general_purpose::STANDARD.decode(encoded)?;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(&decoded);
+    Ok(ClipboardData {
+        selection,
+        encoded: encoded.into(),
+        byte_len: decoded.len(),
+        paste_cache: Arc::new(Mutex::new(None)),
+        updated_at: chrono::Utc::now(),
+    })
+}
+
+fn clipboard_paste_payload(encoded: &str, selection: u8) -> bytes::Bytes {
+    let mut payload = Vec::with_capacity(encoded.len() + 8);
+    payload.extend_from_slice(b"\x1b]52;");
+    payload.push(selection);
+    payload.push(b';');
+    payload.extend_from_slice(encoded.as_bytes());
+    payload.push(b'\x07');
+    payload.into()
 }
 
 struct PaneCallbacks {
     replies: Vec<u8>,
+    reply_chunks: Vec<bytes::Bytes>,
     title: Option<Option<Vec<u8>>>,
     window_title: Option<Vec<u8>>,
     icon_title: Option<Vec<u8>>,
@@ -340,6 +365,7 @@ impl PaneCallbacks {
             resize: None,
             clipboard,
             copied: None,
+            reply_chunks: Vec::new(),
         }
     }
 }
@@ -509,38 +535,42 @@ impl vt100::Callbacks for PaneCallbacks {
         {
             return;
         }
-        let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(data) else {
+        let selection = String::from_utf8_lossy(ty).into_owned();
+        let Ok(data) = clipboard_data(selection.clone(), encoded) else {
             return;
         };
-        let selection = String::from_utf8_lossy(ty).into_owned();
-        let byte_len = decoded.len();
-        *self.clipboard.write().unwrap() = Some(ClipboardData {
-            selection: selection.clone(),
-            bytes: bytes::Bytes::from(decoded),
-            updated_at: chrono::Utc::now(),
-        });
+        let byte_len = data.byte_len;
+        *self.clipboard.write().unwrap() = Some(data);
         self.copied = Some((selection, byte_len));
     }
 
     fn paste_from_clipboard(&mut self, _: &mut vt100::Screen, ty: &[u8]) {
-        let bytes = self
-            .clipboard
-            .read()
-            .unwrap()
-            .as_ref()
-            .map(|clipboard| clipboard.bytes.clone())
-            .unwrap_or_default();
-        let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes[..]);
+        let clipboard = self.clipboard.read().unwrap().clone();
         let selection = ty
             .iter()
             .copied()
             .find(|byte| b"cpqs01234567".contains(byte))
             .unwrap_or(b'c');
-        self.replies.extend_from_slice(b"\x1b]52;");
-        self.replies.push(selection);
-        self.replies.push(b';');
-        self.replies.extend_from_slice(encoded.as_bytes());
-        self.replies.push(b'\x07');
+        let payload = if let Some(clipboard) = clipboard {
+            let mut cache = clipboard.paste_cache.lock().unwrap();
+            if cache
+                .as_ref()
+                .is_none_or(|(cached, _)| *cached != selection)
+            {
+                *cache = Some((
+                    selection,
+                    clipboard_paste_payload(&clipboard.encoded, selection),
+                ));
+            }
+            cache.as_ref().unwrap().1.clone()
+        } else {
+            clipboard_paste_payload("", selection)
+        };
+        if !self.replies.is_empty() {
+            self.reply_chunks
+                .push(bytes::Bytes::from(std::mem::take(&mut self.replies)));
+        }
+        self.reply_chunks.push(payload);
     }
 
     fn color_palette_query(&mut self, _: &mut vt100::Screen, index: u8, bel_terminated: bool) {
@@ -626,7 +656,7 @@ struct PaneHandle {
     pid: Option<u32>,
     argv: Vec<String>,
     core: Arc<Mutex<PaneCore>>,
-    input: Mutex<Option<std::sync::mpsc::SyncSender<Vec<u8>>>>,
+    input: Mutex<Option<std::sync::mpsc::SyncSender<bytes::Bytes>>>,
     master: Mutex<Option<Box<dyn MasterPty + Send>>>,
     killer: Mutex<Option<Box<dyn ChildKiller + Send + Sync>>>,
     input_locked: AtomicBool,
@@ -658,7 +688,7 @@ impl PaneHandle {
         }
     }
 
-    fn write_input(&self, bytes: &[u8]) -> Result<()> {
+    fn write_input(&self, bytes: bytes::Bytes) -> Result<()> {
         if self.input_locked.load(Ordering::Relaxed) {
             bail!("pane {} input is locked", self.id);
         }
@@ -667,7 +697,7 @@ impl PaneHandle {
             bail!("pane {} is closed", self.id);
         };
         input
-            .try_send(bytes.to_vec())
+            .try_send(bytes)
             .map_err(|_| eyre!("pane {} input queue is full or closed", self.id))
     }
 
@@ -729,14 +759,81 @@ struct Tombstone {
     sequence: u64,
 }
 
+type PaneTargetIndex = hashbrown::HashMap<String, Vec<PaneId>>;
+
 struct Inner {
     sessions: HashMap<SessionId, Session>,
     panes: HashMap<PaneId, Arc<PaneHandle>>,
+    pane_target_index: PaneTargetIndex,
     tombstones: HashMap<String, Tombstone>,
     next_tombstone: u64,
 }
 
 impl Inner {
+    fn insert_indexed(index: &mut PaneTargetIndex, key: String, pane: &PaneId) {
+        index.entry(key).or_default().push(pane.clone());
+    }
+
+    fn remove_indexed(index: &mut PaneTargetIndex, key: &str, pane: &PaneId) {
+        if let Some(entries) = index.get_mut(key) {
+            if let Some(position) = entries.iter().position(|entry| entry == pane) {
+                entries.remove(position);
+            }
+            if entries.is_empty() {
+                index.remove(key);
+            }
+        }
+    }
+
+    fn pane_prefix_key(pane: &PaneId) -> String {
+        pane.suffix()
+            .chars()
+            .filter(|ch| *ch != '-')
+            .take(6)
+            .collect()
+    }
+
+    fn index_pane(&mut self, pane: &PaneHandle) {
+        Self::insert_indexed(
+            &mut self.pane_target_index,
+            pane.id.short().to_owned(),
+            &pane.id,
+        );
+        Self::insert_indexed(
+            &mut self.pane_target_index,
+            Self::pane_prefix_key(&pane.id),
+            &pane.id,
+        );
+        if let Some(label) = pane.label.read().unwrap().clone()
+            && label.len() == 6
+        {
+            Self::insert_indexed(&mut self.pane_target_index, label, &pane.id);
+        }
+    }
+
+    fn unindex_pane(&mut self, pane: &PaneHandle) {
+        Self::remove_indexed(&mut self.pane_target_index, pane.id.short(), &pane.id);
+        let prefix = Self::pane_prefix_key(&pane.id);
+        Self::remove_indexed(&mut self.pane_target_index, &prefix, &pane.id);
+        if let Some(label) = pane.label.read().unwrap().clone() {
+            Self::remove_indexed(&mut self.pane_target_index, &label, &pane.id);
+        }
+    }
+
+    fn reindex_pane_label(&mut self, pane: &PaneHandle, old: Option<String>, new: Option<String>) {
+        if old == new {
+            return;
+        }
+        if let Some(old) = old {
+            Self::remove_indexed(&mut self.pane_target_index, &old, &pane.id);
+        }
+        if let Some(new) = new
+            && new.len() == 6
+        {
+            Self::insert_indexed(&mut self.pane_target_index, new, &pane.id);
+        }
+    }
+
     fn insert_tombstone(&mut self, id: String, kind: String, status: Option<i32>) {
         let sequence = self.next_tombstone;
         self.next_tombstone = self.next_tombstone.wrapping_add(1);
@@ -774,7 +871,7 @@ pub struct ServerState {
     inner: RwLock<Inner>,
     automations: Arc<RwLock<HashMap<String, crate::wire::AutomationInfo>>>,
     automation_inflight: Arc<AtomicUsize>,
-    events: broadcast::Sender<Event>,
+    events: broadcast::Sender<Arc<Event>>,
     shutdown: Arc<Notify>,
     endpoint: String,
     token: String,
@@ -782,6 +879,7 @@ pub struct ServerState {
     started: chrono::DateTime<chrono::Utc>,
     clipboard: SharedClipboard,
     next_capture_index: AtomicU64,
+    event_frames: Mutex<HashMap<u64, Frame>>,
 }
 
 fn automations_file(root: &Path) -> PathBuf {
@@ -827,6 +925,7 @@ impl ServerState {
             inner: RwLock::new(Inner {
                 sessions: HashMap::new(),
                 panes: HashMap::new(),
+                pane_target_index: PaneTargetIndex::default(),
                 tombstones: HashMap::new(),
                 next_tombstone: 0,
             }),
@@ -840,6 +939,7 @@ impl ServerState {
             started,
             clipboard: Arc::new(RwLock::new(None)),
             next_capture_index: AtomicU64::new(capture_index_seed),
+            event_frames: Mutex::new(HashMap::new()),
         }
     }
 
@@ -856,7 +956,17 @@ impl ServerState {
         event.window = window.cloned();
         event.pane = pane.cloned();
         event.data = data;
-        let _ = self.events.send(event.clone());
+        if self.events.receiver_count() > 0
+            && let Ok(frame) = wire::encode_event(&event)
+        {
+            let mut cache = self.event_frames.lock().unwrap();
+            if cache.len() >= 128 {
+                cache.clear();
+            }
+            cache.insert(event.sequence, frame);
+        }
+        let event = Arc::new(event);
+        let _ = self.events.send(Arc::clone(&event));
         self.run_automations(&event);
     }
 
@@ -884,7 +994,13 @@ impl ServerState {
     }
 
     fn run_automations(&self, event: &Event) {
-        let matches: Vec<crate::wire::AutomationInfo> = self
+        struct AutomationMatch {
+            id: String,
+            once: bool,
+            command: Vec<String>,
+        }
+
+        let matches: Vec<AutomationMatch> = self
             .automations
             .read()
             .unwrap()
@@ -895,9 +1011,25 @@ impl ServerState {
                         self.automation_session_matches(filter, event.session.as_ref())
                     })
             })
-            .cloned()
+            .map(|automation| AutomationMatch {
+                id: automation.id.clone(),
+                once: automation.once,
+                command: automation.command.clone(),
+            })
             .collect();
-        for mut automation in matches {
+        if matches.is_empty() {
+            return;
+        }
+        let event_json: Arc<str> = serde_json::to_string(event).unwrap_or_default().into();
+        let event_kind: Arc<str> = event.kind.as_str().into();
+        let event_session: Option<Arc<str>> = event
+            .session
+            .as_ref()
+            .map(|session| session.as_str().into());
+        let event_window: Option<Arc<str>> =
+            event.window.as_ref().map(|window| window.as_str().into());
+        let event_pane: Option<Arc<str>> = event.pane.as_ref().map(|pane| pane.as_str().into());
+        for automation in matches {
             let inflight = Arc::clone(&self.automation_inflight);
             if inflight.fetch_add(1, Ordering::Relaxed) >= MAX_AUTOMATION_PROCESSES {
                 inflight.fetch_sub(1, Ordering::Relaxed);
@@ -911,7 +1043,6 @@ impl ServerState {
                     removed_once = true;
                 } else if let Some(stored) = stored_automations.get_mut(&automation.id) {
                     stored.runs += 1;
-                    automation.runs = stored.runs;
                 }
             }
             if removed_once {
@@ -920,11 +1051,11 @@ impl ServerState {
             let guard = AutomationInflightGuard(inflight);
             let automation_id = automation.id.clone();
             let automations = Arc::clone(&self.automations);
-            let event_json = serde_json::to_string(event).unwrap_or_default();
-            let event_kind = event.kind.clone();
-            let event_session = event.session.as_ref().map(ToString::to_string);
-            let event_window = event.window.as_ref().map(ToString::to_string);
-            let event_pane = event.pane.as_ref().map(ToString::to_string);
+            let event_json = Arc::clone(&event_json);
+            let event_kind = Arc::clone(&event_kind);
+            let event_session = event_session.clone();
+            let event_window = event_window.clone();
+            let event_pane = event_pane.clone();
             std::thread::spawn(move || {
                 let _guard = guard;
                 let Some((program, args)) = automation.command.split_first() else {
@@ -932,17 +1063,17 @@ impl ServerState {
                 };
                 let mut command = std::process::Command::new(program);
                 command.args(args);
-                command.env("HL_MUX_EVENT_JSON", event_json);
-                command.env("HL_MUX_EVENT_KIND", event_kind);
+                command.env("HL_MUX_EVENT_JSON", event_json.as_ref());
+                command.env("HL_MUX_EVENT_KIND", event_kind.as_ref());
                 command.env("HL_MUX_AUTOMATION_ID", &automation_id);
                 if let Some(session) = event_session {
-                    command.env("HL_MUX_SESSION", session);
+                    command.env("HL_MUX_SESSION", session.as_ref());
                 }
                 if let Some(window) = event_window {
-                    command.env("HL_MUX_WINDOW", window);
+                    command.env("HL_MUX_WINDOW", window.as_ref());
                 }
                 if let Some(pane) = event_pane {
-                    command.env("HL_MUX_PANE", pane);
+                    command.env("HL_MUX_PANE", pane.as_ref());
                 }
                 let result = command.spawn().and_then(|mut child| child.wait());
                 if let Some(stored) = automations.write().unwrap().get_mut(&automation_id) {
@@ -1062,10 +1193,9 @@ async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result
             }
             wire::FRAME_INPUT => {
                 if let Some((pane, bytes)) = wire::decode_input(&frame.payload) {
-                    let pane_id = PaneId::from_str_lenient(&pane);
                     let handle = {
                         let inner = state.inner.read().unwrap();
-                        inner.panes.get(&pane_id).cloned()
+                        inner.panes.get(pane).cloned()
                     };
                     if let Some(handle) = handle {
                         let _ = handle.write_input(bytes);
@@ -1211,7 +1341,7 @@ async fn handle_request(
         } => {
             let bytes = base64::engine::general_purpose::STANDARD.decode(data_base64)?;
             let pane = resolve_pane(&state, Some(&pane), session.as_deref())?;
-            pane.write_input(&bytes)?;
+            pane.write_input(bytes::Bytes::from(bytes))?;
             Ok(Response::Done)
         }
         Request::Capture {
@@ -1437,13 +1567,9 @@ fn set_clipboard(state: &Arc<ServerState>, selection: &str, data_base64: &str) -
     if decoded_len > MAX_CLIPBOARD_BYTES {
         bail!("clipboard payload exceeds {MAX_CLIPBOARD_BYTES} bytes");
     }
-    let bytes = base64::engine::general_purpose::STANDARD.decode(data_base64)?;
-    let byte_len = bytes.len();
-    *state.clipboard.write().unwrap() = Some(ClipboardData {
-        selection: selection.to_owned(),
-        bytes: bytes::Bytes::from(bytes),
-        updated_at: chrono::Utc::now(),
-    });
+    let data = clipboard_data(selection.to_owned(), data_base64)?;
+    let byte_len = data.byte_len;
+    *state.clipboard.write().unwrap() = Some(data);
     state.event_for(
         "clipboard_changed",
         None,
@@ -1466,8 +1592,8 @@ fn get_clipboard(state: &Arc<ServerState>, selection: Option<&str>) -> Result<Re
     };
     Ok(Response::Clipboard(ClipboardContents {
         selection: clipboard.selection,
-        bytes_base64: base64::engine::general_purpose::STANDARD.encode(&clipboard.bytes[..]),
-        byte_len: clipboard.bytes.len(),
+        bytes_base64: clipboard.encoded.to_string(),
+        byte_len: clipboard.byte_len,
         updated_at: clipboard.updated_at,
     }))
 }
@@ -1510,7 +1636,7 @@ fn spawn_process(
     drop(pty.slave);
     let pid = child.process_id();
     let killer = child.clone_killer();
-    let (input, input_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(64);
+    let (input, input_rx) = std::sync::mpsc::sync_channel::<bytes::Bytes>(64);
     std::thread::spawn(move || {
         for bytes in input_rx {
             if writer
@@ -1572,7 +1698,10 @@ fn spawn_process(
                 core.output_bytes += count as u64;
                 core.capture_revision += 1;
                 let callbacks = core.parser.callbacks_mut();
-                let replies = std::mem::take(&mut callbacks.replies);
+                let mut replies = std::mem::take(&mut callbacks.reply_chunks);
+                if !callbacks.replies.is_empty() {
+                    replies.push(bytes::Bytes::from(std::mem::take(&mut callbacks.replies)));
+                }
                 let title = callbacks.title.take();
                 let resize = callbacks.resize.take();
                 let clipboard_copy = callbacks.copied.take();
@@ -1583,8 +1712,8 @@ fn spawn_process(
                 }
                 (replies, title, resize, clipboard_copy)
             };
-            if !replies.is_empty() {
-                let _ = read_input.send(replies);
+            for reply in replies {
+                let _ = read_input.send(reply);
             }
             if let Some((rows, cols)) = resize {
                 let mut core = read_core.lock().unwrap();
@@ -1740,6 +1869,7 @@ fn new_session(
     };
     {
         let mut inner = state.inner.write().unwrap();
+        inner.index_pane(&pane);
         inner.panes.insert(pane_id.clone(), pane);
         inner.sessions.insert(session_id.clone(), session);
     }
@@ -1858,6 +1988,25 @@ fn resolve_window_in(session: &Session, target: Option<&str>) -> Result<usize> {
     }
 }
 
+fn indexed_pane_matches(inner: &Inner, target: &str) -> Option<Vec<Arc<PaneHandle>>> {
+    if target.len() != 6 {
+        return None;
+    }
+    let mut ids = Vec::new();
+    if let Some(matches) = inner.pane_target_index.get(target) {
+        for id in matches {
+            if !ids.contains(id) {
+                ids.push(id.clone());
+            }
+        }
+    }
+    Some(
+        ids.into_iter()
+            .filter_map(|id| inner.panes.get(&id).cloned())
+            .collect(),
+    )
+}
+
 fn resolve_pane(
     state: &Arc<ServerState>,
     target: Option<&str>,
@@ -1895,21 +2044,32 @@ fn resolve_pane(
     {
         return Ok(pane.clone());
     }
-    let matches: Vec<_> = inner
-        .panes
-        .values()
-        .filter(|pane| {
-            if let Some(session) = session_filter.as_ref()
-                && pane.session_id() != *session
-            {
-                return false;
-            }
-            pane.id.as_str() == target
-                || pane.label.read().unwrap().as_deref() == Some(target)
-                || matches_id(pane.id.as_str(), target)
-        })
-        .cloned()
-        .collect();
+    let matches: Vec<_> = if let Some(indexed) = indexed_pane_matches(&inner, target) {
+        indexed
+            .into_iter()
+            .filter(|pane| {
+                session_filter
+                    .as_ref()
+                    .is_none_or(|session| pane.session_id() == *session)
+            })
+            .collect()
+    } else {
+        inner
+            .panes
+            .values()
+            .filter(|pane| {
+                if let Some(session) = session_filter.as_ref()
+                    && pane.session_id() != *session
+                {
+                    return false;
+                }
+                pane.id.as_str() == target
+                    || pane.label.read().unwrap().as_deref() == Some(target)
+                    || matches_id(pane.id.as_str(), target)
+            })
+            .cloned()
+            .collect()
+    };
     match matches.len() {
         0 => Err(eyre!("pane not found: {target}")),
         1 => Ok(matches[0].clone()),
@@ -2141,6 +2301,7 @@ fn create_pane(
         };
         session.revision += 1;
         let revision = session.revision;
+        inner.index_pane(&pane);
         inner.panes.insert(pane_id.clone(), pane);
         (window_id, revision)
     };
@@ -2742,6 +2903,7 @@ fn close_pane_by_id(state: &Arc<ServerState>, pane_id: &PaneId, explicit: bool) 
         }
         let removed = inner.panes.remove(pane_id);
         if let Some(removed) = removed {
+            inner.unindex_pane(&removed);
             let status = removed.core.lock().unwrap().status.clone();
             let code = match status {
                 PaneStatus::Exited(code) => Some(code),
@@ -3425,9 +3587,11 @@ fn rename_target(
                 let pane = selected
                     .pane
                     .as_ref()
-                    .and_then(|pane| inner.panes.get(pane))
+                    .and_then(|pane| inner.panes.get(pane).cloned())
                     .ok_or_else(|| eyre!("pane closed before it could be renamed"))?;
+                let old_label = pane.label.read().unwrap().clone();
                 *pane.label.write().unwrap() = label.clone();
+                inner.reindex_pane_label(&pane, old_label, label.clone());
             }
             "window" => {
                 let session = inner
@@ -3660,6 +3824,19 @@ fn window_for_pane(
         .map(|window| window.id.clone())
 }
 
+fn cached_event_frame(state: &Arc<ServerState>, event: &Event) -> std::io::Result<Frame> {
+    let mut cache = state.event_frames.lock().unwrap();
+    if let Some(frame) = cache.get(&event.sequence) {
+        return Ok(frame.clone());
+    }
+    let frame = wire::encode_event(event)?;
+    if cache.len() >= 128 {
+        cache.clear();
+    }
+    cache.insert(event.sequence, frame.clone());
+    Ok(frame)
+}
+
 fn subscribe_events(
     state: Arc<ServerState>,
     session: Option<String>,
@@ -3687,7 +3864,7 @@ fn subscribe_events(
                     {
                         continue;
                     }
-                    let Ok(frame) = wire::encode_event(&event) else {
+                    let Ok(frame) = cached_event_frame(&state, &event) else {
                         continue;
                     };
                     if outgoing.try_send(frame).is_err() {
@@ -3852,6 +4029,24 @@ mod tests {
     use crate::model::{PaneId, WindowId};
     use std::collections::HashMap;
 
+    #[tokio::test]
+    async fn event_broadcasts_share_one_event_allocation() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = Arc::new(ServerState::new(
+            temp.path().to_path_buf(),
+            "test".into(),
+            "token".into(),
+            100,
+            chrono::Utc::now(),
+        ));
+        let mut first = state.events.subscribe();
+        let mut second = state.events.subscribe();
+        state.event_for("test_event", None, None, None, serde_json::Value::Null);
+        let first = first.recv().await.unwrap();
+        let second = second.recv().await.unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+    }
+
     #[test]
     fn device_attribute_queries_receive_replies() {
         let mut parser = vt100::Parser::new_with_callbacks(4, 8, 0, PaneCallbacks::default());
@@ -4007,11 +4202,9 @@ mod tests {
 
     #[test]
     fn osc52_paste_replies_with_the_shared_clipboard() {
-        let clipboard = Arc::new(RwLock::new(Some(ClipboardData {
-            selection: "c".into(),
-            bytes: bytes::Bytes::from_static(b"paste me"),
-            updated_at: chrono::Utc::now(),
-        })));
+        let clipboard = Arc::new(RwLock::new(Some(
+            clipboard_data("c".into(), "cGFzdGUgbWU=").unwrap(),
+        )));
         let mut parser = vt100::Parser::new_with_callbacks(
             24,
             80,
@@ -4019,8 +4212,17 @@ mod tests {
             PaneCallbacks::new(Arc::clone(&clipboard)),
         );
         parser.process(b"\x1b]52;c;?\x07");
-        let replies = std::mem::take(&mut parser.callbacks_mut().replies);
-        assert_eq!(replies, b"\x1b]52;c;cGFzdGUgbWU=\x07");
+        let callbacks = parser.callbacks_mut();
+        let chunks = std::mem::take(&mut callbacks.reply_chunks);
+        assert!(callbacks.replies.is_empty());
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(&chunks[0][..], b"\x1b]52;c;cGFzdGUgbWU=\x07");
+
+        parser.process(b"\x1b]52;c;?\x07");
+        let callbacks = parser.callbacks_mut();
+        let repeated = std::mem::take(&mut callbacks.reply_chunks);
+        assert_eq!(repeated.len(), 1);
+        assert_eq!(repeated[0].as_ptr(), chunks[0].as_ptr());
     }
 
     #[test]
@@ -4115,6 +4317,7 @@ mod tests {
         let mut inner = Inner {
             sessions: HashMap::new(),
             panes: HashMap::new(),
+            pane_target_index: PaneTargetIndex::default(),
             tombstones: HashMap::new(),
             next_tombstone: 0,
         };
