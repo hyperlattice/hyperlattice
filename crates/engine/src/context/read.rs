@@ -325,7 +325,7 @@ impl ContextStore {
         if prefix.is_empty() {
             return self.updates_since_kind(scope, ContextUpdateKind::Entry, after_sequence, limit);
         }
-        validate_key(prefix)?;
+        validate_key_prefix(prefix)?;
         let _snapshot = ConsistentRead::begin(&self.connection)?;
         let keys = self.entry_keys_in_prefix(scope, prefix)?;
         let mut selected = Vec::new();
@@ -356,7 +356,7 @@ impl ContextStore {
                 limit,
             );
         }
-        validate_key(prefix)?;
+        validate_key_prefix(prefix)?;
         let upper = update_prefix_successor(prefix);
         let mut sql = String::from(
             "SELECT e.id, e.kind, e.key, e.worker, e.updated_at

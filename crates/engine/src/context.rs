@@ -199,6 +199,15 @@ pub(super) fn validate_key(key: &str) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn validate_key_prefix(prefix: &str) -> Result<()> {
+    if prefix.chars().any(char::is_control) {
+        return Err(invalid(
+            "context key prefix cannot contain control characters",
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn prepare_event_inserter<'tx>(
     transaction: &'tx Transaction<'_>,
 ) -> Result<(
@@ -932,6 +941,29 @@ mod tests {
             .entry_updates_since_prefix(scope(), "", 0, 10)
             .unwrap();
         assert_eq!(updates.len(), 4);
+    }
+
+    #[test]
+    fn prefix_filtered_updates_allow_whitespace_only_prefixes() {
+        let (_dir, mut store) = store();
+        store.set_entry(scope(), " plan", "value", None).unwrap();
+        store.set_entry(scope(), "alpha", "skip", None).unwrap();
+
+        let updates = store
+            .entry_updates_since_prefix(scope(), " ", 0, 10)
+            .unwrap();
+        assert_eq!(
+            updates
+                .iter()
+                .map(|update| update.sequence)
+                .collect::<Vec<_>>(),
+            vec![1]
+        );
+        assert!(
+            store
+                .entry_updates_since_prefix(scope(), "bad\nprefix", 0, 10)
+                .is_err()
+        );
     }
 
     #[test]
