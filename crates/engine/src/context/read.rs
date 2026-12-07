@@ -31,13 +31,11 @@ impl ContextStore {
             })
             .optional()?
             .map(|(goal, constraints_json, verification_json, updated_at)| {
-                let constraints: Vec<String> = serde_json::from_str(&constraints_json)?;
-                let verification_commands: Vec<String> = serde_json::from_str(&verification_json)?;
                 Ok(RunBrief {
-                    goal: shared_text(&goal),
-                    constraints: shared_texts(&constraints),
-                    verification_commands: shared_texts(&verification_commands),
-                    updated_at: Some(time(updated_at)),
+                    goal,
+                    constraints: serde_json::from_str(&constraints_json)?,
+                    verification_commands: serde_json::from_str(&verification_json)?,
+                    updated_at: time(updated_at),
                 })
             })
             .transpose()
@@ -123,14 +121,13 @@ impl ContextStore {
         })?;
         rows.map(|row| {
             let (worker, summary, files, branch, status, questions, updated_at) = row?;
-            let open_questions: Vec<String> = serde_json::from_str(&questions)?;
             Ok(HandoffRecord {
-                worker: parse_worker_id(worker)?,
-                summary: shared_text(&summary),
+                worker: WorkerLabel::new(worker),
+                summary,
                 changed_files: serde_json::from_str(&files)?,
-                branch: branch.map(|branch| shared_text(&branch)),
+                branch,
                 verification_status: parse_status(&status)?,
-                open_questions: shared_texts(&open_questions),
+                open_questions: serde_json::from_str(&questions)?,
                 updated_at: time(updated_at),
             })
         })
@@ -166,12 +163,12 @@ impl ContextStore {
             acc = fold(
                 acc,
                 HandoffRecord {
-                    worker: parse_worker_id(worker)?,
-                    summary: shared_text(&summary),
+                    worker: WorkerLabel::new(worker),
+                    summary,
                     changed_files: serde_json::from_str(&files)?,
-                    branch: branch.map(|branch| shared_text(&branch)),
+                    branch,
                     verification_status: parse_status(&status)?,
-                    open_questions: shared_texts(&serde_json::from_str::<Vec<String>>(&questions)?),
+                    open_questions: serde_json::from_str(&questions)?,
                     updated_at: time(updated_at),
                 },
             );
@@ -182,46 +179,29 @@ impl ContextStore {
 
     pub fn ownership(&self, scope: ContextScope) -> Result<Vec<OwnershipRecord>> {
         let mut statement = self.connection.prepare_cached(
-            "SELECT worker, worker_label, worktree_path, branch, owned_globs_json
+            "SELECT worker, worktree_path, branch, owned_globs_json, updated_at
              FROM ownership WHERE scope = ?1 ORDER BY worker",
         )?;
         let rows = statement.query_map(params![scope.storage_key()], |row| {
             Ok((
                 row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, Option<String>>(3)?,
-                row.get::<_, String>(4)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, i64>(4)?,
             ))
         })?;
         rows.map(|row| {
-            let (worker, label, worktree, branch, globs) = row?;
-            let globs: Vec<String> = serde_json::from_str(&globs)?;
+            let (worker, worktree, branch, globs, updated_at) = row?;
             Ok(OwnershipRecord {
-                worker: parse_worker_id(worker)?,
-                label: WorkerLabel::new(label),
-                worktree: PathBuf::from(worktree),
-                branch: branch.map(|branch| shared_text(&branch)),
-                globs: shared_texts(&globs),
+                worker: WorkerLabel::new(worker),
+                worktree_path: worktree.map(PathBuf::from),
+                branch,
+                owned_globs: serde_json::from_str(&globs)?,
+                updated_at: time(updated_at),
             })
         })
         .collect()
-    }
-
-
-    pub fn ownership_workers_for_label(
-        &self,
-        scope: ContextScope,
-        label: &WorkerLabel,
-    ) -> Result<Vec<WorkerId>> {
-        let mut statement = self.connection.prepare_cached(
-            "SELECT worker FROM ownership INDEXED BY ownership_scope_preamble
-             WHERE scope = ?1 AND worker_label = ?2 ORDER BY worker",
-        )?;
-        let rows = statement.query_map(params![scope.storage_key(), label.to_string()], |row| {
-            row.get::<_, String>(0)
-        })?;
-        rows.map(|row| parse_worker_id(row?)).collect()
     }
 
 
@@ -232,26 +212,25 @@ impl ContextStore {
         mut fold: impl FnMut(T, OwnershipRecord) -> T,
     ) -> Result<T> {
         let mut statement = self.connection.prepare_cached(
-            "SELECT worker, worker_label, worktree_path, branch, owned_globs_json
+            "SELECT worker, worktree_path, branch, owned_globs_json, updated_at
              FROM ownership WHERE scope = ?1 ORDER BY worker",
         )?;
         let mut rows = statement.query(params![scope.storage_key()])?;
         let mut acc = init;
         while let Some(row) = rows.next()? {
             let worker: String = row.get(0)?;
-            let label: String = row.get(1)?;
-            let worktree: String = row.get(2)?;
-            let branch: Option<String> = row.get(3)?;
-            let globs: String = row.get(4)?;
-            let globs: Vec<String> = serde_json::from_str(&globs)?;
+            let worktree: Option<String> = row.get(1)?;
+            let branch: Option<String> = row.get(2)?;
+            let globs: String = row.get(3)?;
+            let updated_at: i64 = row.get(4)?;
             acc = fold(
                 acc,
                 OwnershipRecord {
-                    worker: parse_worker_id(worker)?,
-                    label: WorkerLabel::new(label),
-                    worktree: PathBuf::from(worktree),
-                    branch: branch.map(|branch| shared_text(&branch)),
-                    globs: shared_texts(&globs),
+                    worker: WorkerLabel::new(worker),
+                    worktree_path: worktree.map(PathBuf::from),
+                    branch,
+                    owned_globs: serde_json::from_str(&globs)?,
+                    updated_at: time(updated_at),
                 },
             );
         }
@@ -265,20 +244,24 @@ impl ContextStore {
         &self,
         scope: ContextScope,
         requested_globs: &[String],
-        exclude_worker: Option<&WorkerId>,
+        exclude_worker: Option<&WorkerLabel>,
     ) -> Result<Vec<OwnershipOverlap>> {
         ownership_overlaps_in(&self.connection, scope, requested_globs, exclude_worker)
     }
 
 
+    pub fn ownership_edit_overlaps(
+        &self,
+        scope: ContextScope,
+        changed_files: &[PathBuf],
+        exclude_worker: Option<&WorkerLabel>,
+    ) -> Result<Vec<OwnershipEditOverlap>> {
+        ownership_edit_overlaps_in(&self.connection, scope, changed_files, exclude_worker)
+    }
+
+
     pub fn shared_context(&self, scope: ContextScope) -> Result<SharedContext> {
-        let (run, project) = match scope {
-            ContextScope::Run(run) => (Some(run), None),
-            ContextScope::Project(project) => (None, Some(project)),
-        };
         Ok(SharedContext {
-            run,
-            project,
             brief: self.brief(scope)?,
             entries: self.entries(scope)?,
             handoffs: self.handoffs(scope)?,
@@ -292,7 +275,7 @@ impl ContextStore {
         scope: ContextScope,
         after_sequence: u64,
         limit: usize,
-    ) -> Result<Vec<ContextUpdate>> {
+    ) -> Result<Vec<ContextUpdated>> {
         let mut statement = self.connection.prepare_cached(
             "SELECT id, kind, key, worker, updated_at
              FROM context_events
@@ -314,12 +297,12 @@ impl ContextStore {
         )?;
         rows.map(|row| {
             let (sequence, kind, key, worker, updated_at) = row?;
-            Ok(ContextUpdate {
+            Ok(ContextUpdated {
                 sequence: sequence as u64,
                 scope,
                 kind: parse_update_kind(&kind)?,
-                subject: key.map(|key| shared_text(&key)),
-                worker: parse_optional_worker_id(worker)?,
+                key,
+                worker: worker.map(WorkerLabel::new),
                 updated_at: time(updated_at),
             })
         })
@@ -343,7 +326,7 @@ impl ContextStore {
         limit: usize,
     ) -> Result<Vec<HandoffPreview>> {
         let mut statement = self.connection.prepare_cached(
-            "SELECT worker, worker_label, verification_status, summary_preview, updated_at
+            "SELECT worker, verification_status, summary_preview, updated_at
              FROM handoffs
              WHERE scope = ?1
              ORDER BY updated_at DESC, worker
@@ -354,15 +337,13 @@ impl ContextStore {
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, i64>(4)?,
+                row.get::<_, i64>(3)?,
             ))
         })?;
         rows.map(|row| {
-            let (worker, label, status, summary, updated_at) = row?;
+            let (worker, status, summary, updated_at) = row?;
             Ok(HandoffPreview {
-                worker: parse_worker_id(worker)?,
-                label: WorkerLabel::new(label),
+                worker: WorkerLabel::new(worker),
                 verification_status: parse_status(&status)?,
                 summary_preview: inline_text(&summary),
                 updated_at: time(updated_at),

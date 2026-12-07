@@ -1,14 +1,13 @@
 #![allow(unused_imports)]
 use hl_core::{
-    ContextEntry, ContextScope, ContextUpdate, ContextUpdateKind, HandoffRecord, OwnershipRecord,
-    RunBrief, SharedContext, SharedText, VerificationStatus, WorkerId, WorkerLabel,
+    ContextEntry, ContextScope, ContextUpdateKind, ContextUpdated, HandoffRecord, OwnershipRecord,
+    RunBrief, SharedContext, VerificationStatus, WorkerLabel,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::Serialize;
 use serde_json::json;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub type Result<T> = std::result::Result<T, ContextError>;
@@ -64,8 +63,7 @@ pub(super) const PREAMBLE_HANDOFF_LIMIT: usize = 3;
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct HandoffPreview {
-    pub worker: WorkerId,
-    pub label: WorkerLabel,
+    pub worker: WorkerLabel,
     pub verification_status: VerificationStatus,
     pub summary_preview: String,
     pub updated_at: chrono::DateTime<chrono::Utc>,
@@ -73,35 +71,16 @@ pub struct HandoffPreview {
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct OwnershipOverlap {
-    pub worker: WorkerId,
-    pub label: WorkerLabel,
+    pub worker: WorkerLabel,
     pub owned_glob: String,
     pub requested_glob: String,
 }
 
-pub(super) fn deterministic_worker_id(label: &WorkerLabel) -> WorkerId {
-    WorkerId(uuid::Uuid::new_v5(
-        &uuid::Uuid::NAMESPACE_URL,
-        format!("hyperlattice-worker:{label}").as_bytes(),
-    ))
-}
-
-pub(super) fn shared_text(value: &str) -> SharedText {
-    Arc::from(value)
-}
-
-pub(super) fn shared_texts(values: &[String]) -> Vec<SharedText> {
-    values.iter().map(|value| shared_text(value)).collect()
-}
-
-pub(super) fn parse_worker_id(value: String) -> Result<WorkerId> {
-    value
-        .parse()
-        .map_err(|error| invalid(format!("invalid worker id in context store: {error}")))
-}
-
-pub(super) fn parse_optional_worker_id(value: Option<String>) -> Result<Option<WorkerId>> {
-    value.map(parse_worker_id).transpose()
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct OwnershipEditOverlap {
+    pub worker: WorkerLabel,
+    pub owned_glob: String,
+    pub changed_file: String,
 }
 
 pub struct ContextStore {
@@ -119,12 +98,11 @@ use migrate::{table_exists, table_has_column};
 
 
 
-
 pub(super) fn ownership_overlaps_in(
     connection: &Connection,
     scope: ContextScope,
     requested_globs: &[String],
-    exclude_worker: Option<&WorkerId>,
+    exclude_worker: Option<&WorkerLabel>,
 ) -> Result<Vec<OwnershipOverlap>> {
     let scope_key = scope.storage_key();
     let mut overlaps = Vec::new();
@@ -146,7 +124,7 @@ pub(super) fn ownership_overlaps_in(
          ORDER BY worker, glob_index",
     )?;
     let mut ownership = connection.prepare_cached(
-        "SELECT worker_label, json_extract(owned_globs_json, ?3)
+        "SELECT json_extract(owned_globs_json, ?3)
          FROM ownership WHERE scope = ?1 AND worker = ?2",
     )?;
     for requested_glob in requested_globs {
@@ -158,7 +136,7 @@ pub(super) fn ownership_overlaps_in(
         let mut rows = candidates.query(params![scope_key, requested_root])?;
         while let Some(row) = rows.next()? {
             let worker = row.get::<_, String>(0)?;
-            if exclude_worker.is_some_and(|excluded| excluded.to_string() == worker) {
+            if exclude_worker.is_some_and(|excluded| excluded.0 == worker) {
                 continue;
             }
             let glob_index = row.get::<_, i64>(1)? as usize;
@@ -167,27 +145,20 @@ pub(super) fn ownership_overlaps_in(
                 continue;
             }
             let json_path = format!("$[{glob_index}]");
-            let owned = ownership.query_row(
-                params![scope_key, worker.clone(), json_path],
-                |ownership_row| {
-                    Ok((
-                        ownership_row.get::<_, String>(0)?,
-                        ownership_row.get::<_, Option<String>>(1)?,
-                    ))
-                },
-            );
-            let Ok((label, Some(owned_glob))) = owned else {
+            let owned_glob = ownership
+                .query_row(params![scope_key, worker, json_path], |ownership_row| {
+                    ownership_row.get::<_, Option<String>>(0)
+                });
+            let Ok(Some(owned_glob)) = owned_glob else {
                 continue;
             };
-            let worker_id = parse_worker_id(worker.clone())?;
             if !overlaps.iter().any(|overlap: &OwnershipOverlap| {
-                overlap.worker == worker_id
+                overlap.worker.0 == worker
                     && overlap.owned_glob == owned_glob
                     && overlap.requested_glob == *requested_glob
             }) {
                 overlaps.push(OwnershipOverlap {
-                    worker: worker_id,
-                    label: WorkerLabel::new(label),
+                    worker: WorkerLabel::new(worker),
                     owned_glob,
                     requested_glob: requested_glob.clone(),
                 });
@@ -199,6 +170,115 @@ pub(super) fn ownership_overlaps_in(
             &second.worker.0,
             &second.owned_glob,
             &second.requested_glob,
+        ))
+    });
+    Ok(overlaps)
+}
+
+pub(super) fn normalized_changed_file(path: &Path) -> Result<String> {
+    let mut components = Vec::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::Prefix(prefix) => components.push(
+                prefix
+                    .as_os_str()
+                    .to_str()
+                    .ok_or_else(|| invalid("changed file path must be valid UTF-8"))?
+                    .to_owned(),
+            ),
+            std::path::Component::RootDir => components.push(String::new()),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => components.push("..".to_owned()),
+            std::path::Component::Normal(part) => components.push(
+                part.to_str()
+                    .ok_or_else(|| invalid("changed file path must be valid UTF-8"))?
+                    .to_owned(),
+            ),
+        }
+    }
+    let normalized = components.join("/");
+    if normalized.trim().is_empty() {
+        return Err(invalid("changed file path cannot be empty"));
+    }
+    Ok(normalized)
+}
+
+pub(super) fn ownership_edit_overlaps_in(
+    connection: &Connection,
+    scope: ContextScope,
+    changed_files: &[PathBuf],
+    exclude_worker: Option<&WorkerLabel>,
+) -> Result<Vec<OwnershipEditOverlap>> {
+    let scope_key = scope.storage_key();
+    let mut overlaps = Vec::new();
+    let mut candidates = connection.prepare_cached(
+        "SELECT worker, glob_index, literal_prefix
+         FROM (
+            SELECT worker, glob_index, literal_prefix
+            FROM ownership_glob_index
+            WHERE scope = ?1 AND ?2 <> '' AND root_component = ?2
+            UNION ALL
+            SELECT worker, glob_index, literal_prefix
+            FROM ownership_glob_index
+            WHERE scope = ?1 AND ?2 <> '' AND root_component = ''
+            UNION ALL
+            SELECT worker, glob_index, literal_prefix
+            FROM ownership_glob_index
+            WHERE scope = ?1 AND ?2 = ''
+         )
+         ORDER BY worker, glob_index",
+    )?;
+    let mut ownership = connection.prepare_cached(
+        "SELECT json_extract(owned_globs_json, ?3)
+         FROM ownership WHERE scope = ?1 AND worker = ?2",
+    )?;
+    for changed_path in changed_files {
+        let changed_file = normalized_changed_file(changed_path)?;
+        let changed_prefix = ownership_literal_prefix(&changed_file);
+        let changed_root = ownership_root_component(&changed_prefix);
+        let mut rows = candidates.query(params![scope_key, changed_root])?;
+        while let Some(row) = rows.next()? {
+            let worker = row.get::<_, String>(0)?;
+            if exclude_worker.is_some_and(|excluded| excluded.0 == worker) {
+                continue;
+            }
+            let glob_index = row.get::<_, i64>(1)? as usize;
+            let owned_prefix = row.get::<_, String>(2)?;
+            if !literal_prefixes_overlap(&changed_prefix, &owned_prefix) {
+                continue;
+            }
+            let json_path = format!("$[{glob_index}]");
+            let owned_glob = ownership
+                .query_row(params![scope_key, worker, json_path], |ownership_row| {
+                    ownership_row.get::<_, Option<String>>(0)
+                });
+            let Ok(Some(owned_glob)) = owned_glob else {
+                continue;
+            };
+            let matcher = globset::Glob::new(&owned_glob)
+                .map(|glob| glob.compile_matcher())
+                .ok();
+            if !matcher.is_some_and(|matcher| matcher.is_match(&changed_file)) {
+                continue;
+            }
+            if !overlaps.iter().any(|overlap: &OwnershipEditOverlap| {
+                overlap.worker.0 == worker
+                    && overlap.owned_glob == owned_glob
+                    && overlap.changed_file == changed_file
+            }) {
+                overlaps.push(OwnershipEditOverlap {
+                    worker: WorkerLabel::new(worker),
+                    owned_glob,
+                    changed_file: changed_file.clone(),
+                });
+            }
+        }
+    }
+    overlaps.sort_by(|first, second| {
+        (&first.worker.0, &first.owned_glob, &first.changed_file).cmp(&(
+            &second.worker.0,
+            &second.owned_glob,
+            &second.changed_file,
         ))
     });
     Ok(overlaps)
@@ -274,6 +354,7 @@ pub(super) fn insert_ownership_index_rows(
 }
 
 
+
 pub(super) fn ensure_private_file(path: &Path) -> Result<()> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true).write(true).create(true);
@@ -304,8 +385,8 @@ pub(super) fn is_lock_contention(error: &rusqlite::Error) -> bool {
     )
 }
 
-pub(super) fn invalid(message: impl Into<String>) -> ContextError {
-    ContextError::InvalidInput(message.into())
+pub(super) fn invalid(message: &str) -> ContextError {
+    ContextError::InvalidInput(message.to_owned())
 }
 
 pub(super) fn validate_key(key: &str) -> Result<()> {
@@ -342,20 +423,10 @@ pub(super) fn insert_event(
 }
 
 pub(super) fn entry_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ContextEntry> {
-    let key: String = row.get(0)?;
-    let value: String = row.get(1)?;
-    let author_worker = row
-        .get::<_, Option<String>>(2)?
-        .map(|worker| {
-            worker
-                .parse()
-                .map_err(|error: uuid::Error| rusqlite::types::FromSqlError::Other(error.into()))
-        })
-        .transpose()?;
     Ok(ContextEntry {
-        key: shared_text(&key),
-        value: shared_text(&value),
-        author_worker,
+        key: row.get(0)?,
+        value: row.get(1)?,
+        author_worker: row.get::<_, Option<String>>(2)?.map(WorkerLabel::new),
         version: row.get::<_, i64>(3)? as u64,
         updated_at: time(row.get(4)?),
     })
@@ -422,7 +493,6 @@ pub(super) fn push_bounded(output: &mut String, text: &str, max_bytes: usize) {
 
 pub(super) fn status_name(status: VerificationStatus) -> &'static str {
     match status {
-        VerificationStatus::Unknown => "unknown",
         VerificationStatus::Ok => "ok",
         VerificationStatus::Blocked => "blocked",
         VerificationStatus::Failed => "failed",
@@ -431,7 +501,6 @@ pub(super) fn status_name(status: VerificationStatus) -> &'static str {
 
 pub(super) fn parse_status(status: &str) -> Result<VerificationStatus> {
     match status {
-        "unknown" => Ok(VerificationStatus::Unknown),
         "ok" => Ok(VerificationStatus::Ok),
         "blocked" => Ok(VerificationStatus::Blocked),
         "failed" => Ok(VerificationStatus::Failed),
@@ -440,21 +509,31 @@ pub(super) fn parse_status(status: &str) -> Result<VerificationStatus> {
 }
 
 pub(super) fn update_kind_name(kind: ContextUpdateKind) -> &'static str {
-    kind.slug()
+    match kind {
+        ContextUpdateKind::Brief => "brief",
+        ContextUpdateKind::Entry => "entry",
+        ContextUpdateKind::Handoff => "handoff",
+        ContextUpdateKind::Ownership => "ownership",
+    }
 }
 
 pub(super) fn parse_update_kind(kind: &str) -> Result<ContextUpdateKind> {
-    kind.parse()
-        .map_err(|_| invalid("unknown update kind in context store"))
+    match kind {
+        "brief" => Ok(ContextUpdateKind::Brief),
+        "entry" => Ok(ContextUpdateKind::Entry),
+        "handoff" => Ok(ContextUpdateKind::Handoff),
+        "ownership" => Ok(ContextUpdateKind::Ownership),
+        _ => Err(invalid("unknown update kind in context store")),
+    }
 }
 
-pub fn update_json(update: &ContextUpdate) -> serde_json::Value {
+pub fn update_json(update: &ContextUpdated) -> serde_json::Value {
     json!({
         "type": "context_updated",
         "sequence": update.sequence,
         "scope": update.scope.to_string(),
         "kind": update.kind,
-        "subject": update.subject,
+        "key": update.key,
         "worker": update.worker,
         "updated_at": update.updated_at,
     })
@@ -475,22 +554,6 @@ mod tests {
         (dir, store)
     }
 
-    fn labeled_worker(label: &'static str) -> (WorkerId, WorkerLabel) {
-        let label = WorkerLabel::new(label);
-        (deterministic_worker_id(&label), label)
-    }
-
-    fn ownership_record(label: &'static str, globs: &[&str]) -> OwnershipRecord {
-        let (worker, label) = labeled_worker(label);
-        OwnershipRecord {
-            worker,
-            label,
-            worktree: PathBuf::from("/tmp/worktree"),
-            branch: None,
-            globs: globs.iter().map(|glob| shared_text(glob)).collect(),
-        }
-    }
-
     #[cfg(unix)]
     #[test]
     fn database_is_private_to_the_owner() {
@@ -506,8 +569,7 @@ mod tests {
     #[test]
     fn entries_round_trip_and_version() {
         let (_dir, mut store) = store();
-        let (_worker_id, worker) = labeled_worker("worker-a");
-        let worker = deterministic_worker_id(&worker);
+        let worker = WorkerLabel::new("worker-a");
         let first = store
             .set_entry(scope(), "contract", "v1", Some(&worker))
             .unwrap();
@@ -517,7 +579,7 @@ mod tests {
             .unwrap();
         assert_eq!(second.version, 2);
         let loaded = store.entry(scope(), "contract").unwrap().unwrap();
-        assert_eq!(loaded.value.as_ref(), "v2");
+        assert_eq!(loaded.value, "v2");
         assert_eq!(loaded.author_worker, Some(worker));
         assert_eq!(store.entries(scope()).unwrap().len(), 1);
     }
@@ -535,7 +597,7 @@ mod tests {
             .unwrap();
         assert_eq!(store.brief(scope()).unwrap().unwrap(), brief);
         let handoff = HandoffRecord {
-            worker: labeled_worker("worker-a").0,
+            worker: WorkerLabel::new("worker-a"),
             summary: "store implemented".into(),
             changed_files: vec![PathBuf::from("crates/engine/src/context.rs")],
             branch: Some("branch".into()),
@@ -543,9 +605,7 @@ mod tests {
             open_questions: vec!["ship it?".into()],
             updated_at: chrono::Utc::now(),
         };
-        store
-            .record_handoff(scope(), &handoff, &labeled_worker("worker-a").1)
-            .unwrap();
+        store.record_handoff(scope(), &handoff).unwrap();
         let loaded = store.handoffs(scope()).unwrap();
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].summary, handoff.summary);
@@ -570,12 +630,9 @@ mod tests {
         let merged = store
             .merge_brief(scope(), "second goal", None, None)
             .unwrap();
-        assert_eq!(merged.goal.as_ref(), "second goal");
-        assert_eq!(merged.constraints, shared_texts(&["constraint".to_owned()]));
-        assert_eq!(
-            merged.verification_commands,
-            shared_texts(&["verify".to_owned()])
-        );
+        assert_eq!(merged.goal, "second goal");
+        assert_eq!(merged.constraints, vec!["constraint"]);
+        assert_eq!(merged.verification_commands, vec!["verify"]);
     }
 
     #[test]
@@ -597,17 +654,15 @@ mod tests {
     fn preamble_uses_bounded_single_line_handoff_previews() {
         let (_dir, mut store) = store();
         let handoff = HandoffRecord {
-            worker: labeled_worker("worker-a").0,
-            summary: shared_text(&format!("start\n{}tail", "x".repeat(200))),
+            worker: WorkerLabel::new("worker-a"),
+            summary: format!("start\n{}tail", "x".repeat(200)),
             changed_files: vec![PathBuf::from("large-file-list-not-injected")],
             branch: None,
             verification_status: VerificationStatus::Blocked,
             open_questions: vec!["questions-not-injected".into()],
             updated_at: chrono::Utc::now(),
         };
-        store
-            .record_handoff(scope(), &handoff, &labeled_worker("worker-a").1)
-            .unwrap();
+        store.record_handoff(scope(), &handoff).unwrap();
         let preamble = store.render_preamble(scope(), 4096).unwrap();
         assert!(preamble.contains("worker-a [blocked]: start"), "{preamble}");
         assert!(!preamble.contains("tail"), "{preamble}");
@@ -622,16 +677,15 @@ mod tests {
     #[test]
     fn preamble_uses_bounded_single_line_ownership_previews() {
         let (_dir, mut store) = store();
-        let (worker, label) = labeled_worker("worker-a");
         let ownership = OwnershipRecord {
-            worker,
-            label,
-            worktree: PathBuf::from("/tmp/worktree"),
+            worker: WorkerLabel::new("worker-a"),
+            worktree_path: None,
             branch: None,
-            globs: vec![
-                format!("first\n{}tail", "x".repeat(200)).into(),
+            owned_globs: vec![
+                format!("first\n{}tail", "x".repeat(200)),
                 "second-not-injected".into(),
             ],
+            updated_at: chrono::Utc::now(),
         };
         store.set_ownership(scope(), &ownership).unwrap();
         let preamble = store.render_preamble(scope(), 4096).unwrap();
@@ -644,13 +698,12 @@ mod tests {
     #[test]
     fn ownership_previews_preserve_consecutive_spaces() {
         let (_dir, mut store) = store();
-        let (worker, label) = labeled_worker("worker-a");
         let ownership = OwnershipRecord {
-            worker,
-            label,
-            worktree: PathBuf::from("/tmp/worktree"),
+            worker: WorkerLabel::new("worker-a"),
+            worktree_path: None,
             branch: None,
-            globs: vec!["crates/foo  bar/**".into()],
+            owned_globs: vec!["crates/foo  bar/**".into()],
+            updated_at: chrono::Utc::now(),
         };
         store.set_ownership(scope(), &ownership).unwrap();
         let preamble = store.render_preamble(scope(), 4096).unwrap();
@@ -683,7 +736,7 @@ mod tests {
                 .execute(
                     "INSERT INTO ownership(
                         scope, worker, worktree_path, branch, owned_globs_json, updated_at
-                     ) VALUES (?1, 'legacy-owner', '/tmp/legacy-owner', NULL, '[\"legacy-alpha\",\"legacy-beta\"]', 1)",
+                     ) VALUES (?1, 'legacy-owner', NULL, NULL, '[\"legacy-alpha\",\"legacy-beta\"]', 1)",
                     params![scope().storage_key()],
                 )
                 .unwrap();
@@ -691,7 +744,7 @@ mod tests {
                 .execute(
                     "INSERT INTO ownership(
                         scope, worker, worktree_path, branch, owned_globs_json, updated_at
-                     ) VALUES (?1, 'empty-owner', '/tmp/empty-owner', NULL, '[]', 1)",
+                     ) VALUES (?1, 'empty-owner', NULL, NULL, '[]', 1)",
                     params![scope().storage_key()],
                 )
                 .unwrap();
@@ -704,21 +757,17 @@ mod tests {
         );
         let ownership = store.ownership(scope()).unwrap();
         assert!(ownership.iter().any(|record| {
-            record.label == WorkerLabel::new("legacy-owner")
-                && record
-                    .globs
-                    .iter()
-                    .map(|glob| glob.as_ref())
-                    .eq(["legacy-alpha", "legacy-beta"])
+            record.worker.0.as_str() == "legacy-owner"
+                && record.owned_globs == vec!["legacy-alpha", "legacy-beta"]
         }));
         assert!(ownership.iter().any(|record| {
-            record.label == WorkerLabel::new("empty-owner") && record.globs.is_empty()
+            record.worker.0.as_str() == "empty-owner" && record.owned_globs.is_empty()
         }));
         let overlaps = store
             .ownership_overlaps(scope(), &["legacy-alpha".to_owned()], None)
             .unwrap();
         assert_eq!(overlaps.len(), 1);
-        assert_eq!(overlaps[0].label, WorkerLabel::new("legacy-owner"));
+        assert_eq!(overlaps[0].worker, WorkerLabel::new("legacy-owner"));
     }
 
     #[test]
@@ -737,17 +786,26 @@ mod tests {
             ("worker-b", "crates/core/**"),
         ] {
             store
-                .set_ownership(scope(), &ownership_record(worker, &[glob]))
+                .set_ownership(
+                    scope(),
+                    &OwnershipRecord {
+                        worker: WorkerLabel::new(worker),
+                        worktree_path: None,
+                        branch: None,
+                        owned_globs: vec![glob.into()],
+                        updated_at: chrono::Utc::now(),
+                    },
+                )
                 .unwrap();
         }
 
         let requested = vec!["crates/engine/src/**".to_owned()];
         let overlaps = store.ownership_overlaps(scope(), &requested, None).unwrap();
         assert_eq!(overlaps.len(), 1);
-        assert_eq!(overlaps[0].label, WorkerLabel::new("worker-a"));
+        assert_eq!(overlaps[0].worker, WorkerLabel::new("worker-a"));
         assert_eq!(overlaps[0].owned_glob, "crates/engine/**");
         let excluded = store
-            .ownership_overlaps(scope(), &requested, Some(&labeled_worker("worker-a").0))
+            .ownership_overlaps(scope(), &requested, Some(&WorkerLabel::new("worker-a")))
             .unwrap();
         assert!(excluded.is_empty());
 
@@ -769,6 +827,52 @@ mod tests {
     }
 
     #[test]
+    fn ownership_edit_overlaps_match_changed_files_to_other_workers() {
+        let (_dir, mut store) = store();
+        store
+            .set_ownership(
+                scope(),
+                &OwnershipRecord {
+                    worker: WorkerLabel::new("worker-a"),
+                    worktree_path: None,
+                    branch: None,
+                    owned_globs: vec!["crates/engine/**".into()],
+                    updated_at: chrono::Utc::now(),
+                },
+            )
+            .unwrap();
+        let files = vec![PathBuf::from("crates/engine/src/context.rs")];
+        let overlaps = store
+            .ownership_edit_overlaps(scope(), &files, Some(&WorkerLabel::new("worker-b")))
+            .unwrap();
+        assert_eq!(overlaps.len(), 1);
+        assert_eq!(overlaps[0].worker, WorkerLabel::new("worker-a"));
+        assert_eq!(overlaps[0].owned_glob, "crates/engine/**");
+        assert_eq!(overlaps[0].changed_file, "crates/engine/src/context.rs");
+        assert!(
+            store
+                .ownership_edit_overlaps(scope(), &[PathBuf::from("crates/core/src/lib.rs")], None,)
+                .unwrap()
+                .is_empty()
+        );
+
+        let handoff = HandoffRecord {
+            worker: WorkerLabel::new("worker-b"),
+            summary: "edited engine".into(),
+            changed_files: files,
+            branch: None,
+            verification_status: VerificationStatus::Ok,
+            open_questions: vec![],
+            updated_at: chrono::Utc::now(),
+        };
+        let overlaps = store
+            .record_handoff_with_overlaps(scope(), &handoff)
+            .unwrap();
+        assert_eq!(overlaps.len(), 1);
+        assert_eq!(store.handoffs(scope()).unwrap().len(), 1);
+    }
+
+    #[test]
     fn ownership_overlap_prefixes_normalize_current_directory_components() {
         assert_eq!(
             ownership_literal_prefix("crates/./engine/**"),
@@ -779,7 +883,13 @@ mod tests {
         store
             .set_ownership(
                 scope(),
-                &ownership_record("worker-a", &["crates/./engine/**"]),
+                &OwnershipRecord {
+                    worker: WorkerLabel::new("worker-a"),
+                    worktree_path: None,
+                    branch: None,
+                    owned_globs: vec!["crates/./engine/**".into()],
+                    updated_at: chrono::Utc::now(),
+                },
             )
             .unwrap();
         let overlaps = store
@@ -828,7 +938,7 @@ mod tests {
         );
         assert_eq!(
             store.handoffs(scope()).unwrap()[0].summary,
-            shared_text("legacy summary")
+            "legacy summary"
         );
     }
 
@@ -870,83 +980,6 @@ mod tests {
     }
 
     #[test]
-    fn version_one_workers_are_migrated_to_canonical_ids() {
-        let dir = tempfile::tempdir().unwrap();
-        let database = dir.path().join("context.sqlite3");
-        {
-            let connection = Connection::open(&database).unwrap();
-            connection
-                .execute_batch(
-                    "CREATE TABLE entries (
-                        scope TEXT NOT NULL,
-                        key TEXT NOT NULL,
-                        value TEXT NOT NULL,
-                        author_worker TEXT,
-                        version INTEGER NOT NULL,
-                        updated_at INTEGER NOT NULL,
-                        PRIMARY KEY (scope, key)
-                    ) STRICT, WITHOUT ROWID;
-                    CREATE TABLE ownership (
-                        scope TEXT NOT NULL,
-                        worker TEXT NOT NULL,
-                        worktree_path TEXT,
-                        branch TEXT,
-                        owned_globs_json TEXT NOT NULL,
-                        updated_at INTEGER NOT NULL,
-                        PRIMARY KEY (scope, worker)
-                    ) STRICT, WITHOUT ROWID;
-                    CREATE TABLE context_events (
-                        id INTEGER PRIMARY KEY,
-                        scope TEXT NOT NULL,
-                        kind TEXT NOT NULL,
-                        key TEXT,
-                        worker TEXT,
-                        updated_at INTEGER NOT NULL
-                    ) STRICT;
-                    PRAGMA user_version = 1;",
-                )
-                .unwrap();
-            connection
-                .execute(
-                    "INSERT INTO entries VALUES (?1, 'contract', 'value', 'worker-a', 1, 0)",
-                    params![scope().storage_key()],
-                )
-                .unwrap();
-            connection
-                .execute(
-                    "INSERT INTO ownership VALUES (?1, 'owner-a', '/tmp/worktree', NULL, '[]', 0)",
-                    params![scope().storage_key()],
-                )
-                .unwrap();
-            connection
-                .execute(
-                    "INSERT INTO context_events(scope, kind, key, worker, updated_at)
-                     VALUES (?1, 'entry', 'contract', 'worker-a', 0)",
-                    params![scope().storage_key()],
-                )
-                .unwrap();
-        }
-        let store = ContextStore::open(dir.path()).unwrap();
-        let entry_worker = deterministic_worker_id(&WorkerLabel::new("worker-a"));
-        let owner_worker = deterministic_worker_id(&WorkerLabel::new("owner-a"));
-        assert_eq!(
-            store
-                .entry(scope(), "contract")
-                .unwrap()
-                .unwrap()
-                .author_worker,
-            Some(entry_worker)
-        );
-        let ownership = store.ownership(scope()).unwrap();
-        assert_eq!(ownership[0].worker, owner_worker);
-        assert_eq!(ownership[0].label, WorkerLabel::new("owner-a"));
-        assert_eq!(
-            store.updates_since(scope(), 0, 10).unwrap()[0].worker,
-            Some(entry_worker)
-        );
-    }
-
-    #[test]
     fn project_preamble_uses_project_scoped_lookup() {
         let (_dir, mut store) = store();
         let project = ProjectId::from_u128(4242);
@@ -967,14 +1000,8 @@ mod tests {
         let other = ContextScope::Run(OrchestrationRunId::from_u128(43));
         store.set_entry(scope(), "key", "one", None).unwrap();
         store.set_entry(other, "key", "two", None).unwrap();
-        assert_eq!(
-            store.entry(scope(), "key").unwrap().unwrap().value.as_ref(),
-            "one"
-        );
-        assert_eq!(
-            store.entry(other, "key").unwrap().unwrap().value.as_ref(),
-            "two"
-        );
+        assert_eq!(store.entry(scope(), "key").unwrap().unwrap().value, "one");
+        assert_eq!(store.entry(other, "key").unwrap().unwrap().value, "two");
         assert_eq!(store.updates_since(scope(), 0, 10).unwrap().len(), 1);
     }
 
@@ -986,10 +1013,7 @@ mod tests {
             ("b".to_owned(), "two".to_owned()),
         ];
         assert_eq!(store.set_entries(scope(), entries, None).unwrap(), 2);
-        assert_eq!(
-            store.entry(scope(), "a").unwrap().unwrap().value.as_ref(),
-            "one"
-        );
+        assert_eq!(store.entry(scope(), "a").unwrap().unwrap().value, "one");
         assert_eq!(store.updates_since(scope(), 0, 10).unwrap().len(), 2);
         let versions = store
             .fold_entry_keys(scope(), Vec::new(), |mut versions, key, version| {
@@ -1003,20 +1027,19 @@ mod tests {
     #[test]
     fn ownership_round_trip() {
         let (_dir, mut store) = store();
-        let (worker, label) = labeled_worker("worker-a");
         let ownership = OwnershipRecord {
-            worker,
-            label,
-            worktree: PathBuf::from("/tmp/worktree"),
+            worker: WorkerLabel::new("worker-a"),
+            worktree_path: Some(PathBuf::from("/tmp/worktree")),
             branch: Some("worker-a".into()),
-            globs: vec!["crates/engine/**".into()],
+            owned_globs: vec!["crates/engine/**".into()],
+            updated_at: chrono::Utc::now(),
         };
         store.set_ownership(scope(), &ownership).unwrap();
         let loaded = store.ownership(scope()).unwrap();
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].worker, ownership.worker);
-        assert_eq!(loaded[0].worktree, ownership.worktree);
-        assert_eq!(loaded[0].globs, ownership.globs);
+        assert_eq!(loaded[0].worktree_path, ownership.worktree_path);
+        assert_eq!(loaded[0].owned_globs, ownership.owned_globs);
         assert_eq!(
             store.updates_since(scope(), 0, 10).unwrap()[0].kind,
             ContextUpdateKind::Ownership
@@ -1032,8 +1055,7 @@ mod tests {
             let root = root.clone();
             handles.push(std::thread::spawn(move || {
                 let mut store = ContextStore::open(&root).unwrap();
-                let label = WorkerLabel::new(format!("writer-{writer}"));
-                let worker = deterministic_worker_id(&label);
+                let worker = WorkerLabel::new(format!("writer-{writer}"));
                 for index in 0..50 {
                     store
                         .set_entry(
@@ -1060,13 +1082,14 @@ mod tests {
         use std::os::unix::ffi::OsStringExt;
 
         let (_dir, mut store) = store();
-        let (worker, label) = labeled_worker("worker-a");
         let ownership = OwnershipRecord {
-            worker,
-            label,
-            worktree: PathBuf::from(std::ffi::OsString::from_vec(vec![b'/', 0xff])),
+            worker: WorkerLabel::new("worker-a"),
+            worktree_path: Some(PathBuf::from(std::ffi::OsString::from_vec(vec![
+                b'/', 0xff,
+            ]))),
             branch: None,
-            globs: vec!["crates/**".into()],
+            owned_globs: vec!["crates/**".into()],
+            updated_at: chrono::Utc::now(),
         };
         assert!(store.set_ownership(scope(), &ownership).is_err());
         assert!(store.ownership(scope()).unwrap().is_empty());
