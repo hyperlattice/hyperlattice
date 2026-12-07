@@ -58,7 +58,7 @@ impl WorkerProvider {
 impl WorkerProvider {
     /// Parses either a provider-relative slot (`main`/`alt`) or a full slot slug
     /// (`codex-main`, `devin-alt`, ...) for this worker provider.
-    pub fn account_slot(self, value: &str) -> Option<AccountSlot> {
+    pub fn parse_account_slot(self, value: &str) -> Option<AccountSlot> {
         let value = value.trim();
         AccountSlot::ALL.into_iter().find(|slot| {
             let provider_matches = self == Self::Hyperlattice
@@ -752,17 +752,20 @@ mod tests {
             CloudProvider::Devin
         );
         assert_eq!(
-            WorkerProvider::Codex.account_slot("alt"),
+            WorkerProvider::Codex.parse_account_slot("alt"),
             Some(AccountSlot::CodexAlt)
         );
         assert_eq!(
-            WorkerProvider::Devin.account_slot("devin-main"),
+            WorkerProvider::Devin.parse_account_slot("devin-main"),
             Some(AccountSlot::DevinMain)
         );
-        assert_eq!(WorkerProvider::Claude.account_slot("alt"), None);
-        assert_eq!(WorkerProvider::Hyperlattice.account_slot("main"), None);
+        assert_eq!(WorkerProvider::Claude.parse_account_slot("alt"), None);
         assert_eq!(
-            WorkerProvider::Hyperlattice.account_slot("cursor-main"),
+            WorkerProvider::Hyperlattice.parse_account_slot("main"),
+            None
+        );
+        assert_eq!(
+            WorkerProvider::Hyperlattice.parse_account_slot("cursor-main"),
             Some(AccountSlot::CursorMain)
         );
     }
