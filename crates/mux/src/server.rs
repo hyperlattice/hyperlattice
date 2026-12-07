@@ -4851,6 +4851,7 @@ mod tests {
             "token".into(),
             100,
             chrono::Utc::now(),
+            Duration::from_millis(30_000),
         ));
         let mut first = state.events.subscribe();
         let mut second = state.events.subscribe();
