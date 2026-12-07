@@ -96,7 +96,7 @@ async fn idle_heuristic_tracks_activity_and_emits_events() {
         .unwrap();
     let mut events = client.events();
     let mut spawn = shell_spawn();
-    spawn.idle_timeout_ms = Some(100);
+    spawn.idle_timeout_ms = Some(1);
     let Response::CreatedSession(created) = client
         .request(Request::NewSession {
             label: Some("idle".into()),
@@ -152,7 +152,7 @@ async fn idle_heuristic_tracks_activity_and_emits_events() {
     else {
         panic!("unexpected response");
     };
-    assert_eq!(info.idle_timeout_ms, Some(100));
+    assert_eq!(info.idle_timeout_ms, Some(1));
 }
 
 #[tokio::test]

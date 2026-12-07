@@ -614,6 +614,7 @@ struct PaneCore {
     title: Option<String>,
     formatted_rows: Option<(u64, u16, u16, Vec<bytes::Bytes>)>,
     idle: bool,
+    idle_activity_generation: u64,
 }
 
 struct PaneHandle {
@@ -630,6 +631,7 @@ struct PaneHandle {
     input_locked: AtomicBool,
     activity_clock: std::time::Instant,
     last_activity_ms: AtomicU64,
+    activity_generation: AtomicU64,
     idle_timeout_ms: AtomicU64,
     dirty: Arc<AtomicU64>,
 }
@@ -646,6 +648,7 @@ impl PaneHandle {
             .as_millis()
             .min(u128::from(u64::MAX)) as u64;
         self.last_activity_ms.store(millis, Ordering::Relaxed);
+        self.activity_generation.fetch_add(1, Ordering::Relaxed);
     }
 
     fn activity_age_ms(&self) -> u64 {
@@ -758,10 +761,16 @@ fn scan_idle_panes(state: &Arc<ServerState>) {
             continue;
         }
         let age = pane.activity_age_ms();
-        let idle = age >= timeout_ms;
-        if idle != core.idle {
-            core.idle = idle;
-            changes.push((pane.clone(), idle, age, timeout_ms));
+        let generation = pane.activity_generation.load(Ordering::Relaxed);
+        if core.idle {
+            if generation != core.idle_activity_generation {
+                core.idle = false;
+                changes.push((pane.clone(), false, age, timeout_ms));
+            }
+        } else if age >= timeout_ms {
+            core.idle = true;
+            core.idle_activity_generation = generation;
+            changes.push((pane.clone(), true, age, timeout_ms));
         }
     }
     for (pane, idle, age, timeout_ms) in changes {
@@ -1024,7 +1033,7 @@ impl ServerState {
         let inner = self.inner.read().unwrap();
         ServerStatus {
             version: env!("CARGO_PKG_VERSION").into(),
-            capabilities: vec!["pane_scrollback".into()],
+            capabilities: vec!["pane_scrollback".into(), "idle_detection".into()],
             pid: std::process::id(),
             endpoint: self.endpoint.clone(),
             sessions: inner.sessions.len(),
@@ -1590,6 +1599,7 @@ fn spawn_process(
             title: None,
             formatted_rows: None,
             idle: false,
+            idle_activity_generation: 0,
         })),
         input: Mutex::new(Some(input.clone())),
         master: Mutex::new(Some(pty.master)),
@@ -1597,6 +1607,7 @@ fn spawn_process(
         input_locked: AtomicBool::new(false),
         activity_clock: std::time::Instant::now(),
         last_activity_ms: AtomicU64::new(0),
+        activity_generation: AtomicU64::new(0),
         idle_timeout_ms: AtomicU64::new(spawn.idle_timeout_ms.unwrap_or(0)),
         dirty: Arc::new(AtomicU64::new(1)),
     });

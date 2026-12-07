@@ -108,7 +108,7 @@ fn main() {
             last_activity = Instant::now();
         }
         black_box(last_activity.elapsed() >= timeout);
-        16
+        24
     });
     print_comparison("timestamp_idle_check", &timestamp_scan, Some(&scrape));
 
