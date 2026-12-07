@@ -612,7 +612,7 @@ struct PaneHandle {
     pid: Option<u32>,
     argv: Vec<String>,
     core: Arc<Mutex<PaneCore>>,
-    input: Mutex<Option<std::sync::mpsc::SyncSender<Vec<u8>>>>,
+    input: Mutex<Option<std::sync::mpsc::SyncSender<bytes::Bytes>>>,
     master: Mutex<Option<Box<dyn MasterPty + Send>>>,
     killer: Mutex<Option<Box<dyn ChildKiller + Send + Sync>>>,
     input_locked: AtomicBool,
@@ -643,7 +643,7 @@ impl PaneHandle {
         }
     }
 
-    fn write_input(&self, bytes: &[u8]) -> Result<()> {
+    fn write_input(&self, bytes: bytes::Bytes) -> Result<()> {
         if self.input_locked.load(Ordering::Relaxed) {
             bail!("pane {} input is locked", self.id);
         }
@@ -652,7 +652,7 @@ impl PaneHandle {
             bail!("pane {} is closed", self.id);
         };
         input
-            .try_send(bytes.to_vec())
+            .try_send(bytes)
             .map_err(|_| eyre!("pane {} input queue is full or closed", self.id))
     }
 
@@ -1038,10 +1038,9 @@ async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result
             }
             wire::FRAME_INPUT => {
                 if let Some((pane, bytes)) = wire::decode_input(&frame.payload) {
-                    let pane_id = PaneId::from_str_lenient(&pane);
                     let handle = {
                         let inner = state.inner.read().unwrap();
-                        inner.panes.get(&pane_id).cloned()
+                        inner.panes.get(pane).cloned()
                     };
                     if let Some(handle) = handle {
                         let _ = handle.write_input(bytes);
@@ -1187,7 +1186,7 @@ async fn handle_request(
         } => {
             let bytes = base64::engine::general_purpose::STANDARD.decode(data_base64)?;
             let pane = resolve_pane(&state, Some(&pane), session.as_deref())?;
-            pane.write_input(&bytes)?;
+            pane.write_input(bytes::Bytes::from(bytes))?;
             Ok(Response::Done)
         }
         Request::Capture {
@@ -1473,7 +1472,7 @@ fn spawn_process(
     drop(pty.slave);
     let pid = child.process_id();
     let killer = child.clone_killer();
-    let (input, input_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(64);
+    let (input, input_rx) = std::sync::mpsc::sync_channel::<bytes::Bytes>(64);
     std::thread::spawn(move || {
         for bytes in input_rx {
             if writer
@@ -1543,7 +1542,7 @@ fn spawn_process(
                 (replies, title, resize, clipboard_copy)
             };
             if !replies.is_empty() {
-                let _ = read_input.send(replies);
+                let _ = read_input.send(bytes::Bytes::from(replies));
             }
             if let Some((rows, cols)) = resize {
                 let mut core = read_core.lock().unwrap();
