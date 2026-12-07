@@ -5,7 +5,7 @@ use hl_core::{
     ContextScope, HandoffRecord, OrchestrationRunId, OwnershipRecord, ProjectId,
     VerificationStatus, WorkerId, WorkerLabel,
 };
-use hl_engine::context::{ContextStore, update_json};
+use hl_engine::context::{ContextStore, OwnershipEditOverlap, update_json};
 use std::borrow::Cow;
 use std::io::Write;
 use std::path::PathBuf;
@@ -225,6 +225,8 @@ pub enum ContextCommand {
         scope: ContextScopeArgs,
         #[arg(long = "file", help = "Changed file path; repeat for multiple files")]
         files: Vec<PathBuf>,
+        #[arg(long, help = "Worktree root used to relativize absolute changed files")]
+        worktree: Option<PathBuf>,
         #[arg(long, help = "Exclude this worker label's existing claims")]
         worker: Option<String>,
         #[arg(long, help = "Canonical worker UUID to exclude")]
@@ -674,6 +676,7 @@ pub fn run(data_dir: PathBuf, command: ContextCommand) -> Result<()> {
         ContextCommand::CheckEdits {
             scope,
             files,
+            worktree,
             worker,
             worker_id,
             json,
@@ -684,36 +687,62 @@ pub fn run(data_dir: PathBuf, command: ContextCommand) -> Result<()> {
                 bail!("pass at least one --file");
             }
             let exclude_worker = resolve_overlap_exclusion(&store, scope, worker, worker_id)?;
+            let worktree = worktree
+                .map(|worktree| {
+                    let worktree = if worktree.is_absolute() {
+                        worktree
+                    } else {
+                        std::env::current_dir()?.join(worktree)
+                    };
+                    Ok::<PathBuf, std::io::Error>(std::fs::canonicalize(&worktree).unwrap_or_else(
+                        |_| hl_engine::context::normalize_path_components(&worktree),
+                    ))
+                })
+                .transpose()
+                .map_err(|error| eyre!("cannot resolve check-edits worktree: {error}"))?;
             let mut found = false;
-            let written = store
-                .fold_ownership_edit_overlaps(
-                    scope,
-                    &files,
-                    exclude_worker.as_ref(),
-                    Ok(()),
-                    |result: std::io::Result<()>, overlap| {
-                        found = true;
-                        result.and_then(|()| {
-                            if json {
-                                let stdout = std::io::stdout();
-                                let mut out = stdout.lock();
-                                serde_json::to_writer(&mut out, &overlap)
-                                    .map_err(std::io::Error::other)?;
-                                out.write_all(b"\n")?;
-                                out.flush()
-                            } else {
-                                println!(
-                                    "{}\t{}\t{}",
-                                    terminal_safe(&overlap.label.to_string()),
-                                    terminal_safe(&overlap.owned_glob),
-                                    terminal_safe(&overlap.changed_file)
-                                );
-                                Ok(())
-                            }
-                        })
-                    },
-                )
-                .map_err(|error| eyre!("{error}"))?;
+            let mut write_overlap = |result: std::io::Result<()>, overlap: OwnershipEditOverlap| {
+                found = true;
+                result.and_then(|()| {
+                    if json {
+                        let stdout = std::io::stdout();
+                        let mut out = stdout.lock();
+                        serde_json::to_writer(&mut out, &overlap).map_err(std::io::Error::other)?;
+                        out.write_all(b"\n")?;
+                        out.flush()
+                    } else {
+                        println!(
+                            "{}\t{}\t{}",
+                            terminal_safe(&overlap.label.to_string()),
+                            terminal_safe(&overlap.owned_glob),
+                            terminal_safe(&overlap.changed_file)
+                        );
+                        Ok(())
+                    }
+                })
+            };
+            let written = if let Some(worktree) = worktree.as_deref() {
+                store
+                    .fold_ownership_edit_overlaps_with_worktree(
+                        scope,
+                        &files,
+                        worktree,
+                        exclude_worker.as_ref(),
+                        Ok(()),
+                        &mut write_overlap,
+                    )
+                    .map_err(|error| eyre!("{error}"))?
+            } else {
+                store
+                    .fold_ownership_edit_overlaps(
+                        scope,
+                        &files,
+                        exclude_worker.as_ref(),
+                        Ok(()),
+                        &mut write_overlap,
+                    )
+                    .map_err(|error| eyre!("{error}"))?
+            };
             written?;
             if fail && found {
                 bail!("changed files overlap existing ownership");

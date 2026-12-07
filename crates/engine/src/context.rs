@@ -596,6 +596,7 @@ impl ContextStore {
             &transaction,
             scope,
             &handoff.changed_files,
+            None,
             Some(&handoff.worker),
         )?;
         transaction.execute(
@@ -937,6 +938,27 @@ impl ContextStore {
             &self.connection,
             scope,
             changed_files,
+            None,
+            exclude_worker,
+            init,
+            fold,
+        )
+    }
+
+    pub fn fold_ownership_edit_overlaps_with_worktree<T>(
+        &self,
+        scope: ContextScope,
+        changed_files: &[PathBuf],
+        worktree_root: &Path,
+        exclude_worker: Option<&WorkerId>,
+        init: T,
+        fold: impl FnMut(T, OwnershipEditOverlap) -> T,
+    ) -> Result<T> {
+        fold_ownership_edit_overlaps_in(
+            &self.connection,
+            scope,
+            changed_files,
+            Some(worktree_root),
             exclude_worker,
             init,
             fold,
@@ -949,7 +971,29 @@ impl ContextStore {
         changed_files: &[PathBuf],
         exclude_worker: Option<&WorkerId>,
     ) -> Result<Vec<OwnershipEditOverlap>> {
-        collect_ownership_edit_overlaps_in(&self.connection, scope, changed_files, exclude_worker)
+        collect_ownership_edit_overlaps_in(
+            &self.connection,
+            scope,
+            changed_files,
+            None,
+            exclude_worker,
+        )
+    }
+
+    pub fn ownership_edit_overlaps_with_worktree(
+        &self,
+        scope: ContextScope,
+        changed_files: &[PathBuf],
+        worktree_root: &Path,
+        exclude_worker: Option<&WorkerId>,
+    ) -> Result<Vec<OwnershipEditOverlap>> {
+        collect_ownership_edit_overlaps_in(
+            &self.connection,
+            scope,
+            changed_files,
+            Some(worktree_root),
+            exclude_worker,
+        )
     }
 
     pub fn shared_context(&self, scope: ContextScope) -> Result<SharedContext> {
@@ -1366,12 +1410,14 @@ fn collect_ownership_edit_overlaps_in(
     connection: &Connection,
     scope: ContextScope,
     changed_files: &[PathBuf],
+    worktree_root: Option<&Path>,
     exclude_worker: Option<&WorkerId>,
 ) -> Result<Vec<OwnershipEditOverlap>> {
     let mut overlaps = fold_ownership_edit_overlaps_in(
         connection,
         scope,
         changed_files,
+        worktree_root,
         exclude_worker,
         Vec::new(),
         |mut overlaps, overlap| {
@@ -1393,6 +1439,7 @@ fn fold_ownership_edit_overlaps_in<T>(
     connection: &Connection,
     scope: ContextScope,
     changed_files: &[PathBuf],
+    worktree_root: Option<&Path>,
     exclude_worker: Option<&WorkerId>,
     init: T,
     mut fold: impl FnMut(T, OwnershipEditOverlap) -> T,
@@ -1402,11 +1449,27 @@ fn fold_ownership_edit_overlaps_in<T>(
     let mut seen_files = std::collections::HashSet::new();
     for (index, changed_path) in changed_files.iter().enumerate() {
         let changed_file = normalized_changed_file(changed_path)?;
+        let project_relative = if changed_path.is_absolute() {
+            worktree_root.and_then(|root| {
+                let root = normalize_path_components(root);
+                normalize_path_components(changed_path)
+                    .strip_prefix(root)
+                    .ok()
+                    .and_then(|relative| normalized_changed_file(relative).ok())
+            })
+        } else {
+            None
+        };
+        let scan_file = if changed_path.is_absolute() {
+            project_relative.clone().unwrap_or_default()
+        } else {
+            changed_file.clone()
+        };
         if seen_files.insert((changed_file.clone(), changed_path.is_absolute())) {
-            normalized_files.push((index, changed_file));
+            normalized_files.push((index, changed_file, scan_file, project_relative));
         }
     }
-    normalized_files.sort_by(|(_, first), (_, second)| first.cmp(second));
+    normalized_files.sort_by(|(_, first, _, _), (_, second, _, _)| first.cmp(second));
     let mut candidates = connection.prepare_cached(
         "SELECT candidates.worker, candidates.glob_index, candidates.literal_prefix,
                 json_extract(
@@ -1438,12 +1501,12 @@ fn fold_ownership_edit_overlaps_in<T>(
     let mut matcher_cache: std::collections::HashMap<Arc<str>, Arc<globset::GlobMatcher>> =
         std::collections::HashMap::new();
     let mut acc = init;
-    for (index, changed_file) in normalized_files {
+    for (index, changed_file, scan_file, project_relative) in normalized_files {
         let changed_path = &changed_files[index];
-        let changed_prefix = if changed_path.is_absolute() {
+        let changed_prefix = if scan_file.is_empty() {
             String::new()
         } else {
-            ownership_literal_prefix(&changed_file)
+            ownership_literal_prefix(&scan_file)
         };
         let changed_root = ownership_root_component(&changed_prefix);
         let mut rows = candidates.query(params![scope_key, changed_root, changed_prefix])?;
@@ -1496,7 +1559,11 @@ fn fold_ownership_edit_overlaps_in<T>(
                         .and_then(|relative| normalized_changed_file(relative).ok())
                         .is_some_and(|relative| glob_matches(&relative))
                 });
-            if !glob_matches(&changed_file) && !matches_worktree_relative {
+            let matches_project_relative = project_relative.as_deref().is_some_and(&glob_matches);
+            if !glob_matches(&changed_file)
+                && !matches_worktree_relative
+                && !matches_project_relative
+            {
                 continue;
             }
             acc = fold(
@@ -2775,6 +2842,37 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn ownership_edit_overlaps_relativize_sibling_worktree_paths() {
+        let (_dir, mut store) = store();
+        store
+            .set_ownership(
+                scope(),
+                &OwnershipRecord {
+                    worktree: PathBuf::from("/tmp/worktree-a"),
+                    ..ownership_record("worker-a", &["src/**"])
+                },
+            )
+            .unwrap();
+        let changed = PathBuf::from("/tmp/worktree-b/src/lib.rs");
+        assert!(
+            store
+                .ownership_edit_overlaps(scope(), std::slice::from_ref(&changed), None)
+                .unwrap()
+                .is_empty()
+        );
+        let overlaps = store
+            .ownership_edit_overlaps_with_worktree(
+                scope(),
+                &[changed],
+                Path::new("/tmp/worktree-b"),
+                None,
+            )
+            .unwrap();
+        assert_eq!(overlaps.len(), 1);
+        assert_eq!(overlaps[0].owned_glob, "src/**");
     }
 
     #[cfg(unix)]

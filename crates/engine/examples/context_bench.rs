@@ -56,6 +56,8 @@ fn main() {
         "collect-edit-overlaps" => collect_edit_overlaps(&root),
         "collect-large-edit-overlaps" => collect_large_edit_overlaps(&root, ownership_len),
         "stream-large-edit-overlaps" => stream_large_edit_overlaps(&root, ownership_len),
+        "unrooted-absolute-edit-overlaps" => unrooted_absolute_edit_overlaps(&root),
+        "rooted-absolute-edit-overlaps" => rooted_absolute_edit_overlaps(&root),
         "indexed-ownership-overlaps" => indexed_ownership_overlaps(&root),
         "collect-large-ownership-overlaps" => {
             collect_large_ownership_overlaps(&root, ownership_len)
@@ -72,7 +74,7 @@ fn main() {
         "naive-list" => naive_list(&root),
         _ => {
             eprintln!(
-                "usage: context_bench seed|seed-handoffs|seed-ownership|seed-brief|seed-edit-overlaps|sqlite-write|sqlite-write-batch|sqlite-lookup|naive-lookup|sqlite-preamble|naive-preamble|sqlite-handoff-preamble|full-handoff-preamble|preview-handoff-list|sqlite-brief-preamble|full-brief-preamble|sqlite-ownership-preamble|collect-ownership-preamble|indexed-edit-overlaps|collect-edit-overlaps|collect-large-edit-overlaps|stream-large-edit-overlaps|indexed-ownership-overlaps|collect-ownership-overlaps|collect-large-ownership-overlaps|stream-large-ownership-overlaps|stream-ownership-scan|collect-ownership-scan|stream-handoff-scan|collect-handoff-scan|preview-entry-list|collect-entry-list|sqlite-scan|naive-scan|sqlite-list|naive-list [dir]"
+                "usage: context_bench seed|seed-handoffs|seed-ownership|seed-brief|seed-edit-overlaps|sqlite-write|sqlite-write-batch|sqlite-lookup|naive-lookup|sqlite-preamble|naive-preamble|sqlite-handoff-preamble|full-handoff-preamble|preview-handoff-list|sqlite-brief-preamble|full-brief-preamble|sqlite-ownership-preamble|collect-ownership-preamble|indexed-edit-overlaps|collect-edit-overlaps|collect-large-edit-overlaps|stream-large-edit-overlaps|unrooted-absolute-edit-overlaps|rooted-absolute-edit-overlaps|indexed-ownership-overlaps|collect-ownership-overlaps|collect-large-ownership-overlaps|stream-large-ownership-overlaps|stream-ownership-scan|collect-ownership-scan|stream-handoff-scan|collect-handoff-scan|preview-entry-list|collect-entry-list|sqlite-scan|naive-scan|sqlite-list|naive-list [dir]"
             );
             std::process::exit(2);
         }
@@ -814,6 +816,53 @@ fn stream_large_edit_overlaps(root: &Path, glob_len: usize) -> Result<String, St
     Ok(format!(
         "stream_large_edit_overlaps rows={rows} bytes={bytes} elapsed_ms={:.3}",
         elapsed.as_secs_f64() * 1000.0
+    ))
+}
+
+fn absolute_edit_overlap_file() -> PathBuf {
+    PathBuf::from("/tmp/check-worktree/src/no-overlap/lib.rs")
+}
+
+fn unrooted_absolute_edit_overlaps(root: &Path) -> Result<String, String> {
+    let store = ContextStore::open(&root.join("sqlite")).map_err(|error| error.to_string())?;
+    let files = vec![absolute_edit_overlap_file()];
+    let started = Instant::now();
+    let mut matches = 0usize;
+    for _ in 0..10 {
+        matches += store
+            .fold_ownership_edit_overlaps(scope(), &files, None, 0usize, |count, _| count + 1)
+            .map_err(|error| error.to_string())?;
+    }
+    let elapsed = started.elapsed();
+    Ok(format!(
+        "unrooted_absolute_edit_overlaps checks=10 matches={matches} total_ms={:.3} per_check_us={:.3}",
+        elapsed.as_secs_f64() * 1000.0,
+        elapsed.as_secs_f64() * 1_000_000.0 / 10.0
+    ))
+}
+
+fn rooted_absolute_edit_overlaps(root: &Path) -> Result<String, String> {
+    let store = ContextStore::open(&root.join("sqlite")).map_err(|error| error.to_string())?;
+    let files = vec![absolute_edit_overlap_file()];
+    let started = Instant::now();
+    let mut matches = 0usize;
+    for _ in 0..10 {
+        matches += store
+            .fold_ownership_edit_overlaps_with_worktree(
+                scope(),
+                &files,
+                Path::new("/tmp/check-worktree"),
+                None,
+                0usize,
+                |count, _| count + 1,
+            )
+            .map_err(|error| error.to_string())?;
+    }
+    let elapsed = started.elapsed();
+    Ok(format!(
+        "rooted_absolute_edit_overlaps checks=10 matches={matches} total_ms={:.3} per_check_us={:.3}",
+        elapsed.as_secs_f64() * 1000.0,
+        elapsed.as_secs_f64() * 1_000_000.0 / 10.0
     ))
 }
 
