@@ -207,7 +207,7 @@ impl From<&DevinSession> for WorkerStatusSnapshot {
 pub struct CloudWorkerCache {
     tail: MessageTail,
     status: Option<WorkerStatusSnapshot>,
-    messages_updated_at: Option<i64>,
+    messages_synced: Option<WorkerStatusSnapshot>,
     message_cursor: Option<String>,
 }
 
@@ -235,15 +235,20 @@ impl CloudWorkerCache {
     /// transcript needs to be synchronized.
     pub fn begin_session_sync(&mut self, snapshot: WorkerStatusSnapshot) -> bool {
         let needs_messages =
-            self.status != Some(snapshot) || self.messages_updated_at != Some(snapshot.updated_at);
+            self.status != Some(snapshot) || self.messages_synced != Some(snapshot);
         self.status = Some(snapshot);
         needs_messages
     }
 
     pub fn finish_message_sync(&mut self) {
         if let Some(status) = self.status {
-            self.messages_updated_at = Some(status.updated_at);
+            self.messages_synced = Some(status);
         }
+    }
+
+    pub fn pending_snapshot(&self) -> Option<WorkerStatusSnapshot> {
+        self.status
+            .filter(|snapshot| self.messages_synced != Some(*snapshot))
     }
 
     pub fn message_cursor(&self) -> Option<&str> {
@@ -332,6 +337,7 @@ impl CloudWorkerCacheSet {
             .filter_map(|(session_id, cache)| {
                 changed
                     .remove(session_id)
+                    .or_else(|| cache.pending_snapshot())
                     .map(|snapshot| (session_id.clone(), snapshot, cache))
             })
             .collect()
@@ -801,6 +807,13 @@ mod tests {
         assert!(cache.begin_session_sync(snapshot));
         cache.finish_message_sync();
         assert!(!cache.begin_session_sync(snapshot));
+        let same_timestamp_detail_change = WorkerStatusSnapshot {
+            status_detail: Some(DevinSessionStatusDetail::WaitingForUser),
+            ..snapshot
+        };
+        assert!(cache.begin_session_sync(same_timestamp_detail_change));
+        cache.finish_message_sync();
+        assert!(!cache.begin_session_sync(same_timestamp_detail_change));
         let changed = WorkerStatusSnapshot {
             updated_at: 11,
             ..snapshot

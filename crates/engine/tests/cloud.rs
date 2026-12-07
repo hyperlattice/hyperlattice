@@ -597,6 +597,183 @@ async fn fleet_sync_uses_directory_snapshots_without_per_worker_status_requests(
     );
 }
 
+#[tokio::test]
+async fn fleet_sync_retries_transcripts_that_failed_or_were_cut_off() {
+    let sessions_path = "/v3/organizations/org-test/sessions?first=200";
+    let cursor_path = "/v3/organizations/org-test/sessions?first=200&after=cursor-a";
+    let message_path = "/v3/organizations/org-test/sessions/devin-one/messages?first=200";
+    let first_page = format!(
+        r#"{{"items":[{}],"has_next_page":true,"end_cursor":"cursor-a"}}"#,
+        listed_session_json("devin-one", 100)
+    );
+    let complete_page = format!(
+        r#"{{"items":[{}],"has_next_page":false,"end_cursor":null}}"#,
+        listed_session_json("devin-one", 100)
+    );
+    let empty_page = r#"{"items":[],"has_next_page":false,"end_cursor":null}"#.to_owned();
+    let messages = format!(
+        r#"{{"items":[{}],"has_next_page":false,"end_cursor":null,"total":null}}"#,
+        message("e1", 1)
+    );
+    let (base, _requests, server) = start_server(vec![
+        Route {
+            method: "GET",
+            path: sessions_path.into(),
+            status: 200,
+            body: first_page,
+        },
+        Route {
+            method: "GET",
+            path: cursor_path.into(),
+            status: 500,
+            body: r#"{"title":"scan failed"}"#.into(),
+        },
+        Route {
+            method: "GET",
+            path: sessions_path.into(),
+            status: 200,
+            body: complete_page,
+        },
+        Route {
+            method: "GET",
+            path: message_path.into(),
+            status: 500,
+            body: r#"{"title":"transcript failed"}"#.into(),
+        },
+        Route {
+            method: "GET",
+            path: "*".into(),
+            status: 200,
+            body: empty_page,
+        },
+        Route {
+            method: "GET",
+            path: message_path.into(),
+            status: 200,
+            body: messages,
+        },
+    ])
+    .await;
+    let client = DevinCloudApi::with_base_url(base, "org-test", "test-token").unwrap();
+    let backend = DevinCloudBackend::new(Some(client), Default::default());
+    let mut state = SessionsSyncState::default();
+    let mut directory = CloudSessionDirectory::default();
+    let mut caches = CloudWorkerCacheSet::default();
+
+    assert!(
+        backend
+            .sync_fleet(
+                &SessionsQuery::default(),
+                &mut state,
+                &mut directory,
+                &mut caches,
+                1,
+            )
+            .await
+            .is_err()
+    );
+    let recovered_scan = backend
+        .sync_fleet(
+            &SessionsQuery::default(),
+            &mut state,
+            &mut directory,
+            &mut caches,
+            1,
+        )
+        .await
+        .unwrap();
+    assert_eq!(recovered_scan.transcripts.len(), 1);
+    assert!(recovered_scan.transcripts[0].1.is_err());
+
+    let retried = backend
+        .sync_fleet(
+            &SessionsQuery::default(),
+            &mut state,
+            &mut directory,
+            &mut caches,
+            1,
+        )
+        .await
+        .unwrap();
+    assert_eq!(retried.transcripts.len(), 1);
+    assert!(matches!(
+        retried.transcripts[0].1,
+        Ok(WorkerPollOutcome::Updated { .. })
+    ));
+    assert_eq!(caches.get("devin-one").unwrap().tail().len(), 1);
+    let failures = server.await.unwrap();
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[tokio::test]
+async fn fleet_sync_evicts_archived_workers_without_transcript_requests() {
+    let sessions_path = "/v3/organizations/org-test/sessions?first=200";
+    let message_path = "/v3/organizations/org-test/sessions/devin-one/messages?first=200";
+    let running = listed_session_json("devin-one", 100);
+    let archived = running.replace("\"is_archived\":false", "\"is_archived\":true");
+    let first_page = format!(r#"{{"items":[{running}],"has_next_page":false,"end_cursor":null}}"#);
+    let archive_page =
+        format!(r#"{{"items":[{archived}],"has_next_page":false,"end_cursor":null}}"#);
+    let messages = format!(
+        r#"{{"items":[{}],"has_next_page":false,"end_cursor":null,"total":null}}"#,
+        message("e1", 1)
+    );
+    let (base, requests, server) = start_server(vec![
+        Route {
+            method: "GET",
+            path: sessions_path.into(),
+            status: 200,
+            body: first_page,
+        },
+        Route {
+            method: "GET",
+            path: message_path.into(),
+            status: 200,
+            body: messages,
+        },
+        Route {
+            method: "GET",
+            path: "*".into(),
+            status: 200,
+            body: archive_page,
+        },
+    ])
+    .await;
+    let client = DevinCloudApi::with_base_url(base, "org-test", "test-token").unwrap();
+    let backend = DevinCloudBackend::new(Some(client), Default::default());
+    let mut state = SessionsSyncState::default();
+    let mut directory = CloudSessionDirectory::default();
+    let mut caches = CloudWorkerCacheSet::default();
+
+    backend
+        .sync_fleet(
+            &SessionsQuery::default(),
+            &mut state,
+            &mut directory,
+            &mut caches,
+            1,
+        )
+        .await
+        .unwrap();
+    assert_eq!(caches.len(), 1);
+    let archived = backend
+        .sync_fleet(
+            &SessionsQuery::default(),
+            &mut state,
+            &mut directory,
+            &mut caches,
+            1,
+        )
+        .await
+        .unwrap();
+    assert!(archived.transcripts.is_empty());
+    assert!(directory.is_empty());
+    assert!(caches.is_empty());
+    let failures = server.await.unwrap();
+    assert!(failures.is_empty(), "{failures:?}");
+    assert_eq!(requests.lock().unwrap().len(), 3);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn worker_polling_overlaps_independent_workers_with_bounded_concurrency() {
     const WORKERS: usize = 50;

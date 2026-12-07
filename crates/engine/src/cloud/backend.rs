@@ -175,16 +175,18 @@ impl DevinCloudBackend {
         let mut changed = Vec::new();
         let directory_stats = api
             .scan_changed_sessions(query, state, |session| {
-                if include(&session) {
+                if include(&session) && !session.is_archived {
                     if directory.observe(&session) {
-                        changed.push((
-                            session.session_id.clone(),
-                            WorkerStatusSnapshot::from(&session),
-                        ));
+                        let snapshot = WorkerStatusSnapshot::from(&session);
+                        caches
+                            .ensure(&session.session_id)
+                            .begin_session_sync(snapshot);
+                        changed.push((session.session_id.clone(), snapshot));
                     }
                 } else {
                     directory.remove(&session.session_id);
                     caches.remove(&session.session_id);
+                    changed.retain(|(session_id, _)| session_id != &session.session_id);
                 }
             })
             .await?;
