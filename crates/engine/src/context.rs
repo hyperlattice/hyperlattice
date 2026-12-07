@@ -425,6 +425,30 @@ pub(super) fn collect_ownership_overlaps_in(
     Ok(overlaps)
 }
 
+pub(super) fn shared_literal_filter_prefix(prefixes: &[&str]) -> String {
+    let Some(first) = prefixes.first() else {
+        return String::new();
+    };
+    let mut shared = (*first).to_owned();
+    for prefix in prefixes.iter().skip(1) {
+        let mut shared_len = shared
+            .bytes()
+            .zip(prefix.bytes())
+            .take_while(|(first, second)| first == second)
+            .count();
+        while !shared.is_char_boundary(shared_len) {
+            shared_len -= 1;
+        }
+        shared.truncate(shared_len);
+    }
+    if let Some(last_separator) = shared.rfind('/') {
+        shared.truncate(last_separator);
+    } else if prefixes.len() > 1 {
+        shared.clear();
+    }
+    shared
+}
+
 pub(super) fn fold_ownership_overlaps_in<T>(
     connection: &Connection,
     scope: ContextScope,
@@ -483,20 +507,11 @@ pub(super) fn fold_ownership_overlaps_in<T>(
     }
     let mut acc = init;
     for (requested_root, requested) in grouped {
-        let mut filter_prefix = requested[0].1.clone();
-        for (_, prefix) in requested.iter().skip(1) {
-            let shared_len = filter_prefix
-                .bytes()
-                .zip(prefix.bytes())
-                .take_while(|(first, second)| first == second)
-                .count();
-            filter_prefix.truncate(shared_len);
-        }
-        if let Some(last_separator) = filter_prefix.rfind('/') {
-            filter_prefix.truncate(last_separator);
-        } else if requested.len() > 1 {
-            filter_prefix.clear();
-        }
+        let prefixes = requested
+            .iter()
+            .map(|(_, prefix)| prefix.as_str())
+            .collect::<Vec<_>>();
+        let filter_prefix = shared_literal_filter_prefix(&prefixes);
         let mut rows = candidates.query(params![scope_key, requested_root, filter_prefix])?;
         while let Some(row) = rows.next()? {
             let worker = row.get::<_, String>(0)?;
@@ -1359,6 +1374,14 @@ mod tests {
         assert_eq!(preview_len as usize, BRIEF_PREAMBLE_PREVIEW_BYTES);
         let preamble = store.render_preamble(scope(), 8192).unwrap();
         assert!(preamble.contains(&"x".repeat(5000)), "{preamble}");
+    }
+
+    #[test]
+    fn shared_literal_filter_prefix_preserves_unicode_boundaries() {
+        assert_eq!(
+            shared_literal_filter_prefix(&["src/café/**", "src/cafê/**"]),
+            "src"
+        );
     }
 
     #[test]
