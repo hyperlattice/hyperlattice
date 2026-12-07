@@ -156,6 +156,25 @@ hyperlattice context watch [--run <id>] [--json]
 
 ---
 
+## Pillar 5: Streamlined Human UX & Progressive Disclosure
+
+The terminal interface currently exposes ~20 slash commands and numerous multi-modifier key chords, creating high cognitive overhead. Separating the **human UX** from the **script/agent API** keeps the tool approachable without sacrificing power:
+
+1. **Flags for agents & scripts; natural language for humans**
+   - Keep detailed CLI flags (`orchestrate spawn --driver pty --worktree --owns ...`) for automation, CI, and the lead agent's tool calls.
+   - Humans should be able to ask the lead agent in plain language (*"spin up 2 Claude Code workers and a Codex worker in separate worktrees"*) instead of memorizing orchestration flags.
+2. **One universal entry point (`Ctrl+P` Command Palette) instead of 20+ `/` commands**
+   - Trim top-level `/` autocomplete down to the ~5–6 daily-driver commands (e.g., `/new`, `/model`, `/diff`, `/attach`, `/worker`, `/quit`).
+   - Move secondary/rare commands (`/statusline`, `/clipboard`, `/note`, `/export`, `/accounts`, `/grid`, `/broadcast`) into the fuzzy command palette with plain-English labels, one-line descriptions, and visible shortcut hints (keeping legacy `/` aliases working quietly for power users).
+3. **Contextual action bar (3–4 hints max)**
+   - Render only the actions relevant to the current focus/state (e.g., Idle: `Enter Send · Ctrl+P Actions · Tab Workers`; Worker focused: `a Attach · d Diff · x Cancel`; Approval pending: `y Approve · n Deny · a Attach`).
+4. **Interactive pickers when arguments are omitted**
+   - Running `hyperlattice orchestrate spawn` (or choosing *"Add worker"* in the palette) with no flags should open a short interactive picker (Provider -> Native CLI vs. Hyperlattice -> Worktree?) rather than dumping a wall of `--help` flags.
+5. **Collapse overlapping concepts**
+   - Unify `/spawn`, `/terminal`, `/grid`, `/orchestrate`, `/broadcast`, and `/cli` under three user-facing concepts: **Chat**, **Workers**, and **Attach**.
+
+---
+
 ## Suggested Parallel Workstreams
 
 Each workstream is scoped to minimize file overlap across workers:
@@ -172,6 +191,8 @@ Each workstream is scoped to minimize file overlap across workers:
    - Implement `hyperlattice hosts ...`, structured pane status reporting/idle hooks, and server-restart session metadata persistence/restore.
 6. **Workstream F — TUI Orchestrator View (`crates/tui`)**
    - Update TUI sidebar/split view to display orchestration runs, worker status badges (`running`, `waiting_for_approval`, `done`, `failed`), shared context inspector, and one-key attach/detach.
+7. **Workstream G — Streamlined TUI UX & Progressive Disclosure (`crates/tui`)**
+   - Trim top-level `/` menu to core verbs while keeping legacy aliases, elevate `Ctrl+P` palette with plain-English descriptions/hints, add state-aware contextual footer hints (3–4 actions max), and add interactive pickers for flagless `spawn`/worker creation.
 
 ---
 
