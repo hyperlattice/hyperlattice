@@ -296,7 +296,9 @@ pub struct CaptureResult {
     #[serde(default, skip_serializing_if = "capture_bytes_empty")]
     pub bytes_base64: std::sync::Arc<str>,
     pub status: crate::model::PaneStatus,
+    #[serde(default)]
     pub revision: u64,
+    #[serde(default)]
     pub unchanged: bool,
 }
 
