@@ -127,6 +127,7 @@ fn pure_ui_modules_do_not_perform_io() {
             "orchestrate/attach.rs",
             "orchestrate/mod.rs",
             "orchestrate/print.rs",
+            "orchestrate/pty.rs",
             "orchestrate/spawn.rs",
             "orchestrate/wait.rs",
             "output.rs",

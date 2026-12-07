@@ -1,11 +1,14 @@
 mod attach;
 mod print;
+mod pty;
 mod spawn;
 mod wait;
 
 use clap::{Args, Subcommand, ValueEnum};
 use eyre::Result;
-use hl_engine::orchestrator::{self, OrchestratorStore};
+use hl_engine::orchestrator::{self, OrchestratorStore, WorkerDriver};
+use print::{print_json_line, print_workers};
+use pty::{close_pty, refresh_worker_any};
 use std::path::PathBuf;
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -19,6 +22,38 @@ pub enum DriverKind {
 pub struct RunSelector {
     #[arg(long, help = "Run id, unique id prefix, or run name")]
     pub run: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct SpawnOptions {
+    #[arg(long, value_enum, default_value_t = DriverKind::Structured)]
+    pub driver: DriverKind,
+    #[arg(long)]
+    pub provider: Option<String>,
+    #[arg(long)]
+    pub account: Option<String>,
+    #[arg(long)]
+    pub model: Option<String>,
+    #[arg(long)]
+    pub effort: Option<String>,
+    #[arg(long, help = "Raw CLI command for PTY workers")]
+    pub cmd: Option<String>,
+    #[arg(long, help = "Remote multiplexor endpoint for PTY workers")]
+    pub server: Option<String>,
+    #[arg(long)]
+    pub worktree: bool,
+    #[arg(long)]
+    pub branch: Option<String>,
+    #[arg(long = "owns", help = "File glob owned by this worker")]
+    pub owns: Vec<String>,
+    #[arg(long)]
+    pub prompt: Option<String>,
+    #[arg(long)]
+    pub cwd: Option<PathBuf>,
+    #[command(flatten)]
+    pub selector: RunSelector,
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -35,32 +70,8 @@ pub enum OrchestrateCommand {
     #[command(about = "Add a worker to an orchestration run")]
     Spawn {
         label: String,
-        #[arg(long, value_enum, default_value_t = DriverKind::Structured)]
-        driver: DriverKind,
-        #[arg(long)]
-        provider: Option<String>,
-        #[arg(long)]
-        account: Option<String>,
-        #[arg(long)]
-        model: Option<String>,
-        #[arg(long)]
-        effort: Option<String>,
-        #[arg(long, help = "Raw CLI command for PTY workers")]
-        cmd: Option<String>,
-        #[arg(long)]
-        worktree: bool,
-        #[arg(long)]
-        branch: Option<String>,
-        #[arg(long = "owns", help = "File glob owned by this worker")]
-        owns: Vec<String>,
-        #[arg(long)]
-        prompt: Option<String>,
-        #[arg(long)]
-        cwd: Option<PathBuf>,
         #[command(flatten)]
-        selector: RunSelector,
-        #[arg(long)]
-        json: bool,
+        options: Box<SpawnOptions>,
     },
     #[command(visible_alias = "list", about = "List workers in an orchestration run")]
     Ls {
@@ -151,43 +162,29 @@ impl OrchestrateContext {
 pub async fn run(context: OrchestrateContext, command: OrchestrateCommand) -> Result<()> {
     match command {
         OrchestrateCommand::Init { name, goal, json } => init_run(&context, name, goal, json)?,
-        OrchestrateCommand::Spawn {
-            label,
-            driver,
-            provider,
-            account,
-            model,
-            effort,
-            cmd,
-            worktree,
-            branch,
-            owns,
-            prompt,
-            cwd,
-            selector,
-            json,
-        } => spawn::spawn_worker(
-            &context, label, driver, provider, account, model, effort, cmd, worktree, branch, owns,
-            prompt, cwd, selector, json,
-        )?,
-        OrchestrateCommand::Ls { selector, json } => print::list_workers(&context, selector, json)?,
+        OrchestrateCommand::Spawn { label, options } => {
+            spawn::spawn_worker(&context, label, options).await?
+        }
+        OrchestrateCommand::Ls { selector, json } => {
+            print::list_workers(&context, selector, json).await?
+        }
         OrchestrateCommand::Status {
             label,
             selector,
             json,
-        } => print::show_status(&context, label, selector, json)?,
+        } => print::show_status(&context, label, selector, json).await?,
         OrchestrateCommand::Send {
             label,
             prompt,
             selector,
-        } => spawn::send_worker(&context, label, prompt, selector)?,
+        } => spawn::send_worker(&context, label, prompt, selector).await?,
         OrchestrateCommand::Read {
             label,
             tail,
             diff,
             json,
             selector,
-        } => print::read_worker(&context, label, tail, diff, json, selector)?,
+        } => print::read_worker(&context, label, tail, diff, json, selector).await?,
         OrchestrateCommand::Wait {
             labels,
             any,
@@ -196,13 +193,13 @@ pub async fn run(context: OrchestrateContext, command: OrchestrateCommand) -> Re
             selector,
         } => wait::wait_command(&context, labels, any, timeout, json, selector).await?,
         OrchestrateCommand::Attach { label, selector } => {
-            attach::attach_command(&context, label, selector)?
+            attach::attach_command(&context, label, selector).await?
         }
         OrchestrateCommand::Cancel {
             label,
             selector,
             json,
-        } => cancel_worker(&context, label, selector, json)?,
+        } => cancel_worker(&context, label, selector, json).await?,
         OrchestrateCommand::Events {
             selector,
             json,
@@ -221,26 +218,29 @@ fn init_run(
     let cwd = std::env::current_dir()?;
     let store = OrchestratorStore::init(context.root(), name, goal, cwd)?;
     if json {
-        print::print_json_line(store.run())?;
+        print_json_line(store.run())?;
     } else {
         println!("{}", store.run().id);
     }
     Ok(())
 }
 
-fn cancel_worker(
+async fn cancel_worker(
     context: &OrchestrateContext,
     label: String,
     selector: RunSelector,
     json: bool,
 ) -> Result<()> {
     let mut store = open_store(context, selector.run.as_deref())?;
-    store.refresh_worker(&label)?;
+    let worker = refresh_worker_any(context, &mut store, &label, None).await?;
+    if !worker.status.terminal() && matches!(worker.driver, WorkerDriver::PtyMux { .. }) {
+        close_pty(context, &worker).await?;
+    }
     let worker = store.cancel_worker(&label)?;
     if json {
-        print::print_json_line(&worker)?;
+        print_json_line(&worker)?;
     } else {
-        print::print_workers(std::slice::from_ref(&worker), false)?;
+        print_workers(std::slice::from_ref(&worker), false)?;
     }
     Ok(())
 }
@@ -255,11 +255,15 @@ pub(super) fn open_store(
 
 #[cfg(test)]
 mod tests {
-    use super::OrchestrateContext;
+    use super::pty::{
+        loopback_tcp_endpoint, record_missing_pty_worker, update_pty_worker_from_info,
+    };
     use super::spawn::resolve_structured_account;
     use super::wait::parse_duration;
+    use super::*;
     use hl_engine::accounts::Profiles;
-    use hl_engine::orchestrator::WorkerProvider;
+    use hl_engine::orchestrator::{WorkerLabel, WorkerProvider, WorkerRecord, WorkerStatus};
+    use hl_mux::model::{PaneInfo, PaneStatus};
     use std::time::Duration;
 
     #[test]
@@ -365,6 +369,90 @@ mod tests {
                 .unwrap(),
             claude.id
         );
+    }
+
+    fn pty_worker_store(temporary: &tempfile::TempDir) -> (OrchestratorStore, WorkerRecord) {
+        let mut store = OrchestratorStore::init(
+            temporary.path(),
+            Some("test".into()),
+            None,
+            PathBuf::from("/tmp"),
+        )
+        .unwrap();
+        store
+            .add_worker(
+                WorkerLabel::new("worker"),
+                WorkerDriver::PtyMux {
+                    server: Some("tcp://127.0.0.1:9000".into()),
+                    session: Some("session".into()),
+                    pane: Some("pane".into()),
+                    command: vec!["sh".into()],
+                },
+                Vec::new(),
+                PathBuf::from("/tmp"),
+                false,
+                None,
+            )
+            .unwrap();
+        store
+            .update_worker("worker", |worker| worker.status = WorkerStatus::Running)
+            .unwrap();
+        let worker = store.worker("worker").unwrap();
+        (store, worker)
+    }
+
+    fn pane_info(status: PaneStatus) -> PaneInfo {
+        PaneInfo {
+            id: "pane".parse().unwrap(),
+            session: "session".parse().unwrap(),
+            window: None,
+            label: None,
+            status,
+            rows: 24,
+            cols: 80,
+            output_bytes: 100,
+            pid: Some(1),
+            cwd: None,
+            command: vec!["sh".into()],
+            title: None,
+            input_locked: false,
+        }
+    }
+
+    #[test]
+    fn stale_running_snapshot_does_not_overwrite_cancellation() {
+        let temporary = tempfile::tempdir().unwrap();
+        let (mut store, current) = pty_worker_store(&temporary);
+        store.cancel_worker("worker").unwrap();
+        let before_events = store.events().unwrap().len();
+        let worker = update_pty_worker_from_info(
+            &mut store,
+            "worker",
+            &current,
+            pane_info(PaneStatus::Running),
+        )
+        .unwrap();
+        assert_eq!(worker.status, WorkerStatus::Cancelled);
+        assert_eq!(store.events().unwrap().len(), before_events);
+    }
+
+    #[test]
+    fn stale_missing_snapshot_does_not_overwrite_cancellation() {
+        let temporary = tempfile::tempdir().unwrap();
+        let (mut store, current) = pty_worker_store(&temporary);
+        store.cancel_worker("worker").unwrap();
+        let worker = record_missing_pty_worker(&mut store, "worker", &current).unwrap();
+        assert_eq!(worker.status, WorkerStatus::Cancelled);
+    }
+
+    #[test]
+    fn loopback_tcp_endpoint_only_accepts_loopback() {
+        assert!(loopback_tcp_endpoint("tcp://127.0.0.1:9000"));
+        assert!(loopback_tcp_endpoint("tcp://localhost:9000"));
+        assert!(loopback_tcp_endpoint("tcp://[::1]:9000"));
+        assert!(loopback_tcp_endpoint("tcp://0.0.0.0:9000"));
+        assert!(!loopback_tcp_endpoint("tcp://example.com:9000"));
+        assert!(!loopback_tcp_endpoint("example.com:9000"));
     }
 
     #[test]

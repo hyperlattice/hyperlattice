@@ -1,5 +1,6 @@
 use super::print::print_json_line;
-use super::{DriverKind, OrchestrateContext, RunSelector, open_store};
+use super::pty::{pty_shell_command, send_pty, spawn_pty, validate_mux_endpoint};
+use super::{DriverKind, OrchestrateContext, RunSelector, SpawnOptions, open_store};
 use eyre::{Result, bail, eyre};
 use hl_engine::accounts::Profiles;
 use hl_engine::orchestrator::{
@@ -7,7 +8,6 @@ use hl_engine::orchestrator::{
     structured_driver,
 };
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 
 fn build_structured_driver(
     context: &OrchestrateContext,
@@ -31,6 +31,7 @@ fn build_structured_driver(
         .transpose()?;
     Ok(structured_driver(provider, account, model, effort))
 }
+
 pub(super) fn resolve_structured_account(
     context: &OrchestrateContext,
     provider: WorkerProvider,
@@ -95,6 +96,7 @@ pub(super) fn resolve_structured_account(
     }
     bail!("no account matches {selector:?}")
 }
+
 fn spawn_structured(
     context: &OrchestrateContext,
     store: &mut OrchestratorStore,
@@ -186,28 +188,32 @@ fn spawn_structured(
         })
     })?)
 }
+
 fn invalid_launch(message: &str) -> orchestrator::OrchestratorError {
     orchestrator::OrchestratorError::Invalid(message.into())
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn spawn_worker(
+pub(super) async fn spawn_worker(
     context: &OrchestrateContext,
     label: String,
-    driver: DriverKind,
-    provider: Option<String>,
-    account: Option<String>,
-    model: Option<String>,
-    effort: Option<String>,
-    cmd: Option<String>,
-    worktree: bool,
-    branch: Option<String>,
-    owns: Vec<String>,
-    prompt: Option<String>,
-    cwd: Option<PathBuf>,
-    selector: RunSelector,
-    json: bool,
+    options: Box<SpawnOptions>,
 ) -> Result<()> {
+    let SpawnOptions {
+        driver,
+        provider,
+        account,
+        model,
+        effort,
+        cmd,
+        server,
+        worktree,
+        branch,
+        owns,
+        prompt,
+        cwd,
+        selector,
+        json,
+    } = *options;
     let mut store = open_store(context, selector.run.as_deref())?;
     let driver = match driver {
         DriverKind::Structured => build_structured_driver(
@@ -218,14 +224,59 @@ pub(super) fn spawn_worker(
             effort,
         )?,
         DriverKind::Pty => {
-            if cmd.as_deref().map(str::trim).unwrap_or_default().is_empty() {
+            let Some(cmd) = cmd.as_deref().map(str::trim).filter(|cmd| !cmd.is_empty()) else {
                 bail!("--driver pty requires --cmd");
+            };
+            WorkerDriver::PtyMux {
+                server: server.map(hl_core::SharedText::from),
+                session: None,
+                pane: None,
+                command: pty_shell_command(cmd)
+                    .into_iter()
+                    .map(hl_core::SharedText::from)
+                    .collect(),
             }
-            bail!("pty orchestrator workers are not implemented yet")
         }
         DriverKind::Cloud => bail!("cloud orchestrator workers are not implemented yet"),
     };
-    let cwd = cwd.unwrap_or(std::env::current_dir()?).canonicalize()?;
+    if let WorkerDriver::PtyMux {
+        server: Some(server),
+        ..
+    } = &driver
+    {
+        validate_mux_endpoint(server)?;
+    }
+    if branch.is_some() && !worktree {
+        bail!("--branch requires --worktree");
+    }
+    let mut cwd = cwd.unwrap_or(std::env::current_dir()?).canonicalize()?;
+    let mut branch = branch;
+    if worktree {
+        let fallback = format!(
+            "hl-{}",
+            &orchestrator::worker_id_for(store.run().id, &label).to_string()[..8]
+        );
+        let branch_name = branch
+            .clone()
+            .filter(|branch| !branch.trim().is_empty())
+            .unwrap_or(fallback);
+        let worktree_path = cwd.join(".worktrees").join(branch_name.replace('/', "-"));
+        if matches!(driver, WorkerDriver::PtyMux { .. }) {
+            let output = std::process::Command::new("git")
+                .current_dir(&cwd)
+                .args(["worktree", "add", "-b", &branch_name])
+                .arg(&worktree_path)
+                .output()?;
+            if !output.status.success() {
+                bail!(
+                    "git worktree add failed: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                );
+            }
+            cwd = worktree_path;
+        }
+        branch = Some(branch_name);
+    }
     let worker = store.add_worker(
         WorkerLabel::new(&label),
         driver,
@@ -234,10 +285,14 @@ pub(super) fn spawn_worker(
         worktree,
         branch,
     )?;
-    let worker = if prompt.is_some() {
-        spawn_structured(context, &mut store, &label, prompt.as_deref())?
-    } else {
-        worker
+    let worker = match &worker.driver {
+        WorkerDriver::Structured { .. } if prompt.is_some() => {
+            spawn_structured(context, &mut store, &label, prompt.as_deref())?
+        }
+        WorkerDriver::PtyMux { .. } => {
+            spawn_pty(context, &mut store, &label, prompt.as_deref()).await?
+        }
+        _ => worker,
     };
     if json {
         print_json_line(&worker)?;
@@ -247,14 +302,23 @@ pub(super) fn spawn_worker(
     Ok(())
 }
 
-pub(super) fn send_worker(
+pub(super) async fn send_worker(
     context: &OrchestrateContext,
     label: String,
     prompt: String,
     selector: RunSelector,
 ) -> Result<()> {
     let mut store = open_store(context, selector.run.as_deref())?;
-    let worker = spawn_structured(context, &mut store, &label, Some(&prompt))?;
+    let driver = store.worker(&label)?.driver.clone();
+    let worker = match driver {
+        WorkerDriver::Structured { .. } => {
+            spawn_structured(context, &mut store, &label, Some(&prompt))?
+        }
+        WorkerDriver::PtyMux { .. } => send_pty(context, &mut store, &label, &prompt).await?,
+        WorkerDriver::Cloud { .. } => {
+            bail!("cloud orchestrator workers are not implemented yet")
+        }
+    };
     println!("{}\t{}\t{}", worker.label, worker.id, worker.status);
     Ok(())
 }

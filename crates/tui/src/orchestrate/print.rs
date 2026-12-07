@@ -1,6 +1,7 @@
+use super::pty::{print_pty_output, refresh_worker_any, refresh_workers_any};
 use super::{OrchestrateContext, RunSelector, open_store};
 use eyre::{Result, bail};
-use hl_engine::orchestrator::{self, ControlPlaneEvent, EventEnvelope, WorkerRecord};
+use hl_engine::orchestrator::{self, ControlPlaneEvent, EventEnvelope, WorkerDriver, WorkerRecord};
 use std::io::Write as _;
 
 pub(super) fn print_json_line<T: serde::Serialize>(value: &T) -> Result<()> {
@@ -10,6 +11,7 @@ pub(super) fn print_json_line<T: serde::Serialize>(value: &T) -> Result<()> {
     out.write_all(b"\n")?;
     Ok(())
 }
+
 pub(super) fn print_workers(workers: &[WorkerRecord], json: bool) -> Result<()> {
     if json {
         for worker in workers {
@@ -21,6 +23,12 @@ pub(super) fn print_workers(workers: &[WorkerRecord], json: bool) -> Result<()> 
         let session = worker
             .session_id()
             .map(|session| session.to_string())
+            .or_else(|| match &worker.driver {
+                WorkerDriver::PtyMux { session, .. } => {
+                    session.as_ref().map(|session| session.to_string())
+                }
+                _ => None,
+            })
             .unwrap_or_else(|| "-".into());
         println!(
             "{}\t{}\t{}\t{}\t{}",
@@ -36,6 +44,7 @@ pub(super) fn print_workers(workers: &[WorkerRecord], json: bool) -> Result<()> 
     }
     Ok(())
 }
+
 fn print_event(envelope: &EventEnvelope) {
     let description = match &envelope.event {
         ControlPlaneEvent::WorkerSpawned { worker, label } => {
@@ -67,6 +76,7 @@ fn print_event(envelope: &EventEnvelope) {
         description
     );
 }
+
 fn print_worker_output(worker: &WorkerRecord, tail: usize, json: bool) -> Result<()> {
     let Some(process) = &worker.process else {
         return Ok(());
@@ -129,6 +139,7 @@ fn print_worker_output(worker: &WorkerRecord, tail: usize, json: bool) -> Result
     }
     Ok(())
 }
+
 fn print_diff(worker: &WorkerRecord) -> Result<()> {
     let output = std::process::Command::new("git")
         .args(["diff", "--"])
@@ -145,30 +156,30 @@ fn print_diff(worker: &WorkerRecord) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn list_workers(
+pub(super) async fn list_workers(
     context: &OrchestrateContext,
     selector: RunSelector,
     json: bool,
 ) -> Result<()> {
     let mut store = open_store(context, selector.run.as_deref())?;
-    let workers = store.refresh_workers()?;
+    let workers = refresh_workers_any(context, &mut store).await?;
     print_workers(&workers, json)?;
     Ok(())
 }
 
-pub(super) fn show_status(
+pub(super) async fn show_status(
     context: &OrchestrateContext,
     label: String,
     selector: RunSelector,
     json: bool,
 ) -> Result<()> {
     let mut store = open_store(context, selector.run.as_deref())?;
-    let worker = store.refresh_worker(&label)?;
+    let worker = refresh_worker_any(context, &mut store, &label, None).await?;
     print_workers(std::slice::from_ref(&worker), json)?;
     Ok(())
 }
 
-pub(super) fn read_worker(
+pub(super) async fn read_worker(
     context: &OrchestrateContext,
     label: String,
     tail: usize,
@@ -177,9 +188,11 @@ pub(super) fn read_worker(
     selector: RunSelector,
 ) -> Result<()> {
     let mut store = open_store(context, selector.run.as_deref())?;
-    let worker = store.refresh_worker(&label)?;
+    let worker = refresh_worker_any(context, &mut store, &label, None).await?;
     if diff {
         print_diff(&worker)?;
+    } else if matches!(worker.driver, WorkerDriver::PtyMux { .. }) {
+        print_pty_output(context, &worker, tail, json).await?;
     } else {
         print_worker_output(&worker, tail, json)?;
     }
