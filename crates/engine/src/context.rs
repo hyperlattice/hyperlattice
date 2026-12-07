@@ -3,7 +3,7 @@ use hl_core::{
     ContextUpdate, ContextUpdateKind, HandoffRecord, OrchestrationRunId, OwnershipRecord,
     ProjectId, RunBrief, SharedContextEntry, SharedContextEntrySummary, VerificationStatus,
 };
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use std::error::Error;
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -86,7 +86,7 @@ impl ContextStore {
             std::fs::create_dir_all(parent)?;
         }
         secure_database_file(&path)?;
-        let connection = Connection::open(&path)?;
+        let mut connection = Connection::open(&path)?;
         connection.pragma_update(None, "journal_mode", "WAL")?;
         connection.pragma_update(None, "synchronous", "NORMAL")?;
         connection.pragma_update(None, "foreign_keys", "ON")?;
@@ -135,6 +135,10 @@ impl ContextStore {
                 updated_at TEXT NOT NULL,
                 PRIMARY KEY (run_id, worker)
             );
+            CREATE TABLE IF NOT EXISTS context_migrations (
+                name TEXT PRIMARY KEY,
+                completed_at TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS context_events (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
@@ -159,15 +163,7 @@ impl ContextStore {
             "ALTER TABLE handoffs ADD COLUMN summary_preview TEXT NOT NULL DEFAULT ''",
             "UPDATE handoffs SET summary_preview = substr(summary, 1, 160) WHERE summary_preview = ''",
         )?;
-        if migrate_column(
-            &connection,
-            "ownership",
-            "globs_preview",
-            "ALTER TABLE ownership ADD COLUMN globs_preview TEXT NOT NULL DEFAULT '[]'",
-            "",
-        )? {
-            backfill_ownership_previews(&connection)?;
-        }
+        ensure_ownership_preview_migration(&mut connection)?;
         connection.execute_batch(
             "CREATE INDEX IF NOT EXISTS context_events_run_sequence
                 ON context_events(run_id, id);
@@ -892,6 +888,39 @@ fn migrate_column(
         connection.execute_batch(&migration)?;
     }
     Ok(!exists)
+}
+
+fn column_exists(connection: &Connection, table: &str, column: &str) -> rusqlite::Result<bool> {
+    let mut statement = connection.prepare(&format!("PRAGMA table_info({table})"))?;
+    Ok(statement
+        .query_map([], |row| row.get::<_, String>(1))?
+        .any(|name| name.is_ok_and(|name| name == column)))
+}
+
+fn ensure_ownership_preview_migration(connection: &mut Connection) -> Result<()> {
+    const MIGRATION: &str = "ownership_globs_preview_v1";
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let done = transaction
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM context_migrations WHERE name = ?1)",
+            params![MIGRATION],
+            |row| row.get::<_, i64>(0),
+        )
+        .map(|exists| exists != 0)?;
+    if !done {
+        if !column_exists(&transaction, "ownership", "globs_preview")? {
+            transaction.execute_batch(
+                "ALTER TABLE ownership ADD COLUMN globs_preview TEXT NOT NULL DEFAULT '[]'",
+            )?;
+        }
+        backfill_ownership_previews(&transaction)?;
+        transaction.execute(
+            "INSERT INTO context_migrations (name, completed_at) VALUES (?1, ?2)",
+            params![MIGRATION, Utc::now().to_rfc3339()],
+        )?;
+    }
+    transaction.commit()?;
+    Ok(())
 }
 
 fn backfill_ownership_previews(connection: &Connection) -> Result<()> {
