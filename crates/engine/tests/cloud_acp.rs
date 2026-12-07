@@ -131,14 +131,14 @@ async fn acp_streaming_prompt_receives_text_and_turn_completion() {
     assert_eq!(
         events[1],
         AcpStreamEvent::AgentText {
-            message_id: "agent-message".to_owned(),
+            message_id: "agent-message".to_owned().into(),
             text: "hello".to_owned(),
         }
     );
     assert_eq!(
         events[2],
         AcpStreamEvent::AgentText {
-            message_id: "agent-message".to_owned(),
+            message_id: "agent-message".to_owned().into(),
             text: " world".to_owned(),
         }
     );
@@ -264,18 +264,18 @@ async fn acp_batch_multiplexes_independent_prompts_on_one_connection() {
     let events = events.lock().unwrap();
     assert_eq!(events.len(), 6);
     assert!(events.iter().any(|event| {
-        event.session_id == "devin-1"
+        &*event.session_id == "devin-1"
             && event.event
                 == AcpStreamEvent::AgentText {
-                    message_id: "agent-devin-1".to_owned(),
+                    message_id: "agent-devin-1".to_owned().into(),
                     text: "done devin-1".to_owned(),
                 }
     }));
     assert!(events.iter().any(|event| {
-        event.session_id == "devin-2"
+        &*event.session_id == "devin-2"
             && event.event
                 == AcpStreamEvent::AgentText {
-                    message_id: "agent-devin-2".to_owned(),
+                    message_id: "agent-devin-2".to_owned().into(),
                     text: "done devin-2".to_owned(),
                 }
     }));
@@ -399,14 +399,14 @@ async fn acp_full_agent_message_snapshot_is_forwarded() {
     assert!(events.lock().unwrap().iter().any(|event| {
         *event
             == AcpStreamEvent::AgentMessageSnapshot {
-                message_id: "agent-message".to_owned(),
+                message_id: "agent-message".to_owned().into(),
                 text: "Build passed".to_owned(),
             }
     }));
     assert!(events.lock().unwrap().iter().any(|event| {
         *event
             == AcpStreamEvent::AgentMessageSnapshot {
-                message_id: "agent-message".to_owned(),
+                message_id: "agent-message".to_owned().into(),
                 text: String::new(),
             }
     }));

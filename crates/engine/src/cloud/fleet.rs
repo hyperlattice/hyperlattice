@@ -38,7 +38,7 @@ impl StreamMessageKind {
 /// lets snapshots repair evicted prefixes, and bounds memory in one place.
 struct CloudStreamProjection {
     caches: CloudWorkerCacheSet,
-    usage: HashMap<String, CloudWorkerUsage>,
+    usage: HashMap<Arc<str>, CloudWorkerUsage>,
     key_scratch: String,
 }
 
@@ -106,15 +106,15 @@ fn ingest_streamed_event(
     }
 }
 
-fn record_streamed_usage(event: &AcpSessionEvent, usage: &mut HashMap<String, CloudWorkerUsage>) {
+fn record_streamed_usage(event: &AcpSessionEvent, usage: &mut HashMap<Arc<str>, CloudWorkerUsage>) {
     let AcpStreamEvent::Usage(update) = &event.event else {
         return;
     };
-    if !usage.contains_key(event.session_id.as_str()) {
+    if !usage.contains_key(&*event.session_id) {
         usage.insert(event.session_id.clone(), CloudWorkerUsage::default());
     }
     let snapshot = usage
-        .get_mut(event.session_id.as_str())
+        .get_mut(&*event.session_id)
         .expect("usage entry inserted above");
     snapshot.context_used = update.used;
     snapshot.context_size = update.size;
@@ -199,7 +199,7 @@ fn clip_stream_text(text: &str, max_bytes: usize) -> &str {
 
 struct CacheRestoreGuard<'a> {
     target: &'a mut CloudWorkerCacheSet,
-    usage_target: &'a mut HashMap<String, CloudWorkerUsage>,
+    usage_target: &'a mut HashMap<Arc<str>, CloudWorkerUsage>,
     projection: Arc<Mutex<CloudStreamProjection>>,
 }
 
@@ -249,7 +249,7 @@ pub struct CloudFleetDriver {
     directory: CloudSessionDirectory,
     caches: CloudWorkerCacheSet,
     stream_caches: CloudWorkerCacheSet,
-    usage: HashMap<String, CloudWorkerUsage>,
+    usage: HashMap<Arc<str>, CloudWorkerUsage>,
     max_in_flight: usize,
 }
 
@@ -558,7 +558,7 @@ impl CloudFleetDriver {
             .await?;
         for session_id in externally_removed {
             self.stream_caches.remove(&session_id);
-            self.usage.remove(&session_id);
+            self.usage.remove(session_id.as_str());
         }
         Ok(outcome)
     }
