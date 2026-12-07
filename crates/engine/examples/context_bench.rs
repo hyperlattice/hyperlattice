@@ -28,9 +28,12 @@ fn main() {
     let lookups = env_usize("CONTEXT_BENCH_LOOKUPS", 20);
     let handoffs = env_usize("CONTEXT_BENCH_HANDOFFS", 4096);
     let handoff_len = env_usize("CONTEXT_BENCH_HANDOFF_LEN", 147_456);
+    let ownership = env_usize("CONTEXT_BENCH_OWNERSHIP", 4096);
+    let ownership_len = env_usize("CONTEXT_BENCH_OWNERSHIP_LEN", 147_456);
     let result = match mode.as_str() {
         "seed" => seed(&root, entries, value_len),
         "seed-handoffs" => seed_handoffs(&root, handoffs, handoff_len),
+        "seed-ownership" => seed_ownership(&root, ownership, ownership_len),
         "sqlite-write" => sqlite_write(&root, entries, value_len),
         "sqlite-write-batch" => sqlite_write_batch(&root, entries, value_len),
         "sqlite-lookup" => sqlite_lookup(&root, entries, lookups),
@@ -42,13 +45,17 @@ fn main() {
         "sqlite-handoff-preamble" => sqlite_handoff_preamble(&root),
         "full-handoff-preamble" => full_handoff_preamble(&root),
         "preview-handoff-list" => preview_handoff_list(&root),
+        "sqlite-ownership-preamble" => sqlite_ownership_preamble(&root),
+        "collect-ownership-preamble" => collect_ownership_preamble(&root),
+        "stream-ownership-scan" => stream_ownership_scan(&root),
+        "collect-ownership-scan" => collect_ownership_scan(&root),
         "stream-handoff-scan" => stream_handoff_scan(&root),
         "collect-handoff-scan" => collect_handoff_scan(&root),
         "sqlite-list" => sqlite_list(&root),
         "naive-list" => naive_list(&root),
         _ => {
             eprintln!(
-                "usage: context_bench seed|seed-handoffs|sqlite-write|sqlite-write-batch|sqlite-lookup|naive-lookup|sqlite-preamble|naive-preamble|sqlite-handoff-preamble|full-handoff-preamble|preview-handoff-list|stream-handoff-scan|collect-handoff-scan|sqlite-scan|naive-scan|sqlite-list|naive-list [dir]"
+                "usage: context_bench seed|seed-handoffs|seed-ownership|sqlite-write|sqlite-write-batch|sqlite-lookup|naive-lookup|sqlite-preamble|naive-preamble|sqlite-handoff-preamble|full-handoff-preamble|preview-handoff-list|sqlite-ownership-preamble|collect-ownership-preamble|stream-ownership-scan|collect-ownership-scan|stream-handoff-scan|collect-handoff-scan|sqlite-scan|naive-scan|sqlite-list|naive-list [dir]"
             );
             std::process::exit(2);
         }
@@ -188,6 +195,52 @@ fn seed_handoffs(root: &Path, handoffs: usize, summary_len: usize) -> Result<Str
     transaction.commit().map_err(|error| error.to_string())?;
     Ok(format!(
         "seeded handoffs={handoffs} summary_len={summary_len} elapsed_ms={:.3}",
+        started.elapsed().as_secs_f64() * 1000.0
+    ))
+}
+
+fn seed_ownership(root: &Path, workers: usize, glob_len: usize) -> Result<String, String> {
+    let started = Instant::now();
+    fs::create_dir_all(root.join("sqlite")).map_err(|error| error.to_string())?;
+    let store = ContextStore::open(&root.join("sqlite")).map_err(|error| error.to_string())?;
+    drop(store);
+    let connection =
+        rusqlite::Connection::open(sqlite_db(root)).map_err(|error| error.to_string())?;
+    let transaction = connection
+        .unchecked_transaction()
+        .map_err(|error| error.to_string())?;
+    {
+        let mut insert = transaction
+            .prepare(
+                "INSERT INTO ownership(
+                    scope, worker, worktree_path, branch, owned_globs_json,
+                    owned_globs_preview, updated_at
+                 ) VALUES (?1, ?2, NULL, NULL, ?3, ?4, ?5)
+                 ON CONFLICT(scope, worker) DO UPDATE SET
+                    owned_globs_json = excluded.owned_globs_json,
+                    owned_globs_preview = excluded.owned_globs_preview,
+                    updated_at = excluded.updated_at",
+            )
+            .map_err(|error| error.to_string())?;
+        let scope = scope().storage_key();
+        let glob = "x".repeat(glob_len);
+        let globs_json = format!("[\"{glob}\"]");
+        let globs_preview: String = glob.chars().take(160).collect();
+        for index in 0..workers {
+            insert
+                .execute(params![
+                    scope,
+                    format!("worker-{index:08}"),
+                    globs_json,
+                    globs_preview,
+                    index as i64
+                ])
+                .map_err(|error| error.to_string())?;
+        }
+    }
+    transaction.commit().map_err(|error| error.to_string())?;
+    Ok(format!(
+        "seeded ownership={workers} glob_len={glob_len} elapsed_ms={:.3}",
         started.elapsed().as_secs_f64() * 1000.0
     ))
 }
@@ -436,6 +489,82 @@ fn collect_handoff_scan(root: &Path) -> Result<String, String> {
     Ok(format!(
         "collect_handoff_scan rows={} bytes={bytes} elapsed_ms={:.3}",
         handoffs.len(),
+        elapsed.as_secs_f64() * 1000.0
+    ))
+}
+
+fn sqlite_ownership_preamble(root: &Path) -> Result<String, String> {
+    let store = ContextStore::open(&root.join("sqlite")).map_err(|error| error.to_string())?;
+    let started = Instant::now();
+    let mut bytes = 0usize;
+    for _ in 0..100 {
+        bytes += store
+            .render_preamble(scope(), 4096)
+            .map_err(|error| error.to_string())?
+            .len();
+    }
+    let elapsed = started.elapsed();
+    Ok(format!(
+        "sqlite_ownership_preamble renders=100 bytes={bytes} total_ms={:.3} per_render_us={:.3}",
+        elapsed.as_secs_f64() * 1000.0,
+        elapsed.as_secs_f64() * 10_000.0
+    ))
+}
+
+fn collect_ownership_preamble(root: &Path) -> Result<String, String> {
+    let store = ContextStore::open(&root.join("sqlite")).map_err(|error| error.to_string())?;
+    let started = Instant::now();
+    let mut bytes = 0usize;
+    for _ in 0..10 {
+        let ownership = store
+            .ownership(scope())
+            .map_err(|error| error.to_string())?;
+        bytes += ownership
+            .iter()
+            .take(3)
+            .map(|record| record.owned_globs.iter().map(String::len).sum::<usize>())
+            .sum::<usize>();
+    }
+    let elapsed = started.elapsed();
+    Ok(format!(
+        "collect_ownership_preamble renders=10 bytes={bytes} total_ms={:.3} per_render_us={:.3}",
+        elapsed.as_secs_f64() * 1000.0,
+        elapsed.as_secs_f64() * 100_000.0
+    ))
+}
+
+fn stream_ownership_scan(root: &Path) -> Result<String, String> {
+    let store = ContextStore::open(&root.join("sqlite")).map_err(|error| error.to_string())?;
+    let started = Instant::now();
+    let (rows, bytes) = store
+        .fold_ownership(scope(), (0usize, 0usize), |(rows, bytes), record| {
+            (
+                rows + 1,
+                bytes + record.owned_globs.iter().map(String::len).sum::<usize>(),
+            )
+        })
+        .map_err(|error| error.to_string())?;
+    let elapsed = started.elapsed();
+    Ok(format!(
+        "stream_ownership_scan rows={rows} bytes={bytes} elapsed_ms={:.3}",
+        elapsed.as_secs_f64() * 1000.0
+    ))
+}
+
+fn collect_ownership_scan(root: &Path) -> Result<String, String> {
+    let store = ContextStore::open(&root.join("sqlite")).map_err(|error| error.to_string())?;
+    let started = Instant::now();
+    let ownership = store
+        .ownership(scope())
+        .map_err(|error| error.to_string())?;
+    let bytes = ownership
+        .iter()
+        .map(|record| record.owned_globs.iter().map(String::len).sum::<usize>())
+        .sum::<usize>();
+    let elapsed = started.elapsed();
+    Ok(format!(
+        "collect_ownership_scan rows={} bytes={bytes} elapsed_ms={:.3}",
+        ownership.len(),
         elapsed.as_secs_f64() * 1000.0
     ))
 }

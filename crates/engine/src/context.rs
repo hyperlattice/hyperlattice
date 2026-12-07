@@ -140,6 +140,7 @@ impl ContextStore {
                 worktree_path TEXT,
                 branch TEXT,
                 owned_globs_json TEXT NOT NULL,
+                owned_globs_preview TEXT NOT NULL DEFAULT '',
                 updated_at INTEGER NOT NULL,
                 PRIMARY KEY (scope, worker)
             ) STRICT, WITHOUT ROWID;
@@ -156,10 +157,12 @@ impl ContextStore {
             CREATE INDEX IF NOT EXISTS context_events_scope_id
                 ON context_events(scope, id);",
         )?;
-        ensure_handoff_summary_preview(&mut connection)?;
+        migrate_context_schema(&mut connection)?;
         connection.execute_batch(
             "CREATE INDEX IF NOT EXISTS handoffs_scope_preamble
-                ON handoffs(scope, updated_at DESC, worker, verification_status, summary_preview);",
+                ON handoffs(scope, updated_at DESC, worker, verification_status, summary_preview);
+            CREATE INDEX IF NOT EXISTS ownership_scope_preamble
+                ON ownership(scope, worker, owned_globs_preview);",
         )?;
         Ok(Self { connection })
     }
@@ -563,15 +566,19 @@ impl ContextStore {
         let scope_key = scope.storage_key();
         let now = now_ms();
         let globs_json = serde_json::to_string(&ownership.owned_globs)?;
+        let globs_preview = inline_preview(&ownership.owned_globs.join(", "));
         let worker = ownership.worker.to_string();
         let transaction = self.connection.transaction()?;
         transaction.execute(
-            "INSERT INTO ownership(scope, worker, worktree_path, branch, owned_globs_json, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            "INSERT INTO ownership(
+                scope, worker, worktree_path, branch, owned_globs_json,
+                owned_globs_preview, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT(scope, worker) DO UPDATE SET
                 worktree_path = excluded.worktree_path,
                 branch = excluded.branch,
                 owned_globs_json = excluded.owned_globs_json,
+                owned_globs_preview = excluded.owned_globs_preview,
                 updated_at = excluded.updated_at",
             params![
                 scope_key,
@@ -582,6 +589,7 @@ impl ContextStore {
                     .map(|path| path.to_string_lossy().into_owned()),
                 ownership.branch,
                 globs_json,
+                globs_preview,
                 now
             ],
         )?;
@@ -622,6 +630,38 @@ impl ContextStore {
             })
         })
         .collect()
+    }
+
+    pub fn fold_ownership<T>(
+        &self,
+        scope: ContextScope,
+        init: T,
+        mut fold: impl FnMut(T, OwnershipRecord) -> T,
+    ) -> Result<T> {
+        let mut statement = self.connection.prepare_cached(
+            "SELECT worker, worktree_path, branch, owned_globs_json, updated_at
+             FROM ownership WHERE scope = ?1 ORDER BY worker",
+        )?;
+        let mut rows = statement.query(params![scope.storage_key()])?;
+        let mut acc = init;
+        while let Some(row) = rows.next()? {
+            let worker: String = row.get(0)?;
+            let worktree: Option<String> = row.get(1)?;
+            let branch: Option<String> = row.get(2)?;
+            let globs: String = row.get(3)?;
+            let updated_at: i64 = row.get(4)?;
+            acc = fold(
+                acc,
+                OwnershipRecord {
+                    worker: WorkerLabel::new(worker),
+                    worktree_path: worktree.map(PathBuf::from),
+                    branch,
+                    owned_globs: serde_json::from_str(&globs)?,
+                    updated_at: time(updated_at),
+                },
+            );
+        }
+        Ok(acc)
     }
 
     pub fn shared_context(&self, scope: ContextScope) -> Result<SharedContext> {
@@ -732,16 +772,22 @@ impl ContextStore {
                 }
             }
         }
-        let ownership = self.ownership(scope)?;
-        if !ownership.is_empty() {
-            push_bounded(&mut output, "Owned paths:\n", max_bytes);
-            for record in &ownership {
-                push_bounded(
-                    &mut output,
-                    &format!("- {}: {}\n", record.worker, record.owned_globs.join(", ")),
-                    max_bytes,
-                );
+        let mut ownership_statement = self.connection.prepare_cached(
+            "SELECT worker, owned_globs_preview FROM ownership WHERE scope = ?1 ORDER BY worker",
+        )?;
+        let mut ownership_rows = ownership_statement.query(params![scope.storage_key()])?;
+        let mut wrote_ownership = false;
+        while output.len() < max_bytes {
+            let Some(row) = ownership_rows.next()? else {
+                break;
+            };
+            if !wrote_ownership {
+                push_bounded(&mut output, "Owned paths:\n", max_bytes);
+                wrote_ownership = true;
             }
+            let worker = row.get_ref(0)?.as_str()?;
+            let globs = row.get_ref(1)?.as_str()?;
+            push_bounded(&mut output, &format!("- {worker}: {globs}\n"), max_bytes);
         }
         let handoffs = self.handoff_previews(scope, PREAMBLE_HANDOFF_LIMIT)?;
         if !handoffs.is_empty() {
@@ -786,36 +832,65 @@ impl ContextStore {
     }
 }
 
-fn ensure_handoff_summary_preview(connection: &mut Connection) -> Result<()> {
+fn table_has_column(connection: &Connection, table: &str, column: &str) -> Result<bool> {
+    let mut statement = connection.prepare(&format!("PRAGMA table_info({table})"))?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        if row.get::<_, String>(1)? == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn table_exists(connection: &Connection, table: &str) -> Result<bool> {
+    connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+            params![table],
+            |row| row.get(0),
+        )
+        .map_err(Into::into)
+}
+
+fn migrate_context_schema(connection: &mut Connection) -> Result<()> {
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version: i64 = transaction.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    if version >= 1 {
+    if version >= 2 {
         transaction.commit()?;
         return Ok(());
     }
 
-    let mut statement = transaction.prepare("PRAGMA table_info(handoffs)")?;
-    let mut rows = statement.query([])?;
-    let mut exists = false;
-    while let Some(row) = rows.next()? {
-        if row.get::<_, String>(1)? == "summary_preview" {
-            exists = true;
-            break;
+    if version < 1 && table_exists(&transaction, "handoffs")? {
+        if !table_has_column(&transaction, "handoffs", "summary_preview")? {
+            transaction.execute_batch(
+                "ALTER TABLE handoffs ADD COLUMN summary_preview TEXT NOT NULL DEFAULT '';",
+            )?;
         }
-    }
-    drop(rows);
-    drop(statement);
-    if !exists {
-        transaction.execute_batch(
-            "ALTER TABLE handoffs ADD COLUMN summary_preview TEXT NOT NULL DEFAULT '';",
+        transaction.execute(
+            "UPDATE handoffs SET summary_preview = substr(summary, 1, 160)
+             WHERE summary_preview = '' AND summary <> ''",
+            [],
         )?;
     }
-    transaction.execute(
-        "UPDATE handoffs SET summary_preview = substr(summary, 1, 160)
-         WHERE summary_preview = '' AND summary <> ''",
-        [],
-    )?;
-    transaction.pragma_update(None, "user_version", 1)?;
+
+    if table_exists(&transaction, "ownership")? {
+        if !table_has_column(&transaction, "ownership", "owned_globs_preview")? {
+            transaction.execute_batch(
+                "ALTER TABLE ownership ADD COLUMN owned_globs_preview TEXT NOT NULL DEFAULT '';",
+            )?;
+        }
+        transaction.execute(
+            "UPDATE ownership
+             SET owned_globs_preview = substr((
+                 SELECT group_concat(value, ', ')
+                 FROM json_each(ownership.owned_globs_json)
+             ), 1, 160)
+             WHERE owned_globs_preview = '' AND owned_globs_json <> ''",
+            [],
+        )?;
+    }
+    transaction.pragma_update(None, "user_version", 2)?;
     transaction.commit()?;
     Ok(())
 }
@@ -912,8 +987,12 @@ fn inline_text(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+fn inline_preview(text: &str) -> String {
+    inline_text(&text.chars().take(160).collect::<String>())
+}
+
 fn handoff_preview(summary: &str) -> String {
-    inline_text(&summary.chars().take(160).collect::<String>())
+    inline_preview(summary)
 }
 
 fn push_bounded(output: &mut String, text: &str, max_bytes: usize) {
@@ -1113,6 +1192,67 @@ mod tests {
         );
         assert!(!preamble.contains("questions-not-injected"), "{preamble}");
         assert!(!preamble.lines().any(|line| line.len() > 220), "{preamble}");
+    }
+
+    #[test]
+    fn preamble_uses_bounded_single_line_ownership_previews() {
+        let (_dir, mut store) = store();
+        let ownership = OwnershipRecord {
+            worker: WorkerLabel::new("worker-a"),
+            worktree_path: None,
+            branch: None,
+            owned_globs: vec![
+                format!("first\n{}tail", "x".repeat(200)),
+                "second-not-injected".into(),
+            ],
+            updated_at: chrono::Utc::now(),
+        };
+        store.set_ownership(scope(), &ownership).unwrap();
+        let preamble = store.render_preamble(scope(), 4096).unwrap();
+        assert!(preamble.contains("worker-a: first"), "{preamble}");
+        assert!(!preamble.contains("tail"), "{preamble}");
+        assert!(!preamble.contains("second-not-injected"), "{preamble}");
+        assert!(!preamble.lines().any(|line| line.len() > 220), "{preamble}");
+    }
+
+    #[test]
+    fn existing_ownership_is_migrated_for_preamble_previews() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = dir.path().join("context.sqlite3");
+        {
+            let connection = Connection::open(&database).unwrap();
+            connection
+                .execute_batch(
+                    "CREATE TABLE ownership (
+                        scope TEXT NOT NULL,
+                        worker TEXT NOT NULL,
+                        worktree_path TEXT,
+                        branch TEXT,
+                        owned_globs_json TEXT NOT NULL,
+                        updated_at INTEGER NOT NULL,
+                        PRIMARY KEY (scope, worker)
+                    ) STRICT, WITHOUT ROWID;",
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO ownership(
+                        scope, worker, worktree_path, branch, owned_globs_json, updated_at
+                     ) VALUES (?1, 'legacy-owner', NULL, NULL, '[\"legacy-alpha\",\"legacy-beta\"]', 1)",
+                    params![scope().storage_key()],
+                )
+                .unwrap();
+        }
+        let store = ContextStore::open(dir.path()).unwrap();
+        let preamble = store.render_preamble(scope(), 4096).unwrap();
+        assert!(
+            preamble.contains("legacy-owner: legacy-alpha, legacy-beta"),
+            "{preamble}"
+        );
+        assert_eq!(
+            store.ownership(scope()).unwrap()[0].owned_globs,
+            vec!["legacy-alpha", "legacy-beta"]
+        );
     }
 
     #[test]

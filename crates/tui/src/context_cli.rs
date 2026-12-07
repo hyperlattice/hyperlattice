@@ -2,7 +2,8 @@ use chrono::Utc;
 use clap::{Subcommand, ValueEnum};
 use eyre::{Result, bail, eyre};
 use hl_core::{
-    ContextScope, HandoffRecord, OrchestrationRunId, ProjectId, VerificationStatus, WorkerLabel,
+    ContextScope, HandoffRecord, OrchestrationRunId, OwnershipRecord, ProjectId,
+    VerificationStatus, WorkerLabel,
 };
 use hl_engine::context::{ContextStore, update_json};
 use std::borrow::Cow;
@@ -168,6 +169,28 @@ pub enum ContextCommand {
         full: bool,
         #[arg(long, default_value_t = 100, help = "Maximum handoffs to print")]
         limit: usize,
+    },
+    #[command(about = "Claim ownership of path globs for a worker")]
+    Own {
+        #[command(flatten)]
+        scope: ContextScopeArgs,
+        #[arg(long = "glob", help = "Owned path glob; repeat for multiple globs")]
+        globs: Vec<String>,
+        #[arg(long)]
+        worktree: Option<PathBuf>,
+        #[arg(long)]
+        branch: Option<String>,
+        #[arg(long, help = "Worker label (defaults to HYPERLATTICE_WORKER_ID)")]
+        worker: Option<String>,
+        #[arg(long, help = "Print machine-readable JSON")]
+        json: bool,
+    },
+    #[command(about = "List worker ownership records")]
+    Ownership {
+        #[command(flatten)]
+        scope: ContextScopeArgs,
+        #[arg(long, help = "Print newline-delimited JSON")]
+        json: bool,
     },
     #[command(about = "Watch shared context updates")]
     Watch {
@@ -406,6 +429,66 @@ pub fn run(data_dir: PathBuf, command: ContextCommand) -> Result<()> {
                     terminal_safe(&handoff.worker.to_string())
                 );
             }
+        }
+        ContextCommand::Own {
+            scope,
+            globs,
+            worktree,
+            branch,
+            worker,
+            json,
+        } => {
+            let scope = scope.resolve()?;
+            if globs.is_empty() {
+                bail!("pass at least one --glob");
+            }
+            let ownership = OwnershipRecord {
+                worker: context_worker(worker)?,
+                worktree_path: worktree,
+                branch,
+                owned_globs: globs,
+                updated_at: Utc::now(),
+            };
+            store
+                .set_ownership(scope, &ownership)
+                .map_err(|error| eyre!("{error}"))?;
+            if json {
+                print_json_line(&ownership)?;
+            } else {
+                println!("Recorded ownership for {}", ownership.worker);
+            }
+        }
+        ContextCommand::Ownership { scope, json } => {
+            let scope = scope.resolve()?;
+            let written = store
+                .fold_ownership(scope, Ok(()), |result: std::io::Result<()>, ownership| {
+                    result.and_then(|()| {
+                        let stdout = std::io::stdout();
+                        let mut out = stdout.lock();
+                        if json {
+                            serde_json::to_writer(&mut out, &ownership)
+                                .map_err(std::io::Error::other)?;
+                            out.write_all(b"\n")?;
+                            out.flush()
+                        } else {
+                            write!(
+                                out,
+                                "{}\t{}\t",
+                                terminal_safe(&ownership.worker.to_string()),
+                                ownership.branch.as_deref().unwrap_or("-")
+                            )?;
+                            for (index, glob) in ownership.owned_globs.iter().enumerate() {
+                                if index > 0 {
+                                    out.write_all(b",")?;
+                                }
+                                write!(out, "{}", terminal_safe(glob))?;
+                            }
+                            writeln!(out)
+                        }
+                    })
+                })
+                .map_err(|error| eyre!("{error}"))?;
+            written?;
         }
         ContextCommand::Handoffs {
             scope,

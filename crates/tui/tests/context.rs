@@ -219,6 +219,31 @@ fn symlinked_project_directory_matches_its_project_uuid() {
 }
 
 #[test]
+fn ownership_round_trips_through_the_cli() {
+    let dir = tempfile::tempdir().unwrap();
+    assert_ok(&context(
+        dir.path(),
+        "worker-a",
+        &[
+            "own",
+            "--run",
+            RUN,
+            "--glob",
+            "crates/engine/**",
+            "--branch",
+            "worker-a",
+        ],
+    ));
+    let output = context(dir.path(), "reader", &["ownership", "--run", RUN, "--json"]);
+    assert_ok(&output);
+    let rows = json_lines(&output);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["worker"], "worker-a");
+    assert_eq!(rows[0]["branch"], "worker-a");
+    assert_eq!(rows[0]["owned_globs"][0], "crates/engine/**");
+}
+
+#[test]
 fn handoffs_list_bounded_previews_or_stream_full_payloads() {
     let dir = tempfile::tempdir().unwrap();
     let summary = format!("start{}tail", "x".repeat(300));
