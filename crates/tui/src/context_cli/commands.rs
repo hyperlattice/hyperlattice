@@ -50,11 +50,11 @@ pub(super) fn brief(store: &mut ContextStore, scope: ContextScopeArgs, set: Opti
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn set(store: &mut ContextStore, key: String, value: String, scope: ContextScopeArgs, worker: Option<String>, worker_id: Option<String>, json: bool) -> Result<()> {
+pub(super) fn set(store: &mut ContextStore, key: String, value: String, scope: ContextScopeArgs, worker: Option<String>, json: bool) -> Result<()> {
             let scope = scope.resolve()?;
-            let (_label, worker_id) = context_worker(worker, worker_id)?;
+            let worker = context_worker(worker)?;
             let entry = store
-                .set_entry(scope, &key, &value, Some(&worker_id))
+                .set_entry(scope, &key, &value, Some(&worker))
                 .map_err(|error| eyre!("{error}"))?;
             if json {
                 print_json_line(&entry)?;
@@ -114,26 +114,87 @@ pub(super) fn list(store: &mut ContextStore, scope: ContextScopeArgs, json: bool
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn handoff(store: &mut ContextStore, scope: ContextScopeArgs, summary: String, files: Vec<PathBuf>, branch: Option<String>, status: CliVerificationStatus, questions: Vec<String>, worker: Option<String>, worker_id: Option<String>, json: bool) -> Result<()> {
+pub(super) fn handoff(store: &mut ContextStore, scope: ContextScopeArgs, summary: String, files: Vec<PathBuf>, branch: Option<String>, status: CliVerificationStatus, questions: Vec<String>, worker: Option<String>, json: bool) -> Result<()> {
             let scope = scope.resolve()?;
-            let (label, worker_id) = context_worker(worker, worker_id)?;
             let handoff = HandoffRecord {
-                worker: worker_id,
-                summary: summary.into(),
+                worker: context_worker(worker)?,
+                summary,
                 changed_files: files,
-                branch: branch.map(Into::into),
+                branch,
                 verification_status: status.into(),
-                open_questions: questions.into_iter().map(Into::into).collect(),
+                open_questions: questions,
                 updated_at: Utc::now(),
             };
             store
-                .record_handoff(scope, &handoff, &label)
+                .record_handoff(scope, &handoff)
                 .map_err(|error| eyre!("{error}"))?;
             if json {
                 print_json_line(&handoff)?;
             } else {
-                println!("Recorded handoff for {}", terminal_safe(&label.to_string()));
+                println!(
+                    "Recorded handoff for {}",
+                    terminal_safe(&handoff.worker.to_string())
+                );
             }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn own(store: &mut ContextStore, scope: ContextScopeArgs, globs: Vec<String>, worktree: Option<PathBuf>, branch: Option<String>, worker: Option<String>, json: bool) -> Result<()> {
+            let scope = scope.resolve()?;
+            if globs.is_empty() {
+                bail!("pass at least one --glob");
+            }
+            let ownership = OwnershipRecord {
+                worker: context_worker(worker)?,
+                worktree_path: worktree,
+                branch,
+                owned_globs: globs,
+                updated_at: Utc::now(),
+            };
+            store
+                .set_ownership(scope, &ownership)
+                .map_err(|error| eyre!("{error}"))?;
+            if json {
+                print_json_line(&ownership)?;
+            } else {
+                println!("Recorded ownership for {}", ownership.worker);
+            }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn ownership(store: &mut ContextStore, scope: ContextScopeArgs, json: bool) -> Result<()> {
+            let scope = scope.resolve()?;
+            let written = store
+                .fold_ownership(scope, Ok(()), |result: std::io::Result<()>, ownership| {
+                    result.and_then(|()| {
+                        let stdout = std::io::stdout();
+                        let mut out = stdout.lock();
+                        if json {
+                            serde_json::to_writer(&mut out, &ownership)
+                                .map_err(std::io::Error::other)?;
+                            out.write_all(b"\n")?;
+                            out.flush()
+                        } else {
+                            write!(
+                                out,
+                                "{}\t{}\t",
+                                terminal_safe(&ownership.worker.to_string()),
+                                ownership.branch.as_deref().unwrap_or("-")
+                            )?;
+                            for (index, glob) in ownership.owned_globs.iter().enumerate() {
+                                if index > 0 {
+                                    out.write_all(b",")?;
+                                }
+                                write!(out, "{}", terminal_safe(glob))?;
+                            }
+                            writeln!(out)
+                        }
+                    })
+                })
+                .map_err(|error| eyre!("{error}"))?;
+            written?;
     Ok(())
 }
 
@@ -186,7 +247,7 @@ pub(super) fn handoffs(store: &mut ContextStore, scope: ContextScopeArgs, json: 
                         writeln!(
                             out,
                             "{}\t{}\t{}\t{}",
-                            terminal_safe(&handoff.label.to_string()),
+                            terminal_safe(&handoff.worker.to_string()),
                             verification_status_name(handoff.verification_status),
                             terminal_safe(&handoff.summary_preview),
                             handoff.updated_at.to_rfc3339()
@@ -222,7 +283,7 @@ pub(super) fn watch(store: &mut ContextStore, scope: ContextScopeArgs, json: boo
                             "{}\t{:?}\t{}\t{}",
                             update.sequence,
                             update.kind,
-                            update.subject.as_deref().unwrap_or("-"),
+                            update.key.as_deref().unwrap_or("-"),
                             update
                                 .worker
                                 .as_ref()

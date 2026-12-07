@@ -32,25 +32,22 @@ impl ContextStore {
                 }
             }
         }
-        let ownership = self.ownership(scope)?;
-        if !ownership.is_empty() {
-            push_bounded(&mut output, "Owned paths:\n", max_bytes);
-            for record in &ownership {
-                push_bounded(
-                    &mut output,
-                    &format!(
-                        "- {}: {}\n",
-                        record.label,
-                        record
-                            .globs
-                            .iter()
-                            .map(|glob| glob.as_ref())
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    ),
-                    max_bytes,
-                );
+        let mut ownership_statement = self.connection.prepare_cached(
+            "SELECT worker, owned_globs_preview FROM ownership WHERE scope = ?1 ORDER BY worker",
+        )?;
+        let mut ownership_rows = ownership_statement.query(params![scope.storage_key()])?;
+        let mut wrote_ownership = false;
+        while output.len() < max_bytes {
+            let Some(row) = ownership_rows.next()? else {
+                break;
+            };
+            if !wrote_ownership {
+                push_bounded(&mut output, "Owned paths:\n", max_bytes);
+                wrote_ownership = true;
             }
+            let worker = row.get_ref(0)?.as_str()?;
+            let globs = row.get_ref(1)?.as_str()?;
+            push_bounded(&mut output, &format!("- {worker}: {globs}\n"), max_bytes);
         }
         let handoffs = self.handoff_previews(scope, PREAMBLE_HANDOFF_LIMIT)?;
         if !handoffs.is_empty() {
@@ -60,7 +57,7 @@ impl ContextStore {
                     &mut output,
                     &format!(
                         "- {} [{}]: {}\n",
-                        handoff.label,
+                        handoff.worker,
                         status_name(handoff.verification_status),
                         handoff.summary_preview
                     ),
