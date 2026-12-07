@@ -1714,21 +1714,24 @@ fn restore_session_record(state: &Arc<ServerState>, record: StoredSession) -> Re
         .position(|window| window.id == record.active_window)
         .unwrap_or(windows.len() - 1);
     let window_ids: Vec<WindowId> = windows.iter().map(|window| window.id.clone()).collect();
-    let session = Session {
+    let mut session = Session {
         id: session_id.clone(),
         label: record.label,
         windows,
+        window_target_index: WindowTargetIndex::default(),
         active_window,
         revision: record.revision,
         rows: record.rows.max(1),
         cols: record.cols.max(1),
     };
+    session.rebuild_window_target_index();
     {
         let mut inner = state.inner.write().unwrap();
         for handle in handles {
             inner.index_pane(&handle);
             inner.panes.insert(handle.id.clone(), handle);
         }
+        inner.index_session(&session);
         inner.sessions.insert(session_id.clone(), session);
     }
     for window_id in window_ids {
