@@ -277,23 +277,13 @@ fn ssh_control_args() -> Vec<String> {
     let Some(root) = root else {
         return Vec::new();
     };
-    let user: String = std::env::var("USER")
-        .unwrap_or_else(|_| "user".into())
-        .chars()
-        .filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'))
-        .take(32)
-        .collect();
     vec![
         "-o".into(),
         "ControlMaster=auto".into(),
         "-o".into(),
         "ControlPersist=60".into(),
         "-o".into(),
-        format!(
-            "ControlPath={}",
-            root.join(format!("hyperlattice-mux-ssh-{user}-%C"))
-                .display()
-        ),
+        format!("ControlPath={}", root.join("%C").display()),
     ]
 }
 
