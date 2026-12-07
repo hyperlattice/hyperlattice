@@ -44,6 +44,7 @@ fn main() {
         "seed-selective-overlaps" => {
             seed_selective_overlaps(&root, ownership, globs_per_owner, ownership_len)
         }
+        "seed-batch-ownership" => seed_batch_ownership(&root, ownership, ownership_len),
         "sqlite-write" => sqlite_write(&root, entries, value_len),
         "sqlite-write-batch" => sqlite_write_batch(&root, entries, value_len),
         "sqlite-lookup" => sqlite_lookup(&root, entries, lookups),
@@ -71,6 +72,8 @@ fn main() {
         "unrooted-absolute-edit-overlaps" => unrooted_absolute_edit_overlaps(&root),
         "rooted-absolute-edit-overlaps" => rooted_absolute_edit_overlaps(&root),
         "indexed-ownership-overlaps" => indexed_ownership_overlaps(&root),
+        "batch-ownership-overlaps" => batch_ownership_overlaps(&root, lookups),
+        "unbatched-ownership-overlaps" => unbatched_ownership_overlaps(&root, lookups),
         "collect-large-ownership-overlaps" => {
             collect_large_ownership_overlaps(&root, ownership_len)
         }
@@ -1183,6 +1186,118 @@ fn rooted_absolute_edit_overlaps(root: &Path) -> Result<String, String> {
         "rooted_absolute_edit_overlaps checks=10 matches={matches} total_ms={:.3} per_check_us={:.3}",
         elapsed.as_secs_f64() * 1000.0,
         elapsed.as_secs_f64() * 1_000_000.0 / 10.0
+    ))
+}
+
+fn seed_batch_ownership(root: &Path, workers: usize, glob_len: usize) -> Result<String, String> {
+    let started = Instant::now();
+    fs::create_dir_all(root.join("sqlite")).map_err(|error| error.to_string())?;
+    let store = ContextStore::open(&root.join("sqlite")).map_err(|error| error.to_string())?;
+    drop(store);
+    let connection =
+        rusqlite::Connection::open(sqlite_db(root)).map_err(|error| error.to_string())?;
+    let transaction = connection
+        .unchecked_transaction()
+        .map_err(|error| error.to_string())?;
+    {
+        let mut insert = transaction
+            .prepare(
+                "INSERT INTO ownership(
+                    scope, worker, worker_label, worktree_path, branch, owned_globs_json,
+                    owned_globs_preview, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?6, ?7)",
+            )
+            .map_err(|error| error.to_string())?;
+        let mut insert_index = transaction
+            .prepare(
+                "INSERT INTO ownership_glob_index(
+                    scope, root_component, worker, glob_index, literal_prefix, required_literal, worktree_path
+                 ) VALUES (?1, 'src', ?2, 0, ?3, ?4, ?5)",
+            )
+            .map_err(|error| error.to_string())?;
+        let mut insert_value = transaction
+            .prepare(
+                "INSERT INTO ownership_glob_values(scope, worker, glob_index, owned_glob)
+                 VALUES (?1, ?2, 0, ?3)",
+            )
+            .map_err(|error| error.to_string())?;
+        let scope = scope().storage_key();
+        for index in 0..workers {
+            let worker = format!("00000000-0000-0000-0000-{index:012x}");
+            let worktree = format!("/tmp/worktree-{index:08}");
+            let padding = glob_len.saturating_sub(24);
+            let glob = format!("src/group-{index:08}{}/**", "x".repeat(padding));
+            let literal_prefix = glob
+                .trim_end_matches("/**")
+                .chars()
+                .take(256)
+                .collect::<String>();
+            insert
+                .execute(params![
+                    scope,
+                    worker,
+                    format!("worker-{index:08}"),
+                    worktree,
+                    format!("[\"{glob}\"]"),
+                    glob.chars().take(160).collect::<String>(),
+                    index as i64
+                ])
+                .map_err(|error| error.to_string())?;
+            insert_index
+                .execute(params![
+                    scope,
+                    worker,
+                    literal_prefix,
+                    bench_required_literal(&glob),
+                    worktree
+                ])
+                .map_err(|error| error.to_string())?;
+            insert_value
+                .execute(params![scope, worker, glob])
+                .map_err(|error| error.to_string())?;
+        }
+    }
+    transaction.commit().map_err(|error| error.to_string())?;
+    Ok(format!(
+        "seeded batch_ownership={workers} glob_len={glob_len} elapsed_ms={:.3}",
+        started.elapsed().as_secs_f64() * 1000.0
+    ))
+}
+
+fn batch_ownership_overlaps(root: &Path, requested_count: usize) -> Result<String, String> {
+    let store = ContextStore::open(&root.join("sqlite")).map_err(|error| error.to_string())?;
+    let requested = (0..requested_count)
+        .map(|index| format!("src/request-{index:08}/**"))
+        .collect::<Vec<_>>();
+    let started = Instant::now();
+    let overlaps = store
+        .ownership_overlaps(scope(), &requested, None)
+        .map_err(|error| error.to_string())?;
+    let elapsed = started.elapsed();
+    Ok(format!(
+        "batch_ownership_overlaps requested={requested_count} rows={} elapsed_ms={:.3}",
+        overlaps.len(),
+        elapsed.as_secs_f64() * 1000.0
+    ))
+}
+
+fn unbatched_ownership_overlaps(root: &Path, requested_count: usize) -> Result<String, String> {
+    let store = ContextStore::open(&root.join("sqlite")).map_err(|error| error.to_string())?;
+    let requested = (0..requested_count)
+        .map(|index| format!("src/request-{index:08}/**"))
+        .collect::<Vec<_>>();
+    let started = Instant::now();
+    let mut rows = 0usize;
+    for requested_glob in &requested {
+        rows += store
+            .ownership_overlaps(scope(), std::slice::from_ref(requested_glob), None)
+            .map_err(|error| error.to_string())?
+            .len();
+    }
+    let elapsed = started.elapsed();
+    Ok(format!(
+        "unbatched_ownership_overlaps requested={requested_count} rows={rows} elapsed_ms={:.3}",
+        elapsed.as_secs_f64() * 1000.0
     ))
 }
 
