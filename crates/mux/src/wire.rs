@@ -96,6 +96,8 @@ pub enum Request {
     },
     InspectSession {
         target: String,
+        #[serde(default)]
+        since_revision: Option<u64>,
     },
     KillSessions {
         targets: Vec<String>,
@@ -365,6 +367,19 @@ pub struct WindowListResult {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SessionInspectionResult {
+    #[serde(
+        serialize_with = "serialize_u64_token",
+        deserialize_with = "deserialize_u64_token"
+    )]
+    pub revision: u64,
+    #[serde(default)]
+    pub unchanged: bool,
+    #[serde(default)]
+    pub inspection: Option<SessionInspection>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SessionListResult {
     #[serde(
         serialize_with = "serialize_u64_token",
@@ -434,6 +449,7 @@ pub enum Response {
     Sessions(Vec<SessionInfo>),
     SessionList(SessionListResult),
     Session(SessionInspection),
+    SessionInspection(SessionInspectionResult),
     CreatedPane(CreatedPane),
     Windows(Vec<WindowInfo>),
     WindowList(WindowListResult),

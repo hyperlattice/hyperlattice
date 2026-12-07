@@ -9,7 +9,8 @@ use crate::render::{
 use crate::wire::{
     self, AttachAccept, ClipboardContents, CreatedPane, CreatedSession, Frame, MAX_CLIPBOARD_BYTES,
     PaneCwdResult, PaneListResult, RenameResult, Request, RequestEnvelope, Response,
-    ResponseEnvelope, ServerStatus, SessionListResult, WaitResult, WindowListResult,
+    ResponseEnvelope, ServerStatus, SessionInspectionResult, SessionListResult, WaitResult,
+    WindowListResult,
 };
 use base64::Engine as _;
 use eyre::{Context as _, Result, bail, eyre};
@@ -940,7 +941,11 @@ impl ServerState {
         let inner = self.inner.read().unwrap();
         ServerStatus {
             version: env!("CARGO_PKG_VERSION").into(),
-            capabilities: vec!["pane_scrollback".into(), "conditional_session_lists".into()],
+            capabilities: vec![
+                "pane_scrollback".into(),
+                "conditional_session_lists".into(),
+                "conditional_session_inspection".into(),
+            ],
             pid: std::process::id(),
             endpoint: self.endpoint.clone(),
             sessions: inner.sessions.len(),
@@ -1097,8 +1102,16 @@ async fn handle_request(
         Request::ListSessionsConditional { since_revision } => Ok(Response::SessionList(
             list_sessions_conditional(&state, since_revision),
         )),
-        Request::InspectSession { target } => {
-            inspect_session(&state, &target).map(Response::Session)
+        Request::InspectSession {
+            target,
+            since_revision,
+        } => {
+            if let Some(since_revision) = since_revision {
+                inspect_session_conditional(&state, &target, since_revision)
+                    .map(Response::SessionInspection)
+            } else {
+                inspect_session(&state, &target).map(Response::Session)
+            }
         }
         Request::KillSessions { targets } => {
             kill_sessions(&state, &targets)?;
@@ -1766,20 +1779,7 @@ fn list_sessions_conditional(state: &Arc<ServerState>, since_revision: u64) -> S
     let mut revision = 0xcbf29ce484222325_u64;
     revision = mux_list_mix_u64(revision, inner.sessions.len() as u64);
     for session in inner.sessions.values() {
-        let mut item = 0x9e3779b97f4a7c15_u64;
-        item = mux_list_mix_bytes(item, session.id.as_str().as_bytes());
-        item = mux_list_mix_u64(item, u64::from(session.label.is_some()));
-        if let Some(label) = session.label.as_ref() {
-            item = mux_list_mix_bytes(item, label.as_bytes());
-        }
-        item = mux_list_mix_u64(item, session.windows.len() as u64);
-        let panes: usize = session
-            .windows
-            .iter()
-            .map(|window| window.layout.pane_ids().len())
-            .sum();
-        item = mux_list_mix_u64(item, panes as u64);
-        revision = revision.wrapping_add(item);
+        revision = revision.wrapping_add(session_info_revision(session));
     }
     if since_revision == revision {
         return SessionListResult {
@@ -2015,13 +2015,7 @@ fn swap_panes(state: &Arc<ServerState>, first_target: &str, second_target: &str)
     Ok(())
 }
 
-fn inspect_session(state: &Arc<ServerState>, target: &str) -> Result<SessionInspection> {
-    let id = resolve_session(state, Some(target))?;
-    let inner = state.inner.read().unwrap();
-    let session = inner
-        .sessions
-        .get(&id)
-        .ok_or_else(|| eyre!("session not found: {target}"))?;
+fn build_session_inspection(inner: &Inner, session: &Session) -> SessionInspection {
     let windows: Vec<_> = session
         .windows
         .iter()
@@ -2042,7 +2036,7 @@ fn inspect_session(state: &Arc<ServerState>, target: &str) -> Result<SessionInsp
             }
         }
     }
-    Ok(SessionInspection {
+    SessionInspection {
         session: SessionInfo {
             id: session.id.clone(),
             label: session.label.clone(),
@@ -2055,6 +2049,75 @@ fn inspect_session(state: &Arc<ServerState>, target: &str) -> Result<SessionInsp
             .map(|window| window.id.clone()),
         windows,
         panes,
+    }
+}
+
+fn session_inspection_revision(inner: &Inner, session: &Session) -> u64 {
+    let mut revision = 0xcbf29ce484222325_u64;
+    revision = mux_list_mix_u64(revision, session_info_revision(session));
+    revision = mux_list_mix_optional_str(
+        revision,
+        session
+            .windows
+            .get(session.active_window)
+            .map(|window| window.id.as_str()),
+    );
+    revision = mux_list_mix_u64(revision, session.windows.len() as u64);
+    for (index, window) in session.windows.iter().enumerate() {
+        revision = mux_list_mix_u64(
+            revision,
+            window_info_revision(window, index == session.active_window),
+        );
+    }
+    let pane_count: usize = session
+        .windows
+        .iter()
+        .map(|window| window.layout.pane_ids().len())
+        .sum();
+    revision = mux_list_mix_u64(revision, pane_count as u64);
+    for window in &session.windows {
+        for pane_id in window.layout.pane_ids() {
+            if let Some(pane) = inner.panes.get(&pane_id) {
+                revision = mux_list_mix_u64(revision, pane_info_revision(pane, Some(&window.id)));
+            }
+        }
+    }
+    revision
+}
+
+fn inspect_session(state: &Arc<ServerState>, target: &str) -> Result<SessionInspection> {
+    let id = resolve_session(state, Some(target))?;
+    let inner = state.inner.read().unwrap();
+    let session = inner
+        .sessions
+        .get(&id)
+        .ok_or_else(|| eyre!("session not found: {target}"))?;
+    Ok(build_session_inspection(&inner, session))
+}
+
+fn inspect_session_conditional(
+    state: &Arc<ServerState>,
+    target: &str,
+    since_revision: u64,
+) -> Result<SessionInspectionResult> {
+    let id = resolve_session(state, Some(target))?;
+    let inner = state.inner.read().unwrap();
+    let session = inner
+        .sessions
+        .get(&id)
+        .ok_or_else(|| eyre!("session not found: {target}"))?;
+    let revision = session_inspection_revision(&inner, session);
+    if since_revision == revision {
+        return Ok(SessionInspectionResult {
+            revision,
+            unchanged: true,
+            inspection: None,
+        });
+    }
+    Ok(SessionInspectionResult {
+        revision,
+        unchanged: false,
+        inspection: Some(build_session_inspection(&inner, session)),
     })
 }
 
@@ -2226,18 +2289,10 @@ fn list_windows_conditional(
     revision = mux_list_mix_bytes(revision, session.id.as_str().as_bytes());
     revision = mux_list_mix_u64(revision, session.windows.len() as u64);
     for (index, window) in session.windows.iter().enumerate() {
-        revision = mux_list_mix_bytes(revision, window.id.as_str().as_bytes());
-        revision = mux_list_mix_u64(revision, u64::from(window.label.is_some()));
-        if let Some(label) = window.label.as_ref() {
-            revision = mux_list_mix_bytes(revision, label.as_bytes());
-        }
-        revision = mux_list_mix_u64(revision, u64::from(index == session.active_window));
-        revision = mux_list_mix_bytes(revision, window.focused.as_str().as_bytes());
-        let panes = window.layout.pane_ids();
-        revision = mux_list_mix_u64(revision, panes.len() as u64);
-        for pane in panes {
-            revision = mux_list_mix_bytes(revision, pane.as_str().as_bytes());
-        }
+        revision = mux_list_mix_u64(
+            revision,
+            window_info_revision(window, index == session.active_window),
+        );
     }
     if since_revision == revision {
         return Ok(WindowListResult {
@@ -2276,6 +2331,67 @@ fn mux_list_mix_u64(revision: u64, value: u64) -> u64 {
     mux_list_mix_bytes(revision, &value.to_le_bytes())
 }
 
+fn mux_list_mix_optional_str(mut revision: u64, value: Option<&str>) -> u64 {
+    revision = mux_list_mix_u64(revision, u64::from(value.is_some()));
+    if let Some(value) = value {
+        revision = mux_list_mix_bytes(revision, value.as_bytes());
+    }
+    revision
+}
+
+fn session_info_revision(session: &Session) -> u64 {
+    let mut revision = 0x9e3779b97f4a7c15_u64;
+    revision = mux_list_mix_bytes(revision, session.id.as_str().as_bytes());
+    revision = mux_list_mix_optional_str(revision, session.label.as_deref());
+    revision = mux_list_mix_u64(revision, session.windows.len() as u64);
+    let panes: usize = session
+        .windows
+        .iter()
+        .map(|window| window.layout.pane_ids().len())
+        .sum();
+    mux_list_mix_u64(revision, panes as u64)
+}
+
+fn window_info_revision(window: &Window, active: bool) -> u64 {
+    let mut revision = 0x9e3779b97f4a7c15_u64;
+    revision = mux_list_mix_bytes(revision, window.id.as_str().as_bytes());
+    revision = mux_list_mix_optional_str(revision, window.label.as_deref());
+    revision = mux_list_mix_u64(revision, u64::from(active));
+    revision = mux_list_mix_bytes(revision, window.focused.as_str().as_bytes());
+    let panes = window.layout.pane_ids();
+    revision = mux_list_mix_u64(revision, panes.len() as u64);
+    for pane in panes {
+        revision = mux_list_mix_bytes(revision, pane.as_str().as_bytes());
+    }
+    revision
+}
+
+fn pane_info_revision(pane: &Arc<PaneHandle>, window: Option<&WindowId>) -> u64 {
+    let mut revision = 0x9e3779b97f4a7c15_u64;
+    revision = mux_list_mix_bytes(revision, pane.id.as_str().as_bytes());
+    revision = mux_list_mix_bytes(revision, pane.session_id().as_str().as_bytes());
+    revision = mux_list_mix_optional_str(revision, window.map(|id| id.as_str()));
+    revision = mux_list_mix_optional_str(revision, pane.label.read().unwrap().as_deref());
+    {
+        let core = pane.core.lock().unwrap();
+        let (status, status_code) = match core.status {
+            PaneStatus::Running => (0_u64, 0_u64),
+            PaneStatus::Exited(code) => (1_u64, code as u32 as u64),
+            PaneStatus::Closed => (2_u64, 0_u64),
+        };
+        revision = mux_list_mix_u64(revision, status);
+        revision = mux_list_mix_u64(revision, status_code);
+        revision = mux_list_mix_u64(revision, u64::from(core.rows));
+        revision = mux_list_mix_u64(revision, u64::from(core.cols));
+        revision = mux_list_mix_u64(revision, core.output_bytes);
+        revision = mux_list_mix_optional_str(revision, core.title.as_deref());
+    }
+    mux_list_mix_u64(
+        revision,
+        u64::from(pane.input_locked.load(Ordering::Relaxed)),
+    )
+}
+
 fn pane_list_scope(
     state: &Arc<ServerState>,
     session_target: Option<&str>,
@@ -2299,50 +2415,13 @@ fn pane_list_revision(inner: &Inner, session_id: Option<&SessionId>) -> u64 {
             continue;
         }
         pane_count += 1;
-        let pane_session = pane.session_id();
-        let window = inner.sessions.get(&pane_session).and_then(|session| {
+        let window = inner.sessions.get(&pane.session_id()).and_then(|session| {
             session
                 .windows
                 .iter()
                 .find(|window| window.layout.contains(&pane.id))
         });
-        let mut pane_revision = 0x9e3779b97f4a7c15_u64;
-        pane_revision = mux_list_mix_bytes(pane_revision, pane.id.as_str().as_bytes());
-        pane_revision = mux_list_mix_bytes(pane_revision, pane_session.as_str().as_bytes());
-        if let Some(window) = window {
-            pane_revision = mux_list_mix_bytes(pane_revision, window.id.as_str().as_bytes());
-        }
-        {
-            let label = pane.label.read().unwrap();
-            pane_revision = mux_list_mix_u64(pane_revision, u64::from(label.is_some()));
-            if let Some(label) = label.as_ref() {
-                pane_revision = mux_list_mix_bytes(pane_revision, label.as_bytes());
-            }
-        }
-        {
-            let core = pane.core.lock().unwrap();
-            let (status, status_code) = match core.status {
-                PaneStatus::Running => (0_u64, 0_u64),
-                PaneStatus::Exited(code) => (1_u64, code as u32 as u64),
-                PaneStatus::Closed => (2_u64, 0_u64),
-            };
-            pane_revision = mux_list_mix_u64(pane_revision, status);
-            pane_revision = mux_list_mix_u64(pane_revision, status_code);
-            pane_revision = mux_list_mix_u64(pane_revision, u64::from(core.rows));
-            pane_revision = mux_list_mix_u64(pane_revision, u64::from(core.cols));
-            pane_revision = mux_list_mix_u64(pane_revision, core.output_bytes);
-            pane_revision = mux_list_mix_u64(pane_revision, u64::from(core.title.is_some()));
-            if let Some(title) = core.title.as_ref() {
-                pane_revision = mux_list_mix_bytes(pane_revision, title.as_bytes());
-            }
-        }
-        pane_revision = mux_list_mix_u64(
-            pane_revision,
-            u64::from(pane.input_locked.load(Ordering::Relaxed)),
-        );
-        if let Some(session) = inner.sessions.get(&pane_session) {
-            pane_revision = mux_list_mix_u64(pane_revision, session.revision);
-        }
+        let pane_revision = pane_info_revision(pane, window.map(|window| &window.id));
         revision = revision.wrapping_add(pane_revision);
     }
     mux_list_mix_u64(revision, pane_count)

@@ -43,6 +43,12 @@ pub enum MuxCommand {
     #[command(about = "Inspect a multiplexor session's windows and panes")]
     Inspect {
         session: String,
+        #[arg(
+            long,
+            requires = "json",
+            help = "Return only changes after this inspection revision"
+        )]
+        since_revision: Option<u64>,
         #[arg(long)]
         json: bool,
     },
@@ -676,11 +682,38 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand, connection: ConnectionA
                 println!("{}", created.session_id);
             }
         }
-        MuxCommand::Inspect { session, json } => {
-            let Response::Session(inspection) = client
-                .request(Request::InspectSession { target: session })
-                .await?
-            else {
+        MuxCommand::Inspect {
+            session,
+            since_revision,
+            json,
+        } => {
+            if since_revision.is_some() {
+                let Response::ServerStatus(status) = client.request(Request::ServerStatus).await?
+                else {
+                    bail!("unexpected mux response");
+                };
+                if !status
+                    .capabilities
+                    .iter()
+                    .any(|capability| capability == "conditional_session_inspection")
+                {
+                    bail!("mux server does not support revisioned session inspection");
+                }
+            }
+            let response = client
+                .request(Request::InspectSession {
+                    target: session,
+                    since_revision,
+                })
+                .await?;
+            if since_revision.is_some() {
+                let Response::SessionInspection(result) = response else {
+                    bail!("unexpected mux response");
+                };
+                println!("{}", serde_json::to_string_pretty(&result)?);
+                return Ok(());
+            }
+            let Response::Session(inspection) = response else {
                 bail!("unexpected mux response");
             };
             if json {
@@ -1597,6 +1630,7 @@ async fn window_command(client: &Arc<MuxClient>, command: WindowCommand) -> Resu
             let Response::Session(inspection) = client
                 .request(Request::InspectSession {
                     target: target_session,
+                    since_revision: None,
                 })
                 .await?
             else {

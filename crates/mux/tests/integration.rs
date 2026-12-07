@@ -83,6 +83,85 @@ async fn direct_input_frames_reach_panes() {
 }
 
 #[tokio::test]
+async fn conditional_session_inspection_skips_unchanged_payloads() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("conditional-inspection".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let pane = created.pane_ids[0].clone();
+
+    let Response::ServerStatus(status) = client.request(Request::ServerStatus).await.unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert!(
+        status
+            .capabilities
+            .iter()
+            .any(|capability| capability == "conditional_session_inspection")
+    );
+
+    let Response::SessionInspection(first) = client
+        .request(Request::InspectSession {
+            target: session.clone(),
+            since_revision: Some(0),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert!(!first.unchanged);
+    assert!(first.inspection.is_some());
+
+    let Response::SessionInspection(unchanged) = client
+        .request(Request::InspectSession {
+            target: session.clone(),
+            since_revision: Some(first.revision),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert!(unchanged.unchanged);
+    assert!(unchanged.inspection.is_none());
+    assert_eq!(unchanged.revision, first.revision);
+
+    client
+        .request(Request::SetPaneInputLock {
+            pane: Some(pane.to_string()),
+            session: Some(session.clone()),
+            locked: true,
+        })
+        .await
+        .unwrap();
+    let Response::SessionInspection(changed) = client
+        .request(Request::InspectSession {
+            target: session,
+            since_revision: Some(first.revision),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert!(!changed.unchanged);
+    let inspection = changed.inspection.unwrap();
+    assert!(inspection.panes[0].input_locked);
+    assert_ne!(changed.revision, first.revision);
+}
+
+#[tokio::test]
 async fn conditional_session_lists_skip_unchanged_payloads() {
     let (_temp, client) = server_client().await;
     let Response::CreatedSession(created) = client
@@ -1705,6 +1784,7 @@ async fn windows_reorder_without_losing_active_window() {
     }
     let Response::Session(before) = client
         .request(Request::InspectSession {
+            since_revision: None,
             target: session.clone(),
         })
         .await
@@ -1724,6 +1804,7 @@ async fn windows_reorder_without_losing_active_window() {
         .unwrap();
     let Response::Session(after) = client
         .request(Request::InspectSession {
+            since_revision: None,
             target: session.clone(),
         })
         .await
