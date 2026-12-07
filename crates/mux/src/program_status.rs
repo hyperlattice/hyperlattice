@@ -119,6 +119,7 @@ fn parse_report(body: &[u8]) -> Option<ProgramStatusUpdate> {
     let mut app_field = None;
     let mut title_field = None;
     let mut message_field = None;
+    let mut invalid_report = false;
     for pair in body.split(|byte| *byte == b':') {
         let pair = trim_ascii(pair);
         let Some(equal) = pair.iter().position(|byte| *byte == b'=') else {
@@ -129,22 +130,52 @@ fn parse_report(body: &[u8]) -> Option<ProgramStatusUpdate> {
             return None;
         }
         let value = trim_ascii(&pair[equal + 1..]);
+        let known_key = matches!(
+            key,
+            b"state" | b"id" | b"kind" | b"progress" | b"app" | b"title" | b"msg"
+        );
         if !value.iter().all(|byte| {
             byte.is_ascii_alphanumeric()
                 || matches!(byte, b'_' | b'.' | b',' | b'+' | b'/' | b'=' | b'-')
         }) {
+            invalid_report |= known_key;
             continue;
         }
         match key {
-            b"state" => state_field = Some(value),
-            b"id" => id_field = Some(value),
+            b"state" => {
+                invalid_report |= !matches!(
+                    value,
+                    b"idle" | b"working" | b"done" | b"blocked" | b"error" | b"clear"
+                );
+                state_field = Some(value);
+            }
+            b"id" => {
+                invalid_report |= !valid_id(value);
+                id_field = Some(value);
+            }
             b"kind" => kind_field = Some(value),
             b"progress" => progress_field = Some(value),
-            b"app" => app_field = Some(value),
-            b"title" => title_field = Some(value),
-            b"msg" => message_field = Some(value),
+            b"app" => {
+                if value.len() > MAX_APP_BYTES {
+                    return None;
+                }
+                app_field = Some(value);
+            }
+            b"title" => {
+                invalid_report |= value.len() > MAX_TITLE_ENCODED_BYTES
+                    || decode_text(value, MAX_TITLE_BYTES).is_none();
+                title_field = Some(value);
+            }
+            b"msg" => {
+                invalid_report |= value.len() > MAX_MESSAGE_ENCODED_BYTES
+                    || decode_text(value, MAX_MESSAGE_BYTES).is_none();
+                message_field = Some(value);
+            }
             _ => {}
         }
+    }
+    if invalid_report {
+        return None;
     }
     let state = match state_field? {
         b"idle" => ProgramStatusState::Idle,
@@ -153,24 +184,13 @@ fn parse_report(body: &[u8]) -> Option<ProgramStatusUpdate> {
         b"blocked" => ProgramStatusState::Blocked,
         b"error" => ProgramStatusState::Error,
         b"clear" => {
-            let id = match id_field {
-                None => None,
-                Some(id) if valid_id(id) => {
-                    Some(String::from_utf8(id.to_vec()).expect("valid IDs are ASCII"))
-                }
-                Some(_) => return None,
-            };
+            let id =
+                id_field.map(|id| String::from_utf8(id.to_vec()).expect("validated IDs are ASCII"));
             return Some(ProgramStatusUpdate::Clear { id });
         }
         _ => return None,
     };
-    let id = match id_field {
-        None => None,
-        Some(id) if valid_id(id) => {
-            Some(String::from_utf8(id.to_vec()).expect("valid IDs are ASCII"))
-        }
-        Some(_) => return None,
-    };
+    let id = id_field.map(|id| String::from_utf8(id.to_vec()).expect("validated IDs are ASCII"));
     let kind = if state == ProgramStatusState::Blocked {
         kind_field.and_then(|kind| match kind {
             b"permission" => Some(ProgramStatusKind::Permission),
@@ -190,26 +210,16 @@ fn parse_report(body: &[u8]) -> Option<ProgramStatusUpdate> {
         None
     };
     let app = app_field.and_then(|app| {
-        ((1..=MAX_APP_BYTES).contains(&app.len())
+        (!app.is_empty()
             && app.iter().all(|byte| {
                 byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'+' | b'-')
             }))
         .then(|| String::from_utf8(app.to_vec()).expect("valid applications are ASCII"))
     });
-    let title = match title_field {
-        Some(title) if title.len() <= MAX_TITLE_ENCODED_BYTES => {
-            Some(decode_text(title, MAX_TITLE_BYTES)?)
-        }
-        Some(_) => return None,
-        None => None,
-    };
-    let message = match message_field {
-        Some(message) if message.len() <= MAX_MESSAGE_ENCODED_BYTES => {
-            Some(decode_text(message, MAX_MESSAGE_BYTES)?)
-        }
-        Some(_) => return None,
-        None => None,
-    };
+    let title = title_field
+        .map(|title| decode_text(title, MAX_TITLE_BYTES).expect("validated titles decode"));
+    let message = message_field
+        .map(|message| decode_text(message, MAX_MESSAGE_BYTES).expect("validated messages decode"));
     Some(ProgramStatusUpdate::Report(ProgramStatusReport {
         id,
         state,
@@ -438,6 +448,15 @@ mod tests {
         assert!(parse("state=idle:id=bad//id").is_none());
         assert!(parse("state=idle:msg=a").is_none());
         assert!(parse("state=idle:msg=aGVsbG8K").is_none());
+    }
+
+    #[test]
+    fn rejects_invalid_security_sensitive_pairs_instead_of_skipping_them() {
+        assert!(parse("state=clear:id=build@east").is_none());
+        assert!(parse("state=clear:msg=a").is_none());
+        assert!(parse("state=working:msg=a:msg=QXBwbHk=").is_none());
+        assert!(parse("state=missing:state=working").is_none());
+        assert!(parse("state=working:app=abcdefghijklmnopqrstuvwxyzabcdefg").is_none());
     }
 
     #[test]
