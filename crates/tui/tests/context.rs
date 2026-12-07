@@ -550,3 +550,66 @@ fn watch_can_filter_one_entry_key() {
         "{stderr}"
     );
 }
+
+#[test]
+fn watch_can_filter_entry_key_prefixes() {
+    let dir = tempfile::tempdir().unwrap();
+    for (key, value) in [
+        ("alpha", "first"),
+        ("beta", "value"),
+        ("alpha", "second"),
+        ("alphabet", "value"),
+    ] {
+        assert_ok(&context(
+            dir.path(),
+            "worker-a",
+            &["set", key, value, "--run", RUN],
+        ));
+    }
+
+    let output = context(
+        dir.path(),
+        "reader",
+        &[
+            "watch",
+            "--run",
+            RUN,
+            "--after",
+            "0",
+            "--once",
+            "--json",
+            "--key-prefix",
+            "alpha",
+        ],
+    );
+    assert_ok(&output);
+    let events = json_lines(&output);
+    assert_eq!(events.len(), 3);
+    assert!(
+        events
+            .iter()
+            .all(|event| event["subject"].as_str().unwrap().starts_with("alpha"))
+    );
+
+    let output = context(
+        dir.path(),
+        "reader",
+        &[
+            "watch",
+            "--run",
+            RUN,
+            "--after",
+            "0",
+            "--once",
+            "--json",
+            "--key-prefix",
+            "alpha",
+            "--coalesce",
+        ],
+    );
+    assert_ok(&output);
+    let events = json_lines(&output);
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0]["subject"], "alpha");
+    assert_eq!(events[1]["subject"], "alphabet");
+}

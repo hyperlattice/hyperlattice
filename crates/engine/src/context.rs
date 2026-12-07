@@ -246,6 +246,21 @@ pub(super) fn insert_event(
     )
 }
 
+pub(super) fn update_prefix_successor(prefix: &str) -> Option<String> {
+    let mut chars: Vec<char> = prefix.chars().collect();
+    while let Some(last) = chars.pop() {
+        if last < '\u{10ffff}' {
+            let mut next = last as u32 + 1;
+            while (0xd800..=0xdfff).contains(&next) {
+                next += 1;
+            }
+            chars.push(char::from_u32(next)?);
+            return Some(chars.into_iter().collect());
+        }
+    }
+    None
+}
+
 type ContextUpdateRow = (i64, String, Option<String>, Option<String>, i64);
 
 pub(super) fn update_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ContextUpdateRow> {
@@ -860,6 +875,53 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn prefix_filtered_updates_match_entry_key_ranges() {
+        let (_dir, mut store) = store();
+        store.set_entry(scope(), "alpha", "first", None).unwrap();
+        store.set_entry(scope(), "beta", "value", None).unwrap();
+        store.set_entry(scope(), "alpha", "second", None).unwrap();
+        store.set_entry(scope(), "alphabet", "value", None).unwrap();
+
+        let updates = store
+            .entry_updates_since_prefix(scope(), "alpha", 0, 10)
+            .unwrap();
+        assert_eq!(updates.len(), 3);
+        assert_eq!(
+            updates
+                .iter()
+                .map(|update| update.sequence)
+                .collect::<Vec<_>>(),
+            vec![1, 3, 4]
+        );
+        assert!(updates.iter().all(|update| {
+            update
+                .subject
+                .as_deref()
+                .is_some_and(|key| key.starts_with("alpha"))
+        }));
+
+        let updates = store
+            .coalesced_entry_updates_since_prefix(scope(), "alpha", 0, 10)
+            .unwrap();
+        assert_eq!(updates.len(), 2);
+        assert_eq!(updates[0].subject.as_deref(), Some("alpha"));
+        assert_eq!(updates[0].sequence, 3);
+        assert_eq!(updates[1].subject.as_deref(), Some("alphabet"));
+
+        let updates = store
+            .entry_updates_since_prefix(scope(), "", 0, 10)
+            .unwrap();
+        assert_eq!(updates.len(), 4);
+    }
+
+    #[test]
+    fn update_prefix_successor_bounds_unicode_prefixes() {
+        assert_eq!(update_prefix_successor("alpha"), Some("alphb".to_owned()));
+        assert_eq!(update_prefix_successor("a\u{10ffff}"), Some("b".to_owned()));
+        assert_eq!(update_prefix_successor("\u{10ffff}"), None);
     }
 
     #[test]

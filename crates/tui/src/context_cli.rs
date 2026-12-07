@@ -202,6 +202,12 @@ pub enum ContextCommand {
         kind: Option<CliContextUpdateKind>,
         #[arg(long, help = "Only print updates for this entry key")]
         key: Option<String>,
+        #[arg(
+            long,
+            conflicts_with = "key",
+            help = "Only print updates for entry keys with this prefix"
+        )]
+        key_prefix: Option<String>,
         #[arg(long, help = "Only print the latest update for each subject")]
         coalesce: bool,
         #[arg(long, default_value_t = 250, help = "Polling interval in milliseconds")]
@@ -358,9 +364,10 @@ pub fn run(data_dir: PathBuf, command: ContextCommand) -> Result<()> {
             once,
             kind,
             key,
+            key_prefix,
             coalesce,
             interval_ms,
-        } => commands::watch(&mut store, scope, json, after, once, kind, key, coalesce, interval_ms),
+        } => commands::watch(&mut store, scope, json, after, once, kind, key, key_prefix, coalesce, interval_ms),
         ContextCommand::Preamble {
             scope,
             max_bytes,

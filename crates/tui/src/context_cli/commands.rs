@@ -138,7 +138,7 @@ pub(super) fn handoff(store: &mut ContextStore, scope: ContextScopeArgs, summary
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn watch(store: &mut ContextStore, scope: ContextScopeArgs, json: bool, after: Option<u64>, once: bool, kind: Option<CliContextUpdateKind>, key: Option<String>, coalesce: bool, interval_ms: u64) -> Result<()> {
+pub(super) fn watch(store: &mut ContextStore, scope: ContextScopeArgs, json: bool, after: Option<u64>, once: bool, kind: Option<CliContextUpdateKind>, key: Option<String>, key_prefix: Option<String>, coalesce: bool, interval_ms: u64) -> Result<()> {
             let scope = scope.resolve()?;
             let mut sequence = match after {
                 Some(after) => after,
@@ -166,6 +166,31 @@ pub(super) fn watch(store: &mut ContextStore, scope: ContextScopeArgs, json: boo
                     } else {
                         store
                             .entry_updates_since(scope, key, sequence, WATCH_BATCH_SIZE)
+                            .map_err(|error| eyre!("{error}"))?
+                    }
+                } else if let Some(prefix) = key_prefix.as_deref() {
+                    if matches!(
+                        kind,
+                        Some(
+                            CliContextUpdateKind::Brief
+                                | CliContextUpdateKind::Handoff
+                                | CliContextUpdateKind::Ownership
+                        )
+                    ) {
+                        bail!("--key-prefix can only be combined with --kind entry");
+                    }
+                    if coalesce {
+                        store
+                            .coalesced_entry_updates_since_prefix(
+                                scope,
+                                prefix,
+                                sequence,
+                                WATCH_BATCH_SIZE,
+                            )
+                            .map_err(|error| eyre!("{error}"))?
+                    } else {
+                        store
+                            .entry_updates_since_prefix(scope, prefix, sequence, WATCH_BATCH_SIZE)
                             .map_err(|error| eyre!("{error}"))?
                     }
                 } else {
