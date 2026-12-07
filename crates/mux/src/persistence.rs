@@ -77,12 +77,13 @@ fn replay_file(path: &Path) -> Vec<StoredSession> {
     replay_reader(file)
 }
 
-fn replay_reader(file: File) -> Vec<StoredSession> {
+fn scan_reader(file: File) -> (Vec<StoredSession>, u64) {
     let mut reader = BufReader::new(file);
     let mut magic = [0_u8; 8];
     if reader.read_exact(&mut magic).is_err() || magic != *MAGIC {
-        return Vec::new();
+        return (Vec::new(), 0);
     }
+    let mut valid_end = MAGIC.len() as u64;
     let mut sessions: HashMap<SessionId, StoredSession> = HashMap::new();
     loop {
         let mut len_bytes = [0_u8; 4];
@@ -126,10 +127,15 @@ fn replay_reader(file: File) -> Vec<StoredSession> {
             }
             _ => break,
         }
+        valid_end += 4 + u64::from(len);
     }
     let mut sessions: Vec<_> = sessions.into_values().collect();
     sessions.sort_by(|left, right| left.id.as_str().cmp(right.id.as_str()));
-    sessions
+    (sessions, valid_end)
+}
+
+fn replay_reader(file: File) -> Vec<StoredSession> {
+    scan_reader(file).0
 }
 
 pub fn load_persisted_sessions(root: &Path) -> Vec<StoredSession> {
@@ -166,6 +172,17 @@ impl MetadataPersistence {
             write_header(&mut file)?;
             file.flush()?;
             offset = MAGIC.len() as u64;
+        } else {
+            let (_, valid_end) = scan_reader(File::open(&path)?);
+            if valid_end < offset {
+                file.set_len(valid_end)?;
+                offset = valid_end;
+                if offset == 0 {
+                    write_header(&mut file)?;
+                    file.flush()?;
+                    offset = MAGIC.len() as u64;
+                }
+            }
         }
         #[cfg(unix)]
         {
@@ -343,6 +360,28 @@ mod tests {
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].panes[0].spawn.argv, session.panes[0].spawn.argv);
         assert_eq!(sessions[0].windows[0].layout, session.windows[0].layout);
+    }
+
+    #[test]
+    fn opening_truncates_a_partial_tail_before_appending() {
+        let temp = tempfile::tempdir().unwrap();
+        let persistence = MetadataPersistence::open(temp.path()).unwrap();
+        let mut session = stored_session("session:recover");
+        persistence.upsert_session(&session).unwrap();
+        drop(persistence);
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(temp.path().join("sessions.bin"))
+            .unwrap()
+            .write_all(&[64, 0, 0, 0, OP_UPSERT_SESSION, 1, 2])
+            .unwrap();
+
+        let persistence = MetadataPersistence::open(temp.path()).unwrap();
+        session.label = Some("after-recovery".into());
+        persistence.upsert_session(&session).unwrap();
+        let sessions = load_persisted_sessions(temp.path());
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].label.as_deref(), Some("after-recovery"));
     }
 
     #[test]
