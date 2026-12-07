@@ -4,16 +4,6 @@ use std::process::{Command, Output};
 
 const RUN: &str = "00000000-0000-0000-0000-000000000042";
 
-fn test_worker_id(worker: &str) -> String {
-    use std::hash::{Hash, Hasher};
-    let mut hash = std::collections::hash_map::DefaultHasher::new();
-    worker.hash(&mut hash);
-    format!(
-        "00000000-0000-0000-0000-{:012x}",
-        hash.finish() & 0xffff_ffff_ffff
-    )
-}
-
 fn context(dir: &Path, worker: &str, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_hyperlattice"))
         .arg("--config-dir")
@@ -23,7 +13,20 @@ fn context(dir: &Path, worker: &str, args: &[&str]) -> Output {
         .arg("context")
         .args(args)
         .env("HYPERLATTICE_WORKER_LABEL", worker)
-        .env("HYPERLATTICE_WORKER_ID", test_worker_id(worker))
+        .output()
+        .unwrap()
+}
+
+fn context_without_worker(dir: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_hyperlattice"))
+        .arg("--config-dir")
+        .arg(dir.join("config"))
+        .arg("--data-dir")
+        .arg(dir.join("data"))
+        .arg("context")
+        .args(args)
+        .env_remove("HYPERLATTICE_WORKER_ID")
+        .env_remove("HYPERLATTICE_WORKER_LABEL")
         .output()
         .unwrap()
 }
@@ -134,22 +137,10 @@ fn context_round_trips_across_isolated_worker_processes() {
 #[test]
 fn unidentified_workers_do_not_overwrite_each_others_handoffs() {
     let dir = tempfile::tempdir().unwrap();
-    for (summary, worker_id) in [
-        ("first handoff", "00000000-0000-0000-0000-000000000001"),
-        ("second handoff", "00000000-0000-0000-0000-000000000002"),
-    ] {
-        assert_ok(&context(
+    for summary in ["first handoff", "second handoff"] {
+        assert_ok(&context_without_worker(
             dir.path(),
-            "worker",
-            &[
-                "handoff",
-                "--run",
-                RUN,
-                "--summary",
-                summary,
-                "--worker-id",
-                worker_id,
-            ],
+            &["handoff", "--run", RUN, "--summary", summary],
         ));
     }
     let scope = hl_core::ContextScope::Run(RUN.parse().unwrap());
@@ -319,49 +310,6 @@ fn sanitized_preamble_remains_within_max_bytes() {
     assert_ok(&output);
     assert!(output.stdout.len() <= 250, "len: {}", output.stdout.len());
     assert!(!output.stdout.contains(&0x1b));
-}
-
-#[test]
-fn worker_authored_writes_require_a_canonical_worker_id() {
-    let dir = tempfile::tempdir().unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_hyperlattice"))
-        .arg("--config-dir")
-        .arg(dir.path().join("config"))
-        .arg("--data-dir")
-        .arg(dir.path().join("data"))
-        .arg("context")
-        .args(["set", "key", "value", "--run", RUN])
-        .env_remove("HYPERLATTICE_WORKER_ID")
-        .env_remove("HYPERLATTICE_WORKER_LABEL")
-        .output()
-        .unwrap();
-    assert_eq!(output.status.code(), Some(1));
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("pass --worker-id"), "{stderr}");
-}
-
-#[test]
-fn explicit_worker_id_overrides_invalid_environment_value() {
-    let dir = tempfile::tempdir().unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_hyperlattice"))
-        .arg("--config-dir")
-        .arg(dir.path().join("config"))
-        .arg("--data-dir")
-        .arg(dir.path().join("data"))
-        .arg("context")
-        .args([
-            "set",
-            "key",
-            "value",
-            "--run",
-            RUN,
-            "--worker-id",
-            "00000000-0000-0000-0000-000000000001",
-        ])
-        .env("HYPERLATTICE_WORKER_ID", "not-a-uuid")
-        .output()
-        .unwrap();
-    assert_ok(&output);
 }
 
 #[test]
