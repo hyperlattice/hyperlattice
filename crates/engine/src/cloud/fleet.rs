@@ -7,6 +7,7 @@ use super::client::CloudError;
 use super::directory::{CloudSessionDirectory, CloudSessionSummary};
 use super::tail::{CloudWorkerCache, CloudWorkerCacheSet, WorkerStatusSnapshot};
 use super::types::{DevinSession, MessageSource, SessionsQuery, SessionsSyncState};
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -36,6 +37,7 @@ impl StreamMessageKind {
 /// lets snapshots repair evicted prefixes, and bounds memory in one place.
 struct CloudStreamProjection {
     caches: CloudWorkerCacheSet,
+    usage: HashMap<String, CloudWorkerUsage>,
 }
 
 fn ingest_streamed_event(event: &AcpSessionEvent, caches: &mut CloudWorkerCacheSet) {
@@ -89,6 +91,26 @@ fn ingest_streamed_event(event: &AcpSessionEvent, caches: &mut CloudWorkerCacheS
             MessageSource::User,
         ),
         AcpStreamEvent::Usage(_) | AcpStreamEvent::State(_) => {}
+    }
+}
+
+fn record_streamed_usage(event: &AcpSessionEvent, usage: &mut HashMap<String, CloudWorkerUsage>) {
+    let AcpStreamEvent::Usage(update) = &event.event else {
+        return;
+    };
+    let snapshot = usage.entry(event.session_id.clone()).or_default();
+    snapshot.context_used = update.used;
+    snapshot.context_size = update.size;
+    snapshot.updated_at = unix_timestamp_now();
+    match &update.cost {
+        super::acp::AcpStreamUsageCost::Unchanged => {}
+        super::acp::AcpStreamUsageCost::Cleared => snapshot.cost = None,
+        super::acp::AcpStreamUsageCost::Amount { amount, currency } => {
+            snapshot.cost = Some(CloudUsageCost {
+                amount: *amount,
+                currency: currency.clone(),
+            });
+        }
     }
 }
 
@@ -153,6 +175,7 @@ fn clip_stream_text(text: &str, max_bytes: usize) -> &str {
 
 struct CacheRestoreGuard<'a> {
     target: &'a mut CloudWorkerCacheSet,
+    usage_target: &'a mut HashMap<String, CloudWorkerUsage>,
     projection: Arc<Mutex<CloudStreamProjection>>,
 }
 
@@ -160,6 +183,7 @@ impl Drop for CacheRestoreGuard<'_> {
     fn drop(&mut self) {
         if let Ok(mut projection) = self.projection.lock() {
             *self.target = std::mem::take(&mut projection.caches);
+            *self.usage_target = std::mem::take(&mut projection.usage);
         }
     }
 }
@@ -169,6 +193,22 @@ fn unix_timestamp_now() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs().min(i64::MAX as u64) as i64)
         .unwrap_or(0)
+}
+
+/// Latest foreground context and cumulative cost observed for a worker over
+/// the streaming transport.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CloudWorkerUsage {
+    pub context_used: u64,
+    pub context_size: u64,
+    pub cost: Option<CloudUsageCost>,
+    pub updated_at: i64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CloudUsageCost {
+    pub amount: f64,
+    pub currency: String,
 }
 
 /// Owned cloud-worker fleet driver used by the orchestrator control plane.
@@ -185,6 +225,7 @@ pub struct CloudFleetDriver {
     directory: CloudSessionDirectory,
     caches: CloudWorkerCacheSet,
     stream_caches: CloudWorkerCacheSet,
+    usage: HashMap<String, CloudWorkerUsage>,
     max_in_flight: usize,
 }
 
@@ -197,6 +238,7 @@ impl CloudFleetDriver {
             directory: CloudSessionDirectory::default(),
             caches: CloudWorkerCacheSet::default(),
             stream_caches: CloudWorkerCacheSet::default(),
+            usage: HashMap::new(),
             max_in_flight: 8,
         }
     }
@@ -233,10 +275,16 @@ impl CloudFleetDriver {
         self.stream_caches.get(session_id)
     }
 
+    /// Returns the latest streaming context/cost usage observed for a worker.
+    pub fn worker_usage(&self, session_id: &str) -> Option<&CloudWorkerUsage> {
+        self.usage.get(session_id)
+    }
+
     pub fn remove_worker(&mut self, session_id: &str) {
         self.directory.remove(session_id);
         self.caches.remove(session_id);
         self.stream_caches.remove(session_id);
+        self.usage.remove(session_id);
     }
 
     /// Spawns a worker and records its initial status locally. The transcript
@@ -317,16 +365,19 @@ impl CloudFleetDriver {
         let backend = &self.backend;
         let projection = Arc::new(Mutex::new(CloudStreamProjection {
             caches: std::mem::take(&mut self.stream_caches),
+            usage: std::mem::take(&mut self.usage),
         }));
         let callback_projection = Arc::clone(&projection);
         let restore_caches = CacheRestoreGuard {
             target: &mut self.stream_caches,
+            usage_target: &mut self.usage,
             projection: Arc::clone(&projection),
         };
         let result = backend
             .stream_prompt_batch(prompts, move |event| {
                 if let Ok(mut projection) = callback_projection.lock() {
                     ingest_streamed_event(&event, &mut projection.caches);
+                    record_streamed_usage(&event, &mut projection.usage);
                 }
                 on_event(event);
             })
@@ -369,16 +420,19 @@ impl CloudFleetDriver {
         let backend = &self.backend;
         let projection = Arc::new(Mutex::new(CloudStreamProjection {
             caches: std::mem::take(&mut self.stream_caches),
+            usage: std::mem::take(&mut self.usage),
         }));
         let callback_projection = Arc::clone(&projection);
         let restore_caches = CacheRestoreGuard {
             target: &mut self.stream_caches,
+            usage_target: &mut self.usage,
             projection: Arc::clone(&projection),
         };
         let result = backend
             .stream_steered_prompt_submissions(prompts, move |event| {
                 if let Ok(mut projection) = callback_projection.lock() {
                     ingest_streamed_event(&event, &mut projection.caches);
+                    record_streamed_usage(&event, &mut projection.usage);
                 }
                 on_event(event);
             })
@@ -401,16 +455,19 @@ impl CloudFleetDriver {
         let backend = &self.backend;
         let projection = Arc::new(Mutex::new(CloudStreamProjection {
             caches: std::mem::take(&mut self.stream_caches),
+            usage: std::mem::take(&mut self.usage),
         }));
         let callback_projection = Arc::clone(&projection);
         let restore_caches = CacheRestoreGuard {
             target: &mut self.stream_caches,
+            usage_target: &mut self.usage,
             projection: Arc::clone(&projection),
         };
         let result = backend
             .stream_resumed_sessions(session_ids, move |event| {
                 if let Ok(mut projection) = callback_projection.lock() {
                     ingest_streamed_event(&event, &mut projection.caches);
+                    record_streamed_usage(&event, &mut projection.usage);
                 }
                 on_event(event);
             })
@@ -450,6 +507,7 @@ impl CloudFleetDriver {
             .await?;
         for session_id in externally_removed {
             self.stream_caches.remove(&session_id);
+            self.usage.remove(&session_id);
         }
         Ok(outcome)
     }
@@ -697,6 +755,7 @@ mod tests {
         );
         let projection = Arc::new(Mutex::new(CloudStreamProjection {
             caches: std::mem::take(&mut caches),
+            usage: HashMap::new(),
         }));
         if let Ok(mut projection) = projection.lock() {
             append_streamed_message(
@@ -711,6 +770,7 @@ mod tests {
         {
             let _guard = CacheRestoreGuard {
                 target: &mut caches,
+                usage_target: &mut HashMap::new(),
                 projection: Arc::clone(&projection),
             };
         }

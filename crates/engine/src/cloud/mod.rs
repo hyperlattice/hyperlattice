@@ -21,7 +21,7 @@ pub use client::{
     WorkerPollOutcome,
 };
 pub use directory::{CloudSessionDirectory, CloudSessionSummary};
-pub use fleet::CloudFleetDriver;
+pub use fleet::{CloudFleetDriver, CloudUsageCost, CloudWorkerUsage};
 pub use tail::{
     CloudWorkerCache, CloudWorkerCacheSet, MessagePageMetadata, MessagePageParser,
     MessageParseError, MessageTail, TailMessage, TailStats, WorkerStatusSnapshot,

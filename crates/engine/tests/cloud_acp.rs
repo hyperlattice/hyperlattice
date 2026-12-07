@@ -714,6 +714,8 @@ async fn fleet_driver_uses_configured_streaming_backend() {
                         json!({"sessionUpdate":"state_update","state":"running"}),
                         json!({"sessionUpdate":"agent_message_chunk","messageId":"agent-message","content":{"type":"text","text":"hello"}}),
                         json!({"sessionUpdate":"agent_message_chunk","messageId":"agent-message","content":{"type":"text","text":" world"}}),
+                        json!({"sessionUpdate":"usage_update","used":100,"size":200,"cost":{"amount":0.01,"currency":"USD"}}),
+                        json!({"sessionUpdate":"usage_update","used":120,"size":200}),
                         json!({"sessionUpdate":"state_update","state":"idle","stopReason":"end_turn"}),
                     ] {
                         websocket.send(Message::Text(notification("devin-one", update).into())).await.unwrap();
@@ -745,6 +747,12 @@ async fn fleet_driver_uses_configured_streaming_backend() {
     );
     assert_eq!(message.source, MessageSource::Devin);
     assert_eq!(message.text, "hello world");
+    let usage = driver.worker_usage("devin-one").unwrap();
+    assert_eq!(usage.context_used, 120);
+    assert_eq!(usage.context_size, 200);
+    let cost = usage.cost.as_ref().unwrap();
+    assert_eq!(cost.amount, 0.01);
+    assert_eq!(cost.currency, "USD");
     server.abort();
 }
 
