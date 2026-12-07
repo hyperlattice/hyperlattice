@@ -80,21 +80,22 @@ pub(super) fn get(store: &mut ContextStore, key: String, scope: ContextScopeArgs
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn list(store: &mut ContextStore, scope: ContextScopeArgs, json: bool) -> Result<()> {
+pub(super) fn list(store: &mut ContextStore, scope: ContextScopeArgs, json: bool, values: bool) -> Result<()> {
             let scope = scope.resolve()?;
             if json {
-                let written = store
-                    .fold_entries(scope, Ok(()), |result: std::io::Result<()>, entry| {
-                        result.and_then(|()| {
-                            let stdout = std::io::stdout();
-                            let mut out = stdout.lock();
-                            serde_json::to_writer(&mut out, &entry)
-                                .map_err(std::io::Error::other)?;
-                            out.write_all(b"\n")?;
-                            out.flush()
+                let written = if values {
+                    store
+                        .fold_entries(scope, Ok(()), |result, entry| {
+                            write_json_entry(result, &entry)
                         })
-                    })
-                    .map_err(|error| eyre!("{error}"))?;
+                        .map_err(|error| eyre!("{error}"))?
+                } else {
+                    store
+                        .fold_entry_summaries(scope, Ok(()), |result, entry| {
+                            write_json_entry(result, &entry)
+                        })
+                        .map_err(|error| eyre!("{error}"))?
+                };
                 written?;
             } else {
                 let written = store
