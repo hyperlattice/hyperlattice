@@ -1348,6 +1348,19 @@ mod tests {
     }
 
     #[test]
+    fn required_glob_literals_skip_wildcard_alternatives() {
+        assert_eq!(
+            longest_required_glob_literal("src/*worker-0000xxxxxxxx/**"),
+            Some("worker-0000xxxxxxxx")
+        );
+        assert_eq!(
+            longest_required_glob_literal("src/{alpha,beta}/**"),
+            Some("src")
+        );
+        assert_eq!(longest_required_glob_literal("**"), None);
+    }
+
+    #[test]
     fn ownership_index_values_are_backfilled() {
         let dir = tempfile::tempdir().unwrap();
         let database = dir.path().join("context.sqlite3");
@@ -1407,6 +1420,15 @@ mod tests {
             )
             .unwrap();
         assert_eq!(indexed_glob, "src/**");
+        let required_literal: String = store
+            .connection
+            .query_row(
+                "SELECT required_literal FROM ownership_glob_index WHERE scope = ?1 LIMIT 1",
+                params![scope().storage_key()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(required_literal, "src");
         assert_eq!(
             store
                 .ownership_overlaps(scope(), &["src/lib.rs".to_owned()], None)
