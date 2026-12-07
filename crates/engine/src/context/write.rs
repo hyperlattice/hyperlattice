@@ -353,7 +353,7 @@ impl ContextStore {
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let overlaps = ownership_edit_overlaps_in(
+        let overlaps = collect_ownership_edit_overlaps_in(
             &transaction,
             scope,
             &handoff.changed_files,
@@ -421,7 +421,6 @@ impl ContextStore {
         }
         let scope_key = scope.storage_key();
         let now = now_ms();
-        let globs_json = serde_json::to_string(&ownership.globs)?;
         for glob in &ownership.globs {
             if glob.trim().is_empty() {
                 return Err(invalid("ownership glob cannot be empty"));
@@ -430,9 +429,16 @@ impl ContextStore {
                 return Err(invalid("ownership glob is invalid"));
             }
         }
+        let mut seen_globs = std::collections::HashSet::new();
+        let globs = ownership
+            .globs
+            .iter()
+            .filter(|glob| seen_globs.insert(glob.to_string()))
+            .cloned()
+            .collect::<Vec<_>>();
+        let globs_json = serde_json::to_string(&globs)?;
         let globs_preview = inline_preview(
-            &ownership
-                .globs
+            &globs
                 .iter()
                 .map(|glob| glob.as_ref())
                 .collect::<Vec<_>>()
@@ -453,8 +459,7 @@ impl ContextStore {
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let requested_globs = ownership
-            .globs
+        let requested_globs = globs
             .iter()
             .map(|glob| glob.to_string())
             .collect::<Vec<_>>();
