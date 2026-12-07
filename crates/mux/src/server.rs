@@ -3539,20 +3539,7 @@ fn resolve_event_window(
     session_filter: Option<&SessionId>,
     target: &str,
 ) -> Result<WindowId> {
-    if target.parse::<usize>().is_ok() {
-        let session_id = match session_filter {
-            Some(session) => session.clone(),
-            None => resolve_session(state, None)?,
-        };
-        let inner = state.inner.read().unwrap();
-        let session = inner
-            .sessions
-            .get(&session_id)
-            .ok_or_else(|| eyre!("session not found"))?;
-        let index = resolve_window_in(session, Some(target))?;
-        return Ok(session.windows[index].id.clone());
-    }
-
+    let numeric = target.parse::<usize>().is_ok();
     let inner = state.inner.read().unwrap();
     let matches: Vec<_> = inner
         .sessions
@@ -3561,16 +3548,31 @@ fn resolve_event_window(
         .flat_map(|session| &session.windows)
         .filter(|window| {
             window.id.as_str() == target
-                || window.label.as_deref() == Some(target)
+                || (!numeric && window.label.as_deref() == Some(target))
                 || matches_id(window.id.as_str(), target)
         })
         .map(|window| window.id.clone())
         .collect();
     match matches.len() {
-        0 => Err(eyre!("window not found: {target}")),
-        1 => Ok(matches[0].clone()),
-        _ => Err(eyre!("window target is ambiguous: {target}")),
+        1 => return Ok(matches[0].clone()),
+        0 => {}
+        _ => return Err(eyre!("window target is ambiguous: {target}")),
     }
+
+    if numeric {
+        let session_id = match session_filter {
+            Some(session) => session.clone(),
+            None if inner.sessions.len() == 1 => inner.sessions.values().next().unwrap().id.clone(),
+            None => bail!("no session selected"),
+        };
+        let session = inner
+            .sessions
+            .get(&session_id)
+            .ok_or_else(|| eyre!("session not found"))?;
+        let index = resolve_window_in(session, Some(target))?;
+        return Ok(session.windows[index].id.clone());
+    }
+    Err(eyre!("window not found: {target}"))
 }
 
 fn subscribe_events(
@@ -4049,6 +4051,57 @@ mod tests {
         parser.process(b"d");
         assert_eq!(parser.screen().cell(0, 2).unwrap().contents(), "c");
         assert_eq!(parser.screen().cell(1, 0).unwrap().contents(), "d");
+    }
+
+    #[test]
+    fn numeric_window_short_ids_resolve_before_positions() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = std::sync::Arc::new(ServerState::new(
+            temp.path().to_path_buf(),
+            "tcp://127.0.0.1:1".into(),
+            "token".into(),
+            100,
+            chrono::Utc::now(),
+        ));
+        let pane: PaneId = "pane:test".parse().unwrap();
+        let window: WindowId = "window:00000000-0000-0000-0000-000000123456"
+            .parse()
+            .unwrap();
+        for (session_index, window_id) in [
+            "window:00000000-0000-0000-0000-000000abcdef",
+            window.as_str(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let session: SessionId = format!("session:test{session_index}").parse().unwrap();
+            state.inner.write().unwrap().sessions.insert(
+                session.clone(),
+                Session {
+                    id: session,
+                    label: None,
+                    windows: vec![Window {
+                        id: window_id.parse().unwrap(),
+                        label: None,
+                        layout: Layout::Pane(pane.clone()),
+                        focused: pane.clone(),
+                        previous_focused: None,
+                        zoomed: None,
+                    }],
+                    active_window: 0,
+                    revision: 0,
+                    rows: 24,
+                    cols: 80,
+                },
+            );
+        }
+
+        assert_eq!(
+            resolve_event_window(&state, None, "123456")
+                .unwrap()
+                .as_str(),
+            window.as_str()
+        );
     }
 
     #[tokio::test]
