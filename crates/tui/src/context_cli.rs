@@ -211,7 +211,6 @@ pub enum ContextCommand {
         key: Vec<String>,
         #[arg(
             long,
-            conflicts_with = "key",
             help = "Only print updates for entry keys with this prefix; repeat for multiple prefixes"
         )]
         key_prefix: Vec<String>,

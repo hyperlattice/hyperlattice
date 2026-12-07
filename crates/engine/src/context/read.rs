@@ -887,6 +887,119 @@ impl ContextStore {
     }
 
 
+    pub fn entry_updates_since_keys_and_prefixes(
+        &self,
+        scope: ContextScope,
+        keys: &[String],
+        prefixes: &[String],
+        after_sequence: u64,
+        limit: usize,
+    ) -> Result<Vec<ContextUpdate>> {
+        let unique_keys: std::collections::BTreeSet<&str> =
+            keys.iter().map(String::as_str).collect();
+        let unique_prefixes: std::collections::BTreeSet<&str> =
+            prefixes.iter().map(String::as_str).collect();
+        for key in &unique_keys {
+            validate_key(key)?;
+        }
+        for prefix in unique_prefixes.iter().filter(|prefix| !prefix.is_empty()) {
+            validate_key_prefix(prefix)?;
+        }
+        if unique_keys.is_empty() && unique_prefixes.is_empty() {
+            return Ok(Vec::new());
+        }
+        if unique_prefixes.iter().any(|prefix| prefix.is_empty()) {
+            return self.updates_since_kind(scope, ContextUpdateKind::Entry, after_sequence, limit);
+        }
+        if unique_prefixes.is_empty() {
+            return self.entry_updates_since_keys(scope, keys, after_sequence, limit);
+        }
+        if unique_keys.is_empty() {
+            return self.entry_updates_since_prefixes(scope, prefixes, after_sequence, limit);
+        }
+        let _snapshot = ConsistentRead::begin(&self.connection)?;
+        let mut subjects: std::collections::BTreeSet<String> =
+            unique_keys.iter().map(|key| (*key).to_owned()).collect();
+        for prefix in unique_prefixes {
+            subjects.extend(self.entry_keys_in_prefix(scope, prefix)?);
+        }
+        let mut selected = Vec::new();
+        for key in subjects {
+            selected.extend(self.entry_updates_since(scope, &key, after_sequence, limit)?);
+            if selected.len() > limit {
+                selected.sort_unstable_by_key(|update: &ContextUpdate| update.sequence);
+                selected.truncate(limit);
+            }
+        }
+        selected.sort_unstable_by_key(|update: &ContextUpdate| update.sequence);
+        Ok(selected)
+    }
+
+
+    pub fn coalesced_entry_updates_since_keys_and_prefixes(
+        &self,
+        scope: ContextScope,
+        keys: &[String],
+        prefixes: &[String],
+        after_sequence: u64,
+        limit: usize,
+    ) -> Result<Vec<ContextUpdate>> {
+        let unique_keys: std::collections::BTreeSet<&str> =
+            keys.iter().map(String::as_str).collect();
+        let unique_prefixes: std::collections::BTreeSet<&str> =
+            prefixes.iter().map(String::as_str).collect();
+        for key in &unique_keys {
+            validate_key(key)?;
+        }
+        for prefix in unique_prefixes.iter().filter(|prefix| !prefix.is_empty()) {
+            validate_key_prefix(prefix)?;
+        }
+        if unique_keys.is_empty() && unique_prefixes.is_empty() {
+            return Ok(Vec::new());
+        }
+        if unique_prefixes.iter().any(|prefix| prefix.is_empty()) {
+            return self.coalesced_updates_since_kind(
+                scope,
+                ContextUpdateKind::Entry,
+                after_sequence,
+                limit,
+            );
+        }
+        if unique_prefixes.is_empty() {
+            return self.coalesced_entry_updates_since_keys(scope, keys, after_sequence, limit);
+        }
+        if unique_keys.is_empty() {
+            return self.coalesced_entry_updates_since_prefixes(
+                scope,
+                prefixes,
+                after_sequence,
+                limit,
+            );
+        }
+        let _snapshot = ConsistentRead::begin(&self.connection)?;
+        let mut subjects: std::collections::BTreeSet<String> =
+            unique_keys.iter().map(|key| (*key).to_owned()).collect();
+        for prefix in unique_prefixes {
+            subjects.extend(self.entry_keys_in_prefix(scope, prefix)?);
+        }
+        let mut selected = Vec::new();
+        for key in subjects {
+            selected.extend(self.coalesced_entry_updates_since(
+                scope,
+                &key,
+                after_sequence,
+                limit,
+            )?);
+            if selected.len() > limit {
+                selected.sort_unstable_by_key(|update: &ContextUpdate| update.sequence);
+                selected.truncate(limit);
+            }
+        }
+        selected.sort_unstable_by_key(|update: &ContextUpdate| update.sequence);
+        Ok(selected)
+    }
+
+
     pub fn coalesced_updates_since(
         &self,
         scope: ContextScope,

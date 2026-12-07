@@ -1419,6 +1419,91 @@ mod tests {
     }
 
     #[test]
+    fn key_and_prefix_updates_merge_union_without_duplicates() {
+        let (_dir, mut store) = store();
+        for (key, value) in [
+            ("manual", "first"),
+            ("beta", "skip"),
+            ("alpha-one", "first"),
+            ("alpha-two", "first"),
+            ("manual", "second"),
+            ("alpha-one", "second"),
+            (" plan", "value"),
+        ] {
+            store.set_entry(scope(), key, value, None).unwrap();
+        }
+        let keys = vec![
+            "manual".to_owned(),
+            "alpha-one".to_owned(),
+            "manual".to_owned(),
+        ];
+        let prefixes = vec!["alpha".to_owned(), "alpha".to_owned()];
+
+        let updates = store
+            .entry_updates_since_keys_and_prefixes(scope(), &keys, &prefixes, 0, 10)
+            .unwrap();
+        assert_eq!(
+            updates
+                .iter()
+                .map(|update| update.sequence)
+                .collect::<Vec<_>>(),
+            vec![1, 3, 4, 5, 6]
+        );
+        let updates = store
+            .entry_updates_since_keys_and_prefixes(scope(), &keys, &prefixes, 0, 4)
+            .unwrap();
+        assert_eq!(
+            updates
+                .iter()
+                .map(|update| update.sequence)
+                .collect::<Vec<_>>(),
+            vec![1, 3, 4, 5]
+        );
+        let updates = store
+            .coalesced_entry_updates_since_keys_and_prefixes(scope(), &keys, &prefixes, 0, 10)
+            .unwrap();
+        assert_eq!(
+            updates
+                .iter()
+                .map(|update| update.sequence)
+                .collect::<Vec<_>>(),
+            vec![4, 5, 6]
+        );
+        let all_entries = store
+            .entry_updates_since_keys_and_prefixes(scope(), &keys, &[String::new()], 0, 10)
+            .unwrap();
+        assert_eq!(all_entries.len(), 7);
+        assert!(
+            store
+                .entry_updates_since_keys_and_prefixes(scope(), &[], &[], 0, 10)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            store
+                .entry_updates_since_keys_and_prefixes(
+                    scope(),
+                    &["bad\nkey".to_owned()],
+                    &prefixes,
+                    0,
+                    10,
+                )
+                .is_err()
+        );
+
+        let whitespace = store
+            .entry_updates_since_keys_and_prefixes(scope(), &[], &[" ".to_owned()], 0, 10)
+            .unwrap();
+        assert_eq!(
+            whitespace
+                .iter()
+                .map(|update| update.sequence)
+                .collect::<Vec<_>>(),
+            vec![7]
+        );
+    }
+
+    #[test]
     fn multi_key_filtered_updates_merge_requested_keys() {
         let (_dir, mut store) = store();
         for (key, value) in [

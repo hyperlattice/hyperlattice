@@ -195,32 +195,20 @@ pub(super) fn watch(store: &mut ContextStore, scope: ContextScopeArgs, json: boo
                             )
                             .map_err(|error| eyre!("{error}"))?
                     }
-                } else if !key.is_empty() {
+                } else if !key.is_empty() || !key_prefix.is_empty() {
                     if kind.iter().any(|kind| *kind != CliContextUpdateKind::Entry) {
-                        bail!("--key can only be combined with --kind entry");
+                        let filter = if key.is_empty() {
+                            "--key-prefix"
+                        } else {
+                            "--key"
+                        };
+                        bail!("{filter} can only be combined with --kind entry");
                     }
                     if coalesce {
                         store
-                            .coalesced_entry_updates_since_keys(
+                            .coalesced_entry_updates_since_keys_and_prefixes(
                                 scope,
                                 &key,
-                                sequence,
-                                WATCH_BATCH_SIZE,
-                            )
-                            .map_err(|error| eyre!("{error}"))?
-                    } else {
-                        store
-                            .entry_updates_since_keys(scope, &key, sequence, WATCH_BATCH_SIZE)
-                            .map_err(|error| eyre!("{error}"))?
-                    }
-                } else if !key_prefix.is_empty() {
-                    if kind.iter().any(|kind| *kind != CliContextUpdateKind::Entry) {
-                        bail!("--key-prefix can only be combined with --kind entry");
-                    }
-                    if coalesce {
-                        store
-                            .coalesced_entry_updates_since_prefixes(
-                                scope,
                                 &key_prefix,
                                 sequence,
                                 WATCH_BATCH_SIZE,
@@ -228,8 +216,9 @@ pub(super) fn watch(store: &mut ContextStore, scope: ContextScopeArgs, json: boo
                             .map_err(|error| eyre!("{error}"))?
                     } else {
                         store
-                            .entry_updates_since_prefixes(
+                            .entry_updates_since_keys_and_prefixes(
                                 scope,
+                                &key,
                                 &key_prefix,
                                 sequence,
                                 WATCH_BATCH_SIZE,
