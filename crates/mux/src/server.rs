@@ -795,6 +795,7 @@ struct Tombstone {
 type PaneTargetIndex = hashbrown::HashMap<String, Vec<PaneId>>;
 type SessionTargetIndex = hashbrown::HashMap<String, Vec<SessionId>>;
 type WindowTargetIndex = hashbrown::HashMap<String, Vec<usize>>;
+type TombstoneTargetIndex = hashbrown::HashMap<String, Vec<String>>;
 
 struct Inner {
     sessions: HashMap<SessionId, Session>,
@@ -802,6 +803,7 @@ struct Inner {
     panes: HashMap<PaneId, Arc<PaneHandle>>,
     pane_target_index: PaneTargetIndex,
     tombstones: HashMap<String, Tombstone>,
+    tombstone_target_index: TombstoneTargetIndex,
     next_tombstone: u64,
 }
 
@@ -943,17 +945,37 @@ impl Inner {
         Some(session)
     }
 
+    fn tombstone_keys(id: &str) -> (String, String) {
+        let start = id.len().saturating_sub(6);
+        let short = id[start..].to_owned();
+        let suffix = id.split_once(':').map_or(id, |(_, suffix)| suffix);
+        let prefix = suffix.chars().filter(|ch| *ch != '-').take(6).collect();
+        (short, prefix)
+    }
+
+    fn unindex_tombstone(&mut self, id: &str) {
+        let (short, prefix) = Self::tombstone_keys(id);
+        Self::remove_indexed(&mut self.tombstone_target_index, &short, &id.to_owned());
+        Self::remove_indexed(&mut self.tombstone_target_index, &prefix, &id.to_owned());
+    }
+
     fn insert_tombstone(&mut self, id: String, kind: String, status: Option<i32>) {
         let sequence = self.next_tombstone;
         self.next_tombstone = self.next_tombstone.wrapping_add(1);
+        let is_new = !self.tombstones.contains_key(&id);
         self.tombstones.insert(
-            id,
+            id.clone(),
             Tombstone {
                 kind,
                 status,
                 sequence,
             },
         );
+        if is_new {
+            let (short, prefix) = Self::tombstone_keys(&id);
+            Self::insert_indexed(&mut self.tombstone_target_index, short, &id);
+            Self::insert_indexed(&mut self.tombstone_target_index, prefix, &id);
+        }
         if self.tombstones.len() > 1024 {
             let mut sequences: Vec<_> = self
                 .tombstones
@@ -963,14 +985,19 @@ impl Inner {
             sequences.select_nth_unstable(255);
             let cutoff = sequences[255];
             let mut evicted = 0;
-            self.tombstones.retain(|_, tombstone| {
+            let mut evicted_ids = Vec::new();
+            self.tombstones.retain(|id, tombstone| {
                 if evicted < 256 && tombstone.sequence <= cutoff {
                     evicted += 1;
+                    evicted_ids.push(id.clone());
                     false
                 } else {
                     true
                 }
             });
+            for id in evicted_ids {
+                self.unindex_tombstone(&id);
+            }
         }
     }
 }
@@ -1030,6 +1057,7 @@ impl ServerState {
                 panes: HashMap::new(),
                 pane_target_index: PaneTargetIndex::default(),
                 tombstones: HashMap::new(),
+                tombstone_target_index: TombstoneTargetIndex::default(),
                 next_tombstone: 0,
             }),
             automations: Arc::new(RwLock::new(automations)),
@@ -3805,31 +3833,55 @@ fn target_state(
             pane.id.as_str().to_owned(),
         ));
     }
-    for pane in inner.panes.values() {
-        if pane.id.as_str() == target
-            || matches_id(pane.id.as_str(), target)
-            || pane.label.read().unwrap().as_deref() == Some(target)
+    let pane_matches: Vec<Arc<PaneHandle>> = if target.len() == 6 {
+        indexed_pane_matches(&inner, target).unwrap_or_default()
+    } else {
+        inner
+            .panes
+            .values()
+            .filter(|pane| {
+                pane.id.as_str() == target
+                    || matches_id(pane.id.as_str(), target)
+                    || pane.label.read().unwrap().as_deref() == Some(target)
+            })
+            .cloned()
+            .collect()
+    };
+    for pane in pane_matches {
+        if let Some(session) = session_filter.as_ref()
+            && pane.session_id() != *session
         {
-            if let Some(session) = session_filter.as_ref()
-                && pane.session_id() != *session
-            {
-                continue;
-            }
-            let status = pane.core.lock().unwrap().status.clone();
-            return Some((
-                "pane".into(),
-                match status {
-                    PaneStatus::Exited(code) => Some(code),
-                    _ => None,
-                },
-                !matches!(status, PaneStatus::Running),
-                pane.id.as_str().to_owned(),
-            ));
+            continue;
         }
+        let status = pane.core.lock().unwrap().status.clone();
+        return Some((
+            "pane".into(),
+            match status {
+                PaneStatus::Exited(code) => Some(code),
+                _ => None,
+            },
+            !matches!(status, PaneStatus::Running),
+            pane.id.as_str().to_owned(),
+        ));
     }
-    for (id, tombstone) in &inner.tombstones {
-        if matches_id(id, target) {
-            return Some((tombstone.kind.clone(), tombstone.status, true, id.clone()));
+    if target.len() == 6 {
+        let mut seen = Vec::new();
+        if let Some(ids) = inner.tombstone_target_index.get(target) {
+            for id in ids {
+                if seen.contains(id) {
+                    continue;
+                }
+                seen.push(id.clone());
+                if let Some(tombstone) = inner.tombstones.get(id) {
+                    return Some((tombstone.kind.clone(), tombstone.status, true, id.clone()));
+                }
+            }
+        }
+    } else {
+        for (id, tombstone) in &inner.tombstones {
+            if matches_id(id, target) {
+                return Some((tombstone.kind.clone(), tombstone.status, true, id.clone()));
+            }
         }
     }
     if let Some(session) = inner.sessions.get(target) {
@@ -3839,6 +3891,26 @@ fn target_state(
             false,
             session.id.as_str().to_owned(),
         ));
+    }
+    if target.len() == 6 {
+        if let Some(ids) = indexed_session_matches(&inner, target)
+            && let Some(id) = ids.first()
+        {
+            return Some(("session".into(), None, false, id.as_str().to_owned()));
+        }
+        for session in inner.sessions.values() {
+            if let Some(positions) = indexed_window_matches(session, target)
+                && let Some(index) = positions.first()
+            {
+                return Some((
+                    "window".into(),
+                    None,
+                    false,
+                    session.windows[*index].id.as_str().to_owned(),
+                ));
+            }
+        }
+        return None;
     }
     for session in inner.sessions.values() {
         if session.id.as_str() == target
@@ -4376,6 +4448,7 @@ mod tests {
             panes: HashMap::new(),
             pane_target_index: PaneTargetIndex::default(),
             tombstones: HashMap::new(),
+            tombstone_target_index: TombstoneTargetIndex::default(),
             next_tombstone: 0,
         };
         for index in 0..1_280 {
@@ -4385,5 +4458,17 @@ mod tests {
         assert!(!inner.tombstones.contains_key("pane:255"));
         assert!(inner.tombstones.contains_key("pane:256"));
         assert!(inner.tombstones.contains_key("pane:1279"));
+        let indexed_ids: std::collections::HashSet<_> =
+            inner.tombstone_target_index.values().flatten().collect();
+        for id in inner.tombstones.keys() {
+            assert!(indexed_ids.contains(id));
+        }
+        assert!(
+            inner
+                .tombstone_target_index
+                .values()
+                .flatten()
+                .all(|id| inner.tombstones.contains_key(id))
+        );
     }
 }

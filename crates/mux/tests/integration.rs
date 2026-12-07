@@ -483,6 +483,69 @@ async fn wait_reports_command_exit_status() {
 }
 
 #[tokio::test]
+async fn exited_pane_waits_resolve_through_indexed_tombstone_targets() {
+    let (_temp, client) = server_client().await;
+    let spawn = SpawnRequest {
+        argv: vec!["/bin/bash".into(), "-lc".into(), "exit 23".into()],
+        cwd: None,
+        keep_open: false,
+        shell: None,
+        shell_none: true,
+        interactive: false,
+        env: Vec::new(),
+        label: None,
+        scrollback: None,
+    };
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: None,
+            window_label: None,
+            spawn,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let pane = created.pane_ids[0].clone();
+    let Response::Wait(result) = client
+        .request(Request::Wait {
+            target: pane.to_string(),
+            session: Some(created.session_id.to_string()),
+            timeout_ms: Some(5_000),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert_eq!(result.exit_status, Some(23));
+
+    let prefix = pane
+        .suffix()
+        .chars()
+        .filter(|ch| *ch != '-')
+        .take(6)
+        .collect::<String>();
+    for target in [pane.short().to_owned(), prefix] {
+        assert_eq!(target.len(), 6);
+        let Response::Wait(result) = client
+            .request(Request::Wait {
+                target,
+                session: None,
+                timeout_ms: Some(5_000),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        assert_eq!(result.exit_status, Some(23));
+        assert!(!result.timed_out);
+    }
+}
+
+#[tokio::test]
 async fn pane_spawn_scrollback_overrides_the_server_limit() {
     let (_temp, client) = server_client().await;
     let mut spawn = shell_spawn();
