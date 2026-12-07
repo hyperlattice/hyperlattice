@@ -116,9 +116,6 @@ fn replace_streamed_message(
     text: &str,
     source: MessageSource,
 ) {
-    if text.is_empty() {
-        return;
-    }
     let event_id = streamed_event_id(session_id, kind, message_id);
     caches.ensure(session_id).tail_mut().replace_live(
         &event_id,
@@ -582,6 +579,61 @@ mod tests {
             .map(|message| message.text.as_str())
             .collect();
         assert_eq!(texts, ["user", "agent"]);
+    }
+
+    #[test]
+    fn empty_snapshots_clear_retained_output_without_creating_rows() {
+        let mut caches = CloudWorkerCacheSet::default();
+        append_streamed_message(
+            &mut caches,
+            "devin-one",
+            StreamMessageKind::AgentMessage,
+            "message",
+            "stale output",
+            MessageSource::Devin,
+        );
+        replace_streamed_message(
+            &mut caches,
+            "devin-one",
+            StreamMessageKind::AgentMessage,
+            "message",
+            "",
+            MessageSource::Devin,
+        );
+        assert!(
+            !caches
+                .get("devin-one")
+                .unwrap()
+                .tail()
+                .messages()
+                .any(|message| message.event_id.contains("message"))
+        );
+        replace_streamed_message(
+            &mut caches,
+            "devin-one",
+            StreamMessageKind::AgentMessage,
+            "absent",
+            "",
+            MessageSource::Devin,
+        );
+        assert_eq!(caches.get("devin-one").unwrap().tail().len(), 0);
+        append_streamed_message(
+            &mut caches,
+            "devin-one",
+            StreamMessageKind::AgentMessage,
+            "absent",
+            "new output",
+            MessageSource::Devin,
+        );
+        assert_eq!(
+            caches
+                .get("devin-one")
+                .unwrap()
+                .tail()
+                .latest()
+                .map(|message| message.text.as_str()),
+            Some("new output")
+        );
     }
 
     #[test]

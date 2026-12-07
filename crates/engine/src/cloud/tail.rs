@@ -214,6 +214,26 @@ impl MessageTail {
             return false;
         }
         let hash = event_hash(event_id);
+        let text = clip_text(text, self.max_message_bytes);
+        if text.is_empty() {
+            let Some(position) = self.live_position(event_id, hash) else {
+                return false;
+            };
+            if let Some(mut message) = self.messages.remove(position) {
+                self.bytes = self
+                    .bytes
+                    .saturating_sub(message.event_id.len() + message.text.len());
+                message.event_id.clear();
+                message.text.clear();
+                if self.retired.len() < self.max_messages {
+                    self.retired.push(message);
+                }
+            }
+            self.live_positions.remove(&hash);
+            self.forget_seen(hash);
+            self.rebuild_live_positions();
+            return true;
+        }
         if !self.seen_hashes.contains(&hash) {
             self.seen_messages = self.seen_messages.saturating_add(1);
             self.seen_hashes.insert(hash);
@@ -224,7 +244,6 @@ impl MessageTail {
                 }
             }
         }
-        let text = clip_text(text, self.max_message_bytes);
         if let Some(position) = self.live_position(event_id, hash) {
             if let Some(message) = self.messages.get_mut(position) {
                 self.bytes = self
@@ -254,6 +273,22 @@ impl MessageTail {
         }
         self.evict();
         true
+    }
+
+    fn forget_seen(&mut self, hash: u64) {
+        if self.seen_hashes.remove(&hash) {
+            self.seen_order.retain(|seen| *seen != hash);
+        }
+    }
+
+    fn rebuild_live_positions(&mut self) {
+        self.live_positions.clear();
+        for (position, message) in self.messages.iter().enumerate() {
+            self.live_positions
+                .insert(event_hash(&message.event_id), position);
+        }
+        self.base_position = 0;
+        self.next_position = self.messages.len();
     }
 
     fn live_position(&self, event_id: &str, hash: u64) -> Option<usize> {
