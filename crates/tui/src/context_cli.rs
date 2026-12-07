@@ -221,25 +221,10 @@ pub fn run(data_dir: PathBuf, command: ContextCommand) -> Result<()> {
                 if goal.trim().is_empty() {
                     bail!("--set cannot be empty");
                 }
-                let existing = store.brief(scope).map_err(|error| eyre!("{error}"))?;
-                let constraints = if constraints.is_empty() {
-                    existing
-                        .as_ref()
-                        .map(|brief| brief.constraints.clone())
-                        .unwrap_or_default()
-                } else {
-                    constraints
-                };
-                let verification = if verification.is_empty() {
-                    existing
-                        .as_ref()
-                        .map(|brief| brief.verification_commands.clone())
-                        .unwrap_or_default()
-                } else {
-                    verification
-                };
+                let constraints = (!constraints.is_empty()).then_some(constraints.as_slice());
+                let verification = (!verification.is_empty()).then_some(verification.as_slice());
                 let brief = store
-                    .set_brief(scope, &goal, &constraints, &verification)
+                    .merge_brief(scope, &goal, constraints, verification)
                     .map_err(|error| eyre!("{error}"))?;
                 if json {
                     print_json_line(&brief)?;

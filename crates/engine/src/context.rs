@@ -189,6 +189,65 @@ impl ContextStore {
         })
     }
 
+    pub fn merge_brief(
+        &mut self,
+        scope: ContextScope,
+        goal: &str,
+        constraints: Option<&[String]>,
+        verification_commands: Option<&[String]>,
+    ) -> Result<RunBrief> {
+        if goal.trim().is_empty() {
+            return Err(invalid("brief goal cannot be empty"));
+        }
+        let scope_key = scope.storage_key();
+        let now = now_ms();
+        let constraints_json = constraints
+            .map(serde_json::to_string)
+            .transpose()?;
+        let verification_json = verification_commands
+            .map(serde_json::to_string)
+            .transpose()?;
+        let transaction = self.connection.transaction()?;
+        transaction.execute(
+            "INSERT INTO briefs(scope, goal, constraints_json, verification_json, updated_at)
+             VALUES (?1, ?2, COALESCE(?3, '[]'), COALESCE(?4, '[]'), ?5)
+             ON CONFLICT(scope) DO UPDATE SET
+                goal = excluded.goal,
+                constraints_json = COALESCE(?3, briefs.constraints_json),
+                verification_json = COALESCE(?4, briefs.verification_json),
+                updated_at = excluded.updated_at",
+            params![scope_key, goal, constraints_json, verification_json, now],
+        )?;
+        insert_event(
+            &transaction,
+            &scope_key,
+            ContextUpdateKind::Brief,
+            None,
+            None,
+            now,
+        )?;
+        let (goal, constraints_json, verification_json, updated_at) = transaction.query_row(
+            "SELECT goal, constraints_json, verification_json, updated_at
+             FROM briefs WHERE scope = ?1",
+            params![scope_key],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
+                ))
+            },
+        )?;
+        transaction.commit()?;
+        Ok(RunBrief {
+            goal,
+            constraints: serde_json::from_str(&constraints_json)?,
+            verification_commands: serde_json::from_str(&verification_json)?,
+            updated_at: time(updated_at),
+        })
+    }
+
     pub fn brief(&self, scope: ContextScope) -> Result<Option<RunBrief>> {
         self.connection
             .prepare_cached(
@@ -841,6 +900,25 @@ mod tests {
         assert_eq!(updates.len(), 2);
         assert_eq!(updates[0].kind, ContextUpdateKind::Brief);
         assert_eq!(updates[1].kind, ContextUpdateKind::Handoff);
+    }
+
+    #[test]
+    fn merge_brief_preserves_unspecified_fields() {
+        let (_dir, mut store) = store();
+        store
+            .set_brief(
+                scope(),
+                "first goal",
+                &["constraint".to_owned()],
+                &["verify".to_owned()],
+            )
+            .unwrap();
+        let merged = store
+            .merge_brief(scope(), "second goal", None, None)
+            .unwrap();
+        assert_eq!(merged.goal, "second goal");
+        assert_eq!(merged.constraints, vec!["constraint"]);
+        assert_eq!(merged.verification_commands, vec!["verify"]);
     }
 
     #[test]
