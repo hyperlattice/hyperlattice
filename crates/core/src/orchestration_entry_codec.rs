@@ -181,8 +181,27 @@ pub fn encode_context_entry_journal(
 
     let string_width = integer_width(interner.values.len().saturating_sub(1) as u64);
     let worker_width = integer_width(workers.len() as u64);
-    let version_width = integer_width(maximum_version_delta);
-    let time_width = integer_width(maximum_time_delta);
+    let constant_version_delta = if !version_deltas.is_empty()
+        && version_deltas
+            .iter()
+            .all(|delta| *delta == version_deltas[0])
+    {
+        Some(version_deltas[0])
+    } else {
+        None
+    };
+    let constant_time_delta =
+        if !time_deltas.is_empty() && time_deltas.iter().all(|delta| *delta == time_deltas[0]) {
+            Some(time_deltas[0])
+        } else {
+            None
+        };
+    let version_width = constant_version_delta
+        .map(|_| 0)
+        .unwrap_or_else(|| integer_width(maximum_version_delta));
+    let time_width = constant_time_delta
+        .map(|_| 0)
+        .unwrap_or_else(|| integer_width(maximum_time_delta));
     let mut out = Vec::with_capacity(64 + entries.len() * 8);
     out.extend_from_slice(MAGIC);
     out.push(VERSION);
@@ -204,7 +223,13 @@ pub fn encode_context_entry_journal(
     out.push(version_width);
     out.push(time_width);
     write_uvarint(&mut out, first_version);
+    if version_width == 0 {
+        write_uvarint(&mut out, constant_version_delta.unwrap_or(0));
+    }
     write_svarint(&mut out, first_time);
+    if time_width == 0 {
+        write_uvarint(&mut out, constant_time_delta.unwrap_or(0));
+    }
     for entry in entries {
         write_fixed_uint(
             &mut out,
@@ -226,11 +251,15 @@ pub fn encode_context_entry_journal(
             .unwrap_or(0);
         write_fixed_uint(&mut out, encoded_worker, worker_width);
     }
-    for delta in version_deltas {
-        write_fixed_uint(&mut out, delta, version_width);
+    if version_width != 0 {
+        for delta in version_deltas {
+            write_fixed_uint(&mut out, delta, version_width);
+        }
     }
-    for delta in time_deltas {
-        write_fixed_uint(&mut out, delta, time_width);
+    if time_width != 0 {
+        for delta in time_deltas {
+            write_fixed_uint(&mut out, delta, time_width);
+        }
     }
     Ok(out)
 }
@@ -365,6 +394,8 @@ struct JournalHeader<'a> {
     time_width: u8,
     first_version: u64,
     first_time: i64,
+    constant_version_delta: u64,
+    constant_time_delta: u64,
 }
 
 fn read_header<'a>(
@@ -386,19 +417,28 @@ fn read_header<'a>(
     let worker_width = reader.byte()?;
     let version_width = reader.byte()?;
     let time_width = reader.byte()?;
-    for width in [
-        key_width,
-        value_width,
-        worker_width,
-        version_width,
-        time_width,
-    ] {
+    for width in [key_width, value_width, worker_width] {
         if !matches!(width, 1 | 2 | 4 | 8) {
             return Err(EntryJournalCodecError::InvalidVarInt);
         }
     }
+    for width in [version_width, time_width] {
+        if !matches!(width, 0 | 1 | 2 | 4 | 8) {
+            return Err(EntryJournalCodecError::InvalidVarInt);
+        }
+    }
     let first_version = reader.uvarint()?;
+    let constant_version_delta = if version_width == 0 {
+        reader.uvarint()?
+    } else {
+        0
+    };
     let first_time = reader.svarint()?;
+    let constant_time_delta = if time_width == 0 {
+        reader.uvarint()?
+    } else {
+        0
+    };
     Ok((
         reader,
         JournalHeader {
@@ -412,6 +452,8 @@ fn read_header<'a>(
             time_width,
             first_version,
             first_time,
+            constant_version_delta,
+            constant_time_delta,
         },
     ))
 }
@@ -518,11 +560,20 @@ fn scan_columns_fixed<
         .workers
         .bytes
         .chunks_exact(usize::from(WORKER_WIDTH));
-    let mut version_chunks = columns
-        .versions
-        .bytes
-        .chunks_exact(usize::from(VERSION_WIDTH));
-    let mut time_chunks = columns.times.bytes.chunks_exact(usize::from(TIME_WIDTH));
+    let empty: &[u8] = &[];
+    let mut version_chunks = if VERSION_WIDTH == 0 {
+        empty.chunks_exact(1)
+    } else {
+        columns
+            .versions
+            .bytes
+            .chunks_exact(usize::from(VERSION_WIDTH))
+    };
+    let mut time_chunks = if TIME_WIDTH == 0 {
+        empty.chunks_exact(1)
+    } else {
+        columns.times.bytes.chunks_exact(usize::from(TIME_WIDTH))
+    };
     for _ in 0..header.entry_count {
         let key_index =
             chunk_index::<KEY_WIDTH>(key_chunks.next().ok_or(EntryJournalCodecError::Truncated)?)?;
@@ -539,17 +590,25 @@ fn scan_columns_fixed<
                     .ok_or(EntryJournalCodecError::Truncated)?,
             ),
         )?;
-        let version_delta = unzigzag(chunk_uint::<VERSION_WIDTH>(
-            version_chunks
-                .next()
-                .ok_or(EntryJournalCodecError::Truncated)?,
-        ));
+        let version_delta = if VERSION_WIDTH == 0 {
+            unzigzag(header.constant_version_delta)
+        } else {
+            unzigzag(chunk_uint::<VERSION_WIDTH>(
+                version_chunks
+                    .next()
+                    .ok_or(EntryJournalCodecError::Truncated)?,
+            ))
+        };
         previous_version = ((previous_version as i64).wrapping_add(version_delta)) as u64;
-        let time_delta = unzigzag(chunk_uint::<TIME_WIDTH>(
-            time_chunks
-                .next()
-                .ok_or(EntryJournalCodecError::Truncated)?,
-        ));
+        let time_delta = if TIME_WIDTH == 0 {
+            unzigzag(header.constant_time_delta)
+        } else {
+            unzigzag(chunk_uint::<TIME_WIDTH>(
+                time_chunks
+                    .next()
+                    .ok_or(EntryJournalCodecError::Truncated)?,
+            ))
+        };
         let nanos = previous_time
             .checked_add(time_delta)
             .ok_or(EntryJournalCodecError::InvalidVarInt)?;
@@ -595,6 +654,12 @@ pub fn scan_context_entry_journal<V: ContextEntryJournalVisitor>(
         (1, 1, 1, 1, 1) => scan_fixed!(1, 1, 1, 1, 1),
         (2, 2, 1, 2, 1) => scan_fixed!(2, 2, 1, 2, 1),
         (1, 1, 1, 2, 1) => scan_fixed!(1, 1, 1, 2, 1),
+        (2, 2, 1, 1, 0) => scan_fixed!(2, 2, 1, 1, 0),
+        (1, 1, 1, 1, 0) => scan_fixed!(1, 1, 1, 1, 0),
+        (2, 2, 1, 2, 0) => scan_fixed!(2, 2, 1, 2, 0),
+        (1, 1, 1, 2, 0) => scan_fixed!(1, 1, 1, 2, 0),
+        (2, 2, 1, 0, 0) => scan_fixed!(2, 2, 1, 0, 0),
+        (1, 1, 1, 0, 0) => scan_fixed!(1, 1, 1, 0, 0),
         _ => {}
     }
 
@@ -607,9 +672,17 @@ pub fn scan_context_entry_journal<V: ContextEntryJournalVisitor>(
             &header.workers,
             columns.workers.fixed_uint(header.worker_width)?,
         )?;
-        let version_delta = unzigzag(columns.versions.fixed_uint(header.version_width)?);
+        let version_delta = if header.version_width == 0 {
+            unzigzag(header.constant_version_delta)
+        } else {
+            unzigzag(columns.versions.fixed_uint(header.version_width)?)
+        };
         previous_version = ((previous_version as i64).wrapping_add(version_delta)) as u64;
-        let time_delta = unzigzag(columns.times.fixed_uint(header.time_width)?);
+        let time_delta = if header.time_width == 0 {
+            unzigzag(header.constant_time_delta)
+        } else {
+            unzigzag(columns.times.fixed_uint(header.time_width)?)
+        };
         let nanos = previous_time
             .checked_add(time_delta)
             .ok_or(EntryJournalCodecError::InvalidVarInt)?;
@@ -815,6 +888,21 @@ mod tests {
             decode_context_entry_journal(&encode_context_entry_journal(&entries).unwrap()).unwrap();
         assert!(Arc::ptr_eq(&decoded[0].key, &decoded[1].key));
         assert!(Arc::ptr_eq(&decoded[0].value, &decoded[1].value));
+    }
+
+    #[test]
+    fn constant_delta_columns_round_trip_in_fallback_scanner() {
+        let entries = (0..300)
+            .map(|index| ContextEntry {
+                key: Arc::from("key"),
+                value: Arc::from("value"),
+                author_worker: Some(WorkerId::from_u128(index as u128 + 1)),
+                version: index as u64 + 1,
+                updated_at: time(),
+            })
+            .collect::<Vec<_>>();
+        let encoded = encode_context_entry_journal(&entries).unwrap();
+        assert_eq!(decode_context_entry_journal(&encoded).unwrap(), entries);
     }
 
     #[test]
