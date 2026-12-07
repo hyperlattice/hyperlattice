@@ -953,6 +953,9 @@ fn migrate_context_schema(connection: &mut Connection) -> Result<()> {
         };
         for (scope, worker, worker_label) in workers {
             let canonical = worker.parse::<uuid::Uuid>().is_ok();
+            if canonical && !worker_label.is_empty() {
+                continue;
+            }
             let label = if worker_label.is_empty() {
                 worker.clone()
             } else {
@@ -1001,12 +1004,15 @@ fn migrate_context_schema(connection: &mut Connection) -> Result<()> {
             rows.collect::<std::result::Result<_, _>>()?
         };
         for (scope, worker, worker_label, worktree) in workers {
+            let canonical = worker.parse::<uuid::Uuid>().is_ok();
+            if canonical && !worker_label.is_empty() {
+                continue;
+            }
             if worktree.is_none() {
                 return Err(invalid(
                     "cannot migrate ownership row without a worktree path to the canonical schema",
                 ));
             }
-            let canonical = worker.parse::<uuid::Uuid>().is_ok();
             let label = if worker_label.is_empty() {
                 worker.clone()
             } else {
