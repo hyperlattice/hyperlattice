@@ -3275,8 +3275,13 @@ fn directional_pane(layout: &Layout, focused: &PaneId, area: Rect, target: &str)
 fn focus(state: &Arc<ServerState>, session_target: Option<String>, target: &str) -> Result<()> {
     let session_id = resolve_session(state, session_target.as_deref())?;
     let mut inner = state.inner.write().unwrap();
-    let session = inner
-        .sessions
+    let Inner {
+        sessions,
+        pane_target_index,
+        panes,
+        ..
+    } = &mut *inner;
+    let session = sessions
         .get_mut(&session_id)
         .ok_or_else(|| eyre!("session not found"))?;
     if let Some(direction) = target.strip_prefix("direction:") {
@@ -3341,21 +3346,66 @@ fn focus(state: &Arc<ServerState>, session_target: Option<String>, target: &str)
         session.revision += 1;
         return Ok(());
     }
-    for (window_index, window) in session.windows.iter().enumerate() {
-        if window.id.as_str() == target
-            || window.label.as_deref() == Some(target)
-            || matches_id(window.id.as_str(), target)
-        {
+    if target.len() == 6 {
+        let window_matches = indexed_window_matches(session, target).unwrap_or_default();
+        let mut pane_matches: Vec<PaneId> = Vec::new();
+        if let Some(ids) = pane_target_index.get(target) {
+            for id in ids {
+                if pane_matches.contains(id) {
+                    continue;
+                }
+                if let Some(pane) = panes.get(id)
+                    && pane.session_id() == session_id
+                    && matches_id(pane.id.as_str(), target)
+                {
+                    pane_matches.push(id.clone());
+                }
+            }
+        }
+        let mut best: Option<(usize, Option<PaneId>)> = window_matches
+            .iter()
+            .min()
+            .map(|position| (*position, None));
+        for pane_id in &pane_matches {
+            if let Some(position) = session
+                .windows
+                .iter()
+                .position(|window| window.layout.contains(pane_id))
+            {
+                let better = match &best {
+                    None => true,
+                    Some((best_position, _)) => position < *best_position,
+                };
+                if better {
+                    best = Some((position, Some(pane_id.clone())));
+                }
+            }
+        }
+        if let Some((window_index, pane)) = best {
             session.active_window = window_index;
+            if let Some(pane) = pane {
+                session.windows[window_index].focus_pane(&pane);
+            }
             session.revision += 1;
             return Ok(());
         }
-        let panes = window.layout.pane_ids();
-        if let Some(pane) = panes.iter().find(|pane| matches_id(pane.as_str(), target)) {
-            session.active_window = window_index;
-            session.windows[window_index].focus_pane(pane);
-            session.revision += 1;
-            return Ok(());
+    } else {
+        for (window_index, window) in session.windows.iter().enumerate() {
+            if window.id.as_str() == target
+                || window.label.as_deref() == Some(target)
+                || matches_id(window.id.as_str(), target)
+            {
+                session.active_window = window_index;
+                session.revision += 1;
+                return Ok(());
+            }
+            let panes = window.layout.pane_ids();
+            if let Some(pane) = panes.iter().find(|pane| matches_id(pane.as_str(), target)) {
+                session.active_window = window_index;
+                session.windows[window_index].focus_pane(pane);
+                session.revision += 1;
+                return Ok(());
+            }
         }
     }
     drop(inner);
