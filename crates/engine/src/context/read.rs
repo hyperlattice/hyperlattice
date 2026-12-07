@@ -1,0 +1,290 @@
+#![allow(unused_imports)]
+use super::migrate::migrate_context_schema;
+use super::*;
+use hl_core::{
+    ContextEntry, ContextScope, ContextUpdate, ContextUpdateKind, HandoffRecord, OwnershipRecord,
+    RunBrief, SharedContext, SharedText, VerificationStatus, WorkerId, WorkerLabel,
+};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use serde_json::json;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+impl ContextStore {
+
+    pub fn brief(&self, scope: ContextScope) -> Result<Option<RunBrief>> {
+        self.connection
+            .prepare_cached(
+                "SELECT goal, constraints_json, verification_json, updated_at
+                 FROM briefs WHERE scope = ?1",
+            )?
+            .query_row(params![scope.storage_key()], |row| {
+                let constraints_json: String = row.get(1)?;
+                let verification_json: String = row.get(2)?;
+                Ok((
+                    row.get::<_, String>(0)?,
+                    constraints_json,
+                    verification_json,
+                    row.get::<_, i64>(3)?,
+                ))
+            })
+            .optional()?
+            .map(|(goal, constraints_json, verification_json, updated_at)| {
+                let constraints: Vec<String> = serde_json::from_str(&constraints_json)?;
+                let verification_commands: Vec<String> = serde_json::from_str(&verification_json)?;
+                Ok(RunBrief {
+                    goal: shared_text(&goal),
+                    constraints: shared_texts(&constraints),
+                    verification_commands: shared_texts(&verification_commands),
+                    updated_at: Some(time(updated_at)),
+                })
+            })
+            .transpose()
+    }
+
+
+    pub fn entry(&self, scope: ContextScope, key: &str) -> Result<Option<ContextEntry>> {
+        validate_key(key)?;
+        self.connection
+            .prepare_cached(
+                "SELECT key, value, author_worker, version, updated_at
+                 FROM entries WHERE scope = ?1 AND key = ?2",
+            )?
+            .query_row(params![scope.storage_key(), key], entry_row)
+            .optional()
+            .map_err(Into::into)
+    }
+
+
+    pub fn entries(&self, scope: ContextScope) -> Result<Vec<ContextEntry>> {
+        self.fold_entries(scope, Vec::new(), |mut entries, entry| {
+            entries.push(entry);
+            entries
+        })
+    }
+
+
+    pub fn entry_summaries(&self, scope: ContextScope) -> Result<Vec<ContextEntrySummary>> {
+        self.fold_entry_summaries(scope, Vec::new(), |mut entries, entry| {
+            entries.push(entry);
+            entries
+        })
+    }
+
+
+    pub fn fold_entry_summaries<T>(
+        &self,
+        scope: ContextScope,
+        init: T,
+        mut fold: impl FnMut(T, ContextEntrySummary) -> T,
+    ) -> Result<T> {
+        let mut statement = self.connection.prepare_cached(
+            "SELECT key, author_worker, version, updated_at
+             FROM entries INDEXED BY entries_scope_summary
+             WHERE scope = ?1 ORDER BY key",
+        )?;
+        let mut rows = statement.query(params![scope.storage_key()])?;
+        let mut acc = init;
+        while let Some(row) = rows.next()? {
+            acc = fold(acc, entry_summary_row(row)?);
+        }
+        Ok(acc)
+    }
+
+
+    pub fn fold_entry_keys<T>(
+        &self,
+        scope: ContextScope,
+        init: T,
+        mut fold: impl FnMut(T, &str, u64) -> T,
+    ) -> Result<T> {
+        let mut statement = self
+            .connection
+            .prepare_cached("SELECT key, version FROM entries WHERE scope = ?1 ORDER BY key")?;
+        let mut rows = statement.query(params![scope.storage_key()])?;
+        let mut acc = init;
+        while let Some(row) = rows.next()? {
+            let key = row.get_ref(0)?.as_str()?;
+            let version = row.get_ref(1)?.as_i64()? as u64;
+            acc = fold(acc, key, version);
+        }
+        Ok(acc)
+    }
+
+
+    pub fn fold_entries<T>(
+        &self,
+        scope: ContextScope,
+        init: T,
+        mut fold: impl FnMut(T, ContextEntry) -> T,
+    ) -> Result<T> {
+        let mut statement = self.connection.prepare_cached(
+            "SELECT key, value, author_worker, version, updated_at
+             FROM entries WHERE scope = ?1 ORDER BY key",
+        )?;
+        let mut rows = statement.query(params![scope.storage_key()])?;
+        let mut acc = init;
+        while let Some(row) = rows.next()? {
+            acc = fold(acc, entry_row(row)?);
+        }
+        Ok(acc)
+    }
+
+
+    pub fn handoffs(&self, scope: ContextScope) -> Result<Vec<HandoffRecord>> {
+        let mut statement = self.connection.prepare_cached(
+            "SELECT worker, summary, changed_files_json, branch, verification_status,
+                    open_questions_json, updated_at
+             FROM handoffs WHERE scope = ?1 ORDER BY worker",
+        )?;
+        let rows = statement.query_map(params![scope.storage_key()], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, i64>(6)?,
+            ))
+        })?;
+        rows.map(|row| {
+            let (worker, summary, files, branch, status, questions, updated_at) = row?;
+            let open_questions: Vec<String> = serde_json::from_str(&questions)?;
+            Ok(HandoffRecord {
+                worker: parse_worker_id(worker)?,
+                summary: shared_text(&summary),
+                changed_files: serde_json::from_str(&files)?,
+                branch: branch.map(|branch| shared_text(&branch)),
+                verification_status: parse_status(&status)?,
+                open_questions: shared_texts(&open_questions),
+                updated_at: time(updated_at),
+            })
+        })
+        .collect()
+    }
+
+
+    pub fn ownership(&self, scope: ContextScope) -> Result<Vec<OwnershipRecord>> {
+        let mut statement = self.connection.prepare_cached(
+            "SELECT worker, worker_label, worktree_path, branch, owned_globs_json
+             FROM ownership WHERE scope = ?1 ORDER BY worker",
+        )?;
+        let rows = statement.query_map(params![scope.storage_key()], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, String>(4)?,
+            ))
+        })?;
+        rows.map(|row| {
+            let (worker, label, worktree, branch, globs) = row?;
+            let globs: Vec<String> = serde_json::from_str(&globs)?;
+            Ok(OwnershipRecord {
+                worker: parse_worker_id(worker)?,
+                label: WorkerLabel::new(label),
+                worktree: PathBuf::from(worktree),
+                branch: branch.map(|branch| shared_text(&branch)),
+                globs: shared_texts(&globs),
+            })
+        })
+        .collect()
+    }
+
+
+    pub fn shared_context(&self, scope: ContextScope) -> Result<SharedContext> {
+        let (run, project) = match scope {
+            ContextScope::Run(run) => (Some(run), None),
+            ContextScope::Project(project) => (None, Some(project)),
+        };
+        Ok(SharedContext {
+            run,
+            project,
+            brief: self.brief(scope)?,
+            entries: self.entries(scope)?,
+            handoffs: self.handoffs(scope)?,
+            ownership: self.ownership(scope)?,
+        })
+    }
+
+
+    pub fn updates_since(
+        &self,
+        scope: ContextScope,
+        after_sequence: u64,
+        limit: usize,
+    ) -> Result<Vec<ContextUpdate>> {
+        let mut statement = self.connection.prepare_cached(
+            "SELECT id, kind, key, worker, updated_at
+             FROM context_events
+             WHERE scope = ?1 AND id > ?2
+             ORDER BY id
+             LIMIT ?3",
+        )?;
+        let rows = statement.query_map(
+            params![scope.storage_key(), after_sequence as i64, limit as i64],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, i64>(4)?,
+                ))
+            },
+        )?;
+        rows.map(|row| {
+            let (sequence, kind, key, worker, updated_at) = row?;
+            Ok(ContextUpdate {
+                sequence: sequence as u64,
+                scope,
+                kind: parse_update_kind(&kind)?,
+                subject: key.map(|key| shared_text(&key)),
+                worker: parse_optional_worker_id(worker)?,
+                updated_at: time(updated_at),
+            })
+        })
+        .collect()
+    }
+
+
+    pub fn latest_sequence(&self, scope: ContextScope) -> Result<u64> {
+        let sequence: Option<i64> = self.connection.query_row(
+            "SELECT MAX(id) FROM context_events WHERE scope = ?1",
+            params![scope.storage_key()],
+            |row| row.get(0),
+        )?;
+        Ok(sequence.unwrap_or(0) as u64)
+    }
+
+
+    pub(super) fn handoff_previews(
+        &self,
+        scope: ContextScope,
+        limit: usize,
+    ) -> Result<Vec<(String, VerificationStatus, String)>> {
+        let mut statement = self.connection.prepare_cached(
+            "SELECT worker_label, verification_status, summary_preview
+             FROM handoffs
+             WHERE scope = ?1
+             ORDER BY updated_at DESC, worker
+             LIMIT ?2",
+        )?;
+        let rows = statement.query_map(params![scope.storage_key(), limit as i64], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        rows.map(|row| {
+            let (worker, status, summary) = row?;
+            Ok((worker, parse_status(&status)?, inline_text(&summary)))
+        })
+        .collect()
+    }
+
+}
