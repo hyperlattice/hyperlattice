@@ -1,3 +1,4 @@
+use super::acp::{AcpPromptOutcome, AcpSessionEvent};
 use super::backend::{CloudFleetSyncOutcome, CloudWorkerSpawn, DevinCloudBackend};
 use super::cli::CommandSpec;
 use super::client::CloudError;
@@ -124,6 +125,36 @@ impl CloudFleetDriver {
         tags: &[String],
     ) -> Result<Vec<String>, CloudError> {
         self.backend.replace_session_tags(session_id, tags).await
+    }
+
+    /// Runs prompts over the backend's multiplexed streaming transport and
+    /// returns their first-turn outcomes. Streamed events remain tagged by
+    /// worker session id so orchestration code can project them without a
+    /// per-worker polling loop.
+    pub async fn stream_prompt_batch<F>(
+        &self,
+        prompts: Vec<String>,
+        on_event: F,
+    ) -> Result<Vec<AcpPromptOutcome>, CloudError>
+    where
+        F: FnMut(AcpSessionEvent) + Send + 'static,
+    {
+        self.backend.stream_prompt_batch(prompts, on_event).await
+    }
+
+    /// Reattaches existing workers through the streaming transport without
+    /// replaying transcript history.
+    pub async fn stream_resumed_sessions<F>(
+        &self,
+        session_ids: Vec<String>,
+        on_event: F,
+    ) -> Result<Vec<AcpPromptOutcome>, CloudError>
+    where
+        F: FnMut(AcpSessionEvent) + Send + 'static,
+    {
+        self.backend
+            .stream_resumed_sessions(session_ids, on_event)
+            .await
     }
 
     /// Performs one incremental fleet synchronization tick.

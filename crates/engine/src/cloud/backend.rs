@@ -1,3 +1,4 @@
+use super::acp::{AcpPromptOutcome, AcpSessionEvent, DevinAcpClient};
 use super::cli::{
     CliSpawnResult, CloudCliPrompt, CloudCliSpawnOptions, CommandSpec, DevinCloudCli,
 };
@@ -15,6 +16,7 @@ use std::ffi::OsStr;
 pub struct DevinCloudBackend {
     api: Option<DevinCloudApi>,
     cli: DevinCloudCli,
+    acp: Option<DevinAcpClient>,
 }
 
 impl Default for DevinCloudBackend {
@@ -25,11 +27,21 @@ impl Default for DevinCloudBackend {
 
 impl DevinCloudBackend {
     pub fn new(api: Option<DevinCloudApi>, cli: DevinCloudCli) -> Self {
-        Self { api, cli }
+        Self {
+            api,
+            cli,
+            acp: None,
+        }
     }
 
     pub fn from_env() -> Self {
         Self::new(DevinCloudApi::from_env().ok(), DevinCloudCli::default())
+            .with_acp(DevinAcpClient::from_env().ok())
+    }
+
+    pub fn with_acp(mut self, acp: Option<DevinAcpClient>) -> Self {
+        self.acp = acp;
+        self
     }
 
     pub fn api(&self) -> Option<&DevinCloudApi> {
@@ -38,6 +50,10 @@ impl DevinCloudBackend {
 
     pub fn cli(&self) -> &DevinCloudCli {
         &self.cli
+    }
+
+    pub fn acp(&self) -> Option<&DevinAcpClient> {
+        self.acp.as_ref()
     }
 
     /// Spawns through the API when configured, otherwise through the CLI. The
@@ -80,6 +96,45 @@ impl DevinCloudBackend {
         options: &CloudCliSpawnOptions,
     ) -> Result<CliSpawnResult, CloudError> {
         self.cli.spawn(options).await
+    }
+
+    /// Runs a batch of prompts over the multiplexed ACP streaming transport.
+    /// Unlike `spawn_prompt`, this waits for each first turn to reach idle and
+    /// returns streamed turn outcomes rather than REST session metadata.
+    pub async fn stream_prompt_batch<F>(
+        &self,
+        prompts: Vec<String>,
+        on_event: F,
+    ) -> Result<Vec<AcpPromptOutcome>, CloudError>
+    where
+        F: FnMut(AcpSessionEvent) + Send + 'static,
+    {
+        self.acp
+            .as_ref()
+            .ok_or(CloudError::InvalidConfiguration(
+                "Devin ACP streaming is not configured",
+            ))?
+            .stream_prompt_batch(prompts, on_event)
+            .await
+    }
+
+    /// Reattaches existing workers through `session/resume` without replaying
+    /// their transcripts.
+    pub async fn stream_resumed_sessions<F>(
+        &self,
+        session_ids: Vec<String>,
+        on_event: F,
+    ) -> Result<Vec<AcpPromptOutcome>, CloudError>
+    where
+        F: FnMut(AcpSessionEvent) + Send + 'static,
+    {
+        self.acp
+            .as_ref()
+            .ok_or(CloudError::InvalidConfiguration(
+                "Devin ACP streaming is not configured",
+            ))?
+            .stream_resumed_sessions(session_ids, on_event)
+            .await
     }
 
     pub async fn send_message(
