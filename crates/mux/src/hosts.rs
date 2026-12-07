@@ -45,7 +45,9 @@ fn validate_endpoint(endpoint: &str) -> Result<()> {
     let address = endpoint.strip_prefix("tcp://").unwrap_or(endpoint);
     let valid_tcp = address.rsplit_once(':').is_some_and(|(host, port)| {
         !host.is_empty() && !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit())
-    }) && !address.bytes().any(|byte| byte.is_ascii_control());
+    }) && !address
+        .bytes()
+        .any(|byte| byte.is_ascii_control() || byte.is_ascii_whitespace());
     if !valid_tcp {
         bail!("host endpoint must be ssh://[user@]host[:port][/addr:port] or tcp://host:port");
     }
@@ -252,5 +254,6 @@ mod tests {
             )
             .is_err()
         );
+        assert!(add_host(temp.path(), "bad", "tcp://127.0.0.1 :7411", None, false).is_err());
     }
 }
