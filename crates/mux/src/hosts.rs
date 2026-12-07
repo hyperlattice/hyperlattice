@@ -1,5 +1,6 @@
 use crate::client::parse_ssh_endpoint;
 use eyre::{Context as _, Result, bail};
+use fs4::fs_std::FileExt as _;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::Write as _;
@@ -51,6 +52,21 @@ fn validate_endpoint(endpoint: &str) -> Result<()> {
     Ok(())
 }
 
+fn lock_hosts(config: &Path) -> Result<std::fs::File> {
+    let directory = hosts_dir(config);
+    std::fs::create_dir_all(&directory)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let file = options.open(directory.join(".lock"))?;
+    file.lock_exclusive()?;
+    Ok(file)
+}
+
 fn host_path(config: &Path, name: &str) -> PathBuf {
     hosts_dir(config).join(format!("{name}.toml"))
 }
@@ -87,7 +103,7 @@ fn write_host(config: &Path, name: &str, host: &RemoteHost) -> Result<()> {
     let directory = hosts_dir(config);
     std::fs::create_dir_all(&directory)?;
     let path = host_path(config, name);
-    let tmp = directory.join(format!(".{name}.toml.tmp"));
+    let tmp = directory.join(format!(".{name}.{}.tmp", uuid::Uuid::new_v4()));
     let bytes = toml::to_string(host)?.into_bytes();
     {
         let mut options = std::fs::OpenOptions::new();
@@ -119,6 +135,7 @@ pub fn add_host(
 ) -> Result<()> {
     validate_name(name)?;
     validate_endpoint(endpoint)?;
+    let _lock = lock_hosts(config)?;
     if host_path(config, name).exists() && !replace {
         bail!("host {name} already exists; use --replace to update it");
     }
@@ -134,6 +151,7 @@ pub fn add_host(
 
 pub fn remove_host(config: &Path, name: &str) -> Result<()> {
     validate_name(name)?;
+    let _lock = lock_hosts(config)?;
     let path = host_path(config, name);
     if !path.exists() {
         bail!("unknown host {name}");
@@ -189,6 +207,30 @@ mod tests {
         assert!(info[0].token_configured);
         remove_host(temp.path(), "builder").unwrap();
         assert!(load_hosts(temp.path()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn concurrent_replacements_do_not_fail_or_corrupt_entries() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut threads = Vec::new();
+        for index in 0..16 {
+            let config = temp.path().to_path_buf();
+            threads.push(std::thread::spawn(move || {
+                add_host(
+                    &config,
+                    "builder",
+                    "tcp://127.0.0.1:7411",
+                    Some(format!("token-{index}")),
+                    true,
+                )
+                .unwrap();
+            }));
+        }
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        let host = resolve_host(temp.path(), "builder").unwrap();
+        assert!(host.token.unwrap().starts_with("token-"));
     }
 
     #[test]
