@@ -702,7 +702,7 @@ impl ContextStore {
             return Ok(Vec::new());
         }
         for prefix in unique.iter().filter(|prefix| !prefix.is_empty()) {
-            validate_key(prefix)?;
+            validate_key_prefix(prefix)?;
         }
         if unique.iter().any(|prefix| prefix.is_empty()) {
             return self.updates_since_kind(scope, ContextUpdateKind::Entry, after_sequence, limit);
@@ -748,7 +748,7 @@ impl ContextStore {
             return Ok(Vec::new());
         }
         for prefix in unique.iter().filter(|prefix| !prefix.is_empty()) {
-            validate_key(prefix)?;
+            validate_key_prefix(prefix)?;
         }
         if unique.iter().any(|prefix| prefix.is_empty()) {
             return self.coalesced_updates_since_kind(

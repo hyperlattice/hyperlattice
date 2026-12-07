@@ -1295,6 +1295,25 @@ mod tests {
     }
 
     #[test]
+    fn multi_prefix_filtered_updates_allow_whitespace_only_prefixes() {
+        let (_dir, mut store) = store();
+        store.set_entry(scope(), " plan", "value", None).unwrap();
+        store.set_entry(scope(), "alpha", "skip", None).unwrap();
+        let prefixes = vec![" ".to_owned(), "zz".to_owned()];
+
+        let updates = store
+            .entry_updates_since_prefixes(scope(), &prefixes, 0, 10)
+            .unwrap();
+        assert_eq!(
+            updates
+                .iter()
+                .map(|update| update.sequence)
+                .collect::<Vec<_>>(),
+            vec![1]
+        );
+    }
+
+    #[test]
     fn multi_key_filtered_updates_merge_requested_keys() {
         let (_dir, mut store) = store();
         for (key, value) in [
