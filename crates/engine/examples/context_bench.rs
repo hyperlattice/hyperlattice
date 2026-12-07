@@ -26,8 +26,11 @@ fn main() {
     let entries = env_usize("CONTEXT_BENCH_ENTRIES", 50_000);
     let value_len = env_usize("CONTEXT_BENCH_VALUE_LEN", 4096);
     let lookups = env_usize("CONTEXT_BENCH_LOOKUPS", 20);
+    let handoffs = env_usize("CONTEXT_BENCH_HANDOFFS", 4096);
+    let handoff_len = env_usize("CONTEXT_BENCH_HANDOFF_LEN", 147_456);
     let result = match mode.as_str() {
         "seed" => seed(&root, entries, value_len),
+        "seed-handoffs" => seed_handoffs(&root, handoffs, handoff_len),
         "sqlite-write" => sqlite_write(&root, entries, value_len),
         "sqlite-write-batch" => sqlite_write_batch(&root, entries, value_len),
         "sqlite-lookup" => sqlite_lookup(&root, entries, lookups),
@@ -36,11 +39,13 @@ fn main() {
         "naive-scan" => naive_scan(&root),
         "sqlite-preamble" => sqlite_preamble(&root),
         "naive-preamble" => naive_preamble(&root),
+        "sqlite-handoff-preamble" => sqlite_handoff_preamble(&root),
+        "full-handoff-preamble" => full_handoff_preamble(&root),
         "sqlite-list" => sqlite_list(&root),
         "naive-list" => naive_list(&root),
         _ => {
             eprintln!(
-                "usage: context_bench seed|sqlite-write|sqlite-write-batch|sqlite-lookup|naive-lookup|sqlite-preamble|naive-preamble|sqlite-scan|naive-scan|sqlite-list|naive-list [dir]"
+                "usage: context_bench seed|seed-handoffs|sqlite-write|sqlite-write-batch|sqlite-lookup|naive-lookup|sqlite-preamble|naive-preamble|sqlite-handoff-preamble|full-handoff-preamble|sqlite-scan|naive-scan|sqlite-list|naive-list [dir]"
             );
             std::process::exit(2);
         }
@@ -137,6 +142,49 @@ fn seed(root: &Path, entries: usize, value_len: usize) -> Result<String, String>
     writer.flush().map_err(|error| error.to_string())?;
     Ok(format!(
         "seeded entries={entries} value_len={value_len} elapsed_ms={:.3}",
+        started.elapsed().as_secs_f64() * 1000.0
+    ))
+}
+
+fn seed_handoffs(root: &Path, handoffs: usize, summary_len: usize) -> Result<String, String> {
+    let started = Instant::now();
+    fs::create_dir_all(root.join("sqlite")).map_err(|error| error.to_string())?;
+    let store = ContextStore::open(&root.join("sqlite")).map_err(|error| error.to_string())?;
+    drop(store);
+    let connection =
+        rusqlite::Connection::open(sqlite_db(root)).map_err(|error| error.to_string())?;
+    let transaction = connection
+        .unchecked_transaction()
+        .map_err(|error| error.to_string())?;
+    {
+        let mut insert = transaction
+            .prepare(
+                "INSERT INTO handoffs(
+                    scope, worker, summary, summary_preview, changed_files_json, branch,
+                    verification_status, open_questions_json, updated_at
+                 ) VALUES (?1, ?2, ?3, substr(?3, 1, 160), '[]', NULL, 'ok', '[]', ?4)
+                 ON CONFLICT(scope, worker) DO UPDATE SET
+                    summary = excluded.summary,
+                    summary_preview = excluded.summary_preview,
+                    updated_at = excluded.updated_at",
+            )
+            .map_err(|error| error.to_string())?;
+        let scope = scope().storage_key();
+        let summary = format!("worker handoff start {}", "x".repeat(summary_len));
+        for index in 0..handoffs {
+            insert
+                .execute(params![
+                    scope,
+                    format!("worker-{index:08}"),
+                    summary,
+                    index as i64
+                ])
+                .map_err(|error| error.to_string())?;
+        }
+    }
+    transaction.commit().map_err(|error| error.to_string())?;
+    Ok(format!(
+        "seeded handoffs={handoffs} summary_len={summary_len} elapsed_ms={:.3}",
         started.elapsed().as_secs_f64() * 1000.0
     ))
 }
@@ -294,6 +342,44 @@ fn naive_preamble(root: &Path) -> Result<String, String> {
         preamble.len(),
         elapsed.as_secs_f64() * 1000.0,
         elapsed.as_secs_f64() * 1_000_000.0
+    ))
+}
+
+fn sqlite_handoff_preamble(root: &Path) -> Result<String, String> {
+    let store = ContextStore::open(&root.join("sqlite")).map_err(|error| error.to_string())?;
+    let started = Instant::now();
+    let mut bytes = 0usize;
+    for _ in 0..100 {
+        bytes += store
+            .render_preamble(scope(), 4096)
+            .map_err(|error| error.to_string())?
+            .len();
+    }
+    let elapsed = started.elapsed();
+    Ok(format!(
+        "sqlite_handoff_preamble renders=100 bytes={bytes} total_ms={:.3} per_render_us={:.3}",
+        elapsed.as_secs_f64() * 1000.0,
+        elapsed.as_secs_f64() * 10_000.0
+    ))
+}
+
+fn full_handoff_preamble(root: &Path) -> Result<String, String> {
+    let store = ContextStore::open(&root.join("sqlite")).map_err(|error| error.to_string())?;
+    let started = Instant::now();
+    let mut bytes = 0usize;
+    for _ in 0..10 {
+        let handoffs = store.handoffs(scope()).map_err(|error| error.to_string())?;
+        bytes += handoffs
+            .iter()
+            .take(3)
+            .map(|handoff| handoff.summary.len().min(160))
+            .sum::<usize>();
+    }
+    let elapsed = started.elapsed();
+    Ok(format!(
+        "full_handoff_preamble renders=10 bytes={bytes} total_ms={:.3} per_render_us={:.3}",
+        elapsed.as_secs_f64() * 1000.0,
+        elapsed.as_secs_f64() * 100_000.0
     ))
 }
 

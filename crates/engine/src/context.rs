@@ -117,6 +117,7 @@ impl ContextStore {
                 scope TEXT NOT NULL,
                 worker TEXT NOT NULL,
                 summary TEXT NOT NULL,
+                summary_preview TEXT NOT NULL DEFAULT '',
                 changed_files_json TEXT NOT NULL,
                 branch TEXT,
                 verification_status TEXT NOT NULL,
@@ -144,9 +145,12 @@ impl ContextStore {
             CREATE INDEX IF NOT EXISTS entries_key_versions
                 ON entries(scope, key, version);
             CREATE INDEX IF NOT EXISTS context_events_scope_id
-                ON context_events(scope, id);
-            CREATE INDEX IF NOT EXISTS handoffs_scope_updated
-                ON handoffs(scope, updated_at DESC, worker);",
+                ON context_events(scope, id);",
+        )?;
+        ensure_handoff_summary_preview(&connection)?;
+        connection.execute_batch(
+            "CREATE INDEX IF NOT EXISTS handoffs_scope_preamble
+                ON handoffs(scope, updated_at DESC, worker, verification_status, summary_preview);",
         )?;
         Ok(Self { connection })
     }
@@ -426,15 +430,17 @@ impl ContextStore {
         let changed_files_json = serde_json::to_string(&handoff.changed_files)?;
         let open_questions_json = serde_json::to_string(&handoff.open_questions)?;
         let status = status_name(handoff.verification_status);
+        let summary_preview = handoff_preview(&handoff.summary);
         let worker = handoff.worker.to_string();
         let transaction = self.connection.transaction()?;
         transaction.execute(
             "INSERT INTO handoffs(
-                scope, worker, summary, changed_files_json, branch,
+                scope, worker, summary, summary_preview, changed_files_json, branch,
                 verification_status, open_questions_json, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
              ON CONFLICT(scope, worker) DO UPDATE SET
                 summary = excluded.summary,
+                summary_preview = excluded.summary_preview,
                 changed_files_json = excluded.changed_files_json,
                 branch = excluded.branch,
                 verification_status = excluded.verification_status,
@@ -444,6 +450,7 @@ impl ContextStore {
                 scope_key,
                 worker,
                 handoff.summary,
+                summary_preview,
                 changed_files_json,
                 handoff.branch,
                 status,
@@ -630,7 +637,7 @@ impl ContextStore {
         limit: usize,
     ) -> Result<Vec<(String, VerificationStatus, String)>> {
         let mut statement = self.connection.prepare_cached(
-            "SELECT worker, verification_status, substr(summary, 1, 160)
+            "SELECT worker, verification_status, summary_preview
              FROM handoffs
              WHERE scope = ?1
              ORDER BY updated_at DESC, worker
@@ -716,6 +723,27 @@ impl ContextStore {
         }
         Ok(output)
     }
+}
+
+fn ensure_handoff_summary_preview(connection: &Connection) -> Result<()> {
+    let mut statement = connection.prepare("PRAGMA table_info(handoffs)")?;
+    let mut rows = statement.query([])?;
+    let mut exists = false;
+    while let Some(row) = rows.next()? {
+        if row.get::<_, String>(1)? == "summary_preview" {
+            exists = true;
+            break;
+        }
+    }
+    drop(rows);
+    drop(statement);
+    if !exists {
+        connection.execute_batch(
+            "ALTER TABLE handoffs ADD COLUMN summary_preview TEXT NOT NULL DEFAULT '';
+             UPDATE handoffs SET summary_preview = substr(summary, 1, 160);",
+        )?;
+    }
+    Ok(())
 }
 
 fn ensure_private_file(path: &Path) -> Result<()> {
@@ -808,6 +836,10 @@ fn time(ms: i64) -> chrono::DateTime<chrono::Utc> {
 
 fn inline_text(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn handoff_preview(summary: &str) -> String {
+    inline_text(&summary.chars().take(160).collect::<String>())
 }
 
 fn push_bounded(output: &mut String, text: &str, max_bytes: usize) {
@@ -1007,6 +1039,49 @@ mod tests {
         );
         assert!(!preamble.contains("questions-not-injected"), "{preamble}");
         assert!(!preamble.lines().any(|line| line.len() > 220), "{preamble}");
+    }
+
+    #[test]
+    fn existing_handoffs_are_migrated_for_preamble_previews() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = dir.path().join("context.sqlite3");
+        {
+            let connection = Connection::open(&database).unwrap();
+            connection
+                .execute_batch(
+                    "CREATE TABLE handoffs (
+                        scope TEXT NOT NULL,
+                        worker TEXT NOT NULL,
+                        summary TEXT NOT NULL,
+                        changed_files_json TEXT NOT NULL,
+                        branch TEXT,
+                        verification_status TEXT NOT NULL,
+                        open_questions_json TEXT NOT NULL,
+                        updated_at INTEGER NOT NULL,
+                        PRIMARY KEY (scope, worker)
+                    ) STRICT, WITHOUT ROWID;",
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO handoffs(
+                        scope, worker, summary, changed_files_json, branch,
+                        verification_status, open_questions_json, updated_at
+                     ) VALUES (?1, 'legacy', 'legacy summary', '[]', NULL, 'ok', '[]', 1)",
+                    params![scope().storage_key()],
+                )
+                .unwrap();
+        }
+        let store = ContextStore::open(dir.path()).unwrap();
+        let preamble = store.render_preamble(scope(), 4096).unwrap();
+        assert!(
+            preamble.contains("legacy [ok]: legacy summary"),
+            "{preamble}"
+        );
+        assert_eq!(
+            store.handoffs(scope()).unwrap()[0].summary,
+            "legacy summary"
+        );
     }
 
     #[test]
