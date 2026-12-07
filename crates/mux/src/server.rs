@@ -1052,10 +1052,6 @@ impl PaneHandle {
         }
     }
 
-    fn activity_info(&self, window: Option<WindowId>) -> PaneActivityInfo {
-        self.activity_info_with_session(self.session_id(), window)
-    }
-
     fn activity_info_with_session(
         &self,
         session: SessionId,
@@ -2935,10 +2931,12 @@ fn list_windows(
         .collect())
 }
 
+type PanePlacement = (Arc<PaneHandle>, SessionId, Option<WindowId>);
+
 fn list_pane_handles(
     state: &Arc<ServerState>,
     session_target: Option<String>,
-) -> Result<Vec<(Arc<PaneHandle>, SessionId, Option<WindowId>)>> {
+) -> Result<Vec<PanePlacement>> {
     let needs_session = session_target.is_some() || state.inner.read().unwrap().sessions.len() == 1;
     let session_id = if needs_session {
         Some(resolve_session(state, session_target.as_deref())?)
