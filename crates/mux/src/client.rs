@@ -48,12 +48,19 @@ impl MuxClient {
         match connect_ssh_once(endpoint).await {
             Ok(client) => Ok(client),
             Err(error) => {
-                if discover_ssh_token(endpoint).await.is_ok() || !start_ssh_server(endpoint).await {
+                if !matches!(
+                    discover_ssh_token(endpoint).await,
+                    Err(SshDiscoveryError::Unavailable)
+                ) || !start_ssh_server(endpoint).await
+                {
                     return Err(error);
                 }
                 let mut token = None;
                 for _ in 0..50 {
-                    if let Ok(found) = discover_ssh_token(endpoint).await {
+                    if let Ok(found) = discover_ssh_token(endpoint)
+                        .await
+                        .map_err(eyre::Error::from)
+                    {
                         token = Some(found);
                         break;
                     }
@@ -252,7 +259,11 @@ fn parse_ssh_endpoint(endpoint: &str) -> Result<(String, Option<String>, String)
 }
 
 async fn connect_ssh_once(endpoint: &str) -> Result<MuxClient> {
-    let discovery = discover_ssh_token(endpoint);
+    let discovery = async move {
+        discover_ssh_token(endpoint)
+            .await
+            .map_err(eyre::Error::from)
+    };
     let transport = open_transport(endpoint);
     let (token, transport) = tokio::try_join!(discovery, transport)?;
     MuxClient::connect_transport(transport, &token).await
@@ -269,7 +280,15 @@ async fn start_ssh_server(endpoint: &str) -> bool {
         .strip_prefix('[')
         .and_then(|host| host.strip_suffix(']'))
         .unwrap_or(host);
-    if host.parse::<std::net::IpAddr>().is_err()
+    let host = if host.eq_ignore_ascii_case("localhost") {
+        "127.0.0.1"
+    } else {
+        host
+    };
+    let Ok(address) = host.parse::<std::net::IpAddr>() else {
+        return false;
+    };
+    if !address.is_loopback()
         || listen_port.parse::<u16>().is_err()
         || !listen_port.bytes().all(|byte| byte.is_ascii_digit())
     {
@@ -295,8 +314,38 @@ async fn start_ssh_server(endpoint: &str) -> bool {
     )
 }
 
-async fn discover_ssh_token(endpoint: &str) -> Result<String> {
-    let (target, port, _) = parse_ssh_endpoint(endpoint)?;
+#[derive(Debug)]
+enum SshDiscoveryError {
+    Unavailable,
+    Invalid,
+}
+
+impl std::fmt::Display for SshDiscoveryError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unavailable => formatter.write_str(
+                "remote hyperlattice mux server is not running or hyperlattice is unavailable",
+            ),
+            Self::Invalid => {
+                formatter.write_str("remote mux connection info did not include a token")
+            }
+        }
+    }
+}
+
+impl std::error::Error for SshDiscoveryError {}
+
+fn connection_info_token(output: &[u8]) -> Option<String> {
+    let start = output.iter().position(|byte| *byte == b'{')?;
+    let end = output.iter().rposition(|byte| *byte == b'}')?;
+    let info: serde_json::Value = serde_json::from_slice(output.get(start..=end)?).ok()?;
+    info.get("token")
+        .and_then(|value| value.as_str())
+        .map(str::to_owned)
+}
+
+async fn discover_ssh_token(endpoint: &str) -> std::result::Result<String, SshDiscoveryError> {
+    let (target, port, _) = parse_ssh_endpoint(endpoint).map_err(|_| SshDiscoveryError::Invalid)?;
     let mut command = tokio::process::Command::new("ssh");
     command.arg("-T").arg("-o").arg("BatchMode=yes");
     command.args(ssh_control_args());
@@ -312,15 +361,12 @@ async fn discover_ssh_token(endpoint: &str) -> Result<String> {
         .stderr(std::process::Stdio::null());
     let output = tokio::time::timeout(std::time::Duration::from_secs(10), command.output())
         .await
-        .map_err(|_| eyre!("ssh mux connection-info lookup timed out"))??;
+        .map_err(|_| SshDiscoveryError::Unavailable)?
+        .map_err(|_| SshDiscoveryError::Unavailable)?;
     if !output.status.success() {
-        bail!("remote hyperlattice mux server is not running or hyperlattice is unavailable");
+        return Err(SshDiscoveryError::Unavailable);
     }
-    let info: serde_json::Value = serde_json::from_slice(&output.stdout)?;
-    info.get("token")
-        .and_then(|value| value.as_str())
-        .map(str::to_owned)
-        .ok_or_else(|| eyre!("remote mux connection info did not include a token"))
+    connection_info_token(&output.stdout).ok_or(SshDiscoveryError::Invalid)
 }
 
 fn ssh_control_args() -> Vec<String> {
@@ -421,7 +467,7 @@ pub async fn ensure_server(root: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_ssh_endpoint;
+    use super::{connection_info_token, parse_ssh_endpoint};
 
     #[test]
     fn parses_ssh_mux_endpoints() {
@@ -453,5 +499,10 @@ mod tests {
             parse_ssh_endpoint("ssh://[2001:db8::10]").unwrap(),
             ("2001:db8::10".into(), None, "127.0.0.1:7411".into())
         );
+    }
+    #[test]
+    fn connection_info_tolerates_login_banner_noise() {
+        let output = b"welcome banner\n{\n  \"token\": \"secret\"\n}\ntrailing noise\n";
+        assert_eq!(connection_info_token(output).as_deref(), Some("secret"));
     }
 }
