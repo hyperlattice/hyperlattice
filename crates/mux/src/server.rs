@@ -609,6 +609,7 @@ struct PaneCore {
 struct PaneHandle {
     id: PaneId,
     session: RwLock<SessionId>,
+    last_window: RwLock<Option<WindowId>>,
     label: RwLock<Option<String>>,
     cwd: Option<String>,
     pid: Option<u32>,
@@ -1551,6 +1552,7 @@ fn spawn_process(
     let handle = Arc::new(PaneHandle {
         id: id.clone(),
         session: RwLock::new(session.clone()),
+        last_window: RwLock::new(None),
         label: RwLock::new(spawn.label.clone()),
         cwd: spawn.cwd.clone(),
         pid,
@@ -1642,7 +1644,8 @@ fn spawn_process(
                 let event_state = Arc::clone(&state_for_read);
                 let event_pane = pane_for_read.clone();
                 let event_session = handle_for_read.session_id();
-                let event_window = window_for_pane(&state_for_read, &event_session, &event_pane);
+                let event_window = window_for_pane(&state_for_read, &event_session, &event_pane)
+                    .or_else(|| handle_for_read.last_window.read().unwrap().clone());
                 runtime.spawn(async move {
                     tokio::time::sleep(std::time::Duration::from_millis(25)).await;
                     let bytes = {
@@ -2797,6 +2800,9 @@ fn close_pane_by_id(state: &Arc<ServerState>, pane_id: &PaneId, explicit: bool) 
                     }
                     break;
                 }
+            }
+            if let Some(window_id) = &window_id {
+                *handle.last_window.write().unwrap() = Some(window_id.clone());
             }
             if let Some(index) = remove_window {
                 let window = session.windows.remove(index);
