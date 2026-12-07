@@ -6,9 +6,16 @@ use hashbrown::HashMap;
 use std::fmt;
 use std::sync::Arc;
 
+use crate::codec::{
+    BinaryError, DELTA_COLUMN, Reader, advance_positive_reference, advance_reference,
+    analyze_reference_column, chunk_index, chunk_uint, integer_width, positive_modular_step,
+    read_reference_header, reference_column_len, split_reference_width, unzigzag,
+    validate_reference_header, write_fixed_uint, write_reference_column, write_reference_header,
+    write_svarint, write_uvarint, zigzag,
+};
+
 const MAGIC: &[u8; 4] = b"HLCE";
 const VERSION: u8 = 2;
-const MAX_VARINT_BYTES: usize = 10;
 pub const DEFAULT_ENTRY_JOURNAL_ROW_LIMIT: usize = 1_048_576;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -73,182 +80,21 @@ impl fmt::Display for EntryJournalCodecError {
 
 impl std::error::Error for EntryJournalCodecError {}
 
-fn write_uvarint(out: &mut Vec<u8>, mut value: u64) {
-    while value >= 0x80 {
-        out.push((value as u8 & 0x7f) | 0x80);
-        value >>= 7;
-    }
-    out.push(value as u8);
-}
-
-fn zigzag(value: i64) -> u64 {
-    ((value << 1) ^ (value >> 63)) as u64
-}
-
-fn unzigzag(value: u64) -> i64 {
-    ((value >> 1) as i64) ^ -((value & 1) as i64)
-}
-
-fn write_svarint(out: &mut Vec<u8>, value: i64) {
-    write_uvarint(out, zigzag(value));
-}
-
-fn integer_width(maximum: u64) -> u8 {
-    if maximum <= u64::from(u8::MAX) {
-        1
-    } else if maximum <= u64::from(u16::MAX) {
-        2
-    } else if maximum <= u64::from(u32::MAX) {
-        4
-    } else {
-        8
-    }
-}
-
-fn write_fixed_uint(out: &mut Vec<u8>, value: u64, width: u8) {
-    match width {
-        1 => out.push(value as u8),
-        2 => out.extend_from_slice(&(value as u16).to_le_bytes()),
-        4 => out.extend_from_slice(&(value as u32).to_le_bytes()),
-        8 => out.extend_from_slice(&value.to_le_bytes()),
-        _ => unreachable!("invalid integer width"),
+impl From<BinaryError> for EntryJournalCodecError {
+    fn from(err: BinaryError) -> Self {
+        match err {
+            BinaryError::Truncated => Self::Truncated,
+            BinaryError::InvalidUtf8 => Self::InvalidUtf8,
+            BinaryError::InvalidVarInt
+            | BinaryError::InvalidWidth
+            | BinaryError::InvalidBool(_) => Self::InvalidVarInt,
+        }
     }
 }
 
 fn timestamp_nanos(at: DateTime<Utc>) -> Result<i64, EntryJournalCodecError> {
     at.timestamp_nanos_opt()
         .ok_or(EntryJournalCodecError::TimestampOutOfRange)
-}
-
-const DELTA_COLUMN: u8 = 0x80;
-
-fn modular_delta(previous: u64, current: u64, modulus: u64) -> i64 {
-    let forward = if current >= previous {
-        current - previous
-    } else {
-        modulus - (previous - current)
-    };
-    if forward <= modulus / 2 {
-        forward as i64
-    } else {
-        forward as i64 - modulus as i64
-    }
-}
-
-struct ReferenceColumn {
-    width_byte: u8,
-    first: u64,
-    base: u64,
-    modulus: u64,
-    constant_delta: u64,
-    deltas: Vec<u64>,
-}
-
-fn analyze_reference_column(
-    entry_count: usize,
-    reference_at: &impl Fn(usize) -> u64,
-    absolute_width: u8,
-) -> ReferenceColumn {
-    if entry_count < 2 {
-        return ReferenceColumn {
-            width_byte: absolute_width,
-            first: 0,
-            base: 0,
-            modulus: 0,
-            constant_delta: 0,
-            deltas: Vec::new(),
-        };
-    }
-    let mut base = u64::MAX;
-    let mut maximum_reference = 0u64;
-    for index in 0..entry_count {
-        let reference = reference_at(index);
-        base = base.min(reference);
-        maximum_reference = maximum_reference.max(reference);
-    }
-    let ring = maximum_reference - base + 1;
-    let mut maximum_delta = 0u64;
-    let mut first_delta = None;
-    let mut constant = true;
-    let mut previous = reference_at(0) - base;
-    for index in 1..entry_count {
-        let current = reference_at(index) - base;
-        let delta = zigzag(modular_delta(previous, current, ring));
-        maximum_delta = maximum_delta.max(delta);
-        if let Some(first) = first_delta {
-            constant &= delta == first;
-        } else {
-            first_delta = Some(delta);
-        }
-        previous = current;
-    }
-    let constant_delta = constant.then_some(first_delta.unwrap_or(0));
-    let deltas = if constant_delta.is_some() {
-        Vec::new()
-    } else {
-        let mut deltas = Vec::with_capacity(entry_count - 1);
-        let mut previous = reference_at(0) - base;
-        for index in 1..entry_count {
-            let current = reference_at(index) - base;
-            deltas.push(zigzag(modular_delta(previous, current, ring)));
-            previous = current;
-        }
-        deltas
-    };
-    let delta_width = constant_delta
-        .map(|_| 0)
-        .unwrap_or_else(|| integer_width(maximum_delta));
-    if delta_width < absolute_width {
-        ReferenceColumn {
-            width_byte: DELTA_COLUMN | delta_width,
-            first: reference_at(0),
-            base,
-            modulus: ring,
-            constant_delta: constant_delta.unwrap_or(0),
-            deltas,
-        }
-    } else {
-        ReferenceColumn {
-            width_byte: absolute_width,
-            first: 0,
-            base: 0,
-            modulus: 0,
-            constant_delta: 0,
-            deltas: Vec::new(),
-        }
-    }
-}
-
-fn write_reference_header(out: &mut Vec<u8>, column: &ReferenceColumn) {
-    if column.width_byte & DELTA_COLUMN == 0 {
-        return;
-    }
-    write_uvarint(out, column.first);
-    write_uvarint(out, column.base);
-    write_uvarint(out, column.modulus);
-    if column.width_byte & !DELTA_COLUMN == 0 {
-        write_uvarint(out, column.constant_delta);
-    }
-}
-
-fn write_reference_column(
-    out: &mut Vec<u8>,
-    entry_count: usize,
-    reference_at: &impl Fn(usize) -> u64,
-    column: &ReferenceColumn,
-) {
-    let width = column.width_byte & !DELTA_COLUMN;
-    if column.width_byte & DELTA_COLUMN != 0 {
-        if width != 0 {
-            for delta in &column.deltas {
-                write_fixed_uint(out, *delta, width);
-            }
-        }
-    } else {
-        for index in 0..entry_count {
-            write_fixed_uint(out, reference_at(index), width);
-        }
-    }
 }
 
 #[derive(Default)]
@@ -385,109 +231,25 @@ pub fn encode_context_entry_journal(
     write_reference_header(&mut out, &key_column);
     write_reference_header(&mut out, &value_column);
     write_reference_header(&mut out, &worker_column);
-    write_reference_column(&mut out, entries.len(), &key_reference_at, &key_column);
-    write_reference_column(&mut out, entries.len(), &value_reference_at, &value_column);
+    write_reference_column(&mut out, entries.len(), &key_reference_at, &key_column)?;
+    write_reference_column(&mut out, entries.len(), &value_reference_at, &value_column)?;
     write_reference_column(
         &mut out,
         entries.len(),
         &worker_reference_at,
         &worker_column,
-    );
+    )?;
     if version_width != 0 {
         for delta in version_deltas {
-            write_fixed_uint(&mut out, delta, version_width);
+            write_fixed_uint(&mut out, delta, version_width)?;
         }
     }
     if time_width != 0 {
         for delta in time_deltas {
-            write_fixed_uint(&mut out, delta, time_width);
+            write_fixed_uint(&mut out, delta, time_width)?;
         }
     }
     Ok(out)
-}
-
-struct Reader<'a> {
-    bytes: &'a [u8],
-    position: usize,
-}
-
-impl<'a> Reader<'a> {
-    fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, position: 0 }
-    }
-
-    fn remaining(&self) -> usize {
-        self.bytes.len() - self.position
-    }
-
-    fn byte(&mut self) -> Result<u8, EntryJournalCodecError> {
-        let byte = *self
-            .bytes
-            .get(self.position)
-            .ok_or(EntryJournalCodecError::Truncated)?;
-        self.position += 1;
-        Ok(byte)
-    }
-
-    fn bytes(&mut self, len: usize) -> Result<&'a [u8], EntryJournalCodecError> {
-        if self.remaining() < len {
-            return Err(EntryJournalCodecError::Truncated);
-        }
-        let start = self.position;
-        self.position += len;
-        Ok(&self.bytes[start..start + len])
-    }
-
-    fn uvarint(&mut self) -> Result<u64, EntryJournalCodecError> {
-        let first = self.byte()?;
-        if first < 0x80 {
-            return Ok(u64::from(first));
-        }
-        let mut value = u64::from(first & 0x7f);
-        for shift in (7..MAX_VARINT_BYTES * 7).step_by(7) {
-            let byte = self.byte()?;
-            let low = u64::from(byte & 0x7f);
-            if shift == 63 && low > 1 {
-                return Err(EntryJournalCodecError::InvalidVarInt);
-            }
-            value |= low << shift;
-            if byte & 0x80 == 0 {
-                return Ok(value);
-            }
-        }
-        Err(EntryJournalCodecError::InvalidVarInt)
-    }
-
-    fn count(&mut self) -> Result<usize, EntryJournalCodecError> {
-        let count =
-            usize::try_from(self.uvarint()?).map_err(|_| EntryJournalCodecError::InvalidVarInt)?;
-        if count > self.remaining() {
-            return Err(EntryJournalCodecError::Truncated);
-        }
-        Ok(count)
-    }
-
-    fn fixed_uint(&mut self, width: u8) -> Result<u64, EntryJournalCodecError> {
-        match width {
-            1 => Ok(u64::from(self.byte()?)),
-            2 => Ok(u64::from(u16::from_le_bytes(
-                self.bytes(2)?.try_into().unwrap(),
-            ))),
-            4 => Ok(u64::from(u32::from_le_bytes(
-                self.bytes(4)?.try_into().unwrap(),
-            ))),
-            8 => Ok(u64::from_le_bytes(self.bytes(8)?.try_into().unwrap())),
-            _ => Err(EntryJournalCodecError::InvalidVarInt),
-        }
-    }
-
-    fn uuid(&mut self) -> Result<uuid::Uuid, EntryJournalCodecError> {
-        Ok(uuid::Uuid::from_bytes(self.bytes(16)?.try_into().unwrap()))
-    }
-
-    fn svarint(&mut self) -> Result<i64, EntryJournalCodecError> {
-        Ok(unzigzag(self.uvarint()?))
-    }
 }
 
 fn read_borrowed_string_table<'a>(
@@ -523,67 +285,6 @@ fn read_worker_table(reader: &mut Reader<'_>) -> Result<Vec<WorkerId>, EntryJour
         workers.push(WorkerId(reader.uuid()?));
     }
     Ok(workers)
-}
-
-fn split_reference_width(width_byte: u8) -> Result<(bool, u8), EntryJournalCodecError> {
-    let delta = width_byte & DELTA_COLUMN != 0;
-    let width = width_byte & !DELTA_COLUMN;
-    if !matches!(width, 0 | 1 | 2 | 4 | 8) || (!delta && width == 0) {
-        return Err(EntryJournalCodecError::InvalidVarInt);
-    }
-    Ok((delta, width))
-}
-
-fn read_reference_header(
-    reader: &mut Reader<'_>,
-    width_byte: u8,
-) -> Result<(u64, u64, u64, u64), EntryJournalCodecError> {
-    let (delta, width) = split_reference_width(width_byte)?;
-    if !delta {
-        return Ok((0, 0, 0, 0));
-    }
-    let first = reader.uvarint()?;
-    let base = reader.uvarint()?;
-    let modulus = reader.uvarint()?;
-    let constant_delta = if width == 0 { reader.uvarint()? } else { 0 };
-    Ok((first, base, modulus, constant_delta))
-}
-
-fn advance_reference(
-    current: &mut u64,
-    reader: &mut Reader<'_>,
-    width_byte: u8,
-    constant_delta: u64,
-    base: u64,
-    modulus: u64,
-) -> Result<(), EntryJournalCodecError> {
-    let width = width_byte & !DELTA_COLUMN;
-    let delta = if width == 0 {
-        unzigzag(constant_delta)
-    } else {
-        unzigzag(reader.fixed_uint(width)?)
-    };
-    if modulus == 0 {
-        return Err(EntryJournalCodecError::InvalidVarInt);
-    }
-    let normalized = i128::from(*current - base);
-    *current = ((normalized + i128::from(delta)).rem_euclid(i128::from(modulus)) + i128::from(base))
-        as u64;
-    Ok(())
-}
-
-fn reference_column_len(
-    entry_count: usize,
-    width_byte: u8,
-) -> Result<usize, EntryJournalCodecError> {
-    let (delta, width) = split_reference_width(width_byte)?;
-    let rows = if delta {
-        entry_count.saturating_sub(1)
-    } else {
-        entry_count
-    };
-    rows.checked_mul(usize::from(width))
-        .ok_or(EntryJournalCodecError::InvalidVarInt)
 }
 
 struct JournalHeader<'a> {
@@ -783,27 +484,6 @@ fn worker_at(
         .ok_or(EntryJournalCodecError::InvalidVarInt)
 }
 
-#[inline(always)]
-fn chunk_uint<const WIDTH: u8>(chunk: &[u8]) -> u64 {
-    match WIDTH {
-        1 => u64::from(chunk[0]),
-        2 => u64::from(u16::from_le_bytes(chunk.try_into().unwrap())),
-        4 => u64::from(u32::from_le_bytes(chunk.try_into().unwrap())),
-        8 => u64::from_le_bytes(chunk.try_into().unwrap()),
-        _ => unreachable!("invalid integer width"),
-    }
-}
-
-#[inline(always)]
-fn chunk_index<const WIDTH: u8>(chunk: &[u8]) -> Result<usize, EntryJournalCodecError> {
-    let value = chunk_uint::<WIDTH>(chunk);
-    if WIDTH <= 4 {
-        Ok(value as usize)
-    } else {
-        usize::try_from(value).map_err(|_| EntryJournalCodecError::InvalidVarInt)
-    }
-}
-
 pub trait ContextEntryJournalVisitor {
     fn context_entry(
         &mut self,
@@ -814,43 +494,6 @@ pub trait ContextEntryJournalVisitor {
         _updated_at: CompactTimestamp,
     ) {
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn validate_reference_header(
-    first: u64,
-    base: u64,
-    modulus: u64,
-    maximum_inclusive: u64,
-) -> Result<(), EntryJournalCodecError> {
-    let Some(end) = modulus
-        .checked_sub(1)
-        .and_then(|offset| base.checked_add(offset))
-    else {
-        return Err(EntryJournalCodecError::InvalidVarInt);
-    };
-    if end > maximum_inclusive
-        || first < base
-        || first
-            .checked_sub(base)
-            .ok_or(EntryJournalCodecError::InvalidVarInt)?
-            >= modulus
-    {
-        return Err(EntryJournalCodecError::InvalidVarInt);
-    }
-    Ok(())
-}
-
-fn positive_modular_step(delta: i64, modulus: u64) -> u64 {
-    (i128::from(delta).rem_euclid(i128::from(modulus))) as u64
-}
-
-fn advance_positive_reference(current: &mut u64, base: u64, modulus: u64, step: u64) {
-    let mut next = *current - base + step;
-    if next >= modulus {
-        next -= modulus;
-    }
-    *current = base + next;
 }
 
 fn scan_constant_reference_columns<V: ContextEntryJournalVisitor>(
@@ -956,7 +599,7 @@ fn scan_columns_fixed<
                 worker_chunks
                     .next()
                     .ok_or(EntryJournalCodecError::Truncated)?,
-            ),
+            )?,
         )?;
         if index != 0 {
             let version_delta = if VERSION_WIDTH == 0 {
@@ -966,7 +609,7 @@ fn scan_columns_fixed<
                     version_chunks
                         .next()
                         .ok_or(EntryJournalCodecError::Truncated)?,
-                ))
+                )?)
             };
             previous_version = ((previous_version as i64).wrapping_add(version_delta)) as u64;
             let time_delta = if TIME_WIDTH == 0 {
@@ -976,7 +619,7 @@ fn scan_columns_fixed<
                     time_chunks
                         .next()
                         .ok_or(EntryJournalCodecError::Truncated)?,
-                ))
+                )?)
             };
             nanos = previous_time
                 .checked_add(time_delta)
@@ -1206,10 +849,8 @@ pub fn decode_context_entry_journal_lz4_with_limit(
     bytes: &[u8],
     maximum_uncompressed_bytes: usize,
 ) -> Result<Vec<u8>, EntryJournalCodecError> {
-    if bytes.len() < 4 {
-        return Err(EntryJournalCodecError::InvalidCompression);
-    }
-    let uncompressed_bytes = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
+    let uncompressed_bytes = crate::codec::uncompressed_len(bytes)
+        .map_err(|_| EntryJournalCodecError::InvalidCompression)?;
     if uncompressed_bytes > maximum_uncompressed_bytes {
         return Err(EntryJournalCodecError::CompressedJournalTooLarge {
             uncompressed_bytes,
