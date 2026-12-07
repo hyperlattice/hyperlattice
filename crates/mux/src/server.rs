@@ -765,6 +765,7 @@ pub struct ServerState {
     scrollback: usize,
     started: chrono::DateTime<chrono::Utc>,
     clipboard: SharedClipboard,
+    event_frames: Mutex<HashMap<u64, Frame>>,
 }
 
 fn automations_file(root: &Path) -> PathBuf {
@@ -816,6 +817,7 @@ impl ServerState {
             scrollback,
             started,
             clipboard: Arc::new(RwLock::new(None)),
+            event_frames: Mutex::new(HashMap::new()),
         }
     }
 
@@ -3532,6 +3534,19 @@ fn window_for_pane(
         .map(|window| window.id.clone())
 }
 
+fn cached_event_frame(state: &Arc<ServerState>, event: &Event) -> std::io::Result<Frame> {
+    let mut cache = state.event_frames.lock().unwrap();
+    if let Some(frame) = cache.get(&event.sequence) {
+        return Ok(frame.clone());
+    }
+    let frame = wire::encode_event(event)?;
+    if cache.len() >= 128 {
+        cache.clear();
+    }
+    cache.insert(event.sequence, frame.clone());
+    Ok(frame)
+}
+
 fn subscribe_events(
     state: Arc<ServerState>,
     session: Option<String>,
@@ -3559,7 +3574,7 @@ fn subscribe_events(
                     {
                         continue;
                     }
-                    let Ok(frame) = wire::encode_event(&event) else {
+                    let Ok(frame) = cached_event_frame(&state, &event) else {
                         continue;
                     };
                     if outgoing.try_send(frame).is_err() {
