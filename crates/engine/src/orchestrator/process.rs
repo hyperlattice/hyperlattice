@@ -117,6 +117,7 @@ pub fn scan_headless_output(path: &Path, cursor: &mut OutputCursor) -> Result<u6
             break;
         }
         cursor.stdout_offset += read;
+        cursor.output_bytes = cursor.stdout_offset;
         if let Ok(parsed) = serde_json::from_str::<HeadlessLine>(&line) {
             apply_headless_line(cursor, parsed);
         }
@@ -363,6 +364,65 @@ impl OrchestratorStore {
         }
         refreshed.sort_by(|left, right| left.label.cmp(&right.label));
         Ok(refreshed)
+    }
+
+    pub fn update_worker(
+        &mut self,
+        label: &str,
+        update: impl FnOnce(&mut WorkerRecord),
+    ) -> Result<WorkerRecord> {
+        Ok(self.update_worker_inner(label, |_| true, update, false)?.0)
+    }
+
+    pub fn update_worker_even_terminal(
+        &mut self,
+        label: &str,
+        update: impl FnOnce(&mut WorkerRecord),
+    ) -> Result<WorkerRecord> {
+        Ok(self.update_worker_inner(label, |_| true, update, true)?.0)
+    }
+
+    pub fn update_worker_guarded(
+        &mut self,
+        label: &str,
+        guard: impl FnOnce(&WorkerRecord) -> bool,
+        update: impl FnOnce(&mut WorkerRecord),
+    ) -> Result<(WorkerRecord, bool)> {
+        self.update_worker_inner(label, guard, update, false)
+    }
+
+    fn update_worker_inner(
+        &mut self,
+        label: &str,
+        guard: impl FnOnce(&WorkerRecord) -> bool,
+        update: impl FnOnce(&mut WorkerRecord),
+        allow_terminal: bool,
+    ) -> Result<(WorkerRecord, bool)> {
+        let _lock = self.lock()?;
+        let mut worker = self.worker(label)?;
+        let old_status = worker.status;
+        if (old_status.terminal() && !allow_terminal) || !guard(&worker) {
+            return Ok((worker, false));
+        }
+        update(&mut worker);
+        worker.updated_at = Utc::now();
+        self.save_worker(&worker)?;
+        drop(_lock);
+        if old_status != worker.status {
+            self.append_event(ControlPlaneEvent::WorkerStatusChanged {
+                worker: worker.id,
+                from: old_status,
+                to: worker.status,
+            })?;
+            if worker.status.terminal() {
+                self.append_event(ControlPlaneEvent::WorkerCompleted {
+                    worker: worker.id,
+                    success: worker.status == WorkerStatus::Done,
+                    error: worker.error.clone(),
+                })?;
+            }
+        }
+        Ok((worker, true))
     }
 
     pub fn cancel_worker(&mut self, label: &str) -> Result<WorkerRecord> {

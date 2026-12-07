@@ -132,6 +132,8 @@ pub struct OutputCursor {
     pub cancelled: bool,
     pub event_count: u64,
     pub text_bytes: u64,
+    #[serde(default)]
+    pub output_bytes: u64,
     pub last_error: Option<String>,
 }
 
