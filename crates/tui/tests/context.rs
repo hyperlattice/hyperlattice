@@ -195,6 +195,27 @@ fn project_scoped_context_is_isolated_from_run_context() {
 }
 
 #[test]
+fn watch_once_drains_all_update_pages() {
+    let dir = tempfile::tempdir().unwrap();
+    let scope = hl_core::ContextScope::Run(RUN.parse().unwrap());
+    let mut store = hl_engine::context::ContextStore::open(&dir.path().join("data")).unwrap();
+    for index in 0..101 {
+        store
+            .set_entry(scope, &format!("key-{index}"), "value", None)
+            .unwrap();
+    }
+    drop(store);
+
+    let output = context(
+        dir.path(),
+        "reader",
+        &["watch", "--run", RUN, "--after", "0", "--once", "--json"],
+    );
+    assert_ok(&output);
+    assert_eq!(json_lines(&output).len(), 101);
+}
+
+#[test]
 fn human_readable_get_replaces_terminal_controls() {
     let dir = tempfile::tempdir().unwrap();
     assert_ok(&context(

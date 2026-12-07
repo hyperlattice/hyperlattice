@@ -366,10 +366,12 @@ pub fn run(data_dir: PathBuf, command: ContextCommand) -> Result<()> {
                     .latest_sequence(scope)
                     .map_err(|error| eyre!("{error}"))?,
             };
+            const WATCH_BATCH_SIZE: usize = 100;
             loop {
                 let updates = store
-                    .updates_since(scope, sequence, 100)
+                    .updates_since(scope, sequence, WATCH_BATCH_SIZE)
                     .map_err(|error| eyre!("{error}"))?;
+                let page_len = updates.len();
                 for update in updates {
                     sequence = sequence.max(update.sequence);
                     if json {
@@ -390,7 +392,10 @@ pub fn run(data_dir: PathBuf, command: ContextCommand) -> Result<()> {
                     }
                 }
                 if once {
-                    break;
+                    if page_len < WATCH_BATCH_SIZE {
+                        break;
+                    }
+                    continue;
                 }
                 std::thread::sleep(Duration::from_millis(interval_ms.max(10)));
             }
