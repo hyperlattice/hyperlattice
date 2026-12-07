@@ -32,6 +32,7 @@ pub enum EventCodecError {
         maximum_bytes: usize,
     },
     InvalidCompression,
+    AllocationFailed,
     TimestampOutOfRange,
 }
 
@@ -61,6 +62,9 @@ impl fmt::Display for EventCodecError {
                 "compressed event batch expands to {uncompressed_bytes} bytes, above the {maximum_bytes} byte limit"
             ),
             Self::InvalidCompression => write!(f, "invalid LZ4-compressed event batch"),
+            Self::AllocationFailed => {
+                write!(f, "unable to allocate orchestration event batch tables")
+            }
             Self::TimestampOutOfRange => write!(
                 f,
                 "timestamp is outside the compact event batch nanosecond range"
@@ -604,14 +608,26 @@ impl<'a> CompactEventIter<'a> {
 
         let symbol_count =
             usize::try_from(reader.uvarint()?).map_err(|_| EventCodecError::InvalidVarInt)?;
-        let mut symbols = Vec::with_capacity(symbol_count);
+        if symbol_count > reader.remaining() {
+            return Err(EventCodecError::Truncated);
+        }
+        let mut symbols = Vec::new();
+        symbols
+            .try_reserve(symbol_count)
+            .map_err(|_| EventCodecError::AllocationFailed)?;
         for _ in 0..symbol_count {
             symbols.push(reader.str_bytes()?);
         }
 
         let worker_count =
             usize::try_from(reader.uvarint()?).map_err(|_| EventCodecError::InvalidVarInt)?;
-        let mut workers = Vec::with_capacity(worker_count);
+        if worker_count > reader.remaining() / 16 {
+            return Err(EventCodecError::Truncated);
+        }
+        let mut workers = Vec::new();
+        workers
+            .try_reserve(worker_count)
+            .map_err(|_| EventCodecError::AllocationFailed)?;
         for _ in 0..worker_count {
             workers.push(WorkerId(reader.uuid()?));
         }
@@ -896,8 +912,11 @@ pub fn scan_event_batch<V: CompactEventVisitor>(
 }
 
 pub fn decode_event_batch(bytes: &[u8]) -> Result<CompactEventBatch<'_>, EventCodecError> {
-    let (run, iter) = CompactEventIter::new(bytes)?;
-    let events = iter.collect::<Result<Vec<_>, _>>()?;
+    let (run, mut iter) = CompactEventIter::new(bytes)?;
+    let events = iter.by_ref().collect::<Result<Vec<_>, _>>()?;
+    if iter.reader.remaining() != 0 {
+        return Err(EventCodecError::TrailingBytes(iter.reader.remaining()));
+    }
     Ok(CompactEventBatch { run, events })
 }
 
@@ -1027,6 +1046,41 @@ mod tests {
         assert!(matches!(
             decode_event_batch(&encoded[..encoded.len() - 1]),
             Err(EventCodecError::Truncated)
+        ));
+    }
+
+    #[test]
+    fn corrupt_table_counts_error_before_allocating() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(MAGIC);
+        bytes.push(VERSION);
+        bytes.extend_from_slice(OrchestrationRunId::from_u128(1).0.as_bytes());
+
+        let mut oversized_symbols = bytes.clone();
+        write_uvarint(&mut oversized_symbols, 1_000_000);
+        assert!(matches!(
+            decode_event_batch(&oversized_symbols),
+            Err(EventCodecError::Truncated)
+        ));
+
+        let mut oversized_workers = bytes;
+        write_uvarint(&mut oversized_workers, 0);
+        write_uvarint(&mut oversized_workers, 1_000_000);
+        assert!(matches!(
+            decode_event_batch(&oversized_workers),
+            Err(EventCodecError::Truncated)
+        ));
+    }
+
+    #[test]
+    fn decode_rejects_trailing_bytes() {
+        let run = OrchestrationRunId::from_u128(1);
+        let worker = WorkerId::from_u128(2);
+        let mut encoded = encode_event_batch(run, &sample_events(run, worker)).unwrap();
+        encoded.push(0);
+        assert!(matches!(
+            decode_event_batch(&encoded),
+            Err(EventCodecError::TrailingBytes(1))
         ));
     }
 
