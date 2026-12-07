@@ -1,9 +1,7 @@
 use chrono::Utc;
 use clap::{Args, Subcommand, ValueEnum};
 use eyre::{Result, eyre};
-use hl_core::{
-    ContextUpdate, HandoffRecord, OrchestrationRunId, ProjectId, RunBrief, VerificationStatus,
-};
+use hl_core::{ContextUpdate, HandoffRecord, OrchestrationRunId, ProjectId, VerificationStatus};
 use hl_engine::context::{ContextStore, DEFAULT_PREAMBLE_BYTES};
 use serde::Serialize;
 use serde_json::json;
@@ -186,25 +184,20 @@ pub fn run(data: PathBuf, command: ContextCommand) -> Result<()> {
         } => {
             let run = resolve_run(run.run.as_deref())?;
             let updating = set.is_some() || constraints.is_some() || !verify.is_empty();
-            if updating {
-                let mut brief = store
+            let brief = if updating {
+                store
+                    .update_brief(
+                        run,
+                        set.as_deref(),
+                        constraints.as_deref(),
+                        (!verify.is_empty()).then_some(verify.as_slice()),
+                    )?
+                    .0
+            } else {
+                store
                     .brief(run)?
-                    .unwrap_or_else(|| RunBrief::new("", Utc::now()));
-                if let Some(goal) = set {
-                    brief.goal = goal;
-                }
-                if let Some(value) = constraints {
-                    brief.constraints = value;
-                }
-                if !verify.is_empty() {
-                    brief.verification_commands = verify;
-                }
-                brief.updated_at = Utc::now();
-                store.set_brief(run, &brief)?;
-            }
-            let brief = store
-                .brief(run)?
-                .ok_or_else(|| eyre!("no orchestration run matches {run}"))?;
+                    .ok_or_else(|| eyre!("no orchestration run matches {run}"))?
+            };
             if json {
                 print_json(&json!({ "run": run, "brief": brief }))?;
             } else if !brief.goal.is_empty() {

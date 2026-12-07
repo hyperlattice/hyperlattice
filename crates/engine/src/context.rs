@@ -279,6 +279,40 @@ impl ContextStore {
         Ok(self.run(run)?.map(|info| info.brief))
     }
 
+    pub fn update_brief(
+        &mut self,
+        run: OrchestrationRunId,
+        goal: Option<&str>,
+        constraints: Option<&str>,
+        verification_commands: Option<&[String]>,
+    ) -> Result<(RunBrief, ContextUpdate)> {
+        self.ensure_run(run)?;
+        let verification_commands = verification_commands
+            .map(serde_json::to_string)
+            .transpose()?;
+        let updated_at = Utc::now();
+        let transaction = self.connection.transaction()?;
+        transaction.execute(
+            "UPDATE runs SET
+                goal = COALESCE(?2, goal),
+                constraints = COALESCE(?3, constraints),
+                verification_commands = COALESCE(?4, verification_commands),
+                updated_at = ?5
+             WHERE run_id = ?1",
+            params![
+                run.to_string(),
+                goal,
+                constraints,
+                verification_commands,
+                updated_at.to_rfc3339(),
+            ],
+        )?;
+        let update = write_event(&transaction, run, ContextUpdateKind::Brief, None, None)?;
+        transaction.commit()?;
+        let brief = self.brief(run)?.ok_or(ContextError::RunNotFound(run))?;
+        Ok((brief, update))
+    }
+
     pub fn set_entry(
         &mut self,
         run: OrchestrationRunId,
@@ -994,6 +1028,25 @@ mod tests {
         assert!(preamble.contains("finish the blackboard"));
         assert!(preamble.contains("contract v1"));
         assert!(preamble.contains("crates/engine/**"));
+    }
+
+    #[test]
+    fn brief_field_updates_merge_instead_of_overwriting() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = ContextStore::open(dir.path().join("context.db")).unwrap();
+        let run = store.create_run(Some("test"), None, None).unwrap();
+        store.update_brief(run, Some("goal"), None, None).unwrap();
+        store
+            .update_brief(run, None, Some("constraints"), None)
+            .unwrap();
+        let commands = vec!["cargo test".to_owned()];
+        store
+            .update_brief(run, None, None, Some(&commands))
+            .unwrap();
+        let brief = store.brief(run).unwrap().unwrap();
+        assert_eq!(brief.goal, "goal");
+        assert_eq!(brief.constraints, "constraints");
+        assert_eq!(brief.verification_commands, commands);
     }
 
     #[test]
