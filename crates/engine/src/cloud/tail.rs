@@ -516,8 +516,14 @@ impl CloudWorkerCacheSet {
         if let Some(index) = self.position(session_id) {
             return &mut self.workers[index].1;
         }
+        self.ensure_shared(session_id.into())
+    }
+
+    pub(crate) fn ensure_shared(&mut self, key: Arc<str>) -> &mut CloudWorkerCache {
+        if let Some(index) = self.position(&key) {
+            return &mut self.workers[index].1;
+        }
         let index = self.workers.len();
-        let key: Arc<str> = session_id.into();
         self.workers
             .push((key.clone(), CloudWorkerCache::default()));
         self.indices.insert(key, index);
@@ -544,7 +550,7 @@ impl CloudWorkerCacheSet {
 
     pub(crate) fn targets_for_changed(
         &mut self,
-        changed: Vec<(String, WorkerStatusSnapshot)>,
+        changed: Vec<(Arc<str>, WorkerStatusSnapshot)>,
     ) -> Vec<(Arc<str>, WorkerStatusSnapshot, &mut CloudWorkerCache)> {
         let mut changed_map = HashMap::with_capacity(changed.len());
         let mut missing = Vec::new();
@@ -556,10 +562,9 @@ impl CloudWorkerCacheSet {
         }
         for session_id in missing {
             let index = self.workers.len();
-            let key: Arc<str> = session_id.as_str().into();
             self.workers
-                .push((key.clone(), CloudWorkerCache::default()));
-            self.indices.insert(key, index);
+                .push((session_id.clone(), CloudWorkerCache::default()));
+            self.indices.insert(session_id, index);
         }
         let mut changed = changed_map;
         self.workers
@@ -1212,7 +1217,7 @@ mod tests {
             status: DevinSessionStatus::Running,
             status_detail: None,
         };
-        let targets = caches.targets_for_changed(vec![("devin-one".to_owned(), snapshot)]);
+        let targets = caches.targets_for_changed(vec![("devin-one".into(), snapshot)]);
         assert_eq!(targets.len(), 1);
         drop(targets);
         caches.ensure("devin-one");

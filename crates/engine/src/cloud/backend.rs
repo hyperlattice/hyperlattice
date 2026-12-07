@@ -12,6 +12,7 @@ use super::tail::{CloudWorkerCache, CloudWorkerCacheSet, WorkerStatusSnapshot};
 use super::types::{CreateSessionRequest, DevinSession, SessionsQuery, SessionsSyncState};
 use std::collections::HashMap;
 use std::ffi::OsStr;
+use std::sync::Arc;
 
 /// Cohesive Devin Cloud worker backend used by the orchestrator. API transport
 /// is preferred because it returns structured metadata; the CLI transport is
@@ -384,18 +385,19 @@ impl DevinCloudBackend {
                 if include(&session) && !session.is_archived {
                     if directory.observe(&session) {
                         let snapshot = WorkerStatusSnapshot::from(&session);
+                        let session_id: Arc<str> = session.session_id.into();
                         caches
-                            .ensure(&session.session_id)
+                            .ensure_shared(session_id.clone())
                             .begin_session_sync(snapshot);
-                        if !changed.contains_key(&session.session_id) {
-                            changed_order.push(session.session_id.clone());
+                        if !changed.contains_key(&session_id) {
+                            changed_order.push(session_id.clone());
                         }
-                        changed.insert(session.session_id.clone(), snapshot);
+                        changed.insert(session_id, snapshot);
                     }
                 } else {
                     directory.remove(&session.session_id);
                     caches.remove(&session.session_id);
-                    changed.remove(&session.session_id);
+                    changed.remove(session.session_id.as_str());
                 }
             })
             .await?;
@@ -403,7 +405,7 @@ impl DevinCloudBackend {
             .into_iter()
             .filter_map(|session_id| {
                 changed
-                    .remove(&session_id)
+                    .remove(&*session_id)
                     .map(|snapshot| (session_id, snapshot))
             })
             .collect();
