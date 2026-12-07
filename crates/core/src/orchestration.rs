@@ -150,14 +150,17 @@ pub enum WorkerDriver {
     PtyMux {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         server: Option<SharedText>,
-        session: SharedText,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<SharedText>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pane: Option<SharedText>,
-        command: SharedText,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        command: Vec<SharedText>,
     },
     Cloud {
         provider: CloudProvider,
-        remote_session_id: SharedText,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        remote_session_id: Option<SharedText>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         remote_url: Option<SharedText>,
     },
@@ -701,12 +704,13 @@ mod tests {
 
         let pty = WorkerDriver::PtyMux {
             server: None,
-            session: Arc::from("build"),
+            session: Some(Arc::from("build")),
             pane: None,
-            command: Arc::from("cargo test"),
+            command: vec![Arc::from("cargo"), Arc::from("test")],
         };
         let json = serde_json::to_string(&pty).unwrap();
         assert!(json.contains("\"kind\":\"pty\""));
+        assert!(json.contains("\"command\":[\"cargo\",\"test\"]"));
         assert_eq!(serde_json::from_str::<WorkerDriver>(&json).unwrap(), pty);
         assert_eq!(WorkerProvider::Hyperlattice.to_string(), "hyperlattice");
         assert_eq!(
