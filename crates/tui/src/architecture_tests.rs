@@ -124,6 +124,7 @@ fn pure_ui_modules_do_not_perform_io() {
             "headless.rs",
             "keymap.rs",
             "main.rs",
+            "orchestrate.rs",
             "output.rs",
             "paths.rs",
             "prefs.rs",

@@ -11,6 +11,7 @@ use hl_engine::live::{self, LiveOptions};
 use hyperlattice::automation::{self, AutomationCommand};
 use hyperlattice::clipboard::{self, ClipboardEntry};
 use hyperlattice::headless::{self, Permission as ExecPermission};
+use hyperlattice::orchestrate::{OrchestrateCommand, OrchestrateContext};
 use hyperlattice::paths::{Launch, Paths, launch_dir};
 use hyperlattice::settings_transfer;
 use hyperlattice::setup;
@@ -96,6 +97,11 @@ enum CliCommand {
         connection: hl_mux::cli::ConnectionArgs,
         #[command(subcommand)]
         command: hl_mux::cli::MuxCommand,
+    },
+    #[command(about = "Coordinate multiple agent workers")]
+    Orchestrate {
+        #[command(subcommand)]
+        command: OrchestrateCommand,
     },
     #[command(about = "Print shell completions", visible_alias = "completions")]
     Completion {
@@ -723,6 +729,18 @@ async fn run_cli(args: Args) -> Result<()> {
         }) => {
             let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
             return hl_mux::cli::run_mux(paths.data.join("mux"), command, connection).await;
+        }
+        Some(CliCommand::Orchestrate { command }) => {
+            let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
+            return hyperlattice::orchestrate::run(
+                OrchestrateContext {
+                    config: paths.config,
+                    data: paths.data,
+                    engine: engine_name(args.engine),
+                },
+                command,
+            )
+            .await;
         }
         Some(CliCommand::Automation { command }) => {
             let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
