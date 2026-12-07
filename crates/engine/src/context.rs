@@ -249,13 +249,18 @@ pub(super) fn fold_ownership_overlaps_in<T>(
             WHERE scope = ?1 AND ?2 = ''
          ) candidates
          JOIN ownership ON ownership.scope = ?1 AND ownership.worker = candidates.worker
+         WHERE ?3 = ''
+            OR candidates.literal_prefix = ''
+            OR candidates.literal_prefix = ?3
+            OR substr(?3, 1, length(candidates.literal_prefix) + 1) = candidates.literal_prefix || '/'
+            OR substr(candidates.literal_prefix, 1, length(?3) + 1) = ?3 || '/'
 ",
     )?;
     let mut acc = init;
     for requested_glob in unique_requested {
         let requested_prefix = ownership_literal_prefix(requested_glob);
         let requested_root = ownership_root_component(&requested_prefix);
-        let mut rows = candidates.query(params![scope_key, requested_root])?;
+        let mut rows = candidates.query(params![scope_key, requested_root, requested_prefix])?;
         while let Some(row) = rows.next()? {
             let worker = row.get::<_, String>(0)?;
             if exclude_worker.is_some_and(|excluded| excluded.to_string() == worker) {
@@ -1181,6 +1186,38 @@ mod tests {
         assert_eq!(
             inline_text("start\u{2028}middle\u{2029}end"),
             "start middle end"
+        );
+    }
+
+    #[test]
+    fn ownership_overlap_prefix_filter_skips_disjoint_claim_payloads() {
+        let (_dir, store) = store();
+        let scope_key = scope().storage_key();
+        let worker = labeled_worker("worker-a").0.to_string();
+        store
+            .connection
+            .execute(
+                "INSERT INTO ownership(
+                    scope, worker, worker_label, worktree_path, branch, owned_globs_json,
+                    owned_globs_preview, updated_at
+                 ) VALUES (?1, ?2, 'worker-a', '/tmp/worktree', NULL, 'not-json', 'other', 0)",
+                params![scope_key, worker],
+            )
+            .unwrap();
+        store
+            .connection
+            .execute(
+                "INSERT INTO ownership_glob_index(
+                    scope, root_component, worker, glob_index, literal_prefix
+                 ) VALUES (?1, 'src', ?2, 0, 'src/other')",
+                params![scope_key, worker],
+            )
+            .unwrap();
+        assert!(
+            store
+                .ownership_overlaps(scope(), &["src/lib.rs".to_owned()], None)
+                .unwrap()
+                .is_empty()
         );
     }
 
