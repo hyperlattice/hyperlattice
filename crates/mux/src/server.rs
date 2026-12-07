@@ -688,8 +688,8 @@ impl PaneHandle {
     }
 
     fn mark_dirty(&self) {
-        self.dirty.fetch_add(1, Ordering::Relaxed);
-        self.snapshot_epoch.fetch_add(1, Ordering::Relaxed);
+        self.dirty.fetch_add(1, Ordering::SeqCst);
+        self.snapshot_epoch.fetch_add(1, Ordering::SeqCst);
     }
 
     fn resize(&self, rows: u16, cols: u16) -> Result<()> {
@@ -3912,7 +3912,7 @@ fn snapshot_checkpoint(state: &Arc<ServerState>, session_id: &SessionId) -> Opti
         let inner = state.inner.read().unwrap();
         inner.sessions.get(session_id)?.revision
     };
-    Some((revision, state.snapshot_epoch.load(Ordering::Relaxed)))
+    Some((revision, state.snapshot_epoch.load(Ordering::SeqCst)))
 }
 
 pub async fn render_attached(
@@ -3985,7 +3985,7 @@ fn build_snapshot(
         let mut pane_handles = Vec::with_capacity(pane_rects.len());
         for (pane_id, rect) in pane_rects {
             let handle = inner.panes.get(&pane_id).cloned()?;
-            let pane_dirty = handle.dirty.load(Ordering::Relaxed);
+            let pane_dirty = handle.dirty.load(Ordering::SeqCst);
             pane_handles.push((pane_id, rect, handle, pane_dirty));
         }
         (
