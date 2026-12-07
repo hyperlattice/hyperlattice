@@ -116,10 +116,6 @@ mod write;
 #[allow(unused_imports)]
 use migrate::{table_exists, table_has_column};
 
-
-
-
-
 pub(super) fn ownership_overlaps_in(
     connection: &Connection,
     scope: ContextScope,
@@ -272,7 +268,6 @@ pub(super) fn insert_ownership_index_rows(
     }
     Ok(())
 }
-
 
 pub(super) fn ensure_private_file(path: &Path) -> Result<()> {
     let mut options = std::fs::OpenOptions::new();
