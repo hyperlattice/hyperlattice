@@ -309,23 +309,6 @@ impl CloudFleetDriver {
     pub async fn stream_prompt_batch<F>(
         &mut self,
         prompts: Vec<String>,
-        on_event: F,
-    ) -> Result<Vec<AcpPromptOutcome>, CloudError>
-    where
-        F: FnMut(AcpSessionEvent) + Send + 'static,
-    {
-        self.stream_prompt_batch_submissions(
-            prompts.into_iter().map(AcpPromptSubmission::new).collect(),
-            on_event,
-        )
-        .await
-    }
-
-    /// Starts workers with optional prompt idempotency keys while folding
-    /// output into bounded live-output caches.
-    pub async fn stream_prompt_batch_submissions<F>(
-        &mut self,
-        prompts: Vec<AcpPromptSubmission>,
         mut on_event: F,
     ) -> Result<Vec<AcpPromptOutcome>, CloudError>
     where
@@ -341,7 +324,7 @@ impl CloudFleetDriver {
             projection: Arc::clone(&projection),
         };
         let result = backend
-            .stream_prompt_batch_submissions(prompts, move |event| {
+            .stream_prompt_batch(prompts, move |event| {
                 if let Ok(mut projection) = callback_projection.lock() {
                     ingest_streamed_event(&event, &mut projection.caches);
                 }

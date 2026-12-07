@@ -121,25 +121,6 @@ impl DevinCloudBackend {
             .await
     }
 
-    /// Starts workers with optional prompt idempotency keys for safe
-    /// caller-controlled retry after an uncertain transport failure.
-    pub async fn stream_prompt_batch_submissions<F>(
-        &self,
-        prompts: Vec<AcpPromptSubmission>,
-        on_event: F,
-    ) -> Result<Vec<AcpPromptOutcome>, CloudError>
-    where
-        F: FnMut(AcpSessionEvent) + Send + 'static,
-    {
-        self.acp
-            .as_ref()
-            .ok_or(CloudError::InvalidConfiguration(
-                "Devin ACP streaming is not configured",
-            ))?
-            .stream_prompt_batch_submissions(prompts, on_event)
-            .await
-    }
-
     /// Resumes workers, sends one follow-up prompt to each, and multiplexes
     /// the resulting turns over one streaming connection.
     pub async fn stream_steered_prompts<F>(

@@ -200,9 +200,11 @@ impl DevinAcpClient {
     }
 
     /// Variant of [`Self::stream_steered_prompts`] that can carry an ACP
-    /// idempotency key for each prompt. Supplying the same key on a retry
-    /// allows the peer to return the original insertion instead of duplicating
-    /// user input when a response was lost.
+    /// idempotency key for each prompt. Use
+    /// [`AcpPromptSubmission::retry_with_idempotency_key`] when retrying a
+    /// submission whose first response may have been lost; deduplicated retries
+    /// complete at acceptance because they are not guaranteed to echo or start
+    /// another turn on this connection.
     pub async fn stream_steered_prompt_submissions<F>(
         &self,
         prompts: Vec<(String, AcpPromptSubmission)>,
@@ -309,6 +311,7 @@ impl DevinAcpClient {
                                 prompt_state: CloudStreamPromptState::Unconfirmed,
                             });
                         }
+                        let acceptance_only = prompt.acceptance_only;
                         let prompt_key = prompt.send_key();
                         let prompt_request = if let Some(key) = prompt_key {
                             session.send_prompt_blocks_with_key(vec![prompt.prompt.into()], key)
@@ -317,19 +320,29 @@ impl DevinAcpClient {
                         };
                         match prompt_request.block_task().await {
                             Ok(response) => {
-                                let deferred_completion =
-                                    if let Ok(mut processor) = prompt_processor.lock() {
-                                        processor.arm_user_completion(
-                                            &session_id,
-                                            response.message_id.0.as_ref(),
-                                        )
-                                    } else {
-                                        None
-                                    };
-                                if let Some((stop_reason, events)) = deferred_completion {
+                                if acceptance_only {
                                     let _ = setup_completion_tx
-                                        .send((session_id.clone(), stop_reason, events))
+                                        .send((
+                                            session_id.clone(),
+                                            "accepted_unobserved".to_owned(),
+                                            0,
+                                        ))
                                         .await;
+                                } else {
+                                    let deferred_completion =
+                                        if let Ok(mut processor) = prompt_processor.lock() {
+                                            processor.arm_user_completion(
+                                                &session_id,
+                                                response.message_id.0.as_ref(),
+                                            )
+                                        } else {
+                                            None
+                                        };
+                                    if let Some((stop_reason, events)) = deferred_completion {
+                                        let _ = setup_completion_tx
+                                            .send((session_id.clone(), stop_reason, events))
+                                            .await;
+                                    }
                                 }
                                 if let Ok(mut states) = session_states.lock()
                                     && let Some(started) =
@@ -654,22 +667,6 @@ impl DevinAcpClient {
             None,
         )
         .await
-    }
-
-    /// Starts several cloud sessions with optional per-prompt idempotency
-    /// keys. Keys make caller-visible retry safe after an uncertain transport
-    /// failure because a peer retaining the key answers with the original
-    /// insertion rather than inserting duplicate input.
-    pub async fn stream_prompt_batch_submissions<F>(
-        &self,
-        prompts: Vec<AcpPromptSubmission>,
-        on_event: F,
-    ) -> Result<Vec<AcpPromptOutcome>, CloudError>
-    where
-        F: FnMut(AcpSessionEvent) + Send + 'static,
-    {
-        self.stream_prompt_batch_inner(prompts, on_event, None)
-            .await
     }
 
     async fn stream_prompt_batch_inner<F>(
@@ -1087,6 +1084,7 @@ where
 pub struct AcpPromptSubmission {
     prompt: String,
     idempotency_key: Option<String>,
+    acceptance_only: bool,
 }
 
 impl AcpPromptSubmission {
@@ -1094,6 +1092,7 @@ impl AcpPromptSubmission {
         Self {
             prompt: prompt.into(),
             idempotency_key: None,
+            acceptance_only: false,
         }
     }
 
@@ -1104,8 +1103,23 @@ impl AcpPromptSubmission {
         let submission = Self {
             prompt: prompt.into(),
             idempotency_key: Some(idempotency_key.into()),
+            acceptance_only: false,
         };
         submission.validate()?;
+        Ok(submission)
+    }
+
+    /// Builds a retry for a prompt previously submitted to an existing
+    /// session. Retry completion means the keyed submission was accepted; the
+    /// client intentionally does not wait for a user-message echo or turn
+    /// boundary because a deduplicated retry may not emit either on this
+    /// connection. Use `stream_resumed_sessions` to observe the original turn.
+    pub fn retry_with_idempotency_key(
+        prompt: impl Into<String>,
+        idempotency_key: impl Into<String>,
+    ) -> Result<Self, CloudError> {
+        let mut submission = Self::with_idempotency_key(prompt, idempotency_key)?;
+        submission.acceptance_only = true;
         Ok(submission)
     }
 
