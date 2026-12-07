@@ -7,372 +7,435 @@ use std::io::Write;
 use std::path::PathBuf;
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn brief(store: &mut ContextStore, scope: ContextScopeArgs, set: Option<String>, constraints: Vec<String>, verification: Vec<String>, json: bool) -> Result<()> {
-            let scope = scope.resolve()?;
-            if let Some(goal) = set {
-                if goal.trim().is_empty() {
-                    bail!("--set cannot be empty");
-                }
-                let constraints = (!constraints.is_empty()).then_some(constraints.as_slice());
-                let verification = (!verification.is_empty()).then_some(verification.as_slice());
-                let brief = store
-                    .merge_brief(scope, &goal, constraints, verification)
-                    .map_err(|error| eyre!("{error}"))?;
-                if json {
-                    print_json_line(&brief)?;
-                } else {
-                    println!("Updated shared brief");
-                }
-                return Ok(());
+pub(super) fn brief(
+    store: &mut ContextStore,
+    scope: ContextScopeArgs,
+    set: Option<String>,
+    constraints: Vec<String>,
+    verification: Vec<String>,
+    json: bool,
+) -> Result<()> {
+    let scope = scope.resolve()?;
+    if let Some(goal) = set {
+        if goal.trim().is_empty() {
+            bail!("--set cannot be empty");
+        }
+        let constraints = (!constraints.is_empty()).then_some(constraints.as_slice());
+        let verification = (!verification.is_empty()).then_some(verification.as_slice());
+        let brief = store
+            .merge_brief(scope, &goal, constraints, verification)
+            .map_err(|error| eyre!("{error}"))?;
+        if json {
+            print_json_line(&brief)?;
+        } else {
+            println!("Updated shared brief");
+        }
+        return Ok(());
+    }
+    let brief = store
+        .brief(scope)
+        .map_err(|error| eyre!("{error}"))?
+        .ok_or_else(|| eyre!("no shared brief exists for {scope}"))?;
+    if json {
+        print_json_line(&brief)?;
+    } else {
+        println!("{}", terminal_safe(&brief.goal));
+        if !brief.constraints.is_empty() {
+            println!("Constraints:");
+            for constraint in brief.constraints {
+                println!("- {}", terminal_safe(&constraint));
             }
-            let brief = store
-                .brief(scope)
-                .map_err(|error| eyre!("{error}"))?
-                .ok_or_else(|| eyre!("no shared brief exists for {scope}"))?;
-            if json {
-                print_json_line(&brief)?;
-            } else {
-                println!("{}", terminal_safe(&brief.goal));
-                if !brief.constraints.is_empty() {
-                    println!("Constraints:");
-                    for constraint in brief.constraints {
-                        println!("- {}", terminal_safe(&constraint));
-                    }
-                }
-                if !brief.verification_commands.is_empty() {
-                    println!("Verification:");
-                    for command in brief.verification_commands {
-                        println!("- {}", terminal_safe(&command));
-                    }
-                }
+        }
+        if !brief.verification_commands.is_empty() {
+            println!("Verification:");
+            for command in brief.verification_commands {
+                println!("- {}", terminal_safe(&command));
             }
+        }
+    }
     Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn set(store: &mut ContextStore, key: String, value: String, scope: ContextScopeArgs, worker: Option<String>, worker_id: Option<String>, json: bool) -> Result<()> {
-            let scope = scope.resolve()?;
-            let (_label, worker_id) = context_worker(worker, worker_id)?;
-            let entry = store
-                .set_entry(scope, &key, &value, Some(&worker_id))
-                .map_err(|error| eyre!("{error}"))?;
-            if json {
-                print_json_line(&entry)?;
-            } else {
-                println!("Set {} (v{})", entry.key, entry.version);
-            }
+pub(super) fn set(
+    store: &mut ContextStore,
+    key: String,
+    value: String,
+    scope: ContextScopeArgs,
+    worker: Option<String>,
+    worker_id: Option<String>,
+    json: bool,
+) -> Result<()> {
+    let scope = scope.resolve()?;
+    let (_label, worker_id) = context_worker(worker, worker_id)?;
+    let entry = store
+        .set_entry(scope, &key, &value, Some(&worker_id))
+        .map_err(|error| eyre!("{error}"))?;
+    if json {
+        print_json_line(&entry)?;
+    } else {
+        println!("Set {} (v{})", entry.key, entry.version);
+    }
     Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn get(store: &mut ContextStore, key: String, scope: ContextScopeArgs, json: bool) -> Result<()> {
-            let scope = scope.resolve()?;
-            let entry = store
-                .entry(scope, &key)
-                .map_err(|error| eyre!("{error}"))?
-                .ok_or_else(|| eyre!("no context entry named {key}"))?;
-            if json {
-                print_json_line(&entry)?;
-            } else {
-                println!("{}", terminal_safe(&entry.value));
-            }
+pub(super) fn get(
+    store: &mut ContextStore,
+    key: String,
+    scope: ContextScopeArgs,
+    json: bool,
+) -> Result<()> {
+    let scope = scope.resolve()?;
+    let entry = store
+        .entry(scope, &key)
+        .map_err(|error| eyre!("{error}"))?
+        .ok_or_else(|| eyre!("no context entry named {key}"))?;
+    if json {
+        print_json_line(&entry)?;
+    } else {
+        println!("{}", terminal_safe(&entry.value));
+    }
     Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn list(store: &mut ContextStore, scope: ContextScopeArgs, json: bool) -> Result<()> {
-            let scope = scope.resolve()?;
-            if json {
-                let written = store
-                    .fold_entries(scope, Ok(()), |result: std::io::Result<()>, entry| {
-                        result.and_then(|()| {
-                            let stdout = std::io::stdout();
-                            let mut out = stdout.lock();
-                            serde_json::to_writer(&mut out, &entry)
-                                .map_err(std::io::Error::other)?;
-                            out.write_all(b"\n")?;
-                            out.flush()
-                        })
-                    })
-                    .map_err(|error| eyre!("{error}"))?;
-                written?;
-            } else {
-                let written = store
-                    .fold_entry_keys(
-                        scope,
-                        Ok(()),
-                        |result: std::io::Result<()>, key, version| {
-                            result.and_then(|()| {
-                                writeln!(std::io::stdout().lock(), "{key}\tv{version}")
-                            })
-                        },
-                    )
-                    .map_err(|error| eyre!("{error}"))?;
-                written?;
-            }
+    let scope = scope.resolve()?;
+    if json {
+        let written = store
+            .fold_entries(scope, Ok(()), |result: std::io::Result<()>, entry| {
+                result.and_then(|()| {
+                    let stdout = std::io::stdout();
+                    let mut out = stdout.lock();
+                    serde_json::to_writer(&mut out, &entry).map_err(std::io::Error::other)?;
+                    out.write_all(b"\n")?;
+                    out.flush()
+                })
+            })
+            .map_err(|error| eyre!("{error}"))?;
+        written?;
+    } else {
+        let written = store
+            .fold_entry_keys(
+                scope,
+                Ok(()),
+                |result: std::io::Result<()>, key, version| {
+                    result.and_then(|()| writeln!(std::io::stdout().lock(), "{key}\tv{version}"))
+                },
+            )
+            .map_err(|error| eyre!("{error}"))?;
+        written?;
+    }
     Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn handoff(store: &mut ContextStore, scope: ContextScopeArgs, summary: String, files: Vec<PathBuf>, branch: Option<String>, status: CliVerificationStatus, questions: Vec<String>, worker: Option<String>, worker_id: Option<String>, json: bool) -> Result<()> {
-            let scope = scope.resolve()?;
-            let (label, worker_id) = context_worker(worker, worker_id)?;
-            let handoff = HandoffRecord {
-                worker: worker_id,
-                summary: summary.into(),
-                changed_files: files,
-                branch: branch.map(Into::into),
-                verification_status: status.into(),
-                open_questions: questions.into_iter().map(Into::into).collect(),
-                updated_at: Utc::now(),
-            };
-            let overlaps = store
-                .record_handoff_with_overlaps(scope, &handoff, &label)
-                .map_err(|error| eyre!("{error}"))?;
-            if json {
-                print_json_line(&serde_json::json!({
-                    "handoff": handoff,
-                    "overlaps": overlaps,
-                }))?;
-            } else {
-                println!("Recorded handoff for {}", terminal_safe(&label.to_string()));
-                for overlap in &overlaps {
-                    eprintln!(
-                        "warning: {} overlaps {} owned by {}",
-                        terminal_safe(&overlap.changed_file),
-                        terminal_safe(&overlap.owned_glob),
-                        terminal_safe(&overlap.label.to_string())
-                    );
-                }
-            }
+pub(super) fn handoff(
+    store: &mut ContextStore,
+    scope: ContextScopeArgs,
+    summary: String,
+    files: Vec<PathBuf>,
+    branch: Option<String>,
+    status: CliVerificationStatus,
+    questions: Vec<String>,
+    worker: Option<String>,
+    worker_id: Option<String>,
+    json: bool,
+) -> Result<()> {
+    let scope = scope.resolve()?;
+    let (label, worker_id) = context_worker(worker, worker_id)?;
+    let handoff = HandoffRecord {
+        worker: worker_id,
+        summary: summary.into(),
+        changed_files: files,
+        branch: branch.map(Into::into),
+        verification_status: status.into(),
+        open_questions: questions.into_iter().map(Into::into).collect(),
+        updated_at: Utc::now(),
+    };
+    let overlaps = store
+        .record_handoff_with_overlaps(scope, &handoff, &label)
+        .map_err(|error| eyre!("{error}"))?;
+    if json {
+        print_json_line(&serde_json::json!({
+            "handoff": handoff,
+            "overlaps": overlaps,
+        }))?;
+    } else {
+        println!("Recorded handoff for {}", terminal_safe(&label.to_string()));
+        for overlap in &overlaps {
+            eprintln!(
+                "warning: {} overlaps {} owned by {}",
+                terminal_safe(&overlap.changed_file),
+                terminal_safe(&overlap.owned_glob),
+                terminal_safe(&overlap.label.to_string())
+            );
+        }
+    }
     Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn own(store: &mut ContextStore, scope: ContextScopeArgs, globs: Vec<String>, worktree: Option<PathBuf>, branch: Option<String>, worker: Option<String>, worker_id: Option<String>, json: bool) -> Result<()> {
-            let scope = scope.resolve()?;
-            if globs.is_empty() {
-                bail!("pass at least one --glob");
-            }
-            let (label, worker_id) = context_worker(worker, worker_id)?;
-            let worktree = match worktree {
-                Some(worktree) if worktree.is_absolute() => worktree,
-                Some(worktree) => std::env::current_dir()
-                    .map_err(|error| eyre!("cannot resolve current worktree: {error}"))?
-                    .join(worktree),
-                None => std::env::current_dir()
-                    .map_err(|error| eyre!("cannot resolve current worktree: {error}"))?,
-            };
-            let worktree = std::fs::canonicalize(&worktree)
-                .unwrap_or_else(|_| hl_engine::context::normalize_path_components(&worktree));
-            let ownership = OwnershipRecord {
-                worker: worker_id,
-                label: label.clone(),
-                worktree,
-                branch: branch.map(Into::into),
-                globs: globs.into_iter().map(Into::into).collect(),
-            };
-            let overlaps = store
-                .claim_ownership(scope, &ownership)
-                .map_err(|error| eyre!("{error}"))?;
-            if json {
-                print_json_line(&serde_json::json!({
-                    "ownership": ownership,
-                    "overlaps": overlaps,
-                }))?;
-            } else {
-                println!(
-                    "Recorded ownership for {}",
-                    terminal_safe(&label.to_string())
-                );
-                for overlap in &overlaps {
-                    eprintln!(
-                        "warning: {} may overlap {} owned by {}",
-                        terminal_safe(&overlap.requested_glob),
-                        terminal_safe(&overlap.owned_glob),
-                        terminal_safe(&overlap.label.to_string())
-                    );
-                }
-            }
+pub(super) fn own(
+    store: &mut ContextStore,
+    scope: ContextScopeArgs,
+    globs: Vec<String>,
+    worktree: Option<PathBuf>,
+    branch: Option<String>,
+    worker: Option<String>,
+    worker_id: Option<String>,
+    json: bool,
+) -> Result<()> {
+    let scope = scope.resolve()?;
+    if globs.is_empty() {
+        bail!("pass at least one --glob");
+    }
+    let (label, worker_id) = context_worker(worker, worker_id)?;
+    let worktree = match worktree {
+        Some(worktree) if worktree.is_absolute() => worktree,
+        Some(worktree) => std::env::current_dir()
+            .map_err(|error| eyre!("cannot resolve current worktree: {error}"))?
+            .join(worktree),
+        None => std::env::current_dir()
+            .map_err(|error| eyre!("cannot resolve current worktree: {error}"))?,
+    };
+    let worktree = std::fs::canonicalize(&worktree)
+        .unwrap_or_else(|_| hl_engine::context::normalize_path_components(&worktree));
+    let ownership = OwnershipRecord {
+        worker: worker_id,
+        label: label.clone(),
+        worktree,
+        branch: branch.map(Into::into),
+        globs: globs.into_iter().map(Into::into).collect(),
+    };
+    let overlaps = store
+        .claim_ownership(scope, &ownership)
+        .map_err(|error| eyre!("{error}"))?;
+    if json {
+        print_json_line(&serde_json::json!({
+            "ownership": ownership,
+            "overlaps": overlaps,
+        }))?;
+    } else {
+        println!(
+            "Recorded ownership for {}",
+            terminal_safe(&label.to_string())
+        );
+        for overlap in &overlaps {
+            eprintln!(
+                "warning: {} may overlap {} owned by {}",
+                terminal_safe(&overlap.requested_glob),
+                terminal_safe(&overlap.owned_glob),
+                terminal_safe(&overlap.label.to_string())
+            );
+        }
+    }
     Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn overlaps(store: &mut ContextStore, scope: ContextScopeArgs, globs: Vec<String>, worker: Option<String>, worker_id: Option<String>, json: bool) -> Result<()> {
-            let scope = scope.resolve()?;
-            if globs.is_empty() {
-                bail!("pass at least one --glob");
-            }
-            let exclude_worker = resolve_overlap_exclusion(store, scope, worker, worker_id)?;
-            let overlaps = store
-                .ownership_overlaps(scope, &globs, exclude_worker.as_ref())
-                .map_err(|error| eyre!("{error}"))?;
-            for overlap in overlaps {
+pub(super) fn overlaps(
+    store: &mut ContextStore,
+    scope: ContextScopeArgs,
+    globs: Vec<String>,
+    worker: Option<String>,
+    worker_id: Option<String>,
+    json: bool,
+) -> Result<()> {
+    let scope = scope.resolve()?;
+    if globs.is_empty() {
+        bail!("pass at least one --glob");
+    }
+    let exclude_worker = resolve_overlap_exclusion(store, scope, worker, worker_id)?;
+    let overlaps = store
+        .ownership_overlaps(scope, &globs, exclude_worker.as_ref())
+        .map_err(|error| eyre!("{error}"))?;
+    for overlap in overlaps {
+        if json {
+            print_json_line(&overlap)?;
+        } else {
+            println!(
+                "{}\t{}\t{}",
+                terminal_safe(&overlap.label.to_string()),
+                terminal_safe(&overlap.owned_glob),
+                terminal_safe(&overlap.requested_glob)
+            );
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn ownership(
+    store: &mut ContextStore,
+    scope: ContextScopeArgs,
+    json: bool,
+) -> Result<()> {
+    let scope = scope.resolve()?;
+    let written = store
+        .fold_ownership(scope, Ok(()), |result: std::io::Result<()>, ownership| {
+            result.and_then(|()| {
+                let stdout = std::io::stdout();
+                let mut out = stdout.lock();
                 if json {
-                    print_json_line(&overlap)?;
+                    serde_json::to_writer(&mut out, &ownership).map_err(std::io::Error::other)?;
+                    out.write_all(b"\n")?;
+                    out.flush()
                 } else {
-                    println!(
-                        "{}\t{}\t{}",
-                        terminal_safe(&overlap.label.to_string()),
-                        terminal_safe(&overlap.owned_glob),
-                        terminal_safe(&overlap.requested_glob)
-                    );
+                    write!(
+                        out,
+                        "{}\t{}\t",
+                        terminal_safe(&ownership.label.to_string()),
+                        terminal_safe(ownership.branch.as_deref().unwrap_or("-"))
+                    )?;
+                    for (index, glob) in ownership.globs.iter().enumerate() {
+                        if index > 0 {
+                            out.write_all(b",")?;
+                        }
+                        write!(out, "{}", terminal_safe(glob))?;
+                    }
+                    writeln!(out)
                 }
-            }
+            })
+        })
+        .map_err(|error| eyre!("{error}"))?;
+    written?;
     Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn ownership(store: &mut ContextStore, scope: ContextScopeArgs, json: bool) -> Result<()> {
-            let scope = scope.resolve()?;
-            let written = store
-                .fold_ownership(scope, Ok(()), |result: std::io::Result<()>, ownership| {
+pub(super) fn handoffs(
+    store: &mut ContextStore,
+    scope: ContextScopeArgs,
+    json: bool,
+    full: bool,
+    limit: usize,
+) -> Result<()> {
+    let scope = scope.resolve()?;
+    if limit == 0 {
+        bail!("--limit must be at least 1");
+    }
+    if full {
+        let written = store
+            .fold_handoffs(
+                scope,
+                limit,
+                Ok(()),
+                |result: std::io::Result<()>, handoff| {
                     result.and_then(|()| {
                         let stdout = std::io::stdout();
                         let mut out = stdout.lock();
                         if json {
-                            serde_json::to_writer(&mut out, &ownership)
+                            serde_json::to_writer(&mut out, &handoff)
                                 .map_err(std::io::Error::other)?;
                             out.write_all(b"\n")?;
                             out.flush()
                         } else {
-                            write!(
+                            writeln!(
                                 out,
-                                "{}\t{}\t",
-                                terminal_safe(&ownership.label.to_string()),
-                                terminal_safe(ownership.branch.as_deref().unwrap_or("-"))
-                            )?;
-                            for (index, glob) in ownership.globs.iter().enumerate() {
-                                if index > 0 {
-                                    out.write_all(b",")?;
-                                }
-                                write!(out, "{}", terminal_safe(glob))?;
-                            }
-                            writeln!(out)
+                                "{}\t{}\t{}",
+                                terminal_safe(&handoff.worker.to_string()),
+                                verification_status_name(handoff.verification_status),
+                                terminal_safe(&handoff.summary)
+                            )
                         }
                     })
-                })
-                .map_err(|error| eyre!("{error}"))?;
-            written?;
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn handoffs(store: &mut ContextStore, scope: ContextScopeArgs, json: bool, full: bool, limit: usize) -> Result<()> {
-            let scope = scope.resolve()?;
-            if limit == 0 {
-                bail!("--limit must be at least 1");
-            }
-            if full {
-                let written = store
-                    .fold_handoffs(
-                        scope,
-                        limit,
-                        Ok(()),
-                        |result: std::io::Result<()>, handoff| {
-                            result.and_then(|()| {
-                                let stdout = std::io::stdout();
-                                let mut out = stdout.lock();
-                                if json {
-                                    serde_json::to_writer(&mut out, &handoff)
-                                        .map_err(std::io::Error::other)?;
-                                    out.write_all(b"\n")?;
-                                    out.flush()
-                                } else {
-                                    writeln!(
-                                        out,
-                                        "{}\t{}\t{}",
-                                        terminal_safe(&handoff.worker.to_string()),
-                                        verification_status_name(handoff.verification_status),
-                                        terminal_safe(&handoff.summary)
-                                    )
-                                }
-                            })
-                        },
-                    )
-                    .map_err(|error| eyre!("{error}"))?;
-                written?;
+                },
+            )
+            .map_err(|error| eyre!("{error}"))?;
+        written?;
+    } else {
+        let stdout = std::io::stdout();
+        let mut out = stdout.lock();
+        for handoff in store
+            .handoff_previews(scope, limit)
+            .map_err(|error| eyre!("{error}"))?
+        {
+            if json {
+                serde_json::to_writer(&mut out, &handoff)?;
+                out.write_all(b"\n")?;
             } else {
-                let stdout = std::io::stdout();
-                let mut out = stdout.lock();
-                for handoff in store
-                    .handoff_previews(scope, limit)
-                    .map_err(|error| eyre!("{error}"))?
-                {
-                    if json {
-                        serde_json::to_writer(&mut out, &handoff)?;
-                        out.write_all(b"\n")?;
-                    } else {
-                        writeln!(
-                            out,
-                            "{}\t{}\t{}\t{}",
-                            terminal_safe(&handoff.label.to_string()),
-                            verification_status_name(handoff.verification_status),
-                            terminal_safe(&handoff.summary_preview),
-                            handoff.updated_at.to_rfc3339()
-                        )?;
-                    }
-                }
-                out.flush()?;
+                writeln!(
+                    out,
+                    "{}\t{}\t{}\t{}",
+                    terminal_safe(&handoff.label.to_string()),
+                    verification_status_name(handoff.verification_status),
+                    terminal_safe(&handoff.summary_preview),
+                    handoff.updated_at.to_rfc3339()
+                )?;
             }
+        }
+        out.flush()?;
+    }
     Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn watch(store: &mut ContextStore, scope: ContextScopeArgs, json: bool, after: Option<u64>, once: bool, interval_ms: u64) -> Result<()> {
-            let scope = scope.resolve()?;
-            let mut sequence = match after {
-                Some(after) => after,
-                None => store
-                    .latest_sequence(scope)
-                    .map_err(|error| eyre!("{error}"))?,
-            };
-            const WATCH_BATCH_SIZE: usize = 100;
-            loop {
-                let updates = store
-                    .updates_since(scope, sequence, WATCH_BATCH_SIZE)
-                    .map_err(|error| eyre!("{error}"))?;
-                let page_len = updates.len();
-                for update in updates {
-                    sequence = sequence.max(update.sequence);
-                    if json {
-                        print_json_line(&update_json(&update))?;
-                    } else {
-                        println!(
-                            "{}\t{:?}\t{}\t{}",
-                            update.sequence,
-                            update.kind,
-                            update.subject.as_deref().unwrap_or("-"),
-                            update
-                                .worker
-                                .as_ref()
-                                .map(ToString::to_string)
-                                .map(|worker| terminal_safe(&worker).into_owned())
-                                .unwrap_or_else(|| "-".into())
-                        );
-                    }
-                }
-                if once {
-                    if page_len < WATCH_BATCH_SIZE {
-                        break;
-                    }
-                    continue;
-                }
-                std::thread::sleep(Duration::from_millis(interval_ms.max(10)));
+pub(super) fn watch(
+    store: &mut ContextStore,
+    scope: ContextScopeArgs,
+    json: bool,
+    after: Option<u64>,
+    once: bool,
+    interval_ms: u64,
+) -> Result<()> {
+    let scope = scope.resolve()?;
+    let mut sequence = match after {
+        Some(after) => after,
+        None => store
+            .latest_sequence(scope)
+            .map_err(|error| eyre!("{error}"))?,
+    };
+    const WATCH_BATCH_SIZE: usize = 100;
+    loop {
+        let updates = store
+            .updates_since(scope, sequence, WATCH_BATCH_SIZE)
+            .map_err(|error| eyre!("{error}"))?;
+        let page_len = updates.len();
+        for update in updates {
+            sequence = sequence.max(update.sequence);
+            if json {
+                print_json_line(&update_json(&update))?;
+            } else {
+                println!(
+                    "{}\t{:?}\t{}\t{}",
+                    update.sequence,
+                    update.kind,
+                    update.subject.as_deref().unwrap_or("-"),
+                    update
+                        .worker
+                        .as_ref()
+                        .map(ToString::to_string)
+                        .map(|worker| terminal_safe(&worker).into_owned())
+                        .unwrap_or_else(|| "-".into())
+                );
             }
+        }
+        if once {
+            if page_len < WATCH_BATCH_SIZE {
+                break;
+            }
+            continue;
+        }
+        std::thread::sleep(Duration::from_millis(interval_ms.max(10)));
+    }
     Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn preamble(store: &mut ContextStore, scope: ContextScopeArgs, max_bytes: usize) -> Result<()> {
-            let scope = scope.resolve()?;
-            if max_bytes == 0 {
-                bail!("--max-bytes must be at least 1");
-            }
-            let preamble = store
-                .render_preamble(scope, max_bytes)
-                .map_err(|error| eyre!("{error}"))?;
-            print!("{}", truncate_bytes(&terminal_safe(&preamble), max_bytes));
+pub(super) fn preamble(
+    store: &mut ContextStore,
+    scope: ContextScopeArgs,
+    max_bytes: usize,
+) -> Result<()> {
+    let scope = scope.resolve()?;
+    if max_bytes == 0 {
+        bail!("--max-bytes must be at least 1");
+    }
+    let preamble = store
+        .render_preamble(scope, max_bytes)
+        .map_err(|error| eyre!("{error}"))?;
+    print!("{}", truncate_bytes(&terminal_safe(&preamble), max_bytes));
     Ok(())
 }
-
