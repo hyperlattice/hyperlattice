@@ -164,21 +164,21 @@ pub(super) fn watch(store: &mut ContextStore, scope: ContextScopeArgs, json: boo
                     if !key.is_empty() || !key_prefix.is_empty() {
                         bail!("--worker cannot be combined with --key or --key-prefix");
                     }
-                    let Some(worker_kind) = kind.first().copied() else {
-                        bail!("--worker requires --kind handoff or --kind ownership");
-                    };
-                    if !matches!(
-                        worker_kind,
-                        CliContextUpdateKind::Handoff | CliContextUpdateKind::Ownership
-                    ) || kind.iter().any(|kind| *kind != worker_kind)
+                    if kind.is_empty()
+                        || kind.iter().any(|kind| {
+                            !matches!(
+                                *kind,
+                                CliContextUpdateKind::Handoff | CliContextUpdateKind::Ownership
+                            )
+                        })
                     {
                         bail!("--worker requires --kind handoff or --kind ownership");
                     }
                     if coalesce {
                         store
-                            .coalesced_updates_since_workers(
+                            .coalesced_updates_since_worker_kinds(
                                 scope,
-                                worker_kind.into(),
+                                &update_kinds,
                                 &workers,
                                 sequence,
                                 WATCH_BATCH_SIZE,
@@ -186,9 +186,9 @@ pub(super) fn watch(store: &mut ContextStore, scope: ContextScopeArgs, json: boo
                             .map_err(|error| eyre!("{error}"))?
                     } else {
                         store
-                            .updates_since_workers(
+                            .updates_since_worker_kinds(
                                 scope,
-                                worker_kind.into(),
+                                &update_kinds,
                                 &workers,
                                 sequence,
                                 WATCH_BATCH_SIZE,

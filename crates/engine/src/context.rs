@@ -1158,6 +1158,111 @@ mod tests {
     }
 
     #[test]
+    fn worker_kind_updates_merge_requested_matrix() {
+        let (_dir, mut store) = store();
+        let (worker_a, label_a) = labeled_worker("worker-a");
+        let (worker_b, label_b) = labeled_worker("worker-b");
+        let (worker_c, label_c) = labeled_worker("worker-c");
+        for (worker, label) in [
+            (worker_a, &label_a),
+            (worker_b, &label_b),
+            (worker_c, &label_c),
+        ] {
+            let ownership = OwnershipRecord {
+                worker,
+                label: label.clone(),
+                worktree: PathBuf::from("/tmp/worktree"),
+                branch: None,
+                globs: vec![],
+            };
+            store.set_ownership(scope(), &ownership).unwrap();
+            let handoff = HandoffRecord {
+                worker,
+                summary: "first".into(),
+                changed_files: vec![],
+                branch: None,
+                verification_status: VerificationStatus::Ok,
+                open_questions: vec![],
+                updated_at: chrono::Utc::now(),
+            };
+            store.record_handoff(scope(), &handoff, label).unwrap();
+        }
+        for (worker, label) in [(worker_a, &label_a), (worker_b, &label_b)] {
+            let ownership = OwnershipRecord {
+                worker,
+                label: label.clone(),
+                worktree: PathBuf::from("/tmp/worktree"),
+                branch: None,
+                globs: vec!["src/**".into()],
+            };
+            store.set_ownership(scope(), &ownership).unwrap();
+            let handoff = HandoffRecord {
+                worker,
+                summary: "second".into(),
+                changed_files: vec![],
+                branch: None,
+                verification_status: VerificationStatus::Ok,
+                open_questions: vec![],
+                updated_at: chrono::Utc::now(),
+            };
+            store.record_handoff(scope(), &handoff, label).unwrap();
+        }
+        let kinds = vec![
+            ContextUpdateKind::Ownership,
+            ContextUpdateKind::Handoff,
+            ContextUpdateKind::Ownership,
+        ];
+        let workers = vec![worker_a, worker_b, worker_a];
+
+        let updates = store
+            .updates_since_worker_kinds(scope(), &kinds, &workers, 0, 20)
+            .unwrap();
+        assert_eq!(
+            updates
+                .iter()
+                .map(|update| update.sequence)
+                .collect::<Vec<_>>(),
+            vec![1, 2, 3, 4, 7, 8, 9, 10]
+        );
+        assert!(
+            updates.iter().all(|update| {
+                update.worker == Some(worker_a) || update.worker == Some(worker_b)
+            })
+        );
+        let updates = store
+            .updates_since_worker_kinds(scope(), &kinds, &workers, 0, 4)
+            .unwrap();
+        assert_eq!(
+            updates
+                .iter()
+                .map(|update| update.sequence)
+                .collect::<Vec<_>>(),
+            vec![1, 2, 3, 4]
+        );
+        let updates = store
+            .coalesced_updates_since_worker_kinds(scope(), &kinds, &workers, 0, 20)
+            .unwrap();
+        assert_eq!(
+            updates
+                .iter()
+                .map(|update| update.sequence)
+                .collect::<Vec<_>>(),
+            vec![7, 8, 9, 10]
+        );
+        assert!(
+            store
+                .updates_since_worker_kinds(scope(), &[], &workers, 0, 10)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            store
+                .updates_since_worker_kinds(scope(), &[ContextUpdateKind::Entry], &workers, 0, 10)
+                .is_err()
+        );
+    }
+
+    #[test]
     fn multi_worker_updates_merge_requested_workers() {
         let (_dir, mut store) = store();
         let (worker_a, label_a) = labeled_worker("worker-a");
