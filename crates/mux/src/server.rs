@@ -2198,7 +2198,34 @@ fn pane_list_revision(inner: &Inner, session_id: Option<&SessionId>) -> u64 {
         if let Some(window) = window {
             pane_revision = pane_list_mix_bytes(pane_revision, window.id.as_str().as_bytes());
         }
-        pane_revision = pane_list_mix_u64(pane_revision, pane.dirty.load(Ordering::Relaxed));
+        {
+            let label = pane.label.read().unwrap();
+            pane_revision = pane_list_mix_u64(pane_revision, u64::from(label.is_some()));
+            if let Some(label) = label.as_ref() {
+                pane_revision = pane_list_mix_bytes(pane_revision, label.as_bytes());
+            }
+        }
+        {
+            let core = pane.core.lock().unwrap();
+            let (status, status_code) = match core.status {
+                PaneStatus::Running => (0_u64, 0_u64),
+                PaneStatus::Exited(code) => (1_u64, code as u32 as u64),
+                PaneStatus::Closed => (2_u64, 0_u64),
+            };
+            pane_revision = pane_list_mix_u64(pane_revision, status);
+            pane_revision = pane_list_mix_u64(pane_revision, status_code);
+            pane_revision = pane_list_mix_u64(pane_revision, u64::from(core.rows));
+            pane_revision = pane_list_mix_u64(pane_revision, u64::from(core.cols));
+            pane_revision = pane_list_mix_u64(pane_revision, core.output_bytes);
+            pane_revision = pane_list_mix_u64(pane_revision, u64::from(core.title.is_some()));
+            if let Some(title) = core.title.as_ref() {
+                pane_revision = pane_list_mix_bytes(pane_revision, title.as_bytes());
+            }
+        }
+        pane_revision = pane_list_mix_u64(
+            pane_revision,
+            u64::from(pane.input_locked.load(Ordering::Relaxed)),
+        );
         if let Some(session) = inner.sessions.get(&pane_session) {
             pane_revision = pane_list_mix_u64(pane_revision, session.revision);
         }
@@ -3413,7 +3440,6 @@ fn rename_target(
                     .and_then(|pane| inner.panes.get(pane))
                     .ok_or_else(|| eyre!("pane closed before it could be renamed"))?;
                 *pane.label.write().unwrap() = label.clone();
-                pane.dirty.fetch_add(1, Ordering::Relaxed);
             }
             "window" => {
                 let session = inner
