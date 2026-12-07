@@ -927,13 +927,28 @@ impl ContextStore {
         let mut output = String::with_capacity(max_bytes.min(4096));
         push_bounded(&mut output, "# Shared context\n", max_bytes);
         push_bounded(&mut output, &format!("Scope: {scope}\n"), max_bytes);
-        let brief_preview = self
-            .connection
-            .prepare_cached("SELECT preamble_preview FROM briefs INDEXED BY briefs_scope_preamble WHERE scope = ?1")?
-            .query_row(params![scope.storage_key()], |row| row.get::<_, String>(0))
-            .optional()?;
+        let brief_preview = if max_bytes <= BRIEF_PREAMBLE_PREVIEW_BYTES {
+            self.connection
+                .prepare_cached(
+                    "SELECT preamble_preview FROM briefs INDEXED BY briefs_scope_preamble WHERE scope = ?1",
+                )?
+                .query_row(params![scope.storage_key()], |row| {
+                    row.get::<_, String>(0)
+                })
+                .optional()?
+        } else {
+            None
+        };
         if let Some(brief_preview) = brief_preview {
             push_bounded(&mut output, &brief_preview, max_bytes);
+        } else if let Some(brief) = self.brief(scope)? {
+            push_brief_preamble(
+                &mut output,
+                &brief.goal,
+                &brief.constraints,
+                &brief.verification_commands,
+                max_bytes,
+            );
         }
         let mut ownership_statement = self.connection.prepare_cached(
             "SELECT worker, owned_globs_preview FROM ownership WHERE scope = ?1 ORDER BY worker",
@@ -1001,30 +1016,42 @@ fn brief_preamble_preview(
     verification_commands: &[String],
 ) -> String {
     let mut output = String::new();
-    push_bounded(&mut output, "Goal: ", BRIEF_PREAMBLE_PREVIEW_BYTES);
-    push_bounded(&mut output, goal, BRIEF_PREAMBLE_PREVIEW_BYTES);
-    push_bounded(&mut output, "\n", BRIEF_PREAMBLE_PREVIEW_BYTES);
+    push_brief_preamble(
+        &mut output,
+        goal,
+        constraints,
+        verification_commands,
+        BRIEF_PREAMBLE_PREVIEW_BYTES,
+    );
+    output
+}
+
+fn push_brief_preamble(
+    output: &mut String,
+    goal: &str,
+    constraints: &[String],
+    verification_commands: &[String],
+    max_bytes: usize,
+) {
+    push_bounded(output, "Goal: ", max_bytes);
+    push_bounded(output, goal, max_bytes);
+    push_bounded(output, "\n", max_bytes);
     if !constraints.is_empty() {
-        push_bounded(&mut output, "Constraints:\n", BRIEF_PREAMBLE_PREVIEW_BYTES);
+        push_bounded(output, "Constraints:\n", max_bytes);
         for constraint in constraints {
-            push_bounded(&mut output, "- ", BRIEF_PREAMBLE_PREVIEW_BYTES);
-            push_bounded(&mut output, constraint, BRIEF_PREAMBLE_PREVIEW_BYTES);
-            push_bounded(&mut output, "\n", BRIEF_PREAMBLE_PREVIEW_BYTES);
+            push_bounded(output, "- ", max_bytes);
+            push_bounded(output, constraint, max_bytes);
+            push_bounded(output, "\n", max_bytes);
         }
     }
     if !verification_commands.is_empty() {
-        push_bounded(
-            &mut output,
-            "Verification commands:\n",
-            BRIEF_PREAMBLE_PREVIEW_BYTES,
-        );
+        push_bounded(output, "Verification commands:\n", max_bytes);
         for command in verification_commands {
-            push_bounded(&mut output, "- ", BRIEF_PREAMBLE_PREVIEW_BYTES);
-            push_bounded(&mut output, command, BRIEF_PREAMBLE_PREVIEW_BYTES);
-            push_bounded(&mut output, "\n", BRIEF_PREAMBLE_PREVIEW_BYTES);
+            push_bounded(output, "- ", max_bytes);
+            push_bounded(output, command, max_bytes);
+            push_bounded(output, "\n", max_bytes);
         }
     }
-    output
 }
 
 fn table_has_column(connection: &Connection, table: &str, column: &str) -> Result<bool> {
@@ -1846,6 +1873,23 @@ mod tests {
         assert!(!preamble.contains("-tail"), "{preamble}");
         assert!(!preamble.contains("- verify"), "{preamble}");
         assert!(!preamble.contains("do-not-inject"));
+    }
+
+    #[test]
+    fn larger_preambles_decode_briefs_beyond_the_preview_budget() {
+        let (_dir, mut store) = store();
+        let constraint = "x".repeat(5000);
+        store
+            .set_brief(
+                scope(),
+                "goal",
+                std::slice::from_ref(&constraint),
+                &["verify".to_owned()],
+            )
+            .unwrap();
+        let preamble = store.render_preamble(scope(), 8192).unwrap();
+        assert!(preamble.contains(&constraint), "{preamble}");
+        assert!(preamble.contains("- verify"), "{preamble}");
     }
 
     #[test]
