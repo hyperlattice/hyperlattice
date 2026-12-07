@@ -1015,6 +1015,12 @@ fn ownership_overlaps_in(
 }
 
 fn normalized_changed_file(path: &Path) -> Result<String> {
+    if path.is_absolute()
+        && let Ok(current_dir) = std::env::current_dir()
+        && let Ok(relative) = path.strip_prefix(current_dir)
+    {
+        return normalized_changed_file(relative);
+    }
     let mut components = Vec::new();
     for component in path.components() {
         match component {
@@ -1040,6 +1046,13 @@ fn normalized_changed_file(path: &Path) -> Result<String> {
         return Err(invalid("changed file path cannot be empty"));
     }
     Ok(normalized)
+}
+
+fn normalized_glob_pattern(glob: &str) -> String {
+    glob.split('/')
+        .filter(|component| *component != ".")
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 fn ownership_edit_overlaps_in(
@@ -1094,7 +1107,7 @@ fn ownership_edit_overlaps_in(
             let Ok(Some(owned_glob)) = owned_glob else {
                 continue;
             };
-            let matcher = globset::Glob::new(&owned_glob)
+            let matcher = globset::Glob::new(&normalized_glob_pattern(&owned_glob))
                 .map(|glob| glob.compile_matcher())
                 .ok();
             if !matcher.is_some_and(|matcher| matcher.is_match(&changed_file)) {
@@ -1789,6 +1802,38 @@ mod tests {
             .unwrap();
         assert_eq!(overlaps.len(), 1);
         assert_eq!(store.handoffs(scope()).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn ownership_edit_overlaps_normalize_dot_globs_and_current_dir_absolute_paths() {
+        let (_dir, mut store) = store();
+        store
+            .set_ownership(
+                scope(),
+                &OwnershipRecord {
+                    worker: WorkerLabel::new("worker-a"),
+                    worktree_path: None,
+                    branch: None,
+                    owned_globs: vec!["./src/**".into()],
+                    updated_at: chrono::Utc::now(),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .ownership_edit_overlaps(scope(), &[PathBuf::from("src/lib.rs")], None)
+                .unwrap()
+                .len(),
+            1
+        );
+        let absolute = std::env::current_dir().unwrap().join("src/lib.rs");
+        assert_eq!(
+            store
+                .ownership_edit_overlaps(scope(), &[absolute], None)
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[test]
