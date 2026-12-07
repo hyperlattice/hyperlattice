@@ -4,7 +4,7 @@ use clap::{Subcommand, ValueEnum};
 use eyre::{Result, bail, eyre};
 use hl_core::{
     ContextScope, HandoffRecord, OrchestrationRunId, OwnershipRecord, ProjectId,
-    VerificationStatus, WorkerId, WorkerLabel,
+    VerificationStatus, WorkerLabel,
 };
 use hl_engine::context::{ContextStore, update_json};
 use std::borrow::Cow;
@@ -113,14 +113,9 @@ pub enum ContextCommand {
         scope: ContextScopeArgs,
         #[arg(
             long,
-            help = "Author worker label (defaults to HYPERLATTICE_WORKER_LABEL)"
+            help = "Author worker label (defaults to HYPERLATTICE_WORKER_ID)"
         )]
         worker: Option<String>,
-        #[arg(
-            long,
-            help = "Canonical worker UUID (defaults to HYPERLATTICE_WORKER_ID)"
-        )]
-        worker_id: Option<String>,
         #[arg(long, help = "Print machine-readable JSON")]
         json: bool,
     },
@@ -158,14 +153,9 @@ pub enum ContextCommand {
         questions: Vec<String>,
         #[arg(
             long,
-            help = "Author worker label (defaults to HYPERLATTICE_WORKER_LABEL)"
+            help = "Author worker label (defaults to HYPERLATTICE_WORKER_ID)"
         )]
         worker: Option<String>,
-        #[arg(
-            long,
-            help = "Canonical worker UUID (defaults to HYPERLATTICE_WORKER_ID)"
-        )]
-        worker_id: Option<String>,
         #[arg(long, help = "Print machine-readable JSON")]
         json: bool,
     },
@@ -193,14 +183,20 @@ pub enum ContextCommand {
         worktree: Option<PathBuf>,
         #[arg(long)]
         branch: Option<String>,
-        #[arg(long, help = "Worker label (defaults to HYPERLATTICE_WORKER_LABEL)")]
+        #[arg(long, help = "Worker label (defaults to HYPERLATTICE_WORKER_ID)")]
         worker: Option<String>,
-        #[arg(
-            long,
-            help = "Canonical worker UUID (defaults to HYPERLATTICE_WORKER_ID)"
-        )]
-        worker_id: Option<String>,
         #[arg(long, help = "Print machine-readable JSON")]
+        json: bool,
+    },
+    #[command(about = "Check whether path globs overlap existing ownership")]
+    Overlaps {
+        #[command(flatten)]
+        scope: ContextScopeArgs,
+        #[arg(long = "glob", help = "Path glob to check; repeat for multiple globs")]
+        globs: Vec<String>,
+        #[arg(long, help = "Exclude this worker's existing claims")]
+        worker: Option<String>,
+        #[arg(long, help = "Print newline-delimited JSON")]
         json: bool,
     },
     #[command(about = "List worker ownership records")]
@@ -232,49 +228,18 @@ pub enum ContextCommand {
     },
 }
 
-fn context_worker(
-    explicit_label: Option<String>,
-    explicit_id: Option<String>,
-) -> Result<(WorkerLabel, WorkerId)> {
-    let explicit_id = explicit_id
-        .map(|worker| {
-            worker
-                .parse::<WorkerId>()
-                .map_err(|error| eyre!("invalid worker id: {error}"))
-        })
-        .transpose()?;
-    let env_id = if explicit_id.is_some() {
-        None
-    } else {
-        std::env::var("HYPERLATTICE_WORKER_ID")
-            .ok()
-            .filter(|worker| !worker.trim().is_empty())
-            .map(|worker| {
-                worker
-                    .parse::<WorkerId>()
-                    .map_err(|error| eyre!("invalid HYPERLATTICE_WORKER_ID: {error}"))
-            })
-            .transpose()?
-    };
-    if explicit_label
-        .as_deref()
-        .is_some_and(|worker| worker.trim().is_empty())
-    {
-        bail!("worker label cannot be empty");
+fn context_worker(explicit: Option<String>) -> Result<WorkerLabel> {
+    if let Some(worker) = explicit {
+        if worker.trim().is_empty() {
+            bail!("worker label cannot be empty");
+        }
+        return Ok(WorkerLabel::new(worker));
     }
-    let label = explicit_label
-        .or_else(|| std::env::var("HYPERLATTICE_WORKER_LABEL").ok())
+    let worker = std::env::var("HYPERLATTICE_WORKER_ID")
+        .ok()
         .filter(|worker| !worker.trim().is_empty())
-        .or_else(|| explicit_id.or(env_id).map(|worker| worker.to_string()))
         .unwrap_or_else(|| format!("cli-{}", std::process::id()));
-    if label.trim().is_empty() {
-        bail!("worker label cannot be empty");
-    }
-    let label = WorkerLabel::new(label);
-    let worker_id = explicit_id.or(env_id).ok_or_else(|| {
-        eyre!("pass --worker-id or set HYPERLATTICE_WORKER_ID for worker-authored writes")
-    })?;
-    Ok((label, worker_id))
+    Ok(WorkerLabel::new(worker))
 }
 
 fn terminal_safe(value: &str) -> Cow<'_, str> {
@@ -322,7 +287,6 @@ fn truncate_bytes(value: &str, max_bytes: usize) -> &str {
 
 fn verification_status_name(status: VerificationStatus) -> &'static str {
     match status {
-        VerificationStatus::Unknown => "unknown",
         VerificationStatus::Ok => "ok",
         VerificationStatus::Blocked => "blocked",
         VerificationStatus::Failed => "failed",
@@ -353,9 +317,8 @@ pub fn run(data_dir: PathBuf, command: ContextCommand) -> Result<()> {
             value,
             scope,
             worker,
-            worker_id,
             json,
-        } => commands::set(&mut store, key, value, scope, worker, worker_id, json),
+        } => commands::set(&mut store, key, value, scope, worker, json),
         ContextCommand::Get {
             key,
             scope,
@@ -373,18 +336,22 @@ pub fn run(data_dir: PathBuf, command: ContextCommand) -> Result<()> {
             status,
             questions,
             worker,
-            worker_id,
             json,
-        } => commands::handoff(&mut store, scope, summary, files, branch, status, questions, worker, worker_id, json),
+        } => commands::handoff(&mut store, scope, summary, files, branch, status, questions, worker, json),
         ContextCommand::Own {
             scope,
             globs,
             worktree,
             branch,
             worker,
-            worker_id,
             json,
-        } => commands::own(&mut store, scope, globs, worktree, branch, worker, worker_id, json),
+        } => commands::own(&mut store, scope, globs, worktree, branch, worker, json),
+        ContextCommand::Overlaps {
+            scope,
+            globs,
+            worker,
+            json,
+        } => commands::overlaps(&mut store, scope, globs, worker, json),
         ContextCommand::Ownership {
             scope,
             json,
