@@ -34,6 +34,20 @@ impl fmt::Debug for DevinAcpClient {
     }
 }
 
+fn is_loopback_ws_url(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("ws://") else {
+        return false;
+    };
+    let authority = rest.split('/').next().unwrap_or_default();
+    let authority = authority.rsplit('@').next().unwrap_or_default();
+    let host = if let Some(bracketed) = authority.strip_prefix('[') {
+        bracketed.split(']').next().unwrap_or_default()
+    } else {
+        authority.split(':').next().unwrap_or_default()
+    };
+    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
+}
+
 impl DevinAcpClient {
     pub fn new(
         token: impl Into<String>,
@@ -49,9 +63,7 @@ impl DevinAcpClient {
     ) -> Result<Self, CloudError> {
         let url = url.into();
         let token = token.into();
-        let loopback_ws = url.starts_with("ws://127.0.0.1")
-            || url.starts_with("ws://localhost")
-            || url.starts_with("ws://[::1]");
+        let loopback_ws = is_loopback_ws_url(&url);
         if !(url.starts_with("wss://") || loopback_ws) {
             return Err(CloudError::InvalidConfiguration(
                 "Devin ACP URL must use wss",
@@ -153,49 +165,9 @@ impl DevinAcpClient {
                 _ => None,
             }
         });
-        let (update_tx, mut update_rx) = channel::<schema::UpdateSessionNotification>(128);
         let (completion_tx, mut completion_rx) = channel(prompts.len());
-        let mut on_event = on_event;
-        let processor = tokio::spawn(async move {
-            let mut active = std::collections::HashSet::new();
-            let mut counts = std::collections::HashMap::new();
-            while let Some(notification) = update_rx.recv().await {
-                let session_id = notification.session_id.to_string();
-                let Some(event) = AcpStreamEvent::from_update(notification.update) else {
-                    continue;
-                };
-                let mut completion = None;
-                match &event {
-                    AcpStreamEvent::State(AcpStreamState::Idle { stop_reason }) => {
-                        if active.remove(&session_id) {
-                            completion = Some(stop_reason.clone());
-                        }
-                    }
-                    AcpStreamEvent::State(_) => {
-                        active.insert(session_id.clone());
-                    }
-                    AcpStreamEvent::UserText(_) => {}
-                    AcpStreamEvent::AgentText(_) | AcpStreamEvent::AgentThought(_) => {
-                        active.insert(session_id.clone());
-                    }
-                }
-                let count = counts.entry(session_id.clone()).or_insert(0usize);
-                *count = count.saturating_add(1);
-                let count = *count;
-                on_event(AcpSessionEvent {
-                    session_id: session_id.clone(),
-                    event,
-                });
-                if let Some(stop_reason) = completion
-                    && completion_tx
-                        .send((session_id, stop_reason, count))
-                        .await
-                        .is_err()
-                {
-                    break;
-                }
-            }
-        });
+        let processor =
+            std::sync::Arc::new(std::sync::Mutex::new(AcpStreamProcessor::new(on_event)));
 
         let org_id = self.org_id.clone();
         let (session_ids, mut completions) = Client
@@ -203,10 +175,21 @@ impl DevinAcpClient {
             .on_receive_notification(
                 async move |notification: schema::UpdateSessionNotification,
                             _cx: ConnectionTo<Agent>| {
-                    update_tx
-                        .send(notification)
-                        .await
-                        .map_err(Error::into_internal_error)
+                    let completion = processor
+                        .lock()
+                        .map_err(|_| {
+                            Error::into_internal_error(io::Error::other(
+                                "ACP event processor poisoned",
+                            ))
+                        })?
+                        .handle(notification);
+                    if let Some(completion) = completion {
+                        completion_tx
+                            .send(completion)
+                            .await
+                            .map_err(Error::into_internal_error)?;
+                    }
+                    Ok(())
                 },
                 agent_client_protocol::on_receive_notification!(),
             )
@@ -241,7 +224,11 @@ impl DevinAcpClient {
                     session_ids.iter().cloned().collect();
                 let mut completions = std::collections::HashMap::new();
                 while !remaining.is_empty() {
-                    let Some((session_id, stop_reason, events)) = completion_rx.recv().await else {
+                    let completion = tokio::select! {
+                        _ = cx.incoming_closed() => None,
+                        completion = completion_rx.recv() => completion,
+                    };
+                    let Some((session_id, stop_reason, events)) = completion else {
                         break;
                     };
                     if remaining.remove(&session_id) {
@@ -252,7 +239,6 @@ impl DevinAcpClient {
             })
             .await
             .map_err(|_| CloudError::Transport("Devin ACP streaming session failed"))?;
-        processor.abort();
 
         let mut outcomes = Vec::new();
         for session_id in session_ids {
@@ -271,6 +257,59 @@ impl DevinAcpClient {
     }
 }
 
+struct AcpStreamProcessor<F> {
+    on_event: F,
+    active: std::collections::HashSet<String>,
+    counts: std::collections::HashMap<String, usize>,
+}
+
+impl<F> AcpStreamProcessor<F>
+where
+    F: FnMut(AcpSessionEvent),
+{
+    fn new(on_event: F) -> Self {
+        Self {
+            on_event,
+            active: std::collections::HashSet::new(),
+            counts: std::collections::HashMap::new(),
+        }
+    }
+
+    fn handle(
+        &mut self,
+        notification: schema::UpdateSessionNotification,
+    ) -> Option<(String, String, usize)> {
+        let session_id = notification.session_id.to_string();
+        let event = AcpStreamEvent::from_update(notification.update)?;
+        let mut completion = None;
+        match &event {
+            AcpStreamEvent::State(AcpStreamState::Idle { stop_reason }) => {
+                if self.active.remove(&session_id) {
+                    completion = Some(stop_reason.clone());
+                }
+            }
+            AcpStreamEvent::State(_) => {
+                self.active.insert(session_id.clone());
+            }
+            AcpStreamEvent::UserText(_) | AcpStreamEvent::UserMessageSnapshot { .. } => {}
+            AcpStreamEvent::AgentText(_)
+            | AcpStreamEvent::AgentThought(_)
+            | AcpStreamEvent::AgentMessageSnapshot { .. }
+            | AcpStreamEvent::AgentThoughtSnapshot { .. } => {
+                self.active.insert(session_id.clone());
+            }
+        }
+        let count = self.counts.entry(session_id.clone()).or_insert(0usize);
+        *count = count.saturating_add(1);
+        let count = *count;
+        (self.on_event)(AcpSessionEvent {
+            session_id: session_id.clone(),
+            event,
+        });
+        completion.map(|stop_reason| (session_id, stop_reason, count))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AcpPromptOutcome {
     pub session_id: String,
@@ -286,9 +325,27 @@ pub struct AcpSessionEvent {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AcpStreamEvent {
+    /// Incremental agent text. Chunks with the same ACP message id append.
     AgentText(String),
+    /// Incremental agent reasoning text. Chunks with the same ACP message id append.
     AgentThought(String),
+    /// Incremental user text. Chunks with the same ACP message id append.
     UserText(String),
+    /// Complete agent message content. A repeated message id replaces prior content.
+    AgentMessageSnapshot {
+        message_id: String,
+        text: String,
+    },
+    /// Complete agent reasoning content. A repeated message id replaces prior content.
+    AgentThoughtSnapshot {
+        message_id: String,
+        text: String,
+    },
+    /// Complete user message content. A repeated message id replaces prior content.
+    UserMessageSnapshot {
+        message_id: String,
+        text: String,
+    },
     State(AcpStreamState),
 }
 
@@ -304,6 +361,30 @@ impl AcpStreamEvent {
             schema::SessionUpdate::UserMessageChunk(chunk) => {
                 text_block(chunk.content).map(Self::UserText)
             }
+            schema::SessionUpdate::AgentMessage(message) => message
+                .content
+                .value()
+                .and_then(|content| full_text(content))
+                .map(|text| Self::AgentMessageSnapshot {
+                    message_id: message.message_id.to_string(),
+                    text,
+                }),
+            schema::SessionUpdate::AgentThought(message) => message
+                .content
+                .value()
+                .and_then(|content| full_text(content))
+                .map(|text| Self::AgentThoughtSnapshot {
+                    message_id: message.message_id.to_string(),
+                    text,
+                }),
+            schema::SessionUpdate::UserMessage(message) => message
+                .content
+                .value()
+                .and_then(|content| full_text(content))
+                .map(|text| Self::UserMessageSnapshot {
+                    message_id: message.message_id.to_string(),
+                    text,
+                }),
             schema::SessionUpdate::StateUpdate(state) => {
                 Some(Self::State(AcpStreamState::from(state)))
             }
@@ -358,4 +439,14 @@ fn text_block(content: schema::ContentBlock) -> Option<String> {
         schema::ContentBlock::Text(text) => Some(text.text),
         _ => None,
     }
+}
+
+fn full_text(blocks: &[schema::ContentBlock]) -> Option<String> {
+    let mut text = String::new();
+    for block in blocks {
+        if let schema::ContentBlock::Text(block) = block {
+            text.push_str(&block.text);
+        }
+    }
+    (!text.is_empty()).then_some(text)
 }
