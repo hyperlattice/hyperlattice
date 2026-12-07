@@ -938,7 +938,7 @@ pub struct ServerState {
     started: chrono::DateTime<chrono::Utc>,
     clipboard: SharedClipboard,
     event_frames: Mutex<HashMap<u64, Frame>>,
-    snapshot_frames: Mutex<HashMap<SessionId, (u64, bytes::Bytes)>>,
+    snapshot_frames: Mutex<HashMap<SessionId, (SnapshotCacheKey, bytes::Bytes)>>,
 }
 
 fn automations_file(root: &Path) -> PathBuf {
@@ -3864,20 +3864,22 @@ fn subscribe_events(
     Ok(())
 }
 
+type SnapshotCacheKey = (u64, WindowId, Vec<(PaneId, u64)>);
+
 fn cached_snapshot_frame(
     state: &Arc<ServerState>,
     session_id: &SessionId,
-    version: u64,
+    key: &SnapshotCacheKey,
     snapshot: &Snapshot,
 ) -> bytes::Bytes {
     let mut cache = state.snapshot_frames.lock().unwrap();
-    if let Some((cached_version, bytes)) = cache.get(session_id)
-        && *cached_version == version
+    if let Some((cached_key, bytes)) = cache.get(session_id)
+        && cached_key == key
     {
         return bytes.clone();
     }
     let bytes = encode_snapshot(snapshot);
-    cache.insert(session_id.clone(), (version, bytes.clone()));
+    cache.insert(session_id.clone(), (key.clone(), bytes.clone()));
     bytes
 }
 
@@ -3895,17 +3897,17 @@ pub async fn render_attached(
         }
         interval.tick().await;
         match build_snapshot(&state, &session_id, last) {
-            Some((version, Some(snapshot))) => {
+            Some((version, cache_key, Some(snapshot))) => {
                 last = Some(version);
                 let frame = Frame {
                     kind: wire::FRAME_SNAPSHOT,
-                    payload: cached_snapshot_frame(&state, &session_id, version, &snapshot),
+                    payload: cached_snapshot_frame(&state, &session_id, &cache_key, &snapshot),
                 };
                 if outgoing.try_send(frame).is_err() {
                     tokio::time::sleep(std::time::Duration::from_millis(16)).await;
                 }
             }
-            Some((version, None)) => {
+            Some((version, _, None)) => {
                 last = Some(version);
             }
             None => break,
@@ -3917,8 +3919,18 @@ fn build_snapshot(
     state: &Arc<ServerState>,
     session_id: &SessionId,
     unchanged_version: Option<u64>,
-) -> Option<(u64, Option<Snapshot>)> {
-    let (revision, dirty_version, session_label, window_label, focused, zoomed, area, pane_handles) = {
+) -> Option<(u64, SnapshotCacheKey, Option<Snapshot>)> {
+    let (
+        revision,
+        dirty_version,
+        window_id,
+        session_label,
+        window_label,
+        focused,
+        zoomed,
+        area,
+        pane_handles,
+    ) = {
         let inner = state.inner.read().unwrap();
         let session = inner.sessions.get(session_id)?;
         let window = session.windows.get(session.active_window)?;
@@ -3940,6 +3952,7 @@ fn build_snapshot(
         (
             session.revision,
             dirty_version,
+            window.id.clone(),
             session
                 .label
                 .clone()
@@ -3954,9 +3967,17 @@ fn build_snapshot(
             pane_handles,
         )
     };
+    let cache_key = (
+        revision,
+        window_id,
+        pane_handles
+            .iter()
+            .map(|(pane_id, _, _, pane_dirty)| (pane_id.clone(), *pane_dirty))
+            .collect(),
+    );
     let handles = pane_handles;
     if unchanged_version == Some(dirty_version) {
-        return Some((dirty_version, None));
+        return Some((dirty_version, cache_key, None));
     }
     let mut panes = Vec::with_capacity(handles.len());
     for (pane_id, mut rect, handle, pane_dirty) in handles {
@@ -4000,6 +4021,7 @@ fn build_snapshot(
     }
     Some((
         dirty_version,
+        cache_key,
         Some(Snapshot {
             revision,
             cols: area.cols,
@@ -4068,10 +4090,13 @@ mod tests {
             window_label: "main".into(),
             panes: Vec::new(),
         };
-        let first = cached_snapshot_frame(&state, &session, 1, &snapshot);
-        let second = cached_snapshot_frame(&state, &session, 1, &snapshot);
+        let first_key = (1, WindowId::new(), Vec::new());
+        let second_key = first_key.clone();
+        let first = cached_snapshot_frame(&state, &session, &first_key, &snapshot);
+        let second = cached_snapshot_frame(&state, &session, &second_key, &snapshot);
         assert_eq!(first.as_ptr(), second.as_ptr());
-        let third = cached_snapshot_frame(&state, &session, 2, &snapshot);
+        let third_key = (2, WindowId::new(), Vec::new());
+        let third = cached_snapshot_frame(&state, &session, &third_key, &snapshot);
         assert_ne!(first.as_ptr(), third.as_ptr());
     }
 
