@@ -126,6 +126,27 @@ async fn conditional_window_lists_skip_unchanged_payloads() {
     assert_eq!(unchanged.revision, first.revision);
 
     client
+        .request(Request::AttachResize {
+            session: session.clone(),
+            rows: 30,
+            cols: 100,
+        })
+        .await
+        .unwrap();
+    let Response::WindowList(after_resize) = client
+        .request(Request::ListWindows {
+            session: Some(session.clone()),
+            since_revision: Some(first.revision),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert!(after_resize.unchanged);
+    assert_eq!(after_resize.revision, first.revision);
+
+    client
         .request(Request::Rename {
             target: created.window_id.to_string(),
             session: Some(session.clone()),

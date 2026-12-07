@@ -2173,7 +2173,21 @@ fn list_windows_conditional(
         .ok_or_else(|| eyre!("session not found"))?;
     let mut revision = 0xcbf29ce484222325_u64;
     revision = mux_list_mix_bytes(revision, session.id.as_str().as_bytes());
-    revision = mux_list_mix_u64(revision, session.revision);
+    revision = mux_list_mix_u64(revision, session.windows.len() as u64);
+    for (index, window) in session.windows.iter().enumerate() {
+        revision = mux_list_mix_bytes(revision, window.id.as_str().as_bytes());
+        revision = mux_list_mix_u64(revision, u64::from(window.label.is_some()));
+        if let Some(label) = window.label.as_ref() {
+            revision = mux_list_mix_bytes(revision, label.as_bytes());
+        }
+        revision = mux_list_mix_u64(revision, u64::from(index == session.active_window));
+        revision = mux_list_mix_bytes(revision, window.focused.as_str().as_bytes());
+        let panes = window.layout.pane_ids();
+        revision = mux_list_mix_u64(revision, panes.len() as u64);
+        for pane in panes {
+            revision = mux_list_mix_bytes(revision, pane.as_str().as_bytes());
+        }
+    }
     if since_revision == revision {
         return Ok(WindowListResult {
             revision,
