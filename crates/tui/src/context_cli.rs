@@ -178,13 +178,16 @@ pub enum ContextCommand {
 }
 
 fn context_worker(explicit: Option<String>) -> Result<WorkerLabel> {
-    let worker = explicit
-        .or_else(|| std::env::var("HYPERLATTICE_WORKER_ID").ok())
+    if let Some(worker) = explicit {
+        if worker.trim().is_empty() {
+            bail!("worker label cannot be empty");
+        }
+        return Ok(WorkerLabel::new(worker));
+    }
+    let worker = std::env::var("HYPERLATTICE_WORKER_ID")
+        .ok()
         .filter(|worker| !worker.trim().is_empty())
         .unwrap_or_else(|| format!("cli-{}", std::process::id()));
-    if worker.trim().is_empty() {
-        bail!("worker label cannot be empty");
-    }
     Ok(WorkerLabel::new(worker))
 }
 

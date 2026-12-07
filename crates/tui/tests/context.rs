@@ -271,6 +271,19 @@ fn preamble_replaces_terminal_controls_from_handoffs() {
 }
 
 #[test]
+fn context_rejects_blank_explicit_worker_labels() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = context(
+        dir.path(),
+        "real-worker",
+        &["set", "key", "value", "--run", RUN, "--worker", ""],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("worker label cannot be empty"), "{stderr}");
+}
+
+#[test]
 fn context_rejects_missing_run_and_invalid_keys() {
     let dir = tempfile::tempdir().unwrap();
     let output = context(dir.path(), "worker", &["get", "missing"]);
