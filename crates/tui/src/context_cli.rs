@@ -221,6 +221,11 @@ pub enum ContextCommand {
         worker: Vec<String>,
         #[arg(long, help = "Only print the latest update for each subject")]
         coalesce: bool,
+        #[arg(
+            long,
+            help = "Print the number of currently available matching updates and exit"
+        )]
+        count: bool,
         #[arg(long, default_value_t = 250, help = "Polling interval in milliseconds")]
         interval_ms: u64,
     },
@@ -378,8 +383,9 @@ pub fn run(data_dir: PathBuf, command: ContextCommand) -> Result<()> {
             key_prefix,
             worker,
             coalesce,
+            count,
             interval_ms,
-        } => commands::watch(&mut store, scope, json, after, once, kind, key, key_prefix, worker, coalesce, interval_ms),
+        } => commands::watch(&mut store, scope, json, after, once, kind, key, key_prefix, worker, coalesce, count, interval_ms),
         ContextCommand::Preamble {
             scope,
             max_bytes,

@@ -942,6 +942,144 @@ mod tests {
     }
 
     #[test]
+    fn filtered_update_counts_match_scanned_updates() {
+        let (_dir, mut store) = store();
+        for (key, value) in [
+            ("alpha", "first"),
+            ("beta", "skip"),
+            ("alpha", "second"),
+            ("alpha-two", "value"),
+            (" plan", "value"),
+        ] {
+            store.set_entry(scope(), key, value, None).unwrap();
+        }
+        let keys = vec!["alpha".to_owned()];
+        let prefixes = vec!["alpha-t".to_owned()];
+
+        assert_eq!(
+            store
+                .count_entry_updates_since_keys_and_prefixes(scope(), &keys, &prefixes, 0)
+                .unwrap(),
+            3
+        );
+        assert_eq!(
+            store
+                .count_coalesced_entry_updates_since_keys_and_prefixes(
+                    scope(),
+                    &keys,
+                    &prefixes,
+                    0,
+                )
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            store
+                .count_entry_updates_since_keys_and_prefixes(
+                    scope(),
+                    &["alpha-two".to_owned()],
+                    &["alpha-t".to_owned()],
+                    0,
+                )
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            store
+                .count_entry_updates_since_keys_and_prefixes(scope(), &[], &[" ".to_owned()], 0)
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            store
+                .count_entry_updates_since_keys_and_prefixes(scope(), &[], &[String::new()], 0)
+                .unwrap(),
+            5
+        );
+        assert_eq!(
+            store
+                .count_entry_updates_since_keys_and_prefixes(scope(), &keys, &prefixes, 2)
+                .unwrap(),
+            2
+        );
+        assert!(
+            store
+                .count_entry_updates_since_keys_and_prefixes(
+                    scope(),
+                    &["bad\nkey".to_owned()],
+                    &[],
+                    0,
+                )
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn filtered_update_counts_cover_kind_and_worker_streams() {
+        let (_dir, mut store) = store();
+        store.set_brief(scope(), "goal", &[], &[]).unwrap();
+        store.set_entry(scope(), "key", "value", None).unwrap();
+        let (worker, label) = labeled_worker("worker-a");
+        for summary in ["first", "second"] {
+            let handoff = HandoffRecord {
+                worker,
+                summary: summary.into(),
+                changed_files: vec![],
+                branch: None,
+                verification_status: VerificationStatus::Ok,
+                open_questions: vec![],
+                updated_at: chrono::Utc::now(),
+            };
+            store.record_handoff(scope(), &handoff, &label).unwrap();
+        }
+
+        assert_eq!(store.count_updates_since(scope(), 0).unwrap(), 4);
+        assert_eq!(store.count_coalesced_updates_since(scope(), 0).unwrap(), 3);
+        assert_eq!(
+            store
+                .count_updates_since_kinds(
+                    scope(),
+                    &[ContextUpdateKind::Brief, ContextUpdateKind::Entry],
+                    0,
+                )
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            store
+                .count_updates_since_worker_kinds(
+                    scope(),
+                    &[ContextUpdateKind::Handoff],
+                    &[worker],
+                    0,
+                )
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            store
+                .count_coalesced_updates_since_worker_kinds(
+                    scope(),
+                    &[ContextUpdateKind::Handoff],
+                    &[worker],
+                    0,
+                )
+                .unwrap(),
+            1
+        );
+        assert!(
+            store
+                .count_updates_since_worker_kinds(
+                    scope(),
+                    &[ContextUpdateKind::Entry],
+                    &[worker],
+                    0,
+                )
+                .is_err()
+        );
+    }
+
+    #[test]
     fn multi_kind_updates_merge_requested_kinds() {
         let (_dir, mut store) = store();
         store.set_brief(scope(), "goal", &[], &[]).unwrap();
