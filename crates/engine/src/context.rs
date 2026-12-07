@@ -832,22 +832,48 @@ impl ContextStore {
     }
 
     pub fn ownership_summaries(&self, run: OrchestrationRunId) -> Result<Vec<OwnershipSummary>> {
-        let mut statement = self.connection.prepare_cached(
+        self.ownership_summaries_page(run, None, None)
+    }
+
+    pub fn ownership_summaries_page(
+        &self,
+        run: OrchestrationRunId,
+        after_worker: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<Vec<OwnershipSummary>> {
+        let key_condition = if after_worker.is_some() {
+            "worker > ?2"
+        } else {
+            "worker >= ?2"
+        };
+        let mut statement = self.connection.prepare_cached(&format!(
             "SELECT worker, worktree_path, branch, globs_preview, updated_at
              FROM ownership INDEXED BY ownership_run_summary
-             WHERE run_id = ?1 ORDER BY worker",
+             WHERE run_id = ?1 AND {key_condition}
+             ORDER BY worker
+             LIMIT ?3"
+        ))?;
+        let sqlite_limit = limit
+            .map(i64::try_from)
+            .transpose()
+            .map_err(|_| {
+                ContextError::InvalidInput("ownership list limit exceeds SQLite range".into())
+            })?
+            .unwrap_or(-1);
+        let rows = statement.query_map(
+            params![run.to_string(), after_worker.unwrap_or(""), sqlite_limit],
+            |row| {
+                let globs_preview: String = row.get(3)?;
+                let updated_at: String = row.get(4)?;
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    globs_preview,
+                    updated_at,
+                ))
+            },
         )?;
-        let rows = statement.query_map(params![run.to_string()], |row| {
-            let globs_preview: String = row.get(3)?;
-            let updated_at: String = row.get(4)?;
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, Option<String>>(1)?,
-                row.get::<_, Option<String>>(2)?,
-                globs_preview,
-                updated_at,
-            ))
-        })?;
         rows.map(|row| {
             let (worker, worktree_path, branch, globs_preview, updated_at): (
                 String,
@@ -1611,6 +1637,38 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(ownership.globs, vec![long_glob]);
+    }
+
+    #[test]
+    fn ownership_summaries_page_by_worker_keyset() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = ContextStore::open(dir.path().join("context.db")).unwrap();
+        let run = store.create_run(Some("test"), None, None).unwrap();
+        for worker in ["worker-a", "worker-b", "worker-c"] {
+            store
+                .update_ownership(
+                    run,
+                    worker,
+                    &OwnershipPatch {
+                        globs: Some(vec!["crates/**".into()]),
+                        ..OwnershipPatch::default()
+                    },
+                )
+                .unwrap();
+        }
+        let page = store.ownership_summaries_page(run, None, Some(2)).unwrap();
+        let workers: Vec<_> = page.iter().map(|record| record.worker.as_str()).collect();
+        assert_eq!(workers, ["worker-a", "worker-b"]);
+        let next = store
+            .ownership_summaries_page(run, Some("worker-b"), Some(2))
+            .unwrap();
+        let workers: Vec<_> = next.iter().map(|record| record.worker.as_str()).collect();
+        assert_eq!(workers, ["worker-c"]);
+        assert!(
+            store
+                .ownership_summaries_page(run, None, Some(usize::MAX))
+                .is_err()
+        );
     }
 
     #[test]

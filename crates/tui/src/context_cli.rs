@@ -151,6 +151,20 @@ pub enum ContextCommand {
         clear_globs: bool,
         #[arg(long, help = "Write ownership even when no other fields are supplied")]
         set: bool,
+        #[arg(
+            long,
+            conflicts_with = "worker",
+            help = "List all workers, ignoring HYPERLATTICE_WORKER_ID"
+        )]
+        all: bool,
+        #[arg(
+            long,
+            requires = "all",
+            help = "Start after this worker for pagination"
+        )]
+        after: Option<String>,
+        #[arg(long, requires = "all", help = "Maximum number of workers to print")]
+        limit: Option<usize>,
         #[arg(long, help = "Print machine-readable JSON")]
         json: bool,
     },
@@ -383,6 +397,9 @@ pub fn run(data: PathBuf, command: ContextCommand) -> Result<()> {
             clear_branch,
             clear_globs,
             set,
+            all,
+            after,
+            limit,
             json,
         } => {
             let run = resolve_run(run.run.as_deref())?;
@@ -394,7 +411,14 @@ pub fn run(data: PathBuf, command: ContextCommand) -> Result<()> {
                 || clear_worktree
                 || clear_branch
                 || clear_globs;
-            let selected_worker = worker.or_else(worker_env);
+            if after.as_deref() == Some("") {
+                return Err(eyre!("ownership list cursor cannot be empty"));
+            }
+            let selected_worker = if all {
+                None
+            } else {
+                worker.or_else(worker_env)
+            };
             if writing {
                 let worker = selected_worker
                     .ok_or_else(|| eyre!("pass --worker or set HYPERLATTICE_WORKER_ID"))?;
@@ -429,8 +453,8 @@ pub fn run(data: PathBuf, command: ContextCommand) -> Result<()> {
                     .ok_or_else(|| eyre!("no ownership for worker {worker} in run {run}"))?;
                 print_ownership(&ownership, json)?;
             } else {
-                let ownership = store.ownership_summaries(run)?;
-                if ownership.is_empty() {
+                let ownership = store.ownership_summaries_page(run, after.as_deref(), limit)?;
+                if ownership.is_empty() && after.is_none() && limit.is_none() {
                     return Err(eyre!("no ownership records in run {run}"));
                 }
                 for record in ownership {

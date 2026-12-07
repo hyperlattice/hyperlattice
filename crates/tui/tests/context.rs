@@ -362,6 +362,36 @@ fn ownership_round_trips_and_appears_in_preamble() {
 
     let output = context(
         dir.path(),
+        &[
+            "ownership",
+            "--run",
+            &run,
+            "--all",
+            "--limit",
+            "1",
+            "--json",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(stdout.lines().count(), 1);
+    let output = context(
+        dir.path(),
+        &[
+            "ownership",
+            "--run",
+            &run,
+            "--all",
+            "--after",
+            "worker-a",
+            "--json",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stdout.is_empty());
+
+    let output = context(
+        dir.path(),
         &["preamble", "--run", &run, "--worker", "worker-a"],
     );
     assert_eq!(output.status.code(), Some(0));
