@@ -1121,6 +1121,72 @@ async fn osc52_copies_into_the_shared_clipboard() {
 }
 
 #[tokio::test]
+async fn conditional_pane_inspection_skips_unchanged_payloads() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: None,
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response")
+    };
+    let pane = created.pane_ids[0].to_string();
+    let session = created.session_id.to_string();
+    let Response::PaneInspection(first) = client
+        .request(Request::InspectPane {
+            target: pane.clone(),
+            session: Some(session.clone()),
+            since_revision: Some(0),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response")
+    };
+    assert!(!first.unchanged);
+    assert!(first.pane.is_some());
+    let Response::PaneInspection(unchanged) = client
+        .request(Request::InspectPane {
+            target: pane.clone(),
+            session: Some(session.clone()),
+            since_revision: Some(first.revision),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response")
+    };
+    assert!(unchanged.unchanged);
+    assert!(unchanged.pane.is_none());
+    client
+        .request(Request::SetPaneInputLock {
+            pane: Some(pane.clone()),
+            session: Some(session.clone()),
+            locked: true,
+        })
+        .await
+        .unwrap();
+    let Response::PaneInspection(changed) = client
+        .request(Request::InspectPane {
+            target: pane,
+            session: Some(session),
+            since_revision: Some(first.revision),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response")
+    };
+    assert!(!changed.unchanged);
+    assert!(changed.pane.unwrap().input_locked);
+    assert_ne!(changed.revision, first.revision);
+}
+
+#[tokio::test]
 async fn conditional_automation_lists_skip_unchanged_payloads() {
     let (_temp, client) = server_client().await;
     let Response::ServerStatus(status) = client.request(Request::ServerStatus).await.unwrap()
@@ -1580,6 +1646,7 @@ async fn swap_panes_exchanges_layout_positions() {
     async fn pane_cols(client: &MuxClient, pane: &str) -> u16 {
         let Response::Pane(info) = client
             .request(Request::InspectPane {
+                since_revision: None,
                 target: pane.into(),
                 session: None,
             })

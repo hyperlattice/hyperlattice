@@ -980,6 +980,7 @@ impl ServerState {
                 "conditional_session_inspection".into(),
                 "conditional_clipboard".into(),
                 "conditional_automation_lists".into(),
+                "conditional_pane_inspection".into(),
             ],
             pid: std::process::id(),
             endpoint: self.endpoint.clone(),
@@ -1185,8 +1186,17 @@ async fn handle_request(
                 list_panes(&state, session).map(Response::Panes)
             }
         }
-        Request::InspectPane { target, session } => {
-            inspect_pane(&state, &target, session).map(Response::Pane)
+        Request::InspectPane {
+            target,
+            session,
+            since_revision,
+        } => {
+            if let Some(since_revision) = since_revision {
+                inspect_pane_conditional(&state, &target, session, since_revision)
+                    .map(Response::PaneInspection)
+            } else {
+                inspect_pane(&state, &target, session).map(Response::Pane)
+            }
         }
         Request::PaneCwd { pane, session } => {
             pane_cwd(&state, pane, session).map(Response::PaneCwd)
@@ -2658,6 +2668,39 @@ fn inspect_pane(
         })
         .map(|window| window.id.clone());
     Ok(pane.info(window))
+}
+
+fn inspect_pane_conditional(
+    state: &Arc<ServerState>,
+    target: &str,
+    session: Option<String>,
+    since_revision: u64,
+) -> Result<crate::wire::PaneInspectionResult> {
+    let pane = resolve_pane(state, Some(target), session.as_deref())?;
+    let inner = state.inner.read().unwrap();
+    let window = inner
+        .sessions
+        .get(&pane.session_id())
+        .and_then(|session| {
+            session
+                .windows
+                .iter()
+                .find(|window| window.layout.contains(&pane.id))
+        })
+        .map(|window| window.id.clone());
+    let revision = pane_info_revision(&pane, window.as_ref());
+    if since_revision == revision {
+        return Ok(crate::wire::PaneInspectionResult {
+            revision,
+            unchanged: true,
+            pane: None,
+        });
+    }
+    Ok(crate::wire::PaneInspectionResult {
+        revision,
+        unchanged: false,
+        pane: Some(pane.info(window)),
+    })
 }
 
 fn process_cwd(pid: u32) -> Option<String> {
