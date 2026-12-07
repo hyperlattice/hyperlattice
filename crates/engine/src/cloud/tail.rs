@@ -441,9 +441,8 @@ impl CloudWorkerCache {
 /// A fleet of per-worker transcript caches keyed by unique session id.
 ///
 /// The vec-backed representation lets bounded-concurrency synchronization borrow
-/// disjoint worker caches mutably without unsafe code or locking. Lookup is linear,
-/// but fleet synchronization already scans the active worker set and cloud fleets
-/// are expected to be far smaller than the organization-wide session directory.
+/// disjoint worker caches mutably without unsafe code or locking, while the
+/// session-index map keeps individual worker lookups constant time.
 #[derive(Clone, Debug, Default)]
 pub struct CloudWorkerCacheSet {
     workers: Vec<(String, CloudWorkerCache)>,
