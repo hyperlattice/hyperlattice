@@ -271,13 +271,32 @@ impl ContextStore {
     }
 
 
+    pub fn fold_ownership_edit_overlaps<T>(
+        &self,
+        scope: ContextScope,
+        changed_files: &[PathBuf],
+        exclude_worker: Option<&WorkerId>,
+        init: T,
+        fold: impl FnMut(T, OwnershipEditOverlap) -> T,
+    ) -> Result<T> {
+        fold_ownership_edit_overlaps_in(
+            &self.connection,
+            scope,
+            changed_files,
+            exclude_worker,
+            init,
+            fold,
+        )
+    }
+
+
     pub fn ownership_edit_overlaps(
         &self,
         scope: ContextScope,
         changed_files: &[PathBuf],
         exclude_worker: Option<&WorkerId>,
     ) -> Result<Vec<OwnershipEditOverlap>> {
-        ownership_edit_overlaps_in(&self.connection, scope, changed_files, exclude_worker)
+        collect_ownership_edit_overlaps_in(&self.connection, scope, changed_files, exclude_worker)
     }
 
 
