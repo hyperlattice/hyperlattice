@@ -3172,7 +3172,15 @@ fn close_pane_by_id(state: &Arc<ServerState>, pane_id: &PaneId, explicit: bool) 
             exit_status = code;
             inner.insert_tombstone(pane_id.as_str().to_owned(), "pane".into(), code);
         }
+        if window_closed && let Some(window_id) = window_id.as_ref() {
+            inner.insert_tombstone(window_id.as_str().to_owned(), "window".into(), exit_status);
+        }
         if close_session {
+            inner.insert_tombstone(
+                session_id.as_str().to_owned(),
+                "session".into(),
+                exit_status,
+            );
             state.event_for(
                 "session_destroyed",
                 Some(&session_id),
