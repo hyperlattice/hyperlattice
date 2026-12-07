@@ -1,7 +1,7 @@
 use crate::model::{
-    CaptureFormat, DEFAULT_COLS, DEFAULT_ROWS, Event, Layout, PaneId, PaneInfo, PaneStatus, Rect,
-    SessionId, SessionInfo, SessionInspection, SplitAxis, SplitDirection, WindowId, WindowInfo,
-    WindowLayoutPreset, even_layout, layout_rects,
+    CaptureFormat, CommandSpec, DEFAULT_COLS, DEFAULT_ROWS, Event, Layout, PaneId, PaneInfo,
+    PaneStatus, Rect, SessionId, SessionInfo, SessionInspection, SplitAxis, SplitDirection,
+    WindowId, WindowInfo, WindowLayoutPreset, even_layout, layout_rects,
 };
 use crate::render::{
     Snapshot, SnapshotPane, capture_html, capture_text, capture_vt, encode_snapshot, pane_rows,
@@ -44,6 +44,153 @@ pub fn server_log(root: &Path) -> PathBuf {
 
 pub fn read_server_file(root: &Path) -> Option<ServerFile> {
     serde_json::from_slice(&std::fs::read(server_file(root)).ok()?).ok()
+}
+
+const SESSION_STORE_MAGIC: u32 = 0x484c4d53;
+const SESSION_STORE_VERSION: u32 = 1;
+
+fn session_store_dir(root: &Path) -> PathBuf {
+    root.join("sessions")
+}
+
+fn session_store_file_name(id: &SessionId) -> String {
+    let mut name = String::with_capacity(id.as_str().len() + 4);
+    for ch in id.as_str().chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_') {
+            name.push(ch);
+        } else {
+            name.push('_');
+        }
+    }
+    name.push_str(".bin");
+    name
+}
+
+fn session_store_path(root: &Path, id: &SessionId) -> PathBuf {
+    session_store_dir(root).join(session_store_file_name(id))
+}
+
+#[derive(Serialize)]
+struct StoredSessionRef<'a> {
+    magic: u32,
+    version: u32,
+    id: &'a SessionId,
+    label: &'a Option<String>,
+    active_window: u64,
+    revision: u64,
+    rows: u16,
+    cols: u16,
+    windows: Vec<StoredWindowRef<'a>>,
+    panes: Vec<StoredPaneRef<'a>>,
+}
+
+#[derive(Serialize)]
+struct StoredWindowRef<'a> {
+    id: &'a WindowId,
+    label: &'a Option<String>,
+    layout: &'a Layout,
+    focused: &'a PaneId,
+    previous_focused: &'a Option<PaneId>,
+    zoomed: &'a Option<PaneId>,
+}
+
+#[derive(Serialize)]
+struct StoredPaneRef<'a> {
+    id: &'a PaneId,
+    label: Option<String>,
+    cwd: &'a Option<String>,
+    command: &'a CommandSpec,
+    keep_open: bool,
+    scrollback: Option<usize>,
+    input_locked: bool,
+    running: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct StoredSession {
+    magic: u32,
+    version: u32,
+    id: SessionId,
+    label: Option<String>,
+    active_window: u64,
+    revision: u64,
+    rows: u16,
+    cols: u16,
+    windows: Vec<StoredWindow>,
+    panes: Vec<StoredPane>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct StoredWindow {
+    id: WindowId,
+    label: Option<String>,
+    layout: Layout,
+    focused: PaneId,
+    previous_focused: Option<PaneId>,
+    zoomed: Option<PaneId>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct StoredPane {
+    id: PaneId,
+    label: Option<String>,
+    cwd: Option<String>,
+    command: CommandSpec,
+    keep_open: bool,
+    scrollback: Option<usize>,
+    input_locked: bool,
+    running: bool,
+}
+
+impl StoredPane {
+    fn spawn_request(&self) -> crate::wire::SpawnRequest {
+        crate::wire::SpawnRequest {
+            argv: self.command.argv.clone(),
+            cwd: self.cwd.clone(),
+            keep_open: self.keep_open,
+            shell: self.command.shell.clone(),
+            shell_none: self.command.shell_none,
+            interactive: self.command.interactive,
+            env: self.command.env.clone(),
+            label: self.label.clone(),
+            scrollback: self.scrollback,
+        }
+    }
+}
+
+fn load_session_records(root: &Path) -> Vec<StoredSession> {
+    let Ok(entries) = std::fs::read_dir(session_store_dir(root)) else {
+        return Vec::new();
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .filter_map(std::result::Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|extension| extension == "bin"))
+        .collect();
+    paths.sort();
+    let mut sessions = Vec::new();
+    for path in paths {
+        let loaded = std::fs::read(&path)
+            .ok()
+            .and_then(|bytes| bincode::deserialize::<StoredSession>(&bytes).ok());
+        match loaded {
+            Some(session)
+                if session.magic == SESSION_STORE_MAGIC
+                    && session.version == SESSION_STORE_VERSION =>
+            {
+                sessions.push(session);
+            }
+            Some(_) => tracingless_eprintln(format_args!(
+                "ignoring unsupported mux session store file {}\n",
+                path.display()
+            )),
+            None => tracingless_eprintln(format_args!(
+                "ignoring invalid mux session store file {}\n",
+                path.display()
+            )),
+        }
+    }
+    sessions
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,14 +236,8 @@ pub async fn run_server_with_listen(
         scrollback,
         file.started,
     ));
-    let shutdown = Arc::clone(&state.shutdown);
-    let accept_state = Arc::clone(&state);
-    tokio::spawn(async move {
-        shutdown.notified().await;
-        accept_state.persist_automations();
-        let _ = std::fs::remove_file(server_file(&root));
-        drop(accept_state);
-    });
+    restore_sessions(&state);
+    spawn_session_store_worker(Arc::clone(&state));
     loop {
         tokio::select! {
             accepted = listener.accept() => {
@@ -113,6 +254,20 @@ pub async fn run_server_with_listen(
             }
         }
     }
+    state.persist_sessions();
+    state.persist_automations();
+    let panes: Vec<Arc<PaneHandle>> = state
+        .inner
+        .read()
+        .unwrap()
+        .panes
+        .values()
+        .cloned()
+        .collect();
+    for pane in panes {
+        pane.close();
+    }
+    let _ = std::fs::remove_file(server_file(&root));
     Ok(())
 }
 
@@ -611,6 +766,9 @@ struct PaneHandle {
     cwd: Option<String>,
     pid: Option<u32>,
     argv: Vec<String>,
+    command: CommandSpec,
+    keep_open: bool,
+    scrollback: Option<usize>,
     core: Arc<Mutex<PaneCore>>,
     input: Mutex<Option<std::sync::mpsc::SyncSender<Vec<u8>>>>,
     master: Mutex<Option<Box<dyn MasterPty + Send>>>,
@@ -765,6 +923,9 @@ pub struct ServerState {
     scrollback: usize,
     started: chrono::DateTime<chrono::Utc>,
     clipboard: SharedClipboard,
+    persisted_revisions: Mutex<HashMap<SessionId, u64>>,
+    persist_lock: Mutex<()>,
+    persist_notify: Notify,
 }
 
 fn automations_file(root: &Path) -> PathBuf {
@@ -816,6 +977,59 @@ impl ServerState {
             scrollback,
             started,
             clipboard: Arc::new(RwLock::new(None)),
+            persisted_revisions: Mutex::new(HashMap::new()),
+            persist_lock: Mutex::new(()),
+            persist_notify: Notify::new(),
+        }
+    }
+
+    fn note_persistent_mutation(&self) {
+        self.persist_notify.notify_one();
+    }
+
+    fn persist_sessions(&self) {
+        let _guard = self.persist_lock.lock().unwrap();
+        let changed: Vec<(SessionId, u64)> = {
+            let inner = self.inner.read().unwrap();
+            let persisted = self.persisted_revisions.lock().unwrap();
+            inner
+                .sessions
+                .values()
+                .filter(|session| persisted.get(&session.id) != Some(&session.revision))
+                .map(|session| (session.id.clone(), session.revision))
+                .collect()
+        };
+        for (id, revision) in changed {
+            let encoded = {
+                let inner = self.inner.read().unwrap();
+                inner
+                    .sessions
+                    .get(&id)
+                    .and_then(|session| encode_session_record(&inner, session))
+            };
+            let Some(encoded) = encoded else {
+                continue;
+            };
+            if write_session_store_file(&self.root, &id, &encoded).is_ok() {
+                self.persisted_revisions
+                    .lock()
+                    .unwrap()
+                    .insert(id, revision);
+            }
+        }
+        let active_files: std::collections::HashSet<String> = {
+            let inner = self.inner.read().unwrap();
+            let mut persisted = self.persisted_revisions.lock().unwrap();
+            persisted.retain(|id, _| inner.sessions.contains_key(id));
+            inner.sessions.keys().map(session_store_file_name).collect()
+        };
+        if let Ok(entries) = std::fs::read_dir(session_store_dir(&self.root)) {
+            for entry in entries.filter_map(std::result::Result::ok) {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.ends_with(".bin") && !active_files.contains(&name) {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
         }
     }
 
@@ -940,7 +1154,7 @@ impl ServerState {
         let inner = self.inner.read().unwrap();
         ServerStatus {
             version: env!("CARGO_PKG_VERSION").into(),
-            capabilities: vec!["pane_scrollback".into()],
+            capabilities: vec!["pane_scrollback".into(), "session_restore".into()],
             pid: std::process::id(),
             endpoint: self.endpoint.clone(),
             sessions: inner.sessions.len(),
@@ -949,6 +1163,245 @@ impl ServerState {
             started: self.started,
         }
     }
+}
+
+fn encode_session_record(inner: &Inner, session: &Session) -> Option<Vec<u8>> {
+    let mut seen = std::collections::HashSet::new();
+    let mut panes = Vec::new();
+    for window in &session.windows {
+        for pane_id in window.layout.pane_ids() {
+            if !seen.insert(pane_id.clone()) {
+                continue;
+            }
+            let Some(pane) = inner.panes.get(&pane_id).map(std::convert::AsRef::as_ref) else {
+                continue;
+            };
+            let running = {
+                let core = pane.core.lock().unwrap();
+                matches!(core.status, PaneStatus::Running)
+            };
+            panes.push(StoredPaneRef {
+                id: &pane.id,
+                label: pane.label.read().unwrap().clone(),
+                cwd: &pane.cwd,
+                command: &pane.command,
+                keep_open: pane.keep_open,
+                scrollback: pane.scrollback,
+                input_locked: pane.input_locked.load(Ordering::Relaxed),
+                running,
+            });
+        }
+    }
+    let windows = session
+        .windows
+        .iter()
+        .map(|window| StoredWindowRef {
+            id: &window.id,
+            label: &window.label,
+            layout: &window.layout,
+            focused: &window.focused,
+            previous_focused: &window.previous_focused,
+            zoomed: &window.zoomed,
+        })
+        .collect();
+    let record = StoredSessionRef {
+        magic: SESSION_STORE_MAGIC,
+        version: SESSION_STORE_VERSION,
+        id: &session.id,
+        label: &session.label,
+        active_window: session.active_window as u64,
+        revision: session.revision,
+        rows: session.rows,
+        cols: session.cols,
+        windows,
+        panes,
+    };
+    bincode::serialize(&record).ok()
+}
+
+fn write_session_store_file(root: &Path, id: &SessionId, bytes: &[u8]) -> std::io::Result<()> {
+    let directory = session_store_dir(root);
+    std::fs::create_dir_all(&directory)?;
+    let path = session_store_path(root, id);
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, bytes)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+    }
+    std::fs::rename(tmp, path)
+}
+
+fn spawn_session_store_worker(state: Arc<ServerState>) {
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                () = state.persist_notify.notified() => {
+                    state.persist_sessions();
+                }
+                () = state.shutdown.notified() => break,
+            }
+        }
+    });
+}
+
+fn restore_sessions(state: &Arc<ServerState>) {
+    for record in load_session_records(&state.root) {
+        let id = record.id.clone();
+        if let Err(error) = restore_session_record(state, record) {
+            tracingless_eprintln(format_args!(
+                "could not restore mux session {id}: {error}\n"
+            ));
+        }
+    }
+}
+
+fn restore_session_record(state: &Arc<ServerState>, record: StoredSession) -> Result<()> {
+    if record.windows.is_empty() {
+        bail!("stored session has no windows");
+    }
+    let session_id = record.id;
+    if state
+        .inner
+        .read()
+        .unwrap()
+        .sessions
+        .contains_key(&session_id)
+    {
+        bail!("session is already running");
+    }
+    let mut pane_specs: HashMap<PaneId, StoredPane> = HashMap::new();
+    for pane in record.panes {
+        if pane_specs.insert(pane.id.clone(), pane).is_some() {
+            bail!("stored session has a duplicate pane id");
+        }
+    }
+    if pane_specs
+        .keys()
+        .any(|pane| state.inner.read().unwrap().panes.contains_key(pane))
+    {
+        bail!("stored session pane id is already running");
+    }
+    let mut windows = Vec::new();
+    let mut handles = Vec::new();
+    for stored_window in record.windows {
+        let mut layout = stored_window.layout;
+        let mut missing = Vec::new();
+        let mut window_handles = Vec::new();
+        for pane_id in layout.pane_ids() {
+            let Some(stored_pane) = pane_specs.remove(&pane_id) else {
+                missing.push(pane_id);
+                continue;
+            };
+            if !stored_pane.running {
+                missing.push(pane_id);
+                continue;
+            }
+            let spawn = stored_pane.spawn_request();
+            match spawn_process_with_id(
+                state,
+                &session_id,
+                &spawn,
+                DEFAULT_ROWS,
+                DEFAULT_COLS,
+                pane_id.clone(),
+            ) {
+                Ok(handle) => {
+                    handle
+                        .input_locked
+                        .store(stored_pane.input_locked, Ordering::Relaxed);
+                    window_handles.push(handle);
+                }
+                Err(error) => {
+                    tracingless_eprintln(format_args!(
+                        "could not restore mux pane {pane_id}: {error}\n"
+                    ));
+                    missing.push(pane_id);
+                }
+            }
+        }
+        let mut empty = false;
+        for pane_id in missing {
+            if matches!(&layout, Layout::Pane(id) if id == &pane_id) {
+                empty = true;
+                break;
+            }
+            layout.remove(&pane_id);
+        }
+        if empty {
+            for handle in window_handles {
+                handle.close();
+            }
+            continue;
+        }
+        let Some(first_pane) = layout.first_pane() else {
+            for handle in window_handles {
+                handle.close();
+            }
+            continue;
+        };
+        let focused = if layout.contains(&stored_window.focused) {
+            stored_window.focused
+        } else {
+            first_pane
+        };
+        let previous_focused = stored_window
+            .previous_focused
+            .filter(|pane| layout.contains(pane));
+        let zoomed = stored_window.zoomed.filter(|pane| layout.contains(pane));
+        windows.push(Window {
+            id: stored_window.id,
+            label: stored_window.label,
+            layout,
+            focused,
+            previous_focused,
+            zoomed,
+        });
+        handles.extend(window_handles);
+    }
+    if windows.is_empty() {
+        for handle in handles {
+            handle.close();
+        }
+        bail!("stored session has no restorable panes");
+    }
+    let active_window = usize::try_from(record.active_window)
+        .unwrap_or(usize::MAX)
+        .min(windows.len() - 1);
+    let window_ids: Vec<WindowId> = windows.iter().map(|window| window.id.clone()).collect();
+    let session = Session {
+        id: session_id.clone(),
+        label: record.label,
+        windows,
+        active_window,
+        revision: record.revision,
+        rows: record.rows.max(1),
+        cols: record.cols.max(1),
+    };
+    {
+        let mut inner = state.inner.write().unwrap();
+        for handle in handles {
+            inner.panes.insert(handle.id.clone(), handle);
+        }
+        inner.sessions.insert(session_id.clone(), session);
+    }
+    for window_id in window_ids {
+        resize_window_panes(state, &session_id, &window_id);
+    }
+    state
+        .persisted_revisions
+        .lock()
+        .unwrap()
+        .insert(session_id.clone(), record.revision);
+    state.event_for(
+        "session_restored",
+        Some(&session_id),
+        None,
+        None,
+        serde_json::Value::Null,
+    );
+    Ok(())
 }
 
 fn rss_bytes() -> Option<u64> {
@@ -1075,7 +1528,43 @@ impl FromStrLenient for PaneId {
     }
 }
 
+fn request_updates_session_store(op: &Request) -> bool {
+    matches!(
+        op,
+        Request::NewSession { .. }
+            | Request::KillSessions { .. }
+            | Request::CreatePane { .. }
+            | Request::ClosePanes { .. }
+            | Request::MovePane { .. }
+            | Request::CloseWindow { .. }
+            | Request::SetWindowLayout { .. }
+            | Request::MoveWindow { .. }
+            | Request::SetPaneInputLock { .. }
+            | Request::SwapPanes { .. }
+            | Request::ResizeSplit { .. }
+            | Request::Focus { .. }
+            | Request::Zoom { .. }
+            | Request::ApplyLayout { .. }
+            | Request::Attach { .. }
+            | Request::AttachResize { .. }
+            | Request::Rename { .. }
+    )
+}
+
 async fn handle_request(
+    state: Arc<ServerState>,
+    op: Request,
+    outgoing: mpsc::Sender<Frame>,
+) -> Result<Response> {
+    let updates_session_store = request_updates_session_store(&op);
+    let response = handle_request_inner(Arc::clone(&state), op, outgoing).await;
+    if updates_session_store && response.is_ok() {
+        state.note_persistent_mutation();
+    }
+    response
+}
+
+async fn handle_request_inner(
     state: Arc<ServerState>,
     op: Request,
     outgoing: mpsc::Sender<Frame>,
@@ -1167,6 +1656,7 @@ async fn handle_request(
             let pane = resolve_pane(&state, pane.as_deref(), session.as_deref())?;
             pane.input_locked.store(locked, Ordering::Relaxed);
             pane.dirty.fetch_add(1, Ordering::Relaxed);
+            bump_session_revision(&state, &pane.session_id());
             state.event_for(
                 if locked {
                     "pane_input_locked"
@@ -1442,7 +1932,17 @@ fn spawn_process(
     rows: u16,
     cols: u16,
 ) -> Result<Arc<PaneHandle>> {
-    let id = PaneId::new();
+    spawn_process_with_id(state, session, spawn, rows, cols, PaneId::new())
+}
+
+fn spawn_process_with_id(
+    state: &Arc<ServerState>,
+    session: &SessionId,
+    spawn: &crate::wire::SpawnRequest,
+    rows: u16,
+    cols: u16,
+    id: PaneId,
+) -> Result<Arc<PaneHandle>> {
     let pty = native_pty_system()
         .openpty(PtySize {
             rows,
@@ -1459,7 +1959,8 @@ fn spawn_process(
         .master
         .take_writer()
         .map_err(|err| eyre!(err.to_string()))?;
-    let mut command = build_command(&spawn.command_spec())?;
+    let command_spec = spawn.command_spec();
+    let mut command = build_command(&command_spec)?;
     command.env("TERM", "xterm-256color");
     command.env("HL_MUX_SESSION", session.as_str());
     command.env("HL_MUX_PANE", id.as_str());
@@ -1492,6 +1993,9 @@ fn spawn_process(
         cwd: spawn.cwd.clone(),
         pid,
         argv: spawn.argv.clone(),
+        command: command_spec,
+        keep_open: spawn.keep_open,
+        scrollback: spawn.scrollback,
         core: Arc::new(Mutex::new(PaneCore {
             parser: vt100::Parser::new_with_callbacks(
                 rows,
@@ -1593,6 +2097,7 @@ fn spawn_process(
         }
         exit_dirty.fetch_add(1, Ordering::Relaxed);
         let exit_session = exit_handle.session_id();
+        bump_session_revision(&exit_state, &exit_session);
         let window = window_for_pane(&exit_state, &exit_session, &exit_pane);
         exit_state.event_for(
             "pane_exited",
@@ -1601,6 +2106,7 @@ fn spawn_process(
             Some(&exit_pane),
             serde_json::json!({"exit_status": code}),
         );
+        exit_state.note_persistent_mutation();
         if !keep_open {
             close_pane_by_id(&exit_state, &exit_pane, false);
         }
@@ -2743,6 +3249,7 @@ fn close_pane_by_id(state: &Arc<ServerState>, pane_id: &PaneId, explicit: bool) 
             serde_json::json!({"exit_status": exit_status}),
         );
     }
+    state.note_persistent_mutation();
 }
 
 fn resolve_pane_with_window(
@@ -3300,6 +3807,9 @@ fn rename_target(
                     .and_then(|pane| inner.panes.get(pane))
                     .ok_or_else(|| eyre!("pane closed before it could be renamed"))?;
                 *pane.label.write().unwrap() = label.clone();
+                if let Some(session) = inner.sessions.get_mut(&selected.session) {
+                    session.revision += 1;
+                }
             }
             "window" => {
                 let session = inner
@@ -3517,6 +4027,12 @@ fn event_kind_matches(patterns: &[String], kind: &str) -> bool {
             }
         })
 }
+fn bump_session_revision(state: &Arc<ServerState>, session_id: &SessionId) {
+    if let Some(session) = state.inner.write().unwrap().sessions.get_mut(session_id) {
+        session.revision += 1;
+    }
+}
+
 fn window_for_pane(
     state: &Arc<ServerState>,
     session_id: &SessionId,

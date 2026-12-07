@@ -799,6 +799,173 @@ async fn automations_survive_server_restart() {
     );
 }
 
+#[tokio::test]
+async fn sessions_restore_layout_and_commands_after_server_restart() {
+    let (temp, client) = server_client().await;
+    let root = temp.path().to_path_buf();
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("restore-me".into()),
+            window_label: Some("main".into()),
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let left_id = created.pane_ids[0].clone();
+    let mut right_spawn = shell_spawn();
+    right_spawn.label = Some("right".into());
+    let Response::CreatedPane(split) = client
+        .request(Request::CreatePane {
+            session: Some(session.clone()),
+            window: None,
+            anchor: None,
+            direction: Some(hl_mux::model::SplitDirection::Right),
+            ratio: 40,
+            new_window: false,
+            focus: true,
+            spawn: right_spawn,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let right_id = split.pane_ids[0].clone();
+    client
+        .request(Request::SetPaneInputLock {
+            pane: Some(right_id.to_string()),
+            session: Some(session.clone()),
+            locked: true,
+        })
+        .await
+        .unwrap();
+    client
+        .request(Request::AttachResize {
+            session: session.clone(),
+            rows: 30,
+            cols: 100,
+        })
+        .await
+        .unwrap();
+
+    client.request(Request::ServerStop).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while root.join("server.json").exists() {
+        assert!(Instant::now() < deadline, "server did not stop");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    tokio::spawn(run_server(root.clone(), 100));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let restarted = loop {
+        if let Ok(client) = MuxClient::connect_root(&root, false).await {
+            break client;
+        }
+        assert!(Instant::now() < deadline, "server did not restart");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    let Response::Session(inspection) = restarted
+        .request(Request::InspectSession {
+            target: "restore-me".into(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert_eq!(inspection.session.id.to_string(), session);
+    assert_eq!(inspection.windows.len(), 1);
+    assert_eq!(inspection.panes.len(), 2);
+    assert_eq!(inspection.windows[0].label.as_deref(), Some("main"));
+    assert_eq!(inspection.windows[0].focused_pane.as_ref(), Some(&right_id));
+    let left = inspection
+        .panes
+        .iter()
+        .find(|pane| pane.id == left_id)
+        .expect("left pane missing");
+    let right = inspection
+        .panes
+        .iter()
+        .find(|pane| pane.id == right_id)
+        .expect("right pane missing");
+    assert_eq!(right.label.as_deref(), Some("right"));
+    assert!(right.input_locked);
+    assert_eq!(left.rows, 30);
+    assert_eq!(right.rows, 30);
+    assert!(right.cols < left.cols);
+    assert_eq!(right.command, vec!["/bin/bash".to_string()]);
+
+    restarted
+        .request(Request::Input {
+            pane: left_id.to_string(),
+            session: Some(session.clone()),
+            data_base64: base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                b"echo restored-command-alive\n",
+            ),
+        })
+        .await
+        .unwrap();
+    capture_contains(
+        &restarted,
+        &session,
+        &left_id.to_string(),
+        "restored-command-alive",
+    )
+    .await;
+
+    restarted.request(Request::ServerStop).await.unwrap();
+}
+
+#[tokio::test]
+async fn removed_sessions_do_not_restore_after_server_restart() {
+    let (temp, client) = server_client().await;
+    let root = temp.path().to_path_buf();
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("removed".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    client
+        .request(Request::KillSessions {
+            targets: vec![created.session_id.to_string()],
+        })
+        .await
+        .unwrap();
+    client.request(Request::ServerStop).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while root.join("server.json").exists() {
+        assert!(Instant::now() < deadline, "server did not stop");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    tokio::spawn(run_server(root.clone(), 100));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let restarted = loop {
+        if let Ok(client) = MuxClient::connect_root(&root, false).await {
+            break client;
+        }
+        assert!(Instant::now() < deadline, "server did not restart");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    let Response::Sessions(sessions) = restarted.request(Request::ListSessions).await.unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert!(sessions.is_empty());
+    restarted.request(Request::ServerStop).await.unwrap();
+}
+
 async fn capture_contains(client: &MuxClient, session: &str, pane: &str, needle: &str) {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
