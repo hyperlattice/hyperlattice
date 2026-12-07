@@ -167,6 +167,15 @@ pub(super) fn validate_key(key: &str) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn validate_key_prefix(prefix: &str) -> Result<()> {
+    if prefix.chars().any(char::is_control) {
+        return Err(invalid(
+            "context key prefix cannot contain control characters",
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn insert_event(
     transaction: &Transaction<'_>,
     scope: &str,
@@ -437,7 +446,14 @@ mod tests {
     #[test]
     fn entry_summary_pages_merge_multiple_prefixes_without_duplicates() {
         let (_dir, mut store) = store();
-        for key in ["alpha-one", "alpha-two", "alphabet", "beta", "manual"] {
+        for key in [
+            "alpha-one",
+            "alpha-two",
+            "alphabet",
+            "beta",
+            "manual",
+            " plan",
+        ] {
             store.set_entry(scope(), key, "value", None).unwrap();
         }
         let overlapping = vec![
@@ -488,7 +504,17 @@ mod tests {
                 .entry_summary_page_prefixes(scope(), &[String::new()], None, 10)
                 .unwrap()
                 .len(),
-            5
+            6
+        );
+        let entries = store
+            .entry_summary_page_prefixes(scope(), &[" ".to_owned()], None, 10)
+            .unwrap();
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry.key.as_ref())
+                .collect::<Vec<_>>(),
+            vec![" plan"]
         );
         assert!(
             store

@@ -147,7 +147,7 @@ impl ContextStore {
         let unique: std::collections::BTreeSet<&str> =
             prefixes.iter().map(String::as_str).collect();
         for prefix in unique.iter().filter(|prefix| !prefix.is_empty()) {
-            validate_key(prefix)?;
+            validate_key_prefix(prefix)?;
         }
         if unique.is_empty() {
             return Ok(Vec::new());
