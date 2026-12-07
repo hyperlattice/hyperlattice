@@ -223,6 +223,52 @@ impl ContextStore {
     }
 
 
+    pub fn updates_since_kind(
+        &self,
+        scope: ContextScope,
+        kind: ContextUpdateKind,
+        after_sequence: u64,
+        limit: usize,
+    ) -> Result<Vec<ContextUpdate>> {
+        let mut statement = self.connection.prepare_cached(
+            "SELECT id, kind, key, worker, updated_at
+             FROM context_events INDEXED BY context_events_scope_kind_id
+             WHERE scope = ?1 AND kind = ?2 AND id > ?3
+             ORDER BY id
+             LIMIT ?4",
+        )?;
+        let rows = statement.query_map(
+            params![
+                scope.storage_key(),
+                kind.slug(),
+                after_sequence as i64,
+                limit as i64
+            ],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, i64>(4)?,
+                ))
+            },
+        )?;
+        rows.map(|row| {
+            let (sequence, kind, key, worker, updated_at) = row?;
+            Ok(ContextUpdate {
+                sequence: sequence as u64,
+                scope,
+                kind: parse_update_kind(&kind)?,
+                subject: key.map(|key| shared_text(&key)),
+                worker: parse_optional_worker_id(worker)?,
+                updated_at: time(updated_at),
+            })
+        })
+        .collect()
+    }
+
+
     pub fn latest_sequence(&self, scope: ContextScope) -> Result<u64> {
         let sequence: Option<i64> = self.connection.query_row(
             "SELECT MAX(id) FROM context_events WHERE scope = ?1",

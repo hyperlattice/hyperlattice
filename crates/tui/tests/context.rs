@@ -129,6 +129,20 @@ fn context_round_trips_across_isolated_worker_processes() {
     assert!(events.windows(2).all(|pair| {
         pair[0]["sequence"].as_u64().unwrap() < pair[1]["sequence"].as_u64().unwrap()
     }));
+
+    let output = context(
+        dir.path(),
+        "reader",
+        &[
+            "watch", "--run", RUN, "--after", "0", "--once", "--json", "--kind", "entry",
+        ],
+    );
+    assert_ok(&output);
+    let events = json_lines(&output);
+    assert_eq!(events.len(), 2);
+    assert!(events.iter().all(|event| event["kind"] == "entry"));
+    assert_eq!(events[0]["subject"], "contract");
+    assert_eq!(events[1]["subject"], "verification");
 }
 
 #[test]

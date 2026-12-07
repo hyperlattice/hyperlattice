@@ -625,6 +625,27 @@ mod tests {
     }
 
     #[test]
+    fn kind_filtered_updates_skip_other_events_and_resume() {
+        let (_dir, mut store) = store();
+        store.set_brief(scope(), "goal", &[], &[]).unwrap();
+        store.set_entry(scope(), "first", "value", None).unwrap();
+        store.set_entry(scope(), "second", "value", None).unwrap();
+
+        let entries = store
+            .updates_since_kind(scope(), ContextUpdateKind::Entry, 0, 1)
+            .unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].kind, ContextUpdateKind::Entry);
+        assert_eq!(entries[0].subject.as_deref(), Some("first"));
+
+        let entries = store
+            .updates_since_kind(scope(), ContextUpdateKind::Entry, entries[0].sequence, 10)
+            .unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].subject.as_deref(), Some("second"));
+    }
+
+    #[test]
     fn ownership_round_trip() {
         let (_dir, mut store) = store();
         let (worker, label) = labeled_worker("worker-a");

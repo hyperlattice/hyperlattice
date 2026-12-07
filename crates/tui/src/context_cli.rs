@@ -3,8 +3,8 @@ use chrono::Utc;
 use clap::{Subcommand, ValueEnum};
 use eyre::{Result, bail, eyre};
 use hl_core::{
-    ContextScope, HandoffRecord, OrchestrationRunId, ProjectId, VerificationStatus, WorkerId,
-    WorkerLabel,
+    ContextScope, ContextUpdateKind, HandoffRecord, OrchestrationRunId, ProjectId,
+    VerificationStatus, WorkerId, WorkerLabel,
 };
 use hl_engine::context::{ContextStore, update_json};
 use std::borrow::Cow;
@@ -80,6 +80,27 @@ impl From<CliVerificationStatus> for VerificationStatus {
             CliVerificationStatus::Ok => Self::Ok,
             CliVerificationStatus::Blocked => Self::Blocked,
             CliVerificationStatus::Failed => Self::Failed,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum CliContextUpdateKind {
+    RunCreated,
+    Brief,
+    Entry,
+    Handoff,
+    Ownership,
+}
+
+impl From<CliContextUpdateKind> for ContextUpdateKind {
+    fn from(value: CliContextUpdateKind) -> Self {
+        match value {
+            CliContextUpdateKind::RunCreated => Self::RunCreated,
+            CliContextUpdateKind::Brief => Self::Brief,
+            CliContextUpdateKind::Entry => Self::Entry,
+            CliContextUpdateKind::Handoff => Self::Handoff,
+            CliContextUpdateKind::Ownership => Self::Ownership,
         }
     }
 }
@@ -179,6 +200,8 @@ pub enum ContextCommand {
         after: Option<u64>,
         #[arg(long, help = "Exit after printing currently available updates")]
         once: bool,
+        #[arg(long, value_enum, help = "Only print this update kind")]
+        kind: Option<CliContextUpdateKind>,
         #[arg(long, default_value_t = 250, help = "Polling interval in milliseconds")]
         interval_ms: u64,
     },
@@ -331,8 +354,9 @@ pub fn run(data_dir: PathBuf, command: ContextCommand) -> Result<()> {
             json,
             after,
             once,
+            kind,
             interval_ms,
-        } => commands::watch(&mut store, scope, json, after, once, interval_ms),
+        } => commands::watch(&mut store, scope, json, after, once, kind, interval_ms),
         ContextCommand::Preamble {
             scope,
             max_bytes,
