@@ -2,6 +2,7 @@ pub mod account;
 pub mod agent;
 pub mod capabilities;
 pub mod ids;
+pub mod orchestration;
 pub mod protocol;
 pub mod session;
 pub mod usage;
@@ -15,7 +16,15 @@ pub use agent::{
     ToolStatus, ToolUpdate, append_event_search_text, event_matches_search, event_search_text,
 };
 pub use capabilities::{Capabilities, ModeInfo, ModelInfo, SlashCommand};
-pub use ids::{AccountId, ProjectId, RequestId, SessionId, ToolCallId};
+pub use ids::{
+    AccountId, OrchestrationRunId, ProjectId, RequestId, SessionId, ToolCallId, WorkerId,
+};
+pub use orchestration::{
+    CloudProvider, ContextEntry, HandoffRecord, ORCHESTRATION_SCHEMA_VERSION, OrchestrationEvent,
+    OrchestrationEventKind, OwnershipRecord, RunBrief, SharedContext, SharedText,
+    VerificationStatus, WorkerDescriptor, WorkerDriver, WorkerLabel, WorkerProvider, WorkerStatus,
+    orchestration_event_json_schema, shared_context_json_schema,
+};
 pub use protocol::{
     Attachment, EngineCommand, EngineEvent, HistorySearchHit, NativeLaunch, Notice, NoticeLevel,
     PromptCommand, SessionSetting, Snapshot,

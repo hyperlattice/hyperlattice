@@ -1,0 +1,499 @@
+use crate::account::ProviderId;
+use crate::ids::{AccountId, OrchestrationRunId, ProjectId, SessionId, WorkerId};
+use chrono::{DateTime, Utc};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::ops::Deref;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+pub const ORCHESTRATION_SCHEMA_VERSION: u32 = 1;
+
+/// Immutable text shared across orchestration fan-out paths without copying.
+pub type SharedText = Arc<str>;
+
+#[derive(
+    Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(transparent)]
+pub struct WorkerLabel(pub SharedText);
+
+impl WorkerLabel {
+    pub fn new(value: impl AsRef<str>) -> Self {
+        Self(Arc::from(value.as_ref()))
+    }
+}
+
+impl fmt::Display for WorkerLabel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
+pub enum WorkerProvider {
+    Codex,
+    Claude,
+    Devin,
+    Cursor,
+    Hyperlattice,
+}
+
+impl WorkerProvider {
+    pub fn slug(self) -> &'static str {
+        match self {
+            Self::Codex => "codex",
+            Self::Claude => "claude",
+            Self::Devin => "devin",
+            Self::Cursor => "cursor",
+            Self::Hyperlattice => "hyperlattice",
+        }
+    }
+}
+
+impl From<ProviderId> for WorkerProvider {
+    fn from(provider: ProviderId) -> Self {
+        match provider {
+            ProviderId::Codex => Self::Codex,
+            ProviderId::Claude => Self::Claude,
+            ProviderId::Devin => Self::Devin,
+            ProviderId::Cursor => Self::Cursor,
+        }
+    }
+}
+
+impl WorkerProvider {
+    pub fn as_account_provider(self) -> Option<ProviderId> {
+        match self {
+            Self::Codex => Some(ProviderId::Codex),
+            Self::Claude => Some(ProviderId::Claude),
+            Self::Devin => Some(ProviderId::Devin),
+            Self::Cursor => Some(ProviderId::Cursor),
+            Self::Hyperlattice => None,
+        }
+    }
+}
+
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
+pub enum CloudProvider {
+    Devin,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind")]
+pub enum WorkerDriver {
+    Structured {
+        provider: WorkerProvider,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account: Option<AccountId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<SharedText>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effort: Option<SharedText>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<SessionId>,
+    },
+    PtyMux {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        server: Option<SharedText>,
+        session: SharedText,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pane: Option<SharedText>,
+        command: SharedText,
+    },
+    Cloud {
+        provider: CloudProvider,
+        remote_session_id: SharedText,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        remote_url: Option<SharedText>,
+    },
+}
+
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Hash,
+    PartialOrd,
+    Ord,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+)]
+pub enum WorkerStatus {
+    #[default]
+    Idle,
+    Running,
+    WaitingForApproval,
+    WaitingForInput,
+    Done,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WorkerDescriptor {
+    pub id: WorkerId,
+    pub label: WorkerLabel,
+    pub driver: WorkerDriver,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub owns: Vec<SharedText>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<SharedText>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind")]
+pub enum OrchestrationEventKind {
+    WorkerSpawned {
+        run: OrchestrationRunId,
+        worker: Box<WorkerDescriptor>,
+        at: DateTime<Utc>,
+    },
+    WorkerStatusChanged {
+        run: OrchestrationRunId,
+        worker: WorkerId,
+        status: WorkerStatus,
+        at: DateTime<Utc>,
+    },
+    WorkerOutputDelta {
+        run: OrchestrationRunId,
+        worker: WorkerId,
+        text: SharedText,
+        at: DateTime<Utc>,
+    },
+    WorkerCompleted {
+        run: OrchestrationRunId,
+        worker: WorkerId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit_code: Option<i32>,
+        at: DateTime<Utc>,
+    },
+    ContextUpdated {
+        run: OrchestrationRunId,
+        key: SharedText,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        author_worker: Option<WorkerId>,
+        version: u64,
+        at: DateTime<Utc>,
+    },
+}
+
+/// Cheaply cloneable immutable event handle used for fan-out to workers and subscribers.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(transparent)]
+pub struct OrchestrationEvent(pub Arc<OrchestrationEventKind>);
+
+impl OrchestrationEvent {
+    pub fn new(kind: OrchestrationEventKind) -> Self {
+        Self(Arc::new(kind))
+    }
+
+    pub fn worker_spawned(
+        run: OrchestrationRunId,
+        worker: WorkerDescriptor,
+        at: DateTime<Utc>,
+    ) -> Self {
+        Self::new(OrchestrationEventKind::WorkerSpawned {
+            run,
+            worker: Box::new(worker),
+            at,
+        })
+    }
+
+    pub fn worker_status_changed(
+        run: OrchestrationRunId,
+        worker: WorkerId,
+        status: WorkerStatus,
+        at: DateTime<Utc>,
+    ) -> Self {
+        Self::new(OrchestrationEventKind::WorkerStatusChanged {
+            run,
+            worker,
+            status,
+            at,
+        })
+    }
+
+    pub fn worker_output_delta(
+        run: OrchestrationRunId,
+        worker: WorkerId,
+        text: SharedText,
+        at: DateTime<Utc>,
+    ) -> Self {
+        Self::new(OrchestrationEventKind::WorkerOutputDelta {
+            run,
+            worker,
+            text,
+            at,
+        })
+    }
+
+    pub fn worker_completed(
+        run: OrchestrationRunId,
+        worker: WorkerId,
+        exit_code: Option<i32>,
+        at: DateTime<Utc>,
+    ) -> Self {
+        Self::new(OrchestrationEventKind::WorkerCompleted {
+            run,
+            worker,
+            exit_code,
+            at,
+        })
+    }
+
+    pub fn context_updated(
+        run: OrchestrationRunId,
+        key: SharedText,
+        author_worker: Option<WorkerId>,
+        version: u64,
+        at: DateTime<Utc>,
+    ) -> Self {
+        Self::new(OrchestrationEventKind::ContextUpdated {
+            run,
+            key,
+            author_worker,
+            version,
+            at,
+        })
+    }
+}
+
+impl Deref for OrchestrationEvent {
+    type Target = OrchestrationEventKind;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl From<OrchestrationEventKind> for OrchestrationEvent {
+    fn from(kind: OrchestrationEventKind) -> Self {
+        Self::new(kind)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RunBrief {
+    #[serde(default)]
+    pub goal: SharedText,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub constraints: Vec<SharedText>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verification_commands: Vec<SharedText>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct OwnershipRecord {
+    pub worker: WorkerId,
+    pub label: WorkerLabel,
+    pub worktree: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<SharedText>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub globs: Vec<SharedText>,
+}
+
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Hash,
+    PartialOrd,
+    Ord,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+)]
+pub enum VerificationStatus {
+    #[default]
+    Unknown,
+    Ok,
+    Blocked,
+    Failed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct HandoffRecord {
+    pub worker: WorkerId,
+    pub summary: SharedText,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changed_files: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<SharedText>,
+    pub verification_status: VerificationStatus,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub open_questions: Vec<SharedText>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ContextEntry {
+    pub key: SharedText,
+    pub value: SharedText,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_worker: Option<WorkerId>,
+    pub version: u64,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SharedContext {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<OrchestrationRunId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<ProjectId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brief: Option<RunBrief>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ownership: Vec<OwnershipRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub handoffs: Vec<HandoffRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub entries: Vec<ContextEntry>,
+}
+
+impl SharedContext {
+    pub fn entry(&self, key: &str) -> Option<&ContextEntry> {
+        self.entries.iter().find(|entry| entry.key.as_ref() == key)
+    }
+
+    pub fn handoff(&self, worker: WorkerId) -> Option<&HandoffRecord> {
+        self.handoffs
+            .iter()
+            .find(|handoff| handoff.worker == worker)
+    }
+
+    pub fn ownership(&self, worker: WorkerId) -> Option<&OwnershipRecord> {
+        self.ownership.iter().find(|record| record.worker == worker)
+    }
+}
+
+pub fn orchestration_event_json_schema() -> schemars::Schema {
+    schemars::schema_for!(OrchestrationEvent)
+}
+
+pub fn shared_context_json_schema() -> schemars::Schema {
+    schemars::schema_for!(SharedContext)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::mem::size_of;
+    use std::sync::Arc;
+
+    fn worker() -> WorkerDescriptor {
+        WorkerDescriptor {
+            id: WorkerId::from_u128(2),
+            label: WorkerLabel::new("implementer"),
+            driver: WorkerDriver::Structured {
+                provider: WorkerProvider::Hyperlattice,
+                account: None,
+                model: Some(Arc::from("devin")),
+                effort: None,
+                session_id: Some(SessionId::from_u128(3)),
+            },
+            owns: vec![Arc::from("crates/core/**")],
+            worktree: Some(PathBuf::from("/tmp/worktree")),
+            branch: Some(Arc::from("orchestration-schema")),
+        }
+    }
+
+    #[test]
+    fn worker_label_clones_share_text_allocation() {
+        let label = WorkerLabel::new("worker-with-a-long-shared-label");
+        let cloned = label.clone();
+        assert!(Arc::ptr_eq(&label.0, &cloned.0));
+    }
+
+    #[test]
+    fn event_handles_and_kind_layout_stay_compact() {
+        assert!(size_of::<OrchestrationEvent>() <= 16);
+        assert!(size_of::<OrchestrationEventKind>() <= 96);
+    }
+
+    #[test]
+    fn event_clones_share_the_same_allocation() {
+        let event = OrchestrationEvent::worker_output_delta(
+            OrchestrationRunId::from_u128(1),
+            WorkerId::from_u128(2),
+            Arc::from("shared output"),
+            Utc::now(),
+        );
+        let cloned = event.clone();
+        assert!(Arc::ptr_eq(&event.0, &cloned.0));
+    }
+
+    #[test]
+    fn event_json_round_trips() {
+        let event = OrchestrationEvent::worker_spawned(
+            OrchestrationRunId::from_u128(1),
+            worker(),
+            DateTime::parse_from_rfc3339("2026-12-07T03:00:00Z")
+                .unwrap()
+                .with_timezone(&Utc),
+        );
+        let json = serde_json::to_string(&event).unwrap();
+        let decoded: OrchestrationEvent = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, event);
+        assert!(json.contains("\"kind\":\"WorkerSpawned\""));
+    }
+
+    #[test]
+    fn shared_context_lookup_and_json_round_trip() {
+        let worker_id = WorkerId::from_u128(2);
+        let context = SharedContext {
+            run: Some(OrchestrationRunId::from_u128(1)),
+            entries: vec![ContextEntry {
+                key: Arc::from("verification"),
+                value: Arc::from("cargo test --workspace"),
+                author_worker: Some(worker_id),
+                version: 1,
+                updated_at: Utc::now(),
+            }],
+            handoffs: vec![HandoffRecord {
+                worker: worker_id,
+                summary: Arc::from("schema implemented"),
+                changed_files: vec![PathBuf::from("crates/core/src/orchestration.rs")],
+                branch: None,
+                verification_status: VerificationStatus::Ok,
+                open_questions: Vec::new(),
+                updated_at: Utc::now(),
+            }],
+            ..SharedContext::default()
+        };
+        assert_eq!(context.entry("verification").unwrap().version, 1);
+        assert_eq!(
+            context.handoff(worker_id).unwrap().verification_status,
+            VerificationStatus::Ok
+        );
+        let json = serde_json::to_string(&context).unwrap();
+        let decoded: SharedContext = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, context);
+    }
+
+    #[test]
+    fn json_schemas_are_exported() {
+        let event_schema = serde_json::to_value(orchestration_event_json_schema()).unwrap();
+        let context_schema = serde_json::to_value(shared_context_json_schema()).unwrap();
+        assert!(event_schema.to_string().contains("WorkerOutputDelta"));
+        assert!(context_schema.to_string().contains("HandoffRecord"));
+    }
+}
