@@ -95,6 +95,7 @@ impl ContextStore {
                 worker TEXT NOT NULL,
                 glob_index INTEGER NOT NULL,
                 literal_prefix TEXT NOT NULL,
+                worktree_path TEXT NOT NULL DEFAULT '',
                 PRIMARY KEY (scope, root_component, worker, glob_index)
             ) STRICT, WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS context_events (
@@ -513,7 +514,13 @@ impl ContextStore {
             "DELETE FROM ownership_glob_index WHERE scope = ?1 AND worker = ?2",
             params![scope_key, worker],
         )?;
-        insert_ownership_index_rows(&transaction, &scope_key, &worker, &requested_globs)?;
+        insert_ownership_index_rows(
+            &transaction,
+            &scope_key,
+            &worker,
+            worktree_path,
+            &requested_globs,
+        )?;
         insert_event(
             &transaction,
             &scope_key,

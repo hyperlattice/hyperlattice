@@ -293,6 +293,18 @@ pub fn canonicalize_worktree_path(path: &Path) -> PathBuf {
     dunce::canonicalize(path).unwrap_or_else(|_| normalize_path_components(dunce::simplified(path)))
 }
 
+pub(super) fn canonicalize_changed_path(path: &Path) -> PathBuf {
+    if let Ok(canonical) = dunce::canonicalize(path) {
+        return canonical;
+    }
+    if let (Some(parent), Some(file_name)) = (path.parent(), path.file_name())
+        && let Ok(canonical_parent) = dunce::canonicalize(parent)
+    {
+        return canonical_parent.join(file_name);
+    }
+    normalize_path_components(dunce::simplified(path))
+}
+
 pub fn normalize_path_components(path: &Path) -> PathBuf {
     let mut normalized = PathBuf::new();
     for component in path.components() {
@@ -386,14 +398,19 @@ pub(super) fn fold_ownership_edit_overlaps_in<T>(
     mut fold: impl FnMut(T, OwnershipEditOverlap) -> T,
 ) -> Result<T> {
     let scope_key = scope.storage_key();
+    let worktree_root = worktree_root.map(canonicalize_worktree_path);
     let mut normalized_files = Vec::with_capacity(changed_files.len());
     let mut seen_files = std::collections::HashSet::new();
     for (index, changed_path) in changed_files.iter().enumerate() {
         let changed_file = normalized_changed_file(changed_path)?;
+        let match_path = if changed_path.is_absolute() {
+            canonicalize_changed_path(changed_path)
+        } else {
+            changed_path.clone()
+        };
         let project_relative = if changed_path.is_absolute() {
-            worktree_root.and_then(|root| {
-                let root = normalize_path_components(root);
-                normalize_path_components(changed_path)
+            worktree_root.as_ref().and_then(|root| {
+                match_path
                     .strip_prefix(root)
                     .ok()
                     .and_then(|relative| normalized_changed_file(relative).ok())
@@ -406,30 +423,50 @@ pub(super) fn fold_ownership_edit_overlaps_in<T>(
         } else {
             changed_file.clone()
         };
+        let absolute_path = if changed_path.is_absolute() {
+            match_path.to_string_lossy().into_owned()
+        } else {
+            String::new()
+        };
         if seen_files.insert((changed_file.clone(), changed_path.is_absolute())) {
-            normalized_files.push((index, changed_file, scan_file, project_relative));
+            normalized_files.push((
+                index,
+                changed_file,
+                scan_file,
+                project_relative,
+                match_path,
+                absolute_path,
+            ));
         }
     }
-    normalized_files.sort_by(|(_, first, _, _), (_, second, _, _)| first.cmp(second));
+    normalized_files.sort_by(|(_, first, _, _, _, _), (_, second, _, _, _, _)| first.cmp(second));
     let mut candidates = connection.prepare_cached(
         "SELECT candidates.worker, candidates.glob_index, candidates.literal_prefix,
                 json_extract(
                     ownership.owned_globs_json,
                     '$[' || candidates.glob_index || ']'
                 ),
-                ownership.worktree_path, ownership.worker_label
+                candidates.worktree_path, ownership.worker_label
          FROM (
-            SELECT worker, glob_index, literal_prefix
+            SELECT worker, glob_index, literal_prefix, worktree_path
             FROM ownership_glob_index
             WHERE scope = ?1 AND ?2 <> '' AND root_component = ?2
-            UNION ALL
-            SELECT worker, glob_index, literal_prefix
+            UNION
+            SELECT worker, glob_index, literal_prefix, worktree_path
             FROM ownership_glob_index
             WHERE scope = ?1 AND ?2 <> '' AND root_component = ''
-            UNION ALL
-            SELECT worker, glob_index, literal_prefix
+            UNION
+            SELECT worker, glob_index, literal_prefix, worktree_path
             FROM ownership_glob_index
             WHERE scope = ?1 AND ?2 = ''
+            UNION
+            SELECT worker, glob_index, literal_prefix, worktree_path
+            FROM ownership_glob_index
+            WHERE scope = ?1 AND ?4 <> '' AND worktree_path <> '' AND (
+                worktree_path = ?4
+                OR substr(?4, 1, length(worktree_path) + 1) = worktree_path || '/'
+                OR substr(?4, 1, length(worktree_path) + 1) = worktree_path || '\\'
+            )
          ) candidates
          JOIN ownership ON ownership.scope = ?1 AND ownership.worker = candidates.worker
          WHERE ?3 = ''
@@ -437,12 +474,19 @@ pub(super) fn fold_ownership_edit_overlaps_in<T>(
             OR candidates.literal_prefix = ?3
             OR substr(?3, 1, length(candidates.literal_prefix) + 1) = candidates.literal_prefix || '/'
             OR substr(candidates.literal_prefix, 1, length(?3) + 1) = ?3 || '/'
+            OR (?4 <> '' AND candidates.worktree_path <> '' AND (
+                candidates.worktree_path = ?4
+                OR substr(?4, 1, length(candidates.worktree_path) + 1) = candidates.worktree_path || '/'
+                OR substr(?4, 1, length(candidates.worktree_path) + 1) = candidates.worktree_path || '\'
+            ))
          ORDER BY candidates.worker, candidates.glob_index",
     )?;
     let mut matcher_cache: std::collections::HashMap<Arc<str>, Arc<globset::GlobMatcher>> =
         std::collections::HashMap::new();
     let mut acc = init;
-    for (index, changed_file, scan_file, project_relative) in normalized_files {
+    for (index, changed_file, scan_file, project_relative, match_path, absolute_path) in
+        normalized_files
+    {
         let changed_path = &changed_files[index];
         let changed_prefix = if scan_file.is_empty() {
             String::new()
@@ -450,7 +494,12 @@ pub(super) fn fold_ownership_edit_overlaps_in<T>(
             ownership_literal_prefix(&scan_file)
         };
         let changed_root = ownership_root_component(&changed_prefix);
-        let mut rows = candidates.query(params![scope_key, changed_root, changed_prefix])?;
+        let mut rows = candidates.query(params![
+            scope_key,
+            changed_root,
+            changed_prefix,
+            absolute_path
+        ])?;
         while let Some(row) = rows.next()? {
             let worker = row.get::<_, String>(0)?;
             if exclude_worker.is_some_and(|excluded| excluded.to_string() == worker) {
@@ -458,9 +507,6 @@ pub(super) fn fold_ownership_edit_overlaps_in<T>(
             }
             let _glob_index = row.get::<_, i64>(1)? as usize;
             let owned_prefix = row.get::<_, String>(2)?;
-            if !literal_prefixes_overlap(&changed_prefix, &owned_prefix) {
-                continue;
-            }
             let owned_glob = row.get::<_, Option<String>>(3)?;
             let worktree_path = row.get::<_, Option<String>>(4)?;
             let label = row.get::<_, String>(5)?;
@@ -492,14 +538,22 @@ pub(super) fn fold_ownership_edit_overlaps_in<T>(
                 Some(matcher) => matcher.is_match(candidate),
                 None => candidate == normalized_glob.as_ref(),
             };
-            let matches_worktree_relative = changed_path.is_absolute()
-                && worktree_path.as_deref().is_some_and(|worktree| {
-                    changed_path
+            let worktree_relative = if changed_path.is_absolute() {
+                worktree_path.as_deref().and_then(|worktree| {
+                    match_path
                         .strip_prefix(worktree)
                         .ok()
                         .and_then(|relative| normalized_changed_file(relative).ok())
-                        .is_some_and(|relative| glob_matches(&relative))
-                });
+                })
+            } else {
+                None
+            };
+            if !literal_prefixes_overlap(&changed_prefix, &owned_prefix)
+                && worktree_relative.is_none()
+            {
+                continue;
+            }
+            let matches_worktree_relative = worktree_relative.as_deref().is_some_and(&glob_matches);
             let matches_project_relative = project_relative.as_deref().is_some_and(&glob_matches);
             if !glob_matches(&changed_file)
                 && !matches_worktree_relative
@@ -570,12 +624,13 @@ pub(super) fn insert_ownership_index_rows(
     connection: &Connection,
     scope: &str,
     worker: &str,
+    worktree_path: &str,
     globs: &[String],
 ) -> Result<()> {
     let mut statement = connection.prepare_cached(
         "INSERT INTO ownership_glob_index(
-            scope, root_component, worker, glob_index, literal_prefix
-         ) VALUES (?1, ?2, ?3, ?4, ?5)",
+            scope, root_component, worker, glob_index, literal_prefix, worktree_path
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
     )?;
     for (index, glob) in globs.iter().enumerate() {
         let literal_prefix = ownership_literal_prefix(glob);
@@ -585,6 +640,7 @@ pub(super) fn insert_ownership_index_rows(
             worker,
             index as i64,
             literal_prefix,
+            worktree_path,
         ])?;
     }
     Ok(())
@@ -1318,6 +1374,15 @@ mod tests {
         }
         let store = ContextStore::open_database(&database).unwrap();
         assert_eq!(store.ownership(scope()).unwrap()[0].globs.len(), 1);
+        let indexed_worktree: String = store
+            .connection
+            .query_row(
+                "SELECT worktree_path FROM ownership_glob_index WHERE scope = ?1 LIMIT 1",
+                params![scope().storage_key()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(indexed_worktree, "/tmp/worktree");
         let requested = vec!["src/**".to_owned(), "src/**".to_owned()];
         let collected = store.ownership_overlaps(scope(), &requested, None).unwrap();
         assert_eq!(collected.len(), 1);
@@ -1522,6 +1587,57 @@ mod tests {
             .unwrap();
         assert_eq!(overlaps.len(), 1);
         assert_eq!(overlaps[0].owned_glob, "src/**");
+    }
+
+    #[test]
+    fn ownership_edit_overlaps_include_owner_relative_nested_worktrees() {
+        let (_dir, mut store) = store();
+        store
+            .set_ownership(
+                scope(),
+                &OwnershipRecord {
+                    worktree: PathBuf::from("/tmp/worktrees"),
+                    ..ownership_record("worker-a", &["nested/src/**"])
+                },
+            )
+            .unwrap();
+        let overlaps = store
+            .ownership_edit_overlaps_with_worktree(
+                scope(),
+                &[PathBuf::from("/tmp/worktrees/nested/src/lib.rs")],
+                Path::new("/tmp/worktrees/nested"),
+                None,
+            )
+            .unwrap();
+        assert_eq!(overlaps.len(), 1);
+        assert_eq!(overlaps[0].owned_glob, "nested/src/**");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ownership_edit_overlaps_canonicalize_symlinked_editor_roots() {
+        use std::os::unix::fs::symlink;
+
+        let (dir, mut store) = store();
+        let target = dir.path().join("target-worktree");
+        std::fs::create_dir_all(target.join("src")).unwrap();
+        let changed = target.join("src/lib.rs");
+        std::fs::write(&changed, "fn lib() {}").unwrap();
+        let link = dir.path().join("linked-worktree");
+        symlink(&target, &link).unwrap();
+        store
+            .set_ownership(
+                scope(),
+                &OwnershipRecord {
+                    worktree: PathBuf::from("/tmp/owner-worktree"),
+                    ..ownership_record("worker-a", &["src/**"])
+                },
+            )
+            .unwrap();
+        let overlaps = store
+            .ownership_edit_overlaps_with_worktree(scope(), &[link.join("src/lib.rs")], &link, None)
+            .unwrap();
+        assert_eq!(overlaps.len(), 1);
     }
 
     #[cfg(unix)]

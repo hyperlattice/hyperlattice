@@ -33,11 +33,12 @@ pub(super) fn table_has_column(connection: &Connection, table: &str, column: &st
 pub(super) fn migrate_context_schema(connection: &mut Connection) -> Result<()> {
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version: i64 = transaction.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    if version >= 10 {
+    if version >= 11 {
         transaction.commit()?;
         return Ok(());
     }
     migrate_step_11ee5e66(&transaction, version)?;
+    migrate_step_3c31153b(&transaction, version)?;
     migrate_step_a981f196(&transaction, version)?;
     migrate_step_15fd2911(&transaction, version)?;
     migrate_step_90045424(&transaction, version)?;
@@ -50,13 +51,14 @@ pub(super) fn migrate_context_schema(connection: &mut Connection) -> Result<()> 
             worker TEXT NOT NULL,
             glob_index INTEGER NOT NULL,
             literal_prefix TEXT NOT NULL,
+            worktree_path TEXT NOT NULL DEFAULT '',
             PRIMARY KEY (scope, root_component, worker, glob_index)
         ) STRICT, WITHOUT ROWID;",
     )?;
-    migrate_step_b25235f3(&transaction, version)?;
+    migrate_step_79e4cf4a(&transaction, version)?;
     migrate_step_1c82cf91(&transaction, version)?;
     migrate_step_90408f65(&transaction, version)?;
-    transaction.pragma_update(None, "user_version", 10)?;
+    transaction.pragma_update(None, "user_version", 11)?;
     transaction.commit()?;
     Ok(())
 }
@@ -117,6 +119,19 @@ fn migrate_step_11ee5e66(transaction: &Transaction<'_>, version: i64) -> Result<
 }
 
 #[allow(unused_variables)]
+fn migrate_step_3c31153b(transaction: &Transaction<'_>, version: i64) -> Result<()> {
+    if version < 11
+        && table_exists(transaction, "ownership_glob_index")?
+        && !table_has_column(transaction, "ownership_glob_index", "worktree_path")?
+    {
+        transaction.execute_batch(
+            "ALTER TABLE ownership_glob_index ADD COLUMN worktree_path TEXT NOT NULL DEFAULT '';",
+        )?;
+    }
+    Ok(())
+}
+
+#[allow(unused_variables)]
 fn migrate_step_a981f196(transaction: &Transaction<'_>, version: i64) -> Result<()> {
     if table_exists(transaction, "ownership")? {
         if !table_has_column(transaction, "ownership", "worker_label")? {
@@ -168,14 +183,19 @@ fn migrate_step_a981f196(transaction: &Transaction<'_>, version: i64) -> Result<
                 params![scope, worker, worker_id, label],
             )?;
         }
-        let ownership_keys: Vec<(String, String)> = {
-            let mut statement = transaction.prepare("SELECT scope, worker FROM ownership")?;
+        let ownership_keys: Vec<(String, String, Option<String>)> = {
+            let mut statement =
+                transaction.prepare("SELECT scope, worker, worktree_path FROM ownership")?;
             let rows = statement.query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
             })?;
             rows.collect::<std::result::Result<_, _>>()?
         };
-        for (scope, worker) in ownership_keys {
+        for (scope, worker, worktree) in ownership_keys {
             let globs_json: String = transaction.query_row(
                 "SELECT owned_globs_json FROM ownership WHERE scope = ?1 AND worker = ?2",
                 params![scope, worker],
@@ -210,7 +230,13 @@ fn migrate_step_a981f196(transaction: &Transaction<'_>, version: i64) -> Result<
                 "DELETE FROM ownership_glob_index WHERE scope = ?1 AND worker = ?2",
                 params![scope, worker],
             )?;
-            insert_ownership_index_rows(transaction, &scope, &worker, &globs)?;
+            insert_ownership_index_rows(
+                transaction,
+                &scope,
+                &worker,
+                worktree.as_deref().unwrap_or(""),
+                &globs,
+            )?;
         }
         transaction.execute(
             "UPDATE ownership
@@ -297,25 +323,48 @@ fn migrate_step_1beb8ec2(transaction: &Transaction<'_>, version: i64) -> Result<
 }
 
 #[allow(unused_variables)]
-fn migrate_step_b25235f3(transaction: &Transaction<'_>, version: i64) -> Result<()> {
-    if version < 6 && table_exists(transaction, "ownership")? {
+fn migrate_step_79e4cf4a(transaction: &Transaction<'_>, version: i64) -> Result<()> {
+    if version < 11 && table_exists(transaction, "ownership")? {
         transaction.execute("DELETE FROM ownership_glob_index", [])?;
-        let keys: Vec<(String, String)> = {
-            let mut statement = transaction
-                .prepare("SELECT scope, worker FROM ownership ORDER BY scope, worker")?;
+        let keys: Vec<(String, String, Option<String>)> = {
+            let mut statement = transaction.prepare(
+                "SELECT scope, worker, worktree_path FROM ownership ORDER BY scope, worker",
+            )?;
             let rows = statement.query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
             })?;
             rows.collect::<std::result::Result<_, _>>()?
         };
-        for (scope, worker) in keys {
+        for (scope, worker, worktree) in keys {
             let globs_json: String = transaction.query_row(
                 "SELECT owned_globs_json FROM ownership WHERE scope = ?1 AND worker = ?2",
                 params![scope, worker],
                 |row| row.get(0),
             )?;
             let globs: Vec<String> = serde_json::from_str(&globs_json)?;
-            insert_ownership_index_rows(transaction, &scope, &worker, &globs)?;
+            let stored_worktree = worktree.as_deref().unwrap_or("");
+            let canonical_worktree = canonicalize_worktree_path(Path::new(stored_worktree));
+            let canonical_worktree = canonical_worktree
+                .to_str()
+                .unwrap_or(stored_worktree)
+                .to_owned();
+            if canonical_worktree != stored_worktree {
+                transaction.execute(
+                    "UPDATE ownership SET worktree_path = ?3 WHERE scope = ?1 AND worker = ?2",
+                    params![scope, worker, canonical_worktree],
+                )?;
+            }
+            insert_ownership_index_rows(
+                transaction,
+                &scope,
+                &worker,
+                &canonical_worktree,
+                &globs,
+            )?;
         }
     }
     Ok(())
