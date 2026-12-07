@@ -3553,7 +3553,9 @@ fn subscribe_events(
     let mut events = state.events.subscribe();
     tokio::spawn(async move {
         loop {
-            match events.recv().await {
+            tokio::select! {
+                _ = outgoing.closed() => break,
+                event = events.recv() => match event {
                 Ok(event) => {
                     if !all && event.kind.starts_with("client_") {
                         continue;
@@ -3585,6 +3587,7 @@ fn subscribe_events(
                 }
                 Err(broadcast::error::RecvError::Closed) => break,
                 Err(broadcast::error::RecvError::Lagged(_)) => {}
+            }
             }
         }
     });
@@ -3988,6 +3991,29 @@ mod tests {
         parser.process(b"d");
         assert_eq!(parser.screen().cell(0, 2).unwrap().contents(), "c");
         assert_eq!(parser.screen().cell(1, 0).unwrap().contents(), "d");
+    }
+
+    #[tokio::test]
+    async fn subscriptions_stop_when_client_channel_closes() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = std::sync::Arc::new(ServerState::new(
+            temp.path().to_path_buf(),
+            "tcp://127.0.0.1:1".into(),
+            "token".into(),
+            100,
+            chrono::Utc::now(),
+        ));
+        let before = state.events.receiver_count();
+        let (outgoing, incoming) = mpsc::channel(1);
+        subscribe_events(state.clone(), None, None, None, false, Vec::new(), outgoing).unwrap();
+        assert_eq!(state.events.receiver_count(), before + 1);
+
+        drop(incoming);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while state.events.receiver_count() != before {
+            assert!(std::time::Instant::now() < deadline);
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
     }
 
     #[test]
