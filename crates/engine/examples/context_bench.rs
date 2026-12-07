@@ -2,7 +2,10 @@
 //! structured-file blackboard that materializes the full JSON document.
 //! Run with `cargo run --release -p hl-engine --example context_bench -- <mode>`.
 
-use hl_core::{ContextScope, OrchestrationRunId, OwnershipRecord, WorkerId, WorkerLabel};
+use hl_core::{
+    ContextScope, HandoffRecord, OrchestrationRunId, OwnershipRecord, VerificationStatus, WorkerId,
+    WorkerLabel,
+};
 use hl_engine::context::ContextStore;
 use rusqlite::params;
 use serde::Deserialize;
@@ -65,6 +68,8 @@ fn main() {
         "stream-large-ownership-overlaps" => stream_large_ownership_overlaps(&root, ownership_len),
         "collect-claim-overlaps" => collect_claim_overlaps(&root, ownership_len),
         "stream-claim-overlaps" => stream_claim_overlaps(&root, ownership_len),
+        "collect-handoff-overlaps" => collect_handoff_overlaps(&root, ownership_len),
+        "stream-handoff-overlaps" => stream_handoff_overlaps(&root, ownership_len),
         "collect-ownership-overlaps" => collect_ownership_overlaps(&root),
         "stream-ownership-scan" => stream_ownership_scan(&root),
         "collect-ownership-scan" => collect_ownership_scan(&root),
@@ -76,7 +81,7 @@ fn main() {
         "naive-list" => naive_list(&root),
         _ => {
             eprintln!(
-                "usage: context_bench seed|seed-handoffs|seed-ownership|seed-brief|seed-edit-overlaps|sqlite-write|sqlite-write-batch|sqlite-lookup|naive-lookup|sqlite-preamble|naive-preamble|sqlite-handoff-preamble|full-handoff-preamble|preview-handoff-list|sqlite-brief-preamble|full-brief-preamble|sqlite-ownership-preamble|collect-ownership-preamble|indexed-edit-overlaps|collect-edit-overlaps|collect-large-edit-overlaps|stream-large-edit-overlaps|unrooted-absolute-edit-overlaps|rooted-absolute-edit-overlaps|indexed-ownership-overlaps|collect-ownership-overlaps|collect-large-ownership-overlaps|stream-large-ownership-overlaps|collect-claim-overlaps|stream-claim-overlaps|stream-ownership-scan|collect-ownership-scan|stream-handoff-scan|collect-handoff-scan|preview-entry-list|collect-entry-list|sqlite-scan|naive-scan|sqlite-list|naive-list [dir]"
+                "usage: context_bench seed|seed-handoffs|seed-ownership|seed-brief|seed-edit-overlaps|sqlite-write|sqlite-write-batch|sqlite-lookup|naive-lookup|sqlite-preamble|naive-preamble|sqlite-handoff-preamble|full-handoff-preamble|preview-handoff-list|sqlite-brief-preamble|full-brief-preamble|sqlite-ownership-preamble|collect-ownership-preamble|indexed-edit-overlaps|collect-edit-overlaps|collect-large-edit-overlaps|stream-large-edit-overlaps|unrooted-absolute-edit-overlaps|rooted-absolute-edit-overlaps|indexed-ownership-overlaps|collect-ownership-overlaps|collect-large-ownership-overlaps|stream-large-ownership-overlaps|collect-claim-overlaps|stream-claim-overlaps|collect-handoff-overlaps|stream-handoff-overlaps|stream-ownership-scan|collect-ownership-scan|stream-handoff-scan|collect-handoff-scan|preview-entry-list|collect-entry-list|sqlite-scan|naive-scan|sqlite-list|naive-list [dir]"
             );
             std::process::exit(2);
         }
@@ -1008,6 +1013,66 @@ fn stream_claim_overlaps(root: &Path, glob_len: usize) -> Result<String, String>
     let elapsed = started.elapsed();
     Ok(format!(
         "stream_claim_overlaps rows={rows} bytes={bytes} elapsed_ms={:.3}",
+        elapsed.as_secs_f64() * 1000.0
+    ))
+}
+
+fn handoff_overlap_record(glob_len: usize) -> HandoffRecord {
+    HandoffRecord {
+        worker: "00000000-0000-0000-0000-fffffffffffe"
+            .parse::<WorkerId>()
+            .unwrap(),
+        summary: "handoff bench".into(),
+        changed_files: vec![PathBuf::from(edit_overlap_file(glob_len))],
+        branch: None,
+        verification_status: VerificationStatus::Ok,
+        open_questions: Vec::new(),
+        updated_at: chrono::Utc::now(),
+    }
+}
+
+fn collect_handoff_overlaps(root: &Path, glob_len: usize) -> Result<String, String> {
+    let mut store = ContextStore::open(&root.join("sqlite")).map_err(|error| error.to_string())?;
+    let handoff = handoff_overlap_record(glob_len);
+    let label = WorkerLabel::new("handoff-bench");
+    let started = Instant::now();
+    let overlaps = store
+        .record_handoff_with_overlaps(scope(), &handoff, &label)
+        .map_err(|error| error.to_string())?;
+    let rows = overlaps.len();
+    let bytes = overlaps
+        .iter()
+        .map(|overlap| overlap.owned_glob.len() + overlap.changed_file.len())
+        .sum::<usize>();
+    let elapsed = started.elapsed();
+    Ok(format!(
+        "collect_handoff_overlaps rows={rows} bytes={bytes} elapsed_ms={:.3}",
+        elapsed.as_secs_f64() * 1000.0
+    ))
+}
+
+fn stream_handoff_overlaps(root: &Path, glob_len: usize) -> Result<String, String> {
+    let mut store = ContextStore::open(&root.join("sqlite")).map_err(|error| error.to_string())?;
+    let handoff = handoff_overlap_record(glob_len);
+    let label = WorkerLabel::new("handoff-bench");
+    let started = Instant::now();
+    let (rows, bytes) = store
+        .record_handoff_with_overlap_fold(
+            scope(),
+            &handoff,
+            &label,
+            (0usize, 0usize),
+            |(rows, bytes), overlap| {
+                (
+                    rows + 1,
+                    bytes + overlap.owned_glob.len() + overlap.changed_file.len(),
+                )
+            },
+        )
+        .map_err(|error| error.to_string())?;
+    let elapsed = started.elapsed();
+    Ok(format!(
+        "stream_handoff_overlaps rows={rows} bytes={bytes} elapsed_ms={:.3}",
         elapsed.as_secs_f64() * 1000.0
     ))
 }

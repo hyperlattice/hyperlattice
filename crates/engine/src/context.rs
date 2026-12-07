@@ -574,6 +574,35 @@ impl ContextStore {
         handoff: &HandoffRecord,
         worker_label: &WorkerLabel,
     ) -> Result<Vec<OwnershipEditOverlap>> {
+        let mut overlaps = self.record_handoff_with_overlap_fold(
+            scope,
+            handoff,
+            worker_label,
+            Vec::new(),
+            |mut overlaps, overlap| {
+                overlaps.push(overlap);
+                overlaps
+            },
+        )?;
+        overlaps.sort_by(|first, second| {
+            (&first.worker.0, &first.owned_glob, &first.changed_file).cmp(&(
+                &second.worker.0,
+                &second.owned_glob,
+                &second.changed_file,
+            ))
+        });
+        Ok(overlaps)
+    }
+
+    /// Folds edit overlaps inside the handoff write transaction; keep the callback fast and nonblocking.
+    pub fn record_handoff_with_overlap_fold<T>(
+        &mut self,
+        scope: ContextScope,
+        handoff: &HandoffRecord,
+        worker_label: &WorkerLabel,
+        init: T,
+        fold: impl FnMut(T, OwnershipEditOverlap) -> T,
+    ) -> Result<T> {
         if handoff.worker.0.is_nil() {
             return Err(invalid("handoff worker cannot be the nil UUID"));
         }
@@ -593,12 +622,14 @@ impl ContextStore {
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let overlaps = collect_ownership_edit_overlaps_in(
+        let overlaps = fold_ownership_edit_overlaps_in(
             &transaction,
             scope,
             &handoff.changed_files,
             None,
             Some(&handoff.worker),
+            init,
+            fold,
         )?;
         transaction.execute(
             "INSERT INTO handoffs(
@@ -2323,6 +2354,7 @@ pub fn update_json(update: &ContextUpdate) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::Utc;
     use hl_core::{OrchestrationRunId, ProjectId};
 
     fn scope() -> ContextScope {
@@ -2989,6 +3021,32 @@ mod tests {
             .record_handoff_with_overlaps(scope(), &handoff, &handoff_label)
             .unwrap();
         assert_eq!(overlaps.len(), 1);
+        assert_eq!(store.handoffs(scope()).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn record_handoff_streams_atomic_edit_overlap_results() {
+        let (_dir, mut store) = store();
+        store
+            .set_ownership(scope(), &ownership_record("worker-a", &["src/**"]))
+            .unwrap();
+        let (worker, label) = labeled_worker("worker-b");
+        let handoff = HandoffRecord {
+            worker,
+            summary: "summary".into(),
+            changed_files: vec![PathBuf::from("src/lib.rs")],
+            branch: None,
+            verification_status: VerificationStatus::Ok,
+            open_questions: Vec::new(),
+            updated_at: Utc::now(),
+        };
+        let rows = store
+            .record_handoff_with_overlap_fold(scope(), &handoff, &label, 0usize, |rows, overlap| {
+                assert_eq!(overlap.owned_glob, "src/**");
+                rows + 1
+            })
+            .unwrap();
+        assert_eq!(rows, 1);
         assert_eq!(store.handoffs(scope()).unwrap().len(), 1);
     }
 
