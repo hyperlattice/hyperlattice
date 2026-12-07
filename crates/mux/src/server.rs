@@ -3893,14 +3893,20 @@ fn target_state(
         ));
     }
     if target.len() == 6 {
-        if let Some(ids) = indexed_session_matches(&inner, target)
-            && let Some(id) = ids.first()
-        {
-            return Some(("session".into(), None, false, id.as_str().to_owned()));
-        }
         for session in inner.sessions.values() {
+            if session.id.as_str() == target
+                || session.label.as_deref() == Some(target)
+                || matches_id(session.id.as_str(), target)
+            {
+                return Some((
+                    "session".into(),
+                    None,
+                    false,
+                    session.id.as_str().to_owned(),
+                ));
+            }
             if let Some(positions) = indexed_window_matches(session, target)
-                && let Some(index) = positions.first()
+                && let Some(index) = positions.iter().min()
             {
                 return Some((
                     "window".into(),

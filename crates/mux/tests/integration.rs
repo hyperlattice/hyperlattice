@@ -546,6 +546,81 @@ async fn exited_pane_waits_resolve_through_indexed_tombstone_targets() {
 }
 
 #[tokio::test]
+async fn window_waits_resolve_the_lowest_positioned_matching_window() {
+    let (_temp, client) = server_client().await;
+    let client = std::sync::Arc::new(client);
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: None,
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let first_window = created.window_id.to_string();
+    let first_pane = created.pane_ids[0].to_string();
+    let Response::CreatedPane(split) = client
+        .request(Request::CreatePane {
+            session: Some(session.clone()),
+            window: None,
+            anchor: None,
+            direction: None,
+            ratio: 50,
+            new_window: true,
+            focus: false,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let second_window = split.window_id.to_string();
+
+    for window in [second_window.clone(), first_window.clone()] {
+        client
+            .request(Request::Rename {
+                target: window,
+                session: Some(session.clone()),
+                kind: Some("window".into()),
+                label: Some("shared".into()),
+            })
+            .await
+            .unwrap();
+    }
+
+    let wait_client = std::sync::Arc::clone(&client);
+    let wait_session = session.clone();
+    let waiter = tokio::spawn(async move {
+        wait_client
+            .request(Request::Wait {
+                target: "shared".into(),
+                session: Some(wait_session),
+                timeout_ms: Some(5_000),
+            })
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    client
+        .request(Request::ClosePanes {
+            targets: vec![first_pane],
+            session: Some(session.clone()),
+        })
+        .await
+        .unwrap();
+    let Response::Wait(result) = waiter.await.unwrap().unwrap() else {
+        panic!("unexpected response");
+    };
+    assert_eq!(result.kind, "window");
+    assert!(!result.timed_out);
+    assert_eq!(result.target, first_window);
+}
+
+#[tokio::test]
 async fn pane_spawn_scrollback_overrides_the_server_limit() {
     let (_temp, client) = server_client().await;
     let mut spawn = shell_spawn();
