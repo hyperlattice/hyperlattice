@@ -180,6 +180,186 @@ impl DevinAcpClient {
         Ok(outcomes.remove(0))
     }
 
+    /// Resumes existing sessions, submits one follow-up prompt to each, and
+    /// multiplexes their resulting turns over one websocket. Resume uses no
+    /// history replay; only output emitted after attachment is projected.
+    pub async fn stream_steered_prompts<F>(
+        &self,
+        prompts: Vec<(String, String)>,
+        on_event: F,
+    ) -> Result<Vec<AcpPromptOutcome>, CloudError>
+    where
+        F: FnMut(AcpSessionEvent) + Send + 'static,
+    {
+        if prompts.is_empty() {
+            return Ok(Vec::new());
+        }
+        let transport = self.connect_transport().await?;
+        let (completion_tx, mut completion_rx) = channel(prompts.len());
+        let expected_sessions = std::sync::Arc::new(std::sync::Mutex::new(
+            std::collections::HashSet::<String>::new(),
+        ));
+        let processor = std::sync::Arc::new(std::sync::Mutex::new(AcpStreamProcessor::new(
+            on_event,
+            std::sync::Arc::clone(&expected_sessions),
+        )));
+
+        let (session_ids, mut completions, setup_error) = Client
+            .v2()
+            .on_receive_notification(
+                async move |notification: schema::UpdateSessionNotification,
+                            _cx: ConnectionTo<Agent>| {
+                    let completion = processor
+                        .lock()
+                        .map_err(|_| {
+                            Error::into_internal_error(io::Error::other(
+                                "ACP event processor poisoned",
+                            ))
+                        })?
+                        .handle(notification);
+                    if let Some(completion) = completion {
+                        completion_tx
+                            .send(completion)
+                            .await
+                            .map_err(Error::into_internal_error)?;
+                    }
+                    Ok(())
+                },
+                agent_client_protocol::on_receive_notification!(),
+            )
+            .connect_with(transport, async move |cx| {
+                cx.send_request(schema::InitializeRequest::new(
+                    ProtocolVersion::V2,
+                    schema::Implementation::new("hyperlattice", env!("CARGO_PKG_VERSION")),
+                ))
+                .block_task()
+                .await?;
+
+                let prompt_count = prompts.len();
+                let session_states =
+                    std::sync::Arc::new(std::sync::Mutex::new(vec![
+                        None::<CloudStreamSession>;
+                        prompt_count
+                    ]));
+                let mut setup_tasks = futures_util::stream::FuturesUnordered::new();
+                for (index, (requested_id, prompt)) in prompts.into_iter().enumerate() {
+                    let cx = cx.clone();
+                    let expected_sessions = std::sync::Arc::clone(&expected_sessions);
+                    let session_states = std::sync::Arc::clone(&session_states);
+                    setup_tasks.push(async move {
+                        let opened = cx
+                            .resume_session(requested_id.as_str(), "/")
+                            .start_session()
+                            .block_task()
+                            .await
+                            .map_err(|error| (index, error))?;
+                        let session = opened.session;
+                        let session_id = session.session_id().to_string();
+                        if let Ok(mut expected_sessions) = expected_sessions.lock() {
+                            expected_sessions.insert(session_id.clone());
+                        }
+                        if let Ok(mut states) = session_states.lock() {
+                            states[index] = Some(CloudStreamSession {
+                                prompt_index: index,
+                                session_id: session_id.clone(),
+                                prompt_state: CloudStreamPromptState::Unconfirmed,
+                            });
+                        }
+                        match session.send_prompt(prompt).block_task().await {
+                            Ok(_) => {
+                                if let Ok(mut states) = session_states.lock()
+                                    && let Some(started) =
+                                        states.get_mut(index).and_then(Option::as_mut)
+                                {
+                                    started.prompt_state = CloudStreamPromptState::Accepted;
+                                }
+                                Ok((index, session_id))
+                            }
+                            Err(error) => {
+                                if let Ok(mut states) = session_states.lock()
+                                    && let Some(started) =
+                                        states.get_mut(index).and_then(Option::as_mut)
+                                {
+                                    started.prompt_state =
+                                        if agent_client_protocol::is_incoming_transport_closed(
+                                            &error,
+                                        ) || agent_client_protocol::is_connection_terminated(
+                                            &error,
+                                        ) {
+                                            CloudStreamPromptState::Unconfirmed
+                                        } else {
+                                            CloudStreamPromptState::Rejected
+                                        };
+                                }
+                                Err((index, error))
+                            }
+                        }
+                    });
+                }
+
+                let mut setup_error = None;
+                while let Some(result) = setup_tasks.next().await {
+                    if let Err((index, error)) = result {
+                        setup_error.get_or_insert((index, error.to_string()));
+                    }
+                }
+                let session_ids = session_states
+                    .lock()
+                    .map(|states| states.iter().flatten().cloned().collect::<Vec<_>>())
+                    .unwrap_or_default();
+                if let Some((index, message)) = setup_error {
+                    return Ok((
+                        session_ids,
+                        std::collections::HashMap::new(),
+                        Some((index, message)),
+                    ));
+                }
+
+                let mut remaining: std::collections::HashSet<_> = session_ids
+                    .iter()
+                    .map(|started| started.session_id.clone())
+                    .collect();
+                let mut completions = std::collections::HashMap::new();
+                while !remaining.is_empty() {
+                    let completion = tokio::select! {
+                        _ = cx.incoming_closed() => None,
+                        completion = completion_rx.recv() => completion,
+                    };
+                    let Some((session_id, stop_reason, events)) = completion else {
+                        break;
+                    };
+                    if remaining.remove(&session_id) {
+                        completions.insert(session_id, (stop_reason, events));
+                    }
+                }
+                Ok((session_ids, completions, None))
+            })
+            .await
+            .map_err(|_| CloudError::Transport("Devin ACP steering stream failed"))?;
+
+        if let Some((_, message)) = setup_error {
+            return Err(CloudError::Stream {
+                message,
+                started_sessions: session_ids,
+            });
+        }
+        let mut outcomes = Vec::new();
+        for started in &session_ids {
+            let Some((stop_reason, events)) = completions.remove(&started.session_id) else {
+                return Err(CloudError::Stream {
+                    message: "stream ended before every steered turn completed".to_owned(),
+                    started_sessions: session_ids,
+                });
+            };
+            outcomes.push(AcpPromptOutcome {
+                session_id: started.session_id.clone(),
+                events,
+                stop_reason,
+            });
+        }
+        Ok(outcomes)
+    }
+
     /// Resumes existing cloud sessions over one websocket and streams updates
     /// until each session reaches an idle boundary. Resume synchronizes the
     /// current foreground state without replaying conversation history, so

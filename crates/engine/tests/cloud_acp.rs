@@ -729,3 +729,65 @@ async fn fleet_driver_uses_configured_streaming_backend() {
     assert_eq!(message.text, "hello world");
     server.abort();
 }
+
+#[tokio::test]
+async fn fleet_driver_steers_resumed_workers_over_streaming() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut websocket = tokio_tungstenite::accept_async(socket).await.unwrap();
+        while let Some(frame) = websocket.next().await {
+            let Ok(Message::Text(text)) = frame else {
+                continue;
+            };
+            let request: Value = serde_json::from_str(&text).unwrap();
+            let id = request["id"].clone();
+            match request["method"].as_str().unwrap() {
+                "initialize" => websocket.send(Message::Text(response(&id, json!({"protocolVersion":2,"info":{"name":"mock","version":"1"},"capabilities":{}})).into())).await.unwrap(),
+                "session/resume" => {
+                    assert_eq!(request["params"]["sessionId"], "devin-one");
+                    websocket.send(Message::Text(response(&id, json!({"sessionId":"devin-one"})).into())).await.unwrap();
+                }
+                "session/prompt" => {
+                    websocket.send(Message::Text(response(&id, json!({"messageId":"user-two"})).into())).await.unwrap();
+                    for update in [
+                        json!({"sessionUpdate":"state_update","state":"running"}),
+                        json!({"sessionUpdate":"agent_message_chunk","messageId":"agent-two","content":{"type":"text","text":"follow up"}}),
+                        json!({"sessionUpdate":"state_update","state":"idle","stopReason":"end_turn"}),
+                    ] {
+                        websocket.send(Message::Text(notification("devin-one", update).into())).await.unwrap();
+                    }
+                }
+                other => panic!("unexpected ACP method {other}"),
+            }
+        }
+    });
+    let acp = DevinAcpClient::with_url(
+        format!("ws://127.0.0.1:{port}/acp/live"),
+        "test-token",
+        Some("org-test"),
+    )
+    .unwrap();
+    let backend = DevinCloudBackend::new(None, DevinCloudCli::default()).with_acp(Some(acp));
+    let mut driver = CloudFleetDriver::new(backend, SessionsQuery::default());
+    let outcomes = driver
+        .stream_steered_prompts(
+            vec![("devin-one".to_owned(), "continue".to_owned())],
+            |_| {},
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcomes[0].session_id, "devin-one");
+    assert_eq!(
+        driver
+            .cache("devin-one")
+            .unwrap()
+            .tail()
+            .latest()
+            .unwrap()
+            .text,
+        "follow up"
+    );
+    server.abort();
+}

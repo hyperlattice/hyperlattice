@@ -490,6 +490,44 @@ impl CloudFleetDriver {
         result
     }
 
+    /// Resumes workers, sends one follow-up prompt to each, and folds streamed
+    /// output into bounded worker tails while multiplexing all turns on one
+    /// streaming connection.
+    pub async fn stream_steered_prompts<F>(
+        &mut self,
+        prompts: Vec<(String, String)>,
+        mut on_event: F,
+    ) -> Result<Vec<AcpPromptOutcome>, CloudError>
+    where
+        F: FnMut(AcpSessionEvent) + Send + 'static,
+    {
+        let backend = &self.backend;
+        let projection = Arc::new(Mutex::new(CloudStreamProjection {
+            caches: std::mem::take(&mut self.caches),
+            assembly: StreamedMessageAssembly::default(),
+        }));
+        let callback_projection = Arc::clone(&projection);
+        let result = backend
+            .stream_steered_prompts(prompts, move |event| {
+                if let Ok(mut projection) = callback_projection.lock() {
+                    let projection = &mut *projection;
+                    let assembly = &mut projection.assembly;
+                    let caches = &mut projection.caches;
+                    assembly.ingest(&event, caches);
+                }
+                on_event(event);
+            })
+            .await;
+        if let Ok(mut projection) = projection.lock() {
+            let projection = &mut *projection;
+            let assembly = &mut projection.assembly;
+            let caches = &mut projection.caches;
+            assembly.flush_all(caches);
+            self.caches = std::mem::take(&mut projection.caches);
+        }
+        result
+    }
+
     /// Reattaches existing workers through the streaming transport without
     /// replaying transcript history. New streamed output is folded into the
     /// bounded live-output cache without disturbing REST transcript cursors.
