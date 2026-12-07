@@ -1694,6 +1694,7 @@ async fn pane_command(client: &Arc<MuxClient>, command: PaneCommand) -> Result<(
             }
         }
         PaneCommand::Status { session, json } => {
+            require_capability(client, "pane_status_fanin").await?;
             let Response::PaneActivities(panes) = client
                 .request(Request::ListPaneActivities { session })
                 .await?

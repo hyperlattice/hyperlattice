@@ -2309,6 +2309,17 @@ async fn osc_program_status_drives_structured_pane_activity() {
 #[tokio::test]
 async fn batched_pane_activity_reports_structured_status_for_a_session() {
     let (_temp, client) = server_client().await;
+    let Response::ServerStatus(server_status) =
+        client.request(Request::ServerStatus).await.unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert!(
+        server_status
+            .capabilities
+            .iter()
+            .any(|capability| capability == "pane_status_fanin")
+    );
     let Response::CreatedSession(created) = client
         .request(Request::NewSession {
             label: Some("batched-status".into()),
