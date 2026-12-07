@@ -601,7 +601,7 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand, connection: ConnectionA
                 .arg("--scrollback")
                 .arg(scrollback.to_string())
                 .arg("--host")
-                .arg(host.to_string())
+                .arg(&host)
                 .arg("--port")
                 .arg(port.to_string())
                 .exec();

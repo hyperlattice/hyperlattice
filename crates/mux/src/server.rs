@@ -181,7 +181,7 @@ pub async fn start_detached_with_listen(root: &Path, listen: ListenOptions) -> R
     }
     command
         .arg("--host")
-        .arg(listen.host.to_string())
+        .arg(&listen.host)
         .arg("--port")
         .arg(listen.port.to_string());
     command
