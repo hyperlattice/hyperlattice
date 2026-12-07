@@ -22,6 +22,8 @@ struct Transport {
 }
 
 pub struct MuxClient {
+    endpoint: String,
+    token: String,
     writer: tokio::sync::Mutex<TransportWriter>,
     _transport_child: Option<tokio::process::Child>,
     pending: PendingRequests,
@@ -41,11 +43,13 @@ impl MuxClient {
     }
 
     pub async fn connect(endpoint: &str, token: &str) -> Result<Self> {
+        let endpoint = endpoint.to_owned();
+        let token = token.to_owned();
         let Transport {
             mut reader,
             mut writer,
             _child,
-        } = open_transport(endpoint).await?;
+        } = open_transport(&endpoint).await?;
         wire::write_frame(
             &mut writer,
             &Frame::json(
@@ -113,6 +117,8 @@ impl MuxClient {
             let _ = read_events.send(Event::new("mux_disconnected"));
         });
         Ok(Self {
+            endpoint,
+            token,
             writer: tokio::sync::Mutex::new(writer),
             _transport_child: _child,
             pending,
@@ -121,6 +127,10 @@ impl MuxClient {
             snapshots,
             _read_task: read_task,
         })
+    }
+
+    pub async fn connect_like(&self) -> Result<Self> {
+        Self::connect(&self.endpoint, &self.token).await
     }
 
     pub async fn request(&self, op: Request) -> Result<Response> {
