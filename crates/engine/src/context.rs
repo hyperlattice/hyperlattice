@@ -1,7 +1,7 @@
 use chrono::{DateTime, Utc};
 use hl_core::{
     ContextUpdate, ContextUpdateKind, HandoffRecord, OrchestrationRunId, OwnershipRecord,
-    ProjectId, RunBrief, SharedContextEntry, VerificationStatus,
+    ProjectId, RunBrief, SharedContextEntry, SharedContextEntrySummary, VerificationStatus,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use std::error::Error;
@@ -146,6 +146,8 @@ impl ContextStore {
                 ON context_events(run_id, id);
             CREATE INDEX IF NOT EXISTS context_entries_run_preamble
                 ON context_entries(run_id, updated_at DESC, key, value_preview, author_worker, version);
+            CREATE INDEX IF NOT EXISTS context_entries_run_summary
+                ON context_entries(run_id, key, value_preview, author_worker, version, updated_at);
             CREATE INDEX IF NOT EXISTS handoffs_run_preamble
                 ON handoffs(run_id, updated_at DESC, worker, verification_status, summary_preview);
             PRAGMA user_version = 2;",
@@ -384,6 +386,37 @@ impl ContextStore {
         )?;
         let rows = statement.query_map(params![run.to_string()], entry_row)?;
         collect_rows(rows)
+    }
+
+    pub fn entry_summaries(
+        &self,
+        run: OrchestrationRunId,
+    ) -> Result<Vec<SharedContextEntrySummary>> {
+        let mut statement = self.connection.prepare_cached(
+            "SELECT key, value_preview, author_worker, version, updated_at
+             FROM context_entries WHERE run_id = ?1 ORDER BY key",
+        )?;
+        let rows = statement.query_map(params![run.to_string()], |row| {
+            let updated_at: String = row.get(4)?;
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, i64>(3)?,
+                updated_at,
+            ))
+        })?;
+        rows.map(|row| {
+            let (key, value_preview, author_worker, version, updated_at) = row?;
+            Ok(SharedContextEntrySummary {
+                key,
+                value_preview,
+                author_worker,
+                version: version as u64,
+                updated_at: parse_time(&updated_at)?,
+            })
+        })
+        .collect()
     }
 
     pub fn record_handoff(

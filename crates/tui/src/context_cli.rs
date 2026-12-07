@@ -238,7 +238,7 @@ pub fn run(data: PathBuf, command: ContextCommand) -> Result<()> {
         ContextCommand::List { run, json } => {
             let run = resolve_run(run.run.as_deref())?;
             ensure_context_run(&store, run)?;
-            for entry in store.entries(run)? {
+            for entry in store.entry_summaries(run)? {
                 if json {
                     print_json(&entry)?;
                 } else {

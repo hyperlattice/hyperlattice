@@ -57,6 +57,15 @@ pub struct SharedContextEntry {
     pub updated_at: DateTime<Utc>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedContextEntrySummary {
+    pub key: String,
+    pub value_preview: String,
+    pub author_worker: Option<String>,
+    pub version: u64,
+    pub updated_at: DateTime<Utc>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VerificationStatus {
