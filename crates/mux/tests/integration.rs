@@ -565,7 +565,7 @@ async fn configured_listener_accepts_remote_style_clients() {
         root.clone(),
         100,
         hl_mux::server::ListenOptions {
-            host: "127.0.0.1".into(),
+            host: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
             port,
         },
     ));

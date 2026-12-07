@@ -258,6 +258,17 @@ fn parse_ssh_endpoint(endpoint: &str) -> Result<(String, Option<String>, String)
     Ok((target, port, remote))
 }
 
+fn canonicalize_loopback_remote(remote: String) -> String {
+    let Some((host, port)) = remote.rsplit_once(':') else {
+        return remote;
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        format!("127.0.0.1:{port}")
+    } else {
+        remote
+    }
+}
+
 async fn connect_ssh_once(endpoint: &str) -> Result<MuxClient> {
     let discovery = async move {
         discover_ssh_token(endpoint)
@@ -280,13 +291,16 @@ async fn start_ssh_server(endpoint: &str) -> bool {
         .strip_prefix('[')
         .and_then(|host| host.strip_suffix(']'))
         .unwrap_or(host);
-    if !host.eq_ignore_ascii_case("localhost") {
-        let Ok(address) = host.parse::<std::net::IpAddr>() else {
-            return false;
-        };
-        if !address.is_loopback() {
-            return false;
-        }
+    let host = if host.eq_ignore_ascii_case("localhost") {
+        "127.0.0.1"
+    } else {
+        host
+    };
+    let Ok(address) = host.parse::<std::net::IpAddr>() else {
+        return false;
+    };
+    if !address.is_loopback() {
+        return false;
     }
     if listen_port.parse::<u16>().is_err() || !listen_port.bytes().all(|byte| byte.is_ascii_digit())
     {
@@ -397,6 +411,7 @@ fn ssh_control_args() -> Vec<String> {
 async fn open_transport(endpoint: &str) -> Result<Transport> {
     if endpoint.starts_with("ssh://") {
         let (target, port, remote) = parse_ssh_endpoint(endpoint)?;
+        let remote = canonicalize_loopback_remote(remote);
         let mut command = tokio::process::Command::new("ssh");
         command
             .arg("-T")
