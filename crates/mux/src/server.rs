@@ -98,13 +98,8 @@ pub async fn run_server_with_listen(
         let mut interval = tokio::time::interval(std::time::Duration::from_millis(20));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            tokio::select! {
-                () = flush_state.shutdown.notified() => {
-                    flush_dirty_session_metadata(&flush_state);
-                    break;
-                }
-                _ = interval.tick() => flush_dirty_session_metadata(&flush_state),
-            }
+            interval.tick().await;
+            flush_dirty_session_metadata(&flush_state);
         }
     });
     loop {
@@ -123,7 +118,9 @@ pub async fn run_server_with_listen(
             }
         }
     }
+    flush_task.abort();
     let _ = flush_task.await;
+    flush_dirty_session_metadata(&state);
     state.persist_metadata_snapshot();
     state.persist_automations();
     let _ = std::fs::remove_file(server_file(&root));
