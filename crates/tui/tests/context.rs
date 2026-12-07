@@ -87,6 +87,8 @@ fn context_brief_entries_handoffs_and_watch_round_trip() {
     assert_eq!(rows[0]["key"], "contract");
     assert_eq!(rows[0]["version"], 1);
     assert_eq!(rows[0]["author_worker"], "worker-a");
+    assert!(rows[0].get("value").is_none());
+    assert_eq!(rows[0]["value_preview"], "use pull-based context");
 
     let output = context(
         dir.path(),

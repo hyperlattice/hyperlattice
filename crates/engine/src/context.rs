@@ -394,7 +394,8 @@ impl ContextStore {
     ) -> Result<Vec<SharedContextEntrySummary>> {
         let mut statement = self.connection.prepare_cached(
             "SELECT key, value_preview, author_worker, version, updated_at
-             FROM context_entries WHERE run_id = ?1 ORDER BY key",
+             FROM context_entries INDEXED BY context_entries_run_summary
+             WHERE run_id = ?1 ORDER BY key",
         )?;
         let rows = statement.query_map(params![run.to_string()], |row| {
             let updated_at: String = row.get(4)?;
