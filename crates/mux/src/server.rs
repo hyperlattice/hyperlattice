@@ -4,7 +4,8 @@ use crate::model::{
     WindowLayoutPreset, even_layout, layout_rects,
 };
 use crate::render::{
-    Snapshot, SnapshotPane, capture_html, capture_text, capture_vt, encode_snapshot, pane_rows,
+    Snapshot, SnapshotPane, capture_html, capture_text, capture_vt, encode_snapshot,
+    encode_snapshot_delta, pane_rows,
 };
 use crate::wire::{
     self, AttachAccept, ClipboardContents, CreatedPane, CreatedSession, Frame, MAX_CLIPBOARD_BYTES,
@@ -1004,10 +1005,12 @@ async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result
         &wire::HelloOk {
             protocol: crate::model::PROTOCOL_VERSION,
             server: env!("CARGO_PKG_VERSION").into(),
+            snapshot_deltas: true,
         },
     )?;
     wire::write_frame(&mut writer, &ok).await?;
 
+    let attached = Arc::new(AtomicBool::new(false));
     let (outgoing, mut outgoing_rx) = mpsc::channel::<Frame>(256);
     let writer_task = tokio::spawn(async move {
         while let Some(frame) = outgoing_rx.recv().await {
@@ -1023,16 +1026,41 @@ async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result
                 let envelope: RequestEnvelope = frame.parse_json()?;
                 let state = Arc::clone(&state);
                 let outgoing = outgoing.clone();
+                let attached = Arc::clone(&attached);
                 tokio::spawn(async move {
-                    let response = match handle_request(state, envelope.op, outgoing.clone()).await
-                    {
+                    let request_snapshot_deltas = matches!(
+                        &envelope.op,
+                        Request::Attach {
+                            snapshot_deltas: true,
+                            ..
+                        }
+                    );
+                    let result =
+                        handle_request(Arc::clone(&state), envelope.op, outgoing.clone(), attached)
+                            .await;
+                    let render_session = match &result {
+                        Ok(Response::Attach(accepted)) => Some((
+                            accepted.session.clone(),
+                            request_snapshot_deltas && hello.snapshot_deltas,
+                        )),
+                        _ => None,
+                    };
+                    let response = match result {
                         Ok(response) => ResponseEnvelope::ok(envelope.request_id, response),
                         Err(error) => {
                             ResponseEnvelope::error(envelope.request_id, error.to_string())
                         }
                     };
                     if let Ok(frame) = Frame::json(wire::FRAME_RESPONSE, &response) {
-                        let _ = outgoing.send(frame).await;
+                        let sent = outgoing.send(frame).await.is_ok();
+                        if sent && let Some((session, snapshot_deltas)) = render_session {
+                            tokio::spawn(render_attached(
+                                state,
+                                session,
+                                outgoing,
+                                snapshot_deltas,
+                            ));
+                        }
                     }
                 });
             }
@@ -1079,6 +1107,7 @@ async fn handle_request(
     state: Arc<ServerState>,
     op: Request,
     outgoing: mpsc::Sender<Frame>,
+    attached: Arc<AtomicBool>,
 ) -> Result<Response> {
     match op {
         Request::Ping => Ok(Response::Pong),
@@ -1240,13 +1269,18 @@ async fn handle_request(
             session,
             rows,
             cols,
+            snapshot_deltas: _,
         } => {
-            let accepted = attach(&state, &session, rows, cols)?;
-            tokio::spawn(render_attached(
-                Arc::clone(&state),
-                accepted.session.clone(),
-                outgoing,
-            ));
+            if attached.swap(true, Ordering::AcqRel) {
+                bail!("mux connection is already attached");
+            }
+            let accepted = match attach(&state, &session, rows, cols) {
+                Ok(accepted) => accepted,
+                Err(error) => {
+                    attached.store(false, Ordering::Release);
+                    return Err(error);
+                }
+            };
             Ok(Response::Attach(accepted))
         }
         Request::AttachResize {
@@ -3578,28 +3612,40 @@ pub async fn render_attached(
     state: Arc<ServerState>,
     session_id: SessionId,
     outgoing: mpsc::Sender<Frame>,
+    snapshot_deltas: bool,
 ) {
     let mut interval = tokio::time::interval(std::time::Duration::from_millis(16));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut last = None;
+    let mut last_version = None;
+    let mut last_snapshot: Option<Snapshot> = None;
     loop {
         if outgoing.is_closed() {
             break;
         }
         interval.tick().await;
-        match build_snapshot(&state, &session_id, last) {
+        match build_snapshot(&state, &session_id, last_version) {
             Some((version, Some(snapshot))) => {
-                last = Some(version);
+                let payload = if snapshot_deltas {
+                    last_snapshot
+                        .as_ref()
+                        .and_then(|base| encode_snapshot_delta(base, &snapshot))
+                        .unwrap_or_else(|| encode_snapshot(&snapshot))
+                } else {
+                    encode_snapshot(&snapshot)
+                };
                 let frame = Frame {
                     kind: wire::FRAME_SNAPSHOT,
-                    payload: encode_snapshot(&snapshot),
+                    payload,
                 };
-                if outgoing.try_send(frame).is_err() {
+                if outgoing.try_send(frame).is_ok() {
+                    last_version = Some(version);
+                    last_snapshot = Some(snapshot);
+                } else {
                     tokio::time::sleep(std::time::Duration::from_millis(16)).await;
                 }
             }
             Some((version, None)) => {
-                last = Some(version);
+                last_version = Some(version);
             }
             None => break,
         }
@@ -3688,6 +3734,7 @@ fn build_snapshot(
             cursor_col,
             cursor_visible: !core.parser.screen().hide_cursor(),
             input_locked: handle.input_locked.load(Ordering::Relaxed),
+            row_revision: pane_dirty,
             rows,
         });
     }

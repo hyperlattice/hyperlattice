@@ -41,12 +41,16 @@ pub struct Hello {
     pub token: String,
     pub protocol: u16,
     pub client: String,
+    #[serde(default)]
+    pub snapshot_deltas: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HelloOk {
     pub protocol: u16,
     pub server: String,
+    #[serde(default)]
+    pub snapshot_deltas: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -200,6 +204,8 @@ pub enum Request {
         session: String,
         rows: u16,
         cols: u16,
+        #[serde(default)]
+        snapshot_deltas: bool,
     },
     AttachResize {
         session: String,

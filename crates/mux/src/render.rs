@@ -13,7 +13,39 @@ pub struct SnapshotPane {
     pub cursor_col: u16,
     pub cursor_visible: bool,
     pub input_locked: bool,
+    pub row_revision: u64,
     pub rows: Vec<Bytes>,
+}
+
+#[derive(Clone, Debug)]
+pub struct SnapshotDelta {
+    pub base_revision: u64,
+    pub revision: u64,
+    pub cols: u16,
+    pub rows: u16,
+    pub session_label: String,
+    pub window_label: String,
+    pub pane_count: u16,
+    pub panes: Vec<SnapshotPaneDelta>,
+}
+
+#[derive(Clone, Debug)]
+pub struct SnapshotPaneDelta {
+    pub pane_index: u16,
+    pub id: PaneId,
+    pub rect: Rect,
+    pub focused: bool,
+    pub status: PaneStatus,
+    pub cursor_row: u16,
+    pub cursor_col: u16,
+    pub cursor_visible: bool,
+    pub input_locked: bool,
+    pub rows: Vec<(u16, Bytes)>,
+}
+
+pub enum SnapshotFrame {
+    Full(Snapshot),
+    Delta(SnapshotDelta),
 }
 
 #[derive(Clone, Debug)]
@@ -140,6 +172,7 @@ pub fn decode_snapshot(mut bytes: &[u8]) -> Option<Snapshot> {
             cursor_col,
             cursor_visible,
             input_locked,
+            row_revision: 0,
             rows,
         });
     }
@@ -151,6 +184,234 @@ pub fn decode_snapshot(mut bytes: &[u8]) -> Option<Snapshot> {
         window_label,
         panes,
     })
+}
+
+fn put_pane_metadata(out: &mut BytesMut, pane: &SnapshotPane) {
+    put_string(out, pane.id.as_str());
+    out.put_u16_le(pane.rect.x);
+    out.put_u16_le(pane.rect.y);
+    out.put_u16_le(pane.rect.cols);
+    out.put_u16_le(pane.rect.rows);
+    out.put_u8(u8::from(pane.focused));
+    out.put_u8(match pane.status {
+        PaneStatus::Running => 0,
+        PaneStatus::Exited(_) => 1,
+        PaneStatus::Closed => 2,
+    });
+    out.put_u16_le(pane.cursor_row);
+    out.put_u16_le(pane.cursor_col);
+    out.put_u8(u8::from(pane.cursor_visible));
+    out.put_u8(u8::from(pane.input_locked));
+}
+
+struct PaneMetadata {
+    id: PaneId,
+    rect: Rect,
+    focused: bool,
+    status: PaneStatus,
+    cursor_row: u16,
+    cursor_col: u16,
+    cursor_visible: bool,
+    input_locked: bool,
+}
+
+fn take_pane_metadata(data: &mut &[u8]) -> Option<PaneMetadata> {
+    let id = take_string(data)?.parse().ok()?;
+    if data.remaining() < 16 {
+        return None;
+    }
+    let rect = Rect {
+        x: data.get_u16_le(),
+        y: data.get_u16_le(),
+        cols: data.get_u16_le(),
+        rows: data.get_u16_le(),
+    };
+    let focused = data.get_u8() != 0;
+    let status = match data.get_u8() {
+        0 => PaneStatus::Running,
+        1 => PaneStatus::Exited(0),
+        _ => PaneStatus::Closed,
+    };
+    let cursor_row = data.get_u16_le();
+    let cursor_col = data.get_u16_le();
+    let cursor_visible = data.get_u8() != 0;
+    let input_locked = data.get_u8() != 0;
+    Some(PaneMetadata {
+        id,
+        rect,
+        focused,
+        status,
+        cursor_row,
+        cursor_col,
+        cursor_visible,
+        input_locked,
+    })
+}
+
+pub fn encode_snapshot_delta(base: &Snapshot, snapshot: &Snapshot) -> Option<Bytes> {
+    if base.cols != snapshot.cols
+        || base.rows != snapshot.rows
+        || base.panes.len() != snapshot.panes.len()
+    {
+        return None;
+    }
+    let mut out = BytesMut::new();
+    out.extend_from_slice(b"HMX2");
+    out.put_u64_le(base.revision);
+    out.put_u64_le(snapshot.revision);
+    out.put_u16_le(snapshot.cols);
+    out.put_u16_le(snapshot.rows);
+    put_string(&mut out, &snapshot.session_label);
+    put_string(&mut out, &snapshot.window_label);
+    out.put_u16_le(snapshot.panes.len() as u16);
+    let update_count_offset = out.len();
+    out.put_u16_le(0);
+    let mut update_count = 0_u16;
+    for (pane_index, (base_pane, pane)) in base.panes.iter().zip(&snapshot.panes).enumerate() {
+        if base_pane.id != pane.id
+            || base_pane.rect != pane.rect
+            || base_pane.rows.len() != pane.rows.len()
+        {
+            return None;
+        }
+        let changed: Vec<_> = if base_pane.row_revision == pane.row_revision {
+            Vec::new()
+        } else {
+            pane.rows
+                .iter()
+                .zip(&base_pane.rows)
+                .enumerate()
+                .filter(|(_, (row, base_row))| row != base_row)
+                .map(|(index, (row, _))| (index as u16, row))
+                .collect()
+        };
+        let metadata_changed = base_pane.focused != pane.focused
+            || base_pane.status != pane.status
+            || base_pane.cursor_row != pane.cursor_row
+            || base_pane.cursor_col != pane.cursor_col
+            || base_pane.cursor_visible != pane.cursor_visible
+            || base_pane.input_locked != pane.input_locked;
+        if changed.is_empty() && !metadata_changed {
+            continue;
+        }
+        update_count += 1;
+        out.put_u16_le(pane_index as u16);
+        put_pane_metadata(&mut out, pane);
+        out.put_u16_le(changed.len() as u16);
+        for (index, row) in changed {
+            out.put_u16_le(index);
+            out.put_u32_le(row.len() as u32);
+            out.extend_from_slice(row);
+        }
+    }
+    out[update_count_offset..update_count_offset + 2].copy_from_slice(&update_count.to_le_bytes());
+    Some(out.freeze())
+}
+
+fn decode_snapshot_delta(mut bytes: &[u8]) -> Option<SnapshotDelta> {
+    if bytes.remaining() < 4 || &bytes[..4] != b"HMX2" {
+        return None;
+    }
+    bytes.advance(4);
+    if bytes.remaining() < 20 {
+        return None;
+    }
+    let base_revision = bytes.get_u64_le();
+    let revision = bytes.get_u64_le();
+    let cols = bytes.get_u16_le();
+    let rows = bytes.get_u16_le();
+    let session_label = take_string(&mut bytes)?;
+    let window_label = take_string(&mut bytes)?;
+    if bytes.remaining() < 4 {
+        return None;
+    }
+    let pane_count = usize::from(bytes.get_u16_le());
+    let update_count = usize::from(bytes.get_u16_le());
+    let mut panes = Vec::with_capacity(update_count);
+    for _ in 0..update_count {
+        if bytes.remaining() < 2 {
+            return None;
+        }
+        let pane_index = bytes.get_u16_le();
+        let metadata = take_pane_metadata(&mut bytes)?;
+        if bytes.remaining() < 2 {
+            return None;
+        }
+        let row_count = usize::from(bytes.get_u16_le());
+        let mut rows = Vec::with_capacity(row_count);
+        for _ in 0..row_count {
+            if bytes.remaining() < 6 {
+                return None;
+            }
+            let index = bytes.get_u16_le();
+            let len = bytes.get_u32_le() as usize;
+            if bytes.remaining() < len {
+                return None;
+            }
+            rows.push((index, bytes.copy_to_bytes(len)));
+        }
+        panes.push(SnapshotPaneDelta {
+            pane_index,
+            id: metadata.id,
+            rect: metadata.rect,
+            focused: metadata.focused,
+            status: metadata.status,
+            cursor_row: metadata.cursor_row,
+            cursor_col: metadata.cursor_col,
+            cursor_visible: metadata.cursor_visible,
+            input_locked: metadata.input_locked,
+            rows,
+        });
+    }
+    Some(SnapshotDelta {
+        base_revision,
+        revision,
+        cols,
+        rows,
+        session_label,
+        window_label,
+        pane_count: pane_count as u16,
+        panes,
+    })
+}
+
+pub fn decode_snapshot_frame(bytes: &[u8]) -> Option<SnapshotFrame> {
+    if bytes.starts_with(b"HMX2") {
+        decode_snapshot_delta(bytes).map(SnapshotFrame::Delta)
+    } else {
+        decode_snapshot(bytes).map(SnapshotFrame::Full)
+    }
+}
+
+pub fn apply_snapshot_delta(base: &Snapshot, delta: SnapshotDelta) -> Option<Snapshot> {
+    if base.revision != delta.base_revision
+        || base.cols != delta.cols
+        || base.rows != delta.rows
+        || base.panes.len() != usize::from(delta.pane_count)
+    {
+        return None;
+    }
+    let mut snapshot = base.clone();
+    snapshot.revision = delta.revision;
+    snapshot.session_label = delta.session_label;
+    snapshot.window_label = delta.window_label;
+    for pane_delta in delta.panes {
+        let pane = snapshot.panes.get_mut(usize::from(pane_delta.pane_index))?;
+        if pane.id != pane_delta.id || pane.rect != pane_delta.rect {
+            return None;
+        }
+        pane.focused = pane_delta.focused;
+        pane.status = pane_delta.status;
+        pane.cursor_row = pane_delta.cursor_row;
+        pane.cursor_col = pane_delta.cursor_col;
+        pane.cursor_visible = pane_delta.cursor_visible;
+        pane.input_locked = pane_delta.input_locked;
+        for (index, row) in pane_delta.rows {
+            let target = pane.rows.get_mut(usize::from(index))?;
+            *target = row;
+        }
+    }
+    Some(snapshot)
 }
 
 pub fn rows_to_text(rows: &[(String, bool)], unwrap: bool) -> String {
@@ -607,6 +868,7 @@ mod tests {
             cursor_col: 4,
             cursor_visible: true,
             input_locked: false,
+            row_revision: 0,
             rows: vec![Bytes::from_static(b"hello")],
         };
         let snapshot = Snapshot {
@@ -681,6 +943,96 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn snapshot_fixture(revision: u64, first_row: Bytes) -> Snapshot {
+        Snapshot {
+            revision,
+            cols: 80,
+            rows: 24,
+            session_label: "session".into(),
+            window_label: "window".into(),
+            panes: vec![SnapshotPane {
+                id: "pane:test".parse().unwrap(),
+                rect: Rect {
+                    x: 0,
+                    y: 0,
+                    cols: 80,
+                    rows: 24,
+                },
+                focused: true,
+                status: PaneStatus::Running,
+                cursor_row: 0,
+                cursor_col: 0,
+                cursor_visible: true,
+                input_locked: false,
+                row_revision: revision,
+                rows: vec![first_row, Bytes::from(vec![b'u'; 2048])],
+            }],
+        }
+    }
+
+    #[test]
+    fn snapshot_delta_round_trips_rows_and_metadata() {
+        let base = snapshot_fixture(7, Bytes::from(vec![b'a'; 2048]));
+        let mut next = snapshot_fixture(8, Bytes::from(vec![b'b'; 2048]));
+        next.panes[0].cursor_row = 1;
+        next.panes[0].cursor_col = 4;
+        next.panes[0].input_locked = true;
+
+        let encoded = encode_snapshot_delta(&base, &next).unwrap();
+        assert!(encoded.len() < encode_snapshot(&next).len());
+        let frame = decode_snapshot_frame(&encoded).unwrap();
+        let SnapshotFrame::Delta(delta) = frame else {
+            panic!("expected delta snapshot");
+        };
+        let decoded = apply_snapshot_delta(&base, delta).unwrap();
+
+        assert_eq!(decoded.revision, 8);
+        assert_eq!(decoded.panes[0].rows[0], Bytes::from(vec![b'b'; 2048]));
+        assert_eq!(decoded.panes[0].rows[1], Bytes::from(vec![b'u'; 2048]));
+        assert!(decoded.panes[0].input_locked);
+        assert_eq!(decoded.panes[0].cursor_row, 1);
+        assert_eq!(decoded.panes[0].cursor_col, 4);
+    }
+
+    #[test]
+    fn sparse_snapshot_delta_applies_to_multi_pane_layout() {
+        let base = snapshot_fixture(7, Bytes::from_static(b"before"));
+        let mut next = base.clone();
+        next.revision = 8;
+        next.panes.push(base.panes[0].clone());
+        next.panes[1].id = "pane:second".parse().unwrap();
+        next.panes[1].row_revision = base.panes[0].row_revision + 1;
+        next.panes[1].rows[0] = Bytes::from_static(b"changed");
+        let mut base = base;
+        base.panes.push(base.panes[0].clone());
+        base.panes[1].id = "pane:second".parse().unwrap();
+
+        let encoded = encode_snapshot_delta(&base, &next).unwrap();
+        let SnapshotFrame::Delta(delta) = decode_snapshot_frame(&encoded).unwrap() else {
+            panic!("expected delta snapshot");
+        };
+        assert_eq!(delta.panes.len(), 1);
+        let decoded = apply_snapshot_delta(&base, delta).unwrap();
+        assert_eq!(decoded.panes[0].rows[0], Bytes::from_static(b"before"));
+        assert_eq!(decoded.panes[1].rows[0], Bytes::from_static(b"changed"));
+    }
+
+    #[test]
+    fn snapshot_delta_rejects_layout_or_base_mismatches() {
+        let base = snapshot_fixture(7, Bytes::from_static(b"before"));
+        let mut resized = snapshot_fixture(8, Bytes::from_static(b"before"));
+        resized.panes[0].rect.cols = 79;
+        assert!(encode_snapshot_delta(&base, &resized).is_none());
+
+        let next = snapshot_fixture(8, Bytes::from_static(b"after"));
+        let encoded = encode_snapshot_delta(&base, &next).unwrap();
+        let SnapshotFrame::Delta(delta) = decode_snapshot_frame(&encoded).unwrap() else {
+            panic!("expected delta snapshot");
+        };
+        let wrong_base = snapshot_fixture(6, Bytes::from_static(b"before"));
+        assert!(apply_snapshot_delta(&wrong_base, delta).is_none());
     }
 
     #[test]

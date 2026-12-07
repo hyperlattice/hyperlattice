@@ -1,5 +1,6 @@
 use base64::Engine as _;
 use hl_mux::client::MuxClient;
+use hl_mux::render::{Snapshot, SnapshotFrame, apply_snapshot_delta, decode_snapshot_frame};
 use hl_mux::server::run_server;
 use hl_mux::wire::{Request, Response, SpawnRequest};
 use std::time::{Duration, Instant};
@@ -80,6 +81,144 @@ async fn direct_input_frames_reach_panes() {
         assert!(Instant::now() < deadline, "capture missing output: {text}");
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
+}
+
+#[tokio::test]
+async fn attached_clients_receive_delta_snapshots_in_order() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("delta-snapshots".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let pane = created.pane_ids[0].clone();
+    let mut snapshots = client.take_snapshots().unwrap();
+    client
+        .request(Request::Attach {
+            session: session.clone(),
+            rows: 12,
+            cols: 80,
+            snapshot_deltas: true,
+        })
+        .await
+        .unwrap();
+    let first = tokio::time::timeout(Duration::from_millis(500), snapshots.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let SnapshotFrame::Full(first) = decode_snapshot_frame(&first).unwrap() else {
+        panic!("first snapshot was not a full frame");
+    };
+    let mut latest: Option<Snapshot> = Some(first);
+    client
+        .input(&pane, b"echo delta-snapshot-ok\n")
+        .await
+        .unwrap();
+
+    let mut saw_delta = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let payload = tokio::time::timeout(Duration::from_millis(500), snapshots.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        match decode_snapshot_frame(&payload).unwrap() {
+            SnapshotFrame::Full(snapshot) => latest = Some(snapshot),
+            SnapshotFrame::Delta(delta) => {
+                let base = latest.take().expect("delta arrived before a full snapshot");
+                latest = Some(apply_snapshot_delta(&base, delta).expect("delta did not apply"));
+                saw_delta = true;
+            }
+        }
+        let text = latest
+            .as_ref()
+            .unwrap()
+            .panes
+            .iter()
+            .flat_map(|pane| pane.rows.iter())
+            .map(|row| String::from_utf8_lossy(row).into_owned())
+            .collect::<String>();
+        if text.contains("delta-snapshot-ok") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "snapshot output did not arrive");
+    }
+    assert!(saw_delta, "server did not emit a row delta snapshot");
+}
+
+#[tokio::test]
+async fn attach_can_disable_snapshot_deltas() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("full-snapshots".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let mut snapshots = client.take_snapshots().unwrap();
+    client
+        .request(Request::Attach {
+            session: created.session_id.to_string(),
+            rows: 12,
+            cols: 80,
+            snapshot_deltas: false,
+        })
+        .await
+        .unwrap();
+    let payload = tokio::time::timeout(Duration::from_millis(500), snapshots.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        decode_snapshot_frame(&payload).unwrap(),
+        SnapshotFrame::Full(_)
+    ));
+}
+
+#[tokio::test]
+async fn unobserved_attach_snapshots_do_not_block_requests() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("unobserved-snapshots".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    client
+        .request(Request::Attach {
+            session: created.session_id.to_string(),
+            rows: 12,
+            cols: 80,
+            snapshot_deltas: true,
+        })
+        .await
+        .unwrap();
+    client
+        .input(&created.pane_ids[0], b"echo unobserved\n")
+        .await
+        .unwrap();
+    let response = tokio::time::timeout(Duration::from_secs(1), client.request(Request::Ping))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(response, Response::Pong));
 }
 
 #[tokio::test]

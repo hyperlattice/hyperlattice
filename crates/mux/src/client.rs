@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::io::AsyncWriteExt as _;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::{broadcast, oneshot, watch};
+use tokio::sync::{broadcast, mpsc, oneshot};
 
 type PendingRequests = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Response, String>>>>>;
 type TransportReader = Box<dyn AsyncRead + Unpin + Send>;
@@ -27,7 +27,7 @@ pub struct MuxClient {
     pending: PendingRequests,
     next: AtomicU64,
     events: broadcast::Sender<Event>,
-    snapshots: watch::Sender<Option<Bytes>>,
+    snapshots: Arc<Mutex<Option<mpsc::Sender<Bytes>>>>,
     _read_task: tokio::task::JoinHandle<()>,
 }
 
@@ -54,6 +54,7 @@ impl MuxClient {
                     token: token.to_owned(),
                     protocol: crate::model::PROTOCOL_VERSION,
                     client: "hyperlattice-cli".into(),
+                    snapshot_deltas: true,
                 },
             )?,
         )
@@ -66,10 +67,10 @@ impl MuxClient {
         }
         let pending: PendingRequests = Arc::new(Mutex::new(HashMap::new()));
         let (events, _) = broadcast::channel(256);
-        let (snapshots, _) = watch::channel(None);
+        let snapshots: Arc<Mutex<Option<mpsc::Sender<Bytes>>>> = Arc::new(Mutex::new(None));
         let read_pending = Arc::clone(&pending);
         let read_events = events.clone();
-        let read_snapshots = snapshots.clone();
+        let read_snapshots = Arc::clone(&snapshots);
         let read_task = tokio::spawn(async move {
             loop {
                 let frame = match wire::read_frame(&mut reader).await {
@@ -96,7 +97,12 @@ impl MuxClient {
                         }
                     }
                     wire::FRAME_SNAPSHOT => {
-                        read_snapshots.send_replace(Some(frame.payload));
+                        let sender = read_snapshots.lock().unwrap().clone();
+                        if let Some(sender) = sender
+                            && sender.send(frame.payload).await.is_err()
+                        {
+                            read_snapshots.lock().unwrap().take();
+                        }
                     }
                     _ => {}
                 }
@@ -167,8 +173,14 @@ impl MuxClient {
         self.events.subscribe()
     }
 
-    pub fn snapshots(&self) -> watch::Receiver<Option<Bytes>> {
-        self.snapshots.subscribe()
+    pub fn take_snapshots(&self) -> Result<mpsc::Receiver<Bytes>> {
+        let mut snapshots = self.snapshots.lock().unwrap();
+        if snapshots.is_some() {
+            bail!("mux snapshot stream is already attached");
+        }
+        let (sender, receiver) = mpsc::channel(8);
+        *snapshots = Some(sender);
+        Ok(receiver)
     }
 }
 

@@ -1,5 +1,5 @@
 use crate::client::MuxClient;
-use crate::render::{Snapshot, decode_snapshot};
+use crate::render::{Snapshot, SnapshotFrame, apply_snapshot_delta, decode_snapshot_frame};
 use crate::wire::{Request, Response, SpawnRequest};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use crossterm::{cursor, event, execute, terminal};
@@ -41,43 +41,40 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
     }
     let (cols, rows) = terminal::size()?;
     let workspace_rows = rows.saturating_sub(1).max(1);
+    let mut snapshots = client.take_snapshots()?;
     let response = client
         .request(Request::Attach {
             session: session.to_owned(),
             rows: workspace_rows,
             cols,
+            snapshot_deltas: true,
         })
         .await?;
     let Response::Attach(_) = response else {
         bail!("unexpected mux attach response");
     };
     let _guard = TerminalGuard::enter()?;
-    let mut snapshots = client.snapshots();
     let mut latest: Option<Snapshot> = None;
-    // A fast server can publish the first frame before this receiver is
-    // created. Consume any already-current frame explicitly; otherwise an idle
-    // session would never produce a later version for changed() to observe.
-    if let Some(payload) = snapshots.borrow_and_update().clone()
-        && let Some(snapshot) = decode_snapshot(&payload)
-    {
-        draw(&snapshot, latest.as_ref())?;
-        latest = Some(snapshot);
-    }
     let mut prefix = false;
     let mut events = event::EventStream::new();
     use futures_util::StreamExt as _;
     loop {
         tokio::select! {
-            changed = snapshots.changed() => {
-                if changed.is_err() {
+            frame = snapshots.recv() => {
+                let Some(payload) = frame else {
                     break;
+                };
+                let snapshot = match decode_snapshot_frame(&payload) {
+                    Some(SnapshotFrame::Full(snapshot)) => Some(snapshot),
+                    Some(SnapshotFrame::Delta(delta)) => latest
+                        .as_ref()
+                        .and_then(|base| apply_snapshot_delta(base, delta)),
+                    None => None,
+                };
+                if let Some(snapshot) = snapshot {
+                    draw(&snapshot, latest.as_ref())?;
+                    latest = Some(snapshot);
                 }
-                let payload = snapshots.borrow_and_update().clone();
-                if let Some(payload) = payload
-                    && let Some(snapshot) = decode_snapshot(&payload) {
-                        draw(&snapshot, latest.as_ref())?;
-                        latest = Some(snapshot);
-                    }
             }
             key = events.next() => {
                 match key {
@@ -437,6 +434,7 @@ mod tests {
                 cursor_col: 0,
                 cursor_visible: true,
                 input_locked: false,
+                row_revision: 0,
                 rows: vec![
                     bytes::Bytes::copy_from_slice(row_zero.as_bytes()),
                     bytes::Bytes::copy_from_slice(b"stable"),
