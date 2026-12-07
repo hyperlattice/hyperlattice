@@ -261,6 +261,7 @@ fn sessions_generate(dir: PathBuf) -> Result<(), String> {
             round,
             updates_per_round,
             overlap,
+            1_800_000_000,
             1_800_000_000 + round as i64,
         )?;
     }
@@ -285,7 +286,7 @@ fn write_session_page(
         if index != start {
             file.write_all(b",").map_err(write_error)?;
         }
-        let active = active_percent != 0 && index % (100 / active_percent.clamp(1, 100)) == 0;
+        let active = index % 100 < active_percent.min(100);
         let status = if active { "running" } else { "exit" };
         let detail = if active { "working" } else { "finished" };
         write!(
@@ -307,6 +308,7 @@ fn write_session_update_page(
     _round: usize,
     updates_per_round: usize,
     overlap: usize,
+    overlap_updated_at: i64,
     updated_at: i64,
 ) -> Result<(), String> {
     let mut file = File::create(path)
@@ -321,9 +323,14 @@ fn write_session_update_page(
         // Keeping the id space bounded models that steady-state overlap instead
         // of incorrectly treating every changed session as a newly spawned worker.
         let serial = index % (updates_per_round + overlap).max(1);
+        let session_updated_at = if index < updates_per_round {
+            updated_at
+        } else {
+            overlap_updated_at
+        };
         write!(
             file,
-            "{{\"session_id\":\"devin-update-{serial}\",\"url\":\"https://app.devin.ai/sessions/devin-update-{serial}\",\"status\":\"running\",\"status_detail\":\"working\",\"title\":\"changed worker {serial}\",\"tags\":[\"orchestrated\"],\"org_id\":\"org-bench\",\"created_at\":{updated_at},\"updated_at\":{updated_at},\"acus_consumed\":0.25,\"pull_requests\":[],\"is_archived\":false}}"
+            "{{\"session_id\":\"devin-update-{serial}\",\"url\":\"https://app.devin.ai/sessions/devin-update-{serial}\",\"status\":\"running\",\"status_detail\":\"working\",\"title\":\"changed worker {serial}\",\"tags\":[\"orchestrated\"],\"org_id\":\"org-bench\",\"created_at\":{session_updated_at},\"updated_at\":{session_updated_at},\"acus_consumed\":0.25,\"pull_requests\":[],\"is_archived\":false}}"
         )
         .map_err(write_error)?;
     }
