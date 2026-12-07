@@ -474,7 +474,7 @@ async fn worker_polling_deduplicates_incremental_pages_and_skips_unchanged_statu
 
 #[tokio::test]
 async fn fleet_sync_uses_directory_snapshots_without_per_worker_status_requests() {
-    let sessions_path = "/v3/organizations/org-test/sessions?first=200";
+    let sessions_path = "/v3/organizations/org-test/sessions?first=200&is_archived=false";
     let first_page = format!(
         r#"{{"items":[{},{}],"has_next_page":false,"end_cursor":null}}"#,
         listed_session_json("devin-one", 100),
@@ -599,8 +599,9 @@ async fn fleet_sync_uses_directory_snapshots_without_per_worker_status_requests(
 
 #[tokio::test]
 async fn fleet_sync_retries_transcripts_that_failed_or_were_cut_off() {
-    let sessions_path = "/v3/organizations/org-test/sessions?first=200";
-    let cursor_path = "/v3/organizations/org-test/sessions?first=200&after=cursor-a";
+    let sessions_path = "/v3/organizations/org-test/sessions?first=200&is_archived=false";
+    let cursor_path =
+        "/v3/organizations/org-test/sessions?first=200&after=cursor-a&is_archived=false";
     let message_path = "/v3/organizations/org-test/sessions/devin-one/messages?first=200";
     let first_page = format!(
         r#"{{"items":[{}],"has_next_page":true,"end_cursor":"cursor-a"}}"#,
@@ -707,7 +708,7 @@ async fn fleet_sync_retries_transcripts_that_failed_or_were_cut_off() {
 
 #[tokio::test]
 async fn fleet_sync_evicts_archived_workers_without_transcript_requests() {
-    let sessions_path = "/v3/organizations/org-test/sessions?first=200";
+    let sessions_path = "/v3/organizations/org-test/sessions?first=200&is_archived=false";
     let message_path = "/v3/organizations/org-test/sessions/devin-one/messages?first=200";
     let running = listed_session_json("devin-one", 100);
     let archived = running.replace("\"is_archived\":false", "\"is_archived\":true");
@@ -771,7 +772,10 @@ async fn fleet_sync_evicts_archived_workers_without_transcript_requests() {
     assert!(caches.is_empty());
     let failures = server.await.unwrap();
     assert!(failures.is_empty(), "{failures:?}");
-    assert_eq!(requests.lock().unwrap().len(), 3);
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    assert!(requests[0].path.contains("is_archived=false"));
+    assert!(!requests[2].path.contains("is_archived="));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

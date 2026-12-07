@@ -157,7 +157,10 @@ impl DevinCloudBackend {
     }
 
     /// `sync_fleet` with client-side worker selection. Use broad immutable
-    /// server-side filters in `query` and mutable worker selection here.
+    /// server-side filters in `query` and mutable worker selection here. The
+    /// archive filter is managed internally: startup scans only non-archived
+    /// workers, while later unfiltered incremental scans can observe archival
+    /// transitions and evict those workers.
     pub async fn sync_fleet_matching<F>(
         &self,
         query: &SessionsQuery,
@@ -173,10 +176,12 @@ impl DevinCloudBackend {
         let api = self.api.as_ref().ok_or(CloudError::InvalidConfiguration(
             "Devin API is not configured",
         ))?;
+        let mut scan_query = query.clone();
+        scan_query.is_archived = state.is_initial().then_some(false);
         let mut changed_order = Vec::new();
         let mut changed = HashMap::new();
         let directory_stats = api
-            .scan_changed_sessions(query, state, |session| {
+            .scan_changed_sessions(&scan_query, state, |session| {
                 if include(&session) && !session.is_archived {
                     if directory.observe(&session) {
                         let snapshot = WorkerStatusSnapshot::from(&session);
