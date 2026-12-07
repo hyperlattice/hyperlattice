@@ -198,11 +198,7 @@ pub(super) fn overlaps(store: &mut ContextStore, scope: ContextScopeArgs, globs:
             if globs.is_empty() {
                 bail!("pass at least one --glob");
             }
-            let exclude_worker = if worker.is_some() || worker_id.is_some() {
-                Some(context_worker(worker, worker_id)?.1)
-            } else {
-                None
-            };
+            let exclude_worker = resolve_overlap_exclusion(store, scope, worker, worker_id)?;
             let overlaps = store
                 .ownership_overlaps(scope, &globs, exclude_worker.as_ref())
                 .map_err(|error| eyre!("{error}"))?;

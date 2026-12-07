@@ -290,6 +290,48 @@ fn context_worker(
     Ok((label, worker_id))
 }
 
+fn resolve_overlap_exclusion(
+    store: &ContextStore,
+    scope: ContextScope,
+    worker: Option<String>,
+    worker_id: Option<String>,
+) -> Result<Option<WorkerId>> {
+    if worker
+        .as_deref()
+        .is_some_and(|worker| worker.trim().is_empty())
+    {
+        bail!("worker label cannot be empty");
+    }
+    if let Some(worker_id) = worker_id {
+        return worker_id
+            .parse::<WorkerId>()
+            .map(Some)
+            .map_err(|error| eyre!("invalid worker id: {error}"));
+    }
+    if let Some(label) = worker {
+        let matches = store
+            .ownership(scope)
+            .map_err(|error| eyre!("{error}"))?
+            .into_iter()
+            .filter(|ownership| ownership.label.0.as_ref() == label)
+            .map(|ownership| ownership.worker)
+            .collect::<Vec<_>>();
+        if matches.len() > 1 {
+            bail!("worker label is ambiguous; pass --worker-id");
+        }
+        return Ok(matches.first().copied());
+    }
+    if let Ok(worker_id) = std::env::var("HYPERLATTICE_WORKER_ID")
+        && !worker_id.trim().is_empty()
+    {
+        return worker_id
+            .parse::<WorkerId>()
+            .map(Some)
+            .map_err(|error| eyre!("invalid HYPERLATTICE_WORKER_ID: {error}"));
+    }
+    Ok(None)
+}
+
 fn terminal_safe(value: &str) -> Cow<'_, str> {
     fn has_unsafe_control(value: &str) -> bool {
         let mut characters = value.chars().peekable();
