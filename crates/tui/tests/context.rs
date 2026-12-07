@@ -300,8 +300,6 @@ fn ownership_overlaps_are_checked_and_reported() {
             "crates/engine/src/**",
             "--worker",
             "worker-b",
-            "--worker-id",
-            &test_worker_id("worker-b"),
             "--json",
         ],
     );
