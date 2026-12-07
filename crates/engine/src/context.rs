@@ -190,7 +190,9 @@ pub(super) fn ownership_literal_prefix(glob: &str) -> String {
         {
             break;
         }
-        components.push(component);
+        if component != "." {
+            components.push(component);
+        }
     }
     cap_utf8(&components.join("/"), 256).to_owned()
 }
@@ -706,6 +708,33 @@ mod tests {
                 .ownership_overlaps(scope(), &[String::new()], None)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn ownership_overlap_prefixes_normalize_current_directory_components() {
+        assert_eq!(
+            ownership_literal_prefix("crates/./engine/**"),
+            "crates/engine"
+        );
+
+        let (_dir, mut store) = store();
+        store
+            .set_ownership(
+                scope(),
+                &OwnershipRecord {
+                    worker: WorkerLabel::new("worker-a"),
+                    worktree_path: None,
+                    branch: None,
+                    owned_globs: vec!["crates/./engine/**".into()],
+                    updated_at: chrono::Utc::now(),
+                },
+            )
+            .unwrap();
+        let overlaps = store
+            .ownership_overlaps(scope(), &["crates/engine/src/**".to_owned()], None)
+            .unwrap();
+        assert_eq!(overlaps.len(), 1);
+        assert_eq!(overlaps[0].owned_glob, "crates/./engine/**");
     }
 
     #[test]
