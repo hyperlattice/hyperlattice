@@ -3933,11 +3933,6 @@ fn target_state(
             ));
         }
     }
-    for (id, tombstone) in &inner.tombstones {
-        if matches_id(id, target) {
-            return Some((tombstone.kind.clone(), tombstone.status, true, id.clone()));
-        }
-    }
     if let Some(session) = inner.sessions.get(target) {
         return Some((
             "session".into(),
@@ -3965,6 +3960,11 @@ fn target_state(
             {
                 return Some(("window".into(), None, false, window.id.as_str().to_owned()));
             }
+        }
+    }
+    for (id, tombstone) in &inner.tombstones {
+        if matches_id(id, target) {
+            return Some((tombstone.kind.clone(), tombstone.status, true, id.clone()));
         }
     }
     None

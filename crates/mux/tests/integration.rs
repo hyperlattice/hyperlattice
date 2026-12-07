@@ -2254,6 +2254,60 @@ async fn closed_window_and_session_retain_exit_status_for_late_waits() {
     }
 }
 
+#[tokio::test]
+async fn live_wait_labels_shadow_closed_tombstones() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(closed) = client
+        .request(Request::NewSession {
+            label: None,
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let closed_window = closed.window_id.to_string();
+    client
+        .request(Request::ClosePanes {
+            targets: vec![closed.pane_ids[0].to_string()],
+            session: Some(closed.session_id.to_string()),
+        })
+        .await
+        .unwrap();
+
+    let Response::CreatedSession(live) = client
+        .request(Request::NewSession {
+            label: Some(closed_window.clone()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let Response::Wait(wait) = client
+        .request(Request::Wait {
+            target: closed_window,
+            session: None,
+            timeout_ms: Some(100),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert!(wait.timed_out);
+    client
+        .request(Request::KillSessions {
+            targets: vec![live.session_id.to_string()],
+        })
+        .await
+        .unwrap();
+}
+
 fn hex_encode(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
