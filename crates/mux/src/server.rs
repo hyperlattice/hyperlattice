@@ -4470,25 +4470,30 @@ mod tests {
         .enumerate()
         {
             let session: SessionId = format!("session:test{session_index}").parse().unwrap();
-            state.inner.write().unwrap().sessions.insert(
-                session.clone(),
-                Session {
-                    id: session,
+            let mut session_state = Session {
+                id: session.clone(),
+                label: None,
+                windows: vec![Window {
+                    id: window_id.parse().unwrap(),
                     label: None,
-                    windows: vec![Window {
-                        id: window_id.parse().unwrap(),
-                        label: None,
-                        layout: Layout::Pane(pane.clone()),
-                        focused: pane.clone(),
-                        previous_focused: None,
-                        zoomed: None,
-                    }],
-                    active_window: 0,
-                    revision: 0,
-                    rows: 24,
-                    cols: 80,
-                },
-            );
+                    layout: Layout::Pane(pane.clone()),
+                    focused: pane.clone(),
+                    previous_focused: None,
+                    zoomed: None,
+                }],
+                window_target_index: WindowTargetIndex::default(),
+                active_window: 0,
+                revision: 0,
+                rows: 24,
+                cols: 80,
+            };
+            session_state.rebuild_window_target_index();
+            state
+                .inner
+                .write()
+                .unwrap()
+                .sessions
+                .insert(session, session_state);
         }
 
         assert_eq!(
