@@ -201,9 +201,7 @@ impl ContextStore {
         }
         let scope_key = scope.storage_key();
         let now = now_ms();
-        let constraints_json = constraints
-            .map(serde_json::to_string)
-            .transpose()?;
+        let constraints_json = constraints.map(serde_json::to_string).transpose()?;
         let verification_json = verification_commands
             .map(serde_json::to_string)
             .transpose()?;
@@ -950,7 +948,9 @@ mod tests {
         store.set_entry(scope, "key", "value", None).unwrap();
         let preamble = store.render_preamble(scope, 4096).unwrap();
         assert!(
-            preamble.contains(&format!("hyperlattice context get <key> --project {project}")),
+            preamble.contains(&format!(
+                "hyperlattice context get <key> --project {project}"
+            )),
             "{preamble}"
         );
     }

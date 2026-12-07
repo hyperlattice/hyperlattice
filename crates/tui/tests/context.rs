@@ -245,13 +245,7 @@ fn human_readable_get_replaces_terminal_controls() {
     assert_ok(&context(
         dir.path(),
         "worker-a",
-        &[
-            "set",
-            "control",
-            "before\u{1b}[2Jafter",
-            "--run",
-            RUN,
-        ],
+        &["set", "control", "before\u{1b}[2Jafter", "--run", RUN],
     ));
     let output = context(dir.path(), "reader", &["get", "control", "--run", RUN]);
     assert_ok(&output);

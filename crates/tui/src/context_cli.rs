@@ -107,7 +107,10 @@ pub enum ContextCommand {
         value: String,
         #[command(flatten)]
         scope: ContextScopeArgs,
-        #[arg(long, help = "Author worker label (defaults to HYPERLATTICE_WORKER_ID)")]
+        #[arg(
+            long,
+            help = "Author worker label (defaults to HYPERLATTICE_WORKER_ID)"
+        )]
         worker: Option<String>,
         #[arg(long, help = "Print machine-readable JSON")]
         json: bool,
@@ -144,7 +147,10 @@ pub enum ContextCommand {
             help = "Open question; repeat for multiple questions"
         )]
         questions: Vec<String>,
-        #[arg(long, help = "Author worker label (defaults to HYPERLATTICE_WORKER_ID)")]
+        #[arg(
+            long,
+            help = "Author worker label (defaults to HYPERLATTICE_WORKER_ID)"
+        )]
         worker: Option<String>,
         #[arg(long, help = "Print machine-readable JSON")]
         json: bool,
@@ -348,7 +354,10 @@ pub fn run(data_dir: PathBuf, command: ContextCommand) -> Result<()> {
             if json {
                 print_json_line(&handoff)?;
             } else {
-                println!("Recorded handoff for {}", terminal_safe(&handoff.worker.to_string()));
+                println!(
+                    "Recorded handoff for {}",
+                    terminal_safe(&handoff.worker.to_string())
+                );
             }
         }
         ContextCommand::Watch {
