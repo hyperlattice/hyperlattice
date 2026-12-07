@@ -59,7 +59,7 @@ impl ContextStore {
                 item_index INTEGER NOT NULL,
                 value TEXT NOT NULL,
                 PRIMARY KEY (scope, kind, item_index)
-            ) STRICT, WITHOUT ROWID;
+            ) STRICT;
             CREATE TABLE IF NOT EXISTS brief_item_previews (
                 scope TEXT NOT NULL,
                 kind TEXT NOT NULL,

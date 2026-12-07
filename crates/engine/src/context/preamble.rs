@@ -31,14 +31,31 @@ impl ContextStore {
         };
         if let Some(brief_preview) = brief_preview {
             push_bounded(&mut output, &brief_preview, max_bytes);
-        } else if let Some(brief) = self.brief(scope)? {
-            push_brief_preamble(
+        } else if let Some(goal) = self
+            .connection
+            .prepare_cached("SELECT goal FROM briefs WHERE scope = ?1")?
+            .query_row(params![scope.storage_key()], |row| row.get::<_, String>(0))
+            .optional()?
+        {
+            push_bounded(&mut output, "Goal: ", max_bytes);
+            push_bounded(&mut output, &goal, max_bytes);
+            push_bounded(&mut output, "\n", max_bytes);
+            push_streamed_brief_section(
+                &self.connection,
+                &scope.storage_key(),
+                "constraint",
                 &mut output,
-                &brief.goal,
-                &brief.constraints,
-                &brief.verification_commands,
+                "Constraints:\n",
                 max_bytes,
-            );
+            )?;
+            push_streamed_brief_section(
+                &self.connection,
+                &scope.storage_key(),
+                "verification",
+                &mut output,
+                "Verification commands:\n",
+                max_bytes,
+            )?;
         }
         let mut ownership_statement = self.connection.prepare_cached(
             "SELECT worker_label, owned_globs_preview FROM ownership WHERE scope = ?1 ORDER BY worker",

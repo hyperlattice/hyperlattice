@@ -212,6 +212,55 @@ pub(super) fn push_brief_section_values<S: AsRef<str>>(
     }
 }
 
+pub(super) fn utf8_prefix(bytes: &[u8]) -> Result<&str> {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => Ok(text),
+        Err(error) if error.error_len().is_none() => {
+            std::str::from_utf8(&bytes[..error.valid_up_to()])
+                .map_err(|_| invalid("invalid UTF-8 in brief item"))
+        }
+        Err(_) => Err(invalid("invalid UTF-8 in brief item")),
+    }
+}
+
+pub(super) fn push_streamed_brief_section(
+    connection: &Connection,
+    scope_key: &str,
+    kind: &str,
+    output: &mut String,
+    heading: &str,
+    max_bytes: usize,
+) -> Result<()> {
+    let mut statement = connection.prepare_cached(
+        "SELECT rowid FROM brief_items
+         WHERE scope = ?1 AND kind = ?2 ORDER BY item_index",
+    )?;
+    let mut rows = statement.query(params![scope_key, kind])?;
+    let mut first = true;
+    while let Some(row) = rows.next()? {
+        let rowid = row.get::<_, i64>(0)?;
+        if first {
+            push_bounded(output, heading, max_bytes);
+            first = false;
+        }
+        push_bounded(output, "- ", max_bytes);
+        let remaining = max_bytes.saturating_sub(output.len());
+        if remaining > 0 {
+            let blob = connection.blob_open("main", "brief_items", "value", rowid, true)?;
+            let bytes_to_read = remaining.min(blob.len());
+            let mut bytes = vec![0_u8; bytes_to_read];
+            blob.read_at_exact(&mut bytes, 0)?;
+            let value = utf8_prefix(&bytes)?;
+            push_bounded(output, value, max_bytes);
+        }
+        push_bounded(output, "\n", max_bytes);
+        if output.len() >= max_bytes {
+            break;
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn push_stored_brief_section(
     connection: &Connection,
     scope_key: &str,
@@ -1385,6 +1434,43 @@ mod tests {
         let preamble = store.render_preamble(scope(), 32768).unwrap();
         assert!(preamble.contains(&constraint), "{preamble}");
         assert!(preamble.contains("- verify"), "{preamble}");
+    }
+
+    #[test]
+    fn streamed_large_brief_preamble_matches_full_rendering() {
+        let (_dir, mut store) = store();
+        let constraint = format!("{}😀{}tail", "x".repeat(16300), "y".repeat(4096));
+        store
+            .set_brief(
+                scope(),
+                "goal",
+                std::slice::from_ref(&constraint),
+                &["verify😀".to_owned()],
+            )
+            .unwrap();
+        let brief = store.brief(scope()).unwrap().unwrap();
+        for max_bytes in [16385, 16390, 16400, 20000, 32768] {
+            let actual = store.render_preamble(scope(), max_bytes).unwrap();
+            let mut expected = String::new();
+            push_bounded(&mut expected, "# Shared context\n", max_bytes);
+            push_bounded(&mut expected, &format!("Scope: {}\n", scope()), max_bytes);
+            push_brief_preamble(
+                &mut expected,
+                &brief.goal,
+                &brief.constraints,
+                &brief.verification_commands,
+                max_bytes,
+            );
+            push_bounded(
+                &mut expected,
+                &format!(
+                    "Context keys (fetch values on demand with `hyperlattice context get <key> --run {}`):\n",
+                    OrchestrationRunId::from_u128(42)
+                ),
+                max_bytes,
+            );
+            assert_eq!(actual, expected, "max_bytes={max_bytes}");
+        }
     }
 
     #[test]
