@@ -2,7 +2,7 @@ use hl_core::{
     ContextEntry, ContextScope, ContextUpdateKind, ContextUpdated, HandoffRecord, OwnershipRecord,
     RunBrief, SharedContext, VerificationStatus, WorkerLabel,
 };
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::json;
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -90,7 +90,7 @@ impl ContextStore {
 
     fn initialize(path: &Path) -> Result<Self> {
         ensure_private_file(path)?;
-        let connection = Connection::open(path)?;
+        let mut connection = Connection::open(path)?;
         connection.busy_timeout(Duration::from_secs(5))?;
         connection.pragma_update(None, "journal_mode", "WAL")?;
         connection.pragma_update(None, "synchronous", "NORMAL")?;
@@ -147,7 +147,7 @@ impl ContextStore {
             CREATE INDEX IF NOT EXISTS context_events_scope_id
                 ON context_events(scope, id);",
         )?;
-        ensure_handoff_summary_preview(&connection)?;
+        ensure_handoff_summary_preview(&mut connection)?;
         connection.execute_batch(
             "CREATE INDEX IF NOT EXISTS handoffs_scope_preamble
                 ON handoffs(scope, updated_at DESC, worker, verification_status, summary_preview);",
@@ -725,8 +725,15 @@ impl ContextStore {
     }
 }
 
-fn ensure_handoff_summary_preview(connection: &Connection) -> Result<()> {
-    let mut statement = connection.prepare("PRAGMA table_info(handoffs)")?;
+fn ensure_handoff_summary_preview(connection: &mut Connection) -> Result<()> {
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let version: i64 = transaction.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if version >= 1 {
+        transaction.commit()?;
+        return Ok(());
+    }
+
+    let mut statement = transaction.prepare("PRAGMA table_info(handoffs)")?;
     let mut rows = statement.query([])?;
     let mut exists = false;
     while let Some(row) = rows.next()? {
@@ -738,11 +745,17 @@ fn ensure_handoff_summary_preview(connection: &Connection) -> Result<()> {
     drop(rows);
     drop(statement);
     if !exists {
-        connection.execute_batch(
-            "ALTER TABLE handoffs ADD COLUMN summary_preview TEXT NOT NULL DEFAULT '';
-             UPDATE handoffs SET summary_preview = substr(summary, 1, 160);",
+        transaction.execute_batch(
+            "ALTER TABLE handoffs ADD COLUMN summary_preview TEXT NOT NULL DEFAULT '';",
         )?;
     }
+    transaction.execute(
+        "UPDATE handoffs SET summary_preview = substr(summary, 1, 160)
+         WHERE summary_preview = '' AND summary <> ''",
+        [],
+    )?;
+    transaction.pragma_update(None, "user_version", 1)?;
+    transaction.commit()?;
     Ok(())
 }
 
@@ -1082,6 +1095,43 @@ mod tests {
             store.handoffs(scope()).unwrap()[0].summary,
             "legacy summary"
         );
+    }
+
+    #[test]
+    fn incomplete_handoff_preview_migration_is_repaired() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = dir.path().join("context.sqlite3");
+        {
+            let connection = Connection::open(&database).unwrap();
+            connection
+                .execute_batch(
+                    "CREATE TABLE handoffs (
+                        scope TEXT NOT NULL,
+                        worker TEXT NOT NULL,
+                        summary TEXT NOT NULL,
+                        summary_preview TEXT NOT NULL DEFAULT '',
+                        changed_files_json TEXT NOT NULL,
+                        branch TEXT,
+                        verification_status TEXT NOT NULL,
+                        open_questions_json TEXT NOT NULL,
+                        updated_at INTEGER NOT NULL,
+                        PRIMARY KEY (scope, worker)
+                    ) STRICT, WITHOUT ROWID;",
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO handoffs(
+                        scope, worker, summary, summary_preview, changed_files_json, branch,
+                        verification_status, open_questions_json, updated_at
+                     ) VALUES (?1, 'legacy', 'repair me', '', '[]', NULL, 'ok', '[]', 1)",
+                    params![scope().storage_key()],
+                )
+                .unwrap();
+        }
+        let store = ContextStore::open(dir.path()).unwrap();
+        let preamble = store.render_preamble(scope(), 4096).unwrap();
+        assert!(preamble.contains("legacy [ok]: repair me"), "{preamble}");
     }
 
     #[test]
