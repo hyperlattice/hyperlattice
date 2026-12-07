@@ -97,6 +97,35 @@ impl CloudFleetDriver {
         Ok(session)
     }
 
+    /// Archives a worker and evicts it from the local active projection.
+    pub async fn archive_worker(&mut self, session_id: &str) -> Result<DevinSession, CloudError> {
+        let session = self.backend.archive_session(session_id).await?;
+        self.observe_session(&session);
+        Ok(session)
+    }
+
+    pub async fn unarchive_worker(&mut self, session_id: &str) -> Result<DevinSession, CloudError> {
+        let session = self.backend.unarchive_session(session_id).await?;
+        self.observe_session(&session);
+        Ok(session)
+    }
+
+    pub async fn append_worker_tags(
+        &self,
+        session_id: &str,
+        tags: &[String],
+    ) -> Result<Vec<String>, CloudError> {
+        self.backend.append_session_tags(session_id, tags).await
+    }
+
+    pub async fn replace_worker_tags(
+        &self,
+        session_id: &str,
+        tags: &[String],
+    ) -> Result<Vec<String>, CloudError> {
+        self.backend.replace_session_tags(session_id, tags).await
+    }
+
     /// Performs one incremental fleet synchronization tick.
     pub async fn sync(&mut self) -> Result<CloudFleetSyncOutcome, CloudError> {
         self.backend

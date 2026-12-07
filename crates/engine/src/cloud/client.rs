@@ -159,6 +159,58 @@ impl DevinCloudApi {
             .await
     }
 
+    pub async fn archive_session(&self, session_id: &str) -> Result<DevinSession, CloudError> {
+        let url = format!("{}/archive", self.session_url(session_id));
+        self.request_json("POST", &url, None).await
+    }
+
+    pub async fn unarchive_session(&self, session_id: &str) -> Result<DevinSession, CloudError> {
+        let url = format!("{}/unarchive", self.session_url(session_id));
+        self.request_json("POST", &url, None).await
+    }
+
+    pub async fn append_session_tags(
+        &self,
+        session_id: &str,
+        tags: &[String],
+    ) -> Result<Vec<String>, CloudError> {
+        self.update_session_tags("POST", session_id, tags).await
+    }
+
+    pub async fn replace_session_tags(
+        &self,
+        session_id: &str,
+        tags: &[String],
+    ) -> Result<Vec<String>, CloudError> {
+        self.update_session_tags("PUT", session_id, tags).await
+    }
+
+    async fn update_session_tags(
+        &self,
+        method: &str,
+        session_id: &str,
+        tags: &[String],
+    ) -> Result<Vec<String>, CloudError> {
+        if tags.len() > 50 {
+            return Err(CloudError::InvalidRequest(
+                "Devin sessions accept at most 50 tags",
+            ));
+        }
+        #[derive(serde::Serialize)]
+        struct TagsRequest<'a> {
+            tags: &'a [String],
+        }
+        #[derive(Deserialize)]
+        struct TagsResponse {
+            tags: Vec<String>,
+        }
+        let body = serde_json::to_vec(&TagsRequest { tags })
+            .map_err(|_| CloudError::InvalidRequest("could not encode session tags"))?;
+        let url = format!("{}/tags", self.session_url(session_id));
+        let response: TagsResponse = self.request_json(method, &url, Some(body)).await?;
+        Ok(response.tags)
+    }
+
     pub async fn list_messages_page(
         &self,
         session_id: &str,

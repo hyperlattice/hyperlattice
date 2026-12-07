@@ -239,6 +239,77 @@ async fn api_client_constructs_and_executes_session_requests() {
 }
 
 #[tokio::test]
+async fn api_client_executes_archive_and_tag_lifecycle_requests() {
+    let archived = session_json(20).replace("\"is_archived\":false", "\"is_archived\":true");
+    let (base, requests, server) = start_server(vec![
+        Route {
+            method: "POST",
+            path: "/v3/organizations/org-test/sessions/devin-one/archive".into(),
+            status: 200,
+            body: archived,
+        },
+        Route {
+            method: "POST",
+            path: "/v3/organizations/org-test/sessions/devin-one/unarchive".into(),
+            status: 200,
+            body: session_json(21),
+        },
+        Route {
+            method: "POST",
+            path: "/v3/organizations/org-test/sessions/devin-one/tags".into(),
+            status: 200,
+            body: r#"{"tags":["orchestrator","run-1"]}"#.to_owned(),
+        },
+        Route {
+            method: "PUT",
+            path: "/v3/organizations/org-test/sessions/devin-one/tags".into(),
+            status: 200,
+            body: r#"{"tags":["run-2"]}"#.to_owned(),
+        },
+    ])
+    .await;
+    let client = DevinCloudApi::with_base_url(base, "org-test", "test-token").unwrap();
+
+    assert!(
+        client
+            .archive_session("devin-one")
+            .await
+            .unwrap()
+            .is_archived
+    );
+    assert!(
+        !client
+            .unarchive_session("devin-one")
+            .await
+            .unwrap()
+            .is_archived
+    );
+    assert_eq!(
+        client
+            .append_session_tags(
+                "devin-one",
+                &["orchestrator".to_owned(), "run-1".to_owned()]
+            )
+            .await
+            .unwrap(),
+        ["orchestrator", "run-1"]
+    );
+    assert_eq!(
+        client
+            .replace_session_tags("devin-one", &["run-2".to_owned()])
+            .await
+            .unwrap(),
+        ["run-2"]
+    );
+
+    let failures = server.await.unwrap();
+    assert!(failures.is_empty(), "{failures:?}");
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests[2].body, r#"{"tags":["orchestrator","run-1"]}"#);
+    assert_eq!(requests[3].body, r#"{"tags":["run-2"]}"#);
+}
+
+#[tokio::test]
 async fn session_directory_scan_pages_once_then_uses_updated_after_overlap() {
     let page_one = format!(
         r#"{{"items":[{},{}],"has_next_page":true,"end_cursor":"cursor-a"}}"#,
