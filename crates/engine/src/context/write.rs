@@ -480,7 +480,7 @@ impl ContextStore {
             .iter()
             .map(|glob| glob.to_string())
             .collect::<Vec<_>>();
-        let overlaps = ownership_overlaps_in(
+        let overlaps = collect_ownership_overlaps_in(
             &transaction,
             scope,
             &requested_globs,

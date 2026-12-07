@@ -33,7 +33,7 @@ pub(super) fn table_has_column(connection: &Connection, table: &str, column: &st
 pub(super) fn migrate_context_schema(connection: &mut Connection) -> Result<()> {
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version: i64 = transaction.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    if version >= 9 {
+    if version >= 10 {
         transaction.commit()?;
         return Ok(());
     }
@@ -56,7 +56,7 @@ pub(super) fn migrate_context_schema(connection: &mut Connection) -> Result<()> 
     migrate_step_b25235f3(&transaction, version)?;
     migrate_step_1c82cf91(&transaction, version)?;
     migrate_step_90408f65(&transaction, version)?;
-    transaction.pragma_update(None, "user_version", 9)?;
+    transaction.pragma_update(None, "user_version", 10)?;
     transaction.commit()?;
     Ok(())
 }
@@ -167,6 +167,50 @@ fn migrate_step_a981f196(transaction: &Transaction<'_>, version: i64) -> Result<
                  WHERE scope = ?1 AND worker = ?2",
                 params![scope, worker, worker_id, label],
             )?;
+        }
+        let ownership_keys: Vec<(String, String)> = {
+            let mut statement = transaction.prepare("SELECT scope, worker FROM ownership")?;
+            let rows = statement.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            rows.collect::<std::result::Result<_, _>>()?
+        };
+        for (scope, worker) in ownership_keys {
+            let globs_json: String = transaction.query_row(
+                "SELECT owned_globs_json FROM ownership WHERE scope = ?1 AND worker = ?2",
+                params![scope, worker],
+                |row| row.get(0),
+            )?;
+            let Ok(parsed_globs) = serde_json::from_str::<Vec<String>>(&globs_json) else {
+                continue;
+            };
+            let original_len = parsed_globs.len();
+            let mut seen_globs = std::collections::HashSet::new();
+            let globs = parsed_globs
+                .into_iter()
+                .filter(|glob| seen_globs.insert(glob.clone()))
+                .collect::<Vec<_>>();
+            if globs.len() == original_len {
+                continue;
+            }
+            let deduped_json = serde_json::to_string(&globs)?;
+            let globs_preview = inline_preview(
+                &globs
+                    .iter()
+                    .map(|glob| glob.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            );
+            transaction.execute(
+                "UPDATE ownership SET owned_globs_json = ?3, owned_globs_preview = ?4
+                 WHERE scope = ?1 AND worker = ?2",
+                params![scope, worker, deduped_json, globs_preview],
+            )?;
+            transaction.execute(
+                "DELETE FROM ownership_glob_index WHERE scope = ?1 AND worker = ?2",
+                params![scope, worker],
+            )?;
+            insert_ownership_index_rows(transaction, &scope, &worker, &globs)?;
         }
         transaction.execute(
             "UPDATE ownership

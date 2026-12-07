@@ -298,7 +298,26 @@ impl ContextStore {
         requested_globs: &[String],
         exclude_worker: Option<&WorkerId>,
     ) -> Result<Vec<OwnershipOverlap>> {
-        ownership_overlaps_in(&self.connection, scope, requested_globs, exclude_worker)
+        collect_ownership_overlaps_in(&self.connection, scope, requested_globs, exclude_worker)
+    }
+
+
+    pub fn fold_ownership_overlaps<T>(
+        &self,
+        scope: ContextScope,
+        requested_globs: &[String],
+        exclude_worker: Option<&WorkerId>,
+        init: T,
+        fold: impl FnMut(T, OwnershipOverlap) -> T,
+    ) -> Result<T> {
+        fold_ownership_overlaps_in(
+            &self.connection,
+            scope,
+            requested_globs,
+            exclude_worker,
+            init,
+            fold,
+        )
     }
 
 

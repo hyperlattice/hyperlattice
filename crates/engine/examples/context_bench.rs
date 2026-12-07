@@ -57,6 +57,10 @@ fn main() {
         "collect-large-edit-overlaps" => collect_large_edit_overlaps(&root, ownership_len),
         "stream-large-edit-overlaps" => stream_large_edit_overlaps(&root, ownership_len),
         "indexed-ownership-overlaps" => indexed_ownership_overlaps(&root),
+        "collect-large-ownership-overlaps" => {
+            collect_large_ownership_overlaps(&root, ownership_len)
+        }
+        "stream-large-ownership-overlaps" => stream_large_ownership_overlaps(&root, ownership_len),
         "collect-ownership-overlaps" => collect_ownership_overlaps(&root),
         "stream-ownership-scan" => stream_ownership_scan(&root),
         "collect-ownership-scan" => collect_ownership_scan(&root),
@@ -68,7 +72,7 @@ fn main() {
         "naive-list" => naive_list(&root),
         _ => {
             eprintln!(
-                "usage: context_bench seed|seed-handoffs|seed-ownership|seed-brief|seed-edit-overlaps|sqlite-write|sqlite-write-batch|sqlite-lookup|naive-lookup|sqlite-preamble|naive-preamble|sqlite-handoff-preamble|full-handoff-preamble|preview-handoff-list|sqlite-brief-preamble|full-brief-preamble|sqlite-ownership-preamble|collect-ownership-preamble|indexed-edit-overlaps|collect-edit-overlaps|collect-large-edit-overlaps|stream-large-edit-overlaps|indexed-ownership-overlaps|collect-ownership-overlaps|stream-ownership-scan|collect-ownership-scan|stream-handoff-scan|collect-handoff-scan|preview-entry-list|collect-entry-list|sqlite-scan|naive-scan|sqlite-list|naive-list [dir]"
+                "usage: context_bench seed|seed-handoffs|seed-ownership|seed-brief|seed-edit-overlaps|sqlite-write|sqlite-write-batch|sqlite-lookup|naive-lookup|sqlite-preamble|naive-preamble|sqlite-handoff-preamble|full-handoff-preamble|preview-handoff-list|sqlite-brief-preamble|full-brief-preamble|sqlite-ownership-preamble|collect-ownership-preamble|indexed-edit-overlaps|collect-edit-overlaps|collect-large-edit-overlaps|stream-large-edit-overlaps|indexed-ownership-overlaps|collect-ownership-overlaps|collect-large-ownership-overlaps|stream-large-ownership-overlaps|stream-ownership-scan|collect-ownership-scan|stream-handoff-scan|collect-handoff-scan|preview-entry-list|collect-entry-list|sqlite-scan|naive-scan|sqlite-list|naive-list [dir]"
             );
             std::process::exit(2);
         }
@@ -855,6 +859,50 @@ fn collect_ownership_overlaps(root: &Path) -> Result<String, String> {
         "collect_ownership_overlaps checks=10 matches={matches} total_ms={:.3} per_check_us={:.3}",
         elapsed.as_secs_f64() * 1000.0,
         elapsed.as_secs_f64() * 1_000_000.0 / 10.0
+    ))
+}
+
+fn collect_large_ownership_overlaps(root: &Path, glob_len: usize) -> Result<String, String> {
+    let store = ContextStore::open(&root.join("sqlite")).map_err(|error| error.to_string())?;
+    let requested = vec![edit_overlap_file(glob_len)];
+    let started = Instant::now();
+    let overlaps = store
+        .ownership_overlaps(scope(), &requested, None)
+        .map_err(|error| error.to_string())?;
+    let rows = overlaps.len();
+    let bytes = overlaps
+        .iter()
+        .map(|overlap| overlap.owned_glob.len() + overlap.requested_glob.len())
+        .sum::<usize>();
+    let elapsed = started.elapsed();
+    Ok(format!(
+        "collect_large_ownership_overlaps rows={rows} bytes={bytes} elapsed_ms={:.3}",
+        elapsed.as_secs_f64() * 1000.0
+    ))
+}
+
+fn stream_large_ownership_overlaps(root: &Path, glob_len: usize) -> Result<String, String> {
+    let store = ContextStore::open(&root.join("sqlite")).map_err(|error| error.to_string())?;
+    let requested = vec![edit_overlap_file(glob_len)];
+    let started = Instant::now();
+    let (rows, bytes) = store
+        .fold_ownership_overlaps(
+            scope(),
+            &requested,
+            None,
+            (0usize, 0usize),
+            |(rows, bytes), overlap| {
+                (
+                    rows + 1,
+                    bytes + overlap.owned_glob.len() + overlap.requested_glob.len(),
+                )
+            },
+        )
+        .map_err(|error| error.to_string())?;
+    let elapsed = started.elapsed();
+    Ok(format!(
+        "stream_large_ownership_overlaps rows={rows} bytes={bytes} elapsed_ms={:.3}",
+        elapsed.as_secs_f64() * 1000.0
     ))
 }
 
