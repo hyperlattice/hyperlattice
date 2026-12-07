@@ -572,12 +572,16 @@ impl MessagePageParser {
                 };
             }
             Some("total") => {
-                let text =
-                    std::str::from_utf8(&raw).map_err(|_| self.error("invalid total value"))?;
-                self.total = Some(
-                    text.parse::<u64>()
-                        .map_err(|_| self.error("invalid total value"))?,
-                );
+                self.total = if raw.as_slice() == b"null" {
+                    None
+                } else {
+                    let text =
+                        std::str::from_utf8(&raw).map_err(|_| self.error("invalid total value"))?;
+                    Some(
+                        text.parse::<u64>()
+                            .map_err(|_| self.error("invalid total value"))?,
+                    )
+                };
             }
             Some("end_cursor") if raw.as_slice() != b"null" => {
                 return Err(self.error("invalid end_cursor value"));
