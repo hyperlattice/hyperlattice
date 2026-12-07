@@ -1225,17 +1225,32 @@ fn encode_session_record(inner: &Inner, session: &Session) -> Option<Vec<u8>> {
 }
 
 fn write_session_store_file(root: &Path, id: &SessionId, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+
     let directory = session_store_dir(root);
     std::fs::create_dir_all(&directory)?;
     let path = session_store_path(root, id);
     let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, bytes)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+    if tmp.exists() {
+        std::fs::remove_file(&tmp)?;
     }
-    std::fs::rename(tmp, path)
+    let result = (|| {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&tmp)?;
+        file.write_all(bytes)?;
+        drop(file);
+        std::fs::rename(&tmp, &path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
 }
 
 fn spawn_session_store_worker(state: Arc<ServerState>) {
