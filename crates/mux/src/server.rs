@@ -161,7 +161,12 @@ impl StoredPane {
     }
 }
 
-fn load_session_records(root: &Path) -> Vec<StoredSession> {
+struct StoredSessionFile {
+    record: StoredSession,
+    modified: std::time::SystemTime,
+}
+
+fn load_session_records(root: &Path) -> Vec<StoredSessionFile> {
     let Ok(entries) = std::fs::read_dir(session_store_dir(root)) else {
         return Vec::new();
     };
@@ -181,7 +186,14 @@ fn load_session_records(root: &Path) -> Vec<StoredSession> {
                 if session.magic == SESSION_STORE_MAGIC
                     && session.version == SESSION_STORE_VERSION =>
             {
-                sessions.push(session);
+                let modified = path
+                    .metadata()
+                    .and_then(|metadata| metadata.modified())
+                    .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                sessions.push(StoredSessionFile {
+                    record: session,
+                    modified,
+                });
             }
             Some(_) => tracingless_eprintln(format_args!(
                 "ignoring unsupported mux session store file {}\n",
@@ -1271,10 +1283,37 @@ fn spawn_session_store_worker(state: Arc<ServerState>) {
     });
 }
 
+fn retain_newest_duplicate_pane_owners(files: &mut [StoredSessionFile]) {
+    let mut owners: HashMap<PaneId, (SessionId, std::time::SystemTime)> = HashMap::new();
+    for file in files.iter() {
+        for pane in &file.record.panes {
+            owners
+                .entry(pane.id.clone())
+                .and_modify(|(owner, modified)| {
+                    if file.modified > *modified {
+                        *owner = file.record.id.clone();
+                        *modified = file.modified;
+                    }
+                })
+                .or_insert_with(|| (file.record.id.clone(), file.modified));
+        }
+    }
+    for file in files.iter_mut() {
+        let session_id = file.record.id.clone();
+        file.record.panes.retain(|pane| {
+            owners
+                .get(&pane.id)
+                .is_some_and(|(owner, _)| owner == &session_id)
+        });
+    }
+}
+
 fn restore_sessions(state: &Arc<ServerState>) {
-    for record in load_session_records(&state.root) {
-        let id = record.id.clone();
-        if let Err(error) = restore_session_record(state, record) {
+    let mut files = load_session_records(&state.root);
+    retain_newest_duplicate_pane_owners(&mut files);
+    for file in files {
+        let id = file.record.id.clone();
+        if let Err(error) = restore_session_record(state, file.record) {
             tracingless_eprintln(format_args!(
                 "could not restore mux session {id}: {error}\n"
             ));
@@ -4514,6 +4553,71 @@ mod tests {
         parser.process(b"d");
         assert_eq!(parser.screen().cell(0, 2).unwrap().contents(), "c");
         assert_eq!(parser.screen().cell(1, 0).unwrap().contents(), "d");
+    }
+
+    #[test]
+    fn duplicate_restored_panes_belong_to_the_newest_backup() {
+        let older_session = SessionId::new();
+        let newer_session = SessionId::new();
+        let moved = PaneId::new();
+        let older_only = PaneId::new();
+        let newer_only = PaneId::new();
+        let pane = |id: PaneId| StoredPane {
+            id,
+            label: None,
+            cwd: None,
+            command: CommandSpec::default(),
+            keep_open: false,
+            resume: true,
+            scrollback: None,
+            input_locked: false,
+            running: true,
+        };
+        let file = |session: SessionId, panes: Vec<StoredPane>, modified| StoredSessionFile {
+            record: StoredSession {
+                magic: SESSION_STORE_MAGIC,
+                version: SESSION_STORE_VERSION,
+                id: session,
+                label: None,
+                active_window: 0,
+                revision: 0,
+                rows: 24,
+                cols: 80,
+                windows: Vec::new(),
+                panes,
+            },
+            modified,
+        };
+        let start = std::time::SystemTime::UNIX_EPOCH;
+        let mut files = vec![
+            file(
+                older_session.clone(),
+                vec![pane(moved.clone()), pane(older_only.clone())],
+                start,
+            ),
+            file(
+                newer_session.clone(),
+                vec![pane(moved.clone()), pane(newer_only.clone())],
+                start + std::time::Duration::from_millis(1),
+            ),
+        ];
+
+        retain_newest_duplicate_pane_owners(&mut files);
+
+        let older_panes: Vec<_> = files[0]
+            .record
+            .panes
+            .iter()
+            .map(|pane| pane.id.clone())
+            .collect();
+        let newer_panes: Vec<_> = files[1]
+            .record
+            .panes
+            .iter()
+            .map(|pane| pane.id.clone())
+            .collect();
+        assert_eq!(older_panes, vec![older_only]);
+        assert_eq!(newer_panes, vec![moved, newer_only]);
     }
 
     #[test]
