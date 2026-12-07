@@ -1,6 +1,7 @@
 pub mod account;
 pub mod agent;
 pub mod capabilities;
+mod codec;
 pub mod ids;
 pub mod orchestration;
 pub mod orchestration_codec;
