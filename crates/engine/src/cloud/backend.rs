@@ -319,7 +319,7 @@ impl DevinCloudBackend {
             ))?
             .scan_changed_sessions(&directory_scan_query(query, state), state, |session| {
                 if include(&session) {
-                    directory.observe(&session);
+                    directory.observe_scan(session);
                 } else {
                     directory.remove(&session.session_id);
                 }

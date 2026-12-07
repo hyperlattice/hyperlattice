@@ -3,6 +3,8 @@ use super::acp::{
     AcpSessionStatusOutcome, AcpStreamEvent, AcpStreamState,
 };
 use super::backend::{CloudFleetSyncOutcome, CloudWorkerSpawn, DevinCloudBackend};
+#[cfg(test)]
+use super::cli::DevinCloudCli;
 use super::cli::{CommandSpec, InteractiveCommandOutcome};
 use super::client::CloudError;
 use super::directory::{CloudSessionDirectory, CloudSessionSummary};
@@ -613,16 +615,37 @@ impl CloudFleetDriver {
             return;
         }
         let snapshot = WorkerStatusSnapshot::from(session);
-        self.directory.observe(session);
-        self.caches
-            .ensure(&session.session_id)
-            .begin_session_sync(snapshot);
+        if let Some(session_id) = self.directory.observe_key(session) {
+            self.caches
+                .ensure_shared(&session_id)
+                .begin_session_sync(snapshot);
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn direct_session_observation_shares_directory_and_cache_keys() {
+        let mut driver = CloudFleetDriver::new(
+            DevinCloudBackend::new(None, DevinCloudCli::new("devin")),
+            SessionsQuery::default(),
+        );
+        driver.observe_session(&DevinSession {
+            session_id: "devin-one".into(),
+            ..DevinSession::default()
+        });
+        let directory_key = driver.workers().next().unwrap().0.as_ptr();
+        let cache_key = driver
+            .caches
+            .targets_for_changed(Vec::new())
+            .pop()
+            .unwrap()
+            .0;
+        assert_eq!(cache_key.as_ptr(), directory_key);
+    }
+
     #[test]
     fn streamed_event_keys_do_not_truncate_long_ids_into_collisions() {
         let mut scratch = String::new();
