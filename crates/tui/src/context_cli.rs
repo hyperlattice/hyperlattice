@@ -8,6 +8,7 @@ use hl_core::{
 };
 use hl_engine::context::{ContextError, ContextStore, update_json};
 use std::borrow::Cow;
+use std::fmt;
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -298,24 +299,65 @@ fn truncate_bytes(value: &str, max_bytes: usize) -> &str {
     &value[..end]
 }
 
-fn import_string_field(
-    object: &mut serde_json::Map<String, serde_json::Value>,
-    field: &str,
-) -> std::result::Result<String, String> {
-    match object.remove(field) {
-        Some(serde_json::Value::String(value)) => Ok(value),
-        _ => Err(format!(
-            "context entry object requires a string `{field}` field"
-        )),
+struct ImportEntry {
+    key: String,
+    value: String,
+}
+
+impl<'de> serde::Deserialize<'de> for ImportEntry {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct ImportEntryVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for ImportEntryVisitor {
+            type Value = ImportEntry;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a context entry object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut key = None;
+                let mut value = None;
+                while let Some(field) = map.next_key::<String>()? {
+                    match field.as_str() {
+                        "key" => {
+                            if key.is_some() {
+                                return Err(serde::de::Error::duplicate_field("key"));
+                            }
+                            key = Some(map.next_value()?);
+                        }
+                        "value" => {
+                            if value.is_some() {
+                                return Err(serde::de::Error::duplicate_field("value"));
+                            }
+                            value = Some(map.next_value()?);
+                        }
+                        _ => {
+                            map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(ImportEntry {
+                    key: key.ok_or_else(|| serde::de::Error::missing_field("key"))?,
+                    value: value.ok_or_else(|| serde::de::Error::missing_field("value"))?,
+                })
+            }
+        }
+
+        deserializer.deserialize_map(ImportEntryVisitor)
     }
 }
 
 fn parse_import_entry(line: &str) -> std::result::Result<(String, String), String> {
-    let mut object: serde_json::Map<String, serde_json::Value> =
-        serde_json::from_str(line).map_err(|error| error.to_string())?;
-    let key = import_string_field(&mut object, "key")?;
-    let value = import_string_field(&mut object, "value")?;
-    Ok((key, value))
+    serde_json::from_str::<ImportEntry>(line)
+        .map(|entry| (entry.key, entry.value))
+        .map_err(|error| error.to_string())
 }
 
 fn print_json_line(value: &impl serde::Serialize) -> Result<()> {

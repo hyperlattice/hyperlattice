@@ -548,3 +548,20 @@ fn paused_import_input_does_not_hold_the_context_write_lock() {
     assert_ok(&output);
     assert_eq!(output.stdout, b"done\n");
 }
+
+#[test]
+fn import_rejects_duplicate_entry_fields() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = context_with_stdin(
+        dir.path(),
+        "worker-a",
+        &["import", "--run", RUN],
+        "{\"key\":\"contract\",\"key\":\"other\",\"value\":\"ambiguous\"}\n",
+    );
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("duplicate field"), "{stderr}");
+    let output = context(dir.path(), "reader", &["list", "--run", RUN]);
+    assert_ok(&output);
+    assert_eq!(output.stdout, b"");
+}
