@@ -166,6 +166,8 @@ pub enum Request {
         format: CaptureFormat,
         trim: bool,
         unwrap: bool,
+        #[serde(default)]
+        tail_lines: Option<usize>,
     },
     SwapPanes {
         first: String,

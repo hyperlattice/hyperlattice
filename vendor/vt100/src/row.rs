@@ -1321,6 +1321,33 @@ impl Row {
         }
     }
 
+    pub fn has_nonblank_contents(&self) -> bool {
+        fn plain_has_nonblank(bytes: &[u8], dirty: bool, fresh_len: u16) -> bool {
+            let len = plain_logical_len(bytes, dirty, fresh_len);
+            bytes[..len]
+                .iter()
+                .any(|byte| *byte != 0 && !byte.is_ascii_whitespace())
+        }
+
+        match &self.storage {
+            RowStorage::Fresh(_) => false,
+            RowStorage::Plain(bytes) => plain_has_nonblank(bytes, self.dirty, self.fresh_len),
+            RowStorage::StyledPlain { bytes, .. } | RowStorage::SpannedPlain { bytes, .. } => {
+                plain_has_nonblank(bytes, self.dirty, self.fresh_len)
+            }
+            RowStorage::RepeatedPlain(byte, _) => {
+                *byte != 0 && !byte.is_ascii_whitespace()
+            }
+            RowStorage::Cells(_) => self.cells().any(|cell| {
+                cell.has_contents()
+                    && cell
+                        .contents()
+                        .chars()
+                        .any(|character| !character.is_whitespace())
+            }),
+        }
+    }
+
     pub fn write_contents(&self, contents: &mut String, start: u16, width: u16, wrapping: bool) {
         let plain_bytes = match &self.storage {
             RowStorage::Plain(bytes) => Some(bytes.as_slice()),

@@ -28,7 +28,13 @@ pub struct MuxClient {
     next: AtomicU64,
     events: broadcast::Sender<Event>,
     snapshots: watch::Sender<Option<Bytes>>,
-    _read_task: tokio::task::JoinHandle<()>,
+    read_task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for MuxClient {
+    fn drop(&mut self) {
+        self.read_task.abort();
+    }
 }
 
 impl MuxClient {
@@ -113,7 +119,7 @@ impl MuxClient {
             next: AtomicU64::new(1),
             events,
             snapshots,
-            _read_task: read_task,
+            read_task,
         })
     }
 

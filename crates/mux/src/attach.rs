@@ -34,12 +34,28 @@ impl Drop for TerminalGuard {
 }
 
 pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
+    attach_with_pane(client, session, None).await
+}
+
+pub async fn attach_with_pane(
+    client: Arc<MuxClient>,
+    session: &str,
+    initial_pane: Option<&str>,
+) -> Result<()> {
     if !std::io::IsTerminal::is_terminal(&std::io::stdin())
         || !std::io::IsTerminal::is_terminal(&std::io::stdout())
     {
         bail!("mux attach needs an interactive terminal");
     }
     let (cols, rows) = terminal::size()?;
+    if let Some(pane) = initial_pane {
+        client
+            .request(Request::Focus {
+                session: Some(session.to_owned()),
+                target: pane.to_owned(),
+            })
+            .await?;
+    }
     let workspace_rows = rows.saturating_sub(1).max(1);
     let response = client
         .request(Request::Attach {

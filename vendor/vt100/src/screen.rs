@@ -255,6 +255,21 @@ impl Screen {
         })
     }
 
+    /// Returns whether each visible row contains non-whitespace text.
+    pub fn rows_have_nonblank_content(&self) -> impl Iterator<Item = bool> + '_ {
+        self.grid()
+            .visible_rows()
+            .map(|row| row.has_nonblank_contents())
+    }
+
+    /// Returns whether each retained scrollback row contains non-whitespace
+    /// text, oldest first, without applying the screen's interactive offset.
+    pub fn scrollback_rows_have_nonblank_content(&self) -> impl Iterator<Item = bool> + '_ {
+        self.grid()
+            .scrollback_row_iter()
+            .map(|row| row.has_nonblank_contents())
+    }
+
     /// Returns whether each retained scrollback row has a cell beyond `width`,
     /// oldest first, without applying the screen's interactive scrollback offset.
     pub fn scrollback_rows_exceed(

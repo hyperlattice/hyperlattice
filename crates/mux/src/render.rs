@@ -168,11 +168,54 @@ pub fn rows_to_text(rows: &[(String, bool)], unwrap: bool) -> String {
 }
 
 pub fn capture_text(screen: &vt100::Screen, trim: bool, unwrap: bool) -> String {
+    capture_text_tail(screen, trim, unwrap, None)
+}
+
+pub fn capture_text_tail(
+    screen: &vt100::Screen,
+    trim: bool,
+    unwrap: bool,
+    tail_lines: Option<usize>,
+) -> String {
     let (rows, cols) = screen.size();
     let scrollback = screen.scrollback_rows();
-    let mut all = Vec::with_capacity(scrollback + usize::from(rows));
-    all.extend(screen.scrollback_rows_detailed(0, cols));
-    all.extend(screen.rows_detailed(0, cols));
+    let visible = usize::from(rows);
+    let total = scrollback + visible;
+    let mut last_non_empty = None;
+    for (index, nonblank) in screen.scrollback_rows_have_nonblank_content().enumerate() {
+        if nonblank {
+            last_non_empty = Some(index + 1);
+        }
+    }
+    for (index, nonblank) in screen.rows_have_nonblank_content().enumerate() {
+        if nonblank {
+            last_non_empty = Some(scrollback + index + 1);
+        }
+    }
+    let effective_total = last_non_empty.unwrap_or(0).min(total);
+    if effective_total == 0 {
+        return "\n".into();
+    }
+    let keep = tail_lines.unwrap_or(effective_total).min(effective_total);
+    let skip = effective_total - keep;
+    let mut all = Vec::with_capacity(keep);
+    if skip < scrollback {
+        let scrollback_keep = keep.min(scrollback - skip);
+        all.extend(
+            screen
+                .scrollback_rows_detailed(0, cols)
+                .skip(skip)
+                .take(scrollback_keep),
+        );
+        all.extend(screen.rows_detailed(0, cols).take(keep - scrollback_keep));
+    } else {
+        all.extend(
+            screen
+                .rows_detailed(0, cols)
+                .skip(skip - scrollback)
+                .take(keep),
+        );
+    }
     let mut text = rows_to_text(&all, unwrap);
     if trim {
         while text.ends_with(['\n', ' ']) {
@@ -681,6 +724,43 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn capture_text_tail_ignores_trailing_blank_screen_rows() {
+        let mut parser = vt100::Parser::new(24, 80, 100);
+        parser.process(b"clean-exit-ok\r\n");
+        assert_eq!(
+            capture_text_tail(parser.screen(), false, false, Some(20)),
+            "clean-exit-ok\n"
+        );
+    }
+
+    #[test]
+    fn capture_text_tail_excludes_trailing_space_only_rows() {
+        let mut parser = vt100::Parser::new(4, 80, 100);
+        parser.process(
+            b"done
+   ",
+        );
+        assert_eq!(
+            capture_text_tail(parser.screen(), false, false, Some(1)),
+            "done
+"
+        );
+    }
+
+    #[test]
+    fn capture_text_tail_reads_only_the_requested_rows() {
+        let mut parser = vt100::Parser::new(4, 80, 100);
+        parser.process(b"one\ntwo\nthree\nfour\nfive");
+        let full = capture_text(parser.screen(), false, false);
+        let rows = full.lines().collect::<Vec<_>>();
+        let expected = format!("{}\n", rows[rows.len() - 2..].join("\n"));
+        assert_eq!(
+            capture_text_tail(parser.screen(), false, false, Some(2)),
+            expected
+        );
     }
 
     #[test]

@@ -62,6 +62,7 @@ async fn direct_input_frames_reach_panes() {
                 format: hl_mux::model::CaptureFormat::Text,
                 trim: true,
                 unwrap: false,
+                tail_lines: None,
             })
             .await
             .unwrap()
@@ -136,6 +137,7 @@ async fn session_split_input_capture_resize_and_close() {
                 format: hl_mux::model::CaptureFormat::Text,
                 trim: true,
                 unwrap: false,
+                tail_lines: None,
             })
             .await
             .unwrap()
@@ -530,6 +532,7 @@ async fn pane_spawn_scrollback_overrides_the_server_limit() {
                 format: hl_mux::model::CaptureFormat::Text,
                 trim: false,
                 unwrap: false,
+                tail_lines: None,
             })
             .await
             .unwrap()
@@ -810,6 +813,7 @@ async fn capture_contains(client: &MuxClient, session: &str, pane: &str, needle:
                 format: hl_mux::model::CaptureFormat::Text,
                 trim: true,
                 unwrap: false,
+                tail_lines: None,
             })
             .await
             .unwrap()
@@ -924,6 +928,7 @@ async fn capture_honors_window_targets() {
                 format: hl_mux::model::CaptureFormat::Text,
                 trim: true,
                 unwrap: false,
+                tail_lines: None,
             })
             .await
             .unwrap()
@@ -954,6 +959,7 @@ async fn capture_honors_window_targets() {
                 format: hl_mux::model::CaptureFormat::Text,
                 trim: true,
                 unwrap: false,
+                tail_lines: None,
             })
             .await
             .is_err()
@@ -1202,6 +1208,7 @@ async fn live_panes_move_across_sessions_without_restarting() {
                 format: hl_mux::model::CaptureFormat::Text,
                 trim: true,
                 unwrap: false,
+                tail_lines: None,
             })
             .await
             .unwrap()
@@ -1997,6 +2004,7 @@ os.write(1, data.hex().encode())
                 format: hl_mux::model::CaptureFormat::Text,
                 trim: true,
                 unwrap: false,
+                tail_lines: None,
             })
             .await
             .unwrap()

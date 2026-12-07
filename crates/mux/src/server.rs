@@ -4,7 +4,7 @@ use crate::model::{
     WindowLayoutPreset, even_layout, layout_rects,
 };
 use crate::render::{
-    Snapshot, SnapshotPane, capture_html, capture_text, capture_vt, encode_snapshot, pane_rows,
+    Snapshot, SnapshotPane, capture_html, capture_text_tail, capture_vt, encode_snapshot, pane_rows,
 };
 use crate::wire::{
     self, AttachAccept, ClipboardContents, CreatedPane, CreatedSession, Frame, MAX_CLIPBOARD_BYTES,
@@ -1197,7 +1197,20 @@ async fn handle_request(
             format,
             trim,
             unwrap,
-        } => capture(&state, pane, session, window, format, trim, unwrap).map(Response::Capture),
+            tail_lines,
+        } => capture(
+            &state,
+            pane,
+            session,
+            window,
+            CaptureOptions {
+                format,
+                trim,
+                unwrap,
+                tail_lines,
+            },
+        )
+        .map(Response::Capture),
         Request::SwapPanes { first, second } => {
             swap_panes(&state, &first, &second)?;
             Ok(Response::Done)
@@ -1575,6 +1588,8 @@ fn spawn_process(
                 );
             }
         }
+        handle_for_read.input.lock().unwrap().take();
+        handle_for_read.master.lock().unwrap().take();
     });
     let exit_core = Arc::clone(&handle.core);
     let exit_dirty = Arc::clone(&handle.dirty);
@@ -1591,6 +1606,8 @@ fn spawn_process(
                 core.status = PaneStatus::Exited(code);
             }
         }
+        exit_handle.input.lock().unwrap().take();
+        exit_handle.killer.lock().unwrap().take();
         exit_dirty.fetch_add(1, Ordering::Relaxed);
         let exit_session = exit_handle.session_id();
         let window = window_for_pane(&exit_state, &exit_session, &exit_pane);
@@ -2783,15 +2800,26 @@ fn resolve_pane_with_window(
     Ok(pane)
 }
 
+struct CaptureOptions {
+    format: CaptureFormat,
+    trim: bool,
+    unwrap: bool,
+    tail_lines: Option<usize>,
+}
+
 fn capture(
     state: &Arc<ServerState>,
     pane: Option<String>,
     session: Option<String>,
     window: Option<String>,
-    format: CaptureFormat,
-    trim: bool,
-    unwrap: bool,
+    options: CaptureOptions,
 ) -> Result<wire::CaptureResult> {
+    let CaptureOptions {
+        format,
+        trim,
+        unwrap,
+        tail_lines,
+    } = options;
     let pane = resolve_pane_with_window(
         state,
         pane.as_deref(),
@@ -2800,7 +2828,9 @@ fn capture(
     )?;
     let core = pane.core.lock().unwrap();
     let bytes = match format {
-        CaptureFormat::Text => capture_text(core.parser.screen(), trim, unwrap).into_bytes(),
+        CaptureFormat::Text => {
+            capture_text_tail(core.parser.screen(), trim, unwrap, tail_lines).into_bytes()
+        }
         CaptureFormat::Vt => capture_vt(core.parser.screen(), trim, unwrap),
         CaptureFormat::Html => capture_html(core.parser.screen(), trim, unwrap).into_bytes(),
     };

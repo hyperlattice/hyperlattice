@@ -831,6 +831,7 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand, connection: ConnectionA
                     format: format.into(),
                     trim,
                     unwrap,
+                    tail_lines: None,
                 })
                 .await?
             else {
@@ -1873,6 +1874,7 @@ mod tests {
                     format: crate::model::CaptureFormat::Text,
                     trim: true,
                     unwrap: false,
+                    tail_lines: None,
                 })
                 .await
                 .unwrap()
