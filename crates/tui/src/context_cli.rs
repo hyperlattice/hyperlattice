@@ -447,22 +447,27 @@ pub fn run(data_dir: PathBuf, command: ContextCommand) -> Result<()> {
                     .map_err(|error| eyre!("{error}"))?;
                 written?;
             } else {
+                let stdout = std::io::stdout();
+                let mut out = stdout.lock();
                 for handoff in store
                     .handoff_previews(scope, limit)
                     .map_err(|error| eyre!("{error}"))?
                 {
                     if json {
-                        print_json_line(&handoff)?;
+                        serde_json::to_writer(&mut out, &handoff)?;
+                        out.write_all(b"\n")?;
                     } else {
-                        println!(
+                        writeln!(
+                            out,
                             "{}\t{}\t{}\t{}",
                             terminal_safe(&handoff.worker.to_string()),
                             verification_status_name(handoff.verification_status),
                             terminal_safe(&handoff.summary_preview),
                             handoff.updated_at.to_rfc3339()
-                        );
+                        )?;
                     }
                 }
+                out.flush()?;
             }
         }
         ContextCommand::Watch {
