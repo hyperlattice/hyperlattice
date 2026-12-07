@@ -5,7 +5,7 @@ use hl_core::{
     ContextUpdate, HandoffRecord, OrchestrationRunId, OwnershipRecord, ProjectId,
     VerificationStatus,
 };
-use hl_engine::context::{ContextStore, DEFAULT_PREAMBLE_BYTES};
+use hl_engine::context::{ContextStore, DEFAULT_PREAMBLE_BYTES, OwnershipPatch};
 use serde::Serialize;
 use serde_json::json;
 use std::path::PathBuf;
@@ -129,6 +129,20 @@ pub enum ContextCommand {
         worktree: Option<String>,
         #[arg(long)]
         branch: Option<String>,
+        #[arg(
+            long,
+            conflicts_with = "worktree",
+            help = "Clear the saved worktree path"
+        )]
+        clear_worktree: bool,
+        #[arg(long, conflicts_with = "branch", help = "Clear the saved branch")]
+        clear_branch: bool,
+        #[arg(
+            long,
+            conflicts_with = "globs",
+            help = "Clear all saved ownership globs"
+        )]
+        clear_globs: bool,
         #[arg(long, help = "Write ownership even when no other fields are supplied")]
         set: bool,
         #[arg(long, help = "Print machine-readable JSON")]
@@ -340,24 +354,45 @@ pub fn run(data: PathBuf, command: ContextCommand) -> Result<()> {
             globs,
             worktree,
             branch,
+            clear_worktree,
+            clear_branch,
+            clear_globs,
             set,
             json,
         } => {
             let run = resolve_run(run.run.as_deref())?;
             ensure_context_run(&store, run)?;
-            let writing = set || !globs.is_empty() || worktree.is_some() || branch.is_some();
+            let writing = set
+                || !globs.is_empty()
+                || worktree.is_some()
+                || branch.is_some()
+                || clear_worktree
+                || clear_branch
+                || clear_globs;
             let selected_worker = worker.or_else(worker_env);
             if writing {
                 let worker = selected_worker
                     .ok_or_else(|| eyre!("pass --worker or set HYPERLATTICE_WORKER_ID"))?;
-                let ownership = OwnershipRecord {
-                    worker,
-                    worktree_path: worktree,
-                    branch,
-                    globs,
-                    updated_at: Utc::now(),
+                let patch = OwnershipPatch {
+                    worktree_path: if clear_worktree {
+                        Some(None)
+                    } else {
+                        worktree.map(Some)
+                    },
+                    branch: if clear_branch {
+                        Some(None)
+                    } else {
+                        branch.map(Some)
+                    },
+                    globs: if clear_globs {
+                        Some(Vec::new())
+                    } else if globs.is_empty() {
+                        None
+                    } else {
+                        Some(globs)
+                    },
                 };
-                let update = store.set_ownership(run, &ownership)?;
+                let (ownership, update) = store.update_ownership(run, &worker, &patch)?;
                 if json {
                     print_json(&json!({ "ownership": ownership, "update": update }))?;
                 } else {

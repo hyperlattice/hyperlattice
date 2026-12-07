@@ -74,6 +74,13 @@ pub struct RunInfo {
     pub created_at: DateTime<Utc>,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct OwnershipPatch {
+    pub worktree_path: Option<Option<String>>,
+    pub branch: Option<Option<String>>,
+    pub globs: Option<Vec<String>>,
+}
+
 pub struct ContextStore {
     connection: Connection,
     path: PathBuf,
@@ -559,6 +566,53 @@ impl ContextStore {
                 },
             )
             .transpose()
+    }
+
+    pub fn update_ownership(
+        &mut self,
+        run: OrchestrationRunId,
+        worker: &str,
+        patch: &OwnershipPatch,
+    ) -> Result<(OwnershipRecord, ContextUpdate)> {
+        validate_worker(worker)?;
+        self.ensure_run(run)?;
+        let now = Utc::now();
+        let inserted_globs = patch.globs.clone().unwrap_or_default();
+        let transaction = self.connection.transaction()?;
+        transaction.execute(
+            "INSERT INTO ownership (run_id, worker, worktree_path, branch, globs, globs_preview, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(run_id, worker) DO UPDATE SET
+                worktree_path = CASE WHEN ?8 THEN excluded.worktree_path ELSE ownership.worktree_path END,
+                branch = CASE WHEN ?9 THEN excluded.branch ELSE ownership.branch END,
+                globs = CASE WHEN ?10 THEN excluded.globs ELSE ownership.globs END,
+                globs_preview = CASE WHEN ?10 THEN excluded.globs_preview ELSE ownership.globs_preview END,
+                updated_at = excluded.updated_at",
+            params![
+                run.to_string(),
+                worker,
+                patch.worktree_path.clone().flatten(),
+                patch.branch.clone().flatten(),
+                serde_json::to_string(&inserted_globs)?,
+                serde_json::to_string(&globs_preview(&inserted_globs))?,
+                now.to_rfc3339(),
+                patch.worktree_path.is_some(),
+                patch.branch.is_some(),
+                patch.globs.is_some(),
+            ],
+        )?;
+        let update = write_event(
+            &transaction,
+            run,
+            ContextUpdateKind::Ownership,
+            Some(worker),
+            Some(worker),
+        )?;
+        transaction.commit()?;
+        let ownership = self
+            .ownership_for_worker(run, worker)?
+            .ok_or(ContextError::RunNotFound(run))?;
+        Ok((ownership, update))
     }
 
     pub fn set_ownership(
@@ -1304,6 +1358,37 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(ownership.globs, vec![long_glob]);
+    }
+
+    #[test]
+    fn ownership_patches_merge_instead_of_replacing_unspecified_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = ContextStore::open(dir.path().join("context.db")).unwrap();
+        let run = store.create_run(Some("test"), None, None).unwrap();
+        store
+            .update_ownership(
+                run,
+                "worker-a",
+                &OwnershipPatch {
+                    worktree_path: Some(Some("/tmp/worker".into())),
+                    branch: Some(Some("old".into())),
+                    globs: Some(vec!["crates/**".into()]),
+                },
+            )
+            .unwrap();
+        let (ownership, _) = store
+            .update_ownership(
+                run,
+                "worker-a",
+                &OwnershipPatch {
+                    branch: Some(Some("new".into())),
+                    ..OwnershipPatch::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(ownership.worktree_path.as_deref(), Some("/tmp/worker"));
+        assert_eq!(ownership.branch.as_deref(), Some("new"));
+        assert_eq!(ownership.globs, vec!["crates/**"]);
     }
 
     #[test]
