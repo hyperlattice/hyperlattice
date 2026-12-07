@@ -1311,27 +1311,35 @@ impl ContextStore {
             };
         }
         for prefix in canonical {
-            let upper = update_prefix_successor(prefix);
-            let key_column = if coalesced { "subject_key" } else { "key" };
-            let table = if coalesced {
-                "context_latest_events"
+            if coalesced {
+                let upper = update_prefix_successor(prefix);
+                let mut sql = String::from(
+                    "SELECT COUNT(*) FROM context_latest_events
+                     WHERE scope = ?1 AND kind = 'entry' AND subject_key >= ?2 AND id > ?3",
+                );
+                let mut bindings = vec![
+                    rusqlite::types::Value::from(scope.storage_key()),
+                    rusqlite::types::Value::from(prefix.to_owned()),
+                    rusqlite::types::Value::from(after_sequence as i64),
+                ];
+                if let Some(upper) = upper {
+                    sql.push_str(&format!(" AND subject_key < ?{}", bindings.len() + 1));
+                    bindings.push(upper.into());
+                }
+                total += self.count_rows(&sql, bindings)?;
             } else {
-                "context_events INDEXED BY context_events_scope_key_id"
-            };
-            let mut sql = format!(
-                "SELECT COUNT(*) FROM {table}
-                 WHERE scope = ?1 AND kind = 'entry' AND {key_column} >= ?2 AND id > ?3"
-            );
-            let mut bindings = vec![
-                rusqlite::types::Value::from(scope.storage_key()),
-                rusqlite::types::Value::from(prefix.to_owned()),
-                rusqlite::types::Value::from(after_sequence as i64),
-            ];
-            if let Some(upper) = upper {
-                sql.push_str(&format!(" AND {key_column} < ?{}", bindings.len() + 1));
-                bindings.push(upper.into());
+                for key in self.entry_keys_in_prefix(scope, prefix)? {
+                    total += self.count_rows(
+                        "SELECT COUNT(*) FROM context_events INDEXED BY context_events_scope_key_id
+                         WHERE scope = ?1 AND key = ?2 AND kind = 'entry' AND id > ?3",
+                        vec![
+                            scope.storage_key().into(),
+                            key.into(),
+                            (after_sequence as i64).into(),
+                        ],
+                    )?;
+                }
             }
-            total += self.count_rows(&sql, bindings)?;
         }
         Ok(total)
     }
