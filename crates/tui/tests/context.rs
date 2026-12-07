@@ -194,6 +194,30 @@ fn project_scoped_context_is_isolated_from_run_context() {
     assert_eq!(output.stdout, b"run\n");
 }
 
+#[cfg(unix)]
+#[test]
+fn symlinked_project_directory_matches_its_project_uuid() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = tempfile::tempdir().unwrap();
+    let link = dir.path().join("linked-project");
+    std::os::unix::fs::symlink(target.path(), &link).unwrap();
+    let link_arg = link.to_string_lossy().into_owned();
+    assert_ok(&context(
+        dir.path(),
+        "worker-a",
+        &["set", "shared", "project", "--project", &link_arg],
+    ));
+
+    let project_id = hl_engine::history::project_id(&link).to_string();
+    let output = context(
+        dir.path(),
+        "reader",
+        &["get", "shared", "--project", &project_id],
+    );
+    assert_ok(&output);
+    assert_eq!(output.stdout, b"project\n");
+}
+
 #[test]
 fn watch_once_drains_all_update_pages() {
     let dir = tempfile::tempdir().unwrap();

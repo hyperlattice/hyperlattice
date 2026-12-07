@@ -37,8 +37,7 @@ impl ContextScopeArgs {
             }
             let path = PathBuf::from(project);
             if path.is_dir() {
-                let path = path
-                    .canonicalize()
+                let path = std::path::absolute(path)
                     .map_err(|error| eyre!("cannot resolve project directory: {error}"))?;
                 return Ok(ContextScope::Project(hl_engine::history::project_id(&path)));
             }
