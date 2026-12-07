@@ -33,6 +33,7 @@ fn main() {
     let handoff_len = env_usize("CONTEXT_BENCH_HANDOFF_LEN", 147_456);
     let ownership = env_usize("CONTEXT_BENCH_OWNERSHIP", 4096);
     let ownership_len = env_usize("CONTEXT_BENCH_OWNERSHIP_LEN", 147_456);
+    let globs_per_owner = env_usize("CONTEXT_BENCH_GLOBS_PER_OWNER", 128);
     let brief_len = env_usize("CONTEXT_BENCH_BRIEF_LEN", 134_217_728);
     let result = match mode.as_str() {
         "seed" => seed(&root, entries, value_len),
@@ -40,6 +41,9 @@ fn main() {
         "seed-ownership" => seed_ownership(&root, ownership, ownership_len),
         "seed-brief" => seed_brief(&root, brief_len),
         "seed-edit-overlaps" => seed_edit_overlaps(&root, ownership, ownership_len),
+        "seed-selective-overlaps" => {
+            seed_selective_overlaps(&root, ownership, globs_per_owner, ownership_len)
+        }
         "sqlite-write" => sqlite_write(&root, entries, value_len),
         "sqlite-write-batch" => sqlite_write_batch(&root, entries, value_len),
         "sqlite-lookup" => sqlite_lookup(&root, entries, lookups),
@@ -58,6 +62,9 @@ fn main() {
         "sqlite-ownership-preamble" => sqlite_ownership_preamble(&root),
         "collect-ownership-preamble" => collect_ownership_preamble(&root),
         "indexed-edit-overlaps" => indexed_edit_overlaps(&root),
+        "indexed-selective-edit-overlaps" => indexed_selective_edit_overlaps(&root),
+        "json-selective-edit-overlaps" => json_selective_edit_overlaps(&root),
+        "legacy-selective-edit-overlaps" => legacy_selective_edit_overlaps(&root),
         "collect-edit-overlaps" => collect_edit_overlaps(&root),
         "collect-large-edit-overlaps" => collect_large_edit_overlaps(&root, ownership_len),
         "stream-large-edit-overlaps" => stream_large_edit_overlaps(&root, ownership_len),
@@ -83,7 +90,7 @@ fn main() {
         "naive-list" => naive_list(&root),
         _ => {
             eprintln!(
-                "usage: context_bench seed|seed-handoffs|seed-ownership|seed-brief|seed-edit-overlaps|sqlite-write|sqlite-write-batch|sqlite-lookup|naive-lookup|sqlite-preamble|naive-preamble|sqlite-handoff-preamble|full-handoff-preamble|preview-handoff-list|sqlite-brief-preamble|full-brief-preamble|merge-brief-full|merge-brief-compact|sqlite-ownership-preamble|collect-ownership-preamble|indexed-edit-overlaps|collect-edit-overlaps|collect-large-edit-overlaps|stream-large-edit-overlaps|unrooted-absolute-edit-overlaps|rooted-absolute-edit-overlaps|indexed-ownership-overlaps|collect-ownership-overlaps|collect-large-ownership-overlaps|stream-large-ownership-overlaps|collect-claim-overlaps|stream-claim-overlaps|collect-handoff-overlaps|stream-handoff-overlaps|stream-ownership-scan|collect-ownership-scan|stream-handoff-scan|collect-handoff-scan|preview-entry-list|collect-entry-list|sqlite-scan|naive-scan|sqlite-list|naive-list [dir]"
+                "usage: context_bench seed|seed-handoffs|seed-ownership|seed-brief|seed-edit-overlaps|seed-selective-overlaps|sqlite-write|sqlite-write-batch|sqlite-lookup|naive-lookup|sqlite-preamble|naive-preamble|sqlite-handoff-preamble|full-handoff-preamble|preview-handoff-list|sqlite-brief-preamble|full-brief-preamble|merge-brief-full|merge-brief-compact|sqlite-ownership-preamble|collect-ownership-preamble|indexed-edit-overlaps|indexed-selective-edit-overlaps|json-selective-edit-overlaps|collect-edit-overlaps|collect-large-edit-overlaps|stream-large-edit-overlaps|unrooted-absolute-edit-overlaps|rooted-absolute-edit-overlaps|indexed-ownership-overlaps|collect-ownership-overlaps|collect-large-ownership-overlaps|stream-large-ownership-overlaps|collect-claim-overlaps|stream-claim-overlaps|collect-handoff-overlaps|stream-handoff-overlaps|stream-ownership-scan|collect-ownership-scan|stream-handoff-scan|collect-handoff-scan|preview-entry-list|collect-entry-list|sqlite-scan|naive-scan|sqlite-list|naive-list [dir]"
             );
             std::process::exit(2);
         }
@@ -256,8 +263,14 @@ fn seed_ownership(root: &Path, workers: usize, glob_len: usize) -> Result<String
         let mut insert_index = transaction
             .prepare(
                 "INSERT INTO ownership_glob_index(
-                    scope, root_component, worker, glob_index, literal_prefix
-                 ) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    scope, root_component, worker, glob_index, literal_prefix, required_literal
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )
+            .map_err(|error| error.to_string())?;
+        let mut insert_value = transaction
+            .prepare(
+                "INSERT INTO ownership_glob_values(scope, worker, glob_index, owned_glob)
+                 VALUES (?1, ?2, ?3, ?4)",
             )
             .map_err(|error| error.to_string())?;
         let scope = scope().storage_key();
@@ -285,7 +298,14 @@ fn seed_ownership(root: &Path, workers: usize, glob_len: usize) -> Result<String
                 ])
                 .map_err(|error| error.to_string())?;
             insert_index
-                .execute(params![scope, root_prefix, worker, 0_i64, root_prefix])
+                .execute(params![
+                    scope,
+                    root_prefix,
+                    worker,
+                    0_i64,
+                    root_prefix,
+                    bench_required_literal(&root_glob)
+                ])
                 .map_err(|error| error.to_string())?;
             insert_index
                 .execute(params![
@@ -293,8 +313,12 @@ fn seed_ownership(root: &Path, workers: usize, glob_len: usize) -> Result<String
                     padding_prefix,
                     worker,
                     1_i64,
-                    padding_prefix
+                    padding_prefix,
+                    bench_required_literal(&glob)
                 ])
+                .map_err(|error| error.to_string())?;
+            insert_value
+                .execute(params![scope, worker, 1_i64, glob])
                 .map_err(|error| error.to_string())?;
         }
     }
@@ -410,6 +434,206 @@ fn merge_brief_compact(root: &Path) -> Result<String, String> {
     ))
 }
 
+fn bench_required_literal(glob: &str) -> String {
+    glob.split(|character| ['*', '?', '/', '[', ']', '{', '}', '\\'].contains(&character))
+        .max_by_key(|part| part.len())
+        .unwrap_or("")
+        .chars()
+        .take(128)
+        .collect()
+}
+
+fn selective_glob(worker: usize, index: usize, glob_len: usize) -> String {
+    let token = format!("w{worker:04}-i{index:04}");
+    let padding = glob_len.saturating_sub(token.len() + 16);
+    format!("src/*{token}{}/**", "x".repeat(padding))
+}
+
+fn selective_target(glob_len: usize) -> PathBuf {
+    let glob = selective_glob(0, 0, glob_len);
+    let segment = glob.trim_start_matches("src/*").trim_end_matches("/**");
+    PathBuf::from(format!("src/target-{segment}/lib.rs"))
+}
+
+fn seed_selective_overlaps(
+    root: &Path,
+    workers: usize,
+    globs_per_owner: usize,
+    glob_len: usize,
+) -> Result<String, String> {
+    let started = Instant::now();
+    fs::create_dir_all(root.join("sqlite")).map_err(|error| error.to_string())?;
+    let store = ContextStore::open(&root.join("sqlite")).map_err(|error| error.to_string())?;
+    drop(store);
+    let connection =
+        rusqlite::Connection::open(sqlite_db(root)).map_err(|error| error.to_string())?;
+    let transaction = connection
+        .unchecked_transaction()
+        .map_err(|error| error.to_string())?;
+    {
+        let mut insert = transaction
+            .prepare(
+                "INSERT INTO ownership(
+                    scope, worker, worker_label, worktree_path, branch, owned_globs_json,
+                    owned_globs_preview, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?6, ?7)",
+            )
+            .map_err(|error| error.to_string())?;
+        let mut insert_index = transaction
+            .prepare(
+                "INSERT INTO ownership_glob_index(
+                    scope, root_component, worker, glob_index, literal_prefix, required_literal
+                 ) VALUES (?1, 'src', ?2, ?3, 'src', ?4)",
+            )
+            .map_err(|error| error.to_string())?;
+        let mut insert_value = transaction
+            .prepare(
+                "INSERT INTO ownership_glob_values(scope, worker, glob_index, owned_glob)
+                 VALUES (?1, ?2, ?3, ?4)",
+            )
+            .map_err(|error| error.to_string())?;
+        let scope = scope().storage_key();
+        for worker_index in 0..workers {
+            let worker = format!("00000000-0000-0000-0000-{worker_index:012x}");
+            let worktree = format!("/tmp/worktree-{worker_index:08}");
+            let globs = (0..globs_per_owner)
+                .map(|index| selective_glob(worker_index, index, glob_len))
+                .collect::<Vec<_>>();
+            let globs_json = serde_json::to_string(&globs).map_err(|error| error.to_string())?;
+            let globs_preview = globs.join(", ").chars().take(160).collect::<String>();
+            insert
+                .execute(params![
+                    scope,
+                    worker,
+                    format!("worker-{worker_index:08}"),
+                    worktree,
+                    globs_json,
+                    globs_preview,
+                    worker_index as i64
+                ])
+                .map_err(|error| error.to_string())?;
+            for (index, glob) in globs.iter().enumerate() {
+                insert_index
+                    .execute(params![
+                        scope,
+                        worker,
+                        index as i64,
+                        bench_required_literal(glob)
+                    ])
+                    .map_err(|error| error.to_string())?;
+                insert_value
+                    .execute(params![scope, worker, index as i64, glob])
+                    .map_err(|error| error.to_string())?;
+            }
+        }
+    }
+    transaction.commit().map_err(|error| error.to_string())?;
+    Ok(format!(
+        "seeded selective_overlaps={workers} globs_per_owner={globs_per_owner} glob_len={glob_len} elapsed_ms={:.3}",
+        started.elapsed().as_secs_f64() * 1000.0
+    ))
+}
+
+fn indexed_selective_edit_overlaps(root: &Path) -> Result<String, String> {
+    let store = ContextStore::open(&root.join("sqlite")).map_err(|error| error.to_string())?;
+    let target = selective_target(env_usize("CONTEXT_BENCH_OWNERSHIP_LEN", 147_456));
+    let started = Instant::now();
+    let (rows, bytes) = store
+        .fold_ownership_edit_overlaps(
+            scope(),
+            &[target],
+            None,
+            (0usize, 0usize),
+            |(rows, bytes), overlap| (rows + 1, bytes + overlap.owned_glob.len()),
+        )
+        .map_err(|error| error.to_string())?;
+    Ok(format!(
+        "indexed_selective_edit_overlaps rows={rows} bytes={bytes} elapsed_ms={:.3}",
+        started.elapsed().as_secs_f64() * 1000.0
+    ))
+}
+
+fn json_selective_edit_overlaps(root: &Path) -> Result<String, String> {
+    let connection =
+        rusqlite::Connection::open(sqlite_db(root)).map_err(|error| error.to_string())?;
+    let target = selective_target(env_usize("CONTEXT_BENCH_OWNERSHIP_LEN", 147_456));
+    let target = target.to_string_lossy().into_owned();
+    let started = Instant::now();
+    let mut statement = connection
+        .prepare(
+            "SELECT json_extract(ownership.owned_globs_json, '$[' || ownership_glob_index.glob_index || ']')
+             FROM ownership_glob_index
+             JOIN ownership ON ownership.scope = ownership_glob_index.scope
+                AND ownership.worker = ownership_glob_index.worker
+             WHERE ownership_glob_index.scope = ?1 AND ownership_glob_index.root_component = 'src'
+             ORDER BY ownership_glob_index.worker, ownership_glob_index.glob_index",
+        )
+        .map_err(|error| error.to_string())?;
+    let mut rows = statement
+        .query(params![scope().storage_key()])
+        .map_err(|error| error.to_string())?;
+    let mut matched = 0usize;
+    let mut bytes = 0usize;
+    while let Some(row) = rows.next().map_err(|error| error.to_string())? {
+        let glob = row
+            .get::<_, Option<String>>(0)
+            .map_err(|error| error.to_string())?
+            .unwrap_or_default();
+        if globset::Glob::new(&glob)
+            .map(|glob| glob.compile_matcher().is_match(&target))
+            .unwrap_or(false)
+        {
+            matched += 1;
+            bytes += glob.len();
+        }
+    }
+    Ok(format!(
+        "json_selective_edit_overlaps rows={matched} bytes={bytes} elapsed_ms={:.3}",
+        started.elapsed().as_secs_f64() * 1000.0
+    ))
+}
+
+fn legacy_selective_edit_overlaps(root: &Path) -> Result<String, String> {
+    let connection =
+        rusqlite::Connection::open(sqlite_db(root)).map_err(|error| error.to_string())?;
+    let target = selective_target(env_usize("CONTEXT_BENCH_OWNERSHIP_LEN", 147_456));
+    let target = target.to_string_lossy().into_owned();
+    let started = Instant::now();
+    let mut statement = connection
+        .prepare(
+            "SELECT ownership_glob_index.worker, ownership_glob_index.glob_index,
+                    json_extract(ownership.owned_globs_json, '$[' || ownership_glob_index.glob_index || ']')
+             FROM ownership_glob_index
+             JOIN ownership ON ownership.scope = ownership_glob_index.scope
+                AND ownership.worker = ownership_glob_index.worker
+             WHERE ownership_glob_index.scope = ?1 AND ownership_glob_index.root_component = 'src'
+             ORDER BY ownership_glob_index.worker, ownership_glob_index.glob_index",
+        )
+        .map_err(|error| error.to_string())?;
+    let mut rows = statement
+        .query(params![scope().storage_key()])
+        .map_err(|error| error.to_string())?;
+    let mut matched = 0usize;
+    let mut bytes = 0usize;
+    while let Some(row) = rows.next().map_err(|error| error.to_string())? {
+        let glob = row
+            .get::<_, Option<String>>(2)
+            .map_err(|error| error.to_string())?
+            .unwrap_or_default();
+        if globset::Glob::new(&glob)
+            .map(|glob| glob.compile_matcher().is_match(&target))
+            .unwrap_or(false)
+        {
+            matched += 1;
+            bytes += glob.len();
+        }
+    }
+    Ok(format!(
+        "legacy_selective_edit_overlaps rows={matched} bytes={bytes} elapsed_ms={:.3}",
+        started.elapsed().as_secs_f64() * 1000.0
+    ))
+}
+
 fn edit_overlap_file(glob_len: usize) -> String {
     format!("src/{}/lib.rs", "x".repeat(glob_len))
 }
@@ -440,8 +664,14 @@ fn seed_edit_overlaps(root: &Path, workers: usize, glob_len: usize) -> Result<St
         let mut insert_index = transaction
             .prepare(
                 "INSERT INTO ownership_glob_index(
-                    scope, root_component, worker, glob_index, literal_prefix
-                 ) VALUES (?1, 'src', ?2, 0, ?3)",
+                    scope, root_component, worker, glob_index, literal_prefix, required_literal
+                 ) VALUES (?1, 'src', ?2, 0, ?3, ?4)",
+            )
+            .map_err(|error| error.to_string())?;
+        let mut insert_value = transaction
+            .prepare(
+                "INSERT INTO ownership_glob_values(scope, worker, glob_index, owned_glob)
+                 VALUES (?1, ?2, 0, ?3)",
             )
             .map_err(|error| error.to_string())?;
         let scope = scope().storage_key();
@@ -459,7 +689,15 @@ fn seed_edit_overlaps(root: &Path, workers: usize, glob_len: usize) -> Result<St
                 ])
                 .map_err(|error| error.to_string())?;
             insert_index
-                .execute(params![scope, worker, literal_prefix])
+                .execute(params![
+                    scope,
+                    worker,
+                    literal_prefix,
+                    bench_required_literal(&changed)
+                ])
+                .map_err(|error| error.to_string())?;
+            insert_value
+                .execute(params![scope, worker, changed])
                 .map_err(|error| error.to_string())?;
         }
     }

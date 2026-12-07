@@ -446,11 +446,7 @@ pub(super) fn fold_ownership_overlaps_in<T>(
     }
     let mut candidates = connection.prepare_cached(
         "SELECT candidates.worker, ownership.worker_label,
-                json_extract(
-                    ownership.owned_globs_json,
-                    '$[' || candidates.glob_index || ']'
-                ) AS owned_glob,
-                candidates.literal_prefix
+                glob_values.owned_glob, candidates.literal_prefix
          FROM (
             SELECT worker, glob_index, literal_prefix
             FROM ownership_glob_index
@@ -465,6 +461,10 @@ pub(super) fn fold_ownership_overlaps_in<T>(
             WHERE scope = ?1 AND ?2 = ''
          ) candidates
          JOIN ownership ON ownership.scope = ?1 AND ownership.worker = candidates.worker
+         JOIN ownership_glob_values glob_values
+            ON glob_values.scope = ?1
+            AND glob_values.worker = candidates.worker
+            AND glob_values.glob_index = candidates.glob_index
          WHERE ?3 = ''
             OR candidates.literal_prefix = ''
             OR candidates.literal_prefix = ?3
@@ -483,14 +483,11 @@ pub(super) fn fold_ownership_overlaps_in<T>(
                 continue;
             }
             let label = row.get::<_, String>(1)?;
-            let owned_glob = row.get::<_, Option<String>>(2)?;
+            let owned_glob = row.get::<_, String>(2)?;
             let owned_prefix = row.get::<_, String>(3)?;
             if !literal_prefixes_overlap(&requested_prefix, &owned_prefix) {
                 continue;
             }
-            let Some(owned_glob) = owned_glob else {
-                continue;
-            };
             acc = fold(
                 acc,
                 OwnershipOverlap {
@@ -573,6 +570,91 @@ pub(super) fn normalized_glob_pattern(glob: &str) -> std::borrow::Cow<'_, str> {
             .collect::<Vec<_>>()
             .join("/"),
     )
+}
+
+pub(super) fn longest_required_glob_literal(glob: &str) -> Option<&str> {
+    let mut runs = Vec::new();
+    let mut run_start = None;
+    let mut in_class = false;
+    let mut brace_depth = 0usize;
+    let mut escaped = false;
+    for (index, character) in glob.char_indices() {
+        if escaped {
+            escaped = false;
+            if let Some(start) = run_start.take() {
+                runs.push((start, index));
+            }
+            continue;
+        }
+        if in_class {
+            if character == ']' {
+                in_class = false;
+            }
+            if let Some(start) = run_start.take() {
+                runs.push((start, index));
+            }
+            continue;
+        }
+        if brace_depth > 0 {
+            if character == '{' {
+                brace_depth += 1;
+            } else if character == '}' {
+                brace_depth -= 1;
+            }
+            if let Some(start) = run_start.take() {
+                runs.push((start, index));
+            }
+            continue;
+        }
+        match character {
+            '\\' => {
+                escaped = true;
+                if let Some(start) = run_start.take() {
+                    runs.push((start, index));
+                }
+            }
+            '*' | '?' | '/' => {
+                if let Some(start) = run_start.take() {
+                    runs.push((start, index));
+                }
+            }
+            '[' => {
+                in_class = true;
+                if let Some(start) = run_start.take() {
+                    runs.push((start, index));
+                }
+            }
+            '{' => {
+                brace_depth = 1;
+                if let Some(start) = run_start.take() {
+                    runs.push((start, index));
+                }
+            }
+            _ => {
+                if run_start.is_none() {
+                    run_start = Some(index);
+                }
+            }
+        }
+    }
+    if let Some(start) = run_start.take() {
+        runs.push((start, glob.len()));
+    }
+    runs.into_iter()
+        .max_by_key(|(start, end)| end - start)
+        .map(|(start, end)| &glob[start..end])
+        .filter(|literal| !literal.is_empty())
+        .map(|literal| {
+            if literal.len() <= 128 {
+                literal
+            } else {
+                let mut end = 128;
+                while !literal.is_char_boundary(end) {
+                    end -= 1;
+                }
+                &literal[..end]
+            }
+        })
 }
 
 pub(super) fn collect_ownership_edit_overlaps_in(
@@ -674,25 +756,21 @@ pub(super) fn fold_ownership_edit_overlaps_in<T>(
     normalized_files.sort_by(|(_, first, _, _, _, _), (_, second, _, _, _, _)| first.cmp(second));
     let mut candidates = connection.prepare_cached(
         "SELECT candidates.worker, candidates.glob_index, candidates.literal_prefix,
-                json_extract(
-                    ownership.owned_globs_json,
-                    '$[' || candidates.glob_index || ']'
-                ),
-                candidates.worktree_path, ownership.worker_label
+                glob_values.owned_glob, candidates.worktree_path, ownership.worker_label
          FROM (
-            SELECT worker, glob_index, literal_prefix, worktree_path
+            SELECT worker, glob_index, literal_prefix, required_literal, worktree_path
             FROM ownership_glob_index
             WHERE scope = ?1 AND ?2 <> '' AND root_component = ?2
             UNION
-            SELECT worker, glob_index, literal_prefix, worktree_path
+            SELECT worker, glob_index, literal_prefix, required_literal, worktree_path
             FROM ownership_glob_index
             WHERE scope = ?1 AND ?2 <> '' AND root_component = ''
             UNION
-            SELECT worker, glob_index, literal_prefix, worktree_path
+            SELECT worker, glob_index, literal_prefix, required_literal, worktree_path
             FROM ownership_glob_index
             WHERE scope = ?1 AND ?2 = ''
             UNION
-            SELECT worker, glob_index, literal_prefix, worktree_path
+            SELECT worker, glob_index, literal_prefix, required_literal, worktree_path
             FROM ownership_glob_index
             WHERE scope = ?1 AND (?4 <> '' OR ?5 <> '') AND worktree_path <> '' AND (
                 worktree_path = ?4
@@ -704,7 +782,17 @@ pub(super) fn fold_ownership_edit_overlaps_in<T>(
             )
          ) candidates
          JOIN ownership ON ownership.scope = ?1 AND ownership.worker = candidates.worker
-         WHERE ?3 = ''
+         JOIN ownership_glob_values glob_values
+            ON glob_values.scope = ?1
+            AND glob_values.worker = candidates.worker
+            AND glob_values.glob_index = candidates.glob_index
+         WHERE (?3 = ''
+            OR candidates.required_literal = ''
+            OR instr(?3, candidates.required_literal) > 0
+            OR (?4 <> '' AND instr(?4, candidates.required_literal) > 0)
+            OR (?5 <> '' AND instr(?5, candidates.required_literal) > 0))
+           AND (
+            ?3 = ''
             OR candidates.literal_prefix = ''
             OR candidates.literal_prefix = ?3
             OR substr(?3, 1, length(candidates.literal_prefix) + 1) = candidates.literal_prefix || '/'
@@ -717,6 +805,7 @@ pub(super) fn fold_ownership_edit_overlaps_in<T>(
                 OR substr(?5, 1, length(candidates.worktree_path) + 1) = candidates.worktree_path || '/'
                 OR substr(?5, 1, length(candidates.worktree_path) + 1) = candidates.worktree_path || char(92)
             ))
+           )
          ORDER BY candidates.worker, candidates.glob_index",
     )?;
     let mut matcher_cache: std::collections::HashMap<Arc<str>, Arc<globset::GlobMatcher>> =
@@ -750,37 +839,15 @@ pub(super) fn fold_ownership_edit_overlaps_in<T>(
                     continue;
                 }
                 let owned_prefix = row.get::<_, String>(2)?;
-                let owned_glob = row.get::<_, Option<String>>(3)?;
+                let owned_glob = row.get::<_, String>(3)?;
                 let worktree_path = row.get::<_, Option<String>>(4)?;
                 let label = row.get::<_, String>(5)?;
-                let Some(owned_glob) = owned_glob else {
-                    continue;
-                };
                 let worker_id = parse_worker_id(worker.clone())?;
                 let normalized_glob = normalized_glob_pattern(&owned_glob);
                 let exact_glob = !normalized_glob
                     .chars()
                     .any(|character| matches!(character, '*' | '?' | '[' | ']' | '{' | '}' | '\\'));
-                let matcher = if exact_glob {
-                    None
-                } else if let Some(matcher) = matcher_cache.get(normalized_glob.as_ref()) {
-                    Some(matcher.clone())
-                } else {
-                    let Some(matcher) = globset::Glob::new(normalized_glob.as_ref())
-                        .map(|glob| Arc::new(glob.compile_matcher()))
-                        .ok()
-                    else {
-                        continue;
-                    };
-                    if matcher_cache.len() < 16 {
-                        matcher_cache.insert(Arc::from(normalized_glob.as_ref()), matcher.clone());
-                    }
-                    Some(matcher)
-                };
-                let glob_matches = |candidate: &str| match &matcher {
-                    Some(matcher) => matcher.is_match(candidate),
-                    None => candidate == normalized_glob.as_ref(),
-                };
+                let required_literal = longest_required_glob_literal(&normalized_glob);
                 let mut worktree_relatives = Vec::new();
                 if changed_path.is_absolute()
                     && let Some(worktree) = worktree_path.as_deref()
@@ -802,6 +869,39 @@ pub(super) fn fold_ownership_edit_overlaps_in<T>(
                 if !seen_candidates.insert((worker.clone(), glob_index)) {
                     continue;
                 }
+                let contains_required_literal = |candidate: &str| {
+                    required_literal.is_none_or(|literal| candidate.contains(literal))
+                };
+                if !contains_required_literal(&changed_file)
+                    && !worktree_relatives
+                        .iter()
+                        .any(|relative| contains_required_literal(relative))
+                    && !project_relatives
+                        .iter()
+                        .any(|relative| contains_required_literal(relative))
+                {
+                    continue;
+                }
+                let matcher = if exact_glob {
+                    None
+                } else if let Some(matcher) = matcher_cache.get(normalized_glob.as_ref()) {
+                    Some(matcher.clone())
+                } else {
+                    let Some(matcher) = globset::Glob::new(normalized_glob.as_ref())
+                        .map(|glob| Arc::new(glob.compile_matcher()))
+                        .ok()
+                    else {
+                        continue;
+                    };
+                    if matcher_cache.len() < 16 {
+                        matcher_cache.insert(Arc::from(normalized_glob.as_ref()), matcher.clone());
+                    }
+                    Some(matcher)
+                };
+                let glob_matches = |candidate: &str| match &matcher {
+                    Some(matcher) => matcher.is_match(candidate),
+                    None => candidate == normalized_glob.as_ref(),
+                };
                 let matches_worktree_relative = worktree_relatives
                     .iter()
                     .any(|relative| glob_matches(relative));
@@ -883,19 +983,26 @@ pub(super) fn insert_ownership_index_rows(
 ) -> Result<()> {
     let mut statement = connection.prepare_cached(
         "INSERT INTO ownership_glob_index(
-            scope, root_component, worker, glob_index, literal_prefix, worktree_path
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            scope, root_component, worker, glob_index, literal_prefix, required_literal, worktree_path
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+    )?;
+    let mut values_statement = connection.prepare_cached(
+        "INSERT INTO ownership_glob_values(scope, worker, glob_index, owned_glob)
+         VALUES (?1, ?2, ?3, ?4)",
     )?;
     for (index, glob) in globs.iter().enumerate() {
         let literal_prefix = ownership_literal_prefix(glob);
+        let index = index as i64;
         statement.execute(params![
             scope,
             ownership_root_component(&literal_prefix),
             worker,
-            index as i64,
+            index,
             literal_prefix,
+            longest_required_glob_literal(glob).unwrap_or(""),
             worktree_path,
         ])?;
+        values_statement.execute(params![scope, worker, index, glob])?;
     }
     Ok(())
 }
@@ -1238,6 +1345,75 @@ mod tests {
         assert_eq!(preview_len as usize, BRIEF_PREAMBLE_PREVIEW_BYTES);
         let preamble = store.render_preamble(scope(), 8192).unwrap();
         assert!(preamble.contains(&"x".repeat(5000)), "{preamble}");
+    }
+
+    #[test]
+    fn ownership_index_values_are_backfilled() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = dir.path().join("context.sqlite3");
+        let (worker, label) = labeled_worker("worker-a");
+        {
+            let connection = Connection::open(&database).unwrap();
+            connection
+                .execute_batch(
+                    "CREATE TABLE ownership (
+                        scope TEXT NOT NULL,
+                        worker TEXT NOT NULL,
+                        worker_label TEXT NOT NULL,
+                        worktree_path TEXT NOT NULL,
+                        branch TEXT,
+                        owned_globs_json TEXT NOT NULL,
+                        owned_globs_preview TEXT NOT NULL DEFAULT '',
+                        updated_at INTEGER NOT NULL,
+                        PRIMARY KEY (scope, worker)
+                    ) STRICT, WITHOUT ROWID;
+                    CREATE TABLE ownership_glob_index (
+                        scope TEXT NOT NULL,
+                        root_component TEXT NOT NULL,
+                        worker TEXT NOT NULL,
+                        glob_index INTEGER NOT NULL,
+                        literal_prefix TEXT NOT NULL,
+                        worktree_path TEXT NOT NULL DEFAULT '',
+                        PRIMARY KEY (scope, root_component, worker, glob_index)
+                    ) STRICT, WITHOUT ROWID;
+                    PRAGMA user_version = 12;",
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO ownership(
+                        scope, worker, worker_label, worktree_path, branch, owned_globs_json,
+                        owned_globs_preview, updated_at
+                     ) VALUES (?1, ?2, ?3, '/tmp/worktree', NULL, '[\"src/**\"]', 'src/**', 0)",
+                    params![scope().storage_key(), worker.to_string(), label.to_string()],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO ownership_glob_index(
+                        scope, root_component, worker, glob_index, literal_prefix, worktree_path
+                     ) VALUES (?1, 'src', ?2, 0, 'src', '/tmp/worktree')",
+                    params![scope().storage_key(), worker.to_string()],
+                )
+                .unwrap();
+        }
+        let store = ContextStore::open_database(&database).unwrap();
+        let indexed_glob: String = store
+            .connection
+            .query_row(
+                "SELECT owned_glob FROM ownership_glob_values WHERE scope = ?1 LIMIT 1",
+                params![scope().storage_key()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(indexed_glob, "src/**");
+        assert_eq!(
+            store
+                .ownership_overlaps(scope(), &["src/lib.rs".to_owned()], None)
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[test]
@@ -1670,6 +1846,14 @@ mod tests {
                 params![scope_key, worker],
             )
             .unwrap();
+        store
+            .connection
+            .execute(
+                "INSERT INTO ownership_glob_values(scope, worker, glob_index, owned_glob)
+                 VALUES (?1, ?2, 0, 'src/other')",
+                params![scope_key, worker],
+            )
+            .unwrap();
         assert!(
             store
                 .ownership_overlaps(scope(), &["src/lib.rs".to_owned()], None)
@@ -1933,6 +2117,14 @@ mod tests {
                 "INSERT INTO ownership_glob_index(
                     scope, root_component, worker, glob_index, literal_prefix
                  ) VALUES (?1, 'src', ?2, 0, 'src/other')",
+                params![scope_key, worker],
+            )
+            .unwrap();
+        store
+            .connection
+            .execute(
+                "INSERT INTO ownership_glob_values(scope, worker, glob_index, owned_glob)
+                 VALUES (?1, ?2, 0, 'src/other')",
                 params![scope_key, worker],
             )
             .unwrap();
