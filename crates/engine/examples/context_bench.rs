@@ -30,10 +30,12 @@ fn main() {
     let handoff_len = env_usize("CONTEXT_BENCH_HANDOFF_LEN", 147_456);
     let ownership = env_usize("CONTEXT_BENCH_OWNERSHIP", 4096);
     let ownership_len = env_usize("CONTEXT_BENCH_OWNERSHIP_LEN", 147_456);
+    let brief_len = env_usize("CONTEXT_BENCH_BRIEF_LEN", 134_217_728);
     let result = match mode.as_str() {
         "seed" => seed(&root, entries, value_len),
         "seed-handoffs" => seed_handoffs(&root, handoffs, handoff_len),
         "seed-ownership" => seed_ownership(&root, ownership, ownership_len),
+        "seed-brief" => seed_brief(&root, brief_len),
         "sqlite-write" => sqlite_write(&root, entries, value_len),
         "sqlite-write-batch" => sqlite_write_batch(&root, entries, value_len),
         "sqlite-lookup" => sqlite_lookup(&root, entries, lookups),
@@ -44,6 +46,8 @@ fn main() {
         "naive-preamble" => naive_preamble(&root),
         "sqlite-handoff-preamble" => sqlite_handoff_preamble(&root),
         "full-handoff-preamble" => full_handoff_preamble(&root),
+        "sqlite-brief-preamble" => sqlite_brief_preamble(&root),
+        "full-brief-preamble" => full_brief_preamble(&root),
         "preview-handoff-list" => preview_handoff_list(&root),
         "sqlite-ownership-preamble" => sqlite_ownership_preamble(&root),
         "collect-ownership-preamble" => collect_ownership_preamble(&root),
@@ -61,7 +65,7 @@ fn main() {
         "naive-list" => naive_list(&root),
         _ => {
             eprintln!(
-                "usage: context_bench seed|seed-handoffs|seed-ownership|sqlite-write|sqlite-write-batch|sqlite-lookup|naive-lookup|sqlite-preamble|naive-preamble|sqlite-handoff-preamble|full-handoff-preamble|preview-handoff-list|sqlite-ownership-preamble|collect-ownership-preamble|indexed-edit-overlaps|collect-edit-overlaps|indexed-ownership-overlaps|collect-ownership-overlaps|stream-ownership-scan|collect-ownership-scan|stream-handoff-scan|collect-handoff-scan|preview-entry-list|collect-entry-list|sqlite-scan|naive-scan|sqlite-list|naive-list [dir]"
+                "usage: context_bench seed|seed-handoffs|seed-ownership|seed-brief|sqlite-write|sqlite-write-batch|sqlite-lookup|naive-lookup|sqlite-preamble|naive-preamble|sqlite-handoff-preamble|full-handoff-preamble|preview-handoff-list|sqlite-brief-preamble|full-brief-preamble|sqlite-ownership-preamble|collect-ownership-preamble|indexed-edit-overlaps|collect-edit-overlaps|indexed-ownership-overlaps|collect-ownership-overlaps|stream-ownership-scan|collect-ownership-scan|stream-handoff-scan|collect-handoff-scan|preview-entry-list|collect-entry-list|sqlite-scan|naive-scan|sqlite-list|naive-list [dir]"
             );
             std::process::exit(2);
         }
@@ -277,6 +281,39 @@ fn seed_ownership(root: &Path, workers: usize, glob_len: usize) -> Result<String
     ))
 }
 
+fn seed_brief(root: &Path, brief_len: usize) -> Result<String, String> {
+    let started = Instant::now();
+    fs::create_dir_all(root.join("sqlite")).map_err(|error| error.to_string())?;
+    let store = ContextStore::open(&root.join("sqlite")).map_err(|error| error.to_string())?;
+    drop(store);
+    let connection =
+        rusqlite::Connection::open(sqlite_db(root)).map_err(|error| error.to_string())?;
+    let huge_constraint = "x".repeat(brief_len);
+    let constraints_json = format!("[\"{huge_constraint}\"]");
+    let mut preamble_preview = format!(
+        "Goal: bench goal\nConstraints:\n- {huge_constraint}\nVerification commands:\n- cargo test\n"
+    );
+    preamble_preview.truncate(4096);
+    connection
+        .execute(
+            "INSERT INTO briefs(
+                scope, goal, constraints_json, verification_json, preamble_preview, updated_at
+             ) VALUES (?1, 'bench goal', ?2, '[\"cargo test\"]', ?3, 0)
+             ON CONFLICT(scope) DO UPDATE SET
+                goal = excluded.goal,
+                constraints_json = excluded.constraints_json,
+                verification_json = excluded.verification_json,
+                preamble_preview = excluded.preamble_preview,
+                updated_at = excluded.updated_at",
+            params![scope().storage_key(), constraints_json, preamble_preview],
+        )
+        .map_err(|error| error.to_string())?;
+    Ok(format!(
+        "seeded brief_len={brief_len} elapsed_ms={:.3}",
+        started.elapsed().as_secs_f64() * 1000.0
+    ))
+}
+
 fn lookup_keys(entries: usize, lookups: usize) -> impl Iterator<Item = String> {
     let stride = (entries / lookups.max(1)).max(1);
     (0..lookups).map(move |index| key((index * stride) % entries))
@@ -488,6 +525,58 @@ fn preview_handoff_list(root: &Path) -> Result<String, String> {
         "preview_handoff_list renders=100 bytes={bytes} total_ms={:.3} per_render_us={:.3}",
         elapsed.as_secs_f64() * 1000.0,
         elapsed.as_secs_f64() * 10_000.0
+    ))
+}
+
+fn sqlite_brief_preamble(root: &Path) -> Result<String, String> {
+    let store = ContextStore::open(&root.join("sqlite")).map_err(|error| error.to_string())?;
+    let started = Instant::now();
+    let mut bytes = 0usize;
+    for _ in 0..1000 {
+        bytes += store
+            .render_preamble(scope(), 4096)
+            .map_err(|error| error.to_string())?
+            .len();
+    }
+    let elapsed = started.elapsed();
+    Ok(format!(
+        "sqlite_brief_preamble renders=1000 bytes={bytes} total_ms={:.3} per_render_us={:.3}",
+        elapsed.as_secs_f64() * 1000.0,
+        elapsed.as_secs_f64() * 1_000.0
+    ))
+}
+
+fn full_brief_preamble(root: &Path) -> Result<String, String> {
+    let store = ContextStore::open(&root.join("sqlite")).map_err(|error| error.to_string())?;
+    let started = Instant::now();
+    let mut bytes = 0usize;
+    for _ in 0..3 {
+        let brief = store
+            .brief(scope())
+            .map_err(|error| error.to_string())?
+            .ok_or("missing bench brief")?;
+        let mut preamble = String::new();
+        preamble.push_str("Goal: ");
+        preamble.push_str(&brief.goal);
+        preamble.push('\n');
+        if !brief.constraints.is_empty() {
+            preamble.push_str("Constraints:\n");
+            for constraint in &brief.constraints {
+                let line = format!("- {constraint}\n");
+                if preamble.len() < 4096 {
+                    let remaining = 4096 - preamble.len();
+                    let end = remaining.min(line.len());
+                    preamble.push_str(&line[..end]);
+                }
+            }
+        }
+        bytes += preamble.len();
+    }
+    let elapsed = started.elapsed();
+    Ok(format!(
+        "full_brief_preamble renders=3 bytes={bytes} total_ms={:.3} per_render_us={:.3}",
+        elapsed.as_secs_f64() * 1000.0,
+        elapsed.as_secs_f64() * 1_000_000.0 / 3.0
     ))
 }
 

@@ -59,6 +59,7 @@ impl From<rusqlite::types::FromSqlError> for ContextError {
 }
 
 const PREAMBLE_HANDOFF_LIMIT: usize = 3;
+const BRIEF_PREAMBLE_PREVIEW_BYTES: usize = 4096;
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct HandoffPreview {
@@ -134,6 +135,7 @@ impl ContextStore {
                 goal TEXT NOT NULL,
                 constraints_json TEXT NOT NULL,
                 verification_json TEXT NOT NULL,
+                preamble_preview TEXT NOT NULL DEFAULT '',
                 updated_at INTEGER NOT NULL
             ) STRICT, WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS entries (
@@ -191,7 +193,9 @@ impl ContextStore {
         )?;
         migrate_context_schema(&mut connection)?;
         connection.execute_batch(
-            "CREATE INDEX IF NOT EXISTS entries_scope_preview
+            "CREATE INDEX IF NOT EXISTS briefs_scope_preamble
+                ON briefs(scope, preamble_preview);
+            CREATE INDEX IF NOT EXISTS entries_scope_preview
                 ON entries(scope, key, value_preview, author_worker, version, updated_at);
             CREATE INDEX IF NOT EXISTS handoffs_scope_preamble
                 ON handoffs(scope, updated_at DESC, worker, verification_status, summary_preview);
@@ -215,16 +219,25 @@ impl ContextStore {
         let now = now_ms();
         let constraints_json = serde_json::to_string(constraints)?;
         let verification_json = serde_json::to_string(verification_commands)?;
+        let preamble_preview = brief_preamble_preview(goal, constraints, verification_commands);
         let transaction = self.connection.transaction()?;
         transaction.execute(
-            "INSERT INTO briefs(scope, goal, constraints_json, verification_json, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)
+            "INSERT INTO briefs(scope, goal, constraints_json, verification_json, preamble_preview, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT(scope) DO UPDATE SET
                 goal = excluded.goal,
                 constraints_json = excluded.constraints_json,
                 verification_json = excluded.verification_json,
+                preamble_preview = excluded.preamble_preview,
                 updated_at = excluded.updated_at",
-            params![scope_key, goal, constraints_json, verification_json, now],
+            params![
+                scope_key,
+                goal,
+                constraints_json,
+                verification_json,
+                preamble_preview,
+                now
+            ],
         )?;
         insert_event(
             &transaction,
@@ -291,11 +304,18 @@ impl ContextStore {
                 ))
             },
         )?;
+        let constraints: Vec<String> = serde_json::from_str(&constraints_json)?;
+        let verification_commands: Vec<String> = serde_json::from_str(&verification_json)?;
+        let preamble_preview = brief_preamble_preview(&goal, &constraints, &verification_commands);
+        transaction.execute(
+            "UPDATE briefs SET preamble_preview = ?2 WHERE scope = ?1",
+            params![scope_key, preamble_preview],
+        )?;
         transaction.commit()?;
         Ok(RunBrief {
             goal,
-            constraints: serde_json::from_str(&constraints_json)?,
-            verification_commands: serde_json::from_str(&verification_json)?,
+            constraints,
+            verification_commands,
             updated_at: time(updated_at),
         })
     }
@@ -907,20 +927,13 @@ impl ContextStore {
         let mut output = String::with_capacity(max_bytes.min(4096));
         push_bounded(&mut output, "# Shared context\n", max_bytes);
         push_bounded(&mut output, &format!("Scope: {scope}\n"), max_bytes);
-        if let Some(brief) = self.brief(scope)? {
-            push_bounded(&mut output, &format!("Goal: {}\n", brief.goal), max_bytes);
-            if !brief.constraints.is_empty() {
-                push_bounded(&mut output, "Constraints:\n", max_bytes);
-                for constraint in &brief.constraints {
-                    push_bounded(&mut output, &format!("- {constraint}\n"), max_bytes);
-                }
-            }
-            if !brief.verification_commands.is_empty() {
-                push_bounded(&mut output, "Verification commands:\n", max_bytes);
-                for command in &brief.verification_commands {
-                    push_bounded(&mut output, &format!("- {command}\n"), max_bytes);
-                }
-            }
+        let brief_preview = self
+            .connection
+            .prepare_cached("SELECT preamble_preview FROM briefs INDEXED BY briefs_scope_preamble WHERE scope = ?1")?
+            .query_row(params![scope.storage_key()], |row| row.get::<_, String>(0))
+            .optional()?;
+        if let Some(brief_preview) = brief_preview {
+            push_bounded(&mut output, &brief_preview, max_bytes);
         }
         let mut ownership_statement = self.connection.prepare_cached(
             "SELECT worker, owned_globs_preview FROM ownership WHERE scope = ?1 ORDER BY worker",
@@ -980,6 +993,38 @@ impl ContextStore {
         }
         Ok(output)
     }
+}
+
+fn brief_preamble_preview(
+    goal: &str,
+    constraints: &[String],
+    verification_commands: &[String],
+) -> String {
+    let mut output = String::new();
+    push_bounded(&mut output, "Goal: ", BRIEF_PREAMBLE_PREVIEW_BYTES);
+    push_bounded(&mut output, goal, BRIEF_PREAMBLE_PREVIEW_BYTES);
+    push_bounded(&mut output, "\n", BRIEF_PREAMBLE_PREVIEW_BYTES);
+    if !constraints.is_empty() {
+        push_bounded(&mut output, "Constraints:\n", BRIEF_PREAMBLE_PREVIEW_BYTES);
+        for constraint in constraints {
+            push_bounded(&mut output, "- ", BRIEF_PREAMBLE_PREVIEW_BYTES);
+            push_bounded(&mut output, constraint, BRIEF_PREAMBLE_PREVIEW_BYTES);
+            push_bounded(&mut output, "\n", BRIEF_PREAMBLE_PREVIEW_BYTES);
+        }
+    }
+    if !verification_commands.is_empty() {
+        push_bounded(
+            &mut output,
+            "Verification commands:\n",
+            BRIEF_PREAMBLE_PREVIEW_BYTES,
+        );
+        for command in verification_commands {
+            push_bounded(&mut output, "- ", BRIEF_PREAMBLE_PREVIEW_BYTES);
+            push_bounded(&mut output, command, BRIEF_PREAMBLE_PREVIEW_BYTES);
+            push_bounded(&mut output, "\n", BRIEF_PREAMBLE_PREVIEW_BYTES);
+        }
+    }
+    output
 }
 
 fn table_has_column(connection: &Connection, table: &str, column: &str) -> Result<bool> {
@@ -1300,7 +1345,7 @@ fn table_exists(connection: &Connection, table: &str) -> Result<bool> {
 fn migrate_context_schema(connection: &mut Connection) -> Result<()> {
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version: i64 = transaction.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    if version >= 4 {
+    if version >= 5 {
         transaction.commit()?;
         return Ok(());
     }
@@ -1390,7 +1435,34 @@ fn migrate_context_schema(connection: &mut Connection) -> Result<()> {
             )?;
         }
     }
-    transaction.pragma_update(None, "user_version", 4)?;
+    if version < 5 && table_exists(&transaction, "briefs")? {
+        if !table_has_column(&transaction, "briefs", "preamble_preview")? {
+            transaction.execute_batch(
+                "ALTER TABLE briefs ADD COLUMN preamble_preview TEXT NOT NULL DEFAULT '';",
+            )?;
+        }
+        let scopes: Vec<String> = {
+            let mut statement = transaction.prepare("SELECT scope FROM briefs ORDER BY scope")?;
+            let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+            rows.collect::<std::result::Result<_, _>>()?
+        };
+        for scope in scopes {
+            let (goal, constraints_json, verification_json): (String, String, String) = transaction
+                .query_row(
+                    "SELECT goal, constraints_json, verification_json FROM briefs WHERE scope = ?1",
+                    params![scope],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )?;
+            let constraints: Vec<String> = serde_json::from_str(&constraints_json)?;
+            let verification_commands: Vec<String> = serde_json::from_str(&verification_json)?;
+            let preview = brief_preamble_preview(&goal, &constraints, &verification_commands);
+            transaction.execute(
+                "UPDATE briefs SET preamble_preview = ?2 WHERE scope = ?1",
+                params![scope, preview],
+            )?;
+        }
+    }
+    transaction.pragma_update(None, "user_version", 5)?;
     transaction.commit()?;
     Ok(())
 }
@@ -1607,6 +1679,43 @@ mod tests {
     }
 
     #[test]
+    fn brief_previews_are_bounded_and_backfilled() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("context.sqlite3");
+        {
+            let connection = rusqlite::Connection::open(&path).unwrap();
+            connection
+                .execute_batch(
+                    "CREATE TABLE briefs (
+                        scope TEXT PRIMARY KEY,
+                        goal TEXT NOT NULL,
+                        constraints_json TEXT NOT NULL,
+                        verification_json TEXT NOT NULL,
+                        updated_at INTEGER NOT NULL
+                    ) STRICT, WITHOUT ROWID;
+                    INSERT INTO briefs VALUES (
+                        'run:00000000-0000-0000-0000-00000000002a',
+                        'legacy goal',
+                        '[\"legacy constraint\"]',
+                        '[\"cargo test\"]',
+                        0
+                    );
+                    PRAGMA user_version = 4;",
+                )
+                .unwrap();
+        }
+        let store = ContextStore::open_database(&path).unwrap();
+        let preamble = store.render_preamble(scope(), 4096).unwrap();
+        assert!(preamble.contains("Goal: legacy goal"), "{preamble}");
+        assert!(preamble.contains("- legacy constraint"), "{preamble}");
+        assert!(preamble.contains("- cargo test"), "{preamble}");
+        assert_eq!(
+            store.brief(scope()).unwrap().unwrap().constraints,
+            vec!["legacy constraint".to_owned()]
+        );
+    }
+
+    #[test]
     fn entry_previews_are_bounded_and_backfilled() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("context.sqlite3");
@@ -1710,13 +1819,22 @@ mod tests {
         assert_eq!(merged.goal, "second goal");
         assert_eq!(merged.constraints, vec!["constraint"]);
         assert_eq!(merged.verification_commands, vec!["verify"]);
+        let preamble = store.render_preamble(scope(), 4096).unwrap();
+        assert!(preamble.contains("Goal: second goal"), "{preamble}");
+        assert!(preamble.contains("- constraint"), "{preamble}");
+        assert!(preamble.contains("- verify"), "{preamble}");
     }
 
     #[test]
     fn preamble_is_bounded_and_omits_values() {
         let (_dir, mut store) = store();
         store
-            .set_brief(scope(), "goal", &[], &["verify".to_owned()])
+            .set_brief(
+                scope(),
+                "goal",
+                &[format!("constraint-{}-tail", "x".repeat(8192))],
+                &["verify".to_owned()],
+            )
             .unwrap();
         store
             .set_entry(scope(), "secret-contract", "do-not-inject", None)
@@ -1724,6 +1842,9 @@ mod tests {
         let preamble = store.render_preamble(scope(), 240).unwrap();
         assert!(preamble.len() <= 240);
         assert!(preamble.contains("Goal: goal"));
+        assert!(preamble.contains("- constraint-"), "{preamble}");
+        assert!(!preamble.contains("-tail"), "{preamble}");
+        assert!(!preamble.contains("- verify"), "{preamble}");
         assert!(!preamble.contains("do-not-inject"));
     }
 
