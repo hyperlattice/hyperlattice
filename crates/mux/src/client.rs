@@ -618,9 +618,11 @@ async fn ensure_ssh_forward(endpoint: &str, cached_socket: Option<&Path>) -> Opt
     }
 
     let socket = ssh_forward_socket(endpoint)?;
-    let _ = std::fs::remove_file(&socket);
     if !request_ssh_forward(&target, ssh_port.as_deref(), &remote, &socket).await {
-        return None;
+        let _ = std::fs::remove_file(&socket);
+        if !request_ssh_forward(&target, ssh_port.as_deref(), &remote, &socket).await {
+            return None;
+        }
     }
     for _ in 0..20 {
         if ssh_forward_ready(&socket).await {
