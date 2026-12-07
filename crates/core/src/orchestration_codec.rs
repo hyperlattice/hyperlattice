@@ -8,7 +8,7 @@ use std::fmt;
 use std::sync::Arc;
 
 const MAGIC: &[u8; 4] = b"HLOE";
-const VERSION: u8 = 3;
+const VERSION: u8 = 4;
 const MAX_VARINT_BYTES: usize = 10;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -107,6 +107,7 @@ pub enum CompactEvent<'a> {
     WorkerCompleted {
         worker: WorkerId,
         exit_code: Option<i32>,
+        error: Option<&'a str>,
         at: DateTime<Utc>,
     },
     ContextUpdated {
@@ -132,8 +133,15 @@ impl CompactEvent<'_> {
             Self::WorkerCompleted {
                 worker,
                 exit_code,
+                error,
                 at,
-            } => OrchestrationEvent::worker_completed(run, worker, exit_code, at),
+            } => OrchestrationEvent::worker_completed_with_error(
+                run,
+                worker,
+                exit_code,
+                error.map(Arc::from),
+                at,
+            ),
             Self::ContextUpdated {
                 key,
                 author_worker,
@@ -163,6 +171,7 @@ pub trait CompactEventVisitor {
         &mut self,
         _worker: WorkerId,
         _exit_code: Option<i32>,
+        _error: Option<&str>,
         _at: CompactTimestamp,
     ) {
     }
@@ -319,6 +328,9 @@ pub fn encode_event_batch(
     for event in events {
         match &**event {
             OrchestrationEventKind::WorkerOutputDelta { text, .. } => interner.intern(text),
+            OrchestrationEventKind::WorkerCompleted {
+                error: Some(error), ..
+            } => interner.intern(error),
             OrchestrationEventKind::ContextUpdated { key, .. } => interner.intern(key),
             _ => {}
         }
@@ -410,7 +422,10 @@ pub fn encode_event_batch(
                 write_symbol(&mut out, &interner, text, symbol_width);
             }
             OrchestrationEventKind::WorkerCompleted {
-                worker, exit_code, ..
+                worker,
+                exit_code,
+                error,
+                ..
             } => {
                 out.push(4);
                 write_fixed_uint(
@@ -421,6 +436,10 @@ pub fn encode_event_batch(
                 write_bool(&mut out, exit_code.is_some());
                 if let Some(exit_code) = exit_code {
                     write_svarint(&mut out, i64::from(*exit_code));
+                }
+                write_bool(&mut out, error.is_some());
+                if let Some(error) = error {
+                    write_symbol(&mut out, &interner, error, symbol_width);
                 }
             }
             OrchestrationEventKind::ContextUpdated {
@@ -731,9 +750,15 @@ impl<'a> CompactEventIter<'a> {
                 } else {
                     None
                 };
+                let error = if self.reader.bool()? {
+                    Some(self.read_symbol()?)
+                } else {
+                    None
+                };
                 Ok(CompactEvent::WorkerCompleted {
                     worker,
                     exit_code,
+                    error,
                     at,
                 })
             }
@@ -845,7 +870,12 @@ impl<'a> CompactEventIter<'a> {
                 } else {
                     None
                 };
-                visitor.worker_completed(worker, exit_code, at);
+                let error = if self.reader.bool()? {
+                    Some(self.read_symbol()?)
+                } else {
+                    None
+                };
+                visitor.worker_completed(worker, exit_code, error, at);
             }
             5 => {
                 let key = self.read_symbol()?;
@@ -1000,7 +1030,13 @@ mod tests {
                 7,
                 time(),
             ),
-            OrchestrationEvent::worker_completed(run, worker, Some(0), time()),
+            OrchestrationEvent::worker_completed_with_error(
+                run,
+                worker,
+                None,
+                Some(Arc::from("provider authentication failed")),
+                time(),
+            ),
         ]
     }
 
@@ -1157,6 +1193,7 @@ mod tests {
                 &mut self,
                 _worker: WorkerId,
                 _exit_code: Option<i32>,
+                _error: Option<&str>,
                 _at: CompactTimestamp,
             ) {
                 self.events += 1;

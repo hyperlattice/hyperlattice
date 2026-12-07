@@ -141,6 +141,7 @@ impl CompactEventVisitor for ScanVisitor {
         &mut self,
         _worker: WorkerId,
         _exit_code: Option<i32>,
+        _error: Option<&str>,
         _at: CompactTimestamp,
     ) {
         self.checksum += black_box(1);
