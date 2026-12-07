@@ -1026,10 +1026,14 @@ impl PaneHandle {
     }
 
     fn info(&self, window: Option<WindowId>) -> PaneInfo {
+        self.info_with_session(self.session_id(), window)
+    }
+
+    fn info_with_session(&self, session: SessionId, window: Option<WindowId>) -> PaneInfo {
         let core = self.core.lock().unwrap();
         PaneInfo {
             id: self.id.clone(),
-            session: self.session_id(),
+            session,
             window,
             label: self.label.read().unwrap().clone(),
             status: core.status.clone(),
@@ -1049,10 +1053,18 @@ impl PaneHandle {
     }
 
     fn activity_info(&self, window: Option<WindowId>) -> PaneActivityInfo {
+        self.activity_info_with_session(self.session_id(), window)
+    }
+
+    fn activity_info_with_session(
+        &self,
+        session: SessionId,
+        window: Option<WindowId>,
+    ) -> PaneActivityInfo {
         let core = self.core.lock().unwrap();
         PaneActivityInfo {
             id: self.id.clone(),
-            session: self.session_id(),
+            session,
             window,
             status: core.status.clone(),
             activity: pane_activity(&core, self.idle_timeout),
@@ -2926,7 +2938,7 @@ fn list_windows(
 fn list_pane_handles(
     state: &Arc<ServerState>,
     session_target: Option<String>,
-) -> Result<Vec<(Arc<PaneHandle>, Option<WindowId>)>> {
+) -> Result<Vec<(Arc<PaneHandle>, SessionId, Option<WindowId>)>> {
     let needs_session = session_target.is_some() || state.inner.read().unwrap().sessions.len() == 1;
     let session_id = if needs_session {
         Some(resolve_session(state, session_target.as_deref())?)
@@ -2936,15 +2948,13 @@ fn list_pane_handles(
     let inner = state.inner.read().unwrap();
     let mut out = Vec::new();
     for pane in inner.panes.values() {
-        if session_id
-            .as_ref()
-            .is_some_and(|id| pane.session_id() != *id)
-        {
+        let pane_session = pane.session_id();
+        if session_id.as_ref().is_some_and(|id| pane_session != *id) {
             continue;
         }
         let window = inner
             .sessions
-            .get(&pane.session_id())
+            .get(&pane_session)
             .and_then(|session| {
                 session
                     .windows
@@ -2952,7 +2962,7 @@ fn list_pane_handles(
                     .find(|window| window.layout.contains(&pane.id))
             })
             .map(|window| window.id.clone());
-        out.push((Arc::clone(pane), window));
+        out.push((Arc::clone(pane), pane_session, window));
     }
     out.sort_by(|left, right| left.0.id.as_str().cmp(right.0.id.as_str()));
     Ok(out)
@@ -2961,7 +2971,7 @@ fn list_pane_handles(
 fn list_panes(state: &Arc<ServerState>, session_target: Option<String>) -> Result<Vec<PaneInfo>> {
     Ok(list_pane_handles(state, session_target)?
         .into_iter()
-        .map(|(pane, window)| pane.info(window))
+        .map(|(pane, session, window)| pane.info_with_session(session, window))
         .collect())
 }
 
@@ -2971,7 +2981,7 @@ fn list_pane_activities(
 ) -> Result<Vec<PaneActivityInfo>> {
     Ok(list_pane_handles(state, session_target)?
         .into_iter()
-        .map(|(pane, window)| pane.activity_info(window))
+        .map(|(pane, session, window)| pane.activity_info_with_session(session, window))
         .collect())
 }
 
