@@ -254,6 +254,23 @@ fn human_readable_get_replaces_terminal_controls() {
 }
 
 #[test]
+fn preamble_replaces_terminal_controls_from_handoffs() {
+    let dir = tempfile::tempdir().unwrap();
+    assert_ok(&context(
+        dir.path(),
+        "worker-a",
+        &["handoff", "--run", RUN, "--summary", "before\u{1b}[2Jafter"],
+    ));
+    let output = context(
+        dir.path(),
+        "reader",
+        &["preamble", "--run", RUN, "--max-bytes", "4096"],
+    );
+    assert_ok(&output);
+    assert!(!output.stdout.contains(&0x1b));
+}
+
+#[test]
 fn context_rejects_missing_run_and_invalid_keys() {
     let dir = tempfile::tempdir().unwrap();
     let output = context(dir.path(), "worker", &["get", "missing"]);

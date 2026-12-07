@@ -413,12 +413,10 @@ pub fn run(data_dir: PathBuf, command: ContextCommand) -> Result<()> {
             if max_bytes == 0 {
                 bail!("--max-bytes must be at least 1");
             }
-            print!(
-                "{}",
-                store
-                    .render_preamble(scope, max_bytes)
-                    .map_err(|error| eyre!("{error}"))?
-            );
+            let preamble = store
+                .render_preamble(scope, max_bytes)
+                .map_err(|error| eyre!("{error}"))?;
+            print!("{}", terminal_safe(&preamble));
         }
     }
     Ok(())
