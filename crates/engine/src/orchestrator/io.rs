@@ -4,7 +4,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::Path;
 
-pub(super) struct RunLock {
+pub struct RunLock {
     _file: File,
 }
 

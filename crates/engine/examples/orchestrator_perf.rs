@@ -133,15 +133,73 @@ fn main() {
     );
 
     let started = Instant::now();
-    for _ in 0..200 {
+    for _ in 0..10_000 {
         store
             .append_event(hl_engine::orchestrator::ControlPlaneEvent::ContextUpdated {
                 key: "benchmark".into(),
             })
             .unwrap();
     }
-    let event_append = started.elapsed() / 200;
+    let event_append = started.elapsed() / 10_000;
     println!("event_append_once\t{event_append:?}");
+
+    let latest_sequence = store.events_tail(1).unwrap()[0].sequence;
+    let journal_offset = store.root().join("events.jsonl").metadata().unwrap().len();
+    let started = Instant::now();
+    for _ in 0..100 {
+        let unread = store
+            .events_tail(100)
+            .unwrap()
+            .into_iter()
+            .filter(|event| event.sequence > latest_sequence)
+            .count();
+        assert_eq!(unread, 0);
+    }
+    let tail_empty_poll = started.elapsed() / 100;
+    let started = Instant::now();
+    for _ in 0..1000 {
+        let (events, offset, has_more) = store
+            .events_since_from_offset(latest_sequence, journal_offset, 100)
+            .unwrap();
+        assert!(events.is_empty());
+        assert_eq!(offset, journal_offset);
+        assert!(!has_more);
+    }
+    let indexed_empty_poll = started.elapsed() / 1000;
+    println!("event_empty_poll_tail_once\t{tail_empty_poll:?}");
+    println!("event_empty_poll_indexed_once\t{indexed_empty_poll:?}");
+    println!(
+        "speedup_event_empty_poll\t{:.1}x",
+        tail_empty_poll.as_secs_f64() / indexed_empty_poll.as_secs_f64().max(0.000001)
+    );
+
+    let started = Instant::now();
+    for _ in 0..20 {
+        let mut batch = 100_usize;
+        loop {
+            let batch_events = store.events_tail(batch).unwrap();
+            let covers_since = batch_events.first().is_none_or(|event| event.sequence <= 2);
+            if covers_since || batch_events.len() < batch {
+                break;
+            }
+            batch *= 2;
+        }
+    }
+    let tail_catchup_poll = started.elapsed() / 20;
+    let started = Instant::now();
+    for _ in 0..1000 {
+        let (events, _, has_more) = store.events_since_from_offset(1, 0, 100).unwrap();
+        assert_eq!(events.len(), 100);
+        assert!(has_more);
+    }
+    let indexed_catchup_poll = started.elapsed() / 1000;
+    println!("event_catchup_tail_once\t{tail_catchup_poll:?}");
+    println!("event_catchup_indexed_once\t{indexed_catchup_poll:?}");
+    println!(
+        "speedup_event_catchup_poll\t{:.1}x",
+        tail_catchup_poll.as_secs_f64() / indexed_catchup_poll.as_secs_f64().max(0.000001)
+    );
+    println!("event_catchup_materialized_events\t10000 -> 100 (100x less)");
 
     let output = temporary.path().join("output.ndjson");
     let mut file = std::fs::File::create(&output).unwrap();

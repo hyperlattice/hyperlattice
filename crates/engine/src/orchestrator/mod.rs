@@ -19,7 +19,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
+pub use io::RunLock;
 pub use launch::spawn_detached;
+pub use process::cancellation_request_active;
 pub use process::{pid_alive, read_tail, scan_headless_output, scan_stderr, terminate_pid};
 
 pub type Result<T> = std::result::Result<T, OrchestratorError>;
@@ -116,7 +118,7 @@ pub struct ProcessLaunch {
     pub stderr: PathBuf,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct OutputCursor {
     pub stdout_offset: u64,
     pub stderr_offset: u64,
@@ -130,6 +132,12 @@ pub struct OutputCursor {
     pub waiting_for_approval: bool,
     pub waiting_for_input: bool,
     pub cancelled: bool,
+    #[serde(default)]
+    pub cancel_requested: bool,
+    #[serde(default)]
+    pub cancel_owner_pid: Option<u32>,
+    #[serde(default)]
+    pub cancel_requested_at: Option<DateTime<Utc>>,
     pub event_count: u64,
     pub text_bytes: u64,
     #[serde(default)]
@@ -313,6 +321,8 @@ mod tests {
     use super::process::{HeadlessLine, apply_headless_line};
     use super::*;
     use hl_core::AgentEvent;
+    use std::fs::OpenOptions;
+    use std::io::Write as _;
     use std::time::Duration;
 
     #[test]
@@ -701,5 +711,191 @@ mod tests {
                 & 0o777,
             0o600
         );
+    }
+
+    #[test]
+    fn terminal_updates_are_deferred_while_cancellation_is_pending() {
+        let temporary = tempfile::tempdir().unwrap();
+        let mut store = OrchestratorStore::init(
+            temporary.path(),
+            Some("test".into()),
+            None,
+            PathBuf::from("/tmp"),
+        )
+        .unwrap();
+        store
+            .add_worker(
+                WorkerLabel::new("worker"),
+                structured_driver(WorkerProvider::Hyperlattice, None, None, None),
+                Vec::new(),
+                PathBuf::from("/tmp"),
+                false,
+                None,
+            )
+            .unwrap();
+        store
+            .update_worker("worker", |worker| worker.status = WorkerStatus::Running)
+            .unwrap();
+        store.request_worker_cancellation("worker").unwrap();
+        store
+            .update_worker("worker", |worker| {
+                worker.status = WorkerStatus::Done;
+                worker.error = None;
+            })
+            .unwrap();
+        assert_eq!(
+            store.worker("worker").unwrap().status,
+            WorkerStatus::Running
+        );
+        store.clear_worker_cancellation("worker").unwrap();
+        store
+            .update_worker("worker", |worker| worker.status = WorkerStatus::Done)
+            .unwrap();
+        assert_eq!(store.worker("worker").unwrap().status, WorkerStatus::Done);
+    }
+
+    #[test]
+    fn unregistered_pty_cancellation_is_finalized_under_the_store_lock() {
+        let temporary = tempfile::tempdir().unwrap();
+        let mut store = OrchestratorStore::init(
+            temporary.path(),
+            Some("test".into()),
+            None,
+            PathBuf::from("/tmp"),
+        )
+        .unwrap();
+        store
+            .add_worker(
+                WorkerLabel::new("worker"),
+                WorkerDriver::PtyMux {
+                    server: None,
+                    session: None,
+                    pane: None,
+                    command: vec!["sh".into()],
+                },
+                Vec::new(),
+                PathBuf::from("/tmp"),
+                false,
+                None,
+            )
+            .unwrap();
+        let worker = store.request_worker_cancellation("worker").unwrap();
+        assert_eq!(worker.status, WorkerStatus::Cancelled);
+        assert!(worker.output.cancelled);
+        assert!(!worker.output.cancel_requested);
+    }
+
+    #[test]
+    fn abandoned_cancellation_request_does_not_block_completion() {
+        let temporary = tempfile::tempdir().unwrap();
+        let mut store = OrchestratorStore::init(
+            temporary.path(),
+            Some("test".into()),
+            None,
+            PathBuf::from("/tmp"),
+        )
+        .unwrap();
+        store
+            .add_worker(
+                WorkerLabel::new("worker"),
+                structured_driver(WorkerProvider::Hyperlattice, None, None, None),
+                Vec::new(),
+                PathBuf::from("/tmp"),
+                false,
+                None,
+            )
+            .unwrap();
+        store
+            .update_worker("worker", |worker| worker.status = WorkerStatus::Running)
+            .unwrap();
+        store.request_worker_cancellation("worker").unwrap();
+        let mut worker = store.worker("worker").unwrap();
+        worker.output.cancel_owner_pid = Some((i32::MAX - 1) as u32);
+        store.save_worker(&worker).unwrap();
+        store
+            .update_worker("worker", |worker| worker.status = WorkerStatus::Done)
+            .unwrap();
+        let worker = store.worker("worker").unwrap();
+        assert_eq!(worker.status, WorkerStatus::Done);
+        assert!(!worker.output.cancel_requested);
+    }
+
+    #[test]
+    fn events_since_from_offset_pages_without_rereading() {
+        let temporary = tempfile::tempdir().unwrap();
+        let mut store = OrchestratorStore::init(
+            temporary.path(),
+            Some("test".into()),
+            None,
+            PathBuf::from("/tmp"),
+        )
+        .unwrap();
+        for index in 0..5 {
+            store
+                .append_event(ControlPlaneEvent::ContextUpdated {
+                    key: format!("key-{index}"),
+                })
+                .unwrap();
+        }
+        let (first, offset, has_more) = store.events_since_from_offset(0, 0, 2).unwrap();
+        assert_eq!(
+            first.iter().map(|event| event.sequence).collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+        assert!(has_more);
+        let (second, offset, has_more) = store.events_since_from_offset(2, offset, 2).unwrap();
+        assert_eq!(
+            second
+                .iter()
+                .map(|event| event.sequence)
+                .collect::<Vec<_>>(),
+            vec![3, 4]
+        );
+        assert!(has_more);
+        let (third, offset, has_more) = store.events_since_from_offset(4, offset, 2).unwrap();
+        assert_eq!(
+            third.iter().map(|event| event.sequence).collect::<Vec<_>>(),
+            vec![5]
+        );
+        assert!(!has_more);
+        let (empty, empty_offset, empty_more) =
+            store.events_since_from_offset(5, offset, 2).unwrap();
+        assert!(empty.is_empty());
+        assert_eq!(empty_offset, offset);
+        assert!(!empty_more);
+
+        let envelope = EventEnvelope {
+            sequence: 6,
+            run: store.run().id,
+            at: Utc::now(),
+            event: ControlPlaneEvent::ContextUpdated {
+                key: "key-5".into(),
+            },
+        };
+        let mut encoded = serde_json::to_vec(&envelope).unwrap();
+        encoded.push(b'\n');
+        let split = encoded.len() / 2;
+        let path = store.root().join("events.jsonl");
+        OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(&encoded[..split])
+            .unwrap();
+        let (empty, empty_offset, empty_more) =
+            store.events_since_from_offset(5, offset, 2).unwrap();
+        assert!(empty.is_empty());
+        assert_eq!(empty_offset, offset);
+        assert!(!empty_more);
+        OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(&encoded[split..])
+            .unwrap();
+        let (events, _, has_more) = store.events_since_from_offset(5, offset, 2).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].sequence, 6);
+        assert!(!has_more);
     }
 }

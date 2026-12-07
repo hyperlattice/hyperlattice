@@ -303,12 +303,45 @@ fn byte_line_count(bytes: &[u8]) -> usize {
     bytes.iter().filter(|byte| **byte == b'\n').count()
 }
 
+const CANCEL_LEASE_SECONDS: i64 = 30;
+
+pub fn cancellation_request_active(worker: &WorkerRecord) -> bool {
+    if !worker.output.cancel_requested {
+        return false;
+    }
+    let Some(owner) = worker.output.cancel_owner_pid else {
+        return false;
+    };
+    let Some(requested_at) = worker.output.cancel_requested_at else {
+        return false;
+    };
+    pid_alive(owner)
+        && Utc::now().signed_duration_since(requested_at).num_seconds() <= CANCEL_LEASE_SECONDS
+}
+
+fn clear_cancellation_request(worker: &mut WorkerRecord) {
+    worker.output.cancel_requested = false;
+    worker.output.cancel_owner_pid = None;
+    worker.output.cancel_requested_at = None;
+}
+
 impl OrchestratorStore {
     fn refresh_worker_record(&mut self, mut worker: WorkerRecord) -> Result<WorkerRecord> {
+        worker = self.read_worker_cached(worker.id)?;
+        if worker.status.terminal() {
+            return Ok(worker);
+        }
         let _lock = self.lock()?;
         worker = self.read_worker_cached(worker.id)?;
+        if worker.status.terminal() {
+            return Ok(worker);
+        }
         self.reconcile_launch_reservation(&worker)?;
         let before_bytes = worker.output.stdout_offset;
+        let before_output = worker.output.clone();
+        let before_error = worker.error.clone();
+        let before_cwd = worker.cwd.clone();
+        let before_branch = worker.branch.clone();
         scan_process_output(&mut worker)?;
         if worker.process.as_ref().is_some_and(|process| {
             !pid_alive(process.pid)
@@ -325,8 +358,15 @@ impl OrchestratorStore {
             .result_error
             .clone()
             .or_else(|| worker.output.last_error.clone());
-        worker.updated_at = Utc::now();
-        self.save_worker(&worker)?;
+        let changed = worker.output != before_output
+            || worker.status != old_status
+            || worker.error != before_error
+            || worker.cwd != before_cwd
+            || worker.branch != before_branch;
+        if changed {
+            worker.updated_at = Utc::now();
+            self.save_worker(&worker)?;
+        }
         drop(_lock);
         if output_bytes > 0 {
             self.append_event(ControlPlaneEvent::WorkerOutputDelta {
@@ -401,10 +441,27 @@ impl OrchestratorStore {
         let _lock = self.lock()?;
         let mut worker = self.worker(label)?;
         let old_status = worker.status;
+        let old_error = worker.error.clone();
         if (old_status.terminal() && !allow_terminal) || !guard(&worker) {
             return Ok((worker, false));
         }
+        let cancellation_active = cancellation_request_active(&worker);
         update(&mut worker);
+        if worker.output.cancel_requested {
+            if worker.status.terminal() {
+                if cancellation_active
+                    && worker.status != WorkerStatus::Cancelled
+                    && !old_status.terminal()
+                {
+                    worker.status = old_status;
+                    worker.error = old_error;
+                } else {
+                    clear_cancellation_request(&mut worker);
+                }
+            } else if !cancellation_active {
+                clear_cancellation_request(&mut worker);
+            }
+        }
         worker.updated_at = Utc::now();
         self.save_worker(&worker)?;
         drop(_lock);
@@ -425,8 +482,41 @@ impl OrchestratorStore {
         Ok((worker, true))
     }
 
+    pub fn request_worker_cancellation(&mut self, label: &str) -> Result<WorkerRecord> {
+        let _lock = self.lock()?;
+        let mut worker = self.worker(label)?;
+        if worker.status.terminal() || worker.output.cancel_requested {
+            return Ok(worker);
+        }
+        if matches!(&worker.driver, WorkerDriver::PtyMux { pane: None, .. }) {
+            return self.cancel_worker_with_held_lock(label);
+        }
+        worker.output.cancel_requested = true;
+        worker.output.cancel_owner_pid = Some(std::process::id());
+        worker.output.cancel_requested_at = Some(Utc::now());
+        worker.updated_at = Utc::now();
+        self.save_worker(&worker)?;
+        Ok(worker)
+    }
+
+    pub fn clear_worker_cancellation(&mut self, label: &str) -> Result<WorkerRecord> {
+        let _lock = self.lock()?;
+        let mut worker = self.worker(label)?;
+        if !worker.output.cancel_requested {
+            return Ok(worker);
+        }
+        clear_cancellation_request(&mut worker);
+        worker.updated_at = Utc::now();
+        self.save_worker(&worker)?;
+        Ok(worker)
+    }
+
     pub fn cancel_worker(&mut self, label: &str) -> Result<WorkerRecord> {
         let _lock = self.lock()?;
+        self.cancel_worker_with_held_lock(label)
+    }
+
+    pub fn cancel_worker_with_held_lock(&mut self, label: &str) -> Result<WorkerRecord> {
         let mut worker = self.worker(label)?;
         let old_status = worker.status;
         if old_status.terminal() {
@@ -439,16 +529,16 @@ impl OrchestratorStore {
         }
         worker.status = WorkerStatus::Cancelled;
         worker.output.cancelled = true;
+        clear_cancellation_request(&mut worker);
         worker.updated_at = Utc::now();
         self.save_worker(&worker)?;
-        drop(_lock);
         if old_status != WorkerStatus::Cancelled {
-            self.append_event(ControlPlaneEvent::WorkerStatusChanged {
+            self.append_event_with_held_lock(ControlPlaneEvent::WorkerStatusChanged {
                 worker: worker.id,
                 from: old_status,
                 to: WorkerStatus::Cancelled,
             })?;
-            self.append_event(ControlPlaneEvent::WorkerCompleted {
+            self.append_event_with_held_lock(ControlPlaneEvent::WorkerCompleted {
                 worker: worker.id,
                 success: false,
                 error: Some("cancelled".into()),
