@@ -1961,6 +1961,42 @@ fn resolve_window_in(session: &Session, target: Option<&str>) -> Result<usize> {
     }
 }
 
+fn resolve_window_filter(
+    state: &Arc<ServerState>,
+    session_filter: Option<&SessionId>,
+    target: &str,
+) -> Result<WindowId> {
+    let inner = state.inner.read().unwrap();
+    if let Some(session_id) = session_filter {
+        let session = inner
+            .sessions
+            .get(session_id)
+            .ok_or_else(|| eyre!("session not found"))?;
+        let index = resolve_window_in(session, Some(target))?;
+        return Ok(session.windows[index].id.clone());
+    }
+    if inner.sessions.len() == 1 {
+        let session = inner.sessions.values().next().unwrap();
+        let index = resolve_window_in(session, Some(target))?;
+        return Ok(session.windows[index].id.clone());
+    }
+    let matches: Vec<_> = inner
+        .sessions
+        .values()
+        .flat_map(|session| &session.windows)
+        .filter(|window| {
+            window.id.as_str() == target
+                || window.label.as_deref() == Some(target)
+                || matches_id(window.id.as_str(), target)
+        })
+        .collect();
+    match matches.len() {
+        0 => Err(eyre!("window not found: {target}")),
+        1 => Ok(matches[0].id.clone()),
+        _ => Err(eyre!("window target is ambiguous: {target}")),
+    }
+}
+
 fn resolve_pane(
     state: &Arc<ServerState>,
     target: Option<&str>,
@@ -3771,8 +3807,22 @@ fn subscribe_events(
     let session_filter = session
         .map(|target| resolve_session(&state, Some(&target)))
         .transpose()?;
-    let pane_filter = pane;
-    let window_filter = window;
+    let pane_filter = pane
+        .map(|target| {
+            resolve_pane(
+                &state,
+                Some(&target),
+                session_filter.as_ref().map(|session| session.as_str()),
+            )
+            .map(|pane| pane.id.as_str().to_owned())
+        })
+        .transpose()?;
+    let window_filter = window
+        .map(|target| {
+            resolve_window_filter(&state, session_filter.as_ref(), &target)
+                .map(|window| window.as_str().to_owned())
+        })
+        .transpose()?;
     let output_guard = event_kind_matches(&kinds, "pane_output").then(|| {
         state
             .output_event_subscribers
