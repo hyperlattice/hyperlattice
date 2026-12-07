@@ -296,14 +296,19 @@ impl ContextStore {
                     version = entries.version + 1,
                     updated_at = excluded.updated_at",
             )?;
-            let mut event = transaction.prepare(
-                "INSERT INTO context_events(scope, kind, key, worker, updated_at)
-                 VALUES (?1, 'entry', ?2, ?3, ?4)",
-            )?;
+            let (mut insert, mut latest) = prepare_event_inserter(&transaction)?;
             for (key, value) in entries {
                 validate_key(&key)?;
-                upsert.execute(params![scope_key, key, value, author, now])?;
-                event.execute(params![scope_key, key, author, now])?;
+                upsert.execute(params![scope_key, key, value, author.as_deref(), now])?;
+                insert_prepared_event(
+                    &mut insert,
+                    &mut latest,
+                    &scope_key,
+                    ContextUpdateKind::Entry,
+                    Some(&key),
+                    author.as_deref(),
+                    now,
+                )?;
                 count += 1;
             }
         }

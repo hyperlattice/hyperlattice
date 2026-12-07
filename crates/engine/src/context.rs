@@ -182,8 +182,31 @@ pub(super) fn validate_key(key: &str) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn insert_event(
-    transaction: &Transaction<'_>,
+pub(super) fn prepare_event_inserter<'tx>(
+    transaction: &'tx Transaction<'_>,
+) -> Result<(
+    rusqlite::CachedStatement<'tx>,
+    rusqlite::CachedStatement<'tx>,
+)> {
+    Ok((
+        transaction.prepare_cached(
+            "INSERT INTO context_events(scope, kind, key, worker, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             RETURNING id",
+        )?,
+        transaction.prepare_cached(
+            "INSERT INTO context_latest_events(scope, kind, subject_key, subject_worker, id)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(scope, kind, subject_key, subject_worker) DO UPDATE SET
+                id = excluded.id
+             WHERE excluded.id > context_latest_events.id",
+        )?,
+    ))
+}
+
+pub(super) fn insert_prepared_event(
+    insert: &mut rusqlite::CachedStatement<'_>,
+    latest: &mut rusqlite::CachedStatement<'_>,
     scope: &str,
     kind: ContextUpdateKind,
     key: Option<&str>,
@@ -196,25 +219,31 @@ pub(super) fn insert_event(
         ContextUpdateKind::Handoff | ContextUpdateKind::Ownership => ("", worker.unwrap_or("")),
         ContextUpdateKind::RunCreated | ContextUpdateKind::Brief => ("", ""),
     };
-    let id = transaction
-        .prepare_cached(
-            "INSERT INTO context_events(scope, kind, key, worker, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)
-             RETURNING id",
-        )?
-        .query_row(params![scope, kind_name, key, worker, updated_at], |row| {
-            row.get::<_, i64>(0)
-        })?;
-    transaction
-        .prepare_cached(
-            "INSERT INTO context_latest_events(scope, kind, subject_key, subject_worker, id)
-             VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(scope, kind, subject_key, subject_worker) DO UPDATE SET
-                id = excluded.id
-             WHERE excluded.id > context_latest_events.id",
-        )?
-        .execute(params![scope, kind_name, subject_key, subject_worker, id])?;
+    let id = insert.query_row(params![scope, kind_name, key, worker, updated_at], |row| {
+        row.get::<_, i64>(0)
+    })?;
+    latest.execute(params![scope, kind_name, subject_key, subject_worker, id])?;
     Ok(())
+}
+
+pub(super) fn insert_event(
+    transaction: &Transaction<'_>,
+    scope: &str,
+    kind: ContextUpdateKind,
+    key: Option<&str>,
+    worker: Option<&str>,
+    updated_at: i64,
+) -> Result<()> {
+    let (mut insert, mut latest) = prepare_event_inserter(transaction)?;
+    insert_prepared_event(
+        &mut insert,
+        &mut latest,
+        scope,
+        kind,
+        key,
+        worker,
+        updated_at,
+    )
 }
 
 pub(super) fn entry_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ContextEntry> {
@@ -669,6 +698,35 @@ mod tests {
             })
             .unwrap();
         assert_eq!(versions, vec![("a".to_owned(), 1), ("b".to_owned(), 1)]);
+    }
+
+    #[test]
+    fn batched_entries_update_the_latest_event_projection() {
+        let (_dir, mut store) = store();
+        store
+            .set_entries(
+                scope(),
+                vec![("alpha".to_owned(), "first".to_owned())],
+                None,
+            )
+            .unwrap();
+        store
+            .set_entries(
+                scope(),
+                vec![
+                    ("alpha".to_owned(), "second".to_owned()),
+                    ("beta".to_owned(), "value".to_owned()),
+                ],
+                None,
+            )
+            .unwrap();
+
+        assert_eq!(store.updates_since(scope(), 0, 10).unwrap().len(), 3);
+        let updates = store.coalesced_updates_since(scope(), 0, 10).unwrap();
+        assert_eq!(updates.len(), 2);
+        assert_eq!(updates[0].subject.as_deref(), Some("alpha"));
+        assert_eq!(updates[0].sequence, 2);
+        assert_eq!(updates[1].subject.as_deref(), Some("beta"));
     }
 
     #[test]
