@@ -557,12 +557,16 @@ pub(super) fn fold_ownership_overlaps_in<T>(
                         matched_requested.extend(positions.iter().copied());
                     }
                 }
+                if let Some(positions) = exact_prefixes.get(owned_prefix.as_str()) {
+                    matched_requested.extend(positions.iter().copied());
+                }
+                let descendant_prefix = format!("{owned_prefix}/");
                 let first = sorted_requested.partition_point(|position| {
-                    requested[*position].1.as_str() < owned_prefix.as_str()
+                    requested[*position].1.as_str() < descendant_prefix.as_str()
                 });
                 for position in sorted_requested[first..].iter().copied() {
                     let requested_prefix = requested[position].1.as_str();
-                    if !literal_prefix_covers(&owned_prefix, requested_prefix) {
+                    if !requested_prefix.starts_with(&descendant_prefix) {
                         break;
                     }
                     matched_requested.push(position);
@@ -1353,14 +1357,6 @@ pub(super) fn literal_prefixes_overlap(first: &str, second: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
         || second
             .strip_prefix(first)
-            .is_some_and(|rest| rest.starts_with('/'))
-}
-
-pub(super) fn literal_prefix_covers(prefix: &str, candidate: &str) -> bool {
-    prefix.is_empty()
-        || prefix == candidate
-        || candidate
-            .strip_prefix(prefix)
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
@@ -2398,6 +2394,7 @@ mod tests {
             "src/**",
             "src/alpha/**",
             "src/alpha/beta/**",
+            "src/foo/**",
             "docs/**",
             "**",
         ];
@@ -2408,6 +2405,8 @@ mod tests {
             "src/**".to_owned(),
             "src/alpha/x/**".to_owned(),
             "src/alphanumeric/**".to_owned(),
+            "src/foo-bar/**".to_owned(),
+            "src/foo/main.rs".to_owned(),
             "docs/guide/**".to_owned(),
             "other/**".to_owned(),
             "**".to_owned(),
