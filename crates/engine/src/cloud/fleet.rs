@@ -35,9 +35,9 @@ impl StreamMessageKind {
 }
 
 /// Live streams do not paginate overlapping transcript pages. Their seen ring
-/// only suppresses recently evicted chunk IDs, so it can be much smaller than
-/// the REST transcript overlap ring.
-const STREAM_SEEN_IDS: usize = 32;
+/// only suppresses recently evicted chunk IDs. One ring slot per retained row
+/// avoids aging those IDs out during a full-tail eviction batch.
+const STREAM_SEEN_IDS: usize = 128;
 
 /// Live streaming output projection.
 ///
@@ -152,7 +152,7 @@ fn record_streamed_usage(event: &AcpSessionEvent, usage: &mut HashMap<Arc<str>, 
 }
 
 fn new_stream_cache() -> CloudWorkerCache {
-    CloudWorkerCache::new(MessageTail::default().with_seen_limit(STREAM_SEEN_IDS))
+    CloudWorkerCache::new(MessageTail::default().with_eviction_ring(STREAM_SEEN_IDS))
 }
 
 fn append_streamed_message(
@@ -876,6 +876,49 @@ mod tests {
                 .latest()
                 .map(|message| message.text.as_str()),
             Some("new output")
+        );
+    }
+
+    #[test]
+    fn evicted_stream_chunks_remain_ignored_after_other_messages_arrive() {
+        let mut caches = CloudWorkerCacheSet::default();
+        let mut scratch = String::new();
+        let session_id: Arc<str> = "devin-one".into();
+        append_streamed_message(
+            &mut caches,
+            &mut scratch,
+            &session_id,
+            StreamMessageKind::AgentMessage,
+            "target",
+            "start",
+            MessageSource::Devin,
+        );
+        for index in 0..140 {
+            append_streamed_message(
+                &mut caches,
+                &mut scratch,
+                &session_id,
+                StreamMessageKind::AgentMessage,
+                &format!("message-{index}"),
+                "body",
+                MessageSource::Devin,
+            );
+        }
+        append_streamed_message(
+            &mut caches,
+            &mut scratch,
+            &session_id,
+            StreamMessageKind::AgentMessage,
+            "target",
+            "suffix",
+            MessageSource::Devin,
+        );
+        let cache = caches.get("devin-one").unwrap();
+        assert!(
+            !cache
+                .tail()
+                .messages()
+                .any(|message| message.text == "suffix")
         );
     }
 
