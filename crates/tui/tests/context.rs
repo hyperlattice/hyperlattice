@@ -209,3 +209,18 @@ fn handoff_text_output_replaces_terminal_controls() {
     assert!(!stdout.contains('\u{1b}'), "{stdout:?}");
     assert!(stdout.contains('�'), "{stdout:?}");
 }
+
+#[test]
+fn watch_all_keeps_watching_until_timeout() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = init_run(dir.path());
+    let started = std::time::Instant::now();
+    let output = context(
+        dir.path(),
+        &["watch", "--run", &run, "--all", "--timeout", "1", "--json"],
+    );
+    assert_eq!(output.status.code(), Some(0));
+    assert!(started.elapsed() >= std::time::Duration::from_secs(1));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("run_created"), "{stdout}");
+}

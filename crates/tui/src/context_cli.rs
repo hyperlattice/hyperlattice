@@ -305,7 +305,6 @@ pub fn run(data: PathBuf, command: ContextCommand) -> Result<()> {
         } => {
             let run = resolve_run(run.run.as_deref())?;
             ensure_context_run(&store, run)?;
-            let replay_target = all.then(|| store.latest_sequence(run)).transpose()?;
             let mut after = if all { 0 } else { store.latest_sequence(run)? };
             let started = Instant::now();
             let interval = Duration::from_millis(interval_ms.max(10));
@@ -316,16 +315,13 @@ pub fn run(data: PathBuf, command: ContextCommand) -> Result<()> {
                     after = after.max(update.sequence);
                     print_update(&update, json)?;
                 }
-                if replay_target.is_some_and(|target| after >= target) {
-                    break;
-                }
-                if full_batch {
-                    continue;
-                }
                 let remaining = timeout
                     .map(|seconds| Duration::from_secs(seconds).saturating_sub(started.elapsed()));
                 if remaining.is_some_and(|duration| duration.is_zero()) {
                     break;
+                }
+                if full_batch {
+                    continue;
                 }
                 let sleep_for = remaining.map_or(interval, |remaining| interval.min(remaining));
                 std::thread::sleep(sleep_for);
