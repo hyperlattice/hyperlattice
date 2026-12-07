@@ -353,7 +353,7 @@ impl ContextStore {
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let overlaps = ownership_edit_overlaps_in(
+        let overlaps = collect_ownership_edit_overlaps_in(
             &transaction,
             scope,
             &handoff.changed_files,
