@@ -104,16 +104,29 @@ pub(super) fn list(store: &mut ContextStore, scope: ContextScopeArgs, json: bool
             if json {
                 let written = if full {
                     store
-                        .fold_entries(scope, Ok(()), |result: std::io::Result<()>, entry| {
-                            result.and_then(|()| {
-                                let stdout = std::io::stdout();
-                                let mut out = stdout.lock();
-                                serde_json::to_writer(&mut out, &entry)
+                        .fold_borrowed_entries(
+                            scope,
+                            Ok(()),
+                            |result: std::io::Result<()>, key, metadata, value| {
+                                result.and_then(|()| {
+                                    let stdout = std::io::stdout();
+                                    let mut out = stdout.lock();
+                                    serde_json::to_writer(
+                                        &mut out,
+                                        &BorrowedContextEntry {
+                                            key,
+                                            value,
+                                            author_worker: metadata.author_worker.as_ref(),
+                                            version: metadata.version,
+                                            updated_at: &metadata.updated_at,
+                                        },
+                                    )
                                     .map_err(std::io::Error::other)?;
-                                out.write_all(b"\n")?;
-                                out.flush()
-                            })
-                        })
+                                    out.write_all(b"\n")?;
+                                    out.flush()
+                                })
+                            },
+                        )
                         .map_err(|error| eyre!("{error}"))?
                 } else {
                     store

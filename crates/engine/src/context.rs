@@ -1881,6 +1881,26 @@ mod tests {
     }
 
     #[test]
+    fn borrowed_entry_scans_preserve_keys_metadata_and_values() {
+        let (_dir, mut store) = store();
+        store.set_entry(scope(), "a", "alpha", None).unwrap();
+        store.set_entry(scope(), "b", "beta", None).unwrap();
+        let rows = store
+            .fold_borrowed_entries(scope(), Vec::new(), |mut rows, key, metadata, value| {
+                rows.push((key.to_owned(), metadata.version, value.to_owned()));
+                rows
+            })
+            .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                ("a".to_owned(), 1, "alpha".to_owned()),
+                ("b".to_owned(), 1, "beta".to_owned())
+            ]
+        );
+    }
+
+    #[test]
     fn entry_previews_are_bounded_and_backfilled() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("context.sqlite3");

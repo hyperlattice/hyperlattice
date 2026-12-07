@@ -143,6 +143,40 @@ impl ContextStore {
     }
 
 
+    pub fn fold_borrowed_entries<T>(
+        &self,
+        scope: ContextScope,
+        init: T,
+        mut fold: impl FnMut(T, &str, &ContextEntryMetadata, &str) -> T,
+    ) -> Result<T> {
+        let mut statement = self.connection.prepare_cached(
+            "SELECT key, value, author_worker, version, updated_at
+             FROM entries WHERE scope = ?1 ORDER BY key",
+        )?;
+        let mut rows = statement.query(params![scope.storage_key()])?;
+        let mut acc = init;
+        while let Some(row) = rows.next()? {
+            let author_worker = row
+                .get::<_, Option<String>>(2)?
+                .map(|worker| {
+                    worker.parse().map_err(|error: uuid::Error| {
+                        rusqlite::types::FromSqlError::Other(error.into())
+                    })
+                })
+                .transpose()?;
+            let metadata = ContextEntryMetadata {
+                author_worker,
+                version: row.get::<_, i64>(3)? as u64,
+                updated_at: time(row.get::<_, i64>(4)?),
+            };
+            let key = row.get_ref(0)?.as_str()?;
+            let value = row.get_ref(1)?.as_str()?;
+            acc = fold(acc, key, &metadata, value);
+        }
+        Ok(acc)
+    }
+
+
     pub fn fold_entries<T>(
         &self,
         scope: ContextScope,
