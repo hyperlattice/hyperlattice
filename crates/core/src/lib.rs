@@ -4,6 +4,7 @@ pub mod capabilities;
 pub mod ids;
 pub mod orchestration;
 pub mod orchestration_codec;
+pub mod orchestration_context_codec;
 pub mod protocol;
 pub mod session;
 pub mod usage;
@@ -32,6 +33,12 @@ pub use orchestration_codec::{
     EventCodecError, MAX_COMPRESSED_EVENT_BATCH_EXPANSION, decode_event_batch,
     decode_event_batch_lz4, decode_event_batch_lz4_with_limit, encode_event_batch,
     encode_event_batch_lz4, scan_event_batch, scan_event_batch_lz4,
+};
+pub use orchestration_context_codec::{
+    ContextCodecError, ContextEntryVisitor, MAX_COMPRESSED_SHARED_CONTEXT_EXPANSION,
+    decode_shared_context, decode_shared_context_lz4, decode_shared_context_lz4_with_limit,
+    encode_shared_context, encode_shared_context_lz4, scan_shared_context_entries,
+    scan_shared_context_entries_lz4,
 };
 pub use protocol::{
     Attachment, EngineCommand, EngineEvent, HistorySearchHit, NativeLaunch, Notice, NoticeLevel,
