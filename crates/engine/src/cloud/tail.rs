@@ -460,17 +460,14 @@ impl CloudWorkerCacheSet {
     }
 
     pub fn get(&self, session_id: &str) -> Option<&CloudWorkerCache> {
-        self.workers
-            .iter()
-            .find(|(id, _)| id == session_id)
+        self.position(session_id)
+            .and_then(|index| self.workers.get(index))
             .map(|(_, cache)| cache)
     }
 
     pub fn get_mut(&mut self, session_id: &str) -> Option<&mut CloudWorkerCache> {
-        self.workers
-            .iter_mut()
-            .find(|(id, _)| id == session_id)
-            .map(|(_, cache)| cache)
+        let index = self.position(session_id)?;
+        self.workers.get_mut(index).map(|(_, cache)| cache)
     }
 
     pub fn ensure(&mut self, session_id: &str) -> &mut CloudWorkerCache {
@@ -515,7 +512,10 @@ impl CloudWorkerCacheSet {
             changed_map.insert(session_id, snapshot);
         }
         for session_id in missing {
-            self.workers.push((session_id, CloudWorkerCache::default()));
+            let index = self.workers.len();
+            self.workers
+                .push((session_id.clone(), CloudWorkerCache::default()));
+            self.indices.insert(session_id, index);
         }
         let mut changed = changed_map;
         self.workers
@@ -1016,6 +1016,22 @@ mod tests {
             assert!(caches.get(&format!("devin-{index}")).is_some());
         }
         assert_eq!(caches.len(), 3);
+    }
+
+    #[test]
+    fn cache_set_indexes_changed_targets_without_duplicating_workers() {
+        let mut caches = CloudWorkerCacheSet::default();
+        let snapshot = WorkerStatusSnapshot {
+            updated_at: 10,
+            status: DevinSessionStatus::Running,
+            status_detail: None,
+        };
+        let targets = caches.targets_for_changed(vec![("devin-one".to_owned(), snapshot)]);
+        assert_eq!(targets.len(), 1);
+        drop(targets);
+        caches.ensure("devin-one");
+        assert_eq!(caches.len(), 1);
+        assert!(caches.get("devin-one").is_some());
     }
 
     #[test]
