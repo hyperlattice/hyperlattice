@@ -63,7 +63,8 @@ const PREAMBLE_HANDOFF_LIMIT: usize = 3;
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct HandoffPreview {
-    pub worker: WorkerLabel,
+    pub worker: WorkerId,
+    pub label: WorkerLabel,
     pub verification_status: VerificationStatus,
     pub summary_preview: String,
     pub updated_at: chrono::DateTime<chrono::Utc>,
@@ -187,7 +188,7 @@ impl ContextStore {
         migrate_context_schema(&mut connection)?;
         connection.execute_batch(
             "CREATE INDEX IF NOT EXISTS handoffs_scope_preamble
-                ON handoffs(scope, updated_at DESC, worker, verification_status, summary_preview);",
+                ON handoffs(scope, updated_at DESC, worker, worker_label, verification_status, summary_preview);",
         )?;
         Ok(Self { connection })
     }
@@ -740,7 +741,7 @@ impl ContextStore {
         limit: usize,
     ) -> Result<Vec<HandoffPreview>> {
         let mut statement = self.connection.prepare_cached(
-            "SELECT worker_label, verification_status, summary_preview, updated_at
+            "SELECT worker, worker_label, verification_status, summary_preview, updated_at
              FROM handoffs
              WHERE scope = ?1
              ORDER BY updated_at DESC, worker
@@ -751,13 +752,15 @@ impl ContextStore {
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, String>(2)?,
-                row.get::<_, i64>(3)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, i64>(4)?,
             ))
         })?;
         rows.map(|row| {
-            let (worker, status, summary, updated_at) = row?;
+            let (worker, label, status, summary, updated_at) = row?;
             Ok(HandoffPreview {
-                worker: WorkerLabel::new(worker),
+                worker: parse_worker_id(worker)?,
+                label: WorkerLabel::new(label),
                 verification_status: parse_status(&status)?,
                 summary_preview: inline_text(&summary),
                 updated_at: time(updated_at),
@@ -813,7 +816,7 @@ impl ContextStore {
                     &mut output,
                     &format!(
                         "- {} [{}]: {}\n",
-                        handoff.worker,
+                        handoff.label,
                         status_name(handoff.verification_status),
                         handoff.summary_preview
                     ),
@@ -872,7 +875,7 @@ fn table_has_column(connection: &Connection, table: &str, column: &str) -> Resul
 fn migrate_context_schema(connection: &mut Connection) -> Result<()> {
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version: i64 = transaction.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    if version >= 2 {
+    if version >= 3 {
         transaction.commit()?;
         return Ok(());
     }
@@ -1016,7 +1019,10 @@ fn migrate_context_schema(connection: &mut Connection) -> Result<()> {
         }
     }
 
-    transaction.pragma_update(None, "user_version", 2)?;
+    if version < 3 && table_exists(&transaction, "handoffs")? {
+        transaction.execute_batch("DROP INDEX IF EXISTS handoffs_scope_preamble;")?;
+    }
+    transaction.pragma_update(None, "user_version", 3)?;
     transaction.commit()?;
     Ok(())
 }

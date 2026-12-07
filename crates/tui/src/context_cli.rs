@@ -503,7 +503,7 @@ pub fn run(data_dir: PathBuf, command: ContextCommand) -> Result<()> {
                         writeln!(
                             out,
                             "{}\t{}\t{}\t{}",
-                            terminal_safe(&handoff.worker.to_string()),
+                            terminal_safe(&handoff.label.to_string()),
                             verification_status_name(handoff.verification_status),
                             terminal_safe(&handoff.summary_preview),
                             handoff.updated_at.to_rfc3339()
