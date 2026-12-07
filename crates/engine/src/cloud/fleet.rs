@@ -5,11 +5,13 @@ use super::acp::{
 use super::backend::{CloudFleetSyncOutcome, CloudWorkerSpawn, DevinCloudBackend};
 #[cfg(test)]
 use super::cli::DevinCloudCli;
-use super::cli::{CommandSpec, InteractiveCommandOutcome};
+use super::cli::{CliSpawnResult, CloudCliSpawnOptions, CommandSpec, InteractiveCommandOutcome};
 use super::client::CloudError;
 use super::directory::{CloudSessionDirectory, CloudSessionSummary};
 use super::tail::{CloudWorkerCache, CloudWorkerCacheSet, WorkerStatusSnapshot};
-use super::types::{DevinSession, MessageSource, SessionsQuery, SessionsSyncState};
+use super::types::{
+    CreateSessionRequest, DevinSession, MessageSource, SessionsQuery, SessionsSyncState,
+};
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::sync::{Arc, Mutex};
@@ -325,6 +327,28 @@ impl CloudFleetDriver {
             self.observe_session(session);
         }
         Ok(spawn)
+    }
+
+    /// Spawns through the API with the full session-configuration surface and
+    /// records the returned status locally. This is the fleet-owned equivalent
+    /// of calling `backend().spawn_api`, with the projection update included.
+    pub async fn spawn_api_request(
+        &mut self,
+        request: &CreateSessionRequest,
+    ) -> Result<DevinSession, CloudError> {
+        let session = self.backend.spawn_api(request).await?;
+        self.observe_session(&session);
+        Ok(session)
+    }
+
+    /// Spawns through CLI authentication with explicit model, permission,
+    /// prompt-file, trust, and working-directory options. Structured status is
+    /// picked up by the next fleet sync because CLI output does not include it.
+    pub async fn spawn_cli_with_options(
+        &mut self,
+        options: &CloudCliSpawnOptions,
+    ) -> Result<CliSpawnResult, CloudError> {
+        self.backend.spawn_cli(options).await
     }
 
     /// Sends user input to a worker and records the returned status locally.
