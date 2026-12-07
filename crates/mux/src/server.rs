@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Notify, broadcast, mpsc};
+use tokio::sync::{Notify, broadcast, mpsc, oneshot};
 use uuid::Uuid;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -796,6 +796,40 @@ type PaneTargetIndex = hashbrown::HashMap<String, Vec<PaneId>>;
 type SessionTargetIndex = hashbrown::HashMap<String, Vec<SessionId>>;
 type WindowTargetIndex = hashbrown::HashMap<String, Vec<usize>>;
 
+type CompletionWaiterEntries = Vec<(u64, oneshot::Sender<Option<i32>>)>;
+
+#[derive(Clone, Copy)]
+enum CompletionKind {
+    Pane,
+    Window,
+    Session,
+}
+
+struct CompletionWaiterKey {
+    kind: CompletionKind,
+    target: String,
+}
+
+#[derive(Default)]
+struct CompletionWaiters {
+    pane: HashMap<String, CompletionWaiterEntries>,
+    window: HashMap<String, CompletionWaiterEntries>,
+    session: HashMap<String, CompletionWaiterEntries>,
+}
+
+impl CompletionWaiters {
+    fn entries_mut(
+        &mut self,
+        kind: CompletionKind,
+    ) -> &mut HashMap<String, CompletionWaiterEntries> {
+        match kind {
+            CompletionKind::Pane => &mut self.pane,
+            CompletionKind::Window => &mut self.window,
+            CompletionKind::Session => &mut self.session,
+        }
+    }
+}
+
 struct Inner {
     sessions: HashMap<SessionId, Session>,
     session_target_index: SessionTargetIndex,
@@ -988,6 +1022,8 @@ pub struct ServerState {
     started: chrono::DateTime<chrono::Utc>,
     clipboard: SharedClipboard,
     event_frames: Mutex<HashMap<u64, Frame>>,
+    completion_waiters: Mutex<CompletionWaiters>,
+    next_completion_waiter: AtomicU64,
 }
 
 fn automations_file(root: &Path) -> PathBuf {
@@ -1042,6 +1078,8 @@ impl ServerState {
             started,
             clipboard: Arc::new(RwLock::new(None)),
             event_frames: Mutex::new(HashMap::new()),
+            completion_waiters: Mutex::new(CompletionWaiters::default()),
+            next_completion_waiter: AtomicU64::new(1),
         }
     }
 
@@ -1069,6 +1107,8 @@ impl ServerState {
         }
         let event = Arc::new(event);
         let _ = self.events.send(Arc::clone(&event));
+        self.notify_completion_waiters(&event);
+        let _ = self.events.send(event.clone());
         self.run_automations(&event);
     }
 
@@ -1093,6 +1133,80 @@ impl ServerState {
 
     fn automation_session_matches(&self, filter: &str, session: Option<&SessionId>) -> bool {
         session.is_some_and(|session| matches_id(session.as_str(), filter))
+    }
+
+    fn register_completion_waiter(
+        &self,
+        kind: &str,
+        target: &str,
+    ) -> (u64, CompletionWaiterKey, oneshot::Receiver<Option<i32>>) {
+        let kind = match kind {
+            "pane" => CompletionKind::Pane,
+            "window" => CompletionKind::Window,
+            _ => CompletionKind::Session,
+        };
+        let key = CompletionWaiterKey {
+            kind,
+            target: target.to_owned(),
+        };
+        let id = self.next_completion_waiter.fetch_add(1, Ordering::Relaxed);
+        let (sender, receiver) = oneshot::channel();
+        self.completion_waiters
+            .lock()
+            .unwrap()
+            .entries_mut(kind)
+            .entry(key.target.clone())
+            .or_default()
+            .push((id, sender));
+        (id, key, receiver)
+    }
+
+    fn remove_completion_waiter(&self, key: &CompletionWaiterKey, waiter_id: u64) {
+        let mut waiters = self.completion_waiters.lock().unwrap();
+        let entries_by_target = waiters.entries_mut(key.kind);
+        if let Some(entries) = entries_by_target.get_mut(&key.target) {
+            entries.retain(|(id, _)| *id != waiter_id);
+            if entries.is_empty() {
+                entries_by_target.remove(&key.target);
+            }
+        }
+    }
+
+    fn notify_completion_waiters(&self, event: &Event) {
+        let (kind, target) = match event.kind.as_str() {
+            "pane_exited" | "pane_closed" => (
+                CompletionKind::Pane,
+                event.pane.as_ref().map(PaneId::as_str),
+            ),
+            "window_closed" => (
+                CompletionKind::Window,
+                event.window.as_ref().map(WindowId::as_str),
+            ),
+            "session_destroyed" => (
+                CompletionKind::Session,
+                event.session.as_ref().map(SessionId::as_str),
+            ),
+            _ => return,
+        };
+        let Some(target) = target else { return };
+        let entries = self
+            .completion_waiters
+            .lock()
+            .unwrap()
+            .entries_mut(kind)
+            .remove(target)
+            .unwrap_or_default();
+        if entries.is_empty() {
+            return;
+        }
+        let exit_status = event
+            .data
+            .get("exit_status")
+            .and_then(serde_json::Value::as_i64)
+            .map(|code| code as i32);
+        for (_, sender) in entries {
+            let _ = sender.send(exit_status);
+        }
     }
 
     fn run_automations(&self, event: &Event) {
@@ -3706,7 +3820,6 @@ async fn wait_target(
     session_target: Option<String>,
     timeout_ms: Option<u64>,
 ) -> Result<WaitResult> {
-    let mut events = state.events.subscribe();
     let initial = target_state(&state, &target, session_target.as_deref());
     let Some((kind, status, done, canonical_target)) = initial else {
         bail!("wait target not found: {target}");
@@ -3719,62 +3832,47 @@ async fn wait_target(
             timed_out: false,
         });
     }
+
+    let (waiter_id, waiter_key, receiver) =
+        state.register_completion_waiter(&kind, &canonical_target);
+    let recheck = target_state(&state, &canonical_target, None);
+    if recheck.as_ref().is_none_or(|(_, _, done, _)| *done) {
+        state.remove_completion_waiter(&waiter_key, waiter_id);
+        return Ok(WaitResult {
+            target,
+            kind,
+            exit_status: recheck
+                .and_then(|(_, recheck_status, _, _)| recheck_status)
+                .or(status),
+            timed_out: false,
+        });
+    }
+
     let wait_target_name = canonical_target;
     let wait_kind = kind.clone();
-    let wait = async {
-        loop {
-            match events.recv().await {
-                Ok(event) => {
-                    let matches = match wait_kind.as_str() {
-                        "pane" => event
-                            .pane
-                            .as_ref()
-                            .is_some_and(|id| matches_id(id.as_str(), &wait_target_name)),
-                        "window" => event
-                            .window
-                            .as_ref()
-                            .is_some_and(|id| matches_id(id.as_str(), &wait_target_name)),
-                        _ => event
-                            .session
-                            .as_ref()
-                            .is_some_and(|id| matches_id(id.as_str(), &wait_target_name)),
-                    };
-                    let completes = match wait_kind.as_str() {
-                        "pane" => matches!(event.kind.as_str(), "pane_exited" | "pane_closed"),
-                        "window" => event.kind == "window_closed",
-                        _ => event.kind == "session_destroyed",
-                    };
-                    if matches && completes {
-                        let exit_status = event
-                            .data
-                            .get("exit_status")
-                            .and_then(serde_json::Value::as_i64)
-                            .map(|code| code as i32)
-                            .or(status);
-                        return Ok(WaitResult {
-                            target: wait_target_name.clone(),
-                            kind: wait_kind.clone(),
-                            exit_status,
-                            timed_out: false,
-                        });
-                    }
-                }
-                Err(broadcast::error::RecvError::Closed) => {
-                    return Err(eyre!("server event stream closed"));
-                }
-                Err(broadcast::error::RecvError::Lagged(_)) => {}
-            }
+    let wait = async move {
+        match receiver.await {
+            Ok(event_status) => Ok(WaitResult {
+                target: wait_target_name,
+                kind: wait_kind,
+                exit_status: event_status.or(status),
+                timed_out: false,
+            }),
+            Err(_) => Err(eyre!("server completion waiter closed")),
         }
     };
     if let Some(timeout_ms) = timeout_ms {
         match tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), wait).await {
             Ok(result) => result,
-            Err(_) => Ok(WaitResult {
-                target,
-                kind,
-                exit_status: None,
-                timed_out: true,
-            }),
+            Err(_) => {
+                state.remove_completion_waiter(&waiter_key, waiter_id);
+                Ok(WaitResult {
+                    target,
+                    kind,
+                    exit_status: None,
+                    timed_out: true,
+                })
+            }
         }
     } else {
         wait.await
