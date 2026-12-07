@@ -40,6 +40,10 @@ impl MuxClient {
         Self::connect(&file.endpoint, &file.token).await
     }
 
+    pub async fn connect_ssh_existing(endpoint: &str) -> Result<Self> {
+        connect_ssh_once(endpoint).await
+    }
+
     pub async fn connect_ssh(endpoint: &str) -> Result<Self> {
         match connect_ssh_once(endpoint).await {
             Ok(client) => Ok(client),

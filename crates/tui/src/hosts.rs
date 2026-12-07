@@ -111,7 +111,7 @@ pub async fn run(paths: &Paths, command: HostsCommand) -> Result<()> {
         }
         HostsCommand::Status { name } => {
             let endpoint = resolve(paths, &name)?;
-            let client = MuxClient::connect_ssh(&endpoint).await?;
+            let client = MuxClient::connect_ssh_existing(&endpoint).await?;
             let Response::ServerStatus(status) = client.request(Request::ServerStatus).await?
             else {
                 bail!("unexpected remote mux response");

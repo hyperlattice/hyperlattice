@@ -1178,7 +1178,11 @@ async fn connect_mux(
     match (endpoint, token) {
         (Some(endpoint), Some(token)) => MuxClient::connect(&endpoint, &token).await,
         (Some(endpoint), None) if endpoint.starts_with("ssh://") => {
-            MuxClient::connect_ssh(&endpoint).await
+            if autostart {
+                MuxClient::connect_ssh(&endpoint).await
+            } else {
+                MuxClient::connect_ssh_existing(&endpoint).await
+            }
         }
         (None, None) => MuxClient::connect_root(root, autostart).await,
         _ => bail!(
