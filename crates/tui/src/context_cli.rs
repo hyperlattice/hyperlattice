@@ -77,8 +77,11 @@ pub enum ContextCommand {
     Handoff {
         #[command(flatten)]
         run: RunSelection,
-        #[arg(long)]
-        summary: String,
+        #[arg(
+            long,
+            help = "Write a handoff with this summary; omit to read handoffs"
+        )]
+        summary: Option<String>,
         #[arg(
             long = "file",
             visible_alias = "files",
@@ -258,21 +261,37 @@ pub fn run(data: PathBuf, command: ContextCommand) -> Result<()> {
             json,
         } => {
             let run = resolve_run(run.run.as_deref())?;
-            let worker = worker.or_else(worker_env).unwrap_or_else(|| "local".into());
-            let handoff = HandoffRecord {
-                worker,
-                summary,
-                changed_files: files,
-                branch,
-                verification_status: status.into(),
-                open_questions: questions,
-                updated_at: Utc::now(),
-            };
-            let update = store.record_handoff(run, &handoff)?;
-            if json {
-                print_json(&json!({ "handoff": handoff, "update": update }))?;
+            let selected_worker = worker.or_else(worker_env);
+            if let Some(summary) = summary {
+                let worker = selected_worker.unwrap_or_else(|| "local".into());
+                let handoff = HandoffRecord {
+                    worker,
+                    summary,
+                    changed_files: files,
+                    branch,
+                    verification_status: status.into(),
+                    open_questions: questions,
+                    updated_at: Utc::now(),
+                };
+                let update = store.record_handoff(run, &handoff)?;
+                if json {
+                    print_json(&json!({ "handoff": handoff, "update": update }))?;
+                } else {
+                    println!("handoff\t{}\t{}", handoff.worker, update.sequence);
+                }
+            } else if let Some(worker) = selected_worker {
+                let handoff = store
+                    .handoff(run, &worker)?
+                    .ok_or_else(|| eyre!("no handoff for worker {worker} in run {run}"))?;
+                print_handoff(&handoff, json)?;
             } else {
-                println!("handoff\t{}\t{}", handoff.worker, update.sequence);
+                let handoffs = store.handoffs(run)?;
+                if handoffs.is_empty() {
+                    return Err(eyre!("no handoffs in run {run}"));
+                }
+                for handoff in handoffs {
+                    print_handoff(&handoff, json)?;
+                }
             }
         }
         ContextCommand::Watch {
@@ -312,6 +331,32 @@ pub fn run(data: PathBuf, command: ContextCommand) -> Result<()> {
             } else {
                 println!("{preamble}");
             }
+        }
+    }
+    Ok(())
+}
+
+fn print_handoff(handoff: &HandoffRecord, json: bool) -> Result<()> {
+    if json {
+        return print_json(handoff);
+    }
+    println!(
+        "{}\t{}\t{}",
+        handoff.worker,
+        handoff.verification_status,
+        handoff.branch.as_deref().unwrap_or("-")
+    );
+    println!("{}", handoff.summary);
+    if !handoff.changed_files.is_empty() {
+        println!("changed files:");
+        for file in &handoff.changed_files {
+            println!("- {file}");
+        }
+    }
+    if !handoff.open_questions.is_empty() {
+        println!("open questions:");
+        for question in &handoff.open_questions {
+            println!("- {question}");
         }
     }
     Ok(())

@@ -475,6 +475,48 @@ impl ContextStore {
         .collect()
     }
 
+    pub fn handoff(&self, run: OrchestrationRunId, worker: &str) -> Result<Option<HandoffRecord>> {
+        let mut statement = self.connection.prepare_cached(
+            "SELECT worker, summary, changed_files, branch, verification_status, open_questions, updated_at
+             FROM handoffs WHERE run_id = ?1 AND worker = ?2",
+        )?;
+        statement
+            .query_row(params![run.to_string(), worker], |row| {
+                let changed_files: String = row.get(2)?;
+                let status: String = row.get(4)?;
+                let open_questions: String = row.get(5)?;
+                let updated_at: String = row.get(6)?;
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    changed_files,
+                    row.get::<_, Option<String>>(3)?,
+                    status,
+                    open_questions,
+                    updated_at,
+                ))
+            })
+            .optional()?
+            .map(
+                |(worker, summary, changed_files, branch, status, open_questions, updated_at)| {
+                    Ok(HandoffRecord {
+                        worker,
+                        summary,
+                        changed_files: serde_json::from_str(&changed_files)?,
+                        branch,
+                        verification_status: status.parse().map_err(|_| {
+                            ContextError::InvalidInput(format!(
+                                "invalid verification status {status}"
+                            ))
+                        })?,
+                        open_questions: serde_json::from_str(&open_questions)?,
+                        updated_at: parse_time(&updated_at)?,
+                    })
+                },
+            )
+            .transpose()
+    }
+
     pub fn set_ownership(
         &mut self,
         run: OrchestrationRunId,
