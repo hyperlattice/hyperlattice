@@ -669,6 +669,7 @@ impl PaneHandle {
             core.rows = rows;
             core.cols = cols;
             core.parser.screen_mut().set_size(rows, cols);
+            self.dirty.fetch_add(1, Ordering::Relaxed);
         }
         if let Some(master) = self.master.lock().unwrap().as_ref() {
             master
@@ -680,7 +681,6 @@ impl PaneHandle {
                 })
                 .map_err(|err| eyre!(err.to_string()))?;
         }
-        self.dirty.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
@@ -1560,7 +1560,7 @@ fn spawn_process(
                 Ok(0) | Err(_) => break,
                 Ok(count) => count,
             };
-            let (replies, title, resize, clipboard_copy) = {
+            let (replies, title, clipboard_copy) = {
                 let mut core = read_core.lock().unwrap();
                 core.parser.process(&bytes[..count]);
                 core.output_bytes += count as u64;
@@ -1574,18 +1574,17 @@ fn spawn_process(
                         .as_ref()
                         .map(|title_bytes| String::from_utf8_lossy(title_bytes).into_owned());
                 }
-                (replies, title, resize, clipboard_copy)
+                if let Some((rows, cols)) = resize {
+                    core.rows = rows;
+                    core.cols = cols;
+                    core.parser.screen_mut().set_size(rows, cols);
+                }
+                dirty.fetch_add(1, Ordering::Relaxed);
+                (replies, title, clipboard_copy)
             };
             if !replies.is_empty() {
                 let _ = read_input.send(replies);
             }
-            if let Some((rows, cols)) = resize {
-                let mut core = read_core.lock().unwrap();
-                core.rows = rows;
-                core.cols = cols;
-                core.parser.screen_mut().set_size(rows, cols);
-            }
-            dirty.fetch_add(1, Ordering::Relaxed);
             if let Some(title) = title {
                 let session_id = handle_for_read.session_id();
                 let window = window_for_pane(&state_for_read, &session_id, &pane_for_read);
@@ -1624,8 +1623,8 @@ fn spawn_process(
             if matches!(core.status, PaneStatus::Running) {
                 core.status = PaneStatus::Exited(code);
             }
+            exit_dirty.fetch_add(1, Ordering::Relaxed);
         }
-        exit_dirty.fetch_add(1, Ordering::Relaxed);
         let exit_session = exit_handle.session_id();
         let window = window_for_pane(&exit_state, &exit_session, &exit_pane);
         exit_state.event_for(
@@ -3672,9 +3671,8 @@ fn build_snapshot(
         let mut pane_handles = Vec::with_capacity(pane_rects.len());
         for (pane_id, rect) in pane_rects {
             let handle = inner.panes.get(&pane_id).cloned()?;
-            let pane_dirty = handle.dirty.load(Ordering::Relaxed);
-            dirty_version = dirty_version.wrapping_add(pane_dirty);
-            pane_handles.push((pane_id, rect, handle, pane_dirty));
+            dirty_version = dirty_version.wrapping_add(handle.dirty.load(Ordering::Relaxed));
+            pane_handles.push((pane_id, rect, handle));
         }
         (
             session.revision,
@@ -3698,7 +3696,8 @@ fn build_snapshot(
         return Some((dirty_version, None));
     }
     let mut panes = Vec::with_capacity(handles.len());
-    for (pane_id, mut rect, handle, pane_dirty) in handles {
+    let mut dirty_version = revision;
+    for (pane_id, mut rect, handle) in handles {
         if zoomed.as_ref().is_some_and(|zoomed| *zoomed != pane_id) {
             rect = Rect::default();
         } else if zoomed.as_ref() == Some(&pane_id) {
@@ -3710,6 +3709,8 @@ fn build_snapshot(
             };
         }
         let mut core = handle.core.lock().unwrap();
+        let pane_dirty = handle.dirty.load(Ordering::Relaxed);
+        dirty_version = dirty_version.wrapping_add(pane_dirty);
         let rows = match &core.formatted_rows {
             Some((cached_dirty, cached_rows, cached_cols, rows))
                 if *cached_dirty == pane_dirty
