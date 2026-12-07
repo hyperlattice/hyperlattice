@@ -8,7 +8,7 @@ use std::sync::Arc;
 const DEFAULT_MAX_MESSAGES: usize = 128;
 const DEFAULT_MAX_BYTES: usize = 128 * 1024;
 const DEFAULT_MAX_MESSAGE_BYTES: usize = 16 * 1024;
-const DEFAULT_SEEN_IDS: usize = 512;
+const DEFAULT_SEEN_IDS: usize = 256;
 const MAX_MESSAGE_OBJECT_BYTES: usize = 64 * 1024;
 const MAX_METADATA_STRING_BYTES: usize = 4 * 1024;
 const MAX_LITERAL_BYTES: usize = 64;
@@ -34,7 +34,8 @@ pub struct TailStats {
 /// Orchestrator reads are tail-oriented, so retaining the complete transcript
 /// would make memory proportional to session age for no benefit. This type keeps
 /// a bounded tail plus a small ring of recent event ids used to deduplicate the
-/// overlap between incremental message pages.
+/// overlap between incremental message pages. The ring is sized for one API
+/// overlap page plus the retained tail rather than transcript length.
 #[derive(Clone, Debug)]
 pub struct MessageTail {
     max_messages: usize,
@@ -78,7 +79,7 @@ impl MessageTail {
             max_messages: max_messages.max(1),
             max_bytes: max_bytes.max(1),
             max_message_bytes: max_message_bytes.max(1),
-            max_seen_ids: DEFAULT_SEEN_IDS.max(max_messages.saturating_mul(2)).max(1),
+            max_seen_ids: DEFAULT_SEEN_IDS,
             messages: VecDeque::new(),
             retired: Vec::new(),
             retired_capacity: 0,
@@ -1033,6 +1034,12 @@ mod tests {
             assert!(messages[0].text.contains("hello"));
             assert_eq!(messages[1].created_at, 11);
         }
+    }
+
+    #[test]
+    fn seen_ring_is_bounded_near_one_overlap_page() {
+        let tail = MessageTail::default();
+        assert_eq!(tail.max_seen_ids, 256);
     }
 
     #[test]
