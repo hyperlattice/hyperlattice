@@ -16,7 +16,7 @@ use base64::Engine as _;
 use eyre::{Context as _, Result, bail, eyre};
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{Read as _, Write as _};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -790,7 +790,7 @@ impl Inner {
 pub struct ServerState {
     root: PathBuf,
     inner: RwLock<Inner>,
-    automations: Arc<RwLock<HashMap<String, crate::wire::AutomationInfo>>>,
+    automations: Arc<RwLock<BTreeMap<String, crate::wire::AutomationInfo>>>,
     automation_inflight: Arc<AtomicUsize>,
     events: broadcast::Sender<Event>,
     shutdown: Arc<Notify>,
@@ -805,9 +805,9 @@ fn automations_file(root: &Path) -> PathBuf {
     root.join("automations.json")
 }
 
-fn load_automations(root: &Path) -> HashMap<String, crate::wire::AutomationInfo> {
+fn load_automations(root: &Path) -> BTreeMap<String, crate::wire::AutomationInfo> {
     let Ok(bytes) = std::fs::read(automations_file(root)) else {
-        return HashMap::new();
+        return BTreeMap::new();
     };
     match serde_json::from_slice::<Vec<crate::wire::AutomationInfo>>(&bytes) {
         Ok(automations) => automations
@@ -818,7 +818,7 @@ fn load_automations(root: &Path) -> HashMap<String, crate::wire::AutomationInfo>
             tracingless_eprintln(format_args!(
                 "ignoring invalid mux automations file: {error}\n"
             ));
-            HashMap::new()
+            BTreeMap::new()
         }
     }
 }
@@ -1475,7 +1475,7 @@ fn automation_info_revision(automation: &crate::wire::AutomationInfo) -> u64 {
 }
 
 fn sorted_automations(
-    automations: &HashMap<String, crate::wire::AutomationInfo>,
+    automations: &BTreeMap<String, crate::wire::AutomationInfo>,
 ) -> Vec<crate::wire::AutomationInfo> {
     let mut automations: Vec<_> = automations.values().cloned().collect();
     automations.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
@@ -1494,7 +1494,7 @@ fn list_automations_conditional(
     let mut revision = 0xcbf29ce484222325_u64;
     revision = mux_list_mix_u64(revision, stored.len() as u64);
     for automation in stored.values() {
-        revision = revision.wrapping_add(automation_info_revision(automation));
+        revision = mux_list_mix_u64(revision, automation_info_revision(automation));
     }
     if since_revision == revision {
         return crate::wire::AutomationListResult {
