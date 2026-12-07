@@ -641,21 +641,35 @@ pub fn run(data_dir: PathBuf, command: ContextCommand) -> Result<()> {
                 bail!("pass at least one --glob");
             }
             let exclude_worker = resolve_overlap_exclusion(&store, scope, worker, worker_id)?;
-            let overlaps = store
-                .ownership_overlaps(scope, &globs, exclude_worker.as_ref())
+            let written = store
+                .fold_ownership_overlaps(
+                    scope,
+                    &globs,
+                    exclude_worker.as_ref(),
+                    Ok(()),
+                    |result: std::io::Result<()>, overlap| {
+                        result.and_then(|()| {
+                            if json {
+                                let stdout = std::io::stdout();
+                                let mut out = stdout.lock();
+                                serde_json::to_writer(&mut out, &overlap)
+                                    .map_err(std::io::Error::other)?;
+                                out.write_all(b"\n")?;
+                                out.flush()
+                            } else {
+                                println!(
+                                    "{}\t{}\t{}",
+                                    terminal_safe(&overlap.label.to_string()),
+                                    terminal_safe(&overlap.owned_glob),
+                                    terminal_safe(&overlap.requested_glob)
+                                );
+                                Ok(())
+                            }
+                        })
+                    },
+                )
                 .map_err(|error| eyre!("{error}"))?;
-            for overlap in overlaps {
-                if json {
-                    print_json_line(&overlap)?;
-                } else {
-                    println!(
-                        "{}\t{}\t{}",
-                        terminal_safe(&overlap.label.to_string()),
-                        terminal_safe(&overlap.owned_glob),
-                        terminal_safe(&overlap.requested_glob)
-                    );
-                }
-            }
+            written?;
         }
         ContextCommand::CheckEdits {
             scope,

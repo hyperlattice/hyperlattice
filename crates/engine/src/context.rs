@@ -774,7 +774,7 @@ impl ContextStore {
             .iter()
             .map(|glob| glob.to_string())
             .collect::<Vec<_>>();
-        let overlaps = ownership_overlaps_in(
+        let overlaps = collect_ownership_overlaps_in(
             &transaction,
             scope,
             &requested_globs,
@@ -904,7 +904,25 @@ impl ContextStore {
         requested_globs: &[String],
         exclude_worker: Option<&WorkerId>,
     ) -> Result<Vec<OwnershipOverlap>> {
-        ownership_overlaps_in(&self.connection, scope, requested_globs, exclude_worker)
+        collect_ownership_overlaps_in(&self.connection, scope, requested_globs, exclude_worker)
+    }
+
+    pub fn fold_ownership_overlaps<T>(
+        &self,
+        scope: ContextScope,
+        requested_globs: &[String],
+        exclude_worker: Option<&WorkerId>,
+        init: T,
+        fold: impl FnMut(T, OwnershipOverlap) -> T,
+    ) -> Result<T> {
+        fold_ownership_overlaps_in(
+            &self.connection,
+            scope,
+            requested_globs,
+            exclude_worker,
+            init,
+            fold,
+        )
     }
 
     pub fn fold_ownership_edit_overlaps<T>(
@@ -1183,16 +1201,59 @@ fn table_has_column(connection: &Connection, table: &str, column: &str) -> Resul
     Ok(false)
 }
 
-fn ownership_overlaps_in(
+fn collect_ownership_overlaps_in(
     connection: &Connection,
     scope: ContextScope,
     requested_globs: &[String],
     exclude_worker: Option<&WorkerId>,
 ) -> Result<Vec<OwnershipOverlap>> {
+    let mut overlaps = fold_ownership_overlaps_in(
+        connection,
+        scope,
+        requested_globs,
+        exclude_worker,
+        Vec::new(),
+        |mut overlaps, overlap| {
+            overlaps.push(overlap);
+            overlaps
+        },
+    )?;
+    overlaps.sort_by(|first, second| {
+        (&first.worker.0, &first.owned_glob, &first.requested_glob).cmp(&(
+            &second.worker.0,
+            &second.owned_glob,
+            &second.requested_glob,
+        ))
+    });
+    Ok(overlaps)
+}
+
+fn fold_ownership_overlaps_in<T>(
+    connection: &Connection,
+    scope: ContextScope,
+    requested_globs: &[String],
+    exclude_worker: Option<&WorkerId>,
+    init: T,
+    mut fold: impl FnMut(T, OwnershipOverlap) -> T,
+) -> Result<T> {
     let scope_key = scope.storage_key();
-    let mut overlaps = Vec::new();
+    let mut unique_requested = Vec::with_capacity(requested_globs.len());
+    let mut seen_requested = std::collections::HashSet::new();
+    for requested_glob in requested_globs {
+        if requested_glob.trim().is_empty() {
+            return Err(invalid("ownership glob cannot be empty"));
+        }
+        if seen_requested.insert(requested_glob.as_str()) {
+            unique_requested.push(requested_glob);
+        }
+    }
     let mut candidates = connection.prepare_cached(
-        "SELECT worker, glob_index, literal_prefix
+        "SELECT candidates.worker, ownership.worker_label,
+                json_extract(
+                    ownership.owned_globs_json,
+                    '$[' || candidates.glob_index || ']'
+                ) AS owned_glob,
+                candidates.literal_prefix
          FROM (
             SELECT worker, glob_index, literal_prefix
             FROM ownership_glob_index
@@ -1205,17 +1266,12 @@ fn ownership_overlaps_in(
             SELECT worker, glob_index, literal_prefix
             FROM ownership_glob_index
             WHERE scope = ?1 AND ?2 = ''
-         )
-         ORDER BY worker, glob_index",
+         ) candidates
+         JOIN ownership ON ownership.scope = ?1 AND ownership.worker = candidates.worker
+",
     )?;
-    let mut ownership = connection.prepare_cached(
-        "SELECT worker_label, json_extract(owned_globs_json, ?3)
-         FROM ownership WHERE scope = ?1 AND worker = ?2",
-    )?;
-    for requested_glob in requested_globs {
-        if requested_glob.trim().is_empty() {
-            return Err(invalid("ownership glob cannot be empty"));
-        }
+    let mut acc = init;
+    for requested_glob in unique_requested {
         let requested_prefix = ownership_literal_prefix(requested_glob);
         let requested_root = ownership_root_component(&requested_prefix);
         let mut rows = candidates.query(params![scope_key, requested_root])?;
@@ -1224,47 +1280,27 @@ fn ownership_overlaps_in(
             if exclude_worker.is_some_and(|excluded| excluded.to_string() == worker) {
                 continue;
             }
-            let glob_index = row.get::<_, i64>(1)? as usize;
-            let owned_prefix = row.get::<_, String>(2)?;
+            let label = row.get::<_, String>(1)?;
+            let owned_glob = row.get::<_, Option<String>>(2)?;
+            let owned_prefix = row.get::<_, String>(3)?;
             if !literal_prefixes_overlap(&requested_prefix, &owned_prefix) {
                 continue;
             }
-            let json_path = format!("$[{glob_index}]");
-            let owned = ownership.query_row(
-                params![scope_key, worker.clone(), json_path],
-                |ownership_row| {
-                    Ok((
-                        ownership_row.get::<_, String>(0)?,
-                        ownership_row.get::<_, Option<String>>(1)?,
-                    ))
-                },
-            );
-            let Ok((label, Some(owned_glob))) = owned else {
+            let Some(owned_glob) = owned_glob else {
                 continue;
             };
-            let worker_id = parse_worker_id(worker.clone())?;
-            if !overlaps.iter().any(|overlap: &OwnershipOverlap| {
-                overlap.worker == worker_id
-                    && overlap.owned_glob == owned_glob
-                    && overlap.requested_glob == *requested_glob
-            }) {
-                overlaps.push(OwnershipOverlap {
-                    worker: worker_id,
+            acc = fold(
+                acc,
+                OwnershipOverlap {
+                    worker: parse_worker_id(worker)?,
                     label: WorkerLabel::new(label),
                     owned_glob,
                     requested_glob: requested_glob.clone(),
-                });
-            }
+                },
+            );
         }
     }
-    overlaps.sort_by(|first, second| {
-        (&first.worker.0, &first.owned_glob, &first.requested_glob).cmp(&(
-            &second.worker.0,
-            &second.owned_glob,
-            &second.requested_glob,
-        ))
-    });
-    Ok(overlaps)
+    Ok(acc)
 }
 
 pub fn normalize_path_components(path: &Path) -> PathBuf {
@@ -1544,7 +1580,7 @@ fn insert_ownership_index_rows(
 fn migrate_context_schema(connection: &mut Connection) -> Result<()> {
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version: i64 = transaction.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    if version >= 9 {
+    if version >= 10 {
         transaction.commit()?;
         return Ok(());
     }
@@ -1649,6 +1685,50 @@ fn migrate_context_schema(connection: &mut Connection) -> Result<()> {
                  WHERE scope = ?1 AND worker = ?2",
                 params![scope, worker, worker_id, label],
             )?;
+        }
+        let ownership_keys: Vec<(String, String)> = {
+            let mut statement = transaction.prepare("SELECT scope, worker FROM ownership")?;
+            let rows = statement.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            rows.collect::<std::result::Result<_, _>>()?
+        };
+        for (scope, worker) in ownership_keys {
+            let globs_json: String = transaction.query_row(
+                "SELECT owned_globs_json FROM ownership WHERE scope = ?1 AND worker = ?2",
+                params![scope, worker],
+                |row| row.get(0),
+            )?;
+            let Ok(parsed_globs) = serde_json::from_str::<Vec<String>>(&globs_json) else {
+                continue;
+            };
+            let original_len = parsed_globs.len();
+            let mut seen_globs = std::collections::HashSet::new();
+            let globs = parsed_globs
+                .into_iter()
+                .filter(|glob| seen_globs.insert(glob.clone()))
+                .collect::<Vec<_>>();
+            if globs.len() == original_len {
+                continue;
+            }
+            let deduped_json = serde_json::to_string(&globs)?;
+            let globs_preview = inline_preview(
+                &globs
+                    .iter()
+                    .map(|glob| glob.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            );
+            transaction.execute(
+                "UPDATE ownership SET owned_globs_json = ?3, owned_globs_preview = ?4
+                 WHERE scope = ?1 AND worker = ?2",
+                params![scope, worker, deduped_json, globs_preview],
+            )?;
+            transaction.execute(
+                "DELETE FROM ownership_glob_index WHERE scope = ?1 AND worker = ?2",
+                params![scope, worker],
+            )?;
+            insert_ownership_index_rows(&transaction, &scope, &worker, &globs)?;
         }
         transaction.execute(
             "UPDATE ownership
@@ -1797,7 +1877,7 @@ fn migrate_context_schema(connection: &mut Connection) -> Result<()> {
             )?;
         }
     }
-    transaction.pragma_update(None, "user_version", 9)?;
+    transaction.pragma_update(None, "user_version", 10)?;
     transaction.commit()?;
     Ok(())
 }
@@ -2425,6 +2505,73 @@ mod tests {
             inline_text("start\u{2028}middle\u{2029}end"),
             "start middle end"
         );
+    }
+
+    #[test]
+    fn ownership_overlap_streams_dedupe_legacy_duplicate_rows_and_requests() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = dir.path().join("context.sqlite3");
+        let (worker, label) = labeled_worker("worker-a");
+        {
+            let connection = Connection::open(&database).unwrap();
+            connection
+                .execute_batch(
+                    "CREATE TABLE ownership (
+                        scope TEXT NOT NULL,
+                        worker TEXT NOT NULL,
+                        worker_label TEXT NOT NULL DEFAULT '',
+                        worktree_path TEXT,
+                        branch TEXT,
+                        owned_globs_json TEXT NOT NULL,
+                        owned_globs_preview TEXT NOT NULL DEFAULT '',
+                        updated_at INTEGER NOT NULL,
+                        PRIMARY KEY (scope, worker)
+                    ) STRICT, WITHOUT ROWID;
+                    CREATE TABLE ownership_glob_index (
+                        scope TEXT NOT NULL,
+                        root_component TEXT NOT NULL,
+                        worker TEXT NOT NULL,
+                        glob_index INTEGER NOT NULL,
+                        literal_prefix TEXT NOT NULL,
+                        PRIMARY KEY (scope, root_component, worker, glob_index)
+                    ) STRICT, WITHOUT ROWID;
+                    PRAGMA user_version = 9;",
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO ownership(
+                        scope, worker, worker_label, worktree_path, branch, owned_globs_json,
+                        owned_globs_preview, updated_at
+                     ) VALUES (?1, ?2, ?3, '/tmp/worktree', NULL, ?4, 'src/**', 0)",
+                    params![
+                        scope().storage_key(),
+                        worker.to_string(),
+                        label.to_string(),
+                        serde_json::to_string(&["src/**", "src/**"]).unwrap()
+                    ],
+                )
+                .unwrap();
+            for glob_index in 0..2 {
+                connection
+                    .execute(
+                        "INSERT INTO ownership_glob_index(
+                            scope, root_component, worker, glob_index, literal_prefix
+                         ) VALUES (?1, 'src', ?2, ?3, 'src')",
+                        params![scope().storage_key(), worker.to_string(), glob_index],
+                    )
+                    .unwrap();
+            }
+        }
+        let store = ContextStore::open_database(&database).unwrap();
+        assert_eq!(store.ownership(scope()).unwrap()[0].globs.len(), 1);
+        let requested = vec!["src/**".to_owned(), "src/**".to_owned()];
+        let collected = store.ownership_overlaps(scope(), &requested, None).unwrap();
+        assert_eq!(collected.len(), 1);
+        let rows = store
+            .fold_ownership_overlaps(scope(), &requested, None, 0usize, |rows, _| rows + 1)
+            .unwrap();
+        assert_eq!(rows, 1);
     }
 
     #[test]
