@@ -1946,6 +1946,9 @@ fn push_bounded(output: &mut String, text: &str, max_bytes: usize) {
         end -= 1;
     }
     output.push_str(&text[..end]);
+    if output.len() < max_bytes && !output.ends_with('\n') {
+        output.push('\n');
+    }
 }
 
 fn status_name(status: VerificationStatus) -> &'static str {
@@ -2266,6 +2269,26 @@ mod tests {
         let preamble = store.render_preamble(scope(), 32768).unwrap();
         assert!(preamble.contains(&constraint), "{preamble}");
         assert!(preamble.contains("- verify"), "{preamble}");
+    }
+
+    #[test]
+    fn truncated_preamble_lines_do_not_concatenate_sections() {
+        let (_dir, mut store) = store();
+        store
+            .set_brief(
+                scope(),
+                "goal",
+                &[format!("{}😀{}", "x".repeat(10), "x".repeat(20000))],
+                &["verify".to_owned()],
+            )
+            .unwrap();
+        store
+            .set_ownership(scope(), &ownership_record("worker-a", &["src/**"]))
+            .unwrap();
+        let preamble = store.render_preamble(scope(), 103).unwrap();
+        assert!(preamble.len() <= 103);
+        assert!(preamble.contains("\nO"), "{preamble}");
+        assert!(!preamble.contains("xOw"), "{preamble}");
     }
 
     #[test]
