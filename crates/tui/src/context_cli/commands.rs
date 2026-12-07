@@ -156,10 +156,15 @@ pub(super) fn own(store: &mut ContextStore, scope: ContextScopeArgs, globs: Vec<
             }
             let (label, worker_id) = context_worker(worker, worker_id)?;
             let worktree = match worktree {
-                Some(worktree) => worktree,
+                Some(worktree) if worktree.is_absolute() => worktree,
+                Some(worktree) => std::env::current_dir()
+                    .map_err(|error| eyre!("cannot resolve current worktree: {error}"))?
+                    .join(worktree),
                 None => std::env::current_dir()
                     .map_err(|error| eyre!("cannot resolve current worktree: {error}"))?,
             };
+            let worktree = std::fs::canonicalize(&worktree)
+                .unwrap_or_else(|_| hl_engine::context::normalize_path_components(&worktree));
             let ownership = OwnershipRecord {
                 worker: worker_id,
                 label: label.clone(),

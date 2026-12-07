@@ -212,7 +212,7 @@ pub(super) fn ownership_overlaps_in(
     Ok(overlaps)
 }
 
-pub(super) fn normalize_path_components(path: &Path) -> PathBuf {
+pub fn normalize_path_components(path: &Path) -> PathBuf {
     let mut normalized = PathBuf::new();
     for component in path.components() {
         match component {
