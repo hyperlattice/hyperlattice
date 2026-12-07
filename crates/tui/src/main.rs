@@ -1143,7 +1143,7 @@ async fn run_cli(args: Args) -> Result<()> {
                         .accounts
                         .iter()
                         .find(|account| account.id == session.account)
-                        .is_some_and(&account_matches)
+                        .is_some_and(account_matches)
                 })
                 .filter(|session| {
                     wanted_project.as_ref().is_none_or(|wanted| {
