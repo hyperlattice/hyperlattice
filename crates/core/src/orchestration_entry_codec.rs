@@ -289,12 +289,6 @@ fn collect_tables<'a>(entries: &'a [ContextEntry]) -> (Interner<'a>, Vec<WorkerI
 pub fn encode_context_entry_journal(
     entries: &[ContextEntry],
 ) -> Result<Vec<u8>, EntryJournalCodecError> {
-    if entries.len() > DEFAULT_ENTRY_JOURNAL_ROW_LIMIT {
-        return Err(EntryJournalCodecError::TooManyEntries {
-            entry_count: entries.len(),
-            maximum_entries: DEFAULT_ENTRY_JOURNAL_ROW_LIMIT,
-        });
-    }
     let (interner, workers) = collect_tables(entries);
     let mut worker_indices = HashMap::new();
     for (index, worker) in workers.iter().enumerate() {
