@@ -1,6 +1,8 @@
 use crate::attach;
 use crate::client::MuxClient;
-use crate::model::{CaptureFormat, PaneStatus, SplitDirection, WindowLayoutPreset};
+use crate::model::{
+    CaptureFormat, PaneActivity, PaneStatus, ProgramState, SplitDirection, WindowLayoutPreset,
+};
 use crate::server::{
     ListenOptions, read_server_file, run_server_with_listen, start_detached_with_listen,
 };
@@ -1614,13 +1616,14 @@ async fn pane_command(client: &Arc<MuxClient>, command: PaneCommand) -> Result<(
             if json {
                 println!("{}", serde_json::to_string_pretty(&panes)?);
             } else {
-                println!("ID\tLABEL\tSTATUS\tINPUT\tSIZE\tWINDOW");
+                println!("ID\tLABEL\tSTATUS\tACTIVITY\tSIZE\tWINDOW");
                 for pane in panes {
                     println!(
-                        "{}\t{}\t{}\t{}x{}\t{}",
+                        "{}\t{}\t{}\t{}\t{}x{}\t{}",
                         pane.id.short(),
                         pane.label.unwrap_or_else(|| "-".into()),
                         status_text(&pane.status),
+                        activity_text(pane.activity),
                         pane.cols,
                         pane.rows,
                         pane.window
@@ -1654,6 +1657,24 @@ async fn pane_command(client: &Arc<MuxClient>, command: PaneCommand) -> Result<(
                 );
                 println!("label: {}", pane.label.unwrap_or_else(|| "-".into()));
                 println!("status: {}", status_text(&pane.status));
+                println!("activity: {}", activity_text(pane.activity));
+                if pane.program_records.is_empty() {
+                    println!("program-status: -");
+                } else {
+                    for record in &pane.program_records {
+                        let id = if record.id.is_empty() {
+                            "root"
+                        } else {
+                            &record.id
+                        };
+                        println!(
+                            "program-status: {} {} {}",
+                            id,
+                            program_state_text(record.state),
+                            record.message.as_deref().unwrap_or("-")
+                        );
+                    }
+                }
                 println!(
                     "input: {}",
                     if pane.input_locked { "locked" } else { "open" }
@@ -1734,6 +1755,31 @@ async fn require_capability(client: &Arc<MuxClient>, capability: &str) -> Result
         bail!("mux server does not support {capability}; restart the mux server");
     }
     Ok(())
+}
+
+fn activity_text(activity: PaneActivity) -> &'static str {
+    match activity {
+        PaneActivity::Unknown => "unknown",
+        PaneActivity::Running => "running",
+        PaneActivity::Idle => "idle",
+        PaneActivity::Working => "working",
+        PaneActivity::WaitingForApproval => "waiting-for-approval",
+        PaneActivity::WaitingForInput => "waiting-for-input",
+        PaneActivity::Done => "done",
+        PaneActivity::Error => "error",
+        PaneActivity::Exited => "exited",
+        PaneActivity::Closed => "closed",
+    }
+}
+
+fn program_state_text(state: ProgramState) -> &'static str {
+    match state {
+        ProgramState::Idle => "idle",
+        ProgramState::Working => "working",
+        ProgramState::Done => "done",
+        ProgramState::Blocked => "blocked",
+        ProgramState::Error => "error",
+    }
 }
 
 fn status_text(status: &PaneStatus) -> String {

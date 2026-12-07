@@ -2190,3 +2190,118 @@ os.write(1, data.hex().encode())
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
+
+#[tokio::test]
+async fn osc_program_status_drives_structured_pane_activity() {
+    let (_temp, client) = server_client().await;
+    let mut spawn = shell_spawn();
+    spawn.keep_open = true;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("program-status".into()),
+            window_label: None,
+            spawn,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let pane = created.pane_ids[0].clone();
+    let session = created.session_id.to_string();
+    let inspect = async |client: &MuxClient| {
+        let Response::Pane(pane) = client
+            .request(Request::InspectPane {
+                target: pane.to_string(),
+                session: Some(session.clone()),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        pane
+    };
+
+    client.input(&pane, b"printf '\\033]7501;state=blocked:kind=permission:progress=42:app=terraform:msg=QXBwbHk/\\033\\\\'\n").await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let info = loop {
+        let info = inspect(&client).await;
+        if info.activity == hl_mux::model::PaneActivity::WaitingForApproval {
+            break info;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "pane did not become blocked: {info:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    let record = info
+        .program_records
+        .iter()
+        .find(|record| record.id.is_empty())
+        .unwrap();
+    assert_eq!(record.progress, Some(42));
+    assert_eq!(record.app.as_deref(), Some("terraform"));
+    assert_eq!(record.message.as_deref(), Some("Apply?"));
+
+    client
+        .input(
+            &pane,
+            b"printf '\\033]7501;state=working:progress=50\\033\\\\'\n",
+        )
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let info = inspect(&client).await;
+        if info.activity == hl_mux::model::PaneActivity::Working {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "pane did not become working: {info:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    client
+        .input(&pane, b"printf '\\033]133;A\\033\\\\'\n")
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let info = inspect(&client).await;
+        if info.program_records.is_empty() && info.activity == hl_mux::model::PaneActivity::Running
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "working record survived shell prompt: {info:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    client
+        .input(
+            &pane,
+            b"printf '\\033]7501;state=done:msg=RG9uZQ==\\033\\\\'; exit\n",
+        )
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let info = inspect(&client).await;
+        if matches!(info.status, hl_mux::model::PaneStatus::Exited(_))
+            && info.activity == hl_mux::model::PaneActivity::Done
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "done record did not survive exit: {info:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}

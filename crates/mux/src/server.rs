@@ -15,12 +15,13 @@ use base64::Engine as _;
 use eyre::{Context as _, Result, bail, eyre};
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{Read as _, Write as _};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, broadcast, mpsc};
 use uuid::Uuid;
@@ -89,6 +90,7 @@ pub async fn run_server_with_listen(
         scrollback,
         file.started,
     ));
+    spawn_idle_monitor(&state);
     let shutdown = Arc::clone(&state.shutdown);
     let accept_state = Arc::clone(&state);
     tokio::spawn(async move {
@@ -335,6 +337,11 @@ struct PaneCallbacks {
     resize: Option<(u16, u16)>,
     clipboard: SharedClipboard,
     copied: Option<(String, usize)>,
+    program_records: BTreeMap<String, crate::model::ProgramStatusRecord>,
+    program_record_updates: BTreeMap<String, u64>,
+    next_program_record_update: u64,
+    program_status_changed: bool,
+    program_status_reports: Vec<crate::model::ProgramStatusRecord>,
 }
 
 fn dec_mode_state(screen: &vt100::Screen, mode: u16) -> Option<bool> {
@@ -366,8 +373,253 @@ impl PaneCallbacks {
             clipboard,
             copied: None,
             reply_chunks: Vec::new(),
+            program_records: BTreeMap::new(),
+            program_record_updates: BTreeMap::new(),
+            next_program_record_update: 0,
+            program_status_changed: false,
+            program_status_reports: Vec::new(),
         }
     }
+
+    fn clear_transient_program_records(&mut self) {
+        let before = self.program_records.len();
+        self.program_records.retain(|_, record| {
+            !matches!(
+                record.state,
+                crate::model::ProgramState::Working | crate::model::ProgramState::Blocked
+            )
+        });
+        self.program_record_updates
+            .retain(|id, _| self.program_records.contains_key(id));
+        self.program_status_changed |= before != self.program_records.len();
+    }
+
+    fn clear_program_record_tree(&mut self, id: &str) {
+        let before = self.program_records.len();
+        if id.is_empty() {
+            self.program_records.clear();
+            self.program_record_updates.clear();
+        } else {
+            let prefix = format!("{id}/");
+            self.program_records
+                .retain(|key, _| key != id && !key.starts_with(&prefix));
+            self.program_record_updates
+                .retain(|key, _| key != id && !key.starts_with(&prefix));
+        }
+        self.program_status_changed |= before != self.program_records.len();
+    }
+
+    fn insert_program_record(&mut self, record: crate::model::ProgramStatusRecord) {
+        let id = record.id.clone();
+        if !self.program_records.contains_key(&id)
+            && self.program_records.len() >= 256
+            && let Some((evict, _)) = self
+                .program_record_updates
+                .iter()
+                .min_by_key(|(_, updated)| *updated)
+                .map(|(id, updated)| (id.clone(), *updated))
+        {
+            self.program_records.remove(&evict);
+            self.program_record_updates.remove(&evict);
+        }
+        let changed = self.program_records.get(&id) != Some(&record);
+        self.program_status_changed |= changed;
+        if changed {
+            if self.program_status_reports.len() >= 256 {
+                self.program_status_reports.remove(0);
+            }
+            self.program_status_reports.push(record.clone());
+        }
+        self.program_records.insert(id.clone(), record);
+        self.program_record_updates
+            .insert(id, self.next_program_record_update);
+        self.next_program_record_update = self.next_program_record_update.wrapping_add(1);
+    }
+
+    fn apply_program_status_report(&mut self, body: &[u8]) {
+        if body.len() + 9 > 4096 {
+            return;
+        }
+        let mut state = None;
+        let mut clear = false;
+        let mut id = String::new();
+        let mut kind = None;
+        let mut progress = None;
+        let mut app = None;
+        let mut title = None;
+        let mut message = None;
+        let mut discard = false;
+
+        for pair in body.split(|byte| *byte == b':') {
+            let Some(equals) = pair.iter().position(|byte| *byte == b'=') else {
+                continue;
+            };
+            let key = trim_ascii(&pair[..equals]);
+            let value = trim_ascii(&pair[equals + 1..]);
+            if key.len() > 16 {
+                discard = true;
+                continue;
+            }
+            if key.is_empty()
+                || !key.iter().all(u8::is_ascii_lowercase)
+                || !value.iter().all(|byte| {
+                    byte.is_ascii_alphanumeric()
+                        || matches!(byte, b'_' | b'.' | b',' | b'+' | b'/' | b'=' | b'-')
+                })
+            {
+                continue;
+            }
+            match key {
+                b"state" => match value {
+                    b"idle" => {
+                        state = Some(crate::model::ProgramState::Idle);
+                        clear = false;
+                    }
+                    b"working" => {
+                        state = Some(crate::model::ProgramState::Working);
+                        clear = false;
+                    }
+                    b"done" => {
+                        state = Some(crate::model::ProgramState::Done);
+                        clear = false;
+                    }
+                    b"blocked" => {
+                        state = Some(crate::model::ProgramState::Blocked);
+                        clear = false;
+                    }
+                    b"error" => {
+                        state = Some(crate::model::ProgramState::Error);
+                        clear = false;
+                    }
+                    b"clear" => clear = true,
+                    _ => return,
+                },
+                b"id" => {
+                    let Ok(value) = std::str::from_utf8(value) else {
+                        return;
+                    };
+                    if !valid_program_status_id(value) {
+                        return;
+                    }
+                    id = value.to_owned();
+                }
+                b"kind" => {
+                    kind = match value {
+                        b"permission" => Some(crate::model::ProgramBlockedKind::Permission),
+                        b"question" => Some(crate::model::ProgramBlockedKind::Question),
+                        b"auth" => Some(crate::model::ProgramBlockedKind::Auth),
+                        _ => None,
+                    };
+                }
+                b"progress" => {
+                    progress = std::str::from_utf8(value)
+                        .ok()
+                        .and_then(|value| value.parse::<u8>().ok())
+                        .filter(|value| *value <= 100);
+                }
+                b"app" => {
+                    app = std::str::from_utf8(value)
+                        .ok()
+                        .filter(|value| valid_program_status_app(value))
+                        .map(str::to_owned);
+                }
+                b"title" => match decode_program_status_text(value, 192) {
+                    Some(text) => title = Some(text),
+                    None => discard = true,
+                },
+                b"msg" => match decode_program_status_text(value, 2048) {
+                    Some(text) => message = Some(text),
+                    None => discard = true,
+                },
+                _ => {}
+            }
+        }
+
+        if discard {
+            return;
+        }
+        if clear {
+            self.clear_program_record_tree(&id);
+            return;
+        }
+        let Some(state) = state else {
+            return;
+        };
+        if state != crate::model::ProgramState::Blocked {
+            kind = None;
+        }
+        if !matches!(
+            state,
+            crate::model::ProgramState::Working | crate::model::ProgramState::Blocked
+        ) {
+            progress = None;
+        }
+        let record = crate::model::ProgramStatusRecord {
+            id: id.clone(),
+            state,
+            kind,
+            progress,
+            app,
+            title,
+            message,
+        };
+        self.insert_program_record(record);
+    }
+}
+
+fn trim_ascii(mut bytes: &[u8]) -> &[u8] {
+    while bytes.first().is_some_and(u8::is_ascii_whitespace) {
+        bytes = &bytes[1..];
+    }
+    while bytes.last().is_some_and(u8::is_ascii_whitespace) {
+        bytes = &bytes[..bytes.len() - 1];
+    }
+    bytes
+}
+
+fn valid_program_status_id(id: &str) -> bool {
+    (1..=128).contains(&id.len())
+        && id.split('/').count() <= 8
+        && id.split('/').all(|segment| {
+            (1..=32).contains(&segment.len())
+                && segment.bytes().all(|byte| {
+                    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'+' | b'-')
+                })
+        })
+}
+
+fn valid_program_status_app(app: &str) -> bool {
+    (1..=32).contains(&app.len())
+        && app
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'+' | b'-'))
+}
+
+fn decode_program_status_text(encoded: &[u8], max_bytes: usize) -> Option<String> {
+    if encoded.len() > max_bytes.div_ceil(3) * 4 {
+        return None;
+    }
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(encoded))
+        .ok()?;
+    if decoded.len() > max_bytes {
+        return None;
+    }
+    let text = String::from_utf8(decoded).ok()?;
+    if text.chars().any(char::is_control) {
+        return None;
+    }
+    Some(
+        text.chars()
+            .filter(|character| {
+                !matches!(
+                    *character as u32,
+                    0x200b..=0x200f | 0x202a..=0x202e | 0x2066..=0x2069 | 0xfeff
+                )
+            })
+            .collect(),
+    )
 }
 impl Window {
     fn focus_pane(&mut self, pane: &PaneId) {
@@ -526,6 +778,25 @@ impl vt100::Callbacks for PaneCallbacks {
         self.resize = Some(request);
     }
 
+    fn full_reset(&mut self, _: &mut vt100::Screen) {
+        self.program_status_changed |= !self.program_records.is_empty();
+        self.program_records.clear();
+        self.program_record_updates.clear();
+    }
+
+    fn unhandled_osc(&mut self, _: &mut vt100::Screen, params: &[&[u8]]) {
+        match params {
+            [b"7501", b"?"] => {
+                self.replies.extend_from_slice(
+                    b"\x1b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth\x1b\\",
+                );
+            }
+            [b"7501", body] => self.apply_program_status_report(body),
+            [b"133", b"A", ..] => self.clear_transient_program_records(),
+            _ => {}
+        }
+    }
+
     fn copy_to_clipboard(&mut self, _: &mut vt100::Screen, ty: &[u8], data: &[u8]) {
         let Ok(encoded) = std::str::from_utf8(data) else {
             return;
@@ -632,6 +903,105 @@ struct PaneCore {
     output_bytes: u64,
     title: Option<String>,
     formatted_rows: Option<(u64, u16, u16, Vec<bytes::Bytes>)>,
+    last_output_at: Instant,
+    idle_reported: bool,
+}
+
+fn effective_program_record(
+    records: &BTreeMap<String, crate::model::ProgramStatusRecord>,
+) -> Option<&crate::model::ProgramStatusRecord> {
+    records.values().min_by_key(|record| match record.state {
+        crate::model::ProgramState::Blocked => 0,
+        crate::model::ProgramState::Error => 1,
+        crate::model::ProgramState::Working => 2,
+        crate::model::ProgramState::Done => 3,
+        crate::model::ProgramState::Idle => 4,
+    })
+}
+
+fn program_records_with_inherited_apps(
+    records: &BTreeMap<String, crate::model::ProgramStatusRecord>,
+) -> Vec<crate::model::ProgramStatusRecord> {
+    records
+        .values()
+        .map(|record| {
+            let mut record = record.clone();
+            if record.app.is_none() && !record.id.is_empty() {
+                let mut parent = record.id.as_str();
+                while let Some((ancestor, _)) = parent.rsplit_once('/') {
+                    if let Some(app) = records.get(ancestor).and_then(|parent| parent.app.as_ref())
+                    {
+                        record.app = Some(app.clone());
+                        break;
+                    }
+                    parent = ancestor;
+                }
+                if record.app.is_none()
+                    && let Some(app) = records.get("").and_then(|root| root.app.as_ref())
+                {
+                    record.app = Some(app.clone());
+                }
+            }
+            record
+        })
+        .collect()
+}
+
+struct ProgramStatusChange {
+    records: Vec<crate::model::ProgramStatusRecord>,
+    reports: Vec<crate::model::ProgramStatusRecord>,
+}
+
+fn take_program_status_change(core: &mut PaneCore) -> Option<ProgramStatusChange> {
+    let callbacks = core.parser.callbacks_mut();
+    if !std::mem::take(&mut callbacks.program_status_changed) {
+        return None;
+    }
+    Some(ProgramStatusChange {
+        records: program_records_with_inherited_apps(&callbacks.program_records),
+        reports: std::mem::take(&mut callbacks.program_status_reports),
+    })
+}
+
+fn pane_activity(core: &PaneCore, idle_timeout: Duration) -> crate::model::PaneActivity {
+    let record = effective_program_record(&core.parser.callbacks().program_records);
+    if let Some(record) = record {
+        match record.state {
+            crate::model::ProgramState::Done => return crate::model::PaneActivity::Done,
+            crate::model::ProgramState::Error => return crate::model::PaneActivity::Error,
+            _ => {}
+        }
+    }
+    match core.status {
+        PaneStatus::Exited(_) => return crate::model::PaneActivity::Exited,
+        PaneStatus::Closed => return crate::model::PaneActivity::Closed,
+        PaneStatus::Running => {}
+    }
+    if let Some(record) = record {
+        return match record.state {
+            crate::model::ProgramState::Blocked => match record.kind {
+                Some(crate::model::ProgramBlockedKind::Permission) => {
+                    crate::model::PaneActivity::WaitingForApproval
+                }
+                _ => crate::model::PaneActivity::WaitingForInput,
+            },
+            crate::model::ProgramState::Working => crate::model::PaneActivity::Working,
+            crate::model::ProgramState::Idle => crate::model::PaneActivity::Idle,
+            crate::model::ProgramState::Done => crate::model::PaneActivity::Done,
+            crate::model::ProgramState::Error => crate::model::PaneActivity::Error,
+        };
+    }
+    if pane_heuristic_idle(core, idle_timeout) {
+        crate::model::PaneActivity::Idle
+    } else {
+        crate::model::PaneActivity::Running
+    }
+}
+
+fn pane_heuristic_idle(core: &PaneCore, idle_timeout: Duration) -> bool {
+    matches!(core.status, PaneStatus::Running)
+        && effective_program_record(&core.parser.callbacks().program_records).is_none()
+        && core.last_output_at.elapsed() >= idle_timeout
 }
 
 struct PaneHandle {
@@ -647,6 +1017,7 @@ struct PaneHandle {
     killer: Mutex<Option<Box<dyn ChildKiller + Send + Sync>>>,
     input_locked: AtomicBool,
     dirty: Arc<AtomicU64>,
+    idle_timeout: Duration,
 }
 
 impl PaneHandle {
@@ -662,6 +1033,10 @@ impl PaneHandle {
             window,
             label: self.label.read().unwrap().clone(),
             status: core.status.clone(),
+            activity: pane_activity(&core, self.idle_timeout),
+            program_records: program_records_with_inherited_apps(
+                &core.parser.callbacks().program_records,
+            ),
             rows: core.rows,
             cols: core.cols,
             output_bytes: core.output_bytes,
@@ -938,6 +1313,52 @@ pub struct ServerState {
     started: chrono::DateTime<chrono::Utc>,
     clipboard: SharedClipboard,
     event_frames: Mutex<HashMap<u64, Frame>>,
+    idle_timeout: Duration,
+}
+
+fn spawn_idle_monitor(state: &Arc<ServerState>) {
+    let state = Arc::clone(state);
+    tokio::spawn(async move {
+        let milliseconds = state.idle_timeout.as_millis() as u64;
+        let period = Duration::from_millis((milliseconds / 4).clamp(100, 2_000));
+        let shutdown = Arc::clone(&state.shutdown);
+        loop {
+            let shutdown = shutdown.notified();
+            tokio::pin!(shutdown);
+            if tokio::select! {
+                _ = tokio::time::sleep(period) => false,
+                _ = &mut shutdown => true,
+            } {
+                break;
+            }
+            let panes = {
+                let inner = state.inner.read().unwrap();
+                inner.panes.values().cloned().collect::<Vec<_>>()
+            };
+            for pane in panes {
+                let became_idle = {
+                    let mut core = pane.core.lock().unwrap();
+                    if !core.idle_reported && pane_heuristic_idle(&core, state.idle_timeout) {
+                        core.idle_reported = true;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if became_idle {
+                    let session = pane.session_id();
+                    let window = window_for_pane(&state, &session, &pane.id);
+                    state.event_for(
+                        "pane_idle",
+                        Some(&session),
+                        window.as_ref(),
+                        Some(&pane.id),
+                        serde_json::json!({"idle_timeout_ms": state.idle_timeout.as_millis()}),
+                    );
+                }
+            }
+        }
+    });
 }
 
 fn automations_file(root: &Path) -> PathBuf {
@@ -992,6 +1413,13 @@ impl ServerState {
             started,
             clipboard: Arc::new(RwLock::new(None)),
             event_frames: Mutex::new(HashMap::new()),
+            idle_timeout: Duration::from_millis(
+                std::env::var("HYPERLATTICE_MUX_IDLE_TIMEOUT_MS")
+                    .ok()
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .filter(|value| (100..=3_600_000).contains(value))
+                    .unwrap_or(30_000),
+            ),
         }
     }
 
@@ -1043,6 +1471,28 @@ impl ServerState {
 
     fn automation_session_matches(&self, filter: &str, session: Option<&SessionId>) -> bool {
         session.is_some_and(|session| matches_id(session.as_str(), filter))
+    }
+
+    const MAX_AUTOMATION_EVENT_ENV_BYTES: usize = 32 * 1024;
+
+    fn automation_event_json(event: &Event) -> String {
+        let event_json = serde_json::to_string(event).unwrap_or_default();
+        if event_json.len() <= Self::MAX_AUTOMATION_EVENT_ENV_BYTES {
+            return event_json;
+        }
+        let records_omitted = event
+            .data
+            .get("records")
+            .and_then(serde_json::Value::as_array)
+            .map(Vec::len)
+            .unwrap_or(0);
+        let mut compact = event.clone();
+        compact.data = serde_json::json!({
+            "truncated": true,
+            "original_bytes": event_json.len(),
+            "records_omitted": records_omitted,
+        });
+        serde_json::to_string(&compact).unwrap_or_default()
     }
 
     fn run_automations(&self, event: &Event) {
@@ -1147,7 +1597,7 @@ impl ServerState {
         let inner = self.inner.read().unwrap();
         ServerStatus {
             version: env!("CARGO_PKG_VERSION").into(),
-            capabilities: vec!["pane_scrollback".into()],
+            capabilities: vec!["pane_scrollback".into(), "program_status".into()],
             pid: std::process::id(),
             endpoint: self.endpoint.clone(),
             sessions: inner.sessions.len(),
@@ -1707,12 +2157,15 @@ fn spawn_process(
             output_bytes: 0,
             title: None,
             formatted_rows: None,
+            last_output_at: Instant::now(),
+            idle_reported: false,
         })),
         input: Mutex::new(Some(input.clone())),
         master: Mutex::new(Some(pty.master)),
         killer: Mutex::new(Some(killer)),
         input_locked: AtomicBool::new(false),
         dirty: Arc::new(AtomicU64::new(1)),
+        idle_timeout: state.idle_timeout,
     });
     let read_core = Arc::clone(&handle.core);
     let read_input = input.clone();
@@ -1728,10 +2181,12 @@ fn spawn_process(
                 Ok(0) | Err(_) => break,
                 Ok(count) => count,
             };
-            let (replies, title, resize, clipboard_copy) = {
+            let (replies, title, resize, clipboard_copy, program_records) = {
                 let mut core = read_core.lock().unwrap();
                 core.parser.process(&bytes[..count]);
                 core.output_bytes += count as u64;
+                core.last_output_at = Instant::now();
+                core.idle_reported = false;
                 let callbacks = core.parser.callbacks_mut();
                 let mut replies = std::mem::take(&mut callbacks.reply_chunks);
                 if !callbacks.replies.is_empty() {
@@ -1740,12 +2195,13 @@ fn spawn_process(
                 let title = callbacks.title.take();
                 let resize = callbacks.resize.take();
                 let clipboard_copy = callbacks.copied.take();
+                let program_records = take_program_status_change(&mut core);
                 if let Some(title_update) = &title {
                     core.title = title_update
                         .as_ref()
                         .map(|title_bytes| String::from_utf8_lossy(title_bytes).into_owned());
                 }
-                (replies, title, resize, clipboard_copy)
+                (replies, title, resize, clipboard_copy, program_records)
             };
             for reply in replies {
                 let _ = read_input.send(reply);
@@ -1757,6 +2213,17 @@ fn spawn_process(
                 core.parser.screen_mut().set_size(rows, cols);
             }
             dirty.fetch_add(1, Ordering::Relaxed);
+            if let Some(change) = program_records {
+                let session_id = handle_for_read.session_id();
+                let window = window_for_pane(&state_for_read, &session_id, &pane_for_read);
+                state_for_read.event_for(
+                    "program_status_changed",
+                    Some(&session_id),
+                    window.as_ref(),
+                    Some(&pane_for_read),
+                    serde_json::json!({"records": change.records, "reports": change.reports}),
+                );
+            }
             if let Some(title) = title {
                 let session_id = handle_for_read.session_id();
                 let window = window_for_pane(&state_for_read, &session_id, &pane_for_read);
@@ -1780,6 +2247,24 @@ fn spawn_process(
                 );
             }
         }
+        let program_records = {
+            let mut core = read_core.lock().unwrap();
+            core.parser
+                .callbacks_mut()
+                .clear_transient_program_records();
+            take_program_status_change(&mut core)
+        };
+        if let Some(change) = program_records {
+            let session_id = handle_for_read.session_id();
+            let window = window_for_pane(&state_for_read, &session_id, &pane_for_read);
+            state_for_read.event_for(
+                "program_status_changed",
+                Some(&session_id),
+                window.as_ref(),
+                Some(&pane_for_read),
+                serde_json::json!({"records": change.records, "reports": change.reports}),
+            );
+        }
     });
     let exit_core = Arc::clone(&handle.core);
     let exit_dirty = Arc::clone(&handle.dirty);
@@ -1790,15 +2275,28 @@ fn spawn_process(
     std::thread::spawn(move || {
         let status = child.wait();
         let code = status.map(|status| status.exit_code() as i32).unwrap_or(1);
-        {
+        let program_records = {
             let mut core = exit_core.lock().unwrap();
             if matches!(core.status, PaneStatus::Running) {
                 core.status = PaneStatus::Exited(code);
             }
-        }
+            core.parser
+                .callbacks_mut()
+                .clear_transient_program_records();
+            take_program_status_change(&mut core)
+        };
         exit_dirty.fetch_add(1, Ordering::Relaxed);
         let exit_session = exit_handle.session_id();
         let window = window_for_pane(&exit_state, &exit_session, &exit_pane);
+        if let Some(change) = program_records {
+            exit_state.event_for(
+                "program_status_changed",
+                Some(&exit_session),
+                window.as_ref(),
+                Some(&exit_pane),
+                serde_json::json!({"records": change.records, "reports": change.reports}),
+            );
+        }
         exit_state.event_for(
             "pane_exited",
             Some(&exit_handle.session_id()),
@@ -4237,6 +4735,201 @@ mod tests {
         assert!(matches_id(id, "123e4567e89b"));
         assert!(!matches_id(id, "123e-4567"));
         assert!(!matches_id(id, "999"));
+    }
+
+    #[test]
+    fn osc_program_status_reports_records_and_answers_detection() {
+        let mut parser = vt100::Parser::new_with_callbacks(24, 80, 0, PaneCallbacks::default());
+        parser.process(
+            b"\x1b]7501;state=blocked:kind=permission:progress=42:app=terraform:msg=QXBwbHk/\x1b\\",
+        );
+        let callbacks = parser.callbacks_mut();
+        let record = callbacks.program_records.get("").unwrap();
+        assert_eq!(record.state, crate::model::ProgramState::Blocked);
+        assert_eq!(
+            record.kind,
+            Some(crate::model::ProgramBlockedKind::Permission)
+        );
+        assert_eq!(record.progress, Some(42));
+        assert_eq!(record.app.as_deref(), Some("terraform"));
+        assert_eq!(record.message.as_deref(), Some("Apply?"));
+        assert!(callbacks.program_status_changed);
+
+        callbacks.program_status_changed = false;
+        parser.process(b"\x1b]7501;?\x1b\\");
+        assert_eq!(
+            parser.callbacks_mut().replies,
+            b"\x1b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth\x1b\\"
+        );
+    }
+
+    #[test]
+    fn osc_program_status_applies_lifetimes_limits_and_clearing() {
+        let mut parser = vt100::Parser::new_with_callbacks(24, 80, 0, PaneCallbacks::default());
+        parser.process(b"\x1b]7501;state=working:id=build\x07");
+        parser.process(b"\x1b]7501;state=blocked:id=build/test\x07");
+        assert_eq!(parser.callbacks().program_records.len(), 2);
+        parser.process(b"\x1b]133;A\x07");
+        assert!(parser.callbacks().program_records.is_empty());
+
+        parser.process(b"\x1b]7501;state=done:id=build\x07");
+        parser.process(b"\x1b]7501;state=error:id=build/test\x07");
+        parser.process(b"\x1b]133;A\x07");
+        assert_eq!(parser.callbacks().program_records.len(), 2);
+        parser.process(b"\x1b]7501;state=clear:id=build\x07");
+        assert!(parser.callbacks().program_records.is_empty());
+
+        parser.process(b"\x1b]7501;state=idle:msg=Cg==\x07");
+        assert!(parser.callbacks().program_records.is_empty());
+
+        parser.process(b"\x1b]7501;state=done:id=build\x07");
+        parser.process(b"\x1bc");
+        assert!(parser.callbacks().program_records.is_empty());
+
+        parser.process(b"\x1b]7501;state=idle:app=cargo:id=build\x07");
+        parser.process(b"\x1b]7501;state=working:id=build/test\x07");
+        let records = program_records_with_inherited_apps(&parser.callbacks().program_records);
+        assert_eq!(
+            records
+                .iter()
+                .find(|record| record.id == "build/test")
+                .and_then(|record| record.app.as_deref()),
+            Some("cargo")
+        );
+        assert!(decode_program_status_text(b"QUFB", 2).is_none());
+    }
+
+    #[test]
+    fn osc_program_status_enforces_report_and_record_limits() {
+        let mut parser = vt100::Parser::new_with_callbacks(24, 80, 0, PaneCallbacks::default());
+        parser.process(b"\x1b]7501;state=idle:thiskeyisfartoolong=1\x07");
+        assert!(parser.callbacks().program_records.is_empty());
+
+        let oversized = format!("\x1b]7501;state=idle:app={}\x07", "a".repeat(4087));
+        parser.process(oversized.as_bytes());
+        assert!(parser.callbacks().program_records.is_empty());
+
+        for index in 0..257 {
+            parser.process(format!("\x1b]7501;state=idle:id=record-{index}\x07").as_bytes());
+        }
+        assert_eq!(parser.callbacks().program_records.len(), 256);
+        assert!(!parser.callbacks().program_records.contains_key("record-0"));
+        assert!(
+            parser
+                .callbacks()
+                .program_records
+                .contains_key("record-256")
+        );
+
+        parser.process(b"\x1b]7501;state=idle:id=record-1\x07");
+        parser.process(b"\x1b]7501;state=idle:id=record-257\x07");
+        assert!(parser.callbacks().program_records.contains_key("record-1"));
+        assert!(!parser.callbacks().program_records.contains_key("record-2"));
+        assert!(
+            parser
+                .callbacks()
+                .program_records
+                .contains_key("record-257")
+        );
+    }
+
+    #[test]
+    fn pane_activity_uses_structured_status_before_idle_fallback() {
+        let mut parser = vt100::Parser::new_with_callbacks(24, 80, 0, PaneCallbacks::default());
+        parser.process(b"\x1b]7501;state=blocked:kind=permission\x07");
+        let core = PaneCore {
+            parser,
+            status: PaneStatus::Running,
+            rows: 24,
+            cols: 80,
+            output_bytes: 0,
+            title: None,
+            formatted_rows: None,
+            last_output_at: Instant::now() - Duration::from_secs(60),
+            idle_reported: false,
+        };
+        assert_eq!(
+            pane_activity(&core, Duration::from_secs(30)),
+            crate::model::PaneActivity::WaitingForApproval
+        );
+
+        let mut parser = vt100::Parser::new_with_callbacks(24, 80, 0, PaneCallbacks::default());
+        parser.process(b"plain");
+        let core = PaneCore {
+            parser,
+            status: PaneStatus::Running,
+            rows: 24,
+            cols: 80,
+            output_bytes: 0,
+            title: None,
+            formatted_rows: None,
+            last_output_at: Instant::now() - Duration::from_secs(60),
+            idle_reported: false,
+        };
+        assert_eq!(
+            pane_activity(&core, Duration::from_secs(30)),
+            crate::model::PaneActivity::Idle
+        );
+    }
+
+    #[test]
+    fn status_change_events_keep_reports_cleared_in_the_same_output_batch() {
+        let mut parser = vt100::Parser::new_with_callbacks(24, 80, 0, PaneCallbacks::default());
+        parser.process(b"\x1b]7501;state=done\x07\x1b]7501;state=clear\x07");
+        let mut core = PaneCore {
+            parser,
+            status: PaneStatus::Running,
+            rows: 24,
+            cols: 80,
+            output_bytes: 0,
+            title: None,
+            formatted_rows: None,
+            last_output_at: Instant::now(),
+            idle_reported: false,
+        };
+        let change = take_program_status_change(&mut core).unwrap();
+        assert!(change.records.is_empty());
+        assert_eq!(change.reports.len(), 1);
+        assert_eq!(change.reports[0].state, crate::model::ProgramState::Done);
+    }
+
+    #[test]
+    fn explicit_idle_status_does_not_count_as_heuristic_idle() {
+        let mut parser = vt100::Parser::new_with_callbacks(24, 80, 0, PaneCallbacks::default());
+        parser.process(b"\x1b]7501;state=idle\x07");
+        let core = PaneCore {
+            parser,
+            status: PaneStatus::Running,
+            rows: 24,
+            cols: 80,
+            output_bytes: 0,
+            title: None,
+            formatted_rows: None,
+            last_output_at: Instant::now() - Duration::from_secs(60),
+            idle_reported: false,
+        };
+        assert_eq!(
+            pane_activity(&core, Duration::from_secs(30)),
+            crate::model::PaneActivity::Idle
+        );
+        assert!(!pane_heuristic_idle(&core, Duration::from_secs(30)));
+    }
+
+    #[test]
+    fn automation_event_json_truncates_oversized_status_snapshots() {
+        let mut event = Event::new("program_status_changed");
+        event.data = serde_json::json!({
+            "records": [{
+                "id": "",
+                "state": "blocked",
+                "msg": "x".repeat(64 * 1024),
+            }]
+        });
+        let json = ServerState::automation_event_json(&event);
+        assert!(json.len() <= ServerState::MAX_AUTOMATION_EVENT_ENV_BYTES);
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value["data"]["truncated"], true);
+        assert_eq!(value["data"]["records_omitted"], 1);
     }
 
     #[test]
