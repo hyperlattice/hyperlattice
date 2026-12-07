@@ -89,8 +89,8 @@ pub enum ContextCommand {
             help = "Changed file; repeat for multiple files"
         )]
         files: Vec<String>,
-        #[arg(long, value_enum, default_value_t = CliVerificationStatus::Ok)]
-        status: CliVerificationStatus,
+        #[arg(long, value_enum)]
+        status: Option<CliVerificationStatus>,
         #[arg(
             long,
             help = "Worker label (defaults to HYPERLATTICE_WORKER_ID or local)"
@@ -271,7 +271,7 @@ pub fn run(data: PathBuf, command: ContextCommand) -> Result<()> {
                     summary,
                     changed_files: files,
                     branch,
-                    verification_status: status.into(),
+                    verification_status: status.unwrap_or(CliVerificationStatus::Ok).into(),
                     open_questions: questions,
                     updated_at: Utc::now(),
                 };
@@ -281,18 +281,29 @@ pub fn run(data: PathBuf, command: ContextCommand) -> Result<()> {
                 } else {
                     println!("handoff\t{}\t{}", handoff.worker, update.sequence);
                 }
-            } else if let Some(worker) = selected_worker {
-                let handoff = store
-                    .handoff(run, &worker)?
-                    .ok_or_else(|| eyre!("no handoff for worker {worker} in run {run}"))?;
-                print_handoff(&handoff, json)?;
             } else {
-                let handoffs = store.handoffs(run)?;
-                if handoffs.is_empty() {
-                    return Err(eyre!("no handoffs in run {run}"));
+                if !files.is_empty()
+                    || status.is_some()
+                    || branch.is_some()
+                    || !questions.is_empty()
+                {
+                    return Err(eyre!(
+                        "handoff write options require --summary; omit them to read handoffs"
+                    ));
                 }
-                for handoff in handoffs {
+                if let Some(worker) = selected_worker {
+                    let handoff = store
+                        .handoff(run, &worker)?
+                        .ok_or_else(|| eyre!("no handoff for worker {worker} in run {run}"))?;
                     print_handoff(&handoff, json)?;
+                } else {
+                    let handoffs = store.handoffs(run)?;
+                    if handoffs.is_empty() {
+                        return Err(eyre!("no handoffs in run {run}"));
+                    }
+                    for handoff in handoffs {
+                        print_handoff(&handoff, json)?;
+                    }
                 }
             }
         }

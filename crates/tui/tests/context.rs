@@ -242,3 +242,18 @@ fn one_shot_watch_replays_more_than_one_event_batch() {
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert_eq!(stdout.lines().count(), 261, "{}", stdout.lines().count());
 }
+
+#[test]
+fn handoff_write_options_without_summary_are_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = init_run(dir.path());
+    let output = context(
+        dir.path(),
+        &[
+            "handoff", "--run", &run, "--worker", "worker-a", "--status", "blocked",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("require --summary"), "{stderr}");
+}
