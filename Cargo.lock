@@ -846,6 +846,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "toml",
  "uuid",
  "vt100",
 ]

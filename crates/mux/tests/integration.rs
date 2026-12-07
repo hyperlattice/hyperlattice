@@ -34,6 +34,63 @@ async fn server_client() -> (TempDir, MuxClient) {
 }
 
 #[tokio::test]
+async fn named_hosts_manage_registry_and_connect_mux() {
+    let (temp, _client) = server_client().await;
+    let root = temp.path().to_path_buf();
+    let config = tempfile::tempdir().unwrap();
+    let file = hl_mux::server::read_server_file(&root).unwrap();
+    hl_mux::cli::run_hosts(
+        config.path().to_path_buf(),
+        hl_mux::cli::HostsCommand::Add {
+            name: "local-test".into(),
+            endpoint: file.endpoint,
+            token: Some(file.token),
+            replace: false,
+        },
+    )
+    .await
+    .unwrap();
+    hl_mux::cli::run_hosts(
+        config.path().to_path_buf(),
+        hl_mux::cli::HostsCommand::Ls { json: true },
+    )
+    .await
+    .unwrap();
+    hl_mux::cli::run_hosts(
+        config.path().to_path_buf(),
+        hl_mux::cli::HostsCommand::Status {
+            name: "local-test".into(),
+            json: true,
+        },
+    )
+    .await
+    .unwrap();
+    hl_mux::cli::run_mux(
+        root.clone(),
+        config.path().to_path_buf(),
+        hl_mux::cli::MuxCommand::Ping {
+            count: 1,
+            json: false,
+        },
+        hl_mux::cli::ConnectionArgs {
+            server: None,
+            token: None,
+            host: Some("local-test".into()),
+        },
+    )
+    .await
+    .unwrap();
+    hl_mux::cli::run_hosts(
+        config.path().to_path_buf(),
+        hl_mux::cli::HostsCommand::Remove {
+            name: "local-test".into(),
+        },
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn direct_input_frames_reach_panes() {
     let (_temp, client) = server_client().await;
     let Response::CreatedSession(created) = client
@@ -857,6 +914,7 @@ async fn broadcast_inputs_to_running_panes_across_sessions() {
     }
 
     hl_mux::cli::run_mux(
+        root.clone(),
         root,
         hl_mux::cli::MuxCommand::Broadcast {
             text: Some("echo broadcast-integration-ok".into()),

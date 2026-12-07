@@ -172,7 +172,7 @@ impl MuxClient {
     }
 }
 
-fn parse_ssh_endpoint(endpoint: &str) -> Result<(String, Option<String>, String)> {
+pub(crate) fn parse_ssh_endpoint(endpoint: &str) -> Result<(String, Option<String>, String)> {
     let Some(rest) = endpoint.strip_prefix("ssh://") else {
         bail!("not an ssh endpoint");
     };

@@ -97,6 +97,11 @@ enum CliCommand {
         #[command(subcommand)]
         command: hl_mux::cli::MuxCommand,
     },
+    #[command(about = "Manage named remote multiplexor hosts")]
+    Hosts {
+        #[command(subcommand)]
+        command: hl_mux::cli::HostsCommand,
+    },
     #[command(about = "Print shell completions", visible_alias = "completions")]
     Completion {
         #[arg(value_enum)]
@@ -722,7 +727,17 @@ async fn run_cli(args: Args) -> Result<()> {
             connection,
         }) => {
             let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
-            return hl_mux::cli::run_mux(paths.data.join("mux"), command, connection).await;
+            return hl_mux::cli::run_mux(
+                paths.data.join("mux"),
+                paths.config.clone(),
+                command,
+                connection,
+            )
+            .await;
+        }
+        Some(CliCommand::Hosts { command }) => {
+            let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
+            return hl_mux::cli::run_hosts(paths.config, command).await;
         }
         Some(CliCommand::Automation { command }) => {
             let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;

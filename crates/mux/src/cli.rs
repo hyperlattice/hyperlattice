@@ -1,5 +1,6 @@
 use crate::attach;
 use crate::client::MuxClient;
+use crate::hosts::{self, host_infos};
 use crate::model::{CaptureFormat, PaneStatus, SplitDirection, WindowLayoutPreset};
 use crate::server::{
     ListenOptions, read_server_file, run_server_with_listen, start_detached_with_listen,
@@ -26,6 +27,12 @@ pub struct ConnectionArgs {
     pub server: Option<String>,
     #[arg(long, value_name = "TOKEN", help = "Remote multiplexor server token")]
     pub token: Option<String>,
+    #[arg(
+        long,
+        value_name = "NAME",
+        help = "Connect through a named host from `hyperlattice hosts`"
+    )]
+    pub host: Option<String>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -325,6 +332,36 @@ pub struct SpawnArgs {
     pub shell_none: Option<String>,
 }
 
+#[derive(Debug, Subcommand)]
+pub enum HostsCommand {
+    #[command(about = "Add or replace a named remote multiplexor host")]
+    Add {
+        name: String,
+        endpoint: String,
+        #[arg(
+            long,
+            value_name = "TOKEN",
+            help = "Multiplexor server token for this host"
+        )]
+        token: Option<String>,
+        #[arg(long, help = "Replace an existing host with the same name")]
+        replace: bool,
+    },
+    #[command(visible_alias = "list", about = "List named remote multiplexor hosts")]
+    Ls {
+        #[arg(long)]
+        json: bool,
+    },
+    #[command(about = "Check a named remote multiplexor host")]
+    Status {
+        name: String,
+        #[arg(long)]
+        json: bool,
+    },
+    #[command(about = "Remove a named remote multiplexor host")]
+    Remove { name: String },
+}
+
 impl SpawnArgs {
     fn request(&self) -> SpawnRequest {
         let mut argv = self.command.clone();
@@ -570,7 +607,12 @@ pub enum ServerCommand {
     Stop,
 }
 
-pub async fn run_mux(root: PathBuf, command: MuxCommand, connection: ConnectionArgs) -> Result<()> {
+pub async fn run_mux(
+    root: PathBuf,
+    config_root: PathBuf,
+    command: MuxCommand,
+    connection: ConnectionArgs,
+) -> Result<()> {
     if let MuxCommand::Server {
         command:
             ServerCommand::Run {
@@ -615,7 +657,7 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand, connection: ConnectionA
                 | ServerCommand::Stop
         }
     );
-    let client = Arc::new(connect_mux(&root, autostart, &connection).await?);
+    let client = Arc::new(connect_mux(&root, &config_root, autostart, &connection).await?);
     let custom_scrollback = match &command {
         MuxCommand::New { spawn, .. } => spawn.scrollback.is_some(),
         MuxCommand::Run { pane, .. } | MuxCommand::Split { pane, .. } => {
@@ -1157,9 +1199,25 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand, connection: ConnectionA
 
 async fn connect_mux(
     root: &Path,
+    config_root: &Path,
     autostart: bool,
     connection: &ConnectionArgs,
 ) -> Result<MuxClient> {
+    if let Some(name) = &connection.host {
+        if connection.server.is_some() || connection.token.is_some() {
+            bail!("--host cannot be combined with --server or --token");
+        }
+        let host = hosts::resolve_host(config_root, name)?;
+        let token = host
+            .token
+            .or_else(|| std::env::var("HYPERLATTICE_MUX_TOKEN").ok())
+            .ok_or_else(|| {
+                eyre!(
+                    "host {name} does not have a token; add it with `hyperlattice hosts add --replace --token` or set HYPERLATTICE_MUX_TOKEN"
+                )
+            })?;
+        return MuxClient::connect(&host.endpoint, &token).await;
+    }
     let endpoint = connection
         .server
         .clone()
@@ -1175,6 +1233,104 @@ async fn connect_mux(
             "remote mux connections need both --server and --token, or HYPERLATTICE_MUX_ENDPOINT and HYPERLATTICE_MUX_TOKEN"
         ),
     }
+}
+
+pub async fn run_hosts(config_root: PathBuf, command: HostsCommand) -> Result<()> {
+    match command {
+        HostsCommand::Add {
+            name,
+            endpoint,
+            token,
+            replace,
+        } => {
+            hosts::add_host(&config_root, &name, &endpoint, token, replace)?;
+            println!("{name}");
+        }
+        HostsCommand::Ls { json } => {
+            let hosts = hosts::load_hosts(&config_root)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&host_infos(&hosts))?);
+            } else {
+                for host in host_infos(&hosts) {
+                    println!("{}\t{}", host.name, host.endpoint);
+                }
+            }
+        }
+        HostsCommand::Status { name, json } => {
+            let host = hosts::resolve_host(&config_root, &name)?;
+            let token = host
+                .token
+                .clone()
+                .or_else(|| std::env::var("HYPERLATTICE_MUX_TOKEN").ok());
+            let status = async {
+                let Some(token) = token else {
+                    bail!("host does not have a token");
+                };
+                let client = MuxClient::connect(&host.endpoint, &token).await?;
+                client.request(Request::ServerStatus).await
+            };
+            let status = tokio::time::timeout(std::time::Duration::from_secs(5), status).await;
+            let output = match status {
+                Ok(Ok(Response::ServerStatus(status))) => json!({
+                    "name": name,
+                    "endpoint": host.endpoint,
+                    "online": true,
+                    "server": status.endpoint,
+                    "version": status.version,
+                    "pid": status.pid,
+                    "sessions": status.sessions,
+                    "panes": status.panes,
+                    "memory_bytes": status.memory_bytes,
+                    "started": status.started,
+                }),
+                Ok(Ok(_)) => json!({
+                    "name": name,
+                    "endpoint": host.endpoint,
+                    "online": false,
+                    "error": "unexpected mux response",
+                }),
+                Ok(Err(error)) => json!({
+                    "name": name,
+                    "endpoint": host.endpoint,
+                    "online": false,
+                    "error": error.to_string(),
+                }),
+                Err(_) => json!({
+                    "name": name,
+                    "endpoint": host.endpoint,
+                    "online": false,
+                    "error": "connection timed out",
+                }),
+            };
+            if json {
+                println!("{}", serde_json::to_string_pretty(&output)?);
+            } else {
+                println!("name: {}", output["name"].as_str().unwrap());
+                println!("endpoint: {}", output["endpoint"].as_str().unwrap());
+                println!(
+                    "status: {}",
+                    if output["online"].as_bool() == Some(true) {
+                        "online"
+                    } else {
+                        "offline"
+                    }
+                );
+                if output["online"].as_bool() == Some(true) {
+                    println!("server: {}", output["server"].as_str().unwrap());
+                    println!("version: {}", output["version"].as_str().unwrap());
+                    println!("sessions: {}", output["sessions"]);
+                    println!("panes: {}", output["panes"]);
+                } else {
+                    println!("error: {}", output["error"].as_str().unwrap());
+                }
+            }
+        }
+        HostsCommand::Remove { name } => {
+            hosts::remove_host(&config_root, &name)?;
+            println!("{name}");
+        }
+    }
+    Ok(())
 }
 
 async fn run_or_split(
