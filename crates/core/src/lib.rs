@@ -22,9 +22,9 @@ pub use ids::{
 pub use orchestration::{
     CloudProvider, ContextEntry, ContextScope, ContextUpdate, ContextUpdateKind, HandoffRecord,
     ORCHESTRATION_SCHEMA_VERSION, OrchestrationEvent, OrchestrationEventKind, OwnershipRecord,
-    RunBrief, SharedContext, SharedText, VerificationStatus, WorkerDescriptor, WorkerDriver,
-    WorkerLabel, WorkerProvider, WorkerStatus, context_update_json_schema,
-    context_update_json_schema_text, orchestration_event_json_schema,
+    RunBrief, SharedContext, SharedContextSnapshot, SharedText, VerificationStatus,
+    WorkerDescriptor, WorkerDriver, WorkerLabel, WorkerProvider, WorkerStatus,
+    context_update_json_schema, context_update_json_schema_text, orchestration_event_json_schema,
     orchestration_event_json_schema_text, shared_context_json_schema,
     shared_context_json_schema_text,
 };

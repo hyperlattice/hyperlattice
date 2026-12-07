@@ -683,6 +683,14 @@ pub struct SharedContext {
 }
 
 impl SharedContext {
+    pub fn snapshot(&self) -> SharedContextSnapshot {
+        SharedContextSnapshot::new(self.clone())
+    }
+
+    pub fn into_snapshot(self) -> SharedContextSnapshot {
+        SharedContextSnapshot::new(self)
+    }
+
     pub fn entry(&self, key: &str) -> Option<&ContextEntry> {
         self.entries.iter().find(|entry| entry.key.as_ref() == key)
     }
@@ -695,6 +703,31 @@ impl SharedContext {
 
     pub fn ownership(&self, worker: WorkerId) -> Option<&OwnershipRecord> {
         self.ownership.iter().find(|record| record.worker == worker)
+    }
+}
+
+/// Cheaply cloneable immutable shared-context snapshot for fan-out to workers.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(transparent)]
+pub struct SharedContextSnapshot(pub Arc<SharedContext>);
+
+impl SharedContextSnapshot {
+    pub fn new(context: SharedContext) -> Self {
+        Self(Arc::new(context))
+    }
+}
+
+impl Deref for SharedContextSnapshot {
+    type Target = SharedContext;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl From<SharedContext> for SharedContextSnapshot {
+    fn from(context: SharedContext) -> Self {
+        Self::new(context)
     }
 }
 
@@ -950,6 +983,37 @@ mod tests {
         let json = serde_json::to_string(&context).unwrap();
         let decoded: SharedContext = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded, context);
+    }
+
+    #[test]
+    fn context_snapshot_clones_share_the_same_allocation() {
+        let context = SharedContext {
+            entries: vec![ContextEntry {
+                key: Arc::from("decision"),
+                value: Arc::from("use compact schema"),
+                author_worker: None,
+                version: 7,
+                updated_at: Utc::now(),
+            }],
+            ..SharedContext::default()
+        };
+        let snapshot = context.into_snapshot();
+        let cloned = snapshot.clone();
+        assert!(Arc::ptr_eq(&snapshot.0, &cloned.0));
+        assert!(size_of::<SharedContextSnapshot>() <= 16);
+        assert_eq!(snapshot.entry("decision").unwrap().version, 7);
+    }
+
+    #[test]
+    fn context_snapshot_json_round_trips_as_context() {
+        let snapshot = SharedContext {
+            run: Some(OrchestrationRunId::from_u128(1)),
+            ..SharedContext::default()
+        }
+        .into_snapshot();
+        let json = serde_json::to_string(&snapshot).unwrap();
+        let decoded: SharedContextSnapshot = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, snapshot);
     }
 
     #[test]
