@@ -355,24 +355,37 @@ fn print_handoff(handoff: &HandoffRecord, json: bool) -> Result<()> {
     }
     println!(
         "{}\t{}\t{}",
-        handoff.worker,
+        terminal_safe(&handoff.worker),
         handoff.verification_status,
-        handoff.branch.as_deref().unwrap_or("-")
+        terminal_safe(handoff.branch.as_deref().unwrap_or("-"))
     );
-    println!("{}", handoff.summary);
+    println!("{}", terminal_safe(&handoff.summary));
     if !handoff.changed_files.is_empty() {
         println!("changed files:");
         for file in &handoff.changed_files {
-            println!("- {file}");
+            println!("- {}", terminal_safe(file));
         }
     }
     if !handoff.open_questions.is_empty() {
         println!("open questions:");
         for question in &handoff.open_questions {
-            println!("- {question}");
+            println!("- {}", terminal_safe(question));
         }
     }
     Ok(())
+}
+
+fn terminal_safe(value: &str) -> String {
+    value
+        .chars()
+        .map(|character| {
+            if character.is_control() {
+                '\u{fffd}'
+            } else {
+                character
+            }
+        })
+        .collect()
 }
 
 fn ensure_context_run(store: &ContextStore, run: OrchestrationRunId) -> Result<()> {

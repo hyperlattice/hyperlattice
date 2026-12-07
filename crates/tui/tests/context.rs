@@ -177,3 +177,35 @@ fn context_requires_a_run_selector_and_validates_missing_keys() {
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(stderr.contains("no context key missing"), "{stderr}");
 }
+
+#[test]
+fn handoff_text_output_replaces_terminal_controls() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = init_run(dir.path());
+    let output = context(
+        dir.path(),
+        &[
+            "handoff",
+            "--run",
+            &run,
+            "--worker",
+            "worker-a",
+            "--summary",
+            "done",
+            "--file",
+            "safe.rs\u{1b}[2Jspoofed.rs",
+            "--question",
+            "line one\nline two",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(0));
+
+    let output = context(
+        dir.path(),
+        &["handoff", "--run", &run, "--worker", "worker-a"],
+    );
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(!stdout.contains('\u{1b}'), "{stdout:?}");
+    assert!(stdout.contains('�'), "{stdout:?}");
+}
