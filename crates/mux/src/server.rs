@@ -317,6 +317,20 @@ struct ClipboardData {
     updated_at: chrono::DateTime<chrono::Utc>,
 }
 
+fn clipboard_revision(data: Option<&ClipboardData>) -> u64 {
+    let Some(data) = data else {
+        return 1;
+    };
+    let mut revision = 0x9e3779b97f4a7c15_u64;
+    revision = mux_list_mix_bytes(revision, data.selection.as_bytes());
+    revision = mux_list_mix_u64(revision, data.bytes.len() as u64);
+    revision = mux_list_mix_u64(
+        revision,
+        data.updated_at.timestamp_nanos_opt().unwrap_or_default() as u64,
+    );
+    mux_list_mix_bytes(revision, &data.bytes[..])
+}
+
 struct PaneCallbacks {
     replies: Vec<u8>,
     title: Option<Option<Vec<u8>>>,
@@ -531,12 +545,13 @@ impl vt100::Callbacks for PaneCallbacks {
         let selection = String::from_utf8_lossy(ty).into_owned();
         let byte_len = decoded.len();
         let mut clipboard = self.clipboard.write().unwrap();
-        clipboard.data = Some(ClipboardData {
+        let data = ClipboardData {
             selection: selection.clone(),
             bytes: bytes::Bytes::from(decoded),
             updated_at: chrono::Utc::now(),
-        });
-        clipboard.revision += 1;
+        };
+        clipboard.revision = clipboard_revision(Some(&data));
+        clipboard.data = Some(data);
         self.copied = Some((selection, byte_len));
     }
 
@@ -1436,7 +1451,7 @@ async fn handle_request(
             let mut clipboard = state.clipboard.write().unwrap();
             let existed = clipboard.data.take().is_some();
             if existed {
-                clipboard.revision += 1;
+                clipboard.revision = clipboard_revision(None);
                 drop(clipboard);
                 state.event_for("clipboard_cleared", None, None, None, serde_json::json!({}));
             }
@@ -1468,12 +1483,13 @@ fn set_clipboard(state: &Arc<ServerState>, selection: &str, data_base64: &str) -
     let bytes = base64::engine::general_purpose::STANDARD.decode(data_base64)?;
     let byte_len = bytes.len();
     let mut clipboard = state.clipboard.write().unwrap();
-    clipboard.data = Some(ClipboardData {
+    let data = ClipboardData {
         selection: selection.to_owned(),
         bytes: bytes::Bytes::from(bytes),
         updated_at: chrono::Utc::now(),
-    });
-    clipboard.revision += 1;
+    };
+    clipboard.revision = clipboard_revision(Some(&data));
+    clipboard.data = Some(data);
     state.event_for(
         "clipboard_changed",
         None,
@@ -4264,6 +4280,25 @@ mod tests {
             parser.callbacks().title,
             Some(Some(b"first window".to_vec()))
         );
+    }
+
+    #[test]
+    fn clipboard_revisions_hash_the_returned_contents() {
+        let first = ClipboardData {
+            selection: "c".into(),
+            bytes: bytes::Bytes::from_static(b"first"),
+            updated_at: chrono::Utc::now(),
+        };
+        let second = ClipboardData {
+            bytes: bytes::Bytes::from_static(b"second"),
+            ..first.clone()
+        };
+        assert_ne!(clipboard_revision(Some(&first)), 1);
+        assert_ne!(
+            clipboard_revision(Some(&first)),
+            clipboard_revision(Some(&second))
+        );
+        assert_eq!(clipboard_revision(None), 1);
     }
 
     #[test]
