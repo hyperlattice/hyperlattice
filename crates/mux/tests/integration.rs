@@ -2172,3 +2172,72 @@ async fn conditional_capture_returns_empty_payload_until_revision_changes() {
     };
     assert_ne!(changed.revision, settled.revision);
 }
+
+#[tokio::test]
+async fn pane_output_events_report_coalesced_output_invalidations() {
+    let (_temp, client) = server_client().await;
+    let Response::ServerStatus(status) = client.request(Request::ServerStatus).await.unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert!(
+        status
+            .capabilities
+            .iter()
+            .any(|capability| capability == "pane_output_events")
+    );
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("output-events".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let pane = created.pane_ids[0].clone();
+    let session = created.session_id.to_string();
+    let mut events = client.events();
+    client
+        .request(Request::SubscribeEvents {
+            session: Some(session.clone()),
+            all: false,
+            kinds: vec!["pane_output".into()],
+        })
+        .await
+        .unwrap();
+
+    client
+        .input(
+            &pane,
+            b"printf 'abcdefghij%.0s' {1..1600}; echo output-event-ready\n",
+        )
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let first = loop {
+        match tokio::time::timeout(Duration::from_millis(100), events.recv()).await {
+            Ok(Ok(event)) if event.kind == "pane_output" && event.pane.as_ref() == Some(&pane) => {
+                break event;
+            }
+            _ => {}
+        }
+        assert!(Instant::now() < deadline, "missing pane_output event");
+    };
+    assert_eq!(first.session.map(|id| id.to_string()), Some(session));
+    assert!(first.window.is_some());
+    assert!(first.data["bytes"].as_u64().unwrap() > 0);
+    assert!(first.data["dirty"].as_u64().unwrap() > 0);
+
+    let mut extra_events = 0;
+    let quiet_deadline = Instant::now() + Duration::from_millis(100);
+    while Instant::now() < quiet_deadline {
+        match tokio::time::timeout(Duration::from_millis(10), events.recv()).await {
+            Ok(Ok(event)) if event.kind == "pane_output" => extra_events += 1,
+            _ => {}
+        }
+    }
+    assert!(extra_events <= 2, "output events were not coalesced");
+}

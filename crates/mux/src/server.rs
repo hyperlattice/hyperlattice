@@ -602,6 +602,8 @@ struct PaneCore {
     output_bytes: u64,
     title: Option<String>,
     formatted_rows: Option<(u64, u16, u16, Vec<bytes::Bytes>)>,
+    output_event_scheduled: bool,
+    output_event_bytes: u64,
 }
 
 struct PaneHandle {
@@ -759,6 +761,7 @@ pub struct ServerState {
     automations: Arc<RwLock<HashMap<String, crate::wire::AutomationInfo>>>,
     automation_inflight: Arc<AtomicUsize>,
     events: broadcast::Sender<Event>,
+    output_event_subscribers: AtomicUsize,
     shutdown: Arc<Notify>,
     endpoint: String,
     token: String,
@@ -810,6 +813,7 @@ impl ServerState {
             automations: Arc::new(RwLock::new(automations)),
             automation_inflight: Arc::new(AtomicUsize::new(0)),
             events,
+            output_event_subscribers: AtomicUsize::new(0),
             shutdown: Arc::new(Notify::new()),
             endpoint,
             token,
@@ -834,6 +838,23 @@ impl ServerState {
         event.data = data;
         let _ = self.events.send(event.clone());
         self.run_automations(&event);
+    }
+
+    fn output_event(
+        &self,
+        session: &SessionId,
+        window: Option<&WindowId>,
+        pane: &PaneId,
+        bytes: u64,
+        dirty: u64,
+    ) {
+        self.event_for(
+            "pane_output",
+            Some(session),
+            window,
+            Some(pane),
+            serde_json::json!({"bytes": bytes, "dirty": dirty}),
+        );
     }
 
     fn persist_automations(&self) {
@@ -940,7 +961,11 @@ impl ServerState {
         let inner = self.inner.read().unwrap();
         ServerStatus {
             version: env!("CARGO_PKG_VERSION").into(),
-            capabilities: vec!["pane_scrollback".into(), "conditional_capture".into()],
+            capabilities: vec![
+                "pane_scrollback".into(),
+                "conditional_capture".into(),
+                "pane_output_events".into(),
+            ],
             pid: std::process::id(),
             endpoint: self.endpoint.clone(),
             sessions: inner.sessions.len(),
@@ -1518,6 +1543,8 @@ fn spawn_process(
             output_bytes: 0,
             title: None,
             formatted_rows: None,
+            output_event_scheduled: false,
+            output_event_bytes: 0,
         })),
         input: Mutex::new(Some(input.clone())),
         master: Mutex::new(Some(pty.master)),
@@ -1531,6 +1558,7 @@ fn spawn_process(
     let pane_for_read = id.clone();
     let handle_for_read = Arc::clone(&handle);
     let state_for_read = Arc::clone(state);
+    let runtime_for_read = tokio::runtime::Handle::try_current().ok();
     std::thread::spawn(move || {
         let dirty = read_dirty;
         let mut bytes = vec![0_u8; 4 * 1024];
@@ -1539,10 +1567,25 @@ fn spawn_process(
                 Ok(0) | Err(_) => break,
                 Ok(count) => count,
             };
-            let (replies, title, clipboard_copy) = {
+            let (replies, title, clipboard_copy, schedule_output_event) = {
                 let mut core = read_core.lock().unwrap();
                 core.parser.process(&bytes[..count]);
                 core.output_bytes += count as u64;
+                let schedule_output_event = if state_for_read
+                    .output_event_subscribers
+                    .load(Ordering::Relaxed)
+                    > 0
+                {
+                    core.output_event_bytes += count as u64;
+                    if core.output_event_scheduled {
+                        false
+                    } else {
+                        core.output_event_scheduled = true;
+                        true
+                    }
+                } else {
+                    false
+                };
                 let (replies, title, resize, clipboard_copy) = {
                     let callbacks = core.parser.callbacks_mut();
                     let replies = std::mem::take(&mut callbacks.replies);
@@ -1562,8 +1605,30 @@ fn spawn_process(
                     core.parser.screen_mut().set_size(rows, cols);
                 }
                 dirty.fetch_add(1, Ordering::Relaxed);
-                (replies, title, clipboard_copy)
+                (replies, title, clipboard_copy, schedule_output_event)
             };
+            if schedule_output_event && let Some(runtime) = &runtime_for_read {
+                let event_core = Arc::clone(&read_core);
+                let event_dirty = Arc::clone(&dirty);
+                let event_state = Arc::clone(&state_for_read);
+                let event_pane = pane_for_read.clone();
+                let event_handle = Arc::clone(&handle_for_read);
+                runtime.spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                    let bytes = {
+                        let mut core = event_core.lock().unwrap();
+                        core.output_event_scheduled = false;
+                        std::mem::take(&mut core.output_event_bytes)
+                    };
+                    if bytes == 0 {
+                        return;
+                    }
+                    let session = event_handle.session_id();
+                    let window = window_for_pane(&event_state, &session, &event_pane);
+                    let dirty = event_dirty.load(Ordering::Relaxed);
+                    event_state.output_event(&session, window.as_ref(), &event_pane, bytes, dirty);
+                });
+            }
             if !replies.is_empty() {
                 let _ = read_input.send(replies);
             }
@@ -3579,6 +3644,18 @@ fn window_for_pane(
         .map(|window| window.id.clone())
 }
 
+struct OutputEventSubscriptionGuard {
+    state: Arc<ServerState>,
+}
+
+impl Drop for OutputEventSubscriptionGuard {
+    fn drop(&mut self) {
+        self.state
+            .output_event_subscribers
+            .fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 fn subscribe_events(
     state: Arc<ServerState>,
     session: Option<String>,
@@ -3589,10 +3666,23 @@ fn subscribe_events(
     let session_filter = session
         .map(|target| resolve_session(&state, Some(&target)))
         .transpose()?;
+    let output_guard = event_kind_matches(&kinds, "pane_output").then(|| {
+        state
+            .output_event_subscribers
+            .fetch_add(1, Ordering::Relaxed);
+        OutputEventSubscriptionGuard {
+            state: Arc::clone(&state),
+        }
+    });
     let mut events = state.events.subscribe();
     tokio::spawn(async move {
+        let _output_guard = output_guard;
         loop {
-            match events.recv().await {
+            let received = tokio::select! {
+                received = events.recv() => received,
+                () = outgoing.closed() => break,
+            };
+            match received {
                 Ok(event) => {
                     if !all && event.kind.starts_with("client_") {
                         continue;
