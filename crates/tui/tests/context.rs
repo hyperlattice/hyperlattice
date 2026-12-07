@@ -254,6 +254,19 @@ fn human_readable_get_replaces_terminal_controls() {
 }
 
 #[test]
+fn human_readable_get_preserves_crlf_line_endings() {
+    let dir = tempfile::tempdir().unwrap();
+    assert_ok(&context(
+        dir.path(),
+        "worker-a",
+        &["set", "crlf", "before\r\nafter", "--run", RUN],
+    ));
+    let output = context(dir.path(), "reader", &["get", "crlf", "--run", RUN]);
+    assert_ok(&output);
+    assert_eq!(output.stdout, b"before\r\nafter\n");
+}
+
+#[test]
 fn preamble_replaces_terminal_controls_from_handoffs() {
     let dir = tempfile::tempdir().unwrap();
     assert_ok(&context(

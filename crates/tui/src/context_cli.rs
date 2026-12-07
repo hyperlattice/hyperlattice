@@ -192,24 +192,35 @@ fn context_worker(explicit: Option<String>) -> Result<WorkerLabel> {
 }
 
 fn terminal_safe(value: &str) -> Cow<'_, str> {
-    fn safe(character: char) -> bool {
-        character == '\n' || character == '\t' || !character.is_control()
+    fn has_unsafe_control(value: &str) -> bool {
+        let mut characters = value.chars().peekable();
+        while let Some(character) = characters.next() {
+            if character == '\r' {
+                if characters.peek() != Some(&'\n') {
+                    return true;
+                }
+            } else if character != '\n' && character != '\t' && character.is_control() {
+                return true;
+            }
+        }
+        false
     }
-    if value.chars().all(safe) {
+
+    if !has_unsafe_control(value) {
         return Cow::Borrowed(value);
     }
-    Cow::Owned(
-        value
-            .chars()
-            .map(|character| {
-                if safe(character) {
-                    character
-                } else {
-                    '\u{fffd}'
-                }
-            })
-            .collect(),
-    )
+    let mut sanitized = String::with_capacity(value.len());
+    let mut characters = value.chars().peekable();
+    while let Some(character) = characters.next() {
+        if character == '\r' && characters.peek() == Some(&'\n') {
+            sanitized.push('\r');
+        } else if character == '\n' || character == '\t' || !character.is_control() {
+            sanitized.push(character);
+        } else {
+            sanitized.push('\u{fffd}');
+        }
+    }
+    Cow::Owned(sanitized)
 }
 
 fn print_json_line(value: &impl serde::Serialize) -> Result<()> {
