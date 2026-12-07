@@ -95,7 +95,7 @@ hyperlattice orchestrate events [--run <id>] [--json]
 Support both **native external CLIs** and **Hyperlattice-native child workers** under the same worker interface, with seamless physical CLI access:
 
 ### 1. Structured-First + Native Attach (Claude Code, Codex, Devin, Cursor, Hyperlattice)
-- Delegated turns run through the structured/headless path (`hyperlattice exec --session <id> --worktree --json`, ACP, Codex app-server, or provider CLI print/resume mode) so the orchestrator receives exact turn boundaries, exit codes, git diffs, and token/cost usage.
+- Delegated turns run through the structured/headless path (`hyperlattice exec --session <id> --worktree --json`, ACP, Codex app-server, or provider CLI print/resume mode) so the orchestrator receives exact turn boundaries, exit codes, git diffs, and whatever token or cost usage that provider reports. See [Usage the orchestrator can record](#usage-the-orchestrator-can-record).
 - `hyperlattice orchestrate attach <label>` launches the provider's physical CLI directly against the same underlying session (e.g., `claude --resume <id>`, `codex resume <id>`, `devin --cloud -r <id>`), then reconciles new turns back into `hl-engine` on exit.
 
 ### 2. Live PTY via `hl-mux` (Pi, agy, native interactive Claude/Codex/Devin)
@@ -104,7 +104,22 @@ Support both **native external CLIs** and **Hyperlattice-native child workers** 
 - Add pluggable status/idle detection (OSC / Program Status Protocol hooks + optional CLI-specific hooks + configurable idle heuristic) so the orchestrator can distinguish `Running`, `WaitingForApproval`, and `Idle` without brittle screen-scraping.
 
 ### 3. Hyperlattice-on-Hyperlattice Workers
-- `--driver structured --provider hyperlattice` (or specifying any configured account slot) spawns child `hyperlattice exec` workers, letting one Hyperlattice lead coordinate multiple isolated Hyperlattice workers across different accounts/models/worktrees with full quota awareness.
+- `--driver structured --provider hyperlattice` (or specifying any configured account slot) spawns child `hyperlattice exec` workers, letting one Hyperlattice lead coordinate multiple isolated Hyperlattice workers across different accounts, models, and worktrees. Quota bars follow the provider rules below.
+
+### Usage the orchestrator can record
+
+Account meters and per-turn totals come from different places. A worker status payload should carry only the fields that the provider returns.
+
+| Provider | Plan quota in Accounts & usage | Tokens in the last 5 hours and 7 days | Per-turn usage on a structured worker |
+| --- | --- | --- | --- |
+| Codex | Short and long windows from `account/rateLimits/read` | Codex session logs | App-server `tokenUsage` |
+| Devin | Daily and weekly windows from the Devin account status service | Not summed from local logs | Whatever the CLI reports on the turn |
+| Claude | None. `claude auth status --json` returns identity only, so the meter stays empty | Claude project logs | Whatever the CLI reports on the turn |
+| Cursor | None. `agent status --format json` and `agent about --format json` return email and plan only. The reader stores an empty window list, and the meter shows **Connected · no quota** | Not summed. `~/.cursor/acp-sessions` is imported as chat history and skipped by the spend scan | ACP `usage_update` when the agent sends `used`, `size`, `inputTokens`, `outputTokens`, or `cost` |
+
+Cursor does show plan usage. Inside an interactive `agent` session, `/usage` shows included usage, on-demand spend, and the billing-cycle reset. The same numbers are on the Cursor web dashboard. Hyperlattice cannot poll either one. `agent status --format json` reports `isAuthenticated` and account identity. It does not report remaining quota, used percent, or a reset time. There is no documented JSON equivalent of Codex `account/rateLimits/read` or the Devin status service.
+
+The orchestrator should treat a Cursor account with no quota windows as the current Cursor CLI, not as a failed usage read. Record per-turn tokens and cost when an ACP `usage_update` arrives. Leave the account meter empty until Cursor exposes plan usage outside the interactive `/usage` screen.
 
 ---
 
