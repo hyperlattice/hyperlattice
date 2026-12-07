@@ -130,7 +130,7 @@ fn seed(root: &Path, entries: usize, value_len: usize) -> Result<String, String>
         let mut insert = transaction
             .prepare(
                 "INSERT INTO entries(scope, key, value, value_preview, author_worker, version, updated_at)
-                 VALUES (?1, ?2, ?3, substr(?3, 1, 160), 'bench', 1, 0)",
+                 VALUES (?1, ?2, ?3, substr(?3, 1, 160), '00000000-0000-0000-0000-0000000000aa', 1, 0)",
             )
             .map_err(|error| error.to_string())?;
         let scope = scope().storage_key();
