@@ -17,23 +17,16 @@ impl ContextStore {
         let mut output = String::with_capacity(max_bytes.min(4096));
         push_bounded(&mut output, "# Shared context\n", max_bytes);
         push_bounded(&mut output, &format!("Scope: {scope}\n"), max_bytes);
-        if let Some(brief) = self.brief(scope)? {
-            push_bounded(&mut output, &format!("Goal: {}\n", brief.goal), max_bytes);
-            if !brief.constraints.is_empty() {
-                push_bounded(&mut output, "Constraints:\n", max_bytes);
-                for constraint in &brief.constraints {
-                    push_bounded(&mut output, &format!("- {constraint}\n"), max_bytes);
-                }
-            }
-            if !brief.verification_commands.is_empty() {
-                push_bounded(&mut output, "Verification commands:\n", max_bytes);
-                for command in &brief.verification_commands {
-                    push_bounded(&mut output, &format!("- {command}\n"), max_bytes);
-                }
-            }
+        let brief_preview = self
+            .connection
+            .prepare_cached("SELECT preamble_preview FROM briefs INDEXED BY briefs_scope_preamble WHERE scope = ?1")?
+            .query_row(params![scope.storage_key()], |row| row.get::<_, String>(0))
+            .optional()?;
+        if let Some(brief_preview) = brief_preview {
+            push_bounded(&mut output, &brief_preview, max_bytes);
         }
         let mut ownership_statement = self.connection.prepare_cached(
-            "SELECT worker_label, owned_globs_preview FROM ownership WHERE scope = ?1 ORDER BY worker",
+            "SELECT worker, owned_globs_preview FROM ownership WHERE scope = ?1 ORDER BY worker",
         )?;
         let mut ownership_rows = ownership_statement.query(params![scope.storage_key()])?;
         let mut wrote_ownership = false;
@@ -57,7 +50,7 @@ impl ContextStore {
                     &mut output,
                     &format!(
                         "- {} [{}]: {}\n",
-                        handoff.label,
+                        handoff.worker,
                         status_name(handoff.verification_status),
                         handoff.summary_preview
                     ),
