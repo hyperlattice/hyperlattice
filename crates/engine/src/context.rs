@@ -121,19 +121,8 @@ impl Drop for ConsistentRead<'_> {
 
 
 
-pub(super) fn ensure_latest_event_projection(connection: &mut Connection) -> Result<()> {
-    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let applied: Option<i64> = transaction
-        .query_row(
-            "SELECT applied_at FROM context_migrations WHERE name = 'latest-events-v1'",
-            [],
-            |row| row.get(0),
-        )
-        .optional()?;
-    if applied.is_some() {
-        transaction.commit()?;
-        return Ok(());
-    }
+pub(super) fn replace_latest_event_projection(transaction: &Transaction<'_>) -> Result<()> {
+    transaction.execute("DELETE FROM context_latest_events", [])?;
     transaction.execute(
         "INSERT OR REPLACE INTO context_latest_events(scope, kind, subject_key, subject_worker, id)
          SELECT scope, kind,
@@ -147,9 +136,68 @@ pub(super) fn ensure_latest_event_projection(connection: &mut Connection) -> Res
         [],
     )?;
     transaction.execute(
-        "INSERT INTO context_migrations(name, applied_at) VALUES ('latest-events-v1', ?1)",
+        "INSERT OR REPLACE INTO context_migrations(name, applied_at) VALUES ('latest-events-v1', ?1)",
         params![now_ms()],
     )?;
+    Ok(())
+}
+
+pub(super) fn ensure_canonical_event_workers(connection: &mut Connection) -> Result<()> {
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let applied: Option<i64> = transaction
+        .query_row(
+            "SELECT applied_at FROM context_migrations WHERE name = 'canonical-event-workers-v1'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if applied.is_some() {
+        transaction.commit()?;
+        return Ok(());
+    }
+    let events: Vec<(i64, String)> = {
+        let mut statement = transaction
+            .prepare("SELECT id, worker FROM context_events WHERE worker IS NOT NULL")?;
+        let rows = statement.query_map([], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })?;
+        rows.collect::<std::result::Result<_, _>>()?
+    };
+    for (id, worker) in events {
+        let Ok(parsed) = worker.parse::<uuid::Uuid>() else {
+            continue;
+        };
+        let canonical = parsed.to_string();
+        if canonical != worker {
+            transaction.execute(
+                "UPDATE context_events SET worker = ?2 WHERE id = ?1",
+                params![id, canonical],
+            )?;
+        }
+    }
+    replace_latest_event_projection(&transaction)?;
+    transaction.execute(
+        "INSERT INTO context_migrations(name, applied_at) VALUES ('canonical-event-workers-v1', ?1)",
+        params![now_ms()],
+    )?;
+    transaction.commit()?;
+    Ok(())
+}
+
+pub(super) fn ensure_latest_event_projection(connection: &mut Connection) -> Result<()> {
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let applied: Option<i64> = transaction
+        .query_row(
+            "SELECT applied_at FROM context_migrations WHERE name = 'latest-events-v1'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if applied.is_some() {
+        transaction.commit()?;
+        return Ok(());
+    }
+    replace_latest_event_projection(&transaction)?;
     transaction.commit()?;
     Ok(())
 }
@@ -958,6 +1006,41 @@ mod tests {
                 .worker_updates_since(scope(), ContextUpdateKind::Entry, worker_a, 0, 10)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn worker_filtered_updates_canonicalize_legacy_uppercase_event_workers() {
+        let (dir, store) = store();
+        drop(store);
+        let database = dir.path().join("context.sqlite3");
+        let connection = Connection::open(&database).unwrap();
+        let uppercase = uuid::Uuid::from_u128(0xab).to_string().to_uppercase();
+        connection
+            .execute(
+                "INSERT INTO context_events(scope, kind, key, worker, updated_at)
+                 VALUES (?1, 'handoff', NULL, ?2, 0)",
+                params![scope().storage_key(), uppercase],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "DELETE FROM context_migrations WHERE name = 'canonical-event-workers-v1'",
+                [],
+            )
+            .unwrap();
+        drop(connection);
+
+        let store = ContextStore::open_database(&database).unwrap();
+        let worker = WorkerId::from_u128(0xab);
+        let updates = store
+            .worker_updates_since(scope(), ContextUpdateKind::Handoff, worker, 0, 10)
+            .unwrap();
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].worker, Some(worker));
+        let updates = store
+            .coalesced_worker_updates_since(scope(), ContextUpdateKind::Handoff, worker, 0, 10)
+            .unwrap();
+        assert_eq!(updates.len(), 1);
     }
 
     #[test]

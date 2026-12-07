@@ -122,6 +122,7 @@ impl ContextStore {
                 ON context_latest_events(scope, kind, id);",
         )?;
         migrate_context_schema(&mut connection)?;
+        ensure_canonical_event_workers(&mut connection)?;
         ensure_latest_event_projection(&mut connection)?;
         connection.execute_batch(
             "CREATE INDEX IF NOT EXISTS handoffs_scope_preamble
