@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Notify, broadcast, mpsc, watch};
+use tokio::sync::{Notify, broadcast, mpsc, oneshot, watch};
 use uuid::Uuid;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -127,6 +127,12 @@ pub async fn run_server_with_listen(
         let _ = std::fs::remove_file(server_file(&root));
     }
     state.shutdown_complete.send_replace(true);
+    let mut stop_responses = state.stop_response_count.subscribe();
+    while *stop_responses.borrow_and_update() != 0 {
+        if stop_responses.changed().await.is_err() {
+            break;
+        }
+    }
     Ok(())
 }
 
@@ -774,6 +780,7 @@ pub struct ServerState {
     events: broadcast::Sender<Event>,
     shutdown: Arc<Notify>,
     shutdown_complete: watch::Sender<bool>,
+    stop_response_count: watch::Sender<usize>,
     endpoint: String,
     token: String,
     scrollback: usize,
@@ -823,6 +830,7 @@ impl ServerState {
     ) -> Self {
         let (events, _) = broadcast::channel(1024);
         let (shutdown_complete, _) = watch::channel(false);
+        let (stop_response_count, _) = watch::channel(0);
         let automations = load_automations(&root);
         let persistence = MetadataPersistence::open(&root)
             .map_err(|error| {
@@ -842,6 +850,7 @@ impl ServerState {
             events,
             shutdown: Arc::new(Notify::new()),
             shutdown_complete,
+            stop_response_count,
             endpoint,
             token,
             scrollback,
@@ -1049,6 +1058,31 @@ fn rss_bytes() -> Option<u64> {
     }
 }
 
+pub(crate) struct OutgoingFrame {
+    frame: Frame,
+    flushed: Option<oneshot::Sender<()>>,
+}
+
+impl OutgoingFrame {
+    fn new(frame: Frame) -> Self {
+        Self {
+            frame,
+            flushed: None,
+        }
+    }
+
+    fn acknowledged(frame: Frame) -> (Self, oneshot::Receiver<()>) {
+        let (sender, receiver) = oneshot::channel();
+        (
+            Self {
+                frame,
+                flushed: Some(sender),
+            },
+            receiver,
+        )
+    }
+}
+
 async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result<()> {
     stream.set_nodelay(true)?;
     let (mut reader, mut writer) = tokio::io::split(stream);
@@ -1087,10 +1121,14 @@ async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result
     )?;
     wire::write_frame(&mut writer, &ok).await?;
 
-    let (outgoing, mut outgoing_rx) = mpsc::channel::<Frame>(256);
+    let (outgoing, mut outgoing_rx) = mpsc::channel::<OutgoingFrame>(256);
     let writer_task = tokio::spawn(async move {
-        while let Some(frame) = outgoing_rx.recv().await {
-            if wire::write_frame(&mut writer, &frame).await.is_err() {
+        while let Some(mut outgoing_frame) = outgoing_rx.recv().await {
+            let result = wire::write_frame(&mut writer, &outgoing_frame.frame).await;
+            if let Some(flushed) = outgoing_frame.flushed.take() {
+                let _ = flushed.send(());
+            }
+            if result.is_err() {
                 break;
             }
         }
@@ -1102,16 +1140,34 @@ async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result
                 let envelope: RequestEnvelope = frame.parse_json()?;
                 let state = Arc::clone(&state);
                 let outgoing = outgoing.clone();
+                let stop_request = matches!(envelope.op, Request::ServerStop);
                 tokio::spawn(async move {
-                    let response = match handle_request(state, envelope.op, outgoing.clone()).await
-                    {
+                    let result =
+                        handle_request(Arc::clone(&state), envelope.op, outgoing.clone()).await;
+                    let response = match result {
                         Ok(response) => ResponseEnvelope::ok(envelope.request_id, response),
                         Err(error) => {
                             ResponseEnvelope::error(envelope.request_id, error.to_string())
                         }
                     };
                     if let Ok(frame) = Frame::json(wire::FRAME_RESPONSE, &response) {
+                        let mut flushed = None;
+                        let frame = if stop_request {
+                            let (frame, receiver) = OutgoingFrame::acknowledged(frame);
+                            flushed = Some(receiver);
+                            frame
+                        } else {
+                            OutgoingFrame::new(frame)
+                        };
                         let _ = outgoing.send(frame).await;
+                        if let Some(flushed) = flushed {
+                            let _ = flushed.await;
+                        }
+                    }
+                    if stop_request {
+                        state
+                            .stop_response_count
+                            .send_modify(|count| *count = count.saturating_sub(1));
                     }
                 });
             }
@@ -1157,13 +1213,14 @@ impl FromStrLenient for PaneId {
 async fn handle_request(
     state: Arc<ServerState>,
     op: Request,
-    outgoing: mpsc::Sender<Frame>,
+    outgoing: mpsc::Sender<OutgoingFrame>,
 ) -> Result<Response> {
     match op {
         Request::Ping => Ok(Response::Pong),
         Request::ServerStatus => Ok(Response::ServerStatus(state.status())),
         Request::ServerStop => {
             let mut complete = state.shutdown_complete.subscribe();
+            state.stop_response_count.send_modify(|count| *count += 1);
             state.shutdown.notify_waiters();
             if !*complete.borrow_and_update() {
                 let _ = complete.changed().await;
@@ -3946,7 +4003,7 @@ fn subscribe_events(
     session: Option<String>,
     all: bool,
     kinds: Vec<String>,
-    outgoing: mpsc::Sender<Frame>,
+    outgoing: mpsc::Sender<OutgoingFrame>,
 ) -> Result<()> {
     let session_filter = session
         .map(|target| resolve_session(&state, Some(&target)))
@@ -3971,7 +4028,7 @@ fn subscribe_events(
                     let Ok(frame) = wire::encode_event(&event) else {
                         continue;
                     };
-                    if outgoing.try_send(frame).is_err() {
+                    if outgoing.try_send(OutgoingFrame::new(frame)).is_err() {
                         break;
                     }
                 }
@@ -3983,10 +4040,10 @@ fn subscribe_events(
     Ok(())
 }
 
-pub async fn render_attached(
+pub(crate) async fn render_attached(
     state: Arc<ServerState>,
     session_id: SessionId,
-    outgoing: mpsc::Sender<Frame>,
+    outgoing: mpsc::Sender<OutgoingFrame>,
 ) {
     let mut interval = tokio::time::interval(std::time::Duration::from_millis(16));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -4003,7 +4060,7 @@ pub async fn render_attached(
                     kind: wire::FRAME_SNAPSHOT,
                     payload: encode_snapshot(&snapshot),
                 };
-                if outgoing.try_send(frame).is_err() {
+                if outgoing.try_send(OutgoingFrame::new(frame)).is_err() {
                     tokio::time::sleep(std::time::Duration::from_millis(16)).await;
                 }
             }

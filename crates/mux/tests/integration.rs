@@ -36,6 +36,34 @@ async fn server_client() -> (TempDir, MuxClient) {
 }
 
 #[tokio::test]
+async fn standalone_runtime_sends_stop_acknowledgment() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().to_path_buf();
+    let server_root = root.clone();
+    let server = std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(run_server(server_root, 100))
+            .unwrap();
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let client = loop {
+        if let Ok(client) = MuxClient::connect_root(&root, false).await {
+            break client;
+        }
+        assert!(Instant::now() < deadline, "server did not start");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    let response = client.request(Request::ServerStop).await.unwrap();
+    assert!(matches!(response, Response::ServerStopped));
+    tokio::task::spawn_blocking(move || server.join().unwrap())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn direct_input_frames_reach_panes() {
     let (_temp, client) = server_client().await;
     let Response::CreatedSession(created) = client
