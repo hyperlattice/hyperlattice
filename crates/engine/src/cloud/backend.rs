@@ -12,6 +12,7 @@ use super::tail::{CloudWorkerCache, CloudWorkerCacheSet, WorkerStatusSnapshot};
 use super::types::{CreateSessionRequest, DevinSession, SessionsQuery, SessionsSyncState};
 use std::collections::HashMap;
 use std::ffi::OsStr;
+use std::sync::Arc;
 
 /// Cohesive Devin Cloud worker backend used by the orchestrator. API transport
 /// is preferred because it returns structured metadata; the CLI transport is
