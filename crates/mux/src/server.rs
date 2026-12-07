@@ -914,11 +914,11 @@ impl ServerState {
         for mut automation in matches {
             let output_inflight =
                 (event.kind == "pane_output").then(|| Arc::clone(&self.output_automation_inflight));
-            if let Some(output_inflight) = &output_inflight {
-                if output_inflight.fetch_add(1, Ordering::Relaxed) >= 1 {
-                    output_inflight.fetch_sub(1, Ordering::Relaxed);
-                    continue;
-                }
+            if let Some(output_inflight) = &output_inflight
+                && output_inflight.fetch_add(1, Ordering::Relaxed) >= 1
+            {
+                output_inflight.fetch_sub(1, Ordering::Relaxed);
+                continue;
             }
             let inflight = Arc::clone(&self.automation_inflight);
             if inflight.fetch_add(1, Ordering::Relaxed) >= MAX_AUTOMATION_PROCESSES {
@@ -1191,7 +1191,16 @@ async fn handle_request(
             new_window,
             focus,
         } => move_pane(
-            &state, &pane, session, window, direction, ratio, new_window, focus,
+            &state,
+            &pane,
+            session,
+            window,
+            MovePaneOptions {
+                direction,
+                ratio,
+                new_window,
+                focus,
+            },
         )
         .map(Response::CreatedPane),
         Request::CloseWindow { target, session } => {
@@ -2485,16 +2494,26 @@ fn flush_output_event_batch(state: &Arc<ServerState>, pane: &Arc<PaneHandle>) {
     state.output_event(&session, window.as_ref(), &pane.id, bytes, dirty);
 }
 
+struct MovePaneOptions {
+    direction: Option<SplitDirection>,
+    ratio: u8,
+    new_window: bool,
+    focus: bool,
+}
+
 fn move_pane(
     state: &Arc<ServerState>,
     pane_target: &str,
     session_target: Option<String>,
     window_target: Option<String>,
-    direction: Option<SplitDirection>,
-    ratio: u8,
-    new_window: bool,
-    focus: bool,
+    options: MovePaneOptions,
 ) -> Result<CreatedPane> {
+    let MovePaneOptions {
+        direction,
+        ratio,
+        new_window,
+        focus,
+    } = options;
     if !(1..=99).contains(&ratio) {
         bail!("--ratio must be between 1 and 99");
     }
