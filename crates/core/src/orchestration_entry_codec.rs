@@ -633,6 +633,17 @@ pub fn decode_context_entry_journal(
 ) -> Result<Vec<ContextEntry>, EntryJournalCodecError> {
     struct DecodeVisitor {
         entries: Vec<ContextEntry>,
+        strings: HashMap<Arc<str>, Arc<str>>,
+    }
+    impl DecodeVisitor {
+        fn intern(&mut self, text: &str) -> Arc<str> {
+            if let Some(shared) = self.strings.get(text) {
+                return shared.clone();
+            }
+            let shared: Arc<str> = Arc::from(text);
+            self.strings.insert(shared.clone(), shared.clone());
+            shared
+        }
     }
     impl ContextEntryJournalVisitor for DecodeVisitor {
         fn context_entry(
@@ -643,9 +654,11 @@ pub fn decode_context_entry_journal(
             version: u64,
             updated_at: CompactTimestamp,
         ) {
+            let key = self.intern(key);
+            let value = self.intern(value);
             self.entries.push(ContextEntry {
-                key: Arc::from(key),
-                value: Arc::from(value),
+                key,
+                value,
                 author_worker,
                 version,
                 updated_at: updated_at.to_datetime(),
@@ -660,7 +673,10 @@ pub fn decode_context_entry_journal(
     entries
         .try_reserve(entry_count)
         .map_err(|_| EntryJournalCodecError::AllocationFailed)?;
-    let mut visitor = DecodeVisitor { entries };
+    let mut visitor = DecodeVisitor {
+        entries,
+        strings: HashMap::new(),
+    };
     scan_context_entry_journal(bytes, &mut visitor)?;
     Ok(visitor.entries)
 }
@@ -780,6 +796,25 @@ mod tests {
         scan_context_entry_journal_lz4(&compressed, &mut visitor).unwrap();
         assert_eq!(visitor.count, entries.len());
         assert_eq!(visitor.versions, 36);
+    }
+
+    #[test]
+    fn decoded_repeated_text_shares_allocations() {
+        let shared_key: Arc<str> = Arc::from("shared-key");
+        let shared_value: Arc<str> = Arc::from("shared-value");
+        let entries = (0..4)
+            .map(|index| ContextEntry {
+                key: Arc::from(shared_key.as_ref()),
+                value: Arc::from(shared_value.as_ref()),
+                author_worker: None,
+                version: index as u64,
+                updated_at: time(),
+            })
+            .collect::<Vec<_>>();
+        let decoded =
+            decode_context_entry_journal(&encode_context_entry_journal(&entries).unwrap()).unwrap();
+        assert!(Arc::ptr_eq(&decoded[0].key, &decoded[1].key));
+        assert!(Arc::ptr_eq(&decoded[0].value, &decoded[1].value));
     }
 
     #[test]
