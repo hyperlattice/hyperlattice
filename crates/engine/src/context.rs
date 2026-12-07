@@ -207,6 +207,7 @@ impl ContextStore {
                 worker TEXT NOT NULL,
                 glob_index INTEGER NOT NULL,
                 literal_prefix TEXT NOT NULL,
+                worktree_path TEXT NOT NULL DEFAULT '',
                 PRIMARY KEY (scope, root_component, worker, glob_index)
             ) STRICT, WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS context_events (
@@ -807,7 +808,13 @@ impl ContextStore {
             "DELETE FROM ownership_glob_index WHERE scope = ?1 AND worker = ?2",
             params![scope_key, worker],
         )?;
-        insert_ownership_index_rows(&transaction, &scope_key, &worker, &requested_globs)?;
+        insert_ownership_index_rows(
+            &transaction,
+            &scope_key,
+            &worker,
+            worktree_path,
+            &requested_globs,
+        )?;
         insert_event(
             &transaction,
             &scope_key,
@@ -1355,6 +1362,18 @@ pub fn canonicalize_worktree_path(path: &Path) -> PathBuf {
     dunce::canonicalize(path).unwrap_or_else(|_| normalize_path_components(dunce::simplified(path)))
 }
 
+fn canonicalize_changed_path(path: &Path) -> PathBuf {
+    if let Ok(canonical) = dunce::canonicalize(path) {
+        return canonical;
+    }
+    if let (Some(parent), Some(file_name)) = (path.parent(), path.file_name())
+        && let Ok(canonical_parent) = dunce::canonicalize(parent)
+    {
+        return canonical_parent.join(file_name);
+    }
+    normalize_path_components(dunce::simplified(path))
+}
+
 pub fn normalize_path_components(path: &Path) -> PathBuf {
     let mut normalized = PathBuf::new();
     for component in path.components() {
@@ -1448,14 +1467,19 @@ fn fold_ownership_edit_overlaps_in<T>(
     mut fold: impl FnMut(T, OwnershipEditOverlap) -> T,
 ) -> Result<T> {
     let scope_key = scope.storage_key();
+    let worktree_root = worktree_root.map(canonicalize_worktree_path);
     let mut normalized_files = Vec::with_capacity(changed_files.len());
     let mut seen_files = std::collections::HashSet::new();
     for (index, changed_path) in changed_files.iter().enumerate() {
         let changed_file = normalized_changed_file(changed_path)?;
+        let match_path = if changed_path.is_absolute() {
+            canonicalize_changed_path(changed_path)
+        } else {
+            changed_path.clone()
+        };
         let project_relative = if changed_path.is_absolute() {
-            worktree_root.and_then(|root| {
-                let root = normalize_path_components(root);
-                normalize_path_components(changed_path)
+            worktree_root.as_ref().and_then(|root| {
+                match_path
                     .strip_prefix(root)
                     .ok()
                     .and_then(|relative| normalized_changed_file(relative).ok())
@@ -1468,30 +1492,50 @@ fn fold_ownership_edit_overlaps_in<T>(
         } else {
             changed_file.clone()
         };
+        let absolute_path = if changed_path.is_absolute() {
+            match_path.to_string_lossy().into_owned()
+        } else {
+            String::new()
+        };
         if seen_files.insert((changed_file.clone(), changed_path.is_absolute())) {
-            normalized_files.push((index, changed_file, scan_file, project_relative));
+            normalized_files.push((
+                index,
+                changed_file,
+                scan_file,
+                project_relative,
+                match_path,
+                absolute_path,
+            ));
         }
     }
-    normalized_files.sort_by(|(_, first, _, _), (_, second, _, _)| first.cmp(second));
+    normalized_files.sort_by(|(_, first, _, _, _, _), (_, second, _, _, _, _)| first.cmp(second));
     let mut candidates = connection.prepare_cached(
         "SELECT candidates.worker, candidates.glob_index, candidates.literal_prefix,
                 json_extract(
                     ownership.owned_globs_json,
                     '$[' || candidates.glob_index || ']'
                 ),
-                ownership.worktree_path, ownership.worker_label
+                candidates.worktree_path, ownership.worker_label
          FROM (
-            SELECT worker, glob_index, literal_prefix
+            SELECT worker, glob_index, literal_prefix, worktree_path
             FROM ownership_glob_index
             WHERE scope = ?1 AND ?2 <> '' AND root_component = ?2
-            UNION ALL
-            SELECT worker, glob_index, literal_prefix
+            UNION
+            SELECT worker, glob_index, literal_prefix, worktree_path
             FROM ownership_glob_index
             WHERE scope = ?1 AND ?2 <> '' AND root_component = ''
-            UNION ALL
-            SELECT worker, glob_index, literal_prefix
+            UNION
+            SELECT worker, glob_index, literal_prefix, worktree_path
             FROM ownership_glob_index
             WHERE scope = ?1 AND ?2 = ''
+            UNION
+            SELECT worker, glob_index, literal_prefix, worktree_path
+            FROM ownership_glob_index
+            WHERE scope = ?1 AND ?4 <> '' AND worktree_path <> '' AND (
+                worktree_path = ?4
+                OR substr(?4, 1, length(worktree_path) + 1) = worktree_path || '/'
+                OR substr(?4, 1, length(worktree_path) + 1) = worktree_path || '\\'
+            )
          ) candidates
          JOIN ownership ON ownership.scope = ?1 AND ownership.worker = candidates.worker
          WHERE ?3 = ''
@@ -1499,12 +1543,19 @@ fn fold_ownership_edit_overlaps_in<T>(
             OR candidates.literal_prefix = ?3
             OR substr(?3, 1, length(candidates.literal_prefix) + 1) = candidates.literal_prefix || '/'
             OR substr(candidates.literal_prefix, 1, length(?3) + 1) = ?3 || '/'
+            OR (?4 <> '' AND candidates.worktree_path <> '' AND (
+                candidates.worktree_path = ?4
+                OR substr(?4, 1, length(candidates.worktree_path) + 1) = candidates.worktree_path || '/'
+                OR substr(?4, 1, length(candidates.worktree_path) + 1) = candidates.worktree_path || '\'
+            ))
          ORDER BY candidates.worker, candidates.glob_index",
     )?;
     let mut matcher_cache: std::collections::HashMap<Arc<str>, Arc<globset::GlobMatcher>> =
         std::collections::HashMap::new();
     let mut acc = init;
-    for (index, changed_file, scan_file, project_relative) in normalized_files {
+    for (index, changed_file, scan_file, project_relative, match_path, absolute_path) in
+        normalized_files
+    {
         let changed_path = &changed_files[index];
         let changed_prefix = if scan_file.is_empty() {
             String::new()
@@ -1512,7 +1563,12 @@ fn fold_ownership_edit_overlaps_in<T>(
             ownership_literal_prefix(&scan_file)
         };
         let changed_root = ownership_root_component(&changed_prefix);
-        let mut rows = candidates.query(params![scope_key, changed_root, changed_prefix])?;
+        let mut rows = candidates.query(params![
+            scope_key,
+            changed_root,
+            changed_prefix,
+            absolute_path
+        ])?;
         while let Some(row) = rows.next()? {
             let worker = row.get::<_, String>(0)?;
             if exclude_worker.is_some_and(|excluded| excluded.to_string() == worker) {
@@ -1520,9 +1576,6 @@ fn fold_ownership_edit_overlaps_in<T>(
             }
             let _glob_index = row.get::<_, i64>(1)? as usize;
             let owned_prefix = row.get::<_, String>(2)?;
-            if !literal_prefixes_overlap(&changed_prefix, &owned_prefix) {
-                continue;
-            }
             let owned_glob = row.get::<_, Option<String>>(3)?;
             let worktree_path = row.get::<_, Option<String>>(4)?;
             let label = row.get::<_, String>(5)?;
@@ -1554,14 +1607,22 @@ fn fold_ownership_edit_overlaps_in<T>(
                 Some(matcher) => matcher.is_match(candidate),
                 None => candidate == normalized_glob.as_ref(),
             };
-            let matches_worktree_relative = changed_path.is_absolute()
-                && worktree_path.as_deref().is_some_and(|worktree| {
-                    changed_path
+            let worktree_relative = if changed_path.is_absolute() {
+                worktree_path.as_deref().and_then(|worktree| {
+                    match_path
                         .strip_prefix(worktree)
                         .ok()
                         .and_then(|relative| normalized_changed_file(relative).ok())
-                        .is_some_and(|relative| glob_matches(&relative))
-                });
+                })
+            } else {
+                None
+            };
+            if !literal_prefixes_overlap(&changed_prefix, &owned_prefix)
+                && worktree_relative.is_none()
+            {
+                continue;
+            }
+            let matches_worktree_relative = worktree_relative.as_deref().is_some_and(&glob_matches);
             let matches_project_relative = project_relative.as_deref().is_some_and(&glob_matches);
             if !glob_matches(&changed_file)
                 && !matches_worktree_relative
@@ -1632,12 +1693,13 @@ fn insert_ownership_index_rows(
     connection: &Connection,
     scope: &str,
     worker: &str,
+    worktree_path: &str,
     globs: &[String],
 ) -> Result<()> {
     let mut statement = connection.prepare_cached(
         "INSERT INTO ownership_glob_index(
-            scope, root_component, worker, glob_index, literal_prefix
-         ) VALUES (?1, ?2, ?3, ?4, ?5)",
+            scope, root_component, worker, glob_index, literal_prefix, worktree_path
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
     )?;
     for (index, glob) in globs.iter().enumerate() {
         let literal_prefix = ownership_literal_prefix(glob);
@@ -1647,6 +1709,7 @@ fn insert_ownership_index_rows(
             worker,
             index as i64,
             literal_prefix,
+            worktree_path,
         ])?;
     }
     Ok(())
@@ -1655,7 +1718,7 @@ fn insert_ownership_index_rows(
 fn migrate_context_schema(connection: &mut Connection) -> Result<()> {
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version: i64 = transaction.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    if version >= 10 {
+    if version >= 11 {
         transaction.commit()?;
         return Ok(());
     }
@@ -1711,6 +1774,15 @@ fn migrate_context_schema(connection: &mut Connection) -> Result<()> {
         )?;
     }
 
+    if version < 11
+        && table_exists(&transaction, "ownership_glob_index")?
+        && !table_has_column(&transaction, "ownership_glob_index", "worktree_path")?
+    {
+        transaction.execute_batch(
+            "ALTER TABLE ownership_glob_index ADD COLUMN worktree_path TEXT NOT NULL DEFAULT '';",
+        )?;
+    }
+
     if table_exists(&transaction, "ownership")? {
         if !table_has_column(&transaction, "ownership", "worker_label")? {
             transaction.execute_batch(
@@ -1761,14 +1833,19 @@ fn migrate_context_schema(connection: &mut Connection) -> Result<()> {
                 params![scope, worker, worker_id, label],
             )?;
         }
-        let ownership_keys: Vec<(String, String)> = {
-            let mut statement = transaction.prepare("SELECT scope, worker FROM ownership")?;
+        let ownership_keys: Vec<(String, String, Option<String>)> = {
+            let mut statement =
+                transaction.prepare("SELECT scope, worker, worktree_path FROM ownership")?;
             let rows = statement.query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
             })?;
             rows.collect::<std::result::Result<_, _>>()?
         };
-        for (scope, worker) in ownership_keys {
+        for (scope, worker, worktree) in ownership_keys {
             let globs_json: String = transaction.query_row(
                 "SELECT owned_globs_json FROM ownership WHERE scope = ?1 AND worker = ?2",
                 params![scope, worker],
@@ -1803,7 +1880,13 @@ fn migrate_context_schema(connection: &mut Connection) -> Result<()> {
                 "DELETE FROM ownership_glob_index WHERE scope = ?1 AND worker = ?2",
                 params![scope, worker],
             )?;
-            insert_ownership_index_rows(&transaction, &scope, &worker, &globs)?;
+            insert_ownership_index_rows(
+                &transaction,
+                &scope,
+                &worker,
+                worktree.as_deref().unwrap_or(""),
+                &globs,
+            )?;
         }
         transaction.execute(
             "UPDATE ownership
@@ -1876,27 +1959,51 @@ fn migrate_context_schema(connection: &mut Connection) -> Result<()> {
             worker TEXT NOT NULL,
             glob_index INTEGER NOT NULL,
             literal_prefix TEXT NOT NULL,
+            worktree_path TEXT NOT NULL DEFAULT '',
             PRIMARY KEY (scope, root_component, worker, glob_index)
         ) STRICT, WITHOUT ROWID;",
     )?;
-    if version < 6 && table_exists(&transaction, "ownership")? {
+    if version < 11 && table_exists(&transaction, "ownership")? {
         transaction.execute("DELETE FROM ownership_glob_index", [])?;
-        let keys: Vec<(String, String)> = {
-            let mut statement = transaction
-                .prepare("SELECT scope, worker FROM ownership ORDER BY scope, worker")?;
+        let keys: Vec<(String, String, Option<String>)> = {
+            let mut statement = transaction.prepare(
+                "SELECT scope, worker, worktree_path FROM ownership ORDER BY scope, worker",
+            )?;
             let rows = statement.query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
             })?;
             rows.collect::<std::result::Result<_, _>>()?
         };
-        for (scope, worker) in keys {
+        for (scope, worker, worktree) in keys {
             let globs_json: String = transaction.query_row(
                 "SELECT owned_globs_json FROM ownership WHERE scope = ?1 AND worker = ?2",
                 params![scope, worker],
                 |row| row.get(0),
             )?;
             let globs: Vec<String> = serde_json::from_str(&globs_json)?;
-            insert_ownership_index_rows(&transaction, &scope, &worker, &globs)?;
+            let stored_worktree = worktree.as_deref().unwrap_or("");
+            let canonical_worktree = canonicalize_worktree_path(Path::new(stored_worktree));
+            let canonical_worktree = canonical_worktree
+                .to_str()
+                .unwrap_or(stored_worktree)
+                .to_owned();
+            if canonical_worktree != stored_worktree {
+                transaction.execute(
+                    "UPDATE ownership SET worktree_path = ?3 WHERE scope = ?1 AND worker = ?2",
+                    params![scope, worker, canonical_worktree],
+                )?;
+            }
+            insert_ownership_index_rows(
+                &transaction,
+                &scope,
+                &worker,
+                &canonical_worktree,
+                &globs,
+            )?;
         }
     }
     if version < 7 && table_exists(&transaction, "entries")? {
@@ -1952,7 +2059,7 @@ fn migrate_context_schema(connection: &mut Connection) -> Result<()> {
             )?;
         }
     }
-    transaction.pragma_update(None, "user_version", 10)?;
+    transaction.pragma_update(None, "user_version", 11)?;
     transaction.commit()?;
     Ok(())
 }
@@ -2684,6 +2791,15 @@ mod tests {
         }
         let store = ContextStore::open_database(&database).unwrap();
         assert_eq!(store.ownership(scope()).unwrap()[0].globs.len(), 1);
+        let indexed_worktree: String = store
+            .connection
+            .query_row(
+                "SELECT worktree_path FROM ownership_glob_index WHERE scope = ?1 LIMIT 1",
+                params![scope().storage_key()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(indexed_worktree, "/tmp/worktree");
         let requested = vec!["src/**".to_owned(), "src/**".to_owned()];
         let collected = store.ownership_overlaps(scope(), &requested, None).unwrap();
         assert_eq!(collected.len(), 1);
@@ -2888,6 +3004,57 @@ mod tests {
             .unwrap();
         assert_eq!(overlaps.len(), 1);
         assert_eq!(overlaps[0].owned_glob, "src/**");
+    }
+
+    #[test]
+    fn ownership_edit_overlaps_include_owner_relative_nested_worktrees() {
+        let (_dir, mut store) = store();
+        store
+            .set_ownership(
+                scope(),
+                &OwnershipRecord {
+                    worktree: PathBuf::from("/tmp/worktrees"),
+                    ..ownership_record("worker-a", &["nested/src/**"])
+                },
+            )
+            .unwrap();
+        let overlaps = store
+            .ownership_edit_overlaps_with_worktree(
+                scope(),
+                &[PathBuf::from("/tmp/worktrees/nested/src/lib.rs")],
+                Path::new("/tmp/worktrees/nested"),
+                None,
+            )
+            .unwrap();
+        assert_eq!(overlaps.len(), 1);
+        assert_eq!(overlaps[0].owned_glob, "nested/src/**");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ownership_edit_overlaps_canonicalize_symlinked_editor_roots() {
+        use std::os::unix::fs::symlink;
+
+        let (dir, mut store) = store();
+        let target = dir.path().join("target-worktree");
+        std::fs::create_dir_all(target.join("src")).unwrap();
+        let changed = target.join("src/lib.rs");
+        std::fs::write(&changed, "fn lib() {}").unwrap();
+        let link = dir.path().join("linked-worktree");
+        symlink(&target, &link).unwrap();
+        store
+            .set_ownership(
+                scope(),
+                &OwnershipRecord {
+                    worktree: PathBuf::from("/tmp/owner-worktree"),
+                    ..ownership_record("worker-a", &["src/**"])
+                },
+            )
+            .unwrap();
+        let overlaps = store
+            .ownership_edit_overlaps_with_worktree(scope(), &[link.join("src/lib.rs")], &link, None)
+            .unwrap();
+        assert_eq!(overlaps.len(), 1);
     }
 
     #[cfg(unix)]

@@ -895,7 +895,6 @@ dependencies = [
  "clap_complete",
  "crossterm",
  "dirs",
- "dunce",
  "eyre",
  "futures-util",
  "globset",
