@@ -1600,6 +1600,7 @@ fn restore_session_record(state: &Arc<ServerState>, record: StoredSession) -> Re
     {
         let mut inner = state.inner.write().unwrap();
         for handle in handles {
+            inner.index_pane(&handle);
             inner.panes.insert(handle.id.clone(), handle);
         }
         inner.sessions.insert(session_id.clone(), session);

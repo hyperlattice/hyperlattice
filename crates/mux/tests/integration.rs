@@ -917,7 +917,7 @@ async fn sessions_restore_layout_and_commands_after_server_restart() {
 
     restarted
         .request(Request::Input {
-            pane: left_id.to_string(),
+            pane: left_id.short().to_owned(),
             session: Some(session.clone()),
             data_base64: base64::Engine::encode(
                 &base64::engine::general_purpose::STANDARD,
