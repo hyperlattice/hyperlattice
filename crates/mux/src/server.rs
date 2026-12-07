@@ -1605,7 +1605,8 @@ fn spawn_process(
             }
             dirty.fetch_add(1, Ordering::Relaxed);
             for status in program_status_changes {
-                emit_program_status_change(&state_for_read, &pane_for_read, status);
+                let session_id = handle_for_read.session_id();
+                emit_program_status_change(&state_for_read, &session_id, &pane_for_read, status);
             }
             if let Some(title) = title {
                 let session_id = handle_for_read.session_id();
@@ -1651,10 +1652,10 @@ fn spawn_process(
             changed.then_some(status)
         };
         exit_dirty.fetch_add(1, Ordering::Relaxed);
-        if let Some(status) = program_status_change {
-            emit_program_status_change(&exit_state, &exit_pane, status);
-        }
         let exit_session = exit_handle.session_id();
+        if let Some(status) = program_status_change {
+            emit_program_status_change(&exit_state, &exit_session, &exit_pane, status);
+        }
         let window = window_for_pane(&exit_state, &exit_session, &exit_pane);
         exit_state.event_for(
             "pane_exited",
@@ -3596,20 +3597,14 @@ fn window_for_pane(
 
 fn emit_program_status_change(
     state: &Arc<ServerState>,
+    session_id: &SessionId,
     pane_id: &PaneId,
     status: Option<ProgramStatus>,
 ) {
-    let session_id = {
-        let inner = state.inner.read().unwrap();
-        inner.panes.get(pane_id).map(|pane| pane.session_id())
-    };
-    let Some(session_id) = session_id else {
-        return;
-    };
-    let window = window_for_pane(state, &session_id, pane_id);
+    let window = window_for_pane(state, session_id, pane_id);
     state.event_for(
         "pane_program_status_changed",
-        Some(&session_id),
+        Some(session_id),
         window.as_ref(),
         Some(pane_id),
         serde_json::json!({"status": status}),
