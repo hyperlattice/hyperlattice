@@ -7,9 +7,13 @@ use hashbrown::HashMap;
 use std::fmt;
 use std::sync::Arc;
 
+use crate::codec::{
+    BinaryError, Interner, Reader, integer_width, unzigzag, write_bool, write_fixed_uint,
+    write_svarint, write_uuid, write_uvarint, zigzag,
+};
+
 const MAGIC: &[u8; 4] = b"HLOE";
 const VERSION: u8 = 4;
-const MAX_VARINT_BYTES: usize = 10;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EventCodecError {
@@ -74,6 +78,17 @@ impl fmt::Display for EventCodecError {
 }
 
 impl std::error::Error for EventCodecError {}
+
+impl From<BinaryError> for EventCodecError {
+    fn from(err: BinaryError) -> Self {
+        match err {
+            BinaryError::Truncated => Self::Truncated,
+            BinaryError::InvalidVarInt | BinaryError::InvalidWidth => Self::InvalidVarInt,
+            BinaryError::InvalidBool(value) => Self::InvalidBool(value),
+            BinaryError::InvalidUtf8 => Self::InvalidUtf8,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct CompactTimestamp(pub i64);
@@ -186,56 +201,6 @@ pub trait CompactEventVisitor {
     }
 }
 
-fn write_uvarint(out: &mut Vec<u8>, mut value: u64) {
-    while value >= 0x80 {
-        out.push((value as u8 & 0x7f) | 0x80);
-        value >>= 7;
-    }
-    out.push(value as u8);
-}
-
-fn zigzag(value: i64) -> u64 {
-    ((value << 1) ^ (value >> 63)) as u64
-}
-
-fn unzigzag(value: u64) -> i64 {
-    ((value >> 1) as i64) ^ -((value & 1) as i64)
-}
-
-fn write_svarint(out: &mut Vec<u8>, value: i64) {
-    write_uvarint(out, zigzag(value));
-}
-
-fn integer_width(maximum: u64) -> u8 {
-    if maximum <= u64::from(u8::MAX) {
-        1
-    } else if maximum <= u64::from(u16::MAX) {
-        2
-    } else if maximum <= u64::from(u32::MAX) {
-        4
-    } else {
-        8
-    }
-}
-
-fn write_fixed_uint(out: &mut Vec<u8>, value: u64, width: u8) {
-    match width {
-        1 => out.push(value as u8),
-        2 => out.extend_from_slice(&(value as u16).to_le_bytes()),
-        4 => out.extend_from_slice(&(value as u32).to_le_bytes()),
-        8 => out.extend_from_slice(&value.to_le_bytes()),
-        _ => unreachable!("invalid integer width"),
-    }
-}
-
-fn write_bool(out: &mut Vec<u8>, value: bool) {
-    out.push(u8::from(value));
-}
-
-fn write_uuid(out: &mut Vec<u8>, uuid: uuid::Uuid) {
-    out.extend_from_slice(uuid.as_bytes());
-}
-
 fn timestamp_nanos(at: DateTime<Utc>) -> Result<i64, EventCodecError> {
     at.timestamp_nanos_opt()
         .ok_or(EventCodecError::TimestampOutOfRange)
@@ -283,29 +248,14 @@ fn event_worker(event: &OrchestrationEventKind) -> Option<WorkerId> {
     }
 }
 
-#[derive(Default)]
-struct Interner<'a> {
-    indices: HashMap<&'a str, u32>,
-    values: Vec<&'a str>,
-}
-
-impl<'a> Interner<'a> {
-    fn intern(&mut self, value: &'a str) {
-        if self.indices.contains_key(value) {
-            return;
-        }
-        let index = self.values.len() as u32;
-        self.values.push(value);
-        self.indices.insert(value, index);
-    }
-
-    fn get(&self, value: &str) -> u32 {
-        self.indices[value]
-    }
-}
-
-fn write_symbol(out: &mut Vec<u8>, interner: &Interner<'_>, value: &str, width: u8) {
-    write_fixed_uint(out, u64::from(interner.get(value)), width);
+fn write_symbol(
+    out: &mut Vec<u8>,
+    interner: &Interner<'_>,
+    value: &str,
+    width: u8,
+) -> Result<(), EventCodecError> {
+    write_fixed_uint(out, u64::from(interner.get(value)), width)?;
+    Ok(())
 }
 
 pub fn encode_event_batch(
@@ -387,7 +337,7 @@ pub fn encode_event_batch(
     out.push(symbol_width);
     write_svarint(&mut out, first_time);
     for delta in &time_deltas {
-        write_fixed_uint(&mut out, *delta, time_width);
+        write_fixed_uint(&mut out, *delta, time_width)?;
     }
 
     for event in events {
@@ -398,7 +348,7 @@ pub fn encode_event_batch(
                     &mut out,
                     u64::from(worker_indices[&worker.id] + 1),
                     worker_width,
-                );
+                )?;
                 let json = serde_json::to_vec(worker).map_err(|_| EventCodecError::InvalidJson)?;
                 write_uvarint(&mut out, json.len() as u64);
                 out.extend_from_slice(&json);
@@ -409,7 +359,7 @@ pub fn encode_event_batch(
                     &mut out,
                     u64::from(worker_indices[worker] + 1),
                     worker_width,
-                );
+                )?;
                 out.push(status_tag(*status));
             }
             OrchestrationEventKind::WorkerOutputDelta { worker, text, .. } => {
@@ -418,8 +368,8 @@ pub fn encode_event_batch(
                     &mut out,
                     u64::from(worker_indices[worker] + 1),
                     worker_width,
-                );
-                write_symbol(&mut out, &interner, text, symbol_width);
+                )?;
+                write_symbol(&mut out, &interner, text, symbol_width)?;
             }
             OrchestrationEventKind::WorkerCompleted {
                 worker,
@@ -432,14 +382,14 @@ pub fn encode_event_batch(
                     &mut out,
                     u64::from(worker_indices[worker] + 1),
                     worker_width,
-                );
+                )?;
                 write_bool(&mut out, exit_code.is_some());
                 if let Some(exit_code) = exit_code {
                     write_svarint(&mut out, i64::from(*exit_code));
                 }
                 write_bool(&mut out, error.is_some());
                 if let Some(error) = error {
-                    write_symbol(&mut out, &interner, error, symbol_width);
+                    write_symbol(&mut out, &interner, error, symbol_width)?;
                 }
             }
             OrchestrationEventKind::ContextUpdated {
@@ -449,143 +399,20 @@ pub fn encode_event_batch(
                 ..
             } => {
                 out.push(5);
-                write_symbol(&mut out, &interner, key, symbol_width);
+                write_symbol(&mut out, &interner, key, symbol_width)?;
                 write_bool(&mut out, author_worker.is_some());
                 if let Some(worker) = author_worker {
                     write_fixed_uint(
                         &mut out,
                         u64::from(worker_indices[worker] + 1),
                         worker_width,
-                    );
+                    )?;
                 }
                 write_uvarint(&mut out, *version);
             }
         }
     }
     Ok(out)
-}
-
-struct Reader<'a> {
-    bytes: &'a [u8],
-    position: usize,
-}
-
-impl<'a> Reader<'a> {
-    fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, position: 0 }
-    }
-
-    fn remaining(&self) -> usize {
-        self.bytes.len() - self.position
-    }
-
-    #[inline(always)]
-    fn byte(&mut self) -> Result<u8, EventCodecError> {
-        let byte = *self
-            .bytes
-            .get(self.position)
-            .ok_or(EventCodecError::Truncated)?;
-        self.position += 1;
-        Ok(byte)
-    }
-
-    #[inline(always)]
-    fn bytes(&mut self, len: usize) -> Result<&'a [u8], EventCodecError> {
-        if self.remaining() < len {
-            return Err(EventCodecError::Truncated);
-        }
-        let start = self.position;
-        self.position += len;
-        Ok(&self.bytes[start..start + len])
-    }
-
-    #[inline(always)]
-    fn fixed_uint(&mut self, width: u8) -> Result<u64, EventCodecError> {
-        match width {
-            1 => Ok(u64::from(self.byte()?)),
-            2 => Ok(u64::from(u16::from_le_bytes(
-                self.bytes(2)?.try_into().unwrap(),
-            ))),
-            4 => Ok(u64::from(u32::from_le_bytes(
-                self.bytes(4)?.try_into().unwrap(),
-            ))),
-            8 => Ok(u64::from_le_bytes(self.bytes(8)?.try_into().unwrap())),
-            _ => Err(EventCodecError::InvalidVarInt),
-        }
-    }
-
-    #[inline(always)]
-    fn fixed_uint_const<const WIDTH: u8>(&mut self) -> Result<u64, EventCodecError> {
-        match WIDTH {
-            1 => Ok(u64::from(self.byte()?)),
-            2 => Ok(u64::from(u16::from_le_bytes(
-                self.bytes(2)?.try_into().unwrap(),
-            ))),
-            4 => Ok(u64::from(u32::from_le_bytes(
-                self.bytes(4)?.try_into().unwrap(),
-            ))),
-            8 => Ok(u64::from_le_bytes(self.bytes(8)?.try_into().unwrap())),
-            _ => Err(EventCodecError::InvalidVarInt),
-        }
-    }
-
-    fn uvarint(&mut self) -> Result<u64, EventCodecError> {
-        let first = self.byte()?;
-        if first < 0x80 {
-            return Ok(u64::from(first));
-        }
-        let mut value = u64::from(first & 0x7f);
-        for shift in (7..MAX_VARINT_BYTES * 7).step_by(7) {
-            let byte = self.byte()?;
-            let low = u64::from(byte & 0x7f);
-            if shift == 63 && low > 1 {
-                return Err(EventCodecError::InvalidVarInt);
-            }
-            value |= low << shift;
-            if byte & 0x80 == 0 {
-                return Ok(value);
-            }
-        }
-        Err(EventCodecError::InvalidVarInt)
-    }
-
-    fn svarint(&mut self) -> Result<i64, EventCodecError> {
-        Ok(unzigzag(self.uvarint()?))
-    }
-
-    fn bool(&mut self) -> Result<bool, EventCodecError> {
-        match self.byte()? {
-            0 => Ok(false),
-            1 => Ok(true),
-            value => Err(EventCodecError::InvalidBool(value)),
-        }
-    }
-
-    fn uuid(&mut self) -> Result<uuid::Uuid, EventCodecError> {
-        let bytes = self.bytes(16)?;
-        Ok(uuid::Uuid::from_bytes(bytes.try_into().unwrap()))
-    }
-
-    #[inline(always)]
-    fn time_nanos(&mut self, previous: &mut i64, width: u8) -> Result<i64, EventCodecError> {
-        let delta = unzigzag(self.fixed_uint(width)?);
-        let nanos = previous
-            .checked_add(delta)
-            .ok_or(EventCodecError::InvalidVarInt)?;
-        *previous = nanos;
-        Ok(nanos)
-    }
-
-    fn time(&mut self, previous: &mut i64, width: u8) -> Result<DateTime<Utc>, EventCodecError> {
-        Ok(DateTime::from_timestamp_nanos(
-            self.time_nanos(previous, width)?,
-        ))
-    }
-
-    fn str_bytes(&mut self) -> Result<&'a str, EventCodecError> {
-        let len = usize::try_from(self.uvarint()?).map_err(|_| EventCodecError::InvalidVarInt)?;
-        std::str::from_utf8(self.bytes(len)?).map_err(|_| EventCodecError::InvalidUtf8)
-    }
 }
 
 fn status_from_tag(tag: u8) -> Result<WorkerStatus, EventCodecError> {
@@ -968,10 +795,8 @@ pub fn decode_event_batch_lz4_with_limit(
     bytes: &[u8],
     maximum_uncompressed_bytes: usize,
 ) -> Result<Vec<u8>, EventCodecError> {
-    if bytes.len() < 4 {
-        return Err(EventCodecError::InvalidCompression);
-    }
-    let uncompressed_bytes = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
+    let uncompressed_bytes =
+        crate::codec::uncompressed_len(bytes).map_err(|_| EventCodecError::InvalidCompression)?;
     if uncompressed_bytes > maximum_uncompressed_bytes {
         return Err(EventCodecError::CompressedBatchTooLarge {
             uncompressed_bytes,
