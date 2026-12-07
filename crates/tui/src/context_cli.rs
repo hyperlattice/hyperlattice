@@ -3,7 +3,7 @@ use clap::{Subcommand, ValueEnum};
 use eyre::{Result, bail, eyre};
 use hl_core::{
     ContextScope, HandoffRecord, OrchestrationRunId, OwnershipRecord, ProjectId,
-    VerificationStatus, WorkerLabel,
+    VerificationStatus, WorkerId, WorkerLabel,
 };
 use hl_engine::context::{ContextStore, update_json};
 use std::borrow::Cow;
@@ -110,9 +110,14 @@ pub enum ContextCommand {
         scope: ContextScopeArgs,
         #[arg(
             long,
-            help = "Author worker label (defaults to HYPERLATTICE_WORKER_ID)"
+            help = "Author worker label (defaults to HYPERLATTICE_WORKER_LABEL)"
         )]
         worker: Option<String>,
+        #[arg(
+            long,
+            help = "Canonical worker UUID (defaults to HYPERLATTICE_WORKER_ID)"
+        )]
+        worker_id: Option<String>,
         #[arg(long, help = "Print machine-readable JSON")]
         json: bool,
     },
@@ -150,9 +155,14 @@ pub enum ContextCommand {
         questions: Vec<String>,
         #[arg(
             long,
-            help = "Author worker label (defaults to HYPERLATTICE_WORKER_ID)"
+            help = "Author worker label (defaults to HYPERLATTICE_WORKER_LABEL)"
         )]
         worker: Option<String>,
+        #[arg(
+            long,
+            help = "Canonical worker UUID (defaults to HYPERLATTICE_WORKER_ID)"
+        )]
+        worker_id: Option<String>,
         #[arg(long, help = "Print machine-readable JSON")]
         json: bool,
     },
@@ -180,8 +190,13 @@ pub enum ContextCommand {
         worktree: Option<PathBuf>,
         #[arg(long)]
         branch: Option<String>,
-        #[arg(long, help = "Worker label (defaults to HYPERLATTICE_WORKER_ID)")]
+        #[arg(long, help = "Worker label (defaults to HYPERLATTICE_WORKER_LABEL)")]
         worker: Option<String>,
+        #[arg(
+            long,
+            help = "Canonical worker UUID (defaults to HYPERLATTICE_WORKER_ID)"
+        )]
+        worker_id: Option<String>,
         #[arg(long, help = "Print machine-readable JSON")]
         json: bool,
     },
@@ -191,8 +206,10 @@ pub enum ContextCommand {
         scope: ContextScopeArgs,
         #[arg(long = "glob", help = "Path glob to check; repeat for multiple globs")]
         globs: Vec<String>,
-        #[arg(long, help = "Exclude this worker's existing claims")]
+        #[arg(long, help = "Exclude this worker label's existing claims")]
         worker: Option<String>,
+        #[arg(long, help = "Canonical worker UUID to exclude")]
+        worker_id: Option<String>,
         #[arg(long, help = "Print newline-delimited JSON")]
         json: bool,
     },
@@ -225,18 +242,49 @@ pub enum ContextCommand {
     },
 }
 
-fn context_worker(explicit: Option<String>) -> Result<WorkerLabel> {
-    if let Some(worker) = explicit {
-        if worker.trim().is_empty() {
-            bail!("worker label cannot be empty");
-        }
-        return Ok(WorkerLabel::new(worker));
+fn context_worker(
+    explicit_label: Option<String>,
+    explicit_id: Option<String>,
+) -> Result<(WorkerLabel, WorkerId)> {
+    let explicit_id = explicit_id
+        .map(|worker| {
+            worker
+                .parse::<WorkerId>()
+                .map_err(|error| eyre!("invalid worker id: {error}"))
+        })
+        .transpose()?;
+    let env_id = if explicit_id.is_some() {
+        None
+    } else {
+        std::env::var("HYPERLATTICE_WORKER_ID")
+            .ok()
+            .filter(|worker| !worker.trim().is_empty())
+            .map(|worker| {
+                worker
+                    .parse::<WorkerId>()
+                    .map_err(|error| eyre!("invalid HYPERLATTICE_WORKER_ID: {error}"))
+            })
+            .transpose()?
+    };
+    if explicit_label
+        .as_deref()
+        .is_some_and(|worker| worker.trim().is_empty())
+    {
+        bail!("worker label cannot be empty");
     }
-    let worker = std::env::var("HYPERLATTICE_WORKER_ID")
-        .ok()
+    let label = explicit_label
+        .or_else(|| std::env::var("HYPERLATTICE_WORKER_LABEL").ok())
         .filter(|worker| !worker.trim().is_empty())
+        .or_else(|| explicit_id.or(env_id).map(|worker| worker.to_string()))
         .unwrap_or_else(|| format!("cli-{}", std::process::id()));
-    Ok(WorkerLabel::new(worker))
+    if label.trim().is_empty() {
+        bail!("worker label cannot be empty");
+    }
+    let label = WorkerLabel::new(label);
+    let worker_id = explicit_id.or(env_id).ok_or_else(|| {
+        eyre!("pass --worker-id or set HYPERLATTICE_WORKER_ID for worker-authored writes")
+    })?;
+    Ok((label, worker_id))
 }
 
 fn terminal_safe(value: &str) -> Cow<'_, str> {
@@ -284,6 +332,7 @@ fn truncate_bytes(value: &str, max_bytes: usize) -> &str {
 
 fn verification_status_name(status: VerificationStatus) -> &'static str {
     match status {
+        VerificationStatus::Unknown => "unknown",
         VerificationStatus::Ok => "ok",
         VerificationStatus::Blocked => "blocked",
         VerificationStatus::Failed => "failed",
@@ -353,12 +402,13 @@ pub fn run(data_dir: PathBuf, command: ContextCommand) -> Result<()> {
             value,
             scope,
             worker,
+            worker_id,
             json,
         } => {
             let scope = scope.resolve()?;
-            let worker = context_worker(worker)?;
+            let (_label, worker_id) = context_worker(worker, worker_id)?;
             let entry = store
-                .set_entry(scope, &key, &value, Some(&worker))
+                .set_entry(scope, &key, &value, Some(&worker_id))
                 .map_err(|error| eyre!("{error}"))?;
             if json {
                 print_json_line(&entry)?;
@@ -417,28 +467,27 @@ pub fn run(data_dir: PathBuf, command: ContextCommand) -> Result<()> {
             status,
             questions,
             worker,
+            worker_id,
             json,
         } => {
             let scope = scope.resolve()?;
+            let (label, worker_id) = context_worker(worker, worker_id)?;
             let handoff = HandoffRecord {
-                worker: context_worker(worker)?,
-                summary,
+                worker: worker_id,
+                summary: summary.into(),
                 changed_files: files,
-                branch,
+                branch: branch.map(Into::into),
                 verification_status: status.into(),
-                open_questions: questions,
+                open_questions: questions.into_iter().map(Into::into).collect(),
                 updated_at: Utc::now(),
             };
             store
-                .record_handoff(scope, &handoff)
+                .record_handoff(scope, &handoff, &label)
                 .map_err(|error| eyre!("{error}"))?;
             if json {
                 print_json_line(&handoff)?;
             } else {
-                println!(
-                    "Recorded handoff for {}",
-                    terminal_safe(&handoff.worker.to_string())
-                );
+                println!("Recorded handoff for {}", terminal_safe(&label.to_string()));
             }
         }
         ContextCommand::Own {
@@ -447,19 +496,25 @@ pub fn run(data_dir: PathBuf, command: ContextCommand) -> Result<()> {
             worktree,
             branch,
             worker,
+            worker_id,
             json,
         } => {
             let scope = scope.resolve()?;
             if globs.is_empty() {
                 bail!("pass at least one --glob");
             }
-            let worker = context_worker(worker)?;
+            let (label, worker_id) = context_worker(worker, worker_id)?;
+            let worktree = match worktree {
+                Some(worktree) => worktree,
+                None => std::env::current_dir()
+                    .map_err(|error| eyre!("cannot resolve current worktree: {error}"))?,
+            };
             let ownership = OwnershipRecord {
-                worker,
-                worktree_path: worktree,
-                branch,
-                owned_globs: globs,
-                updated_at: Utc::now(),
+                worker: worker_id,
+                label: label.clone(),
+                worktree,
+                branch: branch.map(Into::into),
+                globs: globs.into_iter().map(Into::into).collect(),
             };
             let overlaps = store
                 .claim_ownership(scope, &ownership)
@@ -470,13 +525,16 @@ pub fn run(data_dir: PathBuf, command: ContextCommand) -> Result<()> {
                     "overlaps": overlaps,
                 }))?;
             } else {
-                println!("Recorded ownership for {}", ownership.worker);
+                println!(
+                    "Recorded ownership for {}",
+                    terminal_safe(&label.to_string())
+                );
                 for overlap in &overlaps {
                     eprintln!(
                         "warning: {} may overlap {} owned by {}",
                         terminal_safe(&overlap.requested_glob),
                         terminal_safe(&overlap.owned_glob),
-                        terminal_safe(&overlap.worker.to_string())
+                        terminal_safe(&overlap.label.to_string())
                     );
                 }
             }
@@ -485,20 +543,18 @@ pub fn run(data_dir: PathBuf, command: ContextCommand) -> Result<()> {
             scope,
             globs,
             worker,
+            worker_id,
             json,
         } => {
             let scope = scope.resolve()?;
             if globs.is_empty() {
                 bail!("pass at least one --glob");
             }
-            let exclude_worker = worker
-                .map(|worker| {
-                    if worker.trim().is_empty() {
-                        bail!("worker label cannot be empty");
-                    }
-                    Ok(WorkerLabel::new(worker))
-                })
-                .transpose()?;
+            let exclude_worker = if worker.is_some() || worker_id.is_some() {
+                Some(context_worker(worker, worker_id)?.1)
+            } else {
+                None
+            };
             let overlaps = store
                 .ownership_overlaps(scope, &globs, exclude_worker.as_ref())
                 .map_err(|error| eyre!("{error}"))?;
@@ -508,7 +564,7 @@ pub fn run(data_dir: PathBuf, command: ContextCommand) -> Result<()> {
                 } else {
                     println!(
                         "{}\t{}\t{}",
-                        terminal_safe(&overlap.worker.to_string()),
+                        terminal_safe(&overlap.label.to_string()),
                         terminal_safe(&overlap.owned_glob),
                         terminal_safe(&overlap.requested_glob)
                     );
@@ -531,10 +587,10 @@ pub fn run(data_dir: PathBuf, command: ContextCommand) -> Result<()> {
                             write!(
                                 out,
                                 "{}\t{}\t",
-                                terminal_safe(&ownership.worker.to_string()),
+                                terminal_safe(&ownership.label.to_string()),
                                 terminal_safe(ownership.branch.as_deref().unwrap_or("-"))
                             )?;
-                            for (index, glob) in ownership.owned_globs.iter().enumerate() {
+                            for (index, glob) in ownership.globs.iter().enumerate() {
                                 if index > 0 {
                                     out.write_all(b",")?;
                                 }
@@ -600,7 +656,7 @@ pub fn run(data_dir: PathBuf, command: ContextCommand) -> Result<()> {
                         writeln!(
                             out,
                             "{}\t{}\t{}\t{}",
-                            terminal_safe(&handoff.worker.to_string()),
+                            terminal_safe(&handoff.label.to_string()),
                             verification_status_name(handoff.verification_status),
                             terminal_safe(&handoff.summary_preview),
                             handoff.updated_at.to_rfc3339()
@@ -639,7 +695,7 @@ pub fn run(data_dir: PathBuf, command: ContextCommand) -> Result<()> {
                             "{}\t{:?}\t{}\t{}",
                             update.sequence,
                             update.kind,
-                            update.key.as_deref().unwrap_or("-"),
+                            update.subject.as_deref().unwrap_or("-"),
                             update
                                 .worker
                                 .as_ref()
