@@ -50,11 +50,11 @@ pub(super) fn brief(store: &mut ContextStore, scope: ContextScopeArgs, set: Opti
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn set(store: &mut ContextStore, key: String, value: String, scope: ContextScopeArgs, worker: Option<String>, json: bool) -> Result<()> {
+pub(super) fn set(store: &mut ContextStore, key: String, value: String, scope: ContextScopeArgs, worker: Option<String>, worker_id: Option<String>, json: bool) -> Result<()> {
             let scope = scope.resolve()?;
-            let worker = context_worker(worker)?;
+            let (_label, worker_id) = context_worker(worker, worker_id)?;
             let entry = store
-                .set_entry(scope, &key, &value, Some(&worker))
+                .set_entry(scope, &key, &value, Some(&worker_id))
                 .map_err(|error| eyre!("{error}"))?;
             if json {
                 print_json_line(&entry)?;
@@ -114,27 +114,25 @@ pub(super) fn list(store: &mut ContextStore, scope: ContextScopeArgs, json: bool
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn handoff(store: &mut ContextStore, scope: ContextScopeArgs, summary: String, files: Vec<PathBuf>, branch: Option<String>, status: CliVerificationStatus, questions: Vec<String>, worker: Option<String>, json: bool) -> Result<()> {
+pub(super) fn handoff(store: &mut ContextStore, scope: ContextScopeArgs, summary: String, files: Vec<PathBuf>, branch: Option<String>, status: CliVerificationStatus, questions: Vec<String>, worker: Option<String>, worker_id: Option<String>, json: bool) -> Result<()> {
             let scope = scope.resolve()?;
+            let (label, worker_id) = context_worker(worker, worker_id)?;
             let handoff = HandoffRecord {
-                worker: context_worker(worker)?,
-                summary,
+                worker: worker_id,
+                summary: summary.into(),
                 changed_files: files,
-                branch,
+                branch: branch.map(Into::into),
                 verification_status: status.into(),
-                open_questions: questions,
+                open_questions: questions.into_iter().map(Into::into).collect(),
                 updated_at: Utc::now(),
             };
             store
-                .record_handoff(scope, &handoff)
+                .record_handoff(scope, &handoff, &label)
                 .map_err(|error| eyre!("{error}"))?;
             if json {
                 print_json_line(&handoff)?;
             } else {
-                println!(
-                    "Recorded handoff for {}",
-                    terminal_safe(&handoff.worker.to_string())
-                );
+                println!("Recorded handoff for {}", terminal_safe(&label.to_string()));
             }
     Ok(())
 }
@@ -224,7 +222,7 @@ pub(super) fn watch(store: &mut ContextStore, scope: ContextScopeArgs, json: boo
                             "{}\t{:?}\t{}\t{}",
                             update.sequence,
                             update.kind,
-                            update.key.as_deref().unwrap_or("-"),
+                            update.subject.as_deref().unwrap_or("-"),
                             update
                                 .worker
                                 .as_ref()

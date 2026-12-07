@@ -3,7 +3,8 @@ use chrono::Utc;
 use clap::{Subcommand, ValueEnum};
 use eyre::{Result, bail, eyre};
 use hl_core::{
-    ContextScope, HandoffRecord, OrchestrationRunId, ProjectId, VerificationStatus, WorkerLabel,
+    ContextScope, HandoffRecord, OrchestrationRunId, ProjectId, VerificationStatus, WorkerId,
+    WorkerLabel,
 };
 use hl_engine::context::{ContextStore, update_json};
 use std::borrow::Cow;
@@ -112,9 +113,14 @@ pub enum ContextCommand {
         scope: ContextScopeArgs,
         #[arg(
             long,
-            help = "Author worker label (defaults to HYPERLATTICE_WORKER_ID)"
+            help = "Author worker label (defaults to HYPERLATTICE_WORKER_LABEL)"
         )]
         worker: Option<String>,
+        #[arg(
+            long,
+            help = "Canonical worker UUID (defaults to HYPERLATTICE_WORKER_ID or a random per-process UUID)"
+        )]
+        worker_id: Option<String>,
         #[arg(long, help = "Print machine-readable JSON")]
         json: bool,
     },
@@ -152,9 +158,14 @@ pub enum ContextCommand {
         questions: Vec<String>,
         #[arg(
             long,
-            help = "Author worker label (defaults to HYPERLATTICE_WORKER_ID)"
+            help = "Author worker label (defaults to HYPERLATTICE_WORKER_LABEL)"
         )]
         worker: Option<String>,
+        #[arg(
+            long,
+            help = "Canonical worker UUID (defaults to HYPERLATTICE_WORKER_ID or a random per-process UUID)"
+        )]
+        worker_id: Option<String>,
         #[arg(long, help = "Print machine-readable JSON")]
         json: bool,
     },
@@ -194,18 +205,43 @@ pub enum ContextCommand {
     },
 }
 
-fn context_worker(explicit: Option<String>) -> Result<WorkerLabel> {
-    if let Some(worker) = explicit {
-        if worker.trim().is_empty() {
-            bail!("worker label cannot be empty");
-        }
-        return Ok(WorkerLabel::new(worker));
-    }
-    let worker = std::env::var("HYPERLATTICE_WORKER_ID")
+fn context_worker(
+    explicit_label: Option<String>,
+    explicit_id: Option<String>,
+) -> Result<(WorkerLabel, WorkerId)> {
+    let explicit_id = explicit_id
+        .map(|worker| {
+            worker
+                .parse::<WorkerId>()
+                .map_err(|error| eyre!("invalid worker id: {error}"))
+        })
+        .transpose()?;
+    let env_id = std::env::var("HYPERLATTICE_WORKER_ID")
         .ok()
         .filter(|worker| !worker.trim().is_empty())
+        .map(|worker| {
+            worker
+                .parse::<WorkerId>()
+                .map_err(|error| eyre!("invalid HYPERLATTICE_WORKER_ID: {error}"))
+        })
+        .transpose()?;
+    if explicit_label
+        .as_deref()
+        .is_some_and(|worker| worker.trim().is_empty())
+    {
+        bail!("worker label cannot be empty");
+    }
+    let label = explicit_label
+        .or_else(|| std::env::var("HYPERLATTICE_WORKER_LABEL").ok())
+        .filter(|worker| !worker.trim().is_empty())
+        .or_else(|| explicit_id.or(env_id).map(|worker| worker.to_string()))
         .unwrap_or_else(|| format!("cli-{}", std::process::id()));
-    Ok(WorkerLabel::new(worker))
+    if label.trim().is_empty() {
+        bail!("worker label cannot be empty");
+    }
+    let label = WorkerLabel::new(label);
+    let worker_id = explicit_id.or(env_id).unwrap_or_else(WorkerId::random);
+    Ok((label, worker_id))
 }
 
 fn terminal_safe(value: &str) -> Cow<'_, str> {
@@ -253,6 +289,7 @@ fn truncate_bytes(value: &str, max_bytes: usize) -> &str {
 
 fn verification_status_name(status: VerificationStatus) -> &'static str {
     match status {
+        VerificationStatus::Unknown => "unknown",
         VerificationStatus::Ok => "ok",
         VerificationStatus::Blocked => "blocked",
         VerificationStatus::Failed => "failed",
@@ -283,8 +320,9 @@ pub fn run(data_dir: PathBuf, command: ContextCommand) -> Result<()> {
             value,
             scope,
             worker,
+            worker_id,
             json,
-        } => commands::set(&mut store, key, value, scope, worker, json),
+        } => commands::set(&mut store, key, value, scope, worker, worker_id, json),
         ContextCommand::Get {
             key,
             scope,
@@ -302,8 +340,9 @@ pub fn run(data_dir: PathBuf, command: ContextCommand) -> Result<()> {
             status,
             questions,
             worker,
+            worker_id,
             json,
-        } => commands::handoff(&mut store, scope, summary, files, branch, status, questions, worker, json),
+        } => commands::handoff(&mut store, scope, summary, files, branch, status, questions, worker, worker_id, json),
         ContextCommand::Handoffs {
             scope,
             json,
