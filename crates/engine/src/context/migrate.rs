@@ -74,6 +74,9 @@ fn migrate_step_11ee5e66(transaction: &Transaction<'_>, version: i64) -> Result<
         };
         for (scope, worker, worker_label) in workers {
             let canonical = worker.parse::<uuid::Uuid>().is_ok();
+            if canonical && !worker_label.is_empty() {
+                continue;
+            }
             let label = if worker_label.is_empty() {
                 worker.clone()
             } else {
@@ -126,12 +129,15 @@ fn migrate_step_a981f196(transaction: &Transaction<'_>, version: i64) -> Result<
             rows.collect::<std::result::Result<_, _>>()?
         };
         for (scope, worker, worker_label, worktree) in workers {
+            let canonical = worker.parse::<uuid::Uuid>().is_ok();
+            if canonical && !worker_label.is_empty() {
+                continue;
+            }
             if worktree.is_none() {
                 return Err(invalid(
                     "cannot migrate ownership row without a worktree path to the canonical schema",
                 ));
             }
-            let canonical = worker.parse::<uuid::Uuid>().is_ok();
             let label = if worker_label.is_empty() {
                 worker.clone()
             } else {
