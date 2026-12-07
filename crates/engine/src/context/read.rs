@@ -205,31 +205,95 @@ impl ContextStore {
 
 
     pub fn ownership(&self, scope: ContextScope) -> Result<Vec<OwnershipRecord>> {
-        let mut statement = self.connection.prepare_cached(
-            "SELECT worker, worker_label, worktree_path, branch, owned_globs_json
-             FROM ownership WHERE scope = ?1 ORDER BY worker",
-        )?;
-        let rows = statement.query_map(params![scope.storage_key()], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, Option<String>>(3)?,
-                row.get::<_, String>(4)?,
-            ))
-        })?;
-        rows.map(|row| {
-            let (worker, label, worktree, branch, globs) = row?;
-            let globs: Vec<String> = serde_json::from_str(&globs)?;
-            Ok(OwnershipRecord {
-                worker: parse_worker_id(worker)?,
-                label: WorkerLabel::new(label),
-                worktree: PathBuf::from(worktree),
-                branch: branch.map(|branch| shared_text(&branch)),
-                globs: shared_texts(&globs),
-            })
+        self.fold_ownership(scope, Vec::new(), |mut ownership, record| {
+            ownership.push(record);
+            ownership
         })
-        .collect()
+    }
+
+
+    pub fn fold_ownership_stream<T>(
+        &self,
+        scope: ContextScope,
+        init: T,
+        mut fold: impl FnMut(T, OwnershipStreamPart) -> T,
+    ) -> Result<T> {
+        let scope_key = scope.storage_key();
+        let _read_snapshot = ReadSnapshot::begin(&self.connection)?;
+        let mut owners_statement = self.connection.prepare_cached(
+            "SELECT worker, worker_label, worktree_path, branch
+             FROM ownership INDEXED BY ownership_scope_record
+             WHERE scope = ?1 ORDER BY worker",
+        )?;
+        let mut glob_statement = self.connection.prepare_cached(
+            "SELECT owned_glob
+             FROM ownership_glob_values
+             WHERE scope = ?1 AND worker = ?2
+             ORDER BY glob_index",
+        )?;
+        let mut owner_rows = owners_statement.query(params![scope_key])?;
+        let mut acc = init;
+        while let Some(row) = owner_rows.next()? {
+            let worker = row.get::<_, String>(0)?;
+            let label = row.get::<_, String>(1)?;
+            let worktree = row.get::<_, String>(2)?;
+            let branch = row.get::<_, Option<String>>(3)?;
+            acc = fold(
+                acc,
+                OwnershipStreamPart::Record(OwnershipStreamRecord {
+                    worker: parse_worker_id(worker.clone())?,
+                    label: WorkerLabel::new(label),
+                    worktree: PathBuf::from(worktree),
+                    branch: branch.map(|branch| shared_text(&branch)),
+                }),
+            );
+            let mut glob_rows = glob_statement.query(params![scope_key, worker])?;
+            while let Some(row) = glob_rows.next()? {
+                let glob = row.get::<_, String>(0)?;
+                acc = fold(acc, OwnershipStreamPart::Glob(shared_text(&glob)));
+            }
+        }
+        Ok(acc)
+    }
+
+
+    pub fn fold_ownership<T>(
+        &self,
+        scope: ContextScope,
+        init: T,
+        mut fold: impl FnMut(T, OwnershipRecord) -> T,
+    ) -> Result<T> {
+        let fold_ref = &mut fold;
+        let (mut acc, current) = self.fold_ownership_stream(
+            scope,
+            (init, None::<OwnershipRecord>),
+            |(mut acc, mut current), part| {
+                match part {
+                    OwnershipStreamPart::Record(record) => {
+                        let record = OwnershipRecord {
+                            worker: record.worker,
+                            label: record.label,
+                            worktree: record.worktree,
+                            branch: record.branch,
+                            globs: Vec::new(),
+                        };
+                        if let Some(previous) = current.replace(record) {
+                            acc = fold_ref(acc, previous);
+                        }
+                    }
+                    OwnershipStreamPart::Glob(glob) => {
+                        if let Some(record) = current.as_mut() {
+                            record.globs.push(glob);
+                        }
+                    }
+                }
+                (acc, current)
+            },
+        )?;
+        if let Some(record) = current {
+            acc = fold(acc, record);
+        }
+        Ok(acc)
     }
 
 
@@ -246,40 +310,6 @@ impl ContextStore {
             row.get::<_, String>(0)
         })?;
         rows.map(|row| parse_worker_id(row?)).collect()
-    }
-
-
-    pub fn fold_ownership<T>(
-        &self,
-        scope: ContextScope,
-        init: T,
-        mut fold: impl FnMut(T, OwnershipRecord) -> T,
-    ) -> Result<T> {
-        let mut statement = self.connection.prepare_cached(
-            "SELECT worker, worker_label, worktree_path, branch, owned_globs_json
-             FROM ownership WHERE scope = ?1 ORDER BY worker",
-        )?;
-        let mut rows = statement.query(params![scope.storage_key()])?;
-        let mut acc = init;
-        while let Some(row) = rows.next()? {
-            let worker: String = row.get(0)?;
-            let label: String = row.get(1)?;
-            let worktree: String = row.get(2)?;
-            let branch: Option<String> = row.get(3)?;
-            let globs: String = row.get(4)?;
-            let globs: Vec<String> = serde_json::from_str(&globs)?;
-            acc = fold(
-                acc,
-                OwnershipRecord {
-                    worker: parse_worker_id(worker)?,
-                    label: WorkerLabel::new(label),
-                    worktree: PathBuf::from(worktree),
-                    branch: branch.map(|branch| shared_text(&branch)),
-                    globs: shared_texts(&globs),
-                },
-            );
-        }
-        Ok(acc)
     }
 
 

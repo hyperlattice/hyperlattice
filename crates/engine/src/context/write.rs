@@ -140,7 +140,9 @@ impl ContextStore {
             CREATE INDEX IF NOT EXISTS handoffs_scope_preamble
                 ON handoffs(scope, updated_at DESC, worker, worker_label, verification_status, summary_preview);
             CREATE INDEX IF NOT EXISTS ownership_scope_preamble
-                ON ownership(scope, worker, worker_label, owned_globs_preview);",
+                ON ownership(scope, worker, worker_label, owned_globs_preview);
+            CREATE INDEX IF NOT EXISTS ownership_scope_record
+                ON ownership(scope, worker, worker_label, worktree_path, branch);",
         )?;
         Ok(Self { connection })
     }

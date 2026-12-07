@@ -122,6 +122,20 @@ pub(super) fn parse_optional_worker_id(value: Option<String>) -> Result<Option<W
     value.map(parse_worker_id).transpose()
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnershipStreamRecord {
+    pub worker: WorkerId,
+    pub label: WorkerLabel,
+    pub worktree: PathBuf,
+    pub branch: Option<SharedText>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OwnershipStreamPart {
+    Record(OwnershipStreamRecord),
+    Glob(SharedText),
+}
+
 pub struct ContextStore {
     connection: Connection,
 }
@@ -2385,6 +2399,27 @@ mod tests {
             .unwrap();
         assert_eq!(rows, 1);
         assert_eq!(store.ownership(scope()).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn ownership_stream_emits_records_before_their_globs() {
+        let (_dir, mut store) = store();
+        store
+            .set_ownership(
+                scope(),
+                &ownership_record("worker-a", &["src/**", "docs/**"]),
+            )
+            .unwrap();
+        let parts = store
+            .fold_ownership_stream(scope(), Vec::new(), |mut parts, part| {
+                parts.push(part);
+                parts
+            })
+            .unwrap();
+        assert_eq!(parts.len(), 3);
+        assert!(matches!(parts[0], OwnershipStreamPart::Record(_)));
+        assert_eq!(parts[1], OwnershipStreamPart::Glob(shared_text("src/**")));
+        assert_eq!(parts[2], OwnershipStreamPart::Glob(shared_text("docs/**")));
     }
 
     #[test]

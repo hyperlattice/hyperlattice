@@ -6,7 +6,7 @@ use hl_core::{
     ContextScope, HandoffRecord, OrchestrationRunId, OwnershipRecord, VerificationStatus, WorkerId,
     WorkerLabel,
 };
-use hl_engine::context::ContextStore;
+use hl_engine::context::{ContextStore, OwnershipStreamPart};
 use rusqlite::params;
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -85,6 +85,7 @@ fn main() {
         "stream-handoff-overlaps" => stream_handoff_overlaps(&root, ownership_len),
         "collect-ownership-overlaps" => collect_ownership_overlaps(&root),
         "stream-ownership-scan" => stream_ownership_scan(&root),
+        "stream-ownership-parts" => stream_ownership_parts(&root),
         "collect-ownership-scan" => collect_ownership_scan(&root),
         "stream-handoff-scan" => stream_handoff_scan(&root),
         "collect-handoff-scan" => collect_handoff_scan(&root),
@@ -94,7 +95,7 @@ fn main() {
         "naive-list" => naive_list(&root),
         _ => {
             eprintln!(
-                "usage: context_bench seed|seed-handoffs|seed-ownership|seed-brief|seed-edit-overlaps|seed-selective-overlaps|sqlite-write|sqlite-write-batch|sqlite-lookup|naive-lookup|sqlite-preamble|naive-preamble|sqlite-handoff-preamble|full-handoff-preamble|preview-handoff-list|sqlite-brief-preamble|full-brief-preamble|merge-brief-full|merge-brief-compact|sqlite-ownership-preamble|collect-ownership-preamble|indexed-edit-overlaps|indexed-selective-edit-overlaps|batch-edit-overlaps|json-selective-edit-overlaps|collect-edit-overlaps|collect-large-edit-overlaps|stream-large-edit-overlaps|unrooted-absolute-edit-overlaps|rooted-absolute-edit-overlaps|indexed-ownership-overlaps|collect-ownership-overlaps|collect-large-ownership-overlaps|stream-large-ownership-overlaps|collect-claim-overlaps|stream-claim-overlaps|collect-handoff-overlaps|stream-handoff-overlaps|stream-ownership-scan|collect-ownership-scan|stream-handoff-scan|collect-handoff-scan|preview-entry-list|collect-entry-list|sqlite-scan|naive-scan|sqlite-list|naive-list [dir]"
+                "usage: context_bench seed|seed-handoffs|seed-ownership|seed-brief|seed-edit-overlaps|seed-selective-overlaps|sqlite-write|sqlite-write-batch|sqlite-lookup|naive-lookup|sqlite-preamble|naive-preamble|sqlite-handoff-preamble|full-handoff-preamble|preview-handoff-list|sqlite-brief-preamble|full-brief-preamble|merge-brief-full|merge-brief-compact|sqlite-ownership-preamble|collect-ownership-preamble|indexed-edit-overlaps|indexed-selective-edit-overlaps|batch-edit-overlaps|json-selective-edit-overlaps|collect-edit-overlaps|collect-large-edit-overlaps|stream-large-edit-overlaps|unrooted-absolute-edit-overlaps|rooted-absolute-edit-overlaps|indexed-ownership-overlaps|collect-ownership-overlaps|collect-large-ownership-overlaps|stream-large-ownership-overlaps|collect-claim-overlaps|stream-claim-overlaps|collect-handoff-overlaps|stream-handoff-overlaps|stream-ownership-scan|stream-ownership-parts|collect-ownership-scan|stream-handoff-scan|collect-handoff-scan|preview-entry-list|collect-entry-list|sqlite-scan|naive-scan|sqlite-list|naive-list [dir]"
             );
             std::process::exit(2);
         }
@@ -1547,6 +1548,26 @@ fn stream_ownership_scan(root: &Path) -> Result<String, String> {
     let elapsed = started.elapsed();
     Ok(format!(
         "stream_ownership_scan rows={rows} bytes={bytes} elapsed_ms={:.3}",
+        elapsed.as_secs_f64() * 1000.0
+    ))
+}
+
+fn stream_ownership_parts(root: &Path) -> Result<String, String> {
+    let store = ContextStore::open(&root.join("sqlite")).map_err(|error| error.to_string())?;
+    let started = Instant::now();
+    let (rows, bytes) = store
+        .fold_ownership_stream(
+            scope(),
+            (0usize, 0usize),
+            |(rows, bytes), part| match part {
+                OwnershipStreamPart::Record(_) => (rows + 1, bytes),
+                OwnershipStreamPart::Glob(glob) => (rows, bytes + glob.len()),
+            },
+        )
+        .map_err(|error| error.to_string())?;
+    let elapsed = started.elapsed();
+    Ok(format!(
+        "stream_ownership_parts rows={rows} bytes={bytes} elapsed_ms={:.3}",
         elapsed.as_secs_f64() * 1000.0
     ))
 }

@@ -326,35 +326,170 @@ pub(super) fn check_edits(store: &mut ContextStore, scope: ContextScopeArgs, fil
 #[allow(clippy::too_many_arguments)]
 pub(super) fn ownership(store: &mut ContextStore, scope: ContextScopeArgs, json: bool) -> Result<()> {
             let scope = scope.resolve()?;
-            let written = store
-                .fold_ownership(scope, Ok(()), |result: std::io::Result<()>, ownership| {
-                    result.and_then(|()| {
+            if json {
+                struct JsonOwnershipStream {
+                    result: std::io::Result<()>,
+                    open: bool,
+                    in_globs: bool,
+                }
+                let written = store
+                    .fold_ownership_stream(
+                        scope,
+                        JsonOwnershipStream {
+                            result: Ok(()),
+                            open: false,
+                            in_globs: false,
+                        },
+                        |state, part| match part {
+                            OwnershipStreamPart::Record(record) => {
+                                let JsonOwnershipStream {
+                                    result,
+                                    open,
+                                    in_globs,
+                                } = state;
+                                let result = result.and_then(|()| {
+                                    let stdout = std::io::stdout();
+                                    let mut out = stdout.lock();
+                                    if open {
+                                        if in_globs {
+                                            out.write_all(b"]")?;
+                                        }
+                                        out.write_all(b"}\n")?;
+                                    }
+                                    out.write_all(b"{\"worker\":")?;
+                                    serde_json::to_writer(&mut out, &record.worker)
+                                        .map_err(std::io::Error::other)?;
+                                    out.write_all(b",\"label\":")?;
+                                    serde_json::to_writer(&mut out, &record.label)
+                                        .map_err(std::io::Error::other)?;
+                                    out.write_all(b",\"worktree\":")?;
+                                    serde_json::to_writer(&mut out, &record.worktree)
+                                        .map_err(std::io::Error::other)?;
+                                    if let Some(branch) = &record.branch {
+                                        out.write_all(b",\"branch\":")?;
+                                        serde_json::to_writer(&mut out, branch)
+                                            .map_err(std::io::Error::other)?;
+                                    }
+                                    Ok(())
+                                });
+                                JsonOwnershipStream {
+                                    result,
+                                    open: true,
+                                    in_globs: false,
+                                }
+                            }
+                            OwnershipStreamPart::Glob(glob) => {
+                                let JsonOwnershipStream {
+                                    result,
+                                    open,
+                                    in_globs,
+                                } = state;
+                                let result = result.and_then(|()| {
+                                    let stdout = std::io::stdout();
+                                    let mut out = stdout.lock();
+                                    if in_globs {
+                                        out.write_all(b",")?;
+                                    } else {
+                                        out.write_all(b",\"globs\":[")?;
+                                    }
+                                    serde_json::to_writer(&mut out, &glob)
+                                        .map_err(std::io::Error::other)?;
+                                    out.flush()
+                                });
+                                JsonOwnershipStream {
+                                    result,
+                                    open,
+                                    in_globs: true,
+                                }
+                            }
+                        },
+                    )
+                    .map_err(|error| eyre!("{error}"))?;
+                if written.open {
+                    written.result.and_then(|()| {
                         let stdout = std::io::stdout();
                         let mut out = stdout.lock();
-                        if json {
-                            serde_json::to_writer(&mut out, &ownership)
-                                .map_err(std::io::Error::other)?;
-                            out.write_all(b"\n")?;
-                            out.flush()
-                        } else {
-                            write!(
-                                out,
-                                "{}\t{}\t",
-                                terminal_safe(&ownership.label.to_string()),
-                                terminal_safe(ownership.branch.as_deref().unwrap_or("-"))
-                            )?;
-                            for (index, glob) in ownership.globs.iter().enumerate() {
-                                if index > 0 {
-                                    out.write_all(b",")?;
-                                }
-                                write!(out, "{}", terminal_safe(glob))?;
-                            }
-                            writeln!(out)
+                        if written.in_globs {
+                            out.write_all(b"]")?;
                         }
-                    })
-                })
-                .map_err(|error| eyre!("{error}"))?;
-            written?;
+                        out.write_all(b"}\n")?;
+                        out.flush()
+                    })?;
+                } else {
+                    written.result?;
+                }
+            } else {
+                struct HumanOwnershipStream {
+                    result: std::io::Result<()>,
+                    open: bool,
+                    first_glob: bool,
+                }
+                let written = store
+                    .fold_ownership_stream(
+                        scope,
+                        HumanOwnershipStream {
+                            result: Ok(()),
+                            open: false,
+                            first_glob: true,
+                        },
+                        |state, part| match part {
+                            OwnershipStreamPart::Record(record) => {
+                                let HumanOwnershipStream { result, open, .. } = state;
+                                let result = result.and_then(|()| {
+                                    let stdout = std::io::stdout();
+                                    let mut out = stdout.lock();
+                                    if open {
+                                        out.write_all(b"\n")?;
+                                    }
+                                    write!(
+                                        out,
+                                        "{}\t{}\t",
+                                        terminal_safe(&record.label.to_string()),
+                                        terminal_safe(record.branch.as_deref().unwrap_or("-"))
+                                    )?;
+                                    out.flush()
+                                });
+                                HumanOwnershipStream {
+                                    result,
+                                    open: true,
+                                    first_glob: true,
+                                }
+                            }
+                            OwnershipStreamPart::Glob(glob) => {
+                                let HumanOwnershipStream {
+                                    result,
+                                    open,
+                                    first_glob,
+                                } = state;
+                                let result = result.and_then(|()| {
+                                    let stdout = std::io::stdout();
+                                    let mut out = stdout.lock();
+                                    if !first_glob {
+                                        out.write_all(b",")?;
+                                    }
+                                    write!(out, "{}", terminal_safe(&glob))?;
+                                    out.flush()
+                                });
+                                HumanOwnershipStream {
+                                    result,
+                                    open,
+                                    first_glob: false,
+                                }
+                            }
+                        },
+                    )
+                    .map_err(|error| eyre!("{error}"))?;
+                if written.open {
+                    written.result.and_then(|()| {
+                        let stdout = std::io::stdout();
+                        let mut out = stdout.lock();
+                        out.write_all(b"\n")?;
+                        out.flush()
+                    })?;
+                } else {
+                    written.result?;
+                }
+            }
     Ok(())
 }
 
