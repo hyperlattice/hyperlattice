@@ -76,6 +76,15 @@ impl Default for CloudCliSpawnOptions {
     }
 }
 
+/// Exit metadata for an interactive handoff command. Output is inherited by
+/// the terminal rather than captured, so memory use does not grow with the
+/// amount of transcript or ssh output written while the user is attached.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InteractiveCommandOutcome {
+    pub success: bool,
+    pub exit_code: Option<i32>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DevinCloudCli {
     program: OsString,
@@ -199,6 +208,36 @@ impl DevinCloudCli {
             url,
         })
     }
+
+    /// Runs an interactive command with the user's terminal attached directly.
+    /// Unlike spawn output capture, this stores no stdout/stderr in memory and
+    /// therefore remains bounded for long attach or ssh sessions.
+    pub async fn run_interactive(
+        &self,
+        spec: &CommandSpec,
+    ) -> Result<InteractiveCommandOutcome, CloudError> {
+        let mut command = crate::process::command(&spec.program);
+        command
+            .args(&spec.args)
+            .stdin(std::process::Stdio::inherit())
+            .stdout(std::process::Stdio::inherit())
+            .stderr(std::process::Stdio::inherit())
+            .kill_on_drop(true);
+        if let Some(cwd) = &spec.cwd {
+            command.current_dir(cwd);
+        }
+        let mut child = command
+            .spawn()
+            .map_err(|_| CloudError::Transport("could not start the Devin CLI"))?;
+        let status = child
+            .wait()
+            .await
+            .map_err(|_| CloudError::Transport("could not wait for the Devin CLI"))?;
+        Ok(InteractiveCommandOutcome {
+            success: status.success(),
+            exit_code: status.code(),
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -281,6 +320,25 @@ mod tests {
                 .display_lossy(),
             "devin ssh devin-abc -L 8080:localhost:8080"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn interactive_handoff_returns_exit_metadata_without_capturing_output() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let program = directory.path().join("mock-devin");
+        std::fs::write(&program, "#!/bin/sh\nexit 7\n").unwrap();
+        let mut permissions = std::fs::metadata(&program).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&program, permissions).unwrap();
+        let cli = DevinCloudCli::new(&program);
+        let outcome = cli
+            .run_interactive(&cli.attach_command("devin-one"))
+            .await
+            .unwrap();
+        assert!(!outcome.success);
+        assert_eq!(outcome.exit_code, Some(7));
     }
 
     #[test]

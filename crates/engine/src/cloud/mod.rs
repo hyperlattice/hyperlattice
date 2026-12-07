@@ -14,7 +14,7 @@ pub use acp::{
 pub use backend::{CloudFleetSyncOutcome, CloudWorkerSpawn, DevinCloudBackend};
 pub use cli::{
     CliSpawnResult, CloudCliPrompt, CloudCliSpawnOptions, CommandSpec, DevinCloudCli,
-    extract_session_id, extract_session_url,
+    InteractiveCommandOutcome, extract_session_id, extract_session_url,
 };
 pub use client::{
     CloudError, CloudStreamPromptState, CloudStreamSession, DevinCloudApi, SessionsSyncStats,

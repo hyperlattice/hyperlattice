@@ -1,6 +1,6 @@
 use hl_engine::cloud::{
     CloudFleetDriver, CloudSessionDirectory, CloudWorkerCache, CloudWorkerCacheSet,
-    CreateSessionRequest, DevinCloudApi, DevinCloudBackend, DevinSessionStatus,
+    CreateSessionRequest, DevinCloudApi, DevinCloudBackend, DevinCloudCli, DevinSessionStatus,
     DevinSessionStatusDetail, MessageTail, SessionsQuery, SessionsSyncState, WorkerPollOutcome,
     WorkerStatusSnapshot,
 };
@@ -907,6 +907,55 @@ async fn fleet_driver_tracks_spawned_workers_before_directory_indexing() {
         1,
         "spawned worker transcript should sync even before directory indexing"
     );
+    let failures = server.await.unwrap();
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn fleet_driver_reconciles_after_interactive_attach_exits() {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = tempfile::tempdir().unwrap();
+    let program = directory.path().join("mock-devin");
+    std::fs::write(&program, "#!/bin/sh\nexit 0\n").unwrap();
+    let mut permissions = std::fs::metadata(&program).unwrap().permissions();
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(&program, permissions).unwrap();
+
+    let initial_scan_path = "/v3/organizations/org-test/sessions?first=200&is_archived=false";
+    let message_path = "/v3/organizations/org-test/sessions/devin-one/messages?first=200";
+    let directory_page = format!(
+        r#"{{"items":[{}],"has_next_page":false,"end_cursor":null}}"#,
+        listed_session_json("devin-one", 100)
+    );
+    let messages = format!(
+        r#"{{"items":[{}],"has_next_page":false,"end_cursor":null,"total":null}}"#,
+        message("e1", 1)
+    );
+    let (base, _requests, server) = start_server(vec![
+        Route {
+            method: "GET",
+            path: initial_scan_path.into(),
+            status: 200,
+            body: directory_page,
+        },
+        Route {
+            method: "GET",
+            path: message_path.into(),
+            status: 200,
+            body: messages,
+        },
+    ])
+    .await;
+    let client = DevinCloudApi::with_base_url(base, "org-test", "test-token").unwrap();
+    let cli = DevinCloudCli::new(&program);
+    let backend = DevinCloudBackend::new(Some(client), cli);
+    let mut driver = CloudFleetDriver::new(backend, SessionsQuery::default());
+
+    let outcome = driver.attach_worker("devin-one").await.unwrap();
+    assert!(outcome.success);
+    assert_eq!(outcome.exit_code, Some(0));
+    assert_eq!(driver.cache("devin-one").unwrap().tail().len(), 1);
     let failures = server.await.unwrap();
     assert!(failures.is_empty(), "{failures:?}");
 }

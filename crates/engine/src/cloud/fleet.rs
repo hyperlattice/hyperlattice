@@ -1,6 +1,6 @@
 use super::acp::{AcpCancellationOutcome, AcpPromptOutcome, AcpSessionEvent, AcpStreamEvent};
 use super::backend::{CloudFleetSyncOutcome, CloudWorkerSpawn, DevinCloudBackend};
-use super::cli::CommandSpec;
+use super::cli::{CommandSpec, InteractiveCommandOutcome};
 use super::client::CloudError;
 use super::directory::{CloudSessionDirectory, CloudSessionSummary};
 use super::tail::{CloudWorkerCache, CloudWorkerCacheSet, WorkerStatusSnapshot};
@@ -430,6 +430,34 @@ impl CloudFleetDriver {
             self.stream_caches.remove(&session_id);
         }
         Ok(outcome)
+    }
+
+    /// Attaches to the worker's native cloud CLI, then performs an incremental
+    /// reconciliation sync when the handoff exits. The attach process inherits
+    /// the terminal directly, so interactive output is never buffered in the
+    /// orchestrator merely to be discarded.
+    pub async fn attach_worker(
+        &mut self,
+        session_id_or_url: impl AsRef<OsStr>,
+    ) -> Result<InteractiveCommandOutcome, CloudError> {
+        let outcome = self.backend.attach_session(session_id_or_url).await?;
+        self.sync().await?;
+        Ok(outcome)
+    }
+
+    /// Runs the optional ssh handoff interactively.
+    pub async fn ssh_worker<I, S>(
+        &self,
+        session_id_or_url: impl AsRef<OsStr>,
+        extra_args: I,
+    ) -> Result<InteractiveCommandOutcome, CloudError>
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<std::ffi::OsString>,
+    {
+        self.backend
+            .ssh_session(session_id_or_url, extra_args)
+            .await
     }
 
     pub fn attach_command(&self, session_id_or_url: impl AsRef<OsStr>) -> CommandSpec {
