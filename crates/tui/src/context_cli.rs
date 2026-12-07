@@ -316,6 +316,11 @@ pub fn run(data: PathBuf, command: ContextCommand) -> Result<()> {
         } => {
             let run = resolve_run(run.run.as_deref())?;
             ensure_context_run(&store, run)?;
+            let replay_target = if all {
+                Some(store.latest_sequence(run)?)
+            } else {
+                None
+            };
             let mut after = if all { 0 } else { store.latest_sequence(run)? };
             let started = Instant::now();
             let interval = Duration::from_millis(interval_ms.max(10));
@@ -328,6 +333,9 @@ pub fn run(data: PathBuf, command: ContextCommand) -> Result<()> {
                 }
                 let remaining = timeout
                     .map(|seconds| Duration::from_secs(seconds).saturating_sub(started.elapsed()));
+                if replay_target.is_some_and(|target| after >= target) && timeout == Some(0) {
+                    break;
+                }
                 if full_batch && timeout == Some(0) {
                     continue;
                 }
