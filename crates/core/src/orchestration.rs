@@ -55,6 +55,27 @@ impl WorkerProvider {
     }
 }
 
+impl fmt::Display for WorkerProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.slug())
+    }
+}
+
+impl std::str::FromStr for WorkerProvider {
+    type Err = ();
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "codex" => Ok(Self::Codex),
+            "claude" => Ok(Self::Claude),
+            "devin" => Ok(Self::Devin),
+            "cursor" => Ok(Self::Cursor),
+            "hyperlattice" => Ok(Self::Hyperlattice),
+            _ => Err(()),
+        }
+    }
+}
+
 impl From<ProviderId> for WorkerProvider {
     fn from(provider: ProviderId) -> Self {
         match provider {
@@ -84,6 +105,31 @@ impl WorkerProvider {
 #[serde(rename_all = "snake_case")]
 pub enum CloudProvider {
     Devin,
+}
+
+impl CloudProvider {
+    pub fn slug(self) -> &'static str {
+        match self {
+            Self::Devin => "devin",
+        }
+    }
+}
+
+impl fmt::Display for CloudProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.slug())
+    }
+}
+
+impl std::str::FromStr for CloudProvider {
+    type Err = ();
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "devin" => Ok(Self::Devin),
+            _ => Err(()),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -643,6 +689,16 @@ mod tests {
         let json = serde_json::to_string(&pty).unwrap();
         assert!(json.contains("\"kind\":\"pty\""));
         assert_eq!(serde_json::from_str::<WorkerDriver>(&json).unwrap(), pty);
+        assert_eq!(WorkerProvider::Hyperlattice.to_string(), "hyperlattice");
+        assert_eq!(
+            "claude".parse::<WorkerProvider>().unwrap(),
+            WorkerProvider::Claude
+        );
+        assert_eq!(CloudProvider::Devin.to_string(), "devin");
+        assert_eq!(
+            "devin".parse::<CloudProvider>().unwrap(),
+            CloudProvider::Devin
+        );
     }
 
     #[test]
