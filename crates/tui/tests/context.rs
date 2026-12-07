@@ -224,3 +224,21 @@ fn watch_all_keeps_watching_until_timeout() {
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert!(stdout.contains("run_created"), "{stdout}");
 }
+
+#[test]
+fn one_shot_watch_replays_more_than_one_event_batch() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = init_run(dir.path());
+    for index in 0..260 {
+        let key = format!("key-{index}");
+        let output = context(dir.path(), &["set", &key, "value", "--run", &run]);
+        assert_eq!(output.status.code(), Some(0));
+    }
+    let output = context(
+        dir.path(),
+        &["watch", "--run", &run, "--all", "--timeout", "0", "--json"],
+    );
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(stdout.lines().count(), 261, "{}", stdout.lines().count());
+}

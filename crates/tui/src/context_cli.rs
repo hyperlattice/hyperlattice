@@ -317,6 +317,9 @@ pub fn run(data: PathBuf, command: ContextCommand) -> Result<()> {
                 }
                 let remaining = timeout
                     .map(|seconds| Duration::from_secs(seconds).saturating_sub(started.elapsed()));
+                if full_batch && timeout == Some(0) {
+                    continue;
+                }
                 if remaining.is_some_and(|duration| duration.is_zero()) {
                     break;
                 }
