@@ -17,7 +17,6 @@ impl ContextStore {
         Self::open_database(data_dir.join("context.sqlite3"))
     }
 
-
     pub fn open_database(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
         if let Some(parent) = path.parent() {
@@ -36,7 +35,6 @@ impl ContextStore {
             }
         }
     }
-
 
     pub(super) fn initialize(path: &Path) -> Result<Self> {
         ensure_private_file(path)?;
@@ -107,7 +105,6 @@ impl ContextStore {
         Ok(Self { connection })
     }
 
-
     pub fn set_brief(
         &mut self,
         scope: ContextScope,
@@ -149,7 +146,6 @@ impl ContextStore {
             updated_at: Some(time(now)),
         })
     }
-
 
     pub fn merge_brief(
         &mut self,
@@ -210,7 +206,6 @@ impl ContextStore {
         })
     }
 
-
     pub fn set_entry(
         &mut self,
         scope: ContextScope,
@@ -255,7 +250,6 @@ impl ContextStore {
         })
     }
 
-
     pub fn set_entries(
         &mut self,
         scope: ContextScope,
@@ -270,7 +264,6 @@ impl ContextStore {
             author_worker,
         )
     }
-
 
     pub fn try_set_entries(
         &mut self,
@@ -308,7 +301,6 @@ impl ContextStore {
         transaction.commit()?;
         Ok(count)
     }
-
 
     pub fn record_handoff(
         &mut self,
@@ -372,7 +364,6 @@ impl ContextStore {
         Ok(())
     }
 
-
     pub fn set_ownership(
         &mut self,
         scope: ContextScope,
@@ -420,5 +411,4 @@ impl ContextStore {
         transaction.commit()?;
         Ok(())
     }
-
 }
