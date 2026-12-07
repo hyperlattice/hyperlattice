@@ -3,6 +3,7 @@ pub mod agent;
 pub mod capabilities;
 pub mod ids;
 pub mod orchestration;
+pub mod orchestration_codec;
 pub mod protocol;
 pub mod session;
 pub mod usage;
@@ -25,6 +26,7 @@ pub use orchestration::{
     SharedText, VerificationStatus, WorkerDescriptor, WorkerDriver, WorkerLabel, WorkerProvider,
     WorkerStatus, orchestration_event_json_schema, shared_context_json_schema,
 };
+pub use orchestration_codec::{OrchestrationCodecError, OrchestrationEventBatch};
 pub use protocol::{
     Attachment, EngineCommand, EngineEvent, HistorySearchHit, NativeLaunch, Notice, NoticeLevel,
     PromptCommand, SessionSetting, Snapshot,
