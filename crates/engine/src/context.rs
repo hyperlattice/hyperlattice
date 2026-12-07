@@ -662,7 +662,6 @@ impl ContextStore {
         }
         let scope_key = scope.storage_key();
         let now = now_ms();
-        let globs_json = serde_json::to_string(&ownership.globs)?;
         for glob in &ownership.globs {
             if glob.trim().is_empty() {
                 return Err(invalid("ownership glob cannot be empty"));
@@ -671,9 +670,16 @@ impl ContextStore {
                 return Err(invalid("ownership glob is invalid"));
             }
         }
+        let mut seen_globs = std::collections::HashSet::new();
+        let globs = ownership
+            .globs
+            .iter()
+            .filter(|glob| seen_globs.insert(glob.to_string()))
+            .cloned()
+            .collect::<Vec<_>>();
+        let globs_json = serde_json::to_string(&globs)?;
         let globs_preview = inline_preview(
-            &ownership
-                .globs
+            &globs
                 .iter()
                 .map(|glob| glob.as_ref())
                 .collect::<Vec<_>>()
@@ -694,8 +700,7 @@ impl ContextStore {
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let requested_globs = ownership
-            .globs
+        let requested_globs = globs
             .iter()
             .map(|glob| glob.to_string())
             .collect::<Vec<_>>();
@@ -1260,6 +1265,11 @@ fn fold_ownership_edit_overlaps_in<T>(
             WHERE scope = ?1 AND ?2 = ''
          ) candidates
          JOIN ownership ON ownership.scope = ?1 AND ownership.worker = candidates.worker
+         WHERE ?3 = ''
+            OR candidates.literal_prefix = ''
+            OR candidates.literal_prefix = ?3
+            OR substr(?3, 1, length(candidates.literal_prefix) + 1) = candidates.literal_prefix || '/'
+            OR substr(candidates.literal_prefix, 1, length(?3) + 1) = ?3 || '/'
          ORDER BY candidates.worker, candidates.glob_index",
     )?;
     let mut matcher_cache: std::collections::HashMap<Arc<str>, Arc<globset::GlobMatcher>> =
@@ -1273,7 +1283,7 @@ fn fold_ownership_edit_overlaps_in<T>(
             ownership_literal_prefix(&changed_file)
         };
         let changed_root = ownership_root_component(&changed_prefix);
-        let mut rows = candidates.query(params![scope_key, changed_root])?;
+        let mut rows = candidates.query(params![scope_key, changed_root, changed_prefix])?;
         while let Some(row) = rows.next()? {
             let worker = row.get::<_, String>(0)?;
             if exclude_worker.is_some_and(|excluded| excluded.to_string() == worker) {
@@ -2165,6 +2175,54 @@ mod tests {
             .unwrap();
         assert_eq!(overlaps.len(), 1);
         assert_eq!(store.handoffs(scope()).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn duplicate_claim_globs_produce_one_edit_overlap() {
+        let (_dir, mut store) = store();
+        store
+            .set_ownership(
+                scope(),
+                &ownership_record("worker-a", &["src/**", "src/**"]),
+            )
+            .unwrap();
+        let overlaps = store
+            .ownership_edit_overlaps(scope(), &[PathBuf::from("src/lib.rs")], None)
+            .unwrap();
+        assert_eq!(overlaps.len(), 1);
+        assert_eq!(store.ownership(scope()).unwrap()[0].globs.len(), 1);
+    }
+
+    #[test]
+    fn edit_overlap_prefix_filter_skips_unrelated_claim_payloads() {
+        let (_dir, store) = store();
+        let scope_key = scope().storage_key();
+        let worker = labeled_worker("worker-a").0.to_string();
+        store
+            .connection
+            .execute(
+                "INSERT INTO ownership(
+                    scope, worker, worker_label, worktree_path, branch, owned_globs_json,
+                    owned_globs_preview, updated_at
+                 ) VALUES (?1, ?2, 'worker-a', '/tmp/worktree', NULL, 'not-json', 'other', 0)",
+                params![scope_key, worker],
+            )
+            .unwrap();
+        store
+            .connection
+            .execute(
+                "INSERT INTO ownership_glob_index(
+                    scope, root_component, worker, glob_index, literal_prefix
+                 ) VALUES (?1, 'src', ?2, 0, 'src/other')",
+                params![scope_key, worker],
+            )
+            .unwrap();
+        assert!(
+            store
+                .ownership_edit_overlaps(scope(), &[PathBuf::from("src/lib.rs")], None)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
