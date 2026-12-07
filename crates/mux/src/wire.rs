@@ -167,7 +167,7 @@ pub enum Request {
         trim: bool,
         unwrap: bool,
         #[serde(default)]
-        since_revision: Option<u64>,
+        since_token: Option<CaptureToken>,
     },
     SwapPanes {
         first: String,
@@ -290,14 +290,93 @@ fn capture_bytes_empty(bytes: &std::sync::Arc<str>) -> bool {
     bytes.is_empty()
 }
 
+fn capture_token_default(token: &CaptureToken) -> bool {
+    *token == CaptureToken::default()
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CaptureToken {
+    pane: u64,
+    revision: u64,
+    options: u8,
+}
+
+impl CaptureToken {
+    pub fn new(pane: u64, revision: u64, options: u8) -> Self {
+        Self {
+            pane,
+            revision,
+            options,
+        }
+    }
+}
+
+impl std::fmt::Display for CaptureToken {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "{}:{}:{}",
+            self.pane, self.revision, self.options
+        )
+    }
+}
+
+impl std::str::FromStr for CaptureToken {
+    type Err = String;
+
+    fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
+        let mut parts = value.split(':');
+        let pane = parts
+            .next()
+            .ok_or_else(|| "missing capture token pane".to_string())?
+            .parse::<u64>()
+            .map_err(|_| "invalid capture token pane")?;
+        let revision = parts
+            .next()
+            .ok_or_else(|| "missing capture token revision".to_string())?
+            .parse::<u64>()
+            .map_err(|_| "invalid capture token revision")?;
+        let options = parts
+            .next()
+            .ok_or_else(|| "missing capture token options".to_string())?
+            .parse::<u8>()
+            .map_err(|_| "invalid capture token options")?;
+        let token = Self::new(pane, revision, options);
+        if parts.next().is_some() {
+            return Err("invalid capture token".into());
+        }
+        Ok(token)
+    }
+}
+
+impl Serialize for CaptureToken {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(&self.to_string())
+    }
+}
+
+impl<'de> Deserialize<'de> for CaptureToken {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        String::deserialize(deserializer)?
+            .parse()
+            .map_err(serde::de::Error::custom)
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CaptureResult {
     pub pane: PaneId,
     #[serde(default, skip_serializing_if = "capture_bytes_empty")]
     pub bytes_base64: std::sync::Arc<str>,
     pub status: crate::model::PaneStatus,
-    #[serde(default)]
-    pub revision: u64,
+    #[serde(default, skip_serializing_if = "capture_token_default")]
+    pub capture_token: CaptureToken,
     #[serde(default)]
     pub unchanged: bool,
 }

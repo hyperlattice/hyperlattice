@@ -121,15 +121,25 @@ impl MuxClient {
         let request_id = self.next.fetch_add(1, Ordering::Relaxed);
         let (sender, receiver) = oneshot::channel();
         self.pending.lock().unwrap().insert(request_id, sender);
+        let capture_since = match &op {
+            Request::Capture { since_token, .. } => *since_token,
+            _ => None,
+        };
         let frame = Frame::json(wire::FRAME_REQUEST, &RequestEnvelope { request_id, op })?;
         {
             let mut writer = self.writer.lock().await;
             wire::write_frame(&mut *writer, &frame).await?;
         }
-        receiver
+        let mut response = receiver
             .await
             .map_err(|_| eyre!("mux response task stopped"))?
-            .map_err(|error| eyre!(error))
+            .map_err(|error| eyre!(error))?;
+        if let (Some(token), Response::Capture(capture)) = (capture_since, &mut response)
+            && capture.unchanged
+        {
+            capture.capture_token = token;
+        }
+        Ok(response)
     }
 
     pub async fn input(&self, pane: &PaneId, bytes: &[u8]) -> Result<()> {

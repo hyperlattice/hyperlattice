@@ -135,8 +135,8 @@ pub enum MuxCommand {
         trim: bool,
         #[arg(long)]
         unwrap: bool,
-        #[arg(long, help = "Omit the payload when the pane revision is unchanged")]
-        since_revision: Option<u64>,
+        #[arg(long, help = "Omit the payload when the capture token is unchanged")]
+        since_token: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -826,9 +826,14 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand, connection: ConnectionA
             format,
             trim,
             unwrap,
-            since_revision,
+            since_token,
             json,
         } => {
+            let since_token = since_token
+                .as_deref()
+                .map(|value| value.parse::<crate::wire::CaptureToken>())
+                .transpose()
+                .map_err(|error| eyre!(error))?;
             let Response::Capture(capture) = client
                 .request(Request::Capture {
                     pane: block,
@@ -837,7 +842,7 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand, connection: ConnectionA
                     format: format.into(),
                     trim,
                     unwrap,
-                    since_revision,
+                    since_token,
                 })
                 .await?
             else {
@@ -1885,7 +1890,7 @@ mod tests {
                     format: crate::model::CaptureFormat::Text,
                     trim: true,
                     unwrap: false,
-                    since_revision: None,
+                    since_token: None,
                 })
                 .await
                 .unwrap()

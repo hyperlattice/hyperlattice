@@ -631,6 +631,7 @@ struct PaneHandle {
     killer: Mutex<Option<Box<dyn ChildKiller + Send + Sync>>>,
     input_locked: AtomicBool,
     dirty: Arc<AtomicU64>,
+    capture_index: u64,
 }
 
 impl PaneHandle {
@@ -780,6 +781,7 @@ pub struct ServerState {
     scrollback: usize,
     started: chrono::DateTime<chrono::Utc>,
     clipboard: SharedClipboard,
+    next_capture_index: AtomicU64,
 }
 
 fn automations_file(root: &Path) -> PathBuf {
@@ -831,6 +833,7 @@ impl ServerState {
             scrollback,
             started,
             clipboard: Arc::new(RwLock::new(None)),
+            next_capture_index: AtomicU64::new(1),
         }
     }
 
@@ -1212,7 +1215,7 @@ async fn handle_request(
             format,
             trim,
             unwrap,
-            since_revision,
+            since_token,
         } => capture(
             &state,
             CaptureOptions {
@@ -1222,7 +1225,7 @@ async fn handle_request(
                 format,
                 trim,
                 unwrap,
-                since_revision,
+                since_token,
             },
         )
         .map(Response::Capture),
@@ -1541,6 +1544,7 @@ fn spawn_process(
         killer: Mutex::new(Some(killer)),
         input_locked: AtomicBool::new(false),
         dirty: Arc::new(AtomicU64::new(1)),
+        capture_index: state.next_capture_index.fetch_add(1, Ordering::Relaxed),
     });
     let read_core = Arc::clone(&handle.core);
     let read_input = input.clone();
@@ -2822,7 +2826,7 @@ struct CaptureOptions {
     format: CaptureFormat,
     trim: bool,
     unwrap: bool,
-    since_revision: Option<u64>,
+    since_token: Option<wire::CaptureToken>,
 }
 
 fn capture(state: &Arc<ServerState>, options: CaptureOptions) -> Result<wire::CaptureResult> {
@@ -2833,7 +2837,7 @@ fn capture(state: &Arc<ServerState>, options: CaptureOptions) -> Result<wire::Ca
         format,
         trim,
         unwrap,
-        since_revision,
+        since_token,
     } = options;
     let pane = resolve_pane_with_window(
         state,
@@ -2844,12 +2848,13 @@ fn capture(state: &Arc<ServerState>, options: CaptureOptions) -> Result<wire::Ca
     let mut core = pane.core.lock().unwrap();
     let revision = core.capture_revision;
     let key = (revision, core.rows, core.cols, format, trim, unwrap);
-    if since_revision == Some(revision) {
+    let capture_token = capture_token(pane.capture_index, revision, format, trim, unwrap);
+    if since_token == Some(capture_token) {
         return Ok(wire::CaptureResult {
             pane: pane.id.clone(),
             bytes_base64: "".into(),
             status: core.status.clone(),
-            revision,
+            capture_token: wire::CaptureToken::default(),
             unchanged: true,
         });
     }
@@ -2904,9 +2909,28 @@ fn capture(state: &Arc<ServerState>, options: CaptureOptions) -> Result<wire::Ca
         pane: pane.id.clone(),
         bytes_base64,
         status: core.status.clone(),
-        revision,
+        capture_token,
         unchanged: false,
     })
+}
+
+fn capture_token(
+    pane: u64,
+    revision: u64,
+    format: CaptureFormat,
+    trim: bool,
+    unwrap: bool,
+) -> wire::CaptureToken {
+    let format_bits = match format {
+        CaptureFormat::Text => 0_u8,
+        CaptureFormat::Html => 1_u8,
+        CaptureFormat::Vt => 2_u8,
+    };
+    wire::CaptureToken::new(
+        pane,
+        revision,
+        format_bits | (u8::from(trim) << 2) | (u8::from(unwrap) << 3),
+    )
 }
 
 fn resize_split(

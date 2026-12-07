@@ -69,11 +69,12 @@ fn main() {
         pane: hl_mux::model::PaneId::new(),
         bytes_base64: payload,
         status: hl_mux::model::PaneStatus::Running,
-        revision: 7,
+        capture_token: hl_mux::wire::CaptureToken::new(1, 7, 0),
         unchanged: false,
     };
     let mut unchanged = full.clone();
     unchanged.bytes_base64 = "".into();
+    unchanged.capture_token = hl_mux::wire::CaptureToken::default();
     unchanged.unchanged = true;
     let full_len = serde_json::to_vec(&full).unwrap().len();
     let unchanged_len = serde_json::to_vec(&unchanged).unwrap().len();

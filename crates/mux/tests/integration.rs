@@ -62,7 +62,7 @@ async fn direct_input_frames_reach_panes() {
                 format: hl_mux::model::CaptureFormat::Text,
                 trim: true,
                 unwrap: false,
-                since_revision: None,
+                since_token: None,
             })
             .await
             .unwrap()
@@ -99,7 +99,7 @@ async fn conditional_capture_omits_unchanged_payloads() {
     };
     let pane = created.pane_ids[0].to_string();
     let session = created.session_id.to_string();
-    let capture = |since_revision| {
+    let capture = |since_token| {
         let pane = pane.clone();
         let session = session.clone();
         let client = &client;
@@ -112,7 +112,7 @@ async fn conditional_capture_omits_unchanged_payloads() {
                     format: hl_mux::model::CaptureFormat::Text,
                     trim: true,
                     unwrap: false,
-                    since_revision,
+                    since_token,
                 })
                 .await
                 .unwrap()
@@ -125,23 +125,76 @@ async fn conditional_capture_omits_unchanged_payloads() {
     let first = capture(None).await;
     assert!(!first.unchanged);
     assert!(!first.bytes_base64.is_empty());
-    let cached = capture(Some(first.revision)).await;
+    let cached = capture(Some(first.capture_token)).await;
     assert!(cached.unchanged);
     assert!(cached.bytes_base64.is_empty());
-    assert_eq!(cached.revision, first.revision);
+    assert_eq!(cached.capture_token, first.capture_token);
+
+    let Response::Capture(other_format) = client
+        .request(Request::Capture {
+            pane: Some(pane.clone()),
+            session: Some(session.clone()),
+            window: None,
+            format: hl_mux::model::CaptureFormat::Html,
+            trim: true,
+            unwrap: false,
+            since_token: Some(first.capture_token),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert!(!other_format.unchanged);
+    assert_ne!(other_format.capture_token, first.capture_token);
+
+    let Response::CreatedPane(split) = client
+        .request(Request::CreatePane {
+            session: Some(session.clone()),
+            window: None,
+            anchor: None,
+            direction: Some(hl_mux::model::SplitDirection::Right),
+            ratio: 50,
+            new_window: false,
+            focus: true,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let Response::Capture(other_pane) = client
+        .request(Request::Capture {
+            pane: Some(split.pane_ids[0].to_string()),
+            session: Some(session.clone()),
+            window: None,
+            format: hl_mux::model::CaptureFormat::Text,
+            trim: true,
+            unwrap: false,
+            since_token: Some(first.capture_token),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert!(!other_pane.unchanged);
+    assert_ne!(other_pane.capture_token, first.capture_token);
+
     client
         .input(&created.pane_ids[0], b"echo conditional-capture-changed\n")
         .await
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        let changed = capture(Some(first.revision)).await;
-        if changed.revision != first.revision {
+        let changed = capture(Some(first.capture_token)).await;
+        if changed.capture_token != first.capture_token {
             assert!(!changed.unchanged);
             assert!(!changed.bytes_base64.is_empty());
             break;
         }
-        assert!(Instant::now() < deadline, "capture revision did not change");
+        assert!(Instant::now() < deadline, "capture token did not change");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
@@ -200,7 +253,7 @@ async fn session_split_input_capture_resize_and_close() {
                 format: hl_mux::model::CaptureFormat::Text,
                 trim: true,
                 unwrap: false,
-                since_revision: None,
+                since_token: None,
             })
             .await
             .unwrap()
@@ -595,7 +648,7 @@ async fn pane_spawn_scrollback_overrides_the_server_limit() {
                 format: hl_mux::model::CaptureFormat::Text,
                 trim: false,
                 unwrap: false,
-                since_revision: None,
+                since_token: None,
             })
             .await
             .unwrap()
@@ -876,7 +929,7 @@ async fn capture_contains(client: &MuxClient, session: &str, pane: &str, needle:
                 format: hl_mux::model::CaptureFormat::Text,
                 trim: true,
                 unwrap: false,
-                since_revision: None,
+                since_token: None,
             })
             .await
             .unwrap()
@@ -991,7 +1044,7 @@ async fn capture_honors_window_targets() {
                 format: hl_mux::model::CaptureFormat::Text,
                 trim: true,
                 unwrap: false,
-                since_revision: None,
+                since_token: None,
             })
             .await
             .unwrap()
@@ -1022,7 +1075,7 @@ async fn capture_honors_window_targets() {
                 format: hl_mux::model::CaptureFormat::Text,
                 trim: true,
                 unwrap: false,
-                since_revision: None,
+                since_token: None,
             })
             .await
             .is_err()
@@ -1271,7 +1324,7 @@ async fn live_panes_move_across_sessions_without_restarting() {
                 format: hl_mux::model::CaptureFormat::Text,
                 trim: true,
                 unwrap: false,
-                since_revision: None,
+                since_token: None,
             })
             .await
             .unwrap()
@@ -2067,7 +2120,7 @@ os.write(1, data.hex().encode())
                 format: hl_mux::model::CaptureFormat::Text,
                 trim: true,
                 unwrap: false,
-                since_revision: None,
+                since_token: None,
             })
             .await
             .unwrap()
