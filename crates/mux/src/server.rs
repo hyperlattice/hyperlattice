@@ -1491,12 +1491,10 @@ fn list_automations_conditional(
     since_revision: u64,
 ) -> crate::wire::AutomationListResult {
     let stored = state.automations.read().unwrap();
-    let mut entries: Vec<_> = stored.values().collect();
-    entries.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
     let mut revision = 0xcbf29ce484222325_u64;
-    revision = mux_list_mix_u64(revision, entries.len() as u64);
-    for automation in &entries {
-        revision = mux_list_mix_u64(revision, automation_info_revision(automation));
+    revision = mux_list_mix_u64(revision, stored.len() as u64);
+    for automation in stored.values() {
+        revision = revision.wrapping_add(automation_info_revision(automation));
     }
     if since_revision == revision {
         return crate::wire::AutomationListResult {
@@ -1505,6 +1503,8 @@ fn list_automations_conditional(
             automations: Vec::new(),
         };
     }
+    let mut entries: Vec<_> = stored.values().collect();
+    entries.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
     crate::wire::AutomationListResult {
         revision,
         unchanged: false,
