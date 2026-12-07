@@ -806,14 +806,9 @@ fn load_automations(root: &Path) -> HashMap<String, crate::wire::AutomationInfo>
     }
 }
 
-fn capture_index_seed(token: &str) -> u64 {
-    if let Ok(uuid) = Uuid::parse_str(token) {
-        let value = uuid.as_u128();
-        return (value as u64) ^ ((value >> 64) as u64);
-    }
-    token.bytes().fold(0xcbf29ce484222325_u64, |hash, byte| {
-        (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
-    })
+fn capture_index_seed(instance: Uuid) -> u64 {
+    let value = instance.as_u128();
+    (value as u64) ^ ((value >> 64) as u64)
 }
 
 impl ServerState {
@@ -826,7 +821,7 @@ impl ServerState {
     ) -> Self {
         let (events, _) = broadcast::channel(1024);
         let automations = load_automations(&root);
-        let capture_index_seed = capture_index_seed(&token);
+        let capture_index_seed = capture_index_seed(Uuid::new_v4());
         Self {
             root,
             inner: RwLock::new(Inner {
@@ -4002,9 +3997,11 @@ mod tests {
     }
 
     #[test]
-    fn capture_index_seeds_use_the_server_instance_token() {
-        let first = capture_index_seed("00000000-0000-0000-0000-000000000001");
-        let second = capture_index_seed("00000000-0000-0000-0000-000000000002");
+    fn capture_index_seeds_differ_across_server_instances() {
+        let first =
+            capture_index_seed(Uuid::parse_str("00000000-0000-0000-0000-000000000001").unwrap());
+        let second =
+            capture_index_seed(Uuid::parse_str("00000000-0000-0000-0000-000000000002").unwrap());
         assert_ne!(first, second);
     }
 
