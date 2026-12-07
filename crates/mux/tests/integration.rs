@@ -33,6 +33,24 @@ async fn server_client() -> (TempDir, MuxClient) {
     }
 }
 
+async fn inspect_pane(
+    client: &MuxClient,
+    target: String,
+    session: String,
+) -> hl_mux::model::PaneInfo {
+    let Response::Pane(info) = client
+        .request(Request::InspectPane {
+            target,
+            session: Some(session),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    info
+}
+
 #[tokio::test]
 async fn direct_input_frames_reach_panes() {
     let (_temp, client) = server_client().await;
@@ -2017,5 +2035,267 @@ os.write(1, data.hex().encode())
             "capture did not contain palette reply hex {expected}: {text}"
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn osc_program_status_updates_and_lifecycle_are_reported() {
+    use hl_mux::model::ProgramStatusState;
+
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("program-status".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let pane = created.pane_ids[0].to_string();
+    let input =
+        |bytes: &[u8]| base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes);
+    assert!(
+        inspect_pane(&client, pane.clone(), session.clone())
+            .await
+            .program_status
+            .is_none()
+    );
+    client
+        .request(Request::Input {
+            pane: pane.clone(),
+            session: Some(session.clone()),
+            data_base64: input(b"printf '\\033]7501;state=working:progress=42:app=hl:test\\007'\n"),
+        })
+        .await
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let info = inspect_pane(&client, pane.clone(), session.clone()).await;
+        if let Some(status) = &info.program_status
+            && status.state == ProgramStatusState::Working
+        {
+            assert_eq!(status.progress, Some(42));
+            assert_eq!(status.app.as_deref(), Some("hl"));
+            break;
+        }
+        assert!(Instant::now() < deadline, "working status did not arrive");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    client
+        .request(Request::Input {
+            pane: pane.clone(),
+            session: Some(session.clone()),
+            data_base64: input(
+                b"printf '\\033]7501;state=blocked:kind=permission:msg=QmxvY2tlZA==\\007'\n",
+            ),
+        })
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let info = inspect_pane(&client, pane.clone(), session.clone()).await;
+        if let Some(status) = &info.program_status
+            && status.state == ProgramStatusState::Blocked
+        {
+            assert_eq!(status.message.as_deref(), Some("Blocked"));
+            break;
+        }
+        assert!(Instant::now() < deadline, "blocked status did not arrive");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    client
+        .request(Request::Input {
+            pane: pane.clone(),
+            session: Some(session.clone()),
+            data_base64: input(b"printf '\\033]133;A\\007'\n"),
+        })
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if inspect_pane(&client, pane.clone(), session.clone())
+            .await
+            .program_status
+            .is_none()
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "shell prompt did not clear transient status"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    client
+        .request(Request::Input {
+            pane: pane.clone(),
+            session: Some(session.clone()),
+            data_base64: input(b"printf '\\033]7501;state=done:title=RG9uZQ==\\007'\n"),
+        })
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let info = inspect_pane(&client, pane.clone(), session.clone()).await;
+        if let Some(status) = &info.program_status
+            && status.state == ProgramStatusState::Done
+        {
+            assert_eq!(status.title.as_deref(), Some("Done"));
+            break;
+        }
+        assert!(Instant::now() < deadline, "done status did not arrive");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    client
+        .request(Request::Input {
+            pane: pane.clone(),
+            session: Some(session.clone()),
+            data_base64: input(b"printf '\\033c'\n"),
+        })
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if inspect_pane(&client, pane.clone(), session.clone())
+            .await
+            .program_status
+            .is_none()
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "full reset did not clear status");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    client
+        .request(Request::Input {
+            pane: pane.clone(),
+            session: Some(session.clone()),
+            data_base64: input(b"printf '\\033]7501;state=done:title=RG9uZQ==\\007'\n"),
+        })
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if inspect_pane(&client, pane.clone(), session.clone())
+            .await
+            .program_status
+            .as_ref()
+            .is_some_and(|status| status.state == ProgramStatusState::Done)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "done status after reset did not arrive"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    client
+        .request(Request::Input {
+            pane: pane.clone(),
+            session: Some(session.clone()),
+            data_base64: input(b"printf '\\033]7501;state=clear\\007'\n"),
+        })
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if inspect_pane(&client, pane.clone(), session.clone())
+            .await
+            .program_status
+            .is_none()
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "clear did not remove status");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+#[tokio::test]
+async fn program_status_process_exit_lifecycle_is_stable() {
+    use hl_mux::model::{PaneStatus, ProgramStatusState};
+
+    let (_temp, client) = server_client().await;
+    let mut spawn = shell_spawn();
+    spawn.argv = vec![
+        "/bin/sh".into(),
+        "-c".into(),
+        "printf '\\033]7501;state=working\\007'".into(),
+    ];
+    spawn.keep_open = true;
+    let Response::CreatedSession(working) = client
+        .request(Request::NewSession {
+            label: Some("status-exit-working".into()),
+            window_label: None,
+            spawn,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+
+    let mut spawn = shell_spawn();
+    spawn.argv = vec![
+        "/bin/sh".into(),
+        "-c".into(),
+        "printf '\\033]7501;state=done\\007'".into(),
+    ];
+    spawn.keep_open = true;
+    let Response::CreatedSession(done) = client
+        .request(Request::NewSession {
+            label: Some("status-exit-done".into()),
+            window_label: None,
+            spawn,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let working_info = inspect_pane(
+            &client,
+            working.pane_ids[0].to_string(),
+            working.session_id.to_string(),
+        )
+        .await;
+        let done_info = inspect_pane(
+            &client,
+            done.pane_ids[0].to_string(),
+            done.session_id.to_string(),
+        )
+        .await;
+        if matches!(working_info.status, PaneStatus::Exited(_))
+            && matches!(done_info.status, PaneStatus::Exited(_))
+            && working_info.program_status.is_none()
+            && done_info
+                .program_status
+                .as_ref()
+                .is_some_and(|status| status.state == ProgramStatusState::Done)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "unexpected final statuses: working={:?} done={:?}",
+            working_info.program_status,
+            done_info.program_status
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
     }
 }

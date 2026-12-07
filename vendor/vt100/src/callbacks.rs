@@ -60,6 +60,8 @@ pub trait Callbacks {
         _c: char,
     ) {
     }
+    /// This callback is called when the terminal receives a full reset (RIS, `ESC c`).
+    fn full_reset(&mut self, _: &mut crate::Screen) {}
     /// This callback is called when the terminal receives a OSC sequence
     /// (`\e]`) which is otherwise not implemented.
     fn unhandled_osc(&mut self, _: &mut crate::Screen, _params: &[&[u8]]) {}

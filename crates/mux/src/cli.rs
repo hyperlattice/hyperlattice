@@ -1,6 +1,6 @@
 use crate::attach;
 use crate::client::MuxClient;
-use crate::model::{CaptureFormat, PaneStatus, SplitDirection, WindowLayoutPreset};
+use crate::model::{CaptureFormat, PaneStatus, ProgramStatus, SplitDirection, WindowLayoutPreset};
 use crate::server::{
     ListenOptions, read_server_file, run_server_with_listen, start_detached_with_listen,
 };
@@ -1604,6 +1604,17 @@ async fn window_command(client: &Arc<MuxClient>, command: WindowCommand) -> Resu
     Ok(())
 }
 
+fn program_status_text(status: &ProgramStatus) -> String {
+    let mut text = format!("{:?}", status.state).to_lowercase();
+    if let Some(kind) = status.kind {
+        text.push_str(&format!("/{:?}", kind).to_lowercase());
+    }
+    if let Some(progress) = status.progress {
+        text.push_str(&format!(" {progress}%"));
+    }
+    text
+}
+
 async fn pane_command(client: &Arc<MuxClient>, command: PaneCommand) -> Result<()> {
     match command {
         PaneCommand::Ls { session, json } => {
@@ -1614,13 +1625,17 @@ async fn pane_command(client: &Arc<MuxClient>, command: PaneCommand) -> Result<(
             if json {
                 println!("{}", serde_json::to_string_pretty(&panes)?);
             } else {
-                println!("ID\tLABEL\tSTATUS\tINPUT\tSIZE\tWINDOW");
+                println!("ID\tLABEL\tSTATUS\tPROGRAM\tSIZE\tWINDOW");
                 for pane in panes {
                     println!(
-                        "{}\t{}\t{}\t{}x{}\t{}",
+                        "{}\t{}\t{}\t{}\t{}x{}\t{}",
                         pane.id.short(),
                         pane.label.unwrap_or_else(|| "-".into()),
                         status_text(&pane.status),
+                        pane.program_status
+                            .as_ref()
+                            .map(program_status_text)
+                            .unwrap_or_else(|| "-".into()),
                         pane.cols,
                         pane.rows,
                         pane.window
@@ -1654,6 +1669,17 @@ async fn pane_command(client: &Arc<MuxClient>, command: PaneCommand) -> Result<(
                 );
                 println!("label: {}", pane.label.unwrap_or_else(|| "-".into()));
                 println!("status: {}", status_text(&pane.status));
+                if let Some(status) = &pane.program_status {
+                    println!("program-status: {}", program_status_text(status));
+                    println!("program-title: {}", status.title.as_deref().unwrap_or("-"));
+                    println!(
+                        "program-message: {}",
+                        status.message.as_deref().unwrap_or("-")
+                    );
+                    println!("program-app: {}", status.app.as_deref().unwrap_or("-"));
+                } else {
+                    println!("program-status: -");
+                }
                 println!(
                     "input: {}",
                     if pane.input_locked { "locked" } else { "open" }

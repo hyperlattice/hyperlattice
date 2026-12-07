@@ -503,6 +503,35 @@ pub struct WindowInfo {
     pub panes: Vec<PaneId>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProgramStatusState {
+    Idle,
+    Working,
+    Done,
+    Blocked,
+    Error,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProgramStatusKind {
+    Permission,
+    Question,
+    Auth,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ProgramStatus {
+    pub id: Option<String>,
+    pub state: ProgramStatusState,
+    pub kind: Option<ProgramStatusKind>,
+    pub progress: Option<u8>,
+    pub app: Option<String>,
+    pub title: Option<String>,
+    pub message: Option<String>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PaneInfo {
     pub id: PaneId,
@@ -518,6 +547,8 @@ pub struct PaneInfo {
     pub command: Vec<String>,
     pub title: Option<String>,
     pub input_locked: bool,
+    #[serde(default)]
+    pub program_status: Option<ProgramStatus>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

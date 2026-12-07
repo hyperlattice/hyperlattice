@@ -1,7 +1,10 @@
 use crate::model::{
-    CaptureFormat, DEFAULT_COLS, DEFAULT_ROWS, Event, Layout, PaneId, PaneInfo, PaneStatus, Rect,
-    SessionId, SessionInfo, SessionInspection, SplitAxis, SplitDirection, WindowId, WindowInfo,
-    WindowLayoutPreset, even_layout, layout_rects,
+    CaptureFormat, DEFAULT_COLS, DEFAULT_ROWS, Event, Layout, PaneId, PaneInfo, PaneStatus,
+    ProgramStatus, Rect, SessionId, SessionInfo, SessionInspection, SplitAxis, SplitDirection,
+    WindowId, WindowInfo, WindowLayoutPreset, even_layout, layout_rects,
+};
+use crate::program_status::{
+    ProgramStatusBook, ProgramStatusOsc, ProgramStatusUpdate, parse_terminal_status_osc,
 };
 use crate::render::{
     Snapshot, SnapshotPane, capture_html, capture_text, capture_vt, encode_snapshot, pane_rows,
@@ -310,6 +313,7 @@ struct PaneCallbacks {
     resize: Option<(u16, u16)>,
     clipboard: SharedClipboard,
     copied: Option<(String, usize)>,
+    program_status_updates: Vec<ProgramStatusUpdate>,
 }
 
 fn dec_mode_state(screen: &vt100::Screen, mode: u16) -> Option<bool> {
@@ -340,6 +344,7 @@ impl PaneCallbacks {
             resize: None,
             clipboard,
             copied: None,
+            program_status_updates: Vec::new(),
         }
     }
 }
@@ -483,6 +488,23 @@ impl vt100::Callbacks for PaneCallbacks {
         }
     }
 
+    fn unhandled_osc(&mut self, _: &mut vt100::Screen, params: &[&[u8]]) {
+        match parse_terminal_status_osc(params) {
+            Some(ProgramStatusOsc::FeatureQuery) => {
+                self.replies.extend_from_slice(
+                    b"\x1b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth\x1b\\",
+                );
+            }
+            Some(ProgramStatusOsc::Update(update)) => self.program_status_updates.push(update),
+            None => {}
+        }
+    }
+
+    fn full_reset(&mut self, _: &mut vt100::Screen) {
+        self.program_status_updates
+            .push(ProgramStatusUpdate::Clear { id: None });
+    }
+
     fn set_window_icon_name(&mut self, _: &mut vt100::Screen, icon_name: &[u8]) {
         self.icon_title = Some(icon_name.to_vec());
     }
@@ -602,6 +624,7 @@ struct PaneCore {
     output_bytes: u64,
     title: Option<String>,
     formatted_rows: Option<(u64, u16, u16, Vec<bytes::Bytes>)>,
+    program_statuses: ProgramStatusBook,
 }
 
 struct PaneHandle {
@@ -640,6 +663,7 @@ impl PaneHandle {
             command: self.argv.clone(),
             title: core.title.clone(),
             input_locked: self.input_locked.load(Ordering::Relaxed),
+            program_status: core.program_statuses.active(),
         }
     }
 
@@ -940,7 +964,7 @@ impl ServerState {
         let inner = self.inner.read().unwrap();
         ServerStatus {
             version: env!("CARGO_PKG_VERSION").into(),
-            capabilities: vec!["pane_scrollback".into()],
+            capabilities: vec!["pane_scrollback".into(), "program_status".into()],
             pid: std::process::id(),
             endpoint: self.endpoint.clone(),
             sessions: inner.sessions.len(),
@@ -1505,6 +1529,7 @@ fn spawn_process(
             output_bytes: 0,
             title: None,
             formatted_rows: None,
+            program_statuses: ProgramStatusBook::default(),
         })),
         input: Mutex::new(Some(input.clone())),
         master: Mutex::new(Some(pty.master)),
@@ -1526,7 +1551,7 @@ fn spawn_process(
                 Ok(0) | Err(_) => break,
                 Ok(count) => count,
             };
-            let (replies, title, resize, clipboard_copy) = {
+            let (replies, title, resize, clipboard_copy, program_status_changes) = {
                 let mut core = read_core.lock().unwrap();
                 core.parser.process(&bytes[..count]);
                 core.output_bytes += count as u64;
@@ -1535,12 +1560,39 @@ fn spawn_process(
                 let title = callbacks.title.take();
                 let resize = callbacks.resize.take();
                 let clipboard_copy = callbacks.copied.take();
+                let program_status_updates = std::mem::take(&mut callbacks.program_status_updates);
                 if let Some(title_update) = &title {
                     core.title = title_update
                         .as_ref()
                         .map(|title_bytes| String::from_utf8_lossy(title_bytes).into_owned());
                 }
-                (replies, title, resize, clipboard_copy)
+                let mut program_status_changes = Vec::new();
+                for update in program_status_updates {
+                    if matches!(core.status, PaneStatus::Exited(_))
+                        && matches!(
+                            &update,
+                            ProgramStatusUpdate::Report(report)
+                                if matches!(
+                                    report.state,
+                                    crate::model::ProgramStatusState::Working
+                                        | crate::model::ProgramStatusState::Blocked
+                                )
+                        )
+                    {
+                        continue;
+                    }
+                    let (changed, status) = core.program_statuses.apply(update);
+                    if changed {
+                        program_status_changes.push(status);
+                    }
+                }
+                (
+                    replies,
+                    title,
+                    resize,
+                    clipboard_copy,
+                    program_status_changes,
+                )
             };
             if !replies.is_empty() {
                 let _ = read_input.send(replies);
@@ -1552,6 +1604,9 @@ fn spawn_process(
                 core.parser.screen_mut().set_size(rows, cols);
             }
             dirty.fetch_add(1, Ordering::Relaxed);
+            for status in program_status_changes {
+                emit_program_status_change(&state_for_read, &pane_for_read, status);
+            }
             if let Some(title) = title {
                 let session_id = handle_for_read.session_id();
                 let window = window_for_pane(&state_for_read, &session_id, &pane_for_read);
@@ -1585,13 +1640,20 @@ fn spawn_process(
     std::thread::spawn(move || {
         let status = child.wait();
         let code = status.map(|status| status.exit_code() as i32).unwrap_or(1);
-        {
+        let program_status_change = {
             let mut core = exit_core.lock().unwrap();
             if matches!(core.status, PaneStatus::Running) {
                 core.status = PaneStatus::Exited(code);
             }
-        }
+            let (changed, status) = core
+                .program_statuses
+                .apply(ProgramStatusUpdate::ProcessExit);
+            changed.then_some(status)
+        };
         exit_dirty.fetch_add(1, Ordering::Relaxed);
+        if let Some(status) = program_status_change {
+            emit_program_status_change(&exit_state, &exit_pane, status);
+        }
         let exit_session = exit_handle.session_id();
         let window = window_for_pane(&exit_state, &exit_session, &exit_pane);
         exit_state.event_for(
@@ -3530,6 +3592,28 @@ fn window_for_pane(
         .iter()
         .find(|window| window.layout.contains(pane_id))
         .map(|window| window.id.clone())
+}
+
+fn emit_program_status_change(
+    state: &Arc<ServerState>,
+    pane_id: &PaneId,
+    status: Option<ProgramStatus>,
+) {
+    let session_id = {
+        let inner = state.inner.read().unwrap();
+        inner.panes.get(pane_id).map(|pane| pane.session_id())
+    };
+    let Some(session_id) = session_id else {
+        return;
+    };
+    let window = window_for_pane(state, &session_id, pane_id);
+    state.event_for(
+        "pane_program_status_changed",
+        Some(&session_id),
+        window.as_ref(),
+        Some(pane_id),
+        serde_json::json!({"status": status}),
+    );
 }
 
 fn subscribe_events(
