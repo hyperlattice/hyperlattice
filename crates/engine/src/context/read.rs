@@ -134,6 +134,53 @@ impl ContextStore {
     }
 
 
+    pub fn entry_summary_page_prefixes(
+        &self,
+        scope: ContextScope,
+        prefixes: &[String],
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ContextEntrySummary>> {
+        if limit == 0 {
+            return Err(invalid("entry page limit cannot be zero"));
+        }
+        let unique: std::collections::BTreeSet<&str> =
+            prefixes.iter().map(String::as_str).collect();
+        for prefix in unique.iter().filter(|prefix| !prefix.is_empty()) {
+            validate_key(prefix)?;
+        }
+        if unique.is_empty() {
+            return Ok(Vec::new());
+        }
+        if unique.iter().any(|prefix| prefix.is_empty()) {
+            return self.entry_summary_page(scope, None, after, limit);
+        }
+        let mut canonical = Vec::new();
+        'prefixes: for prefix in unique.iter().copied() {
+            for other in unique.iter().copied() {
+                if other.len() < prefix.len() && prefix.starts_with(other) {
+                    continue 'prefixes;
+                }
+            }
+            canonical.push(prefix);
+        }
+        if canonical.len() == 1 {
+            return self.entry_summary_page(scope, canonical.first().copied(), after, limit);
+        }
+        let _snapshot = ConsistentRead::begin(&self.connection)?;
+        let mut selected = Vec::new();
+        for prefix in canonical {
+            selected.extend(self.entry_summary_page(scope, Some(prefix), after, limit)?);
+            if selected.len() > limit {
+                selected.sort_unstable_by(|left, right| left.key.cmp(&right.key));
+                selected.truncate(limit);
+            }
+        }
+        selected.sort_unstable_by(|left, right| left.key.cmp(&right.key));
+        Ok(selected)
+    }
+
+
     pub fn fold_entry_keys<T>(
         &self,
         scope: ContextScope,

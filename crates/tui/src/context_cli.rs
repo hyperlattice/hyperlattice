@@ -144,8 +144,11 @@ pub enum ContextCommand {
             help = "Include full entry values in JSON output"
         )]
         values: bool,
-        #[arg(long, help = "Only list keys with this prefix")]
-        prefix: Option<String>,
+        #[arg(
+            long,
+            help = "Only list keys with this prefix; repeat for multiple prefixes"
+        )]
+        prefix: Vec<String>,
         #[arg(long, help = "Resume listing after this key")]
         after: Option<String>,
         #[arg(long, help = "Maximum entries to print")]

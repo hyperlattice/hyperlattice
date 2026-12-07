@@ -80,21 +80,27 @@ pub(super) fn get(store: &mut ContextStore, key: String, scope: ContextScopeArgs
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn list(store: &mut ContextStore, scope: ContextScopeArgs, json: bool, values: bool, prefix: Option<String>, after: Option<String>, limit: Option<usize>) -> Result<()> {
+pub(super) fn list(store: &mut ContextStore, scope: ContextScopeArgs, json: bool, values: bool, prefix: Vec<String>, after: Option<String>, limit: Option<usize>) -> Result<()> {
             let scope = scope.resolve()?;
-            let paged = prefix.is_some() || after.is_some() || limit.is_some();
+            let paged = !prefix.is_empty() || after.is_some() || limit.is_some();
             if paged {
                 if values {
                     bail!("--values cannot be combined with --prefix, --after, or --limit");
                 }
-                let entries = store
-                    .entry_summary_page(
-                        scope,
-                        prefix.as_deref(),
-                        after.as_deref(),
-                        limit.unwrap_or(100),
-                    )
-                    .map_err(|error| eyre!("{error}"))?;
+                let entries = if prefix.is_empty() {
+                    store
+                        .entry_summary_page(scope, None, after.as_deref(), limit.unwrap_or(100))
+                        .map_err(|error| eyre!("{error}"))?
+                } else {
+                    store
+                        .entry_summary_page_prefixes(
+                            scope,
+                            &prefix,
+                            after.as_deref(),
+                            limit.unwrap_or(100),
+                        )
+                        .map_err(|error| eyre!("{error}"))?
+                };
                 for entry in entries {
                     if json {
                         print_json_line(&entry)?;

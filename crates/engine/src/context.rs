@@ -89,6 +89,23 @@ pub(super) fn parse_optional_worker_id(value: Option<String>) -> Result<Option<W
     value.map(parse_worker_id).transpose()
 }
 
+struct ConsistentRead<'conn> {
+    connection: &'conn Connection,
+}
+
+impl<'conn> ConsistentRead<'conn> {
+    fn begin(connection: &'conn Connection) -> Result<Self> {
+        connection.execute_batch("BEGIN DEFERRED")?;
+        Ok(Self { connection })
+    }
+}
+
+impl Drop for ConsistentRead<'_> {
+    fn drop(&mut self) {
+        let _ = self.connection.execute_batch("ROLLBACK");
+    }
+}
+
 pub struct ContextStore {
     connection: Connection,
 }
@@ -415,6 +432,69 @@ mod tests {
         assert_eq!(loaded.value.as_ref(), "v2");
         assert_eq!(loaded.author_worker, Some(worker));
         assert_eq!(store.entries(scope()).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn entry_summary_pages_merge_multiple_prefixes_without_duplicates() {
+        let (_dir, mut store) = store();
+        for key in ["alpha-one", "alpha-two", "alphabet", "beta", "manual"] {
+            store.set_entry(scope(), key, "value", None).unwrap();
+        }
+        let overlapping = vec![
+            "alpha-o".to_owned(),
+            "alpha".to_owned(),
+            "alpha-t".to_owned(),
+        ];
+        let entries = store
+            .entry_summary_page_prefixes(scope(), &overlapping, None, 10)
+            .unwrap();
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry.key.as_ref())
+                .collect::<Vec<_>>(),
+            vec!["alpha-one", "alpha-two", "alphabet"]
+        );
+
+        let disjoint = vec!["alpha-o".to_owned(), "beta".to_owned()];
+        let entries = store
+            .entry_summary_page_prefixes(scope(), &disjoint, None, 10)
+            .unwrap();
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry.key.as_ref())
+                .collect::<Vec<_>>(),
+            vec!["alpha-one", "beta"]
+        );
+        let entries = store
+            .entry_summary_page_prefixes(scope(), &disjoint, Some("alpha-one"), 10)
+            .unwrap();
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry.key.as_ref())
+                .collect::<Vec<_>>(),
+            vec!["beta"]
+        );
+        assert!(
+            store
+                .entry_summary_page_prefixes(scope(), &[], None, 10)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            store
+                .entry_summary_page_prefixes(scope(), &[String::new()], None, 10)
+                .unwrap()
+                .len(),
+            5
+        );
+        assert!(
+            store
+                .entry_summary_page_prefixes(scope(), &["bad\nkey".to_owned()], None, 10)
+                .is_err()
+        );
     }
 
     #[test]

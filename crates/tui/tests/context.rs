@@ -410,3 +410,49 @@ fn context_rejects_missing_run_and_invalid_keys() {
         "{stderr}"
     );
 }
+
+#[test]
+fn list_can_filter_multiple_key_prefixes() {
+    let dir = tempfile::tempdir().unwrap();
+    for key in ["alpha-one", "beta", "alpha-two", "gamma"] {
+        assert_ok(&context(
+            dir.path(),
+            "worker-a",
+            &["set", key, "value", "--run", RUN],
+        ));
+    }
+
+    let output = context(
+        dir.path(),
+        "reader",
+        &[
+            "list", "--run", RUN, "--json", "--prefix", "alpha-o", "--prefix", "beta",
+        ],
+    );
+    assert_ok(&output);
+    let rows = json_lines(&output);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["key"], "alpha-one");
+    assert_eq!(rows[1]["key"], "beta");
+
+    let output = context(
+        dir.path(),
+        "reader",
+        &[
+            "list",
+            "--run",
+            RUN,
+            "--json",
+            "--prefix",
+            "alpha-o",
+            "--prefix",
+            "beta",
+            "--after",
+            "alpha-one",
+        ],
+    );
+    assert_ok(&output);
+    let rows = json_lines(&output);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["key"], "beta");
+}
