@@ -503,10 +503,14 @@ impl CloudFleetDriver {
     {
         let backend = &self.backend;
         let projection = Arc::new(Mutex::new(CloudStreamProjection {
-            caches: std::mem::take(&mut self.caches),
+            caches: std::mem::take(&mut self.stream_caches),
             assembly: StreamedMessageAssembly::default(),
         }));
         let callback_projection = Arc::clone(&projection);
+        let restore_caches = CacheRestoreGuard {
+            target: &mut self.stream_caches,
+            projection: Arc::clone(&projection),
+        };
         let result = backend
             .stream_steered_prompts(prompts, move |event| {
                 if let Ok(mut projection) = callback_projection.lock() {
@@ -518,13 +522,7 @@ impl CloudFleetDriver {
                 on_event(event);
             })
             .await;
-        if let Ok(mut projection) = projection.lock() {
-            let projection = &mut *projection;
-            let assembly = &mut projection.assembly;
-            let caches = &mut projection.caches;
-            assembly.flush_all(caches);
-            self.caches = std::mem::take(&mut projection.caches);
-        }
+        drop(restore_caches);
         result
     }
 

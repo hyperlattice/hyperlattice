@@ -786,9 +786,10 @@ async fn fleet_driver_steers_resumed_workers_over_streaming() {
         .await
         .unwrap();
     assert_eq!(outcomes[0].session_id, "devin-one");
+    assert!(driver.cache("devin-one").is_none());
     assert_eq!(
         driver
-            .cache("devin-one")
+            .stream_cache("devin-one")
             .unwrap()
             .tail()
             .latest()
