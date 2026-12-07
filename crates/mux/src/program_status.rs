@@ -130,25 +130,16 @@ fn parse_report(body: &[u8]) -> Option<ProgramStatusUpdate> {
             return None;
         }
         let value = trim_ascii(&pair[equal + 1..]);
-        let known_key = matches!(
-            key,
-            b"state" | b"id" | b"kind" | b"progress" | b"app" | b"title" | b"msg"
-        );
+        let security_sensitive_key = matches!(key, b"id" | b"title" | b"msg");
         if !value.iter().all(|byte| {
             byte.is_ascii_alphanumeric()
                 || matches!(byte, b'_' | b'.' | b',' | b'+' | b'/' | b'=' | b'-')
         }) {
-            invalid_report |= known_key;
+            invalid_report |= security_sensitive_key;
             continue;
         }
         match key {
-            b"state" => {
-                invalid_report |= !matches!(
-                    value,
-                    b"idle" | b"working" | b"done" | b"blocked" | b"error" | b"clear"
-                );
-                state_field = Some(value);
-            }
+            b"state" => state_field = Some(value),
             b"id" => {
                 invalid_report |= !valid_id(value);
                 id_field = Some(value);
@@ -455,8 +446,22 @@ mod tests {
         assert!(parse("state=clear:id=build@east").is_none());
         assert!(parse("state=clear:msg=a").is_none());
         assert!(parse("state=working:msg=a:msg=QXBwbHk=").is_none());
-        assert!(parse("state=missing:state=working").is_none());
         assert!(parse("state=working:app=abcdefghijklmnopqrstuvwxyzabcdefg").is_none());
+    }
+
+    #[test]
+    fn malformed_optional_pairs_are_skipped() {
+        for body in [
+            "state=working:progress=50%",
+            "state=blocked:kind=question%",
+            "state=working:app=bad%",
+            "state=missing:state=working",
+        ] {
+            assert!(
+                matches!(parse(body), Some(ProgramStatusUpdate::Report(_))),
+                "{body} should still update status"
+            );
+        }
     }
 
     #[test]
