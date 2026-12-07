@@ -17,13 +17,28 @@ impl ContextStore {
         let mut output = String::with_capacity(max_bytes.min(4096));
         push_bounded(&mut output, "# Shared context\n", max_bytes);
         push_bounded(&mut output, &format!("Scope: {scope}\n"), max_bytes);
-        let brief_preview = self
-            .connection
-            .prepare_cached("SELECT preamble_preview FROM briefs INDEXED BY briefs_scope_preamble WHERE scope = ?1")?
-            .query_row(params![scope.storage_key()], |row| row.get::<_, String>(0))
-            .optional()?;
+        let brief_preview = if max_bytes <= BRIEF_PREAMBLE_PREVIEW_BYTES {
+            self.connection
+                .prepare_cached(
+                    "SELECT preamble_preview FROM briefs INDEXED BY briefs_scope_preamble WHERE scope = ?1",
+                )?
+                .query_row(params![scope.storage_key()], |row| {
+                    row.get::<_, String>(0)
+                })
+                .optional()?
+        } else {
+            None
+        };
         if let Some(brief_preview) = brief_preview {
             push_bounded(&mut output, &brief_preview, max_bytes);
+        } else if let Some(brief) = self.brief(scope)? {
+            push_brief_preamble(
+                &mut output,
+                &brief.goal,
+                &brief.constraints,
+                &brief.verification_commands,
+                max_bytes,
+            );
         }
         let mut ownership_statement = self.connection.prepare_cached(
             "SELECT worker, owned_globs_preview FROM ownership WHERE scope = ?1 ORDER BY worker",
