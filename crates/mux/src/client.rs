@@ -242,7 +242,9 @@ async fn discover_ssh_token(endpoint: &str) -> Result<String> {
     }
     command
         .arg(target)
-        .arg("hyperlattice mux server connect-info --json")
+        .arg(
+            "hyp=$(command -v hyperlattice 2>/dev/null || printf '%s' \"$HOME/.local/bin/hyperlattice\"); \"$hyp\" mux server connect-info --json",
+        )
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     let output = tokio::time::timeout(std::time::Duration::from_secs(10), command.output())
