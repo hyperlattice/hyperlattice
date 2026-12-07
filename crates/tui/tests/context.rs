@@ -250,6 +250,48 @@ fn ownership_round_trips_through_the_cli() {
 }
 
 #[test]
+fn ownership_overlaps_are_checked_and_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    assert_ok(&context(
+        dir.path(),
+        "worker-a",
+        &["own", "--run", RUN, "--glob", "crates/engine/**"],
+    ));
+
+    let overlapping = context(
+        dir.path(),
+        "worker-b",
+        &["own", "--run", RUN, "--glob", "crates/engine/src/**"],
+    );
+    assert_ok(&overlapping);
+    let stderr = String::from_utf8(overlapping.stderr).unwrap();
+    assert!(stderr.contains("warning:"), "{stderr}");
+    assert!(stderr.contains("crates/engine/src/**"), "{stderr}");
+    assert!(stderr.contains("worker-a"), "{stderr}");
+
+    let output = context(
+        dir.path(),
+        "reader",
+        &[
+            "overlaps",
+            "--run",
+            RUN,
+            "--glob",
+            "crates/engine/src/**",
+            "--worker",
+            "worker-b",
+            "--json",
+        ],
+    );
+    assert_ok(&output);
+    let rows = json_lines(&output);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["worker"], "worker-a");
+    assert_eq!(rows[0]["owned_glob"], "crates/engine/**");
+    assert_eq!(rows[0]["requested_glob"], "crates/engine/src/**");
+}
+
+#[test]
 fn handoffs_list_bounded_previews_or_stream_full_payloads() {
     let dir = tempfile::tempdir().unwrap();
     let summary = format!("start{}tail", "x".repeat(300));

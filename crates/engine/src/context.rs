@@ -68,6 +68,13 @@ pub struct HandoffPreview {
     pub updated_at: chrono::DateTime<chrono::Utc>,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct OwnershipOverlap {
+    pub worker: WorkerLabel,
+    pub owned_glob: String,
+    pub requested_glob: String,
+}
+
 pub struct ContextStore {
     connection: Connection,
 }
@@ -143,6 +150,14 @@ impl ContextStore {
                 owned_globs_preview TEXT NOT NULL DEFAULT '',
                 updated_at INTEGER NOT NULL,
                 PRIMARY KEY (scope, worker)
+            ) STRICT, WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS ownership_glob_index (
+                scope TEXT NOT NULL,
+                root_component TEXT NOT NULL,
+                worker TEXT NOT NULL,
+                glob_index INTEGER NOT NULL,
+                literal_prefix TEXT NOT NULL,
+                PRIMARY KEY (scope, root_component, worker, glob_index)
             ) STRICT, WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS context_events (
                 id INTEGER PRIMARY KEY,
@@ -560,12 +575,25 @@ impl ContextStore {
         scope: ContextScope,
         ownership: &OwnershipRecord,
     ) -> Result<()> {
+        self.claim_ownership(scope, ownership).map(|_| ())
+    }
+
+    pub fn claim_ownership(
+        &mut self,
+        scope: ContextScope,
+        ownership: &OwnershipRecord,
+    ) -> Result<Vec<OwnershipOverlap>> {
         if ownership.worker.0.trim().is_empty() {
             return Err(invalid("ownership worker cannot be empty"));
         }
         let scope_key = scope.storage_key();
         let now = now_ms();
         let globs_json = serde_json::to_string(&ownership.owned_globs)?;
+        for glob in &ownership.owned_globs {
+            if glob.trim().is_empty() {
+                return Err(invalid("ownership glob cannot be empty"));
+            }
+        }
         let globs_preview = inline_preview(&ownership.owned_globs.join(", "));
         let worktree_path = ownership
             .worktree_path
@@ -577,7 +605,15 @@ impl ContextStore {
             })
             .transpose()?;
         let worker = ownership.worker.to_string();
-        let transaction = self.connection.transaction()?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let overlaps = ownership_overlaps_in(
+            &transaction,
+            scope,
+            &ownership.owned_globs,
+            Some(&ownership.worker),
+        )?;
         transaction.execute(
             "INSERT INTO ownership(
                 scope, worker, worktree_path, branch, owned_globs_json,
@@ -599,6 +635,11 @@ impl ContextStore {
                 now
             ],
         )?;
+        transaction.execute(
+            "DELETE FROM ownership_glob_index WHERE scope = ?1 AND worker = ?2",
+            params![scope_key, worker],
+        )?;
+        insert_ownership_index_rows(&transaction, &scope_key, &worker, &ownership.owned_globs)?;
         insert_event(
             &transaction,
             &scope_key,
@@ -608,7 +649,7 @@ impl ContextStore {
             now,
         )?;
         transaction.commit()?;
-        Ok(())
+        Ok(overlaps)
     }
 
     pub fn ownership(&self, scope: ContextScope) -> Result<Vec<OwnershipRecord>> {
@@ -668,6 +709,17 @@ impl ContextStore {
             );
         }
         Ok(acc)
+    }
+
+    /// Returns conservative potential overlaps. Wildcard-heavy patterns can produce false
+    /// positives, which are surfaced as warnings rather than hard conflicts.
+    pub fn ownership_overlaps(
+        &self,
+        scope: ContextScope,
+        requested_globs: &[String],
+        exclude_worker: Option<&WorkerLabel>,
+    ) -> Result<Vec<OwnershipOverlap>> {
+        ownership_overlaps_in(&self.connection, scope, requested_globs, exclude_worker)
     }
 
     pub fn shared_context(&self, scope: ContextScope) -> Result<SharedContext> {
@@ -849,6 +901,150 @@ fn table_has_column(connection: &Connection, table: &str, column: &str) -> Resul
     Ok(false)
 }
 
+fn ownership_overlaps_in(
+    connection: &Connection,
+    scope: ContextScope,
+    requested_globs: &[String],
+    exclude_worker: Option<&WorkerLabel>,
+) -> Result<Vec<OwnershipOverlap>> {
+    let scope_key = scope.storage_key();
+    let mut overlaps = Vec::new();
+    let mut candidates = connection.prepare_cached(
+        "SELECT worker, glob_index, literal_prefix
+         FROM (
+            SELECT worker, glob_index, literal_prefix
+            FROM ownership_glob_index
+            WHERE scope = ?1 AND ?2 <> '' AND root_component = ?2
+            UNION ALL
+            SELECT worker, glob_index, literal_prefix
+            FROM ownership_glob_index
+            WHERE scope = ?1 AND ?2 <> '' AND root_component = ''
+            UNION ALL
+            SELECT worker, glob_index, literal_prefix
+            FROM ownership_glob_index
+            WHERE scope = ?1 AND ?2 = ''
+         )
+         ORDER BY worker, glob_index",
+    )?;
+    let mut ownership = connection.prepare_cached(
+        "SELECT json_extract(owned_globs_json, ?3)
+         FROM ownership WHERE scope = ?1 AND worker = ?2",
+    )?;
+    for requested_glob in requested_globs {
+        if requested_glob.trim().is_empty() {
+            return Err(invalid("ownership glob cannot be empty"));
+        }
+        let requested_prefix = ownership_literal_prefix(requested_glob);
+        let requested_root = ownership_root_component(&requested_prefix);
+        let mut rows = candidates.query(params![scope_key, requested_root])?;
+        while let Some(row) = rows.next()? {
+            let worker = row.get::<_, String>(0)?;
+            if exclude_worker.is_some_and(|excluded| excluded.0 == worker) {
+                continue;
+            }
+            let glob_index = row.get::<_, i64>(1)? as usize;
+            let owned_prefix = row.get::<_, String>(2)?;
+            if !literal_prefixes_overlap(&requested_prefix, &owned_prefix) {
+                continue;
+            }
+            let json_path = format!("$[{glob_index}]");
+            let owned_glob = ownership
+                .query_row(params![scope_key, worker, json_path], |ownership_row| {
+                    ownership_row.get::<_, Option<String>>(0)
+                });
+            let Ok(Some(owned_glob)) = owned_glob else {
+                continue;
+            };
+            if !overlaps.iter().any(|overlap: &OwnershipOverlap| {
+                overlap.worker.0 == worker
+                    && overlap.owned_glob == owned_glob
+                    && overlap.requested_glob == *requested_glob
+            }) {
+                overlaps.push(OwnershipOverlap {
+                    worker: WorkerLabel::new(worker),
+                    owned_glob,
+                    requested_glob: requested_glob.clone(),
+                });
+            }
+        }
+    }
+    overlaps.sort_by(|first, second| {
+        (&first.worker.0, &first.owned_glob, &first.requested_glob).cmp(&(
+            &second.worker.0,
+            &second.owned_glob,
+            &second.requested_glob,
+        ))
+    });
+    Ok(overlaps)
+}
+
+fn cap_utf8(value: &str, max_bytes: usize) -> &str {
+    if value.len() <= max_bytes {
+        return value;
+    }
+    let mut end = max_bytes;
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    &value[..end]
+}
+
+fn ownership_literal_prefix(glob: &str) -> String {
+    let normalized = glob.strip_prefix("./").unwrap_or(glob);
+    let mut components = Vec::new();
+    for component in normalized.split('/') {
+        if component.is_empty()
+            || component
+                .chars()
+                .any(|character| matches!(character, '*' | '?' | '[' | ']' | '{' | '}'))
+        {
+            break;
+        }
+        components.push(component);
+    }
+    cap_utf8(&components.join("/"), 256).to_owned()
+}
+
+fn ownership_root_component(literal_prefix: &str) -> &str {
+    literal_prefix.split('/').next().unwrap_or("")
+}
+
+fn literal_prefixes_overlap(first: &str, second: &str) -> bool {
+    first.is_empty()
+        || second.is_empty()
+        || first == second
+        || first
+            .strip_prefix(second)
+            .is_some_and(|rest| rest.starts_with('/'))
+        || second
+            .strip_prefix(first)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn insert_ownership_index_rows(
+    connection: &Connection,
+    scope: &str,
+    worker: &str,
+    globs: &[String],
+) -> Result<()> {
+    let mut statement = connection.prepare_cached(
+        "INSERT INTO ownership_glob_index(
+            scope, root_component, worker, glob_index, literal_prefix
+         ) VALUES (?1, ?2, ?3, ?4, ?5)",
+    )?;
+    for (index, glob) in globs.iter().enumerate() {
+        let literal_prefix = ownership_literal_prefix(glob);
+        statement.execute(params![
+            scope,
+            ownership_root_component(&literal_prefix),
+            worker,
+            index as i64,
+            literal_prefix,
+        ])?;
+    }
+    Ok(())
+}
+
 fn table_exists(connection: &Connection, table: &str) -> Result<bool> {
     connection
         .query_row(
@@ -862,7 +1058,7 @@ fn table_exists(connection: &Connection, table: &str) -> Result<bool> {
 fn migrate_context_schema(connection: &mut Connection) -> Result<()> {
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version: i64 = transaction.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    if version >= 2 {
+    if version >= 3 {
         transaction.commit()?;
         return Ok(());
     }
@@ -896,7 +1092,37 @@ fn migrate_context_schema(connection: &mut Connection) -> Result<()> {
             [],
         )?;
     }
-    transaction.pragma_update(None, "user_version", 2)?;
+    transaction.execute_batch(
+        "CREATE TABLE IF NOT EXISTS ownership_glob_index (
+            scope TEXT NOT NULL,
+            root_component TEXT NOT NULL,
+            worker TEXT NOT NULL,
+            glob_index INTEGER NOT NULL,
+            literal_prefix TEXT NOT NULL,
+            PRIMARY KEY (scope, root_component, worker, glob_index)
+        ) STRICT, WITHOUT ROWID;",
+    )?;
+    if version < 3 && table_exists(&transaction, "ownership")? {
+        transaction.execute("DELETE FROM ownership_glob_index", [])?;
+        let keys: Vec<(String, String)> = {
+            let mut statement = transaction
+                .prepare("SELECT scope, worker FROM ownership ORDER BY scope, worker")?;
+            let rows = statement.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            rows.collect::<std::result::Result<_, _>>()?
+        };
+        for (scope, worker) in keys {
+            let globs_json: String = transaction.query_row(
+                "SELECT owned_globs_json FROM ownership WHERE scope = ?1 AND worker = ?2",
+                params![scope, worker],
+                |row| row.get(0),
+            )?;
+            let globs: Vec<String> = serde_json::from_str(&globs_json)?;
+            insert_ownership_index_rows(&transaction, &scope, &worker, &globs)?;
+        }
+    }
+    transaction.pragma_update(None, "user_version", 3)?;
     transaction.commit()?;
     Ok(())
 }
@@ -1309,6 +1535,11 @@ mod tests {
         assert!(ownership.iter().any(|record| {
             record.worker.0.as_str() == "empty-owner" && record.owned_globs.is_empty()
         }));
+        let overlaps = store
+            .ownership_overlaps(scope(), &["legacy-alpha".to_owned()], None)
+            .unwrap();
+        assert_eq!(overlaps.len(), 1);
+        assert_eq!(overlaps[0].worker, WorkerLabel::new("legacy-owner"));
     }
 
     #[test]
@@ -1316,6 +1547,54 @@ mod tests {
         assert_eq!(
             inline_text("start\u{2028}middle\u{2029}end"),
             "start middle end"
+        );
+    }
+
+    #[test]
+    fn ownership_overlaps_detect_nested_claims_and_exclude_current_worker() {
+        let (_dir, mut store) = store();
+        for (worker, glob) in [
+            ("worker-a", "crates/engine/**"),
+            ("worker-b", "crates/core/**"),
+        ] {
+            store
+                .set_ownership(
+                    scope(),
+                    &OwnershipRecord {
+                        worker: WorkerLabel::new(worker),
+                        worktree_path: None,
+                        branch: None,
+                        owned_globs: vec![glob.into()],
+                        updated_at: chrono::Utc::now(),
+                    },
+                )
+                .unwrap();
+        }
+
+        let requested = vec!["crates/engine/src/**".to_owned()];
+        let overlaps = store.ownership_overlaps(scope(), &requested, None).unwrap();
+        assert_eq!(overlaps.len(), 1);
+        assert_eq!(overlaps[0].worker, WorkerLabel::new("worker-a"));
+        assert_eq!(overlaps[0].owned_glob, "crates/engine/**");
+        let excluded = store
+            .ownership_overlaps(scope(), &requested, Some(&WorkerLabel::new("worker-a")))
+            .unwrap();
+        assert!(excluded.is_empty());
+
+        let broad = store
+            .ownership_overlaps(scope(), &["**".to_owned()], None)
+            .unwrap();
+        assert_eq!(broad.len(), 2);
+        assert!(
+            store
+                .ownership_overlaps(scope(), &["crates/other/**".to_owned()], None)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            store
+                .ownership_overlaps(scope(), &[String::new()], None)
+                .is_err()
         );
     }
 

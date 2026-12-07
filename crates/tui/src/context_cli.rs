@@ -185,6 +185,17 @@ pub enum ContextCommand {
         #[arg(long, help = "Print machine-readable JSON")]
         json: bool,
     },
+    #[command(about = "Check whether path globs overlap existing ownership")]
+    Overlaps {
+        #[command(flatten)]
+        scope: ContextScopeArgs,
+        #[arg(long = "glob", help = "Path glob to check; repeat for multiple globs")]
+        globs: Vec<String>,
+        #[arg(long, help = "Exclude this worker's existing claims")]
+        worker: Option<String>,
+        #[arg(long, help = "Print newline-delimited JSON")]
+        json: bool,
+    },
     #[command(about = "List worker ownership records")]
     Ownership {
         #[command(flatten)]
@@ -442,20 +453,66 @@ pub fn run(data_dir: PathBuf, command: ContextCommand) -> Result<()> {
             if globs.is_empty() {
                 bail!("pass at least one --glob");
             }
+            let worker = context_worker(worker)?;
             let ownership = OwnershipRecord {
-                worker: context_worker(worker)?,
+                worker,
                 worktree_path: worktree,
                 branch,
                 owned_globs: globs,
                 updated_at: Utc::now(),
             };
-            store
-                .set_ownership(scope, &ownership)
+            let overlaps = store
+                .claim_ownership(scope, &ownership)
                 .map_err(|error| eyre!("{error}"))?;
             if json {
-                print_json_line(&ownership)?;
+                print_json_line(&serde_json::json!({
+                    "ownership": ownership,
+                    "overlaps": overlaps,
+                }))?;
             } else {
                 println!("Recorded ownership for {}", ownership.worker);
+                for overlap in &overlaps {
+                    eprintln!(
+                        "warning: {} may overlap {} owned by {}",
+                        terminal_safe(&overlap.requested_glob),
+                        terminal_safe(&overlap.owned_glob),
+                        terminal_safe(&overlap.worker.to_string())
+                    );
+                }
+            }
+        }
+        ContextCommand::Overlaps {
+            scope,
+            globs,
+            worker,
+            json,
+        } => {
+            let scope = scope.resolve()?;
+            if globs.is_empty() {
+                bail!("pass at least one --glob");
+            }
+            let exclude_worker = worker
+                .map(|worker| {
+                    if worker.trim().is_empty() {
+                        bail!("worker label cannot be empty");
+                    }
+                    Ok(WorkerLabel::new(worker))
+                })
+                .transpose()?;
+            let overlaps = store
+                .ownership_overlaps(scope, &globs, exclude_worker.as_ref())
+                .map_err(|error| eyre!("{error}"))?;
+            for overlap in overlaps {
+                if json {
+                    print_json_line(&overlap)?;
+                } else {
+                    println!(
+                        "{}\t{}\t{}",
+                        terminal_safe(&overlap.worker.to_string()),
+                        terminal_safe(&overlap.owned_glob),
+                        terminal_safe(&overlap.requested_glob)
+                    );
+                }
             }
         }
         ContextCommand::Ownership { scope, json } => {
