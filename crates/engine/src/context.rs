@@ -786,9 +786,9 @@ pub(super) fn fold_ownership_edit_overlaps_in<T>(
             ON glob_values.scope = ?1
             AND glob_values.worker = candidates.worker
             AND glob_values.glob_index = candidates.glob_index
-         WHERE (?3 = ''
+         WHERE (?6 = ''
             OR candidates.required_literal = ''
-            OR instr(?3, candidates.required_literal) > 0
+            OR instr(?6, candidates.required_literal) > 0
             OR (?4 <> '' AND instr(?4, candidates.required_literal) > 0)
             OR (?5 <> '' AND instr(?5, candidates.required_literal) > 0))
            AND (
@@ -830,7 +830,8 @@ pub(super) fn fold_ownership_edit_overlaps_in<T>(
                 changed_root,
                 changed_prefix,
                 first_absolute,
-                second_absolute
+                second_absolute,
+                scan_file
             ])?;
             while let Some(row) = rows.next()? {
                 let worker = row.get::<_, String>(0)?;
@@ -2018,6 +2019,18 @@ mod tests {
                 .ownership_overlaps(scope(), &[String::new()], None)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn ownership_edit_overlaps_keep_literal_text_after_bracketed_paths() {
+        let (_dir, mut store) = store();
+        store
+            .set_ownership(scope(), &ownership_record("worker-a", &["app/**/page.tsx"]))
+            .unwrap();
+        let overlaps = store
+            .ownership_edit_overlaps(scope(), &[PathBuf::from("app/blog/[slug]/page.tsx")], None)
+            .unwrap();
+        assert_eq!(overlaps.len(), 1);
     }
 
     #[test]
