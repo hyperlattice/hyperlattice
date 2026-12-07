@@ -115,7 +115,7 @@ pub enum ContextCommand {
         worker: Option<String>,
         #[arg(
             long,
-            help = "Canonical worker UUID (defaults to HYPERLATTICE_WORKER_ID or a random per-process UUID)"
+            help = "Canonical worker UUID (defaults to HYPERLATTICE_WORKER_ID)"
         )]
         worker_id: Option<String>,
         #[arg(long, help = "Print machine-readable JSON")]
@@ -160,7 +160,7 @@ pub enum ContextCommand {
         worker: Option<String>,
         #[arg(
             long,
-            help = "Canonical worker UUID (defaults to HYPERLATTICE_WORKER_ID or a random per-process UUID)"
+            help = "Canonical worker UUID (defaults to HYPERLATTICE_WORKER_ID)"
         )]
         worker_id: Option<String>,
         #[arg(long, help = "Print machine-readable JSON")]
@@ -213,15 +213,19 @@ fn context_worker(
                 .map_err(|error| eyre!("invalid worker id: {error}"))
         })
         .transpose()?;
-    let env_id = std::env::var("HYPERLATTICE_WORKER_ID")
-        .ok()
-        .filter(|worker| !worker.trim().is_empty())
-        .map(|worker| {
-            worker
-                .parse::<WorkerId>()
-                .map_err(|error| eyre!("invalid HYPERLATTICE_WORKER_ID: {error}"))
-        })
-        .transpose()?;
+    let env_id = if explicit_id.is_some() {
+        None
+    } else {
+        std::env::var("HYPERLATTICE_WORKER_ID")
+            .ok()
+            .filter(|worker| !worker.trim().is_empty())
+            .map(|worker| {
+                worker
+                    .parse::<WorkerId>()
+                    .map_err(|error| eyre!("invalid HYPERLATTICE_WORKER_ID: {error}"))
+            })
+            .transpose()?
+    };
     if explicit_label
         .as_deref()
         .is_some_and(|worker| worker.trim().is_empty())
@@ -237,7 +241,9 @@ fn context_worker(
         bail!("worker label cannot be empty");
     }
     let label = WorkerLabel::new(label);
-    let worker_id = explicit_id.or(env_id).unwrap_or_else(WorkerId::random);
+    let worker_id = explicit_id.or(env_id).ok_or_else(|| {
+        eyre!("pass --worker-id or set HYPERLATTICE_WORKER_ID for worker-authored writes")
+    })?;
     Ok((label, worker_id))
 }
 

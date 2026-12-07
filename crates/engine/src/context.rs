@@ -184,7 +184,7 @@ impl ContextStore {
             CREATE INDEX IF NOT EXISTS context_events_scope_id
                 ON context_events(scope, id);",
         )?;
-        ensure_handoff_summary_preview(&mut connection)?;
+        migrate_context_schema(&mut connection)?;
         connection.execute_batch(
             "CREATE INDEX IF NOT EXISTS handoffs_scope_preamble
                 ON handoffs(scope, updated_at DESC, worker, verification_status, summary_preview);",
@@ -848,82 +848,175 @@ impl ContextStore {
     }
 }
 
-fn ensure_handoff_summary_preview(connection: &mut Connection) -> Result<()> {
+fn table_exists(connection: &Connection, table: &str) -> Result<bool> {
+    connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+            params![table],
+            |row| row.get(0),
+        )
+        .map_err(Into::into)
+}
+
+fn table_has_column(connection: &Connection, table: &str, column: &str) -> Result<bool> {
+    let mut statement = connection.prepare(&format!("PRAGMA table_info({table})"))?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        if row.get::<_, String>(1)? == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn migrate_context_schema(connection: &mut Connection) -> Result<()> {
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version: i64 = transaction.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    if version >= 1 {
+    if version >= 2 {
         transaction.commit()?;
         return Ok(());
     }
 
-    let mut statement = transaction.prepare("PRAGMA table_info(handoffs)")?;
-    let mut rows = statement.query([])?;
-    let mut exists = false;
-    while let Some(row) = rows.next()? {
-        if row.get::<_, String>(1)? == "summary_preview" {
-            exists = true;
-            break;
+    if table_exists(&transaction, "handoffs")? {
+        if !table_has_column(&transaction, "handoffs", "summary_preview")? {
+            transaction.execute_batch(
+                "ALTER TABLE handoffs ADD COLUMN summary_preview TEXT NOT NULL DEFAULT '';",
+            )?;
         }
-    }
-    drop(rows);
-    drop(statement);
-    if !exists {
-        transaction.execute_batch(
-            "ALTER TABLE handoffs ADD COLUMN summary_preview TEXT NOT NULL DEFAULT '';",
-        )?;
-    }
-    let mut statement = transaction.prepare("PRAGMA table_info(handoffs)")?;
-    let mut rows = statement.query([])?;
-    let mut has_worker_label = false;
-    while let Some(row) = rows.next()? {
-        if row.get::<_, String>(1)? == "worker_label" {
-            has_worker_label = true;
-            break;
+        if !table_has_column(&transaction, "handoffs", "worker_label")? {
+            transaction.execute_batch(
+                "ALTER TABLE handoffs ADD COLUMN worker_label TEXT NOT NULL DEFAULT '';",
+            )?;
         }
-    }
-    drop(rows);
-    drop(statement);
-    if !has_worker_label {
-        transaction.execute_batch(
-            "ALTER TABLE handoffs ADD COLUMN worker_label TEXT NOT NULL DEFAULT '';",
-        )?;
-    }
-    let workers: Vec<(String, String, String)> = {
-        let mut statement =
-            transaction.prepare("SELECT scope, worker, worker_label FROM handoffs")?;
-        let rows = statement.query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-            ))
-        })?;
-        rows.collect::<std::result::Result<_, _>>()?
-    };
-    for (scope, worker, worker_label) in workers {
-        let canonical = worker.parse::<uuid::Uuid>().is_ok();
-        let label = if worker_label.is_empty() {
-            worker.clone()
-        } else {
-            worker_label
+        let workers: Vec<(String, String, String)> = {
+            let mut statement =
+                transaction.prepare("SELECT scope, worker, worker_label FROM handoffs")?;
+            let rows = statement.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?;
+            rows.collect::<std::result::Result<_, _>>()?
         };
-        let worker_id = if canonical {
-            worker.clone()
-        } else {
-            deterministic_worker_id(&WorkerLabel::new(&label)).to_string()
-        };
+        for (scope, worker, worker_label) in workers {
+            let canonical = worker.parse::<uuid::Uuid>().is_ok();
+            let label = if worker_label.is_empty() {
+                worker.clone()
+            } else {
+                worker_label
+            };
+            let worker_id = if canonical {
+                worker.clone()
+            } else {
+                deterministic_worker_id(&WorkerLabel::new(&label)).to_string()
+            };
+            transaction.execute(
+                "UPDATE handoffs SET worker = ?3, worker_label = ?4
+                 WHERE scope = ?1 AND worker = ?2",
+                params![scope, worker, worker_id, label],
+            )?;
+        }
         transaction.execute(
-            "UPDATE handoffs SET worker = ?3, worker_label = ?4
-             WHERE scope = ?1 AND worker = ?2",
-            params![scope, worker, worker_id, label],
+            "UPDATE handoffs SET summary_preview = substr(summary, 1, 160)
+             WHERE summary_preview = '' AND summary <> ''",
+            [],
         )?;
     }
-    transaction.execute(
-        "UPDATE handoffs SET summary_preview = substr(summary, 1, 160)
-         WHERE summary_preview = '' AND summary <> ''",
-        [],
-    )?;
-    transaction.pragma_update(None, "user_version", 1)?;
+
+    if table_exists(&transaction, "ownership")? {
+        if !table_has_column(&transaction, "ownership", "worker_label")? {
+            transaction.execute_batch(
+                "ALTER TABLE ownership ADD COLUMN worker_label TEXT NOT NULL DEFAULT '';",
+            )?;
+        }
+        let workers: Vec<(String, String, String, Option<String>)> = {
+            let mut statement = transaction
+                .prepare("SELECT scope, worker, worker_label, worktree_path FROM ownership")?;
+            let rows = statement.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                ))
+            })?;
+            rows.collect::<std::result::Result<_, _>>()?
+        };
+        for (scope, worker, worker_label, worktree) in workers {
+            if worktree.is_none() {
+                return Err(invalid(
+                    "cannot migrate ownership row without a worktree path to the canonical schema",
+                ));
+            }
+            let canonical = worker.parse::<uuid::Uuid>().is_ok();
+            let label = if worker_label.is_empty() {
+                worker.clone()
+            } else {
+                worker_label
+            };
+            let worker_id = if canonical {
+                worker.clone()
+            } else {
+                deterministic_worker_id(&WorkerLabel::new(&label)).to_string()
+            };
+            transaction.execute(
+                "UPDATE ownership SET worker = ?3, worker_label = ?4
+                 WHERE scope = ?1 AND worker = ?2",
+                params![scope, worker, worker_id, label],
+            )?;
+        }
+    }
+
+    if table_exists(&transaction, "entries")? {
+        let entries: Vec<(String, String, String)> = {
+            let mut statement = transaction.prepare(
+                "SELECT scope, key, author_worker FROM entries WHERE author_worker IS NOT NULL",
+            )?;
+            let rows = statement.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?;
+            rows.collect::<std::result::Result<_, _>>()?
+        };
+        for (scope, key, worker) in entries {
+            if worker.parse::<uuid::Uuid>().is_ok() {
+                continue;
+            }
+            let worker_id = deterministic_worker_id(&WorkerLabel::new(&worker)).to_string();
+            transaction.execute(
+                "UPDATE entries SET author_worker = ?3 WHERE scope = ?1 AND key = ?2",
+                params![scope, key, worker_id],
+            )?;
+        }
+    }
+
+    if table_exists(&transaction, "context_events")? {
+        let events: Vec<(i64, String)> = {
+            let mut statement = transaction
+                .prepare("SELECT id, worker FROM context_events WHERE worker IS NOT NULL")?;
+            let rows = statement.query_map([], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })?;
+            rows.collect::<std::result::Result<_, _>>()?
+        };
+        for (id, worker) in events {
+            if worker.parse::<uuid::Uuid>().is_ok() {
+                continue;
+            }
+            let worker_id = deterministic_worker_id(&WorkerLabel::new(&worker)).to_string();
+            transaction.execute(
+                "UPDATE context_events SET worker = ?2 WHERE id = ?1",
+                params![id, worker_id],
+            )?;
+        }
+    }
+
+    transaction.pragma_update(None, "user_version", 2)?;
     transaction.commit()?;
     Ok(())
 }
@@ -1316,6 +1409,83 @@ mod tests {
         let store = ContextStore::open(dir.path()).unwrap();
         let preamble = store.render_preamble(scope(), 4096).unwrap();
         assert!(preamble.contains("legacy [ok]: repair me"), "{preamble}");
+    }
+
+    #[test]
+    fn version_one_workers_are_migrated_to_canonical_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = dir.path().join("context.sqlite3");
+        {
+            let connection = Connection::open(&database).unwrap();
+            connection
+                .execute_batch(
+                    "CREATE TABLE entries (
+                        scope TEXT NOT NULL,
+                        key TEXT NOT NULL,
+                        value TEXT NOT NULL,
+                        author_worker TEXT,
+                        version INTEGER NOT NULL,
+                        updated_at INTEGER NOT NULL,
+                        PRIMARY KEY (scope, key)
+                    ) STRICT, WITHOUT ROWID;
+                    CREATE TABLE ownership (
+                        scope TEXT NOT NULL,
+                        worker TEXT NOT NULL,
+                        worktree_path TEXT,
+                        branch TEXT,
+                        owned_globs_json TEXT NOT NULL,
+                        updated_at INTEGER NOT NULL,
+                        PRIMARY KEY (scope, worker)
+                    ) STRICT, WITHOUT ROWID;
+                    CREATE TABLE context_events (
+                        id INTEGER PRIMARY KEY,
+                        scope TEXT NOT NULL,
+                        kind TEXT NOT NULL,
+                        key TEXT,
+                        worker TEXT,
+                        updated_at INTEGER NOT NULL
+                    ) STRICT;
+                    PRAGMA user_version = 1;",
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO entries VALUES (?1, 'contract', 'value', 'worker-a', 1, 0)",
+                    params![scope().storage_key()],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO ownership VALUES (?1, 'owner-a', '/tmp/worktree', NULL, '[]', 0)",
+                    params![scope().storage_key()],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO context_events(scope, kind, key, worker, updated_at)
+                     VALUES (?1, 'entry', 'contract', 'worker-a', 0)",
+                    params![scope().storage_key()],
+                )
+                .unwrap();
+        }
+        let store = ContextStore::open(dir.path()).unwrap();
+        let entry_worker = deterministic_worker_id(&WorkerLabel::new("worker-a"));
+        let owner_worker = deterministic_worker_id(&WorkerLabel::new("owner-a"));
+        assert_eq!(
+            store
+                .entry(scope(), "contract")
+                .unwrap()
+                .unwrap()
+                .author_worker,
+            Some(entry_worker)
+        );
+        let ownership = store.ownership(scope()).unwrap();
+        assert_eq!(ownership[0].worker, owner_worker);
+        assert_eq!(ownership[0].label, WorkerLabel::new("owner-a"));
+        assert_eq!(
+            store.updates_since(scope(), 0, 10).unwrap()[0].worker,
+            Some(entry_worker)
+        );
     }
 
     #[test]
