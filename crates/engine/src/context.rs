@@ -100,10 +100,6 @@ mod write;
 #[allow(unused_imports)]
 use migrate::{table_exists, table_has_column};
 
-
-
-
-
 pub(super) fn ensure_latest_event_projection(connection: &mut Connection) -> Result<()> {
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let applied: Option<i64> = transaction
@@ -136,7 +132,6 @@ pub(super) fn ensure_latest_event_projection(connection: &mut Connection) -> Res
     transaction.commit()?;
     Ok(())
 }
-
 
 pub(super) fn ensure_private_file(path: &Path) -> Result<()> {
     let mut options = std::fs::OpenOptions::new();
