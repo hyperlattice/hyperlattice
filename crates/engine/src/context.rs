@@ -57,6 +57,8 @@ impl From<rusqlite::types::FromSqlError> for ContextError {
     }
 }
 
+const PREAMBLE_HANDOFF_LIMIT: usize = 3;
+
 pub struct ContextStore {
     connection: Connection,
 }
@@ -142,7 +144,9 @@ impl ContextStore {
             CREATE INDEX IF NOT EXISTS entries_key_versions
                 ON entries(scope, key, version);
             CREATE INDEX IF NOT EXISTS context_events_scope_id
-                ON context_events(scope, id);",
+                ON context_events(scope, id);
+            CREATE INDEX IF NOT EXISTS handoffs_scope_updated
+                ON handoffs(scope, updated_at DESC, worker);",
         )?;
         Ok(Self { connection })
     }
@@ -620,6 +624,32 @@ impl ContextStore {
         Ok(sequence.unwrap_or(0) as u64)
     }
 
+    fn handoff_previews(
+        &self,
+        scope: ContextScope,
+        limit: usize,
+    ) -> Result<Vec<(String, VerificationStatus, String)>> {
+        let mut statement = self.connection.prepare_cached(
+            "SELECT worker, verification_status, substr(summary, 1, 160)
+             FROM handoffs
+             WHERE scope = ?1
+             ORDER BY updated_at DESC, worker
+             LIMIT ?2",
+        )?;
+        let rows = statement.query_map(params![scope.storage_key(), limit as i64], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        rows.map(|row| {
+            let (worker, status, summary) = row?;
+            Ok((worker, parse_status(&status)?, inline_text(&summary)))
+        })
+        .collect()
+    }
+
     pub fn render_preamble(&self, scope: ContextScope, max_bytes: usize) -> Result<String> {
         let mut output = String::with_capacity(max_bytes.min(4096));
         push_bounded(&mut output, "# Shared context\n", max_bytes);
@@ -646,6 +676,17 @@ impl ContextStore {
                 push_bounded(
                     &mut output,
                     &format!("- {}: {}\n", record.worker, record.owned_globs.join(", ")),
+                    max_bytes,
+                );
+            }
+        }
+        let handoffs = self.handoff_previews(scope, PREAMBLE_HANDOFF_LIMIT)?;
+        if !handoffs.is_empty() {
+            push_bounded(&mut output, "Recent handoffs:\n", max_bytes);
+            for (worker, status, summary) in handoffs {
+                push_bounded(
+                    &mut output,
+                    &format!("- {worker} [{}]: {summary}\n", status_name(status)),
                     max_bytes,
                 );
             }
@@ -763,6 +804,10 @@ fn now_ms() -> i64 {
 
 fn time(ms: i64) -> chrono::DateTime<chrono::Utc> {
     chrono::DateTime::from_timestamp_millis(ms).unwrap_or_default()
+}
+
+fn inline_text(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn push_bounded(output: &mut String, text: &str, max_bytes: usize) {
@@ -938,6 +983,30 @@ mod tests {
         assert!(preamble.len() <= 240);
         assert!(preamble.contains("Goal: goal"));
         assert!(!preamble.contains("do-not-inject"));
+    }
+
+    #[test]
+    fn preamble_uses_bounded_single_line_handoff_previews() {
+        let (_dir, mut store) = store();
+        let handoff = HandoffRecord {
+            worker: WorkerLabel::new("worker-a"),
+            summary: format!("start\n{}tail", "x".repeat(200)),
+            changed_files: vec![PathBuf::from("large-file-list-not-injected")],
+            branch: None,
+            verification_status: VerificationStatus::Blocked,
+            open_questions: vec!["questions-not-injected".into()],
+            updated_at: chrono::Utc::now(),
+        };
+        store.record_handoff(scope(), &handoff).unwrap();
+        let preamble = store.render_preamble(scope(), 4096).unwrap();
+        assert!(preamble.contains("worker-a [blocked]: start"), "{preamble}");
+        assert!(!preamble.contains("tail"), "{preamble}");
+        assert!(
+            !preamble.contains("large-file-list-not-injected"),
+            "{preamble}"
+        );
+        assert!(!preamble.contains("questions-not-injected"), "{preamble}");
+        assert!(!preamble.lines().any(|line| line.len() > 220), "{preamble}");
     }
 
     #[test]
