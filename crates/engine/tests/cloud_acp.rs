@@ -125,8 +125,20 @@ async fn acp_streaming_prompt_receives_text_and_turn_completion() {
     assert_eq!(outcome.events, 4);
     let events = events.lock().unwrap();
     assert_eq!(events[0], AcpStreamEvent::State(AcpStreamState::Running));
-    assert_eq!(events[1], AcpStreamEvent::AgentText("hello".to_owned()));
-    assert_eq!(events[2], AcpStreamEvent::AgentText(" world".to_owned()));
+    assert_eq!(
+        events[1],
+        AcpStreamEvent::AgentText {
+            message_id: "agent-message".to_owned(),
+            text: "hello".to_owned(),
+        }
+    );
+    assert_eq!(
+        events[2],
+        AcpStreamEvent::AgentText {
+            message_id: "agent-message".to_owned(),
+            text: " world".to_owned(),
+        }
+    );
     assert_eq!(
         events[3],
         AcpStreamEvent::State(AcpStreamState::Idle {
@@ -239,11 +251,19 @@ async fn acp_batch_multiplexes_independent_prompts_on_one_connection() {
     assert_eq!(events.len(), 6);
     assert!(events.iter().any(|event| {
         event.session_id == "devin-1"
-            && event.event == AcpStreamEvent::AgentText("done devin-1".to_owned())
+            && event.event
+                == AcpStreamEvent::AgentText {
+                    message_id: "agent-devin-1".to_owned(),
+                    text: "done devin-1".to_owned(),
+                }
     }));
     assert!(events.iter().any(|event| {
         event.session_id == "devin-2"
-            && event.event == AcpStreamEvent::AgentText("done devin-2".to_owned())
+            && event.event
+                == AcpStreamEvent::AgentText {
+                    message_id: "agent-devin-2".to_owned(),
+                    text: "done devin-2".to_owned(),
+                }
     }));
     drop(events);
     server.abort();
@@ -415,9 +435,9 @@ async fn acp_single_prompt_filters_child_sessions_and_early_update_floods() {
     assert_eq!(outcome.session_id, "devin-parent");
     assert_eq!(events.len(), 131);
     assert!(
-        events
-            .iter()
-            .all(|event| !matches!(event, AcpStreamEvent::AgentText(text) if text == "child"))
+        events.iter().all(
+            |event| !matches!(event, AcpStreamEvent::AgentText { text, .. } if text == "child")
+        )
     );
     server.abort();
 }

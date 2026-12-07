@@ -525,9 +525,9 @@ where
             AcpStreamEvent::State(_) => {
                 self.active.insert(session_id.clone());
             }
-            AcpStreamEvent::UserText(_) | AcpStreamEvent::UserMessageSnapshot { .. } => {}
-            AcpStreamEvent::AgentText(_)
-            | AcpStreamEvent::AgentThought(_)
+            AcpStreamEvent::UserText { .. } | AcpStreamEvent::UserMessageSnapshot { .. } => {}
+            AcpStreamEvent::AgentText { .. }
+            | AcpStreamEvent::AgentThought { .. }
             | AcpStreamEvent::AgentMessageSnapshot { .. }
             | AcpStreamEvent::AgentThoughtSnapshot { .. } => {
                 self.active.insert(session_id.clone());
@@ -560,11 +560,20 @@ pub struct AcpSessionEvent {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AcpStreamEvent {
     /// Incremental agent text. Chunks with the same ACP message id append.
-    AgentText(String),
+    AgentText {
+        message_id: String,
+        text: String,
+    },
     /// Incremental agent reasoning text. Chunks with the same ACP message id append.
-    AgentThought(String),
+    AgentThought {
+        message_id: String,
+        text: String,
+    },
     /// Incremental user text. Chunks with the same ACP message id append.
-    UserText(String),
+    UserText {
+        message_id: String,
+        text: String,
+    },
     /// Complete agent message content. A repeated message id replaces prior content.
     AgentMessageSnapshot {
         message_id: String,
@@ -587,13 +596,22 @@ impl AcpStreamEvent {
     fn from_update(update: schema::SessionUpdate) -> Option<Self> {
         match update {
             schema::SessionUpdate::AgentMessageChunk(chunk) => {
-                text_block(chunk.content).map(Self::AgentText)
+                text_block(chunk.content).map(|text| Self::AgentText {
+                    message_id: chunk.message_id.to_string(),
+                    text,
+                })
             }
             schema::SessionUpdate::AgentThoughtChunk(chunk) => {
-                text_block(chunk.content).map(Self::AgentThought)
+                text_block(chunk.content).map(|text| Self::AgentThought {
+                    message_id: chunk.message_id.to_string(),
+                    text,
+                })
             }
             schema::SessionUpdate::UserMessageChunk(chunk) => {
-                text_block(chunk.content).map(Self::UserText)
+                text_block(chunk.content).map(|text| Self::UserText {
+                    message_id: chunk.message_id.to_string(),
+                    text,
+                })
             }
             schema::SessionUpdate::AgentMessage(message) => message
                 .content
