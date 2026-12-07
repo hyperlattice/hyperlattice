@@ -445,16 +445,38 @@ impl ContextStore {
         run: OrchestrationRunId,
         prefix: &str,
     ) -> Result<Vec<SharedContextEntrySummary>> {
-        let mut statement = self.connection.prepare_cached(
+        self.entry_summaries_page(run, Some(prefix), None, None)
+    }
+
+    pub fn entry_summaries_page(
+        &self,
+        run: OrchestrationRunId,
+        prefix: Option<&str>,
+        after: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<Vec<SharedContextEntrySummary>> {
+        let (bound, inclusive) = match (prefix, after) {
+            (Some(prefix), Some(after)) if after >= prefix => (after, false),
+            (Some(prefix), _) => (prefix, true),
+            (None, Some(after)) => (after, false),
+            (None, None) => ("", true),
+        };
+        let key_condition = if inclusive { "key >= ?2" } else { "key > ?2" };
+        let mut statement = self.connection.prepare_cached(&format!(
             "SELECT key, value_preview, author_worker, version, updated_at
              FROM context_entries INDEXED BY context_entries_run_summary
-             WHERE run_id = ?1 AND key >= ?2 ORDER BY key",
-        )?;
-        let mut rows = statement.query(params![run.to_string(), prefix])?;
+             WHERE run_id = ?1 AND {key_condition}
+             ORDER BY key
+             LIMIT ?3"
+        ))?;
+        let sqlite_limit = limit.map(|limit| limit as i64).unwrap_or(-1);
+        let mut rows = statement.query(params![run.to_string(), bound, sqlite_limit])?;
         let mut summaries = Vec::new();
         while let Some(row) = rows.next()? {
             let key: String = row.get(0)?;
-            if !key.starts_with(prefix) {
+            if let Some(prefix) = prefix
+                && !key.starts_with(prefix)
+            {
                 break;
             }
             let updated_at: String = row.get(4)?;
@@ -1503,6 +1525,26 @@ mod tests {
         let summaries = store.entry_summaries_with_prefix(run, "alph").unwrap();
         let keys: Vec<_> = summaries.iter().map(|entry| entry.key.as_str()).collect();
         assert_eq!(keys, ["alpha", "alphabet"]);
+    }
+
+    #[test]
+    fn entry_pages_use_keyset_cursors_and_prefixes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = ContextStore::open(dir.path().join("context.db")).unwrap();
+        let run = store.create_run(Some("test"), None, None).unwrap();
+        for key in ["alpha", "alphabet", "alps", "beta"] {
+            store.set_entry(run, key, "value", None).unwrap();
+        }
+        let page = store
+            .entry_summaries_page(run, Some("alp"), None, Some(2))
+            .unwrap();
+        let keys: Vec<_> = page.iter().map(|entry| entry.key.as_str()).collect();
+        assert_eq!(keys, ["alpha", "alphabet"]);
+        let next = store
+            .entry_summaries_page(run, Some("alp"), Some("alphabet"), Some(2))
+            .unwrap();
+        let keys: Vec<_> = next.iter().map(|entry| entry.key.as_str()).collect();
+        assert_eq!(keys, ["alps"]);
     }
 
     #[test]

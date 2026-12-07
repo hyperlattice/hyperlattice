@@ -106,6 +106,22 @@ fn context_brief_entries_handoffs_and_watch_round_trip() {
 
     let output = context(
         dir.path(),
+        &["list", "--run", &run, "--limit", "1", "--json"],
+    );
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(stdout.lines().count(), 1);
+    let output = context(
+        dir.path(),
+        &[
+            "list", "--run", &run, "--after", "contract", "--limit", "1", "--json",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stdout.is_empty());
+
+    let output = context(
+        dir.path(),
         &[
             "handoff",
             "--run",

@@ -75,6 +75,10 @@ pub enum ContextCommand {
         run: RunSelection,
         #[arg(long, help = "Only list keys with this prefix")]
         prefix: Option<String>,
+        #[arg(long, help = "Start after this key for keyset pagination")]
+        after: Option<String>,
+        #[arg(long, help = "Maximum number of keys to print")]
+        limit: Option<usize>,
         #[arg(long, help = "Print newline-delimited JSON")]
         json: bool,
     },
@@ -278,13 +282,24 @@ pub fn run(data: PathBuf, command: ContextCommand) -> Result<()> {
                 println!("{}", entry.value);
             }
         }
-        ContextCommand::List { run, prefix, json } => {
+        ContextCommand::List {
+            run,
+            prefix,
+            after,
+            limit,
+            json,
+        } => {
             let run = resolve_run(run.run.as_deref())?;
             ensure_context_run(&store, run)?;
             if prefix.as_deref() == Some("") {
                 return Err(eyre!("context list prefix cannot be empty"));
             }
-            let entries = if let Some(prefix) = prefix {
+            if after.as_deref() == Some("") {
+                return Err(eyre!("context list cursor cannot be empty"));
+            }
+            let entries = if after.is_some() || limit.is_some() {
+                store.entry_summaries_page(run, prefix.as_deref(), after.as_deref(), limit)?
+            } else if let Some(prefix) = prefix {
                 store.entry_summaries_with_prefix(run, &prefix)?
             } else {
                 store.entry_summaries(run)?
