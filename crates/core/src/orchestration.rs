@@ -264,6 +264,8 @@ pub enum OrchestrationEventKind {
         worker: WorkerId,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         exit_code: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<SharedText>,
         at: DateTime<Utc>,
     },
     ContextUpdated {
@@ -332,10 +334,21 @@ impl OrchestrationEvent {
         exit_code: Option<i32>,
         at: DateTime<Utc>,
     ) -> Self {
+        Self::worker_completed_with_error(run, worker, exit_code, None, at)
+    }
+
+    pub fn worker_completed_with_error(
+        run: OrchestrationRunId,
+        worker: WorkerId,
+        exit_code: Option<i32>,
+        error: Option<SharedText>,
+        at: DateTime<Utc>,
+    ) -> Self {
         Self::new(OrchestrationEventKind::WorkerCompleted {
             run,
             worker,
             exit_code,
+            error,
             at,
         })
     }
@@ -797,6 +810,20 @@ mod tests {
         let decoded: OrchestrationEvent = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded, event);
         assert!(json.contains("\"kind\":\"worker_spawned\""));
+
+        let failed = OrchestrationEvent::worker_completed_with_error(
+            OrchestrationRunId::from_u128(1),
+            WorkerId::from_u128(2),
+            None,
+            Some(Arc::from("provider authentication failed")),
+            Utc::now(),
+        );
+        let failed_json = serde_json::to_string(&failed).unwrap();
+        assert!(failed_json.contains("provider authentication failed"));
+        assert_eq!(
+            serde_json::from_str::<OrchestrationEvent>(&failed_json).unwrap(),
+            failed
+        );
     }
 
     #[test]
