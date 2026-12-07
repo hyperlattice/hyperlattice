@@ -311,18 +311,30 @@ impl ContextStore {
         after: Option<&str>,
         limit: usize,
     ) -> Result<Vec<ContextEntry>> {
-        self.entry_page_keys_and_prefixes_projection(
-            scope,
-            EntryPageSelection {
-                keys,
-                prefixes,
-                after,
-                limit,
-            },
-            "key, value, author_worker, version, updated_at",
-            entry_row,
-            |entry| entry.key.as_ref(),
-        )
+        let summaries =
+            self.entry_summary_page_keys_and_prefixes(scope, keys, prefixes, after, limit)?;
+        if summaries.is_empty() {
+            return Ok(Vec::new());
+        }
+        let _snapshot = ConsistentRead::begin(&self.connection)?;
+        let mut statement = self.connection.prepare_cached(
+            "SELECT key, value, author_worker, version, updated_at
+             FROM entries INDEXED BY entries_scope_summary
+             WHERE scope = ?1 AND key = ?2",
+        )?;
+        let mut entries = Vec::with_capacity(summaries.len());
+        for summary in summaries {
+            if let Some(entry) = statement
+                .query_row(
+                    params![scope.storage_key(), summary.key.as_ref()],
+                    entry_row,
+                )
+                .optional()?
+            {
+                entries.push(entry);
+            }
+        }
+        Ok(entries)
     }
 
 
