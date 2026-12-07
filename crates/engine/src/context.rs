@@ -635,6 +635,25 @@ mod tests {
         assert_eq!(store.latest_sequence(scope()).unwrap(), 200);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_ownership_worktrees_are_rejected() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let (_dir, mut store) = store();
+        let ownership = OwnershipRecord {
+            worker: WorkerLabel::new("worker-a"),
+            worktree_path: Some(PathBuf::from(std::ffi::OsString::from_vec(vec![
+                b'/', 0xff,
+            ]))),
+            branch: None,
+            owned_globs: vec!["crates/**".into()],
+            updated_at: chrono::Utc::now(),
+        };
+        assert!(store.set_ownership(scope(), &ownership).is_err());
+        assert!(store.ownership(scope()).unwrap().is_empty());
+    }
+
     #[test]
     fn invalid_keys_are_rejected() {
         let (_dir, mut store) = store();
