@@ -4,6 +4,7 @@ use hl_engine::orchestrator::{
     self, EventEnvelope, OrchestrationEvent, OrchestratorStore, ProcessRecord, WorkerDriver,
     WorkerRecord,
 };
+use hl_engine::{accounts::Profiles, live::native_session};
 use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::path::PathBuf;
@@ -617,11 +618,45 @@ fn parse_duration(value: &str) -> Result<Duration> {
 }
 
 fn attach_worker(context: &OrchestrateContext, worker: &WorkerRecord) -> Result<()> {
-    let WorkerDriver::Structured { provider, .. } = &worker.driver else {
+    let WorkerDriver::Structured {
+        provider, account, ..
+    } = &worker.driver
+    else {
         bail!("attach currently supports structured workers only");
     };
     if provider != "hyperlattice" {
-        bail!("native attach for provider {provider:?} is not implemented yet");
+        let Some(native) = worker.native_session_id() else {
+            bail!("worker has no native provider session yet");
+        };
+        let profiles = Profiles::load(context.data.clone(), false);
+        let wanted = account.as_deref().unwrap_or(provider);
+        let Some(record) = profiles.accounts().iter().find(|record| {
+            record.slug.eq_ignore_ascii_case(wanted)
+                || record.label.eq_ignore_ascii_case(wanted)
+                || record.provider.slug().eq_ignore_ascii_case(wanted)
+        }) else {
+            bail!("no account matches {wanted:?}");
+        };
+        let Some(mut launch) = native_session(&profiles, record.id, Some(native), None) else {
+            bail!("native attach is unavailable for account {}", record.slug);
+        };
+        launch.cwd = Some(worker.cwd.clone()).filter(|cwd| cwd.is_dir());
+        let mut command = std::process::Command::new(&launch.program);
+        command.args(&launch.args);
+        if let Some(cwd) = launch.cwd {
+            command.current_dir(cwd);
+        }
+        for (key, value) in launch.env {
+            command.env(key, value);
+        }
+        for key in launch.env_remove {
+            command.env_remove(key);
+        }
+        let status = command.status()?;
+        if !status.success() {
+            bail!("native attach exited with {status}");
+        }
+        return Ok(());
     }
     let Some(session) = worker.session_id() else {
         bail!("worker has no session yet");

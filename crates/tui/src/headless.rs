@@ -102,6 +102,7 @@ enum JsonLine<'a> {
     },
     SessionBound {
         session: SessionId,
+        native_id: String,
         resume_session: SessionId,
     },
     Agent {
@@ -393,12 +394,14 @@ async fn execute(
         match event {
             EngineEvent::SessionBound {
                 session: id,
+                native_id,
                 resume_session,
                 ..
             } if id == session => {
                 if options.json {
                     emit(&JsonLine::SessionBound {
                         session,
+                        native_id,
                         resume_session,
                     })?;
                 }

@@ -194,6 +194,8 @@ pub struct OutputCursor {
     pub stdout_offset: u64,
     pub stderr_offset: u64,
     pub session_id: Option<SessionId>,
+    #[serde(default)]
+    pub native_session_id: Option<String>,
     pub session_cwd: Option<PathBuf>,
     pub session_branch: Option<String>,
     pub result_success: Option<bool>,
@@ -228,6 +230,10 @@ pub struct WorkerRecord {
 impl WorkerRecord {
     pub fn session_id(&self) -> Option<SessionId> {
         self.output.session_id
+    }
+
+    pub fn native_session_id(&self) -> Option<&str> {
+        self.output.native_session_id.as_deref()
     }
 }
 
@@ -951,6 +957,7 @@ enum HeadlessLine {
         branch: Option<String>,
     },
     SessionBound {
+        native_id: Option<String>,
         resume_session: SessionId,
     },
     Agent {
@@ -979,8 +986,14 @@ fn apply_headless_line(cursor: &mut OutputCursor, line: HeadlessLine) {
             cursor.waiting_for_approval = false;
             cursor.waiting_for_input = false;
         }
-        HeadlessLine::SessionBound { resume_session } => {
+        HeadlessLine::SessionBound {
+            native_id,
+            resume_session,
+        } => {
             cursor.session_id = Some(resume_session);
+            if native_id.is_some() {
+                cursor.native_session_id = native_id;
+            }
         }
         HeadlessLine::Agent { event } => {
             cursor.event_count += 1;
@@ -1265,6 +1278,19 @@ fn byte_line_count(bytes: &[u8]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_bound_output_tracks_the_native_provider_id() {
+        let session = SessionId::random();
+        let line: HeadlessLine = serde_json::from_str(&format!(
+            "{{\"type\":\"session_bound\",\"session\":\"{session}\",\"native_id\":\"thr-native\",\"resume_session\":\"{session}\"}}"
+        ))
+        .unwrap();
+        let mut cursor = OutputCursor::default();
+        apply_headless_line(&mut cursor, line);
+        assert_eq!(cursor.session_id, Some(session));
+        assert_eq!(cursor.native_session_id.as_deref(), Some("thr-native"));
+    }
 
     #[test]
     fn incremental_output_scan_tracks_session_and_result() {
