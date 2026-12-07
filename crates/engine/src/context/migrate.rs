@@ -4,7 +4,6 @@ use hl_core::WorkerLabel;
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 use std::path::{Path, PathBuf};
 
-
 pub(super) fn table_exists(connection: &Connection, table: &str) -> Result<bool> {
     connection
         .query_row(
@@ -14,8 +13,6 @@ pub(super) fn table_exists(connection: &Connection, table: &str) -> Result<bool>
         )
         .map_err(Into::into)
 }
-
-
 
 pub(super) fn table_has_column(connection: &Connection, table: &str, column: &str) -> Result<bool> {
     let mut statement = connection.prepare(&format!("PRAGMA table_info({table})"))?;
@@ -27,8 +24,6 @@ pub(super) fn table_has_column(connection: &Connection, table: &str, column: &st
     }
     Ok(false)
 }
-
-
 
 pub(super) fn migrate_context_schema(connection: &mut Connection) -> Result<()> {
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -339,4 +334,3 @@ fn migrate_step_90408f65(transaction: &Transaction<'_>, version: i64) -> Result<
     }
     Ok(())
 }
-
