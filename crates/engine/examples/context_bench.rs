@@ -83,10 +83,17 @@ fn naive_file(root: &Path) -> PathBuf {
 
 fn seed(root: &Path, entries: usize, value_len: usize) -> Result<String, String> {
     let started = Instant::now();
-    if root.exists() {
-        fs::remove_dir_all(root).map_err(|error| error.to_string())?;
-    }
     fs::create_dir_all(root.join("sqlite")).map_err(|error| error.to_string())?;
+    let database = sqlite_db(root);
+    let database_wal = PathBuf::from(format!("{}-wal", database.display()));
+    let database_shm = PathBuf::from(format!("{}-shm", database.display()));
+    for path in [database, database_wal, database_shm, naive_file(root)] {
+        match fs::remove_file(path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.to_string()),
+        }
+    }
     let store = ContextStore::open(&root.join("sqlite")).map_err(|error| error.to_string())?;
     drop(store);
     let connection =
