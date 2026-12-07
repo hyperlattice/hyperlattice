@@ -918,6 +918,38 @@ mod tests {
     }
 
     #[test]
+    fn prefix_filtered_updates_merge_key_streams_by_sequence() {
+        let (_dir, mut store) = store();
+        for index in 0..12 {
+            let key = if index % 2 == 0 { "aa" } else { "ab" };
+            store
+                .set_entry(scope(), key, &index.to_string(), None)
+                .unwrap();
+        }
+
+        let updates = store
+            .entry_updates_since_prefix(scope(), "a", 0, 4)
+            .unwrap();
+        assert_eq!(
+            updates
+                .iter()
+                .map(|update| update.sequence)
+                .collect::<Vec<_>>(),
+            vec![1, 2, 3, 4]
+        );
+        let updates = store
+            .entry_updates_since_prefix(scope(), "a", 4, 4)
+            .unwrap();
+        assert_eq!(
+            updates
+                .iter()
+                .map(|update| update.sequence)
+                .collect::<Vec<_>>(),
+            vec![5, 6, 7, 8]
+        );
+    }
+
+    #[test]
     fn update_prefix_successor_bounds_unicode_prefixes() {
         assert_eq!(update_prefix_successor("alpha"), Some("alphb".to_owned()));
         assert_eq!(update_prefix_successor("a\u{10ffff}"), Some("b".to_owned()));

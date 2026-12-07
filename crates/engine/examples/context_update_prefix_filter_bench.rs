@@ -70,6 +70,20 @@ fn populate(db: &Path, events: usize, unique_keys: usize) {
         }
         transaction.commit().unwrap();
     }
+    connection
+        .execute(
+            "INSERT OR REPLACE INTO context_latest_events(scope, kind, subject_key, subject_worker, id)
+             SELECT scope, kind,
+                    CASE WHEN kind = 'entry' THEN COALESCE(key, '') ELSE '' END,
+                    CASE WHEN kind IN ('handoff', 'ownership') THEN COALESCE(worker, '') ELSE '' END,
+                    MAX(id)
+             FROM context_events
+             GROUP BY scope, kind,
+                      CASE WHEN kind = 'entry' THEN COALESCE(key, '') ELSE '' END,
+                      CASE WHEN kind IN ('handoff', 'ownership') THEN COALESCE(worker, '') ELSE '' END",
+            [],
+        )
+        .unwrap();
     println!("populated in {:?}", started.elapsed());
 }
 

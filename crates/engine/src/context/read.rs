@@ -292,6 +292,29 @@ impl ContextStore {
     }
 
 
+    pub(super) fn entry_keys_in_prefix(&self, scope: ContextScope, prefix: &str) -> Result<Vec<String>> {
+        let upper = update_prefix_successor(prefix);
+        let mut sql = String::from(
+            "SELECT subject_key FROM context_latest_events
+             WHERE scope = ?1 AND kind = 'entry' AND subject_worker = '' AND subject_key >= ?2",
+        );
+        let mut bindings = vec![
+            rusqlite::types::Value::from(scope.storage_key()),
+            rusqlite::types::Value::from(prefix.to_owned()),
+        ];
+        if let Some(upper) = upper {
+            sql.push_str(&format!(" AND subject_key < ?{}", bindings.len() + 1));
+            bindings.push(upper.into());
+        }
+        sql.push_str(" ORDER BY subject_key");
+        let mut statement = self.connection.prepare_cached(&sql)?;
+        let rows =
+            statement.query_map(params_from_iter(bindings), |row| row.get::<_, String>(0))?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+
     pub fn entry_updates_since_prefix(
         &self,
         scope: ContextScope,
@@ -303,26 +326,17 @@ impl ContextStore {
             return self.updates_since_kind(scope, ContextUpdateKind::Entry, after_sequence, limit);
         }
         validate_key(prefix)?;
-        let upper = update_prefix_successor(prefix);
-        let mut sql = String::from(
-            "SELECT id, kind, key, worker, updated_at
-             FROM context_events INDEXED BY context_events_scope_key_id
-             WHERE scope = ?1 AND kind = 'entry' AND id > ?2 AND key >= ?3",
-        );
-        let mut bindings = vec![
-            rusqlite::types::Value::from(scope.storage_key()),
-            rusqlite::types::Value::from(after_sequence as i64),
-            rusqlite::types::Value::from(prefix.to_owned()),
-        ];
-        if let Some(upper) = upper {
-            sql.push_str(&format!(" AND key < ?{}", bindings.len() + 1));
-            bindings.push(upper.into());
+        let keys = self.entry_keys_in_prefix(scope, prefix)?;
+        let mut selected = Vec::new();
+        for key in keys {
+            selected.extend(self.entry_updates_since(scope, &key, after_sequence, limit)?);
+            if selected.len() > limit {
+                selected.sort_unstable_by_key(|update: &ContextUpdate| update.sequence);
+                selected.truncate(limit);
+            }
         }
-        sql.push_str(&format!(" ORDER BY id LIMIT ?{}", bindings.len() + 1));
-        bindings.push((limit as i64).into());
-        let mut statement = self.connection.prepare_cached(&sql)?;
-        let rows = statement.query_map(params_from_iter(bindings), update_row)?;
-        rows.map(|row| decode_update(scope, row?)).collect()
+        selected.sort_unstable_by_key(|update: &ContextUpdate| update.sequence);
+        Ok(selected)
     }
 
 
