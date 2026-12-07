@@ -1108,7 +1108,6 @@ impl ServerState {
         let event = Arc::new(event);
         let _ = self.events.send(Arc::clone(&event));
         self.notify_completion_waiters(&event);
-        let _ = self.events.send(event.clone());
         self.run_automations(&event);
     }
 
