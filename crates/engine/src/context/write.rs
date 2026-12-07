@@ -262,6 +262,22 @@ impl ContextStore {
         entries: impl IntoIterator<Item = (String, String)>,
         author_worker: Option<&WorkerId>,
     ) -> Result<usize> {
+        self.try_set_entries(
+            scope,
+            entries
+                .into_iter()
+                .map(Ok::<(String, String), ContextError>),
+            author_worker,
+        )
+    }
+
+
+    pub fn try_set_entries(
+        &mut self,
+        scope: ContextScope,
+        entries: impl IntoIterator<Item = Result<(String, String)>>,
+        author_worker: Option<&WorkerId>,
+    ) -> Result<usize> {
         let scope_key = scope.storage_key();
         let author = author_worker.map(ToString::to_string);
         let now = now_ms();
@@ -281,7 +297,8 @@ impl ContextStore {
                 "INSERT INTO context_events(scope, kind, key, worker, updated_at)
                  VALUES (?1, 'entry', ?2, ?3, ?4)",
             )?;
-            for (key, value) in entries {
+            for entry in entries {
+                let (key, value) = entry?;
                 validate_key(&key)?;
                 upsert.execute(params![scope_key, key, value, author, now])?;
                 event.execute(params![scope_key, key, author, now])?;

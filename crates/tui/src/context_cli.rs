@@ -6,9 +6,9 @@ use hl_core::{
     ContextScope, HandoffRecord, OrchestrationRunId, ProjectId, VerificationStatus, WorkerId,
     WorkerLabel,
 };
-use hl_engine::context::{ContextStore, update_json};
+use hl_engine::context::{ContextError, ContextStore, update_json};
 use std::borrow::Cow;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -102,6 +102,25 @@ pub enum ContextCommand {
             help = "Verification command to include when setting the brief"
         )]
         verification: Vec<String>,
+        #[arg(long, help = "Print machine-readable JSON")]
+        json: bool,
+    },
+    #[command(about = "Import newline-delimited JSON context entries")]
+    Import {
+        #[command(flatten)]
+        scope: ContextScopeArgs,
+        #[arg(long, help = "Read entries from this file instead of standard input")]
+        file: Option<PathBuf>,
+        #[arg(
+            long,
+            help = "Author worker label (defaults to HYPERLATTICE_WORKER_LABEL)"
+        )]
+        worker: Option<String>,
+        #[arg(
+            long,
+            help = "Canonical worker UUID (defaults to HYPERLATTICE_WORKER_ID)"
+        )]
+        worker_id: Option<String>,
         #[arg(long, help = "Print machine-readable JSON")]
         json: bool,
     },
@@ -279,6 +298,12 @@ fn truncate_bytes(value: &str, max_bytes: usize) -> &str {
     &value[..end]
 }
 
+#[derive(serde::Deserialize)]
+struct ImportEntry {
+    key: String,
+    value: String,
+}
+
 fn print_json_line(value: &impl serde::Serialize) -> Result<()> {
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
@@ -298,6 +323,13 @@ pub fn run(data_dir: PathBuf, command: ContextCommand) -> Result<()> {
             verification,
             json,
         } => commands::brief(&mut store, scope, set, constraints, verification, json),
+        ContextCommand::Import {
+            scope,
+            file,
+            worker,
+            worker_id,
+            json,
+        } => commands::import(&mut store, scope, file, worker, worker_id, json),
         ContextCommand::Set {
             key,
             value,
