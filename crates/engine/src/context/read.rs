@@ -125,12 +125,12 @@ impl ContextStore {
         let mut statement = self.connection.prepare_cached(
             "SELECT value_chunk
              FROM entry_value_chunks
-             WHERE scope = ?1 AND key = ?2
+             WHERE scope = ?1 AND key = ?2 AND entry_version = ?3
              ORDER BY chunk_index",
         )?;
         let mut saw_chunk = false;
         {
-            let mut rows = statement.query(params![scope_key, key])?;
+            let mut rows = statement.query(params![scope_key, key, metadata.version as i64])?;
             while let Some(row) = rows.next()? {
                 saw_chunk = true;
                 let chunk = row.get_ref(0)?.as_str()?;

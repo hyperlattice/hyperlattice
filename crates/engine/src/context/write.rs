@@ -81,6 +81,7 @@ impl ContextStore {
                 scope TEXT NOT NULL,
                 key TEXT NOT NULL,
                 chunk_index INTEGER NOT NULL,
+                entry_version INTEGER NOT NULL,
                 value_chunk TEXT NOT NULL,
                 PRIMARY KEY (scope, key, chunk_index)
             ) STRICT, WITHOUT ROWID;
@@ -331,7 +332,7 @@ impl ContextStore {
                 params![scope_key, key, value, author, now, inline_preview(value)],
                 |row| row.get::<_, i64>(0),
             )? as u64;
-        replace_entry_value_chunks(&transaction, &scope_key, key, value)?;
+        replace_entry_value_chunks(&transaction, &scope_key, key, version, value)?;
         insert_event(
             &transaction,
             &scope_key,
@@ -371,7 +372,8 @@ impl ContextStore {
                     value_preview = excluded.value_preview,
                     author_worker = excluded.author_worker,
                     version = entries.version + 1,
-                    updated_at = excluded.updated_at",
+                    updated_at = excluded.updated_at
+                 RETURNING version",
             )?;
             let mut event = transaction.prepare(
                 "INSERT INTO context_events(scope, kind, key, worker, updated_at)
@@ -379,15 +381,11 @@ impl ContextStore {
             )?;
             for (key, value) in entries {
                 validate_key(&key)?;
-                upsert.execute(params![
-                    scope_key,
-                    key,
-                    value,
-                    author,
-                    now,
-                    inline_preview(&value)
-                ])?;
-                replace_entry_value_chunks(&transaction, &scope_key, &key, &value)?;
+                let version = upsert.query_row(
+                    params![scope_key, key, value, author, now, inline_preview(&value)],
+                    |row| row.get::<_, i64>(0),
+                )? as u64;
+                replace_entry_value_chunks(&transaction, &scope_key, &key, version, &value)?;
                 event.execute(params![scope_key, key, author, now])?;
                 count += 1;
             }

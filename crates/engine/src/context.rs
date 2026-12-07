@@ -1392,20 +1392,27 @@ pub(super) fn insert_entry_value_chunks(
     connection: &Connection,
     scope: &str,
     key: &str,
+    entry_version: u64,
     value: &str,
 ) -> Result<()> {
     if value.len() <= ENTRY_VALUE_CHUNK_LEN {
         return Ok(());
     }
     let mut statement = connection.prepare_cached(
-        "INSERT INTO entry_value_chunks(scope, key, chunk_index, value_chunk)
-         VALUES (?1, ?2, ?3, ?4)",
+        "INSERT INTO entry_value_chunks(scope, key, chunk_index, entry_version, value_chunk)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
     )?;
     let mut start = 0usize;
     let mut index = 0i64;
     while start < value.len() {
         let end = entry_value_chunk_end(value, start);
-        statement.execute(params![scope, key, index, &value[start..end]])?;
+        statement.execute(params![
+            scope,
+            key,
+            index,
+            entry_version as i64,
+            &value[start..end]
+        ])?;
         start = end;
         index += 1;
     }
@@ -1416,13 +1423,14 @@ pub(super) fn replace_entry_value_chunks(
     connection: &Connection,
     scope: &str,
     key: &str,
+    entry_version: u64,
     value: &str,
 ) -> Result<()> {
     connection.execute(
         "DELETE FROM entry_value_chunks WHERE scope = ?1 AND key = ?2",
         params![scope, key],
     )?;
-    insert_entry_value_chunks(connection, scope, key, value)
+    insert_entry_value_chunks(connection, scope, key, entry_version, value)
 }
 
 pub(super) fn insert_ownership_index_rows(
@@ -2024,6 +2032,39 @@ mod tests {
         assert!(!chunks[0].ends_with('\r'));
         assert!(chunks[1].starts_with("\r\n"));
         assert_eq!(chunks.concat(), value);
+    }
+
+    #[test]
+    fn entry_chunks_ignore_stale_versions_after_legacy_writes() {
+        let (_dir, mut store) = store();
+        let old_value = "x".repeat(70_000);
+        store.set_entry(scope(), "large", &old_value, None).unwrap();
+        store
+            .connection
+            .execute(
+                "UPDATE entries
+                 SET value = 'new-small', value_preview = 'new-small', version = version + 1
+                 WHERE scope = ?1 AND key = 'large'",
+                params![scope().storage_key()],
+            )
+            .unwrap();
+        let rebuilt = store
+            .stream_entry_chunks(
+                scope(),
+                "large",
+                String::new(),
+                |rebuilt, metadata| {
+                    assert_eq!(metadata.version, 2);
+                    rebuilt
+                },
+                |mut rebuilt, chunk| {
+                    rebuilt.push_str(chunk);
+                    rebuilt
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(rebuilt, "new-small");
     }
 
     #[test]

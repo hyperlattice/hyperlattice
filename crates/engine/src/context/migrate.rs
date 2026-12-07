@@ -500,15 +500,16 @@ fn migrate_step_d76a0e64(transaction: &Transaction<'_>, version: i64) -> Result<
 fn migrate_step_4a6c8bbb(transaction: &Transaction<'_>, version: i64) -> Result<()> {
     if version < 14 && table_exists(transaction, "entries")? {
         transaction.execute("DELETE FROM entry_value_chunks", [])?;
-        let mut statement =
-            transaction.prepare("SELECT scope, key, value FROM entries ORDER BY scope, key")?;
+        let mut statement = transaction
+            .prepare("SELECT scope, key, version, value FROM entries ORDER BY scope, key")?;
         let mut rows = statement.query([])?;
         while let Some(row) = rows.next()? {
             let scope = row.get::<_, String>(0)?;
             let key = row.get::<_, String>(1)?;
-            let value = row.get::<_, String>(2)?;
+            let version = row.get::<_, i64>(2)? as u64;
+            let value = row.get::<_, String>(3)?;
             if value.len() > ENTRY_VALUE_CHUNK_LEN {
-                insert_entry_value_chunks(transaction, &scope, &key, &value)?;
+                insert_entry_value_chunks(transaction, &scope, &key, version, &value)?;
             }
         }
     }
