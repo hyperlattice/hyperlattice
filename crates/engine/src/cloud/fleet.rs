@@ -880,6 +880,50 @@ mod tests {
     }
 
     #[test]
+    fn chunks_can_reuse_ids_cleared_by_empty_snapshots() {
+        let mut caches = CloudWorkerCacheSet::default();
+        let mut scratch = String::new();
+        let session_id: Arc<str> = "devin-one".into();
+        append_streamed_message(
+            &mut caches,
+            &mut scratch,
+            &session_id,
+            StreamMessageKind::AgentMessage,
+            "message",
+            "draft",
+            MessageSource::Devin,
+        );
+        replace_streamed_message(
+            &mut caches,
+            &mut scratch,
+            &session_id,
+            StreamMessageKind::AgentMessage,
+            "message",
+            "",
+            MessageSource::Devin,
+        );
+        append_streamed_message(
+            &mut caches,
+            &mut scratch,
+            &session_id,
+            StreamMessageKind::AgentMessage,
+            "message",
+            "new output",
+            MessageSource::Devin,
+        );
+        assert_eq!(
+            caches
+                .get("devin-one")
+                .unwrap()
+                .tail()
+                .latest()
+                .unwrap()
+                .text,
+            "new output"
+        );
+    }
+
+    #[test]
     fn evicted_stream_chunks_remain_ignored_after_other_messages_arrive() {
         let mut caches = CloudWorkerCacheSet::default();
         let mut scratch = String::new();

@@ -245,11 +245,7 @@ impl MessageTail {
                 self.retire_slot(message);
             }
             self.live_positions.remove(&hash);
-            if self.eviction_ring {
-                self.remember_evicted(hash);
-            } else {
-                self.forget_seen(hash);
-            }
+            self.forget_seen(hash);
             self.rebuild_live_positions();
             return true;
         }
