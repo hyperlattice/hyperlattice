@@ -650,6 +650,11 @@ pub struct MessagePageParser {
     items_arr_depth: usize,
     item: Option<Vec<u8>>,
     item_overflow: bool,
+    // While true, the active object exists only in the caller's current input
+    // slice. If the object crosses a slice boundary, the partial prefix is
+    // copied once and later bytes use the normal incremental copy path.
+    item_deferred: bool,
+    item_start: usize,
     max_item_bytes: usize,
     spare_item: Option<Vec<u8>>,
     active_string: Option<Vec<u8>>,
@@ -682,6 +687,8 @@ impl MessagePageParser {
             items_arr_depth: 0,
             item: None,
             item_overflow: false,
+            item_deferred: false,
+            item_start: 0,
             max_item_bytes: MAX_MESSAGE_OBJECT_BYTES,
             spare_item: None,
             active_string: None,
@@ -716,6 +723,7 @@ impl MessagePageParser {
     where
         F: FnMut(&[u8]) -> Result<(), String>,
     {
+        let chunk_base = self.offset;
         let mut position = 0;
         while position < bytes.len() {
             if self.in_string && !self.escaped {
@@ -732,10 +740,13 @@ impl MessagePageParser {
                 position += special;
             }
             let byte = bytes[position];
-            self.feed_byte(byte, parse_item)?;
+            if self.feed_byte(byte)? {
+                self.finish_item(bytes, chunk_base, position, parse_item)?;
+            }
             self.offset = self.offset.saturating_add(1);
             position += 1;
         }
+        self.flush_deferred_item(bytes, chunk_base);
         Ok(())
     }
 
@@ -751,6 +762,9 @@ impl MessagePageParser {
     }
 
     fn push_item_byte(&mut self, byte: u8) {
+        if self.item_deferred {
+            return;
+        }
         if let Some(item) = &mut self.item {
             if item.len() < self.max_item_bytes {
                 item.push(byte);
@@ -761,6 +775,13 @@ impl MessagePageParser {
     }
 
     fn append_item_slice(&mut self, bytes: &[u8]) {
+        if self.item_deferred {
+            return;
+        }
+        self.append_item_slice_inner(bytes);
+    }
+
+    fn append_item_slice_inner(&mut self, bytes: &[u8]) {
         if let Some(item) = &mut self.item {
             let remaining = self.max_item_bytes.saturating_sub(item.len());
             let kept = remaining.min(bytes.len());
@@ -769,6 +790,48 @@ impl MessagePageParser {
                 self.item_overflow = true;
             }
         }
+    }
+
+    fn flush_deferred_item(&mut self, bytes: &[u8], chunk_base: usize) {
+        if !self.item_deferred {
+            return;
+        }
+        let start = self.item_start.saturating_sub(chunk_base);
+        debug_assert!(start <= bytes.len());
+        self.item_deferred = false;
+        self.append_item_slice_inner(&bytes[start.min(bytes.len())..]);
+    }
+
+    fn finish_item<F>(
+        &mut self,
+        bytes: &[u8],
+        chunk_base: usize,
+        end_position: usize,
+        parse_item: &mut F,
+    ) -> Result<(), MessageParseError>
+    where
+        F: FnMut(&[u8]) -> Result<(), String>,
+    {
+        let mut item = self.item.take().expect("item is present while feeding it");
+        let direct_start = self.item_start.saturating_sub(chunk_base);
+        let direct = self.item_deferred && self.item_start >= chunk_base;
+        let direct_len = end_position.saturating_add(1).saturating_sub(direct_start);
+        if self.item_overflow || (direct && direct_len > self.max_item_bytes) {
+            self.oversized_items = self.oversized_items.saturating_add(1);
+        } else if direct {
+            parse_item(&bytes[direct_start..=end_position])
+                .map_err(|message| self.error(message))?;
+        } else {
+            debug_assert!(!self.item_deferred);
+            parse_item(&item).map_err(|message| self.error(message))?;
+        }
+        self.items_seen = self.items_seen.saturating_add(1);
+        self.item_overflow = false;
+        self.item_deferred = false;
+        self.item_start = 0;
+        item.clear();
+        self.spare_item = Some(item);
+        Ok(())
     }
 
     pub fn finish(self) -> Result<MessagePageMetadata, MessageParseError> {
@@ -803,10 +866,7 @@ impl MessagePageParser {
         }
     }
 
-    fn feed_byte<F>(&mut self, byte: u8, parse_item: &mut F) -> Result<(), MessageParseError>
-    where
-        F: FnMut(&[u8]) -> Result<(), String>,
-    {
+    fn feed_byte(&mut self, byte: u8) -> Result<bool, MessageParseError> {
         if self.in_string {
             self.push_item_byte(byte);
             if let Some(active) = &mut self.active_string {
@@ -829,7 +889,7 @@ impl MessagePageParser {
                     _ => {}
                 }
             }
-            return Ok(());
+            return Ok(false);
         }
 
         if self.literal.is_some() {
@@ -840,7 +900,7 @@ impl MessagePageParser {
                     if let Some(item) = &mut self.item {
                         item.push(byte);
                     }
-                    return Ok(());
+                    return Ok(false);
                 }
             } else {
                 let literal = self.literal.as_mut().expect("literal checked above");
@@ -848,20 +908,20 @@ impl MessagePageParser {
                     return Err(self.error("oversized scalar value"));
                 }
                 literal.push(byte);
-                return Ok(());
+                return Ok(false);
             }
         }
 
         if byte.is_ascii_whitespace() {
             self.push_item_byte(byte);
-            return Ok(());
+            return Ok(false);
         }
 
         self.resolve_pending_string(byte)?;
 
         if self.can_capture_literal(byte) {
             self.literal = Some(vec![byte]);
-            return Ok(());
+            return Ok(false);
         }
 
         if byte == b'"' {
@@ -871,27 +931,27 @@ impl MessagePageParser {
             if self.item.is_none() && self.at_top_level() {
                 self.active_string = Some(vec![byte]);
             }
-            return Ok(());
+            return Ok(false);
         }
 
         if self.in_items {
             if self.item.is_some() {
-                self.feed_item_byte(byte, parse_item)?;
-                return Ok(());
+                return self.feed_item_byte(byte);
             }
             if byte == b'{' && self.obj_depth == 1 && self.arr_depth == self.items_arr_depth {
-                let mut item = self.spare_item.take().unwrap_or_default();
-                item.push(byte);
+                let item = self.spare_item.take().unwrap_or_default();
                 self.item = Some(item);
                 self.item_overflow = false;
+                self.item_deferred = true;
+                self.item_start = self.offset;
                 self.obj_depth = self.obj_depth.saturating_add(1);
-                return Ok(());
+                return Ok(false);
             }
             if byte == b']' && self.arr_depth == self.items_arr_depth {
                 self.arr_depth = self.arr_depth.saturating_sub(1);
                 self.in_items = false;
                 self.current_key = None;
-                return Ok(());
+                return Ok(false);
             }
         }
 
@@ -922,7 +982,7 @@ impl MessagePageParser {
             }
             _ => {}
         }
-        Ok(())
+        Ok(false)
     }
 
     fn at_top_level(&self) -> bool {
@@ -990,10 +1050,7 @@ impl MessagePageParser {
         Ok(())
     }
 
-    fn feed_item_byte<F>(&mut self, byte: u8, parse_item: &mut F) -> Result<(), MessageParseError>
-    where
-        F: FnMut(&[u8]) -> Result<(), String>,
-    {
+    fn feed_item_byte(&mut self, byte: u8) -> Result<bool, MessageParseError> {
         self.push_item_byte(byte);
         match byte {
             b'{' => {
@@ -1002,16 +1059,7 @@ impl MessagePageParser {
             b'}' => {
                 self.obj_depth = self.obj_depth.saturating_sub(1);
                 if self.obj_depth == 1 {
-                    let mut item = self.item.take().expect("item is present while feeding it");
-                    if self.item_overflow {
-                        self.oversized_items = self.oversized_items.saturating_add(1);
-                    } else {
-                        parse_item(&item).map_err(|message| self.error(message))?;
-                    }
-                    self.items_seen = self.items_seen.saturating_add(1);
-                    self.item_overflow = false;
-                    item.clear();
-                    self.spare_item = Some(item);
+                    return Ok(true);
                 }
             }
             b'[' => {
@@ -1022,7 +1070,7 @@ impl MessagePageParser {
             }
             _ => {}
         }
-        Ok(())
+        Ok(false)
     }
 }
 
@@ -1119,6 +1167,21 @@ mod tests {
                 .unwrap_or(false)
         );
         parser.feed(&page.as_bytes()[split..], &mut tail).unwrap();
+        let metadata = parser.finish().unwrap();
+        assert_eq!(metadata.items_seen, 1);
+        assert_eq!(metadata.oversized_items, 1);
+        assert!(tail.is_empty());
+    }
+
+    #[test]
+    fn oversized_single_chunk_objects_are_reported_without_copying() {
+        let huge_message = "x".repeat(MAX_MESSAGE_OBJECT_BYTES * 2);
+        let page = format!(
+            r#"{{"items":[{{"event_id":"huge","source":"devin","message":"{huge_message}","created_at":10}}],"has_next_page":false}}"#
+        );
+        let mut parser = MessagePageParser::new();
+        let mut tail = MessageTail::default();
+        parser.feed(page.as_bytes(), &mut tail).unwrap();
         let metadata = parser.finish().unwrap();
         assert_eq!(metadata.items_seen, 1);
         assert_eq!(metadata.oversized_items, 1);
