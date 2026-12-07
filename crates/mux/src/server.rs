@@ -806,6 +806,16 @@ fn load_automations(root: &Path) -> HashMap<String, crate::wire::AutomationInfo>
     }
 }
 
+fn capture_index_seed(token: &str) -> u64 {
+    if let Ok(uuid) = Uuid::parse_str(token) {
+        let value = uuid.as_u128();
+        return (value as u64) ^ ((value >> 64) as u64);
+    }
+    token.bytes().fold(0xcbf29ce484222325_u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
+    })
+}
+
 impl ServerState {
     fn new(
         root: PathBuf,
@@ -816,6 +826,7 @@ impl ServerState {
     ) -> Self {
         let (events, _) = broadcast::channel(1024);
         let automations = load_automations(&root);
+        let capture_index_seed = capture_index_seed(&token);
         Self {
             root,
             inner: RwLock::new(Inner {
@@ -833,7 +844,7 @@ impl ServerState {
             scrollback,
             started,
             clipboard: Arc::new(RwLock::new(None)),
-            next_capture_index: AtomicU64::new(1),
+            next_capture_index: AtomicU64::new(capture_index_seed),
         }
     }
 
@@ -3988,6 +3999,13 @@ mod tests {
             parser.callbacks().title,
             Some(Some(b"first window".to_vec()))
         );
+    }
+
+    #[test]
+    fn capture_index_seeds_use_the_server_instance_token() {
+        let first = capture_index_seed("00000000-0000-0000-0000-000000000001");
+        let second = capture_index_seed("00000000-0000-0000-0000-000000000002");
+        assert_ne!(first, second);
     }
 
     #[test]
