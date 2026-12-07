@@ -108,6 +108,8 @@ pub enum ContextCommand {
         value: String,
         #[command(flatten)]
         scope: ContextScopeArgs,
+        #[arg(long, help = "Author worker label (defaults to HYPERLATTICE_WORKER_ID)")]
+        worker: Option<String>,
         #[arg(long, help = "Print machine-readable JSON")]
         json: bool,
     },
@@ -143,6 +145,8 @@ pub enum ContextCommand {
             help = "Open question; repeat for multiple questions"
         )]
         questions: Vec<String>,
+        #[arg(long, help = "Author worker label (defaults to HYPERLATTICE_WORKER_ID)")]
+        worker: Option<String>,
         #[arg(long, help = "Print machine-readable JSON")]
         json: bool,
     },
@@ -168,12 +172,15 @@ pub enum ContextCommand {
     },
 }
 
-fn context_worker() -> WorkerLabel {
-    let worker = std::env::var("HYPERLATTICE_WORKER_ID")
-        .ok()
+fn context_worker(explicit: Option<String>) -> Result<WorkerLabel> {
+    let worker = explicit
+        .or_else(|| std::env::var("HYPERLATTICE_WORKER_ID").ok())
         .filter(|worker| !worker.trim().is_empty())
-        .unwrap_or_else(|| "cli".to_owned());
-    WorkerLabel::new(worker)
+        .unwrap_or_else(|| format!("cli-{}", std::process::id()));
+    if worker.trim().is_empty() {
+        bail!("worker label cannot be empty");
+    }
+    Ok(WorkerLabel::new(worker))
 }
 
 fn terminal_safe(value: &str) -> Cow<'_, str> {
@@ -259,10 +266,11 @@ pub fn run(data_dir: PathBuf, command: ContextCommand) -> Result<()> {
             key,
             value,
             scope,
+            worker,
             json,
         } => {
             let scope = scope.resolve()?;
-            let worker = context_worker();
+            let worker = context_worker(worker)?;
             let entry = store
                 .set_entry(scope, &key, &value, Some(&worker))
                 .map_err(|error| eyre!("{error}"))?;
@@ -322,11 +330,12 @@ pub fn run(data_dir: PathBuf, command: ContextCommand) -> Result<()> {
             branch,
             status,
             questions,
+            worker,
             json,
         } => {
             let scope = scope.resolve()?;
             let handoff = HandoffRecord {
-                worker: context_worker(),
+                worker: context_worker(worker)?,
                 summary,
                 changed_files: files,
                 branch,

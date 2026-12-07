@@ -17,6 +17,19 @@ fn context(dir: &Path, worker: &str, args: &[&str]) -> Output {
         .unwrap()
 }
 
+fn context_without_worker(dir: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_hyperlattice"))
+        .arg("--config-dir")
+        .arg(dir.join("config"))
+        .arg("--data-dir")
+        .arg(dir.join("data"))
+        .arg("context")
+        .args(args)
+        .env_remove("HYPERLATTICE_WORKER_ID")
+        .output()
+        .unwrap()
+}
+
 fn assert_ok(output: &Output) {
     assert_eq!(
         output.status.code(),
@@ -109,6 +122,22 @@ fn context_round_trips_across_isolated_worker_processes() {
     assert!(events.windows(2).all(|pair| {
         pair[0]["sequence"].as_u64().unwrap() < pair[1]["sequence"].as_u64().unwrap()
     }));
+}
+
+#[test]
+fn unidentified_workers_do_not_overwrite_each_others_handoffs() {
+    let dir = tempfile::tempdir().unwrap();
+    for summary in ["first handoff", "second handoff"] {
+        assert_ok(&context_without_worker(
+            dir.path(),
+            &["handoff", "--run", RUN, "--summary", summary],
+        ));
+    }
+    let scope = hl_core::ContextScope::Run(RUN.parse().unwrap());
+    let store = hl_engine::context::ContextStore::open(&dir.path().join("data")).unwrap();
+    let handoffs = store.handoffs(scope).unwrap();
+    assert_eq!(handoffs.len(), 2);
+    assert_ne!(handoffs[0].worker, handoffs[1].worker);
 }
 
 #[test]
