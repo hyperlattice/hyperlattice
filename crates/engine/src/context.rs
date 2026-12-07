@@ -2193,7 +2193,7 @@ fn insert_ownership_index_rows(
             worker,
             index,
             literal_prefix,
-            longest_required_glob_literal(glob).unwrap_or(""),
+            longest_required_glob_literal(&normalized_glob_pattern(glob)).unwrap_or(""),
             worktree_path,
         ])?;
         values_statement.execute(params![scope, worker, index, glob])?;
@@ -3610,6 +3610,18 @@ mod tests {
                 .ownership_overlaps(scope(), &[String::new()], None)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn ownership_edit_overlaps_normalize_required_literals_in_dot_globs() {
+        let (_dir, mut store) = store();
+        store
+            .set_ownership(scope(), &ownership_record("worker-a", &["./**"]))
+            .unwrap();
+        let overlaps = store
+            .ownership_edit_overlaps(scope(), &[PathBuf::from("src/Makefile")], None)
+            .unwrap();
+        assert_eq!(overlaps.len(), 1);
     }
 
     #[test]
