@@ -12,7 +12,6 @@ use super::tail::{CloudWorkerCache, CloudWorkerCacheSet, WorkerStatusSnapshot};
 use super::types::{CreateSessionRequest, DevinSession, SessionsQuery, SessionsSyncState};
 use std::collections::HashMap;
 use std::ffi::OsStr;
-use std::sync::Arc;
 
 /// Cohesive Devin Cloud worker backend used by the orchestrator. API transport
 /// is preferred because it returns structured metadata; the CLI transport is
@@ -383,9 +382,8 @@ impl DevinCloudBackend {
         let directory_stats = api
             .scan_changed_sessions(&scan_query, state, |session| {
                 if include(&session) && !session.is_archived {
-                    if directory.observe(&session) {
-                        let snapshot = WorkerStatusSnapshot::from(&session);
-                        let session_id: Arc<str> = session.session_id.into();
+                    let snapshot = WorkerStatusSnapshot::from(&session);
+                    if let Some(session_id) = directory.observe_scan(session) {
                         caches
                             .ensure_shared(session_id.clone())
                             .begin_session_sync(snapshot);

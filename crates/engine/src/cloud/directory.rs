@@ -3,6 +3,7 @@ use super::types::{
     cloud_worker_state,
 };
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// Compact projection of a cloud session retained by the orchestrator.
 ///
@@ -25,6 +26,13 @@ impl CloudSessionSummary {
     pub fn is_terminal(&self) -> bool {
         self.status.is_terminal()
     }
+
+    fn matches_session(&self, session: &DevinSession) -> bool {
+        self.title.as_deref() == session.title.as_deref()
+            && self.status == session.status
+            && self.status_detail == session.status_detail
+            && self.updated_at == session.updated_at
+    }
 }
 
 impl From<&DevinSession> for CloudSessionSummary {
@@ -38,13 +46,24 @@ impl From<&DevinSession> for CloudSessionSummary {
     }
 }
 
+impl From<DevinSession> for CloudSessionSummary {
+    fn from(session: DevinSession) -> Self {
+        Self {
+            title: session.title.map(String::into_boxed_str),
+            status: session.status,
+            status_detail: session.status_detail,
+            updated_at: session.updated_at,
+        }
+    }
+}
+
 /// Compact session directory maintained from incremental
 /// API scans. Archived sessions are evicted because the orchestrator can no
 /// longer drive them as workers. Terminal sessions remain visible until the
 /// caller acknowledges/removes them, preserving final worker status.
 #[derive(Clone, Debug, Default)]
 pub struct CloudSessionDirectory {
-    sessions: HashMap<Box<str>, CloudSessionSummary>,
+    sessions: HashMap<Arc<str>, CloudSessionSummary>,
 }
 
 impl CloudSessionDirectory {
@@ -54,19 +73,44 @@ impl CloudSessionDirectory {
         if session.is_archived {
             return self.sessions.remove(session.session_id.as_str()).is_some();
         }
-        let summary = CloudSessionSummary::from(session);
-        match self.sessions.get_mut(session.session_id.as_str()) {
-            Some(existing) if *existing == summary => false,
-            Some(existing) => {
-                *existing = summary;
-                true
-            }
-            None => {
-                self.sessions
-                    .insert(session.session_id.as_str().into(), summary);
-                true
-            }
+        if self
+            .sessions
+            .get(session.session_id.as_str())
+            .is_some_and(|existing| existing.matches_session(session))
+        {
+            return false;
         }
+        if let Some(existing) = self.sessions.get_mut(session.session_id.as_str()) {
+            *existing = session.into();
+            return true;
+        }
+        self.sessions
+            .insert(session.session_id.as_str().into(), session.into());
+        true
+    }
+
+    /// Observes one owned scanned session and returns the shared key only when
+    /// its summary changed. Unchanged overlap pages therefore require no key or
+    /// title projection work at all.
+    pub(crate) fn observe_scan(&mut self, session: DevinSession) -> Option<Arc<str>> {
+        if session.is_archived {
+            self.sessions.remove(session.session_id.as_str());
+            return None;
+        }
+        if let Some((key, existing)) = self.sessions.get_key_value(session.session_id.as_str()) {
+            if existing.matches_session(&session) {
+                return None;
+            }
+            let key = key.clone();
+            *self
+                .sessions
+                .get_mut(&*key)
+                .expect("existing key checked above") = session.into();
+            return Some(key);
+        }
+        let key: Arc<str> = session.session_id.as_str().into();
+        self.sessions.insert(key.clone(), session.into());
+        Some(key)
     }
 
     pub fn remove(&mut self, session_id: &str) -> Option<CloudSessionSummary> {
@@ -117,5 +161,31 @@ mod tests {
         session.is_archived = true;
         assert!(directory.observe(&session));
         assert!(directory.is_empty());
+    }
+
+    #[test]
+    fn scan_observation_reuses_existing_key_allocations() {
+        let mut directory = CloudSessionDirectory::default();
+        let session = DevinSession {
+            session_id: "devin-one".into(),
+            title: Some("fix tests".into()),
+            status: DevinSessionStatus::Running,
+            updated_at: 10,
+            ..DevinSession::default()
+        };
+        let key = directory.observe_scan(session.clone()).unwrap();
+        assert!(
+            directory
+                .sessions
+                .keys()
+                .any(|stored| Arc::ptr_eq(stored, &key))
+        );
+        assert!(directory.observe_scan(session.clone()).is_none());
+
+        let mut changed = session;
+        changed.updated_at = 11;
+        let changed_key = directory.observe_scan(changed).unwrap();
+        assert!(Arc::ptr_eq(&key, &changed_key));
+        assert_eq!(directory.len(), 1);
     }
 }
