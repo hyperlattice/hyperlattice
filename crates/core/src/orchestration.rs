@@ -1,4 +1,4 @@
-use crate::account::ProviderId;
+use crate::account::{AccountSlot, ProviderId};
 use crate::ids::{AccountId, OrchestrationRunId, ProjectId, SessionId, WorkerId};
 use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
@@ -52,6 +52,22 @@ impl WorkerProvider {
             Self::Cursor => "cursor",
             Self::Hyperlattice => "hyperlattice",
         }
+    }
+}
+
+impl WorkerProvider {
+    /// Parses either a provider-relative slot (`main`/`alt`) or a full slot slug
+    /// (`codex-main`, `devin-alt`, ...) for this worker provider.
+    pub fn account_slot(self, value: &str) -> Option<AccountSlot> {
+        let value = value.trim();
+        AccountSlot::ALL.into_iter().find(|slot| {
+            let provider_matches = self == Self::Hyperlattice
+                || slot.provider().slug().eq_ignore_ascii_case(self.slug());
+            let full_slug = slot.slug().eq_ignore_ascii_case(value);
+            let provider_relative_label =
+                self != Self::Hyperlattice && slot.label().eq_ignore_ascii_case(value);
+            provider_matches && (full_slug || provider_relative_label)
+        })
     }
 }
 
@@ -734,6 +750,20 @@ mod tests {
         assert_eq!(
             "devin".parse::<CloudProvider>().unwrap(),
             CloudProvider::Devin
+        );
+        assert_eq!(
+            WorkerProvider::Codex.account_slot("alt"),
+            Some(AccountSlot::CodexAlt)
+        );
+        assert_eq!(
+            WorkerProvider::Devin.account_slot("devin-main"),
+            Some(AccountSlot::DevinMain)
+        );
+        assert_eq!(WorkerProvider::Claude.account_slot("alt"), None);
+        assert_eq!(WorkerProvider::Hyperlattice.account_slot("main"), None);
+        assert_eq!(
+            WorkerProvider::Hyperlattice.account_slot("cursor-main"),
+            Some(AccountSlot::CursorMain)
         );
     }
 
