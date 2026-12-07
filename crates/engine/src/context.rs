@@ -1431,6 +1431,27 @@ mod tests {
     }
 
     #[test]
+    fn claim_ownership_streams_atomic_overlap_results() {
+        let (_dir, mut store) = store();
+        store
+            .set_ownership(scope(), &ownership_record("worker-a", &["src/**"]))
+            .unwrap();
+        let rows = store
+            .claim_ownership_with_overlap_fold(
+                scope(),
+                &ownership_record("worker-b", &["src/lib.rs"]),
+                0usize,
+                |rows, overlap| {
+                    assert_eq!(overlap.owned_glob, "src/**");
+                    rows + 1
+                },
+            )
+            .unwrap();
+        assert_eq!(rows, 1);
+        assert_eq!(store.ownership(scope()).unwrap().len(), 2);
+    }
+
+    #[test]
     fn ownership_overlaps_detect_nested_claims_and_exclude_current_worker() {
         let (_dir, mut store) = store();
         for (worker, glob) in [
