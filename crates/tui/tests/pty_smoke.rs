@@ -643,11 +643,13 @@ fn setup_guides_a_first_sign_in_with_the_official_cli() {
     };
 
     let result: Result<(), String> = (|| {
-        screen.wait_for("Folders")?;
         screen.wait_for("codex 1.0.0")?;
         screen.wait_for("Choice:")?;
         screen.send(b"1\r");
         screen.wait_for("Codex is connected")?;
+        if !String::from_utf8_lossy(&screen.raw).contains("Folders") {
+            return Err("setup output did not include the folders section".to_owned());
+        }
         Ok(())
     })();
     let _ = child.kill();
