@@ -219,10 +219,12 @@ fn seed_ownership(root: &Path, workers: usize, glob_len: usize) -> Result<String
         let mut insert = transaction
             .prepare(
                 "INSERT INTO ownership(
-                    scope, worker, worktree_path, branch, owned_globs_json,
+                    scope, worker, worker_label, worktree_path, branch, owned_globs_json,
                     owned_globs_preview, updated_at
-                 ) VALUES (?1, ?2, NULL, NULL, ?3, ?4, ?5)
+                 ) VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?6, ?7)
                  ON CONFLICT(scope, worker) DO UPDATE SET
+                    worker_label = excluded.worker_label,
+                    worktree_path = excluded.worktree_path,
                     owned_globs_json = excluded.owned_globs_json,
                     owned_globs_preview = excluded.owned_globs_preview,
                     updated_at = excluded.updated_at",
@@ -239,7 +241,8 @@ fn seed_ownership(root: &Path, workers: usize, glob_len: usize) -> Result<String
         let glob = "x".repeat(glob_len);
         let padding_prefix: String = glob.chars().take(256).collect();
         for index in 0..workers {
-            let worker = format!("worker-{index:08}");
+            let worker = format!("00000000-0000-0000-0000-{index:012x}");
+            let label = format!("worker-{index:08}");
             let root_glob = format!("root-{index:04}/**");
             let root_prefix = format!("root-{index:04}");
             let globs_json = format!("[\"{root_glob}\",\"{glob}\"]");
@@ -251,6 +254,8 @@ fn seed_ownership(root: &Path, workers: usize, glob_len: usize) -> Result<String
                 .execute(params![
                     scope,
                     worker,
+                    label,
+                    format!("/tmp/worktree-{index:08}"),
                     globs_json,
                     globs_preview,
                     index as i64
@@ -284,7 +289,7 @@ fn lookup_keys(entries: usize, lookups: usize) -> impl Iterator<Item = String> {
 
 fn sqlite_write(root: &Path, entries: usize, value_len: usize) -> Result<String, String> {
     let mut store = ContextStore::open(&root.join("sqlite")).map_err(|error| error.to_string())?;
-    let worker = hl_core::WorkerLabel::new("bench-writer");
+    let worker = hl_core::WorkerId::from_u128(424242);
     let value = value(value_len);
     let started = Instant::now();
     for index in 0..entries {
@@ -302,7 +307,7 @@ fn sqlite_write(root: &Path, entries: usize, value_len: usize) -> Result<String,
 
 fn sqlite_write_batch(root: &Path, entries: usize, value_len: usize) -> Result<String, String> {
     let mut store = ContextStore::open(&root.join("sqlite")).map_err(|error| error.to_string())?;
-    let worker = hl_core::WorkerLabel::new("bench-writer");
+    let worker = hl_core::WorkerId::from_u128(424242);
     let value = value(value_len);
     let started = Instant::now();
     let written = store
@@ -554,7 +559,7 @@ fn collect_ownership_preamble(root: &Path) -> Result<String, String> {
         bytes += ownership
             .iter()
             .take(3)
-            .map(|record| record.owned_globs.iter().map(String::len).sum::<usize>())
+            .map(|record| record.globs.iter().map(|glob| glob.len()).sum::<usize>())
             .sum::<usize>();
     }
     let elapsed = started.elapsed();
@@ -594,7 +599,12 @@ fn collect_edit_overlaps(root: &Path) -> Result<String, String> {
             .map_err(|error| error.to_string())?;
         matches += ownership
             .iter()
-            .filter(|record| record.owned_globs.iter().any(|glob| glob == "root-0000/**"))
+            .filter(|record| {
+                record
+                    .globs
+                    .iter()
+                    .any(|glob| glob.as_ref() == "root-0000/**")
+            })
             .count();
     }
     let elapsed = started.elapsed();
@@ -634,7 +644,12 @@ fn collect_ownership_overlaps(root: &Path) -> Result<String, String> {
             .map_err(|error| error.to_string())?;
         matches += ownership
             .iter()
-            .filter(|record| record.owned_globs.iter().any(|glob| glob == "root-0000/**"))
+            .filter(|record| {
+                record
+                    .globs
+                    .iter()
+                    .any(|glob| glob.as_ref() == "root-0000/**")
+            })
             .count();
     }
     let elapsed = started.elapsed();
@@ -652,7 +667,7 @@ fn stream_ownership_scan(root: &Path) -> Result<String, String> {
         .fold_ownership(scope(), (0usize, 0usize), |(rows, bytes), record| {
             (
                 rows + 1,
-                bytes + record.owned_globs.iter().map(String::len).sum::<usize>(),
+                bytes + record.globs.iter().map(|glob| glob.len()).sum::<usize>(),
             )
         })
         .map_err(|error| error.to_string())?;
@@ -671,7 +686,7 @@ fn collect_ownership_scan(root: &Path) -> Result<String, String> {
         .map_err(|error| error.to_string())?;
     let bytes = ownership
         .iter()
-        .map(|record| record.owned_globs.iter().map(String::len).sum::<usize>())
+        .map(|record| record.globs.iter().map(|glob| glob.len()).sum::<usize>())
         .sum::<usize>();
     let elapsed = started.elapsed();
     Ok(format!(
