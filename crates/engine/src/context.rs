@@ -924,7 +924,7 @@ fn globs_preview(globs: &[String]) -> Vec<String> {
     globs
         .iter()
         .take(16)
-        .map(|glob| preview(glob, 120))
+        .map(|glob| first_line(glob, 120))
         .collect()
 }
 
@@ -1268,6 +1268,7 @@ mod tests {
         let store = ContextStore::open(&path).unwrap();
         let preamble = store.render_preamble(run, Some("worker-a"), 4096).unwrap();
         assert!(preamble.contains(&"x".repeat(100)));
+        assert!(preamble.contains('…'));
         assert!(!preamble.contains(&long_glob));
         let ownership = store
             .ownership_for_worker(run, "worker-a")
