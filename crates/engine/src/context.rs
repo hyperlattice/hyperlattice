@@ -1034,6 +1034,35 @@ pub(super) fn scan_ngrams_contain(bitset: &[u64], bytes: &[u8]) -> bool {
         .all(|position| bitset[position / 64] & (1u64 << (position % 64)) != 0)
 }
 
+struct ReadSnapshot<'a> {
+    connection: &'a Connection,
+    active: bool,
+}
+
+impl<'a> ReadSnapshot<'a> {
+    fn begin(connection: &'a Connection) -> Result<Self> {
+        if connection.is_autocommit() {
+            connection.execute_batch("BEGIN DEFERRED")?;
+            return Ok(Self {
+                connection,
+                active: true,
+            });
+        }
+        Ok(Self {
+            connection,
+            active: false,
+        })
+    }
+}
+
+impl Drop for ReadSnapshot<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = self.connection.execute_batch("ROLLBACK");
+        }
+    }
+}
+
 pub(super) fn fold_batched_relative_ownership_edit_overlaps<T>(
     connection: &Connection,
     scope_key: &str,
@@ -1042,6 +1071,7 @@ pub(super) fn fold_batched_relative_ownership_edit_overlaps<T>(
     init: T,
     mut fold: impl FnMut(T, OwnershipEditOverlap) -> T,
 ) -> Result<T> {
+    let _read_snapshot = ReadSnapshot::begin(connection)?;
     let mut grouped = std::collections::BTreeMap::<String, Vec<usize>>::new();
     for (position, (_, _, scan_files, _, _, _)) in normalized_files.iter().enumerate() {
         let scan_file = &scan_files[0];
@@ -2479,6 +2509,28 @@ mod tests {
             .unwrap();
         assert_eq!(rows, 1);
         assert_eq!(store.handoffs(scope()).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn record_handoff_batches_edit_overlaps_inside_write_transaction() {
+        let (_dir, mut store) = store();
+        store
+            .set_ownership(scope(), &ownership_record("worker-a", &["src/**"]))
+            .unwrap();
+        let (worker, label) = labeled_worker("worker-b");
+        let handoff = HandoffRecord {
+            worker,
+            summary: "summary".into(),
+            changed_files: vec![PathBuf::from("src/lib.rs"), PathBuf::from("src/main.rs")],
+            branch: None,
+            verification_status: VerificationStatus::Ok,
+            open_questions: Vec::new(),
+            updated_at: Utc::now(),
+        };
+        let rows = store
+            .record_handoff_with_overlap_fold(scope(), &handoff, &label, 0usize, |rows, _| rows + 1)
+            .unwrap();
+        assert_eq!(rows, 2);
     }
 
     #[test]
