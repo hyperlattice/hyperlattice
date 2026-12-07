@@ -112,6 +112,8 @@ pub enum Request {
     },
     ListPanes {
         session: Option<String>,
+        #[serde(default)]
+        since_revision: Option<u64>,
     },
     InspectPane {
         target: String,
@@ -319,6 +321,15 @@ pub struct PaneCwdResult {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PaneListResult {
+    pub revision: u64,
+    #[serde(default)]
+    pub unchanged: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub panes: Vec<PaneInfo>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ServerStatus {
     pub version: String,
     #[serde(default)]
@@ -364,6 +375,7 @@ pub enum Response {
     CreatedPane(CreatedPane),
     Windows(Vec<WindowInfo>),
     Panes(Vec<PaneInfo>),
+    PaneList(PaneListResult),
     Pane(PaneInfo),
     PaneCwd(PaneCwdResult),
     Capture(CaptureResult),

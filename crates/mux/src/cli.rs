@@ -495,6 +495,12 @@ pub enum PaneCommand {
     Ls {
         #[arg(long, short)]
         session: Option<String>,
+        #[arg(
+            long,
+            requires = "json",
+            help = "Return only changes after this pane-list revision"
+        )]
+        since_revision: Option<u64>,
         #[arg(long)]
         json: bool,
     },
@@ -1252,6 +1258,7 @@ async fn broadcast(
     let Response::Panes(panes) = client
         .request(Request::ListPanes {
             session: session.clone(),
+            since_revision: None,
         })
         .await?
     else {
@@ -1343,6 +1350,7 @@ async fn focused_pane(client: &Arc<MuxClient>, session: Option<String>) -> Resul
     let Response::Panes(panes) = client
         .request(Request::ListPanes {
             session: session.clone(),
+            since_revision: None,
         })
         .await?
     else {
@@ -1606,9 +1614,25 @@ async fn window_command(client: &Arc<MuxClient>, command: WindowCommand) -> Resu
 
 async fn pane_command(client: &Arc<MuxClient>, command: PaneCommand) -> Result<()> {
     match command {
-        PaneCommand::Ls { session, json } => {
-            let Response::Panes(panes) = client.request(Request::ListPanes { session }).await?
-            else {
+        PaneCommand::Ls {
+            session,
+            since_revision,
+            json,
+        } => {
+            let response = client
+                .request(Request::ListPanes {
+                    session,
+                    since_revision,
+                })
+                .await?;
+            if since_revision.is_some() {
+                let Response::PaneList(result) = response else {
+                    bail!("unexpected mux response");
+                };
+                println!("{}", serde_json::to_string_pretty(&result)?);
+                return Ok(());
+            }
+            let Response::Panes(panes) = response else {
                 bail!("unexpected mux response");
             };
             if json {
