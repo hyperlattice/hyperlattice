@@ -1041,23 +1041,24 @@ impl ServerState {
                 Err(error) => errors.push(format!("{id}: {error}")),
             }
         }
-        let stale_files: std::collections::HashSet<String> = {
+        let stale_sessions: Vec<SessionId> = {
             let inner = self.inner.read().unwrap();
-            let mut persisted = self.persisted_revisions.lock().unwrap();
-            let stale: std::collections::HashSet<String> = persisted
+            let persisted = self.persisted_revisions.lock().unwrap();
+            persisted
                 .keys()
                 .filter(|id| !inner.sessions.contains_key(*id))
-                .map(session_store_file_name)
-                .collect();
-            persisted.retain(|id, _| inner.sessions.contains_key(id));
-            stale
+                .cloned()
+                .collect()
         };
-        if let Ok(entries) = std::fs::read_dir(session_store_dir(&self.root)) {
-            for entry in entries.filter_map(std::result::Result::ok) {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if name.ends_with(".bin") && stale_files.contains(&name) {
-                    let _ = std::fs::remove_file(entry.path());
+        for id in stale_sessions {
+            match std::fs::remove_file(session_store_path(&self.root, &id)) {
+                Ok(()) => {
+                    self.persisted_revisions.lock().unwrap().remove(&id);
                 }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    self.persisted_revisions.lock().unwrap().remove(&id);
+                }
+                Err(error) => errors.push(format!("{id}: could not delete stale backup: {error}")),
             }
         }
         if errors.is_empty() {
