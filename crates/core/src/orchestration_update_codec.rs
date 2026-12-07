@@ -924,12 +924,15 @@ pub fn decode_context_update_journal(
         let worker = if encoded_worker == 0 {
             None
         } else {
-            workers
-                .get(
-                    usize::try_from(encoded_worker - 1)
-                        .map_err(|_| ContextUpdateCodecError::InvalidVarInt)?,
-                )
-                .copied()
+            Some(
+                workers
+                    .get(
+                        usize::try_from(encoded_worker - 1)
+                            .map_err(|_| ContextUpdateCodecError::InvalidVarInt)?,
+                    )
+                    .copied()
+                    .ok_or(ContextUpdateCodecError::InvalidVarInt)?,
+            )
         };
         updates.push(ContextUpdate {
             sequence,
@@ -1101,6 +1104,25 @@ mod tests {
         ];
         let encoded = encode_context_update_journal(&updates).unwrap();
         assert_eq!(decode_context_update_journal(&encoded).unwrap(), updates);
+    }
+
+    #[test]
+    fn invalid_worker_reference_is_rejected() {
+        let updates = vec![ContextUpdate {
+            sequence: 1,
+            scope: ContextScope::Run(OrchestrationRunId::from_u128(1)),
+            kind: ContextUpdateKind::Entry,
+            subject: None,
+            worker: Some(WorkerId::from_u128(1)),
+            updated_at: time(),
+        }];
+        let mut encoded = encode_context_update_journal(&updates).unwrap();
+        let worker_column = encoded.len() - 2;
+        encoded[worker_column] = 2;
+        assert!(matches!(
+            decode_context_update_journal(&encoded),
+            Err(ContextUpdateCodecError::InvalidVarInt)
+        ));
     }
 
     #[test]
