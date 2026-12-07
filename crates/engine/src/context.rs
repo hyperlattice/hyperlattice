@@ -99,8 +99,6 @@ mod write;
 #[allow(unused_imports)]
 use migrate::{table_exists, table_has_column};
 
-
-
 struct PreambleBrief {
     goal: String,
     constraints: String,
@@ -260,9 +258,6 @@ pub(super) fn ensure_projection_previews(connection: &mut Connection) -> Result<
     transaction.commit()?;
     Ok(())
 }
-
-
-
 
 pub(super) fn ensure_private_file(path: &Path) -> Result<()> {
     let mut options = std::fs::OpenOptions::new();

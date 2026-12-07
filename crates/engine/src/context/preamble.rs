@@ -12,7 +12,6 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 impl ContextStore {
-
     pub fn render_preamble(&self, scope: ContextScope, max_bytes: usize) -> Result<String> {
         let mut output = BoundedOutput::new(max_bytes);
         output.push("# Shared context\n");
@@ -121,5 +120,4 @@ impl ContextStore {
         }
         Ok(output.finish())
     }
-
 }
