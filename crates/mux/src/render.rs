@@ -858,6 +858,33 @@ pub fn pane_rows(screen: &vt100::Screen, cols: u16, rows: u16) -> Vec<Bytes> {
     ranges.into_iter().map(|range| data.slice(range)).collect()
 }
 
+pub fn pane_rows_reusing(
+    screen: &vt100::Screen,
+    cols: u16,
+    rows: u16,
+    scratch: &mut Vec<u8>,
+    previous: &[Bytes],
+) -> Vec<Bytes> {
+    scratch.clear();
+    let mut ranges = screen.write_inline_rows(cols, rows, b"\x1b[m\x1b]8;;\x1b\\", scratch);
+    while ranges.len() < usize::from(rows) {
+        let start = scratch.len();
+        scratch.extend_from_slice(b"\x1b[m\x1b]8;;\x1b\\");
+        ranges.push(start..scratch.len());
+    }
+    ranges
+        .into_iter()
+        .enumerate()
+        .map(|(index, range)| {
+            previous
+                .get(index)
+                .filter(|cached| cached.as_ref() == &scratch[range.clone()])
+                .cloned()
+                .unwrap_or_else(|| Bytes::copy_from_slice(&scratch[range]))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -988,6 +1015,21 @@ mod tests {
                 rows: vec![first_row, Bytes::from(vec![b'u'; 2048])],
             }],
         }
+    }
+
+    #[test]
+    fn pane_rows_reusing_reuses_unchanged_row_storage() {
+        let mut parser = vt100::Parser::new(4, 16, 0);
+        parser.process(b"one\r\ntwo\r\nthree");
+        let before = pane_rows(parser.screen(), 16, 4);
+        parser.process(b"\x1b[1;1HONE");
+        let mut scratch = Vec::new();
+        let after = pane_rows_reusing(parser.screen(), 16, 4, &mut scratch, &before);
+        assert_eq!(after[0].as_ref()[..3], *b"ONE");
+        assert_ne!(before[0].as_ptr(), after[0].as_ptr());
+        assert_eq!(before[1].as_ptr(), after[1].as_ptr());
+        assert_eq!(before[2].as_ptr(), after[2].as_ptr());
+        assert!(scratch.capacity() >= scratch.len());
     }
 
     #[test]
