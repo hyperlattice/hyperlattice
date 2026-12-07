@@ -191,7 +191,7 @@ impl ContextStore {
             "CREATE INDEX IF NOT EXISTS handoffs_scope_preamble
                 ON handoffs(scope, updated_at DESC, worker, worker_label, verification_status, summary_preview);
             CREATE INDEX IF NOT EXISTS ownership_scope_preamble
-                ON ownership(scope, worker, owned_globs_preview);",
+                ON ownership(scope, worker, worker_label, owned_globs_preview);",
         )?;
         Ok(Self { connection })
     }
@@ -923,7 +923,7 @@ fn table_has_column(connection: &Connection, table: &str, column: &str) -> Resul
 fn migrate_context_schema(connection: &mut Connection) -> Result<()> {
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version: i64 = transaction.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    if version >= 4 {
+    if version >= 5 {
         transaction.commit()?;
         return Ok(());
     }
@@ -1090,7 +1090,10 @@ fn migrate_context_schema(connection: &mut Connection) -> Result<()> {
     if version < 3 && table_exists(&transaction, "handoffs")? {
         transaction.execute_batch("DROP INDEX IF EXISTS handoffs_scope_preamble;")?;
     }
-    transaction.pragma_update(None, "user_version", 4)?;
+    if version < 5 && table_exists(&transaction, "ownership")? {
+        transaction.execute_batch("DROP INDEX IF EXISTS ownership_scope_preamble;")?;
+    }
+    transaction.pragma_update(None, "user_version", 5)?;
     transaction.commit()?;
     Ok(())
 }
