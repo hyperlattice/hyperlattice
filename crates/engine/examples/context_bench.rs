@@ -94,11 +94,12 @@ fn main() {
         "preview-entry-list" => preview_entry_list(&root),
         "collect-entry-list" => collect_entry_list(&root),
         "borrowed-entry-list" => borrowed_entry_list(&root),
+        "chunked-entry-list" => chunked_entry_list(&root),
         "sqlite-list" => sqlite_list(&root),
         "naive-list" => naive_list(&root),
         _ => {
             eprintln!(
-                "usage: context_bench seed|seed-handoffs|seed-ownership|seed-brief|seed-edit-overlaps|seed-selective-overlaps|sqlite-write|sqlite-write-batch|sqlite-lookup|borrowed-entry-lookup|chunked-entry-lookup|naive-lookup|sqlite-preamble|naive-preamble|sqlite-handoff-preamble|full-handoff-preamble|preview-handoff-list|sqlite-brief-preamble|full-brief-preamble|merge-brief-full|merge-brief-compact|sqlite-ownership-preamble|collect-ownership-preamble|indexed-edit-overlaps|indexed-selective-edit-overlaps|batch-edit-overlaps|json-selective-edit-overlaps|collect-edit-overlaps|collect-large-edit-overlaps|stream-large-edit-overlaps|unrooted-absolute-edit-overlaps|rooted-absolute-edit-overlaps|indexed-ownership-overlaps|collect-ownership-overlaps|collect-large-ownership-overlaps|stream-large-ownership-overlaps|collect-claim-overlaps|stream-claim-overlaps|collect-handoff-overlaps|stream-handoff-overlaps|stream-ownership-scan|stream-ownership-parts|collect-ownership-scan|stream-handoff-scan|collect-handoff-scan|preview-entry-list|collect-entry-list|borrowed-entry-list|sqlite-scan|naive-scan|sqlite-list|naive-list [dir]"
+                "usage: context_bench seed|seed-handoffs|seed-ownership|seed-brief|seed-edit-overlaps|seed-selective-overlaps|sqlite-write|sqlite-write-batch|sqlite-lookup|borrowed-entry-lookup|chunked-entry-lookup|naive-lookup|sqlite-preamble|naive-preamble|sqlite-handoff-preamble|full-handoff-preamble|preview-handoff-list|sqlite-brief-preamble|full-brief-preamble|merge-brief-full|merge-brief-compact|sqlite-ownership-preamble|collect-ownership-preamble|indexed-edit-overlaps|indexed-selective-edit-overlaps|batch-edit-overlaps|json-selective-edit-overlaps|collect-edit-overlaps|collect-large-edit-overlaps|stream-large-edit-overlaps|unrooted-absolute-edit-overlaps|rooted-absolute-edit-overlaps|indexed-ownership-overlaps|collect-ownership-overlaps|collect-large-ownership-overlaps|stream-large-ownership-overlaps|collect-claim-overlaps|stream-claim-overlaps|collect-handoff-overlaps|stream-handoff-overlaps|stream-ownership-scan|stream-ownership-parts|collect-ownership-scan|stream-handoff-scan|collect-handoff-scan|preview-entry-list|collect-entry-list|borrowed-entry-list|chunked-entry-list|sqlite-scan|naive-scan|sqlite-list|naive-list [dir]"
             );
             std::process::exit(2);
         }
@@ -1698,6 +1699,31 @@ fn borrowed_entry_list(root: &Path) -> Result<String, String> {
     let elapsed = started.elapsed();
     Ok(format!(
         "borrowed_entry_list scans=10 rows={rows} bytes={bytes} total_ms={:.3} per_scan_us={:.3}",
+        elapsed.as_secs_f64() * 1000.0,
+        elapsed.as_secs_f64() * 1_000_000.0 / 10.0
+    ))
+}
+
+fn chunked_entry_list(root: &Path) -> Result<String, String> {
+    let store = ContextStore::open(&root.join("sqlite")).map_err(|error| error.to_string())?;
+    let started = Instant::now();
+    let mut rows = 0usize;
+    let mut bytes = 0usize;
+    for _ in 0..10 {
+        let (scan_rows, scan_bytes) = store
+            .fold_entry_chunk_streams(
+                scope(),
+                (0usize, 0usize),
+                |(rows, bytes), key, _metadata| (rows + 1, bytes + key.len()),
+                |(rows, bytes), chunk| (rows, bytes + chunk.len()),
+            )
+            .map_err(|error| error.to_string())?;
+        rows += scan_rows;
+        bytes += scan_bytes;
+    }
+    let elapsed = started.elapsed();
+    Ok(format!(
+        "chunked_entry_list scans=10 rows={rows} bytes={bytes} total_ms={:.3} per_scan_us={:.3}",
         elapsed.as_secs_f64() * 1000.0,
         elapsed.as_secs_f64() * 1_000_000.0 / 10.0
     ))

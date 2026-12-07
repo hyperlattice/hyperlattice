@@ -148,31 +148,98 @@ pub(super) fn list(store: &mut ContextStore, scope: ContextScopeArgs, json: bool
             let scope = scope.resolve()?;
             if json {
                 let written = if full {
-                    store
-                        .fold_borrowed_entries(
+                    fn close_entry_json(
+                        out: &mut impl Write,
+                        metadata: &ContextEntryMetadata,
+                        in_value: bool,
+                    ) -> std::io::Result<()> {
+                        if in_value {
+                            out.write_all(b"\"")?;
+                        }
+                        if let Some(author_worker) = &metadata.author_worker {
+                            out.write_all(b",\"author_worker\":")?;
+                            serde_json::to_writer(&mut *out, author_worker)
+                                .map_err(std::io::Error::other)?;
+                        }
+                        write!(out, ",\"version\":{},\"updated_at\":", metadata.version)?;
+                        serde_json::to_writer(&mut *out, &metadata.updated_at)
+                            .map_err(std::io::Error::other)?;
+                        out.write_all(b"}")
+                    }
+                    struct EntryListOutputState {
+                        result: std::io::Result<()>,
+                        open: bool,
+                        in_value: bool,
+                        metadata: Option<ContextEntryMetadata>,
+                    }
+                    let written = store
+                        .fold_entry_chunk_streams(
                             scope,
-                            Ok(()),
-                            |result: std::io::Result<()>, key, metadata, value| {
-                                result.and_then(|()| {
+                            EntryListOutputState {
+                                result: Ok(()),
+                                open: false,
+                                in_value: false,
+                                metadata: None,
+                            },
+                            |state, key, metadata| {
+                                let EntryListOutputState {
+                                    result,
+                                    open,
+                                    in_value,
+                                    metadata: previous_metadata,
+                                } = state;
+                                let result = result.and_then(|()| {
                                     let stdout = std::io::stdout();
                                     let mut out = stdout.lock();
-                                    serde_json::to_writer(
-                                        &mut out,
-                                        &BorrowedContextEntry {
-                                            key,
-                                            value,
-                                            author_worker: metadata.author_worker.as_ref(),
-                                            version: metadata.version,
-                                            updated_at: &metadata.updated_at,
-                                        },
-                                    )
-                                    .map_err(std::io::Error::other)?;
-                                    out.write_all(b"\n")?;
+                                    if open {
+                                        let previous_metadata =
+                                            previous_metadata.as_ref().ok_or_else(|| {
+                                                std::io::Error::other("missing entry metadata")
+                                            })?;
+                                        close_entry_json(&mut out, previous_metadata, in_value)?;
+                                        out.write_all(b"\n")?;
+                                    }
+                                    out.write_all(b"{\"key\":")?;
+                                    serde_json::to_writer(&mut out, key)
+                                        .map_err(std::io::Error::other)?;
+                                    out.write_all(b",\"value\":\"")?;
                                     out.flush()
-                                })
+                                });
+                                EntryListOutputState {
+                                    result,
+                                    open: true,
+                                    in_value: true,
+                                    metadata: Some(metadata.clone()),
+                                }
+                            },
+                            |mut state, chunk| {
+                                state.result = state.result.and_then(|()| {
+                                    let stdout = std::io::stdout();
+                                    let mut out = stdout.lock();
+                                    let encoded = serde_json::to_string(chunk)
+                                        .map_err(std::io::Error::other)?;
+                                    out.write_all(&encoded.as_bytes()[1..encoded.len() - 1])?;
+                                    out.flush()
+                                });
+                                state
                             },
                         )
-                        .map_err(|error| eyre!("{error}"))?
+                        .map_err(|error| eyre!("{error}"))?;
+                    if written.open {
+                        written.result.and_then(|()| {
+                            let stdout = std::io::stdout();
+                            let mut out = stdout.lock();
+                            let metadata = written
+                                .metadata
+                                .as_ref()
+                                .ok_or_else(|| std::io::Error::other("missing entry metadata"))?;
+                            close_entry_json(&mut out, metadata, written.in_value)?;
+                            out.write_all(b"\n")?;
+                            out.flush()
+                        })
+                    } else {
+                        written.result
+                    }
                 } else {
                     store
                         .fold_entry_previews(scope, Ok(()), |result: std::io::Result<()>, entry| {

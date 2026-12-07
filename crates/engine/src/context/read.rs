@@ -154,6 +154,85 @@ impl ContextStore {
     }
 
 
+    pub fn fold_entry_chunk_streams<T>(
+        &self,
+        scope: ContextScope,
+        init: T,
+        mut fold_entry: impl FnMut(T, &str, &ContextEntryMetadata) -> T,
+        mut fold_chunk: impl FnMut(T, &str) -> T,
+    ) -> Result<T> {
+        let scope_key = scope.storage_key();
+        let has_chunks: bool = self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM entry_value_chunks WHERE scope = ?1 LIMIT 1)",
+            params![scope_key],
+            |row| row.get(0),
+        )?;
+        if !has_chunks {
+            return self.fold_borrowed_entries(scope, init, |acc, key, metadata, value| {
+                let acc = fold_entry(acc, key, metadata);
+                if value.is_empty() {
+                    acc
+                } else {
+                    fold_chunk(acc, value)
+                }
+            });
+        }
+        let _read_snapshot = ReadSnapshot::begin(&self.connection)?;
+        let mut entries_statement = self.connection.prepare_cached(
+            "SELECT key, author_worker, version, updated_at
+             FROM entries INDEXED BY entries_scope_preview
+             WHERE scope = ?1 ORDER BY key",
+        )?;
+        let mut chunks_statement = self.connection.prepare_cached(
+            "SELECT value_chunk
+             FROM entry_value_chunks
+             WHERE scope = ?1 AND key = ?2 AND entry_version = ?3
+             ORDER BY chunk_index",
+        )?;
+        let mut value_statement = self
+            .connection
+            .prepare_cached("SELECT value FROM entries WHERE scope = ?1 AND key = ?2")?;
+        let mut entry_rows = entries_statement.query(params![scope_key])?;
+        let mut acc = init;
+        while let Some(row) = entry_rows.next()? {
+            let key = row.get_ref(0)?.as_str()?.to_owned();
+            let author_worker = row
+                .get::<_, Option<String>>(1)?
+                .map(|worker| {
+                    worker.parse().map_err(|error: uuid::Error| {
+                        rusqlite::types::FromSqlError::Other(error.into())
+                    })
+                })
+                .transpose()?;
+            let metadata = ContextEntryMetadata {
+                author_worker,
+                version: row.get::<_, i64>(2)? as u64,
+                updated_at: time(row.get::<_, i64>(3)?),
+            };
+            acc = fold_entry(acc, &key, &metadata);
+            let mut saw_chunk = false;
+            {
+                let mut chunk_rows =
+                    chunks_statement.query(params![scope_key, key, metadata.version as i64])?;
+                while let Some(row) = chunk_rows.next()? {
+                    saw_chunk = true;
+                    let chunk = row.get_ref(0)?.as_str()?;
+                    acc = fold_chunk(acc, chunk);
+                }
+            }
+            if !saw_chunk {
+                let value = value_statement
+                    .query_row(params![scope_key, key], |row| row.get::<_, String>(0))
+                    .optional()?;
+                if let Some(value) = value.filter(|value| !value.is_empty()) {
+                    acc = fold_chunk(acc, &value);
+                }
+            }
+        }
+        Ok(acc)
+    }
+
+
     pub fn entries(&self, scope: ContextScope) -> Result<Vec<ContextEntry>> {
         self.fold_entries(scope, Vec::new(), |mut entries, entry| {
             entries.push(entry);

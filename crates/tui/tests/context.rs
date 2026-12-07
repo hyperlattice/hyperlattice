@@ -482,6 +482,16 @@ fn entry_json_get_streams_large_escaped_values() {
     let rows = json_lines(&output);
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["value"], value);
+
+    let list = context(
+        dir.path(),
+        "reader",
+        &["list", "--run", RUN, "--json", "--full"],
+    );
+    assert_ok(&list);
+    let rows = json_lines(&list);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["value"], value);
 }
 
 #[test]

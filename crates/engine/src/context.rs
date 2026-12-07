@@ -2068,6 +2068,41 @@ mod tests {
     }
 
     #[test]
+    fn entry_chunk_streams_cover_mixed_small_and_large_values() {
+        let (_dir, mut store) = store();
+        store.set_entry(scope(), "a-small", "alpha", None).unwrap();
+        store
+            .set_entry(scope(), "b-large", &"x".repeat(70_000), None)
+            .unwrap();
+        let events = store
+            .fold_entry_chunk_streams(
+                scope(),
+                Vec::new(),
+                |mut events, key, _metadata| {
+                    events.push(format!("entry:{key}"));
+                    events
+                },
+                |mut events, chunk| {
+                    events.push(format!("chunk:{}", chunk.len()));
+                    events
+                },
+            )
+            .unwrap();
+        assert_eq!(events[0], "entry:a-small");
+        assert_eq!(events[1], "chunk:5");
+        assert!(events.iter().any(|event| event == "entry:b-large"));
+        let large_position = events
+            .iter()
+            .position(|event| event == "entry:b-large")
+            .unwrap();
+        assert!(
+            events[large_position + 1..]
+                .iter()
+                .any(|event| event == "chunk:65536")
+        );
+    }
+
+    #[test]
     fn entry_chunks_are_backfilled_when_migrating() {
         let dir = tempfile::tempdir().unwrap();
         let database = dir.path().join("context.sqlite3");
