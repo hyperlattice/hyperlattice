@@ -121,6 +121,7 @@ fn pure_ui_modules_do_not_perform_io() {
             "automation.rs",
             "clipboard.rs",
             "context_cli.rs",
+            "context_cli/commands.rs",
             "export.rs",
             "headless.rs",
             "keymap.rs",
