@@ -185,18 +185,35 @@ impl DevinCloudCli {
         if let Some(cwd) = &spec.cwd {
             command.current_dir(cwd);
         }
-        let output = command
-            .output()
-            .await
+        let mut child = command
+            .spawn()
             .map_err(|_| CloudError::Transport("could not start the Devin CLI"))?;
-        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-        if !output.status.success() {
+        let mut child_stdout = child
+            .stdout
+            .take()
+            .ok_or(CloudError::Transport("could not capture Devin CLI output"))?;
+        let mut child_stderr = child
+            .stderr
+            .take()
+            .ok_or(CloudError::Transport("could not capture Devin CLI output"))?;
+        let stdout_task = read_bounded_pipe(&mut child_stdout);
+        let stderr_task = read_bounded_pipe(&mut child_stderr);
+        let (stdout_result, stderr_result) = tokio::join!(stdout_task, stderr_task);
+        let stdout_pipe = stdout_result
+            .map_err(|_| CloudError::Transport("could not read the Devin CLI output"))?;
+        let stderr_pipe = stderr_result
+            .map_err(|_| CloudError::Transport("could not read the Devin CLI output"))?;
+        let status = child
+            .wait()
+            .await
+            .map_err(|_| CloudError::Transport("could not wait for the Devin CLI"))?;
+        let stdout = String::from_utf8_lossy(&stdout_pipe.bytes).into_owned();
+        let stderr = String::from_utf8_lossy(&stderr_pipe.bytes).into_owned();
+        if !status.success() {
             return Err(CloudError::Transport("Devin CLI cloud spawn failed"));
         }
-        let combined = format!("{stdout}\n{stderr}");
-        let session_id = extract_session_id(&combined);
-        let url = extract_session_url(&combined).or_else(|| {
+        let session_id = stdout_pipe.session_id.or(stderr_pipe.session_id);
+        let url = stdout_pipe.url.or(stderr_pipe.url).or_else(|| {
             session_id
                 .as_ref()
                 .map(|id| format!("https://app.devin.ai/sessions/{id}"))
@@ -238,6 +255,58 @@ impl DevinCloudCli {
             exit_code: status.code(),
         })
     }
+}
+
+const MAX_SPAWN_PIPE_BYTES: usize = 64 * 1024;
+const SESSION_SCAN_WINDOW_BYTES: usize = 8 * 1024;
+
+struct BoundedPipeOutput {
+    bytes: Vec<u8>,
+    session_id: Option<String>,
+    url: Option<String>,
+}
+
+/// Drains one child pipe without materializing unbounded output. A small
+/// rolling window is scanned incrementally so session metadata is still found
+/// even when verbose CLI output exceeds the retained diagnostic prefix.
+async fn read_bounded_pipe(
+    reader: &mut (impl tokio::io::AsyncRead + Unpin),
+) -> std::io::Result<BoundedPipeOutput> {
+    use tokio::io::AsyncReadExt as _;
+
+    let mut bytes = Vec::new();
+    let mut scan_window = Vec::new();
+    let mut session_id = None;
+    let mut url = None;
+    let mut chunk = [0u8; 8192];
+    loop {
+        let read = reader.read(&mut chunk).await?;
+        if read == 0 {
+            break;
+        }
+        let input = &chunk[..read];
+        let remaining = MAX_SPAWN_PIPE_BYTES.saturating_sub(bytes.len());
+        bytes.extend_from_slice(&input[..input.len().min(remaining)]);
+        if session_id.is_none() || url.is_none() {
+            scan_window.extend_from_slice(input);
+            if scan_window.len() > SESSION_SCAN_WINDOW_BYTES {
+                let excess = scan_window.len() - SESSION_SCAN_WINDOW_BYTES;
+                scan_window.drain(..excess);
+            }
+            let scan_text = String::from_utf8_lossy(&scan_window);
+            if session_id.is_none() {
+                session_id = extract_session_id(&scan_text);
+            }
+            if url.is_none() {
+                url = extract_session_url(&scan_text);
+            }
+        }
+    }
+    Ok(BoundedPipeOutput {
+        bytes,
+        session_id,
+        url,
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -339,6 +408,32 @@ mod tests {
             .unwrap();
         assert!(!outcome.success);
         assert_eq!(outcome.exit_code, Some(7));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn spawn_bounds_verbose_output_and_still_extracts_session_metadata() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let program = directory.path().join("mock-devin");
+        std::fs::write(
+            &program,
+            "#!/bin/sh
+python3 -c 'print(\"x\" * 200000); print(\"https://app.devin.ai/sessions/devin-late123456\")'
+",
+        )
+        .unwrap();
+        let mut permissions = std::fs::metadata(&program).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&program, permissions).unwrap();
+        let cli = DevinCloudCli::new(&program);
+        let result = cli.spawn(&CloudCliSpawnOptions::default()).await.unwrap();
+        assert!(result.stdout.len() <= MAX_SPAWN_PIPE_BYTES);
+        assert_eq!(result.session_id.as_deref(), Some("devin-late123456"));
+        assert_eq!(
+            result.url.as_deref(),
+            Some("https://app.devin.ai/sessions/devin-late123456")
+        );
     }
 
     #[test]
