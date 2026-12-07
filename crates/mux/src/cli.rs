@@ -321,6 +321,11 @@ pub struct SpawnArgs {
     pub pane_label: Option<String>,
     #[arg(long, help = "Override this pane's scrollback row limit")]
     pub scrollback: Option<usize>,
+    #[arg(
+        long,
+        help = "Mark the pane idle after this many milliseconds without input or output"
+    )]
+    pub idle_timeout_ms: Option<u64>,
     #[arg(long, help = "Start COMMAND directly instead of through a shell", num_args = 0..=1, require_equals = true, default_missing_value = "none")]
     pub shell_none: Option<String>,
 }
@@ -342,6 +347,7 @@ impl SpawnArgs {
             env: self.env.clone(),
             label: self.pane_label.clone(),
             scrollback: self.scrollback,
+            idle_timeout_ms: self.idle_timeout_ms,
         }
     }
 }
@@ -1614,7 +1620,7 @@ async fn pane_command(client: &Arc<MuxClient>, command: PaneCommand) -> Result<(
             if json {
                 println!("{}", serde_json::to_string_pretty(&panes)?);
             } else {
-                println!("ID\tLABEL\tSTATUS\tINPUT\tSIZE\tWINDOW");
+                println!("ID\tLABEL\tSTATUS\tINPUT\tIDLE\tSIZE\tWINDOW");
                 for pane in panes {
                     println!(
                         "{}\t{}\t{}\t{}x{}\t{}",
@@ -1657,6 +1663,28 @@ async fn pane_command(client: &Arc<MuxClient>, command: PaneCommand) -> Result<(
                 println!(
                     "input: {}",
                     if pane.input_locked { "locked" } else { "open" }
+                );
+                println!(
+                    "idle: {}",
+                    if pane.idle_timeout_ms.is_none() {
+                        "disabled".into()
+                    } else if pane.idle {
+                        format!(
+                            "yes ({} ms without activity)",
+                            pane.activity_age_ms.unwrap_or_default()
+                        )
+                    } else {
+                        format!(
+                            "no ({} ms since activity)",
+                            pane.activity_age_ms.unwrap_or_default()
+                        )
+                    }
+                );
+                println!(
+                    "idle-timeout-ms: {}",
+                    pane.idle_timeout_ms
+                        .map(|timeout| timeout.to_string())
+                        .unwrap_or_else(|| "-".into())
                 );
                 println!("size: {}x{}", pane.cols, pane.rows);
                 println!("output-bytes: {}", pane.output_bytes);
@@ -1850,6 +1878,7 @@ mod tests {
                     env: Vec::new(),
                     label: Some("shell".into()),
                     scrollback: None,
+                    idle_timeout_ms: None,
                 },
             })
             .await

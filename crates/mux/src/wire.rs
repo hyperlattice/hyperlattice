@@ -255,6 +255,8 @@ pub struct SpawnRequest {
     pub label: Option<String>,
     #[serde(default)]
     pub scrollback: Option<usize>,
+    #[serde(default)]
+    pub idle_timeout_ms: Option<u64>,
 }
 
 impl SpawnRequest {

@@ -97,6 +97,17 @@ pub async fn run_server_with_listen(
         let _ = std::fs::remove_file(server_file(&root));
         drop(accept_state);
     });
+    let idle_state = Arc::clone(&state);
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                () = tokio::time::sleep(std::time::Duration::from_millis(50)) => {
+                    scan_idle_panes(&idle_state);
+                }
+                () = idle_state.shutdown.notified() => break,
+            }
+        }
+    });
     loop {
         tokio::select! {
             accepted = listener.accept() => {
@@ -602,6 +613,7 @@ struct PaneCore {
     output_bytes: u64,
     title: Option<String>,
     formatted_rows: Option<(u64, u16, u16, Vec<bytes::Bytes>)>,
+    idle: bool,
 }
 
 struct PaneHandle {
@@ -616,6 +628,9 @@ struct PaneHandle {
     master: Mutex<Option<Box<dyn MasterPty + Send>>>,
     killer: Mutex<Option<Box<dyn ChildKiller + Send + Sync>>>,
     input_locked: AtomicBool,
+    activity_clock: std::time::Instant,
+    last_activity_ms: AtomicU64,
+    idle_timeout_ms: AtomicU64,
     dirty: Arc<AtomicU64>,
 }
 
@@ -624,8 +639,27 @@ impl PaneHandle {
         self.session.read().unwrap().clone()
     }
 
+    fn note_activity(&self) {
+        let millis = self
+            .activity_clock
+            .elapsed()
+            .as_millis()
+            .min(u128::from(u64::MAX)) as u64;
+        self.last_activity_ms.store(millis, Ordering::Relaxed);
+    }
+
+    fn activity_age_ms(&self) -> u64 {
+        let now = self
+            .activity_clock
+            .elapsed()
+            .as_millis()
+            .min(u128::from(u64::MAX)) as u64;
+        now.saturating_sub(self.last_activity_ms.load(Ordering::Relaxed))
+    }
+
     fn info(&self, window: Option<WindowId>) -> PaneInfo {
         let core = self.core.lock().unwrap();
+        let idle_timeout_ms = self.idle_timeout_ms.load(Ordering::Relaxed);
         PaneInfo {
             id: self.id.clone(),
             session: self.session_id(),
@@ -640,6 +674,9 @@ impl PaneHandle {
             command: self.argv.clone(),
             title: core.title.clone(),
             input_locked: self.input_locked.load(Ordering::Relaxed),
+            idle: core.idle,
+            idle_timeout_ms: (idle_timeout_ms != 0).then_some(idle_timeout_ms),
+            activity_age_ms: (idle_timeout_ms != 0).then(|| self.activity_age_ms()),
         }
     }
 
@@ -653,7 +690,9 @@ impl PaneHandle {
         };
         input
             .try_send(bytes.to_vec())
-            .map_err(|_| eyre!("pane {} input queue is full or closed", self.id))
+            .map_err(|_| eyre!("pane {} input queue is full or closed", self.id))?;
+        self.note_activity();
+        Ok(())
     }
 
     fn resize(&self, rows: u16, cols: u16) -> Result<()> {
@@ -694,6 +733,51 @@ impl PaneHandle {
             core.status = PaneStatus::Closed;
         }
         self.dirty.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn scan_idle_panes(state: &Arc<ServerState>) {
+    let panes: Vec<Arc<PaneHandle>> = {
+        let inner = state.inner.read().unwrap();
+        inner
+            .panes
+            .values()
+            .filter(|pane| pane.idle_timeout_ms.load(Ordering::Relaxed) != 0)
+            .cloned()
+            .collect()
+    };
+    let mut changes = Vec::new();
+    for pane in panes {
+        let timeout_ms = pane.idle_timeout_ms.load(Ordering::Relaxed);
+        let mut core = pane.core.lock().unwrap();
+        if !matches!(core.status, PaneStatus::Running) {
+            if core.idle {
+                core.idle = false;
+                changes.push((pane.clone(), false, 0_u64, timeout_ms));
+            }
+            continue;
+        }
+        let age = pane.activity_age_ms();
+        let idle = age >= timeout_ms;
+        if idle != core.idle {
+            core.idle = idle;
+            changes.push((pane.clone(), idle, age, timeout_ms));
+        }
+    }
+    for (pane, idle, age, timeout_ms) in changes {
+        let session_id = pane.session_id();
+        let window = window_for_pane(state, &session_id, &pane.id);
+        state.event_for(
+            "pane_idle_changed",
+            Some(&session_id),
+            window.as_ref(),
+            Some(&pane.id),
+            serde_json::json!({
+                "idle": idle,
+                "activity_age_ms": age,
+                "timeout_ms": timeout_ms,
+            }),
+        );
     }
 }
 
@@ -1505,11 +1589,15 @@ fn spawn_process(
             output_bytes: 0,
             title: None,
             formatted_rows: None,
+            idle: false,
         })),
         input: Mutex::new(Some(input.clone())),
         master: Mutex::new(Some(pty.master)),
         killer: Mutex::new(Some(killer)),
         input_locked: AtomicBool::new(false),
+        activity_clock: std::time::Instant::now(),
+        last_activity_ms: AtomicU64::new(0),
+        idle_timeout_ms: AtomicU64::new(spawn.idle_timeout_ms.unwrap_or(0)),
         dirty: Arc::new(AtomicU64::new(1)),
     });
     let read_core = Arc::clone(&handle.core);
@@ -1551,6 +1639,7 @@ fn spawn_process(
                 core.cols = cols;
                 core.parser.screen_mut().set_size(rows, cols);
             }
+            handle_for_read.note_activity();
             dirty.fetch_add(1, Ordering::Relaxed);
             if let Some(title) = title {
                 let session_id = handle_for_read.session_id();

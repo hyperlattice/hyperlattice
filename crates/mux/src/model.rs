@@ -518,6 +518,12 @@ pub struct PaneInfo {
     pub command: Vec<String>,
     pub title: Option<String>,
     pub input_locked: bool,
+    #[serde(default)]
+    pub idle: bool,
+    #[serde(default)]
+    pub idle_timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub activity_age_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

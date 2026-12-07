@@ -16,6 +16,7 @@ fn shell_spawn() -> SpawnRequest {
         env: Vec::new(),
         label: None,
         scrollback: None,
+        idle_timeout_ms: None,
     }
 }
 
@@ -80,6 +81,78 @@ async fn direct_input_frames_reach_panes() {
         assert!(Instant::now() < deadline, "capture missing output: {text}");
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
+}
+
+#[tokio::test]
+async fn idle_heuristic_tracks_activity_and_emits_events() {
+    let (_temp, client) = server_client().await;
+    client
+        .request(Request::SubscribeEvents {
+            session: None,
+            all: true,
+            kinds: vec!["pane_idle_changed".into()],
+        })
+        .await
+        .unwrap();
+    let mut events = client.events();
+    let mut spawn = shell_spawn();
+    spawn.idle_timeout_ms = Some(100);
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("idle".into()),
+            window_label: None,
+            spawn,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let pane = created.pane_ids[0].to_string();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut saw_idle = false;
+    while !saw_idle {
+        assert!(Instant::now() < deadline, "missing initial idle event");
+        if let Ok(Ok(event)) = tokio::time::timeout(Duration::from_millis(100), events.recv()).await
+            && event.kind == "pane_idle_changed"
+            && event.pane.as_ref().is_some_and(|id| id.as_str() == pane)
+            && event.data.get("idle").and_then(|value| value.as_bool()) == Some(true)
+        {
+            saw_idle = true;
+        }
+    }
+    client
+        .input(&created.pane_ids[0], b"echo idle-activity\n")
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut saw_active = false;
+    let mut saw_idle_again = false;
+    while !saw_idle_again {
+        assert!(Instant::now() < deadline, "missing idle lifecycle events");
+        if let Ok(Ok(event)) = tokio::time::timeout(Duration::from_millis(100), events.recv()).await
+            && event.kind == "pane_idle_changed"
+            && event.pane.as_ref().is_some_and(|id| id.as_str() == pane)
+        {
+            match event.data.get("idle").and_then(|value| value.as_bool()) {
+                Some(false) => saw_active = true,
+                Some(true) if saw_active => saw_idle_again = true,
+                _ => {}
+            }
+        }
+    }
+    let Response::Pane(info) = client
+        .request(Request::InspectPane {
+            target: pane,
+            session: Some(session),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert_eq!(info.idle_timeout_ms, Some(100));
 }
 
 #[tokio::test]
@@ -455,6 +528,7 @@ async fn wait_reports_command_exit_status() {
         env: Vec::new(),
         label: Some("waiter".into()),
         scrollback: None,
+        idle_timeout_ms: None,
     };
     let Response::CreatedSession(created) = client
         .request(Request::NewSession {
@@ -1977,6 +2051,7 @@ os.write(1, data.hex().encode())
                 env: Vec::new(),
                 label: None,
                 scrollback: None,
+                idle_timeout_ms: None,
             },
         })
         .await
