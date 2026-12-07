@@ -41,6 +41,9 @@ pub struct MessageTail {
     retired: Vec<TailMessage>,
     seen_hashes: HashSet<u64>,
     seen_order: VecDeque<u64>,
+    live_positions: HashMap<u64, usize>,
+    next_position: usize,
+    base_position: usize,
     bytes: usize,
     seen_messages: usize,
     duplicate_messages: usize,
@@ -75,6 +78,9 @@ impl MessageTail {
             retired: Vec::new(),
             seen_hashes: HashSet::new(),
             seen_order: VecDeque::new(),
+            live_positions: HashMap::new(),
+            next_position: 0,
+            base_position: 0,
             bytes: 0,
             seen_messages: 0,
             duplicate_messages: 0,
@@ -117,9 +123,144 @@ impl MessageTail {
         slot.text.clear();
         slot.text.push_str(text);
         slot.created_at = created_at;
+        self.live_positions.insert(hash, self.next_position);
+        self.next_position = self.next_position.saturating_add(1);
         self.messages.push_back(slot);
         self.evict();
         true
+    }
+
+    /// Appends a live-stream chunk to a mutable message keyed by `event_id`.
+    ///
+    /// Unlike `push`, this is not idempotent transcript insertion: streaming
+    /// chunks for one service-provided message id must extend the same retained
+    /// message. If the message has already been evicted, later chunks are
+    /// ignored rather than resurrecting a misleading suffix. A full snapshot can
+    /// still recreate it through `replace_live`.
+    pub fn append_live(
+        &mut self,
+        event_id: &str,
+        source: MessageSource,
+        text: &str,
+        created_at: i64,
+    ) -> bool {
+        if event_id.is_empty() {
+            return false;
+        }
+        let hash = event_hash(event_id);
+        if let Some(position) = self.live_position(event_id, hash) {
+            let mut changed = false;
+            if let Some(message) = self.messages.get_mut(position) {
+                let remaining = self.max_message_bytes.saturating_sub(message.text.len());
+                let addition = clip_text(text, remaining);
+                if !addition.is_empty() {
+                    self.bytes = self.bytes.saturating_add(addition.len());
+                    message.text.push_str(addition);
+                    changed = true;
+                }
+                message.source = source;
+                message.created_at = created_at;
+            }
+            if changed {
+                self.evict();
+            }
+            return changed;
+        }
+
+        if self.seen_hashes.contains(&hash) {
+            self.duplicate_messages = self.duplicate_messages.saturating_add(1);
+            return false;
+        }
+        self.seen_messages = self.seen_messages.saturating_add(1);
+        self.seen_hashes.insert(hash);
+        self.seen_order.push_back(hash);
+        while self.seen_order.len() > self.max_seen_ids {
+            if let Some(old) = self.seen_order.pop_front() {
+                self.seen_hashes.remove(&old);
+            }
+        }
+
+        let text = clip_text(text, self.max_message_bytes);
+        self.bytes = self
+            .bytes
+            .saturating_add(event_id.len())
+            .saturating_add(text.len());
+        let mut slot = self.retired.pop().unwrap_or_default();
+        slot.event_id.clear();
+        slot.event_id.push_str(event_id);
+        slot.source = source;
+        slot.text.clear();
+        slot.text.push_str(text);
+        slot.created_at = created_at;
+        self.live_positions.insert(hash, self.next_position);
+        self.next_position = self.next_position.saturating_add(1);
+        self.messages.push_back(slot);
+        self.evict();
+        true
+    }
+
+    /// Replaces a live-stream message with a complete protocol snapshot.
+    /// Snapshots are recovery points: they may recreate a message whose earlier
+    /// chunks were evicted, and they reuse the existing allocation in place when
+    /// the message is still retained.
+    pub fn replace_live(
+        &mut self,
+        event_id: &str,
+        source: MessageSource,
+        text: &str,
+        created_at: i64,
+    ) -> bool {
+        if event_id.is_empty() {
+            return false;
+        }
+        let hash = event_hash(event_id);
+        if !self.seen_hashes.contains(&hash) {
+            self.seen_messages = self.seen_messages.saturating_add(1);
+            self.seen_hashes.insert(hash);
+            self.seen_order.push_back(hash);
+            while self.seen_order.len() > self.max_seen_ids {
+                if let Some(old) = self.seen_order.pop_front() {
+                    self.seen_hashes.remove(&old);
+                }
+            }
+        }
+        let text = clip_text(text, self.max_message_bytes);
+        if let Some(position) = self.live_position(event_id, hash) {
+            if let Some(message) = self.messages.get_mut(position) {
+                self.bytes = self
+                    .bytes
+                    .saturating_sub(message.text.len())
+                    .saturating_add(text.len());
+                message.source = source;
+                message.text.clear();
+                message.text.push_str(text);
+                message.created_at = created_at;
+            }
+        } else {
+            self.bytes = self
+                .bytes
+                .saturating_add(event_id.len())
+                .saturating_add(text.len());
+            let mut slot = self.retired.pop().unwrap_or_default();
+            slot.event_id.clear();
+            slot.event_id.push_str(event_id);
+            slot.source = source;
+            slot.text.clear();
+            slot.text.push_str(text);
+            slot.created_at = created_at;
+            self.live_positions.insert(hash, self.next_position);
+            self.next_position = self.next_position.saturating_add(1);
+            self.messages.push_back(slot);
+        }
+        self.evict();
+        true
+    }
+
+    fn live_position(&self, event_id: &str, hash: u64) -> Option<usize> {
+        let absolute = self.live_positions.get(&hash).copied()?;
+        let position = absolute.checked_sub(self.base_position)?;
+        let message = self.messages.get(position)?;
+        (message.event_id == event_id).then_some(position)
     }
 
     fn evict(&mut self) {
@@ -130,6 +271,8 @@ impl MessageTail {
             self.bytes = self
                 .bytes
                 .saturating_sub(message.event_id.len() + message.text.len());
+            self.live_positions.remove(&event_hash(&message.event_id));
+            self.base_position = self.base_position.saturating_add(1);
             if self.retired.len() < self.max_messages {
                 self.retired.push(message);
             }
@@ -802,6 +945,28 @@ mod tests {
         let mut tail = MessageTail::with_message_limit(4, 1024, 5);
         assert!(tail.push("e1", MessageSource::Devin, "123456789", 1));
         assert_eq!(tail.latest().unwrap().text, "12345");
+    }
+
+    #[test]
+    fn live_messages_update_after_evictions_and_snapshots_recover() {
+        let mut tail = MessageTail::with_message_limit(2, 1024, 1024);
+        assert!(tail.append_live("e1", MessageSource::Devin, "one", 1));
+        assert!(tail.append_live("e2", MessageSource::Devin, "two", 2));
+        assert!(tail.append_live("e3", MessageSource::Devin, "three", 3));
+        assert!(tail.append_live("e2", MessageSource::Devin, "-more", 4));
+        assert_eq!(
+            tail.messages()
+                .find(|message| message.event_id == "e2")
+                .map(|message| message.text.as_str()),
+            Some("two-more")
+        );
+        assert!(!tail.append_live("e1", MessageSource::Devin, "-suffix", 5));
+        assert!(tail.replace_live("e1", MessageSource::Devin, "complete", 6));
+        let messages: Vec<_> = tail
+            .messages()
+            .map(|message| (message.event_id.as_str(), message.text.as_str()))
+            .collect();
+        assert_eq!(messages, [("e3", "three"), ("e1", "complete")]);
     }
 
     #[test]
