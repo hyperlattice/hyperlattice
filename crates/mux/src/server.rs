@@ -713,14 +713,81 @@ struct Tombstone {
     sequence: u64,
 }
 
+type PaneTargetIndex = hashbrown::HashMap<String, Vec<PaneId>>;
+
 struct Inner {
     sessions: HashMap<SessionId, Session>,
     panes: HashMap<PaneId, Arc<PaneHandle>>,
+    pane_target_index: PaneTargetIndex,
     tombstones: HashMap<String, Tombstone>,
     next_tombstone: u64,
 }
 
 impl Inner {
+    fn insert_indexed(index: &mut PaneTargetIndex, key: String, pane: &PaneId) {
+        index.entry(key).or_default().push(pane.clone());
+    }
+
+    fn remove_indexed(index: &mut PaneTargetIndex, key: &str, pane: &PaneId) {
+        if let Some(entries) = index.get_mut(key) {
+            if let Some(position) = entries.iter().position(|entry| entry == pane) {
+                entries.remove(position);
+            }
+            if entries.is_empty() {
+                index.remove(key);
+            }
+        }
+    }
+
+    fn pane_prefix_key(pane: &PaneId) -> String {
+        pane.suffix()
+            .chars()
+            .filter(|ch| *ch != '-')
+            .take(6)
+            .collect()
+    }
+
+    fn index_pane(&mut self, pane: &PaneHandle) {
+        Self::insert_indexed(
+            &mut self.pane_target_index,
+            pane.id.short().to_owned(),
+            &pane.id,
+        );
+        Self::insert_indexed(
+            &mut self.pane_target_index,
+            Self::pane_prefix_key(&pane.id),
+            &pane.id,
+        );
+        if let Some(label) = pane.label.read().unwrap().clone()
+            && label.len() == 6
+        {
+            Self::insert_indexed(&mut self.pane_target_index, label, &pane.id);
+        }
+    }
+
+    fn unindex_pane(&mut self, pane: &PaneHandle) {
+        Self::remove_indexed(&mut self.pane_target_index, pane.id.short(), &pane.id);
+        let prefix = Self::pane_prefix_key(&pane.id);
+        Self::remove_indexed(&mut self.pane_target_index, &prefix, &pane.id);
+        if let Some(label) = pane.label.read().unwrap().clone() {
+            Self::remove_indexed(&mut self.pane_target_index, &label, &pane.id);
+        }
+    }
+
+    fn reindex_pane_label(&mut self, pane: &PaneHandle, old: Option<String>, new: Option<String>) {
+        if old == new {
+            return;
+        }
+        if let Some(old) = old {
+            Self::remove_indexed(&mut self.pane_target_index, &old, &pane.id);
+        }
+        if let Some(new) = new
+            && new.len() == 6
+        {
+            Self::insert_indexed(&mut self.pane_target_index, new, &pane.id);
+        }
+    }
+
     fn insert_tombstone(&mut self, id: String, kind: String, status: Option<i32>) {
         let sequence = self.next_tombstone;
         self.next_tombstone = self.next_tombstone.wrapping_add(1);
@@ -805,6 +872,7 @@ impl ServerState {
             inner: RwLock::new(Inner {
                 sessions: HashMap::new(),
                 panes: HashMap::new(),
+                pane_target_index: PaneTargetIndex::default(),
                 tombstones: HashMap::new(),
                 next_tombstone: 0,
             }),
@@ -1729,6 +1797,7 @@ fn new_session(
     };
     {
         let mut inner = state.inner.write().unwrap();
+        inner.index_pane(&pane);
         inner.panes.insert(pane_id.clone(), pane);
         inner.sessions.insert(session_id.clone(), session);
     }
@@ -1847,6 +1916,25 @@ fn resolve_window_in(session: &Session, target: Option<&str>) -> Result<usize> {
     }
 }
 
+fn indexed_pane_matches(inner: &Inner, target: &str) -> Option<Vec<Arc<PaneHandle>>> {
+    if target.len() != 6 {
+        return None;
+    }
+    let mut ids = Vec::new();
+    if let Some(matches) = inner.pane_target_index.get(target) {
+        for id in matches {
+            if !ids.contains(id) {
+                ids.push(id.clone());
+            }
+        }
+    }
+    Some(
+        ids.into_iter()
+            .filter_map(|id| inner.panes.get(&id).cloned())
+            .collect(),
+    )
+}
+
 fn resolve_pane(
     state: &Arc<ServerState>,
     target: Option<&str>,
@@ -1884,21 +1972,32 @@ fn resolve_pane(
     {
         return Ok(pane.clone());
     }
-    let matches: Vec<_> = inner
-        .panes
-        .values()
-        .filter(|pane| {
-            if let Some(session) = session_filter.as_ref()
-                && pane.session_id() != *session
-            {
-                return false;
-            }
-            pane.id.as_str() == target
-                || pane.label.read().unwrap().as_deref() == Some(target)
-                || matches_id(pane.id.as_str(), target)
-        })
-        .cloned()
-        .collect();
+    let matches: Vec<_> = if let Some(indexed) = indexed_pane_matches(&inner, target) {
+        indexed
+            .into_iter()
+            .filter(|pane| {
+                session_filter
+                    .as_ref()
+                    .is_none_or(|session| pane.session_id() == *session)
+            })
+            .collect()
+    } else {
+        inner
+            .panes
+            .values()
+            .filter(|pane| {
+                if let Some(session) = session_filter.as_ref()
+                    && pane.session_id() != *session
+                {
+                    return false;
+                }
+                pane.id.as_str() == target
+                    || pane.label.read().unwrap().as_deref() == Some(target)
+                    || matches_id(pane.id.as_str(), target)
+            })
+            .cloned()
+            .collect()
+    };
     match matches.len() {
         0 => Err(eyre!("pane not found: {target}")),
         1 => Ok(matches[0].clone()),
@@ -2130,6 +2229,7 @@ fn create_pane(
         };
         session.revision += 1;
         let revision = session.revision;
+        inner.index_pane(&pane);
         inner.panes.insert(pane_id.clone(), pane);
         (window_id, revision)
     };
@@ -2731,6 +2831,7 @@ fn close_pane_by_id(state: &Arc<ServerState>, pane_id: &PaneId, explicit: bool) 
         }
         let removed = inner.panes.remove(pane_id);
         if let Some(removed) = removed {
+            inner.unindex_pane(&removed);
             let status = removed.core.lock().unwrap().status.clone();
             let code = match status {
                 PaneStatus::Exited(code) => Some(code),
@@ -3328,9 +3429,11 @@ fn rename_target(
                 let pane = selected
                     .pane
                     .as_ref()
-                    .and_then(|pane| inner.panes.get(pane))
+                    .and_then(|pane| inner.panes.get(pane).cloned())
                     .ok_or_else(|| eyre!("pane closed before it could be renamed"))?;
+                let old_label = pane.label.read().unwrap().clone();
                 *pane.label.write().unwrap() = label.clone();
+                inner.reindex_pane_label(&pane, old_label, label.clone());
             }
             "window" => {
                 let session = inner
@@ -4022,6 +4125,7 @@ mod tests {
         let mut inner = Inner {
             sessions: HashMap::new(),
             panes: HashMap::new(),
+            pane_target_index: PaneTargetIndex::default(),
             tombstones: HashMap::new(),
             next_tombstone: 0,
         };
