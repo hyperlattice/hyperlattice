@@ -134,8 +134,6 @@ mod write;
 #[allow(unused_imports)]
 use migrate::{table_exists, table_has_column};
 
-
-
 pub(super) fn brief_item_preview(value: &str) -> String {
     cap_utf8(value, BRIEF_PREAMBLE_PREVIEW_BYTES + 1).to_owned()
 }
@@ -170,7 +168,11 @@ pub(super) fn replace_brief_items(
     Ok(())
 }
 
-pub(super) fn brief_item_values(connection: &Connection, scope_key: &str, kind: &str) -> Result<Vec<String>> {
+pub(super) fn brief_item_values(
+    connection: &Connection,
+    scope_key: &str,
+    kind: &str,
+) -> Result<Vec<String>> {
     let mut statement = connection.prepare_cached(
         "SELECT value FROM brief_items
          WHERE scope = ?1 AND kind = ?2 ORDER BY item_index",
@@ -179,7 +181,12 @@ pub(super) fn brief_item_values(connection: &Connection, scope_key: &str, kind: 
     Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
 }
 
-pub(super) fn merge_brief_row(connection: &Connection, scope_key: &str, goal: &str, now: i64) -> Result<()> {
+pub(super) fn merge_brief_row(
+    connection: &Connection,
+    scope_key: &str,
+    goal: &str,
+    now: i64,
+) -> Result<()> {
     connection.execute(
         "INSERT INTO briefs(scope, goal, updated_at)
          VALUES (?1, ?2, ?3)
@@ -223,7 +230,12 @@ pub(super) fn utf8_prefix(bytes: &[u8]) -> Result<&str> {
     }
 }
 
-pub(super) fn push_bounded_prefix(output: &mut String, text: &str, max_bytes: usize, truncated: bool) {
+pub(super) fn push_bounded_prefix(
+    output: &mut String,
+    text: &str,
+    max_bytes: usize,
+    truncated: bool,
+) {
     let remaining = max_bytes.saturating_sub(output.len());
     if text.len() <= remaining {
         output.push_str(text);
@@ -395,8 +407,6 @@ pub(super) fn push_brief_preamble<S: AsRef<str>>(
         }
     }
 }
-
-
 
 pub(super) fn collect_ownership_overlaps_in(
     connection: &Connection,
@@ -997,7 +1007,6 @@ pub(super) fn insert_ownership_index_rows(
     }
     Ok(())
 }
-
 
 pub(super) fn ensure_private_file(path: &Path) -> Result<()> {
     let mut options = std::fs::OpenOptions::new();
