@@ -310,12 +310,8 @@ fn resolve_overlap_exclusion(
     }
     if let Some(label) = worker {
         let matches = store
-            .ownership(scope)
-            .map_err(|error| eyre!("{error}"))?
-            .into_iter()
-            .filter(|ownership| ownership.label.0.as_ref() == label)
-            .map(|ownership| ownership.worker)
-            .collect::<Vec<_>>();
+            .ownership_workers_for_label(scope, &WorkerLabel::new(label))
+            .map_err(|error| eyre!("{error}"))?;
         if matches.len() > 1 {
             bail!("worker label is ambiguous; pass --worker-id");
         }

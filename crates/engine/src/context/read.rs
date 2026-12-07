@@ -209,6 +209,22 @@ impl ContextStore {
     }
 
 
+    pub fn ownership_workers_for_label(
+        &self,
+        scope: ContextScope,
+        label: &WorkerLabel,
+    ) -> Result<Vec<WorkerId>> {
+        let mut statement = self.connection.prepare_cached(
+            "SELECT worker FROM ownership INDEXED BY ownership_scope_preamble
+             WHERE scope = ?1 AND worker_label = ?2 ORDER BY worker",
+        )?;
+        let rows = statement.query_map(params![scope.storage_key(), label.to_string()], |row| {
+            row.get::<_, String>(0)
+        })?;
+        rows.map(|row| parse_worker_id(row?)).collect()
+    }
+
+
     pub fn fold_ownership<T>(
         &self,
         scope: ContextScope,
