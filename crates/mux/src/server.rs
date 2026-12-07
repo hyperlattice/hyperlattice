@@ -3633,18 +3633,15 @@ fn rename_target(
     let selected = {
         let inner = state.inner.read().unwrap();
         let mut matches = Vec::new();
-        if kind_filter.is_none_or(|kind| kind == "pane") {
-            for pane in inner.panes.values() {
-                if session_filter
-                    .as_ref()
-                    .is_some_and(|session| pane.session_id() != *session)
-                {
-                    continue;
-                }
-                if pane.id.as_str() == target
-                    || pane.label.read().unwrap().as_deref() == Some(target)
-                    || matches_id(pane.id.as_str(), target)
-                {
+        if target.len() == 6 {
+            if kind_filter.is_none_or(|kind| kind == "pane") {
+                for pane in indexed_pane_matches(&inner, target).unwrap_or_default() {
+                    if session_filter
+                        .as_ref()
+                        .is_some_and(|session| pane.session_id() != *session)
+                    {
+                        continue;
+                    }
                     let window = inner
                         .sessions
                         .get(&pane.session_id())
@@ -3664,20 +3661,16 @@ fn rename_target(
                     });
                 }
             }
-        }
-        if kind_filter.is_none_or(|kind| kind == "window") {
-            for session in inner.sessions.values() {
-                if session_filter
-                    .as_ref()
-                    .is_some_and(|selected| session.id != *selected)
-                {
-                    continue;
-                }
-                for window in &session.windows {
-                    if window.id.as_str() == target
-                        || window.label.as_deref() == Some(target)
-                        || matches_id(window.id.as_str(), target)
+            if kind_filter.is_none_or(|kind| kind == "window") {
+                for session in inner.sessions.values() {
+                    if session_filter
+                        .as_ref()
+                        .is_some_and(|selected| session.id != *selected)
                     {
+                        continue;
+                    }
+                    for index in indexed_window_matches(session, target).unwrap_or_default() {
+                        let window = &session.windows[index];
                         matches.push(RenameMatch {
                             kind: "window",
                             session: session.id.clone(),
@@ -3688,26 +3681,100 @@ fn rename_target(
                     }
                 }
             }
-        }
-        if kind_filter.is_none_or(|kind| kind == "session") {
-            for session in inner.sessions.values() {
-                if session_filter
-                    .as_ref()
-                    .is_some_and(|selected| session.id != *selected)
-                {
-                    continue;
-                }
-                if session.id.as_str() == target
-                    || session.label.as_deref() == Some(target)
-                    || matches_id(session.id.as_str(), target)
-                {
+            if kind_filter.is_none_or(|kind| kind == "session") {
+                for id in indexed_session_matches(&inner, target).unwrap_or_default() {
+                    if session_filter
+                        .as_ref()
+                        .is_some_and(|selected| id != *selected)
+                    {
+                        continue;
+                    }
                     matches.push(RenameMatch {
                         kind: "session",
-                        session: session.id.clone(),
+                        session: id.clone(),
                         window: None,
                         pane: None,
-                        target: session.id.as_str().to_owned(),
+                        target: id.as_str().to_owned(),
                     });
+                }
+            }
+        } else {
+            if kind_filter.is_none_or(|kind| kind == "pane") {
+                for pane in inner.panes.values() {
+                    if session_filter
+                        .as_ref()
+                        .is_some_and(|session| pane.session_id() != *session)
+                    {
+                        continue;
+                    }
+                    if pane.id.as_str() == target
+                        || pane.label.read().unwrap().as_deref() == Some(target)
+                        || matches_id(pane.id.as_str(), target)
+                    {
+                        let window = inner
+                            .sessions
+                            .get(&pane.session_id())
+                            .and_then(|session| {
+                                session
+                                    .windows
+                                    .iter()
+                                    .find(|window| window.layout.contains(&pane.id))
+                            })
+                            .map(|window| window.id.clone());
+                        matches.push(RenameMatch {
+                            kind: "pane",
+                            session: pane.session_id(),
+                            window,
+                            pane: Some(pane.id.clone()),
+                            target: pane.id.as_str().to_owned(),
+                        });
+                    }
+                }
+            }
+            if kind_filter.is_none_or(|kind| kind == "window") {
+                for session in inner.sessions.values() {
+                    if session_filter
+                        .as_ref()
+                        .is_some_and(|selected| session.id != *selected)
+                    {
+                        continue;
+                    }
+                    for window in &session.windows {
+                        if window.id.as_str() == target
+                            || window.label.as_deref() == Some(target)
+                            || matches_id(window.id.as_str(), target)
+                        {
+                            matches.push(RenameMatch {
+                                kind: "window",
+                                session: session.id.clone(),
+                                window: Some(window.id.clone()),
+                                pane: None,
+                                target: window.id.as_str().to_owned(),
+                            });
+                        }
+                    }
+                }
+            }
+            if kind_filter.is_none_or(|kind| kind == "session") {
+                for session in inner.sessions.values() {
+                    if session_filter
+                        .as_ref()
+                        .is_some_and(|selected| session.id != *selected)
+                    {
+                        continue;
+                    }
+                    if session.id.as_str() == target
+                        || session.label.as_deref() == Some(target)
+                        || matches_id(session.id.as_str(), target)
+                    {
+                        matches.push(RenameMatch {
+                            kind: "session",
+                            session: session.id.clone(),
+                            window: None,
+                            pane: None,
+                            target: session.id.as_str().to_owned(),
+                        });
+                    }
                 }
             }
         }
