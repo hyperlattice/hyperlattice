@@ -871,7 +871,13 @@ impl ServerState {
     }
 
     fn run_automations(&self, event: &Event) {
-        let matches: Vec<crate::wire::AutomationInfo> = self
+        struct AutomationMatch {
+            id: String,
+            once: bool,
+            command: Vec<String>,
+        }
+
+        let matches: Vec<AutomationMatch> = self
             .automations
             .read()
             .unwrap()
@@ -882,9 +888,25 @@ impl ServerState {
                         self.automation_session_matches(filter, event.session.as_ref())
                     })
             })
-            .cloned()
+            .map(|automation| AutomationMatch {
+                id: automation.id.clone(),
+                once: automation.once,
+                command: automation.command.clone(),
+            })
             .collect();
-        for mut automation in matches {
+        if matches.is_empty() {
+            return;
+        }
+        let event_json: Arc<str> = serde_json::to_string(event).unwrap_or_default().into();
+        let event_kind: Arc<str> = event.kind.as_str().into();
+        let event_session: Option<Arc<str>> = event
+            .session
+            .as_ref()
+            .map(|session| session.as_str().into());
+        let event_window: Option<Arc<str>> =
+            event.window.as_ref().map(|window| window.as_str().into());
+        let event_pane: Option<Arc<str>> = event.pane.as_ref().map(|pane| pane.as_str().into());
+        for automation in matches {
             let inflight = Arc::clone(&self.automation_inflight);
             if inflight.fetch_add(1, Ordering::Relaxed) >= MAX_AUTOMATION_PROCESSES {
                 inflight.fetch_sub(1, Ordering::Relaxed);
@@ -898,7 +920,6 @@ impl ServerState {
                     removed_once = true;
                 } else if let Some(stored) = stored_automations.get_mut(&automation.id) {
                     stored.runs += 1;
-                    automation.runs = stored.runs;
                 }
             }
             if removed_once {
@@ -907,11 +928,11 @@ impl ServerState {
             let guard = AutomationInflightGuard(inflight);
             let automation_id = automation.id.clone();
             let automations = Arc::clone(&self.automations);
-            let event_json = serde_json::to_string(event).unwrap_or_default();
-            let event_kind = event.kind.clone();
-            let event_session = event.session.as_ref().map(ToString::to_string);
-            let event_window = event.window.as_ref().map(ToString::to_string);
-            let event_pane = event.pane.as_ref().map(ToString::to_string);
+            let event_json = Arc::clone(&event_json);
+            let event_kind = Arc::clone(&event_kind);
+            let event_session = event_session.clone();
+            let event_window = event_window.clone();
+            let event_pane = event_pane.clone();
             std::thread::spawn(move || {
                 let _guard = guard;
                 let Some((program, args)) = automation.command.split_first() else {
@@ -919,17 +940,17 @@ impl ServerState {
                 };
                 let mut command = std::process::Command::new(program);
                 command.args(args);
-                command.env("HL_MUX_EVENT_JSON", event_json);
-                command.env("HL_MUX_EVENT_KIND", event_kind);
+                command.env("HL_MUX_EVENT_JSON", event_json.as_ref());
+                command.env("HL_MUX_EVENT_KIND", event_kind.as_ref());
                 command.env("HL_MUX_AUTOMATION_ID", &automation_id);
                 if let Some(session) = event_session {
-                    command.env("HL_MUX_SESSION", session);
+                    command.env("HL_MUX_SESSION", session.as_ref());
                 }
                 if let Some(window) = event_window {
-                    command.env("HL_MUX_WINDOW", window);
+                    command.env("HL_MUX_WINDOW", window.as_ref());
                 }
                 if let Some(pane) = event_pane {
-                    command.env("HL_MUX_PANE", pane);
+                    command.env("HL_MUX_PANE", pane.as_ref());
                 }
                 let result = command.spawn().and_then(|mut child| child.wait());
                 if let Some(stored) = automations.write().unwrap().get_mut(&automation_id) {
