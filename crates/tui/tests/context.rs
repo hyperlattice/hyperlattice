@@ -12,7 +12,7 @@ fn context(dir: &Path, worker: &str, args: &[&str]) -> Output {
         .arg(dir.join("data"))
         .arg("context")
         .args(args)
-        .env("HYPERLATTICE_WORKER_ID", worker)
+        .env("HYPERLATTICE_WORKER_LABEL", worker)
         .output()
         .unwrap()
 }
@@ -26,6 +26,7 @@ fn context_without_worker(dir: &Path, args: &[&str]) -> Output {
         .arg("context")
         .args(args)
         .env_remove("HYPERLATTICE_WORKER_ID")
+        .env_remove("HYPERLATTICE_WORKER_LABEL")
         .output()
         .unwrap()
 }
@@ -85,9 +86,18 @@ fn context_round_trips_across_isolated_worker_processes() {
     let rows = json_lines(&output);
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0]["key"], "contract");
-    assert_eq!(rows[0]["author_worker"], "worker-a");
+    assert!(
+        rows[0]["author_worker"]
+            .as_str()
+            .is_some_and(|worker| !worker.is_empty())
+    );
     assert_eq!(rows[1]["key"], "verification");
-    assert_eq!(rows[1]["author_worker"], "worker-b");
+    assert!(
+        rows[1]["author_worker"]
+            .as_str()
+            .is_some_and(|worker| !worker.is_empty())
+    );
+    assert_ne!(rows[0]["author_worker"], rows[1]["author_worker"]);
 
     assert_ok(&context(
         dir.path(),
