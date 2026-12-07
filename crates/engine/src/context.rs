@@ -726,6 +726,32 @@ impl ContextStore {
         scope: ContextScope,
         ownership: &OwnershipRecord,
     ) -> Result<Vec<OwnershipOverlap>> {
+        let mut overlaps = self.claim_ownership_with_overlap_fold(
+            scope,
+            ownership,
+            Vec::new(),
+            |mut overlaps, overlap| {
+                overlaps.push(overlap);
+                overlaps
+            },
+        )?;
+        overlaps.sort_by(|first, second| {
+            (&first.worker.0, &first.owned_glob, &first.requested_glob).cmp(&(
+                &second.worker.0,
+                &second.owned_glob,
+                &second.requested_glob,
+            ))
+        });
+        Ok(overlaps)
+    }
+
+    pub fn claim_ownership_with_overlap_fold<T>(
+        &mut self,
+        scope: ContextScope,
+        ownership: &OwnershipRecord,
+        init: T,
+        fold: impl FnMut(T, OwnershipOverlap) -> T,
+    ) -> Result<T> {
         if ownership.worker.0.is_nil() {
             return Err(invalid("ownership worker cannot be the nil UUID"));
         }
@@ -775,11 +801,13 @@ impl ContextStore {
             .iter()
             .map(|glob| glob.to_string())
             .collect::<Vec<_>>();
-        let overlaps = collect_ownership_overlaps_in(
+        let overlaps = fold_ownership_overlaps_in(
             &transaction,
             scope,
             &requested_globs,
             Some(&ownership.worker),
+            init,
+            fold,
         )?;
         transaction.execute(
             "INSERT INTO ownership(
@@ -2845,6 +2873,27 @@ mod tests {
             .fold_ownership_overlaps(scope(), &requested, None, 0usize, |rows, _| rows + 1)
             .unwrap();
         assert_eq!(rows, 1);
+    }
+
+    #[test]
+    fn claim_ownership_streams_atomic_overlap_results() {
+        let (_dir, mut store) = store();
+        store
+            .set_ownership(scope(), &ownership_record("worker-a", &["src/**"]))
+            .unwrap();
+        let rows = store
+            .claim_ownership_with_overlap_fold(
+                scope(),
+                &ownership_record("worker-b", &["src/lib.rs"]),
+                0usize,
+                |rows, overlap| {
+                    assert_eq!(overlap.owned_glob, "src/**");
+                    rows + 1
+                },
+            )
+            .unwrap();
+        assert_eq!(rows, 1);
+        assert_eq!(store.ownership(scope()).unwrap().len(), 2);
     }
 
     #[test]
