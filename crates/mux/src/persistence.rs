@@ -44,6 +44,7 @@ pub struct StoredSession {
 const OP_SNAPSHOT: u8 = 1;
 const OP_UPSERT_SESSION: u8 = 2;
 const OP_REMOVE_SESSION: u8 = 3;
+const OP_BATCH: u8 = 4;
 
 fn state_file(root: &Path) -> PathBuf {
     root.join("sessions.bin")
@@ -124,6 +125,19 @@ fn scan_reader(file: File) -> (Vec<StoredSession>, u64) {
                     break;
                 };
                 sessions.remove(&id);
+            }
+            OP_BATCH => {
+                let Ok((upserts, removes)) =
+                    bincode::deserialize::<(Vec<StoredSession>, Vec<SessionId>)>(&payload)
+                else {
+                    break;
+                };
+                for id in removes {
+                    sessions.remove(&id);
+                }
+                for session in upserts {
+                    sessions.insert(session.id.clone(), session);
+                }
             }
             _ => break,
         }
@@ -238,6 +252,14 @@ impl MetadataPersistence {
 
     pub fn remove_session(&self, session: &SessionId) -> io::Result<()> {
         self.append(OP_REMOVE_SESSION, session)
+    }
+
+    pub fn write_session_batch(
+        &self,
+        upserts: &[StoredSession],
+        removes: &[SessionId],
+    ) -> io::Result<()> {
+        self.append(OP_BATCH, &(upserts, removes))
     }
 
     pub fn write_snapshot(&self, sessions: &[StoredSession]) -> io::Result<()> {
@@ -360,6 +382,21 @@ mod tests {
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].panes[0].spawn.argv, session.panes[0].spawn.argv);
         assert_eq!(sessions[0].windows[0].layout, session.windows[0].layout);
+    }
+
+    #[test]
+    fn batch_replays_removes_and_upserts_together() {
+        let temp = tempfile::tempdir().unwrap();
+        let persistence = MetadataPersistence::open(temp.path()).unwrap();
+        let moved = stored_session("session:target");
+        let removed = stored_session("session:source");
+        persistence.upsert_session(&removed).unwrap();
+        persistence
+            .write_session_batch(std::slice::from_ref(&moved), &[removed.id.clone()])
+            .unwrap();
+        let sessions = load_persisted_sessions(temp.path());
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].id, moved.id);
     }
 
     #[test]

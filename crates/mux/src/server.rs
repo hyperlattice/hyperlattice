@@ -1910,6 +1910,25 @@ fn persist_session_metadata(state: &ServerState, session_id: &SessionId) {
     }
 }
 
+fn persist_session_batch_metadata(
+    state: &ServerState,
+    upsert_ids: &[SessionId],
+    remove_ids: &[SessionId],
+) {
+    let Some(persistence) = state.persistence.as_ref() else {
+        return;
+    };
+    let upserts: Vec<_> = upsert_ids
+        .iter()
+        .filter_map(|id| stored_session(state, id, false))
+        .collect();
+    if let Err(error) = persistence.write_session_batch(&upserts, remove_ids) {
+        tracingless_eprintln(format_args!(
+            "could not persist mux session metadata: {error}\n"
+        ));
+    }
+}
+
 fn restore_sessions(state: &Arc<ServerState>, stored_sessions: Vec<StoredSession>) {
     for stored in stored_sessions {
         let StoredSession {
@@ -2824,6 +2843,19 @@ fn move_pane(
         .map(|window| window.id.clone())
         .ok_or_else(|| eyre!("moved pane is not placed in a window"))?;
     resize_window_panes(state, &target_session_id, &target_window_id);
+    if target_session_id != source_session_id {
+        let upserts = if source_empty {
+            vec![target_session_id.clone()]
+        } else {
+            vec![target_session_id.clone(), source_session_id.clone()]
+        };
+        let removes = if source_empty {
+            vec![source_session_id.clone()]
+        } else {
+            Vec::new()
+        };
+        persist_session_batch_metadata(state, &upserts, &removes);
+    }
     if source_empty && target_session_id != source_session_id {
         state.event_for(
             "session_destroyed",
