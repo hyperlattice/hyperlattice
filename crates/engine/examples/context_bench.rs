@@ -64,6 +64,7 @@ fn main() {
         "collect-ownership-preamble" => collect_ownership_preamble(&root),
         "indexed-edit-overlaps" => indexed_edit_overlaps(&root),
         "indexed-selective-edit-overlaps" => indexed_selective_edit_overlaps(&root),
+        "batch-edit-overlaps" => batch_edit_overlaps(&root, lookups, ownership_len),
         "json-selective-edit-overlaps" => json_selective_edit_overlaps(&root),
         "legacy-selective-edit-overlaps" => legacy_selective_edit_overlaps(&root),
         "collect-edit-overlaps" => collect_edit_overlaps(&root),
@@ -93,7 +94,7 @@ fn main() {
         "naive-list" => naive_list(&root),
         _ => {
             eprintln!(
-                "usage: context_bench seed|seed-handoffs|seed-ownership|seed-brief|seed-edit-overlaps|seed-selective-overlaps|sqlite-write|sqlite-write-batch|sqlite-lookup|naive-lookup|sqlite-preamble|naive-preamble|sqlite-handoff-preamble|full-handoff-preamble|preview-handoff-list|sqlite-brief-preamble|full-brief-preamble|merge-brief-full|merge-brief-compact|sqlite-ownership-preamble|collect-ownership-preamble|indexed-edit-overlaps|indexed-selective-edit-overlaps|json-selective-edit-overlaps|collect-edit-overlaps|collect-large-edit-overlaps|stream-large-edit-overlaps|unrooted-absolute-edit-overlaps|rooted-absolute-edit-overlaps|indexed-ownership-overlaps|collect-ownership-overlaps|collect-large-ownership-overlaps|stream-large-ownership-overlaps|collect-claim-overlaps|stream-claim-overlaps|collect-handoff-overlaps|stream-handoff-overlaps|stream-ownership-scan|collect-ownership-scan|stream-handoff-scan|collect-handoff-scan|preview-entry-list|collect-entry-list|sqlite-scan|naive-scan|sqlite-list|naive-list [dir]"
+                "usage: context_bench seed|seed-handoffs|seed-ownership|seed-brief|seed-edit-overlaps|seed-selective-overlaps|sqlite-write|sqlite-write-batch|sqlite-lookup|naive-lookup|sqlite-preamble|naive-preamble|sqlite-handoff-preamble|full-handoff-preamble|preview-handoff-list|sqlite-brief-preamble|full-brief-preamble|merge-brief-full|merge-brief-compact|sqlite-ownership-preamble|collect-ownership-preamble|indexed-edit-overlaps|indexed-selective-edit-overlaps|batch-edit-overlaps|json-selective-edit-overlaps|collect-edit-overlaps|collect-large-edit-overlaps|stream-large-edit-overlaps|unrooted-absolute-edit-overlaps|rooted-absolute-edit-overlaps|indexed-ownership-overlaps|collect-ownership-overlaps|collect-large-ownership-overlaps|stream-large-ownership-overlaps|collect-claim-overlaps|stream-claim-overlaps|collect-handoff-overlaps|stream-handoff-overlaps|stream-ownership-scan|collect-ownership-scan|stream-handoff-scan|collect-handoff-scan|preview-entry-list|collect-entry-list|sqlite-scan|naive-scan|sqlite-list|naive-list [dir]"
             );
             std::process::exit(2);
         }
@@ -552,6 +553,33 @@ fn indexed_selective_edit_overlaps(root: &Path) -> Result<String, String> {
         .map_err(|error| error.to_string())?;
     Ok(format!(
         "indexed_selective_edit_overlaps rows={rows} bytes={bytes} elapsed_ms={:.3}",
+        started.elapsed().as_secs_f64() * 1000.0
+    ))
+}
+
+fn batch_edit_overlaps(root: &Path, file_count: usize, glob_len: usize) -> Result<String, String> {
+    let store = ContextStore::open(&root.join("sqlite")).map_err(|error| error.to_string())?;
+    let padding = glob_len.saturating_sub(32);
+    let files = (0..file_count)
+        .map(|index| {
+            PathBuf::from(format!(
+                "src/file-{index:08}-{}/lib.rs",
+                "x".repeat(padding)
+            ))
+        })
+        .collect::<Vec<_>>();
+    let started = Instant::now();
+    let (rows, bytes) = store
+        .fold_ownership_edit_overlaps(
+            scope(),
+            &files,
+            None,
+            (0usize, 0usize),
+            |(rows, bytes), overlap| (rows + 1, bytes + overlap.owned_glob.len()),
+        )
+        .map_err(|error| error.to_string())?;
+    Ok(format!(
+        "batch_edit_overlaps files={file_count} rows={rows} bytes={bytes} elapsed_ms={:.3}",
         started.elapsed().as_secs_f64() * 1000.0
     ))
 }
