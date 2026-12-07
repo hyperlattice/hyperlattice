@@ -97,6 +97,16 @@ impl MessageTail {
         }
     }
 
+    pub(crate) fn with_seen_limit(mut self, max_seen_ids: usize) -> Self {
+        self.max_seen_ids = max_seen_ids.max(1);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seen_id_limit(&self) -> usize {
+        self.max_seen_ids
+    }
+
     pub fn push(
         &mut self,
         event_id: &str,
@@ -555,12 +565,22 @@ impl CloudWorkerCacheSet {
     }
 
     pub(crate) fn ensure_shared(&mut self, key: &Arc<str>) -> &mut CloudWorkerCache {
+        self.ensure_shared_with(key, CloudWorkerCache::default)
+    }
+
+    pub(crate) fn ensure_shared_with<F>(
+        &mut self,
+        key: &Arc<str>,
+        make_cache: F,
+    ) -> &mut CloudWorkerCache
+    where
+        F: FnOnce() -> CloudWorkerCache,
+    {
         if let Some(index) = self.position(key) {
             return &mut self.workers[index].1;
         }
         let index = self.workers.len();
-        self.workers
-            .push((key.clone(), CloudWorkerCache::default()));
+        self.workers.push((key.clone(), make_cache()));
         self.indices.insert(key.clone(), index);
         &mut self.workers[index].1
     }
