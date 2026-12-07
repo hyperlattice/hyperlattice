@@ -75,7 +75,7 @@ pub struct HandoffPreview {
 pub struct ContextEntryPreview {
     pub key: String,
     pub value_preview: String,
-    pub author_worker: Option<WorkerLabel>,
+    pub author_worker: Option<WorkerId>,
     pub version: u64,
     pub updated_at: chrono::DateTime<chrono::Utc>,
 }
