@@ -1561,6 +1561,8 @@ async fn event_subscriptions_filter_event_kinds() {
     client
         .request(Request::SubscribeEvents {
             session: Some(session.clone()),
+            pane: None,
+            window: None,
             all: false,
             kinds: vec!["pane_exit*".into()],
         })
@@ -1722,6 +1724,8 @@ async fn event_subscription_rejects_unknown_sessions() {
         client
             .request(Request::SubscribeEvents {
                 session: Some("missing".into()),
+                pane: None,
+                window: None,
                 all: false,
                 kinds: Vec::new(),
             })
@@ -1749,6 +1753,8 @@ async fn pane_exit_events_include_window_and_status() {
     client
         .request(Request::SubscribeEvents {
             session: Some(session.clone()),
+            pane: None,
+            window: None,
             all: false,
             kinds: Vec::new(),
         })
@@ -1777,6 +1783,80 @@ async fn pane_exit_events_include_window_and_status() {
             break;
         }
         assert!(Instant::now() < deadline, "pane exit event was not emitted");
+    }
+}
+
+#[tokio::test]
+async fn event_subscriptions_filter_panes_on_the_server() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("filtered-pane-events".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let first = created.pane_ids[0].clone();
+    let Response::CreatedPane(split) = client
+        .request(Request::CreatePane {
+            session: Some(session.clone()),
+            window: None,
+            anchor: None,
+            direction: Some(hl_mux::model::SplitDirection::Right),
+            ratio: 50,
+            new_window: false,
+            focus: true,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let second = split.pane_ids[0].clone();
+    client
+        .request(Request::SubscribeEvents {
+            session: Some(session.clone()),
+            pane: Some(first.to_string()),
+            window: None,
+            all: false,
+            kinds: vec!["pane_exited".into()],
+        })
+        .await
+        .unwrap();
+    let mut events = client.events();
+    for pane in [&first, &second] {
+        client.input(pane, b"exit 11\n").await.unwrap();
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut matched = false;
+    while Instant::now() < deadline && !matched {
+        if let Ok(Ok(event)) = tokio::time::timeout(Duration::from_millis(200), events.recv()).await
+            && event.kind == "pane_exited"
+        {
+            assert_eq!(event.pane.as_ref(), Some(&first));
+            matched = true;
+        }
+    }
+    assert!(matched, "missing filtered pane exit event");
+    let quiet = tokio::time::sleep(Duration::from_millis(300));
+    tokio::pin!(quiet);
+    loop {
+        tokio::select! {
+            _ = &mut quiet => break,
+            event = events.recv() => {
+                if let Ok(event) = event
+                    && event.kind == "pane_exited"
+                {
+                    assert_eq!(event.pane.as_ref(), Some(&first));
+                }
+            }
+        }
     }
 }
 
@@ -1842,6 +1922,8 @@ async fn closing_last_pane_emits_window_closed() {
     client
         .request(Request::SubscribeEvents {
             session: Some(session.clone()),
+            pane: None,
+            window: None,
             all: false,
             kinds: Vec::new(),
         })

@@ -1278,10 +1278,12 @@ async fn handle_request(
             .map(Response::Renamed),
         Request::SubscribeEvents {
             session,
+            pane,
+            window,
             all,
             kinds,
         } => {
-            subscribe_events(state, session, all, kinds, outgoing)?;
+            subscribe_events(state, session, pane, window, all, kinds, outgoing)?;
             Ok(Response::EventsSubscribed)
         }
         Request::AutomationAdd {
@@ -3532,9 +3534,15 @@ fn window_for_pane(
         .map(|window| window.id.clone())
 }
 
+fn event_filter_matches(id: Option<&str>, target: Option<&String>) -> bool {
+    target.is_none_or(|target| id.is_some_and(|id| id == target || id.ends_with(target.as_str())))
+}
+
 fn subscribe_events(
     state: Arc<ServerState>,
     session: Option<String>,
+    pane: Option<String>,
+    window: Option<String>,
     all: bool,
     kinds: Vec<String>,
     outgoing: mpsc::Sender<Frame>,
@@ -3557,6 +3565,15 @@ fn subscribe_events(
                         .as_ref()
                         .is_some_and(|session| event.session.as_ref() != Some(session))
                     {
+                        continue;
+                    }
+                    if !event_filter_matches(
+                        event.pane.as_ref().map(|id| id.as_str()),
+                        pane.as_ref(),
+                    ) || !event_filter_matches(
+                        event.window.as_ref().map(|id| id.as_str()),
+                        window.as_ref(),
+                    ) {
                         continue;
                     }
                     let Ok(frame) = wire::encode_event(&event) else {
