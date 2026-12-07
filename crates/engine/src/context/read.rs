@@ -292,6 +292,85 @@ impl ContextStore {
     }
 
 
+    pub fn entry_updates_since_keys(
+        &self,
+        scope: ContextScope,
+        keys: &[String],
+        after_sequence: u64,
+        limit: usize,
+    ) -> Result<Vec<ContextUpdate>> {
+        let mut unique = std::collections::BTreeSet::new();
+        for key in keys {
+            validate_key(key)?;
+            unique.insert(key.as_str());
+        }
+        if unique.is_empty() {
+            return Ok(Vec::new());
+        }
+        if unique.len() == 1 {
+            return self.entry_updates_since(
+                scope,
+                unique.iter().next().expect("one unique key"),
+                after_sequence,
+                limit,
+            );
+        }
+        let _snapshot = ConsistentRead::begin(&self.connection)?;
+        let mut selected = Vec::new();
+        for key in unique {
+            selected.extend(self.entry_updates_since(scope, key, after_sequence, limit)?);
+            if selected.len() > limit {
+                selected.sort_unstable_by_key(|update: &ContextUpdate| update.sequence);
+                selected.truncate(limit);
+            }
+        }
+        selected.sort_unstable_by_key(|update: &ContextUpdate| update.sequence);
+        Ok(selected)
+    }
+
+
+    pub fn coalesced_entry_updates_since_keys(
+        &self,
+        scope: ContextScope,
+        keys: &[String],
+        after_sequence: u64,
+        limit: usize,
+    ) -> Result<Vec<ContextUpdate>> {
+        let mut unique = std::collections::BTreeSet::new();
+        for key in keys {
+            validate_key(key)?;
+            unique.insert(key.as_str());
+        }
+        if unique.is_empty() {
+            return Ok(Vec::new());
+        }
+        if unique.len() == 1 {
+            return self.coalesced_entry_updates_since(
+                scope,
+                unique.iter().next().expect("one unique key"),
+                after_sequence,
+                limit,
+            );
+        }
+        let _snapshot = ConsistentRead::begin(&self.connection)?;
+        let mut selected = Vec::new();
+        for key in unique {
+            selected.extend(self.coalesced_entry_updates_since(
+                scope,
+                key,
+                after_sequence,
+                limit,
+            )?);
+            if selected.len() > limit {
+                selected.sort_unstable_by_key(|update: &ContextUpdate| update.sequence);
+                selected.truncate(limit);
+            }
+        }
+        selected.sort_unstable_by_key(|update: &ContextUpdate| update.sequence);
+        Ok(selected)
+    }
+
+
     pub fn worker_updates_since(
         &self,
         scope: ContextScope,

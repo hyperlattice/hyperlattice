@@ -200,8 +200,11 @@ pub enum ContextCommand {
         once: bool,
         #[arg(long, value_enum, help = "Only print this update kind")]
         kind: Option<CliContextUpdateKind>,
-        #[arg(long, help = "Only print updates for this entry key")]
-        key: Option<String>,
+        #[arg(
+            long,
+            help = "Only print updates for this entry key; repeat for multiple keys"
+        )]
+        key: Vec<String>,
         #[arg(
             long,
             conflicts_with = "key",

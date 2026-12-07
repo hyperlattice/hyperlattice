@@ -682,3 +682,66 @@ fn watch_can_filter_worker_handoffs() {
         "{stderr}"
     );
 }
+
+#[test]
+fn watch_can_filter_multiple_entry_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    for (key, value) in [
+        ("alpha", "first"),
+        ("beta", "skip"),
+        ("gamma", "first"),
+        ("alpha", "second"),
+        ("gamma", "second"),
+    ] {
+        assert_ok(&context(
+            dir.path(),
+            "worker-a",
+            &["set", key, value, "--run", RUN],
+        ));
+    }
+
+    let output = context(
+        dir.path(),
+        "reader",
+        &[
+            "watch", "--run", RUN, "--after", "0", "--once", "--json", "--key", "alpha", "--key",
+            "gamma",
+        ],
+    );
+    assert_ok(&output);
+    let events = json_lines(&output);
+    assert_eq!(events.len(), 4);
+    assert_eq!(events[0]["sequence"], 1);
+    assert_eq!(events[1]["sequence"], 3);
+    assert_eq!(events[2]["sequence"], 4);
+    assert_eq!(events[3]["sequence"], 5);
+    assert!(
+        events
+            .iter()
+            .all(|event| { event["subject"] == "alpha" || event["subject"] == "gamma" })
+    );
+
+    let output = context(
+        dir.path(),
+        "reader",
+        &[
+            "watch",
+            "--run",
+            RUN,
+            "--after",
+            "0",
+            "--once",
+            "--json",
+            "--key",
+            "alpha",
+            "--key",
+            "gamma",
+            "--coalesce",
+        ],
+    );
+    assert_ok(&output);
+    let events = json_lines(&output);
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0]["sequence"], 4);
+    assert_eq!(events[1]["sequence"], 5);
+}

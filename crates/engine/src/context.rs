@@ -1089,6 +1089,64 @@ mod tests {
     }
 
     #[test]
+    fn multi_key_filtered_updates_merge_requested_keys() {
+        let (_dir, mut store) = store();
+        for (key, value) in [
+            ("alpha", "first"),
+            ("beta", "first"),
+            ("gamma", "skip"),
+            ("alpha", "second"),
+            ("beta", "second"),
+        ] {
+            store.set_entry(scope(), key, value, None).unwrap();
+        }
+        let keys = vec!["alpha".to_owned(), "beta".to_owned(), "alpha".to_owned()];
+
+        let updates = store
+            .entry_updates_since_keys(scope(), &keys, 0, 10)
+            .unwrap();
+        assert_eq!(
+            updates
+                .iter()
+                .map(|update| update.sequence)
+                .collect::<Vec<_>>(),
+            vec![1, 2, 4, 5]
+        );
+        assert!(updates.iter().all(|update| {
+            update
+                .subject
+                .as_deref()
+                .is_some_and(|key| key == "alpha" || key == "beta")
+        }));
+        let updates = store
+            .entry_updates_since_keys(scope(), &keys, 0, 3)
+            .unwrap();
+        assert_eq!(
+            updates
+                .iter()
+                .map(|update| update.sequence)
+                .collect::<Vec<_>>(),
+            vec![1, 2, 4]
+        );
+        let updates = store
+            .coalesced_entry_updates_since_keys(scope(), &keys, 0, 10)
+            .unwrap();
+        assert_eq!(
+            updates
+                .iter()
+                .map(|update| update.sequence)
+                .collect::<Vec<_>>(),
+            vec![4, 5]
+        );
+        assert!(
+            store
+                .entry_updates_since_keys(scope(), &[], 0, 10)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn prefix_filtered_updates_match_entry_key_ranges() {
         let (_dir, mut store) = store();
         store.set_entry(scope(), "alpha", "first", None).unwrap();

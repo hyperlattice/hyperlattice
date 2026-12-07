@@ -138,7 +138,7 @@ pub(super) fn handoff(store: &mut ContextStore, scope: ContextScopeArgs, summary
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn watch(store: &mut ContextStore, scope: ContextScopeArgs, json: bool, after: Option<u64>, once: bool, kind: Option<CliContextUpdateKind>, key: Option<String>, key_prefix: Option<String>, worker: Option<String>, coalesce: bool, interval_ms: u64) -> Result<()> {
+pub(super) fn watch(store: &mut ContextStore, scope: ContextScopeArgs, json: bool, after: Option<u64>, once: bool, kind: Option<CliContextUpdateKind>, key: Vec<String>, key_prefix: Option<String>, worker: Option<String>, coalesce: bool, interval_ms: u64) -> Result<()> {
             let scope = scope.resolve()?;
             let mut sequence = match after {
                 Some(after) => after,
@@ -149,7 +149,7 @@ pub(super) fn watch(store: &mut ContextStore, scope: ContextScopeArgs, json: boo
             const WATCH_BATCH_SIZE: usize = 100;
             loop {
                 let updates = if let Some(worker) = worker.as_deref() {
-                    if key.is_some() || key_prefix.is_some() {
+                    if !key.is_empty() || key_prefix.is_some() {
                         bail!("--worker cannot be combined with --key or --key-prefix");
                     }
                     let Some(kind) = kind else {
@@ -185,7 +185,7 @@ pub(super) fn watch(store: &mut ContextStore, scope: ContextScopeArgs, json: boo
                             )
                             .map_err(|error| eyre!("{error}"))?
                     }
-                } else if let Some(key) = key.as_deref() {
+                } else if !key.is_empty() {
                     if matches!(
                         kind,
                         Some(
@@ -198,11 +198,16 @@ pub(super) fn watch(store: &mut ContextStore, scope: ContextScopeArgs, json: boo
                     }
                     if coalesce {
                         store
-                            .coalesced_entry_updates_since(scope, key, sequence, WATCH_BATCH_SIZE)
+                            .coalesced_entry_updates_since_keys(
+                                scope,
+                                &key,
+                                sequence,
+                                WATCH_BATCH_SIZE,
+                            )
                             .map_err(|error| eyre!("{error}"))?
                     } else {
                         store
-                            .entry_updates_since(scope, key, sequence, WATCH_BATCH_SIZE)
+                            .entry_updates_since_keys(scope, &key, sequence, WATCH_BATCH_SIZE)
                             .map_err(|error| eyre!("{error}"))?
                     }
                 } else if let Some(prefix) = key_prefix.as_deref() {
