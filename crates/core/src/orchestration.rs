@@ -3,6 +3,7 @@ use crate::ids::{AccountId, OrchestrationRunId, ProjectId, SessionId, WorkerId};
 use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::fmt;
 use std::ops::Deref;
 use std::path::PathBuf;
@@ -294,14 +295,36 @@ pub enum OrchestrationEventKind {
     },
 }
 
+#[derive(Debug)]
+struct OrchestrationEventInner {
+    kind: OrchestrationEventKind,
+    serialized_json: OnceLock<SharedText>,
+}
+
 /// Cheaply cloneable immutable event handle used for fan-out to workers and subscribers.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(transparent)]
-pub struct OrchestrationEvent(pub Arc<OrchestrationEventKind>);
+#[derive(Clone, Debug)]
+pub struct OrchestrationEvent(Arc<OrchestrationEventInner>);
 
 impl OrchestrationEvent {
     pub fn new(kind: OrchestrationEventKind) -> Self {
-        Self(Arc::new(kind))
+        Self(Arc::new(OrchestrationEventInner {
+            kind,
+            serialized_json: OnceLock::new(),
+        }))
+    }
+
+    /// Returns the canonical JSON encoding, serialized lazily once and shared by
+    /// every clone of this immutable event.
+    pub fn serialized_json(&self) -> SharedText {
+        self.0
+            .serialized_json
+            .get_or_init(|| {
+                Arc::from(
+                    serde_json::to_string(&self.0.kind)
+                        .expect("orchestration event should serialize as JSON"),
+                )
+            })
+            .clone()
     }
 
     pub fn worker_spawned(
@@ -386,11 +409,45 @@ impl OrchestrationEvent {
     }
 }
 
+impl PartialEq for OrchestrationEvent {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.kind == other.0.kind
+    }
+}
+
+impl Serialize for OrchestrationEvent {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        self.0.kind.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for OrchestrationEvent {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        OrchestrationEventKind::deserialize(deserializer).map(Self::new)
+    }
+}
+
+impl JsonSchema for OrchestrationEvent {
+    fn schema_name() -> Cow<'static, str> {
+        Cow::Borrowed("OrchestrationEvent")
+    }
+
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        OrchestrationEventKind::json_schema(generator)
+    }
+}
+
 impl Deref for OrchestrationEvent {
     type Target = OrchestrationEventKind;
 
     fn deref(&self) -> &Self::Target {
-        &self.0
+        &self.0.kind
     }
 }
 
@@ -840,6 +897,9 @@ mod tests {
                 .with_timezone(&Utc),
         );
         let json = serde_json::to_string(&event).unwrap();
+        let cached = event.serialized_json();
+        assert_eq!(cached.as_ref(), json);
+        assert!(Arc::ptr_eq(&cached, &event.clone().serialized_json()));
         let decoded: OrchestrationEvent = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded, event);
         assert!(json.contains("\"kind\":\"worker_spawned\""));
