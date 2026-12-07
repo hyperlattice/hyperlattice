@@ -758,7 +758,7 @@ pub struct ServerState {
     inner: RwLock<Inner>,
     automations: Arc<RwLock<HashMap<String, crate::wire::AutomationInfo>>>,
     automation_inflight: Arc<AtomicUsize>,
-    events: broadcast::Sender<Event>,
+    events: broadcast::Sender<Arc<Event>>,
     shutdown: Arc<Notify>,
     endpoint: String,
     token: String,
@@ -843,7 +843,8 @@ impl ServerState {
             }
             cache.insert(event.sequence, frame);
         }
-        let _ = self.events.send(event.clone());
+        let event = Arc::new(event);
+        let _ = self.events.send(Arc::clone(&event));
         self.run_automations(&event);
     }
 
@@ -3747,6 +3748,24 @@ mod tests {
     use super::{Layout, TITLE_SLOTS, Window};
     use crate::model::{PaneId, WindowId};
     use std::collections::HashMap;
+
+    #[tokio::test]
+    async fn event_broadcasts_share_one_event_allocation() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = Arc::new(ServerState::new(
+            temp.path().to_path_buf(),
+            "test".into(),
+            "token".into(),
+            100,
+            chrono::Utc::now(),
+        ));
+        let mut first = state.events.subscribe();
+        let mut second = state.events.subscribe();
+        state.event_for("test_event", None, None, None, serde_json::Value::Null);
+        let first = first.recv().await.unwrap();
+        let second = second.recv().await.unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+    }
 
     #[test]
     fn device_attribute_queries_receive_replies() {
