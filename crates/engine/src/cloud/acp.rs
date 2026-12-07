@@ -505,6 +505,107 @@ impl DevinAcpClient {
         Ok(outcomes)
     }
 
+    /// Resumes existing sessions over one websocket and asks each to cancel
+    /// its current foreground work with `session/cancel`. Every input receives
+    /// an outcome so one missing worker does not hide successful cancellation
+    /// of the rest of the fleet.
+    pub async fn cancel_active_sessions(
+        &self,
+        session_ids: Vec<String>,
+    ) -> Result<Vec<AcpCancellationOutcome>, CloudError> {
+        if session_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let transport = self.connect_transport().await?;
+        Client
+            .v2()
+            .on_receive_notification(
+                async move |_notification: schema::UpdateSessionNotification,
+                            _cx: ConnectionTo<Agent>| { Ok(()) },
+                agent_client_protocol::on_receive_notification!(),
+            )
+            .connect_with(transport, async move |cx| {
+                cx.send_request(schema::InitializeRequest::new(
+                    ProtocolVersion::V2,
+                    schema::Implementation::new("hyperlattice", env!("CARGO_PKG_VERSION")),
+                ))
+                .block_task()
+                .await?;
+
+                let session_count = session_ids.len();
+                let mut tasks = futures_util::stream::FuturesUnordered::new();
+                for (index, requested_id) in session_ids.into_iter().enumerate() {
+                    let cx = cx.clone();
+                    tasks.push(async move {
+                        let opened = match cx
+                            .resume_session(requested_id.as_str(), "/")
+                            .start_session()
+                            .block_task()
+                            .await
+                        {
+                            Ok(opened) => opened,
+                            Err(error) => {
+                                return (
+                                    index,
+                                    AcpCancellationOutcome {
+                                        session_id: requested_id,
+                                        cancelled: false,
+                                        error: Some(error.to_string()),
+                                    },
+                                );
+                            }
+                        };
+                        let session = opened.session;
+                        let session_id = session.session_id().to_string();
+                        let error = session
+                            .cancel_active_work()
+                            .err()
+                            .map(|error| error.to_string());
+                        (
+                            index,
+                            AcpCancellationOutcome {
+                                session_id,
+                                cancelled: error.is_none(),
+                                error,
+                            },
+                        )
+                    });
+                }
+
+                let mut outcomes = vec![
+                    AcpCancellationOutcome {
+                        session_id: String::new(),
+                        cancelled: false,
+                        error: Some("cancellation task did not finish".to_owned()),
+                    };
+                    session_count
+                ];
+                while let Some((index, outcome)) = tasks.next().await {
+                    outcomes[index] = outcome;
+                }
+                if let Some(flush_session) = outcomes
+                    .iter()
+                    .find(|outcome| outcome.cancelled)
+                    .map(|outcome| outcome.session_id.clone())
+                {
+                    // Cancellation is a notification, so queueing it locally is
+                    // not proof that the websocket writer transmitted it before
+                    // this connection closes. Awaiting any later ordered request
+                    // is a flush barrier; even an unsupported-method error proves
+                    // the peer received the bytes after the cancellation frames.
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_secs(5),
+                        cx.send_request(schema::SessionStatusRequest::new(flush_session))
+                            .block_task(),
+                    )
+                    .await;
+                }
+                Ok(outcomes)
+            })
+            .await
+            .map_err(|_| CloudError::Transport("Devin ACP cancellation stream failed"))
+    }
+
     /// Starts several cloud sessions over one websocket and streams all of
     /// their updates concurrently. Multiplexing the fleet on one connection
     /// avoids one websocket or repeated REST polling loop per worker. Events
@@ -924,6 +1025,17 @@ pub struct AcpPromptOutcome {
     pub session_id: String,
     pub events: usize,
     pub stop_reason: String,
+}
+
+/// Result of one best-effort streaming cancellation request. Cancellation is
+/// a notification rather than a request, so `cancelled` means the notification
+/// was accepted by the local transport after the session was resumed; final
+/// cancellation is still reported asynchronously as an idle update.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AcpCancellationOutcome {
+    pub session_id: String,
+    pub cancelled: bool,
+    pub error: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

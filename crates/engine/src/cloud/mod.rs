@@ -7,7 +7,10 @@ mod fleet;
 mod tail;
 mod types;
 
-pub use acp::{AcpPromptOutcome, AcpSessionEvent, AcpStreamEvent, AcpStreamState, DevinAcpClient};
+pub use acp::{
+    AcpCancellationOutcome, AcpPromptOutcome, AcpSessionEvent, AcpStreamEvent, AcpStreamState,
+    DevinAcpClient,
+};
 pub use backend::{CloudFleetSyncOutcome, CloudWorkerSpawn, DevinCloudBackend};
 pub use cli::{
     CliSpawnResult, CloudCliPrompt, CloudCliSpawnOptions, CommandSpec, DevinCloudCli,

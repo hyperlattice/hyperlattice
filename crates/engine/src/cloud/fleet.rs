@@ -1,4 +1,6 @@
-use super::acp::{AcpPromptOutcome, AcpSessionEvent, AcpStreamEvent, AcpStreamState};
+use super::acp::{
+    AcpCancellationOutcome, AcpPromptOutcome, AcpSessionEvent, AcpStreamEvent, AcpStreamState,
+};
 use super::backend::{CloudFleetSyncOutcome, CloudWorkerSpawn, DevinCloudBackend};
 use super::cli::CommandSpec;
 use super::client::CloudError;
@@ -560,6 +562,16 @@ impl CloudFleetDriver {
             .await;
         drop(restore_caches);
         result
+    }
+
+    /// Cancels current foreground work on existing workers through the
+    /// streaming transport. This does not terminate or archive the sessions;
+    /// cancellation completion is reported through subsequent stream updates.
+    pub async fn cancel_active_workers(
+        &mut self,
+        session_ids: Vec<String>,
+    ) -> Result<Vec<AcpCancellationOutcome>, CloudError> {
+        self.backend.cancel_active_sessions(session_ids).await
     }
 
     /// Performs one incremental fleet synchronization tick.

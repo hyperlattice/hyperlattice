@@ -1,4 +1,4 @@
-use super::acp::{AcpPromptOutcome, AcpSessionEvent, DevinAcpClient};
+use super::acp::{AcpCancellationOutcome, AcpPromptOutcome, AcpSessionEvent, DevinAcpClient};
 use super::cli::{
     CliSpawnResult, CloudCliPrompt, CloudCliSpawnOptions, CommandSpec, DevinCloudCli,
 };
@@ -134,6 +134,21 @@ impl DevinCloudBackend {
                 "Devin ACP streaming is not configured",
             ))?
             .stream_steered_prompts(prompts, on_event)
+            .await
+    }
+
+    /// Resumes existing workers over the streaming transport and sends each a
+    /// foreground-work cancellation notification.
+    pub async fn cancel_active_sessions(
+        &self,
+        session_ids: Vec<String>,
+    ) -> Result<Vec<AcpCancellationOutcome>, CloudError> {
+        self.acp
+            .as_ref()
+            .ok_or(CloudError::InvalidConfiguration(
+                "Devin ACP streaming is not configured",
+            ))?
+            .cancel_active_sessions(session_ids)
             .await
     }
 

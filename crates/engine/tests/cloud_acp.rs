@@ -861,3 +861,102 @@ async fn steered_stream_ignores_idle_snapshot_after_prompt_echo() {
     );
     server.abort();
 }
+
+#[tokio::test]
+async fn fleet_driver_cancels_active_work_over_streaming() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let cancellations = Arc::new(Mutex::new(Vec::new()));
+    let server_cancellations = Arc::clone(&cancellations);
+    let server = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut websocket = tokio_tungstenite::accept_async(socket).await.unwrap();
+        while let Some(frame) = websocket.next().await {
+            let Ok(Message::Text(text)) = frame else {
+                continue;
+            };
+            let request: Value = serde_json::from_str(&text).unwrap();
+            let id = request["id"].clone();
+            match request["method"].as_str().unwrap() {
+                "initialize" => websocket.send(Message::Text(response(&id, json!({"protocolVersion":2,"info":{"name":"mock","version":"1"},"capabilities":{}})).into())).await.unwrap(),
+                "session/resume" => {
+                    let session_id = request["params"]["sessionId"].as_str().unwrap();
+                    websocket.send(Message::Text(response(&id, json!({"sessionId":session_id})).into())).await.unwrap();
+                }
+                "session/cancel" => {
+                    server_cancellations.lock().unwrap().push(request["params"]["sessionId"].as_str().unwrap().to_owned());
+                }
+                "session/status" => {
+                    let session_id = request["params"]["sessionId"].as_str().unwrap();
+                    websocket.send(Message::Text(response(&id, json!({"sessionId":session_id,"state":"open"})).into())).await.unwrap();
+                }
+                other => panic!("unexpected ACP method {other}"),
+            }
+        }
+    });
+    let acp = DevinAcpClient::with_url(
+        format!("ws://127.0.0.1:{port}/acp/live"),
+        "test-token",
+        Some("org-test"),
+    )
+    .unwrap();
+    let backend = DevinCloudBackend::new(None, DevinCloudCli::default()).with_acp(Some(acp));
+    let mut driver = CloudFleetDriver::new(backend, SessionsQuery::default());
+    let outcomes = driver
+        .cancel_active_workers(vec!["devin-one".to_owned(), "devin-two".to_owned()])
+        .await
+        .unwrap();
+    assert!(outcomes.iter().all(|outcome| outcome.cancelled));
+    let mut seen = cancellations.lock().unwrap().clone();
+    seen.sort();
+    assert_eq!(seen, ["devin-one", "devin-two"]);
+    server.abort();
+}
+
+#[tokio::test]
+async fn acp_cancellation_reports_per_worker_failures() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let cancellations = Arc::new(Mutex::new(Vec::new()));
+    let server_cancellations = Arc::clone(&cancellations);
+    let server = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut websocket = tokio_tungstenite::accept_async(socket).await.unwrap();
+        while let Some(frame) = websocket.next().await {
+            let Ok(Message::Text(text)) = frame else {
+                continue;
+            };
+            let request: Value = serde_json::from_str(&text).unwrap();
+            let id = request["id"].clone();
+            match request["method"].as_str().unwrap() {
+                "initialize" => websocket.send(Message::Text(response(&id, json!({"protocolVersion":2,"info":{"name":"mock","version":"1"},"capabilities":{}})).into())).await.unwrap(),
+                "session/resume" => {
+                    let session_id = request["params"]["sessionId"].as_str().unwrap();
+                    if session_id == "devin-missing" {
+                        websocket.send(Message::Text(json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":"missing"}}).to_string().into())).await.unwrap();
+                    } else {
+                        websocket.send(Message::Text(response(&id, json!({"sessionId":session_id})).into())).await.unwrap();
+                    }
+                }
+                "session/cancel" => server_cancellations.lock().unwrap().push(request["params"]["sessionId"].as_str().unwrap().to_owned()),
+                "session/status" => websocket.send(Message::Text(response(&id, json!({"sessionId":"devin-one","state":"open"})).into())).await.unwrap(),
+                other => panic!("unexpected ACP method {other}"),
+            }
+        }
+    });
+    let acp = DevinAcpClient::with_url(
+        format!("ws://127.0.0.1:{port}/acp/live"),
+        "test-token",
+        Some("org-test"),
+    )
+    .unwrap();
+    let outcomes = acp
+        .cancel_active_sessions(vec!["devin-one".to_owned(), "devin-missing".to_owned()])
+        .await
+        .unwrap();
+    assert!(outcomes[0].cancelled);
+    assert!(!outcomes[1].cancelled);
+    assert!(outcomes[1].error.is_some());
+    assert_eq!(cancellations.lock().unwrap().as_slice(), ["devin-one"]);
+    server.abort();
+}
