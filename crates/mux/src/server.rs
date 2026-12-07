@@ -702,11 +702,14 @@ impl PaneHandle {
 
 const MAX_AUTOMATION_PROCESSES: usize = 16;
 
-struct AutomationInflightGuard(Arc<AtomicUsize>);
+struct AutomationInflightGuard(Arc<AtomicUsize>, Option<Arc<AtomicUsize>>);
 
 impl Drop for AutomationInflightGuard {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::Relaxed);
+        if let Some(output) = &self.1 {
+            output.fetch_sub(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -761,6 +764,7 @@ pub struct ServerState {
     inner: RwLock<Inner>,
     automations: Arc<RwLock<HashMap<String, crate::wire::AutomationInfo>>>,
     automation_inflight: Arc<AtomicUsize>,
+    output_automation_inflight: Arc<AtomicUsize>,
     events: broadcast::Sender<Event>,
     output_event_subscribers: AtomicUsize,
     output_event_automations: AtomicUsize,
@@ -822,6 +826,7 @@ impl ServerState {
             }),
             automations: Arc::new(RwLock::new(automations)),
             automation_inflight: Arc::new(AtomicUsize::new(0)),
+            output_automation_inflight: Arc::new(AtomicUsize::new(0)),
             events,
             output_event_subscribers: AtomicUsize::new(0),
             output_event_automations: AtomicUsize::new(output_event_automations),
@@ -907,9 +912,20 @@ impl ServerState {
             .cloned()
             .collect();
         for mut automation in matches {
+            let output_inflight =
+                (event.kind == "pane_output").then(|| Arc::clone(&self.output_automation_inflight));
+            if let Some(output_inflight) = &output_inflight {
+                if output_inflight.fetch_add(1, Ordering::Relaxed) >= 1 {
+                    output_inflight.fetch_sub(1, Ordering::Relaxed);
+                    continue;
+                }
+            }
             let inflight = Arc::clone(&self.automation_inflight);
             if inflight.fetch_add(1, Ordering::Relaxed) >= MAX_AUTOMATION_PROCESSES {
                 inflight.fetch_sub(1, Ordering::Relaxed);
+                if let Some(output_inflight) = &output_inflight {
+                    output_inflight.fetch_sub(1, Ordering::Relaxed);
+                }
                 continue;
             }
             let mut removed_once = false;
@@ -929,7 +945,7 @@ impl ServerState {
             if removed_once {
                 self.persist_automations();
             }
-            let guard = AutomationInflightGuard(inflight);
+            let guard = AutomationInflightGuard(inflight, output_inflight);
             let automation_id = automation.id.clone();
             let automations = Arc::clone(&self.automations);
             let event_json = serde_json::to_string(event).unwrap_or_default();
