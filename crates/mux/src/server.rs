@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Notify, broadcast, mpsc};
+use tokio::sync::{Notify, broadcast, mpsc, watch};
 use uuid::Uuid;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -605,6 +605,11 @@ struct PaneCore {
     formatted_rows: Option<(u64, u16, u16, Vec<bytes::Bytes>)>,
 }
 
+fn mark_pane_dirty(dirty: &AtomicU64, activity: &watch::Sender<()>) {
+    dirty.fetch_add(1, Ordering::Relaxed);
+    let _ = activity.send(());
+}
+
 struct PaneHandle {
     id: PaneId,
     session: RwLock<SessionId>,
@@ -618,6 +623,7 @@ struct PaneHandle {
     killer: Mutex<Option<Box<dyn ChildKiller + Send + Sync>>>,
     input_locked: AtomicBool,
     dirty: Arc<AtomicU64>,
+    activity: watch::Sender<()>,
 }
 
 impl PaneHandle {
@@ -669,7 +675,7 @@ impl PaneHandle {
             core.rows = rows;
             core.cols = cols;
             core.parser.screen_mut().set_size(rows, cols);
-            self.dirty.fetch_add(1, Ordering::Relaxed);
+            mark_pane_dirty(&self.dirty, &self.activity);
         }
         if let Some(master) = self.master.lock().unwrap().as_ref() {
             master
@@ -694,7 +700,7 @@ impl PaneHandle {
         if matches!(core.status, PaneStatus::Running) {
             core.status = PaneStatus::Closed;
         }
-        self.dirty.fetch_add(1, Ordering::Relaxed);
+        mark_pane_dirty(&self.dirty, &self.activity);
     }
 }
 
@@ -760,11 +766,13 @@ pub struct ServerState {
     automations: Arc<RwLock<HashMap<String, crate::wire::AutomationInfo>>>,
     automation_inflight: Arc<AtomicUsize>,
     events: broadcast::Sender<Event>,
+    activity: watch::Sender<()>,
     shutdown: Arc<Notify>,
     endpoint: String,
     token: String,
     scrollback: usize,
     started: chrono::DateTime<chrono::Utc>,
+    snapshot_scans: AtomicU64,
     clipboard: SharedClipboard,
 }
 
@@ -799,6 +807,7 @@ impl ServerState {
         started: chrono::DateTime<chrono::Utc>,
     ) -> Self {
         let (events, _) = broadcast::channel(1024);
+        let (activity, _) = watch::channel(());
         let automations = load_automations(&root);
         Self {
             root,
@@ -811,13 +820,19 @@ impl ServerState {
             automations: Arc::new(RwLock::new(automations)),
             automation_inflight: Arc::new(AtomicUsize::new(0)),
             events,
+            activity,
             shutdown: Arc::new(Notify::new()),
             endpoint,
             token,
             scrollback,
             started,
+            snapshot_scans: AtomicU64::new(0),
             clipboard: Arc::new(RwLock::new(None)),
         }
+    }
+
+    fn mark_activity(&self) {
+        let _ = self.activity.send(());
     }
 
     fn event_for(
@@ -947,6 +962,7 @@ impl ServerState {
             sessions: inner.sessions.len(),
             panes: inner.panes.len(),
             memory_bytes: rss_bytes(),
+            snapshot_scans: self.snapshot_scans.load(Ordering::Relaxed),
             started: self.started,
         }
     }
@@ -1199,7 +1215,7 @@ async fn handle_request(
         } => {
             let pane = resolve_pane(&state, pane.as_deref(), session.as_deref())?;
             pane.input_locked.store(locked, Ordering::Relaxed);
-            pane.dirty.fetch_add(1, Ordering::Relaxed);
+            mark_pane_dirty(&pane.dirty, &pane.activity);
             state.event_for(
                 if locked {
                     "pane_input_locked"
@@ -1549,15 +1565,18 @@ fn spawn_process(
         killer: Mutex::new(Some(killer)),
         input_locked: AtomicBool::new(false),
         dirty: Arc::new(AtomicU64::new(1)),
+        activity: state.activity.clone(),
     });
     let read_core = Arc::clone(&handle.core);
     let read_input = input.clone();
     let read_dirty = Arc::clone(&handle.dirty);
+    let read_activity = handle.activity.clone();
     let pane_for_read = id.clone();
     let handle_for_read = Arc::clone(&handle);
     let state_for_read = Arc::clone(state);
     std::thread::spawn(move || {
         let dirty = read_dirty;
+        let activity = read_activity;
         let mut bytes = vec![0_u8; 4 * 1024];
         loop {
             let count = match reader.read(&mut bytes) {
@@ -1583,7 +1602,7 @@ fn spawn_process(
                     core.cols = cols;
                     core.parser.screen_mut().set_size(rows, cols);
                 }
-                dirty.fetch_add(1, Ordering::Relaxed);
+                mark_pane_dirty(&dirty, &activity);
                 (replies, title, clipboard_copy)
             };
             if !replies.is_empty() {
@@ -1615,6 +1634,7 @@ fn spawn_process(
     });
     let exit_core = Arc::clone(&handle.core);
     let exit_dirty = Arc::clone(&handle.dirty);
+    let exit_activity = handle.activity.clone();
     let exit_pane = id.clone();
     let exit_handle = Arc::clone(&handle);
     let exit_state = Arc::clone(state);
@@ -1627,7 +1647,7 @@ fn spawn_process(
             if matches!(core.status, PaneStatus::Running) {
                 core.status = PaneStatus::Exited(code);
             }
-            exit_dirty.fetch_add(1, Ordering::Relaxed);
+            mark_pane_dirty(&exit_dirty, &exit_activity);
         }
         let exit_session = exit_handle.session_id();
         let window = window_for_pane(&exit_state, &exit_session, &exit_pane);
@@ -1967,6 +1987,7 @@ fn swap_panes(state: &Arc<ServerState>, first_target: &str, second_target: &str)
             }
             if dirty {
                 session.revision += 1;
+                state.mark_activity();
             }
         }
     }
@@ -2135,6 +2156,7 @@ fn create_pane(
             window.id.clone()
         };
         session.revision += 1;
+        state.mark_activity();
         let revision = session.revision;
         inner.panes.insert(pane_id.clone(), pane);
         (window_id, revision)
@@ -2465,6 +2487,7 @@ fn move_pane(
                 .insert(target_session_id.clone(), target_session.clone());
         }
         *pane.session.write().unwrap() = target_session_id.clone();
+        state.mark_activity();
         (
             source_window_id,
             target_session,
@@ -2569,6 +2592,7 @@ fn move_window(
                 .unwrap_or_else(|| to.min(session.windows.len() - 1));
         }
         session.revision += 1;
+        state.mark_activity();
         (window_id, from, to)
     };
     state.event_for(
@@ -2669,6 +2693,7 @@ fn set_window_layout(
         let panes = window.layout.pane_ids();
         window.layout = preset_layout(&panes, &window.focused, preset, main_ratio);
         session.revision += 1;
+        state.mark_activity();
         window.id.clone()
     };
     resize_window_panes(state, &session_id, &window_id);
@@ -2730,6 +2755,7 @@ fn close_pane_by_id(state: &Arc<ServerState>, pane_id: &PaneId, explicit: bool) 
                 }
             }
             session.revision += 1;
+            state.mark_activity();
             close_session = session.windows.is_empty();
             if close_session {
                 inner.sessions.remove(&session_id);
@@ -2864,6 +2890,7 @@ fn resize_split(
     for window in &mut session.windows {
         if window.layout.resize_ratio(&pane.id, ratio) {
             session.revision += 1;
+            state.mark_activity();
             resized_window = Some(window.id.clone());
             break;
         }
@@ -2954,6 +2981,7 @@ fn focus(state: &Arc<ServerState>, session_target: Option<String>, target: &str)
         {
             window.focus_pane(&pane);
             session.revision += 1;
+            state.mark_activity();
         }
         return Ok(());
     }
@@ -2969,6 +2997,7 @@ fn focus(state: &Arc<ServerState>, session_target: Option<String>, target: &str)
         if window.focused != previous {
             window.focus_pane(&previous);
             session.revision += 1;
+            state.mark_activity();
         }
         return Ok(());
     }
@@ -2990,6 +3019,7 @@ fn focus(state: &Arc<ServerState>, session_target: Option<String>, target: &str)
             };
             window.focus_pane(&panes[next]);
             session.revision += 1;
+            state.mark_activity();
         }
         return Ok(());
     }
@@ -2998,6 +3028,7 @@ fn focus(state: &Arc<ServerState>, session_target: Option<String>, target: &str)
     {
         session.active_window = index - 1;
         session.revision += 1;
+        state.mark_activity();
         return Ok(());
     }
     for (window_index, window) in session.windows.iter().enumerate() {
@@ -3007,6 +3038,7 @@ fn focus(state: &Arc<ServerState>, session_target: Option<String>, target: &str)
         {
             session.active_window = window_index;
             session.revision += 1;
+            state.mark_activity();
             return Ok(());
         }
         let panes = window.layout.pane_ids();
@@ -3014,6 +3046,7 @@ fn focus(state: &Arc<ServerState>, session_target: Option<String>, target: &str)
             session.active_window = window_index;
             session.windows[window_index].focus_pane(pane);
             session.revision += 1;
+            state.mark_activity();
             return Ok(());
         }
     }
@@ -3026,6 +3059,7 @@ fn focus(state: &Arc<ServerState>, session_target: Option<String>, target: &str)
             session.active_window = window_index;
             session.windows[window_index].focus_pane(&pane.id);
             session.revision += 1;
+            state.mark_activity();
             return Ok(());
         }
     }
@@ -3060,6 +3094,7 @@ fn zoom(
                     }
                 };
                 session.revision += 1;
+                state.mark_activity();
                 zoomed_window = Some(window.id.clone());
                 break;
             }
@@ -3095,6 +3130,7 @@ fn apply_layout(
         window.layout = even_layout(&panes, preset).unwrap();
         window.zoomed = None;
         session.revision += 1;
+        state.mark_activity();
         (window.id.clone(), session.revision)
     };
     resize_window_panes(state, &session_id, &window_id);
@@ -3212,6 +3248,7 @@ fn apply_window_size(
         session.rows = rows;
         session.cols = cols;
         session.revision += 1;
+        state.mark_activity();
     }
     Ok(())
 }
@@ -3350,6 +3387,7 @@ fn rename_target(
                     .ok_or_else(|| eyre!("window closed before it could be renamed"))?;
                 window.label = label.clone();
                 session.revision += 1;
+                state.mark_activity();
             }
             _ => {
                 let session = inner
@@ -3358,6 +3396,7 @@ fn rename_target(
                     .ok_or_else(|| eyre!("session closed before it could be renamed"))?;
                 session.label = label.clone();
                 session.revision += 1;
+                state.mark_activity();
             }
         }
     }
@@ -3617,15 +3656,32 @@ pub async fn render_attached(
     outgoing: mpsc::Sender<Frame>,
     snapshot_deltas: bool,
 ) {
-    let mut interval = tokio::time::interval(std::time::Duration::from_millis(16));
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    const FRAME_INTERVAL: std::time::Duration = std::time::Duration::from_millis(16);
+    let mut activity = state.activity.subscribe();
+    let mut first_frame = true;
+    let mut retry_frame = false;
+    let mut last_frame = tokio::time::Instant::now();
     let mut last_version = None;
     let mut last_snapshot: Option<Snapshot> = None;
     loop {
         if outgoing.is_closed() {
             break;
         }
-        interval.tick().await;
+        if retry_frame {
+            retry_frame = false;
+        } else {
+            if !first_frame {
+                if activity.changed().await.is_err() {
+                    break;
+                }
+                activity.borrow_and_update();
+                let elapsed = last_frame.elapsed();
+                if elapsed < FRAME_INTERVAL {
+                    tokio::time::sleep(FRAME_INTERVAL - elapsed).await;
+                }
+            }
+            first_frame = false;
+        }
         match build_snapshot(&state, &session_id, last_version) {
             Some((version, Some(snapshot))) => {
                 let payload = if snapshot_deltas {
@@ -3644,7 +3700,9 @@ pub async fn render_attached(
                     last_version = Some(version);
                     last_snapshot = Some(snapshot);
                 } else {
-                    tokio::time::sleep(std::time::Duration::from_millis(16)).await;
+                    retry_frame = true;
+                    tokio::time::sleep(FRAME_INTERVAL).await;
+                    continue;
                 }
             }
             Some((version, None)) => {
@@ -3652,6 +3710,7 @@ pub async fn render_attached(
             }
             None => break,
         }
+        last_frame = tokio::time::Instant::now();
     }
 }
 
@@ -3660,6 +3719,7 @@ fn build_snapshot(
     session_id: &SessionId,
     unchanged_version: Option<u64>,
 ) -> Option<(u64, Option<Snapshot>)> {
+    state.snapshot_scans.fetch_add(1, Ordering::Relaxed);
     let (revision, dirty_version, session_label, window_label, focused, zoomed, area, pane_handles) = {
         let inner = state.inner.read().unwrap();
         let session = inner.sessions.get(session_id)?;
