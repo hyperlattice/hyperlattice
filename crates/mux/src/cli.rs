@@ -452,6 +452,12 @@ pub enum WindowCommand {
     Ls {
         #[arg(long, short)]
         session: Option<String>,
+        #[arg(
+            long,
+            requires = "json",
+            help = "Return only changes after this window-list revision"
+        )]
+        since_revision: Option<u64>,
         #[arg(long)]
         json: bool,
     },
@@ -1360,7 +1366,12 @@ async fn focused_pane(client: &Arc<MuxClient>, session: Option<String>) -> Resul
         // The server already resolves an empty pane target to the focused pane;
         // this branch is retained for clarity but prefer the server's active window
         // when it is available through the window list.
-        let Response::Windows(windows) = client.request(Request::ListWindows { session }).await?
+        let Response::Windows(windows) = client
+            .request(Request::ListWindows {
+                session,
+                since_revision: None,
+            })
+            .await?
         else {
             bail!("unexpected mux response");
         };
@@ -1507,10 +1518,25 @@ async fn window_command(client: &Arc<MuxClient>, command: WindowCommand) -> Resu
                 .await?;
             print_created(response, json)?;
         }
-        WindowCommand::Ls { session, json } => {
-            let Response::Windows(windows) =
-                client.request(Request::ListWindows { session }).await?
-            else {
+        WindowCommand::Ls {
+            session,
+            since_revision,
+            json,
+        } => {
+            let response = client
+                .request(Request::ListWindows {
+                    session,
+                    since_revision,
+                })
+                .await?;
+            if since_revision.is_some() {
+                let Response::WindowList(result) = response else {
+                    bail!("unexpected mux response");
+                };
+                println!("{}", serde_json::to_string_pretty(&result)?);
+                return Ok(());
+            }
+            let Response::Windows(windows) = response else {
                 bail!("unexpected mux response");
             };
             if json {

@@ -109,6 +109,8 @@ pub enum Request {
     },
     ListWindows {
         session: Option<String>,
+        #[serde(default)]
+        since_revision: Option<u64>,
     },
     ListPanes {
         session: Option<String>,
@@ -347,6 +349,19 @@ where
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WindowListResult {
+    #[serde(
+        serialize_with = "serialize_u64_token",
+        deserialize_with = "deserialize_u64_token"
+    )]
+    pub revision: u64,
+    #[serde(default)]
+    pub unchanged: bool,
+    #[serde(default)]
+    pub windows: Vec<WindowInfo>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PaneListResult {
     #[serde(
         serialize_with = "serialize_u64_token",
@@ -404,6 +419,7 @@ pub enum Response {
     Session(SessionInspection),
     CreatedPane(CreatedPane),
     Windows(Vec<WindowInfo>),
+    WindowList(WindowListResult),
     Panes(Vec<PaneInfo>),
     PaneList(PaneListResult),
     Pane(PaneInfo),
