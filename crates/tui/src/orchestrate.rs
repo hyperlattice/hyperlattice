@@ -2,7 +2,7 @@ use clap::{Args, Subcommand, ValueEnum};
 use eyre::{Result, bail, eyre};
 use hl_engine::orchestrator::{
     self, EventEnvelope, OrchestrationEvent, OrchestratorStore, ProcessRecord, WorkerDriver,
-    WorkerRecord, WorkerStatus,
+    WorkerRecord,
 };
 use std::collections::BTreeMap;
 use std::io::Write as _;
@@ -139,6 +139,8 @@ pub struct OrchestrateContext {
     pub config: PathBuf,
     pub data: PathBuf,
     pub engine: &'static str,
+    pub explicit_config: bool,
+    pub explicit_data: bool,
 }
 
 impl OrchestrateContext {
@@ -385,12 +387,6 @@ fn spawn_structured(
     if !matches!(worker.driver, WorkerDriver::Structured { .. }) {
         bail!("orchestrate send currently supports structured workers only");
     }
-    if worker.status == WorkerStatus::Running
-        || worker.status == WorkerStatus::WaitingForApproval
-        || worker.status == WorkerStatus::WaitingForInput
-    {
-        bail!("worker {label:?} is not idle");
-    }
     let Some(prompt) = prompt else {
         return Ok(worker);
     };
@@ -406,18 +402,18 @@ fn spawn_structured(
     else {
         bail!("orchestrate send currently supports structured workers only");
     };
+    let (worker, old_status, old_turn) = store.reserve_worker_turn(label)?;
     let executable = std::env::current_exe()?;
-    let mut args = vec![
-        "--engine".into(),
-        context.engine.into(),
-        "--config-dir".into(),
-        context.config.to_string_lossy().into_owned(),
-        "--data-dir".into(),
-        context.data.to_string_lossy().into_owned(),
-        "exec".into(),
-        prompt.into(),
-        "--json".into(),
-    ];
+    let mut args = vec!["--engine".into(), context.engine.into()];
+    if context.explicit_config {
+        args.push("--config-dir".into());
+        args.push(context.config.to_string_lossy().into_owned());
+    }
+    if context.explicit_data {
+        args.push("--data-dir".into());
+        args.push(context.data.to_string_lossy().into_owned());
+    }
+    args.extend(["exec".into(), prompt.into(), "--json".into()]);
     if let Some(session) = worker.session_id() {
         args.push("--session".into());
         args.push(session.to_string());
@@ -445,7 +441,7 @@ fn spawn_structured(
         args.push("--effort".into());
         args.push(effort.clone());
     }
-    let turn = worker.turn + 1;
+    let turn = worker.turn;
     let stdout = store
         .root()
         .join("outputs")
@@ -458,7 +454,15 @@ fn spawn_structured(
     env.insert("HYPERLATTICE_RUN_ID".into(), store.run().id.to_string());
     env.insert("HYPERLATTICE_WORKER_ID".into(), worker.id.to_string());
     let pid =
-        orchestrator::spawn_detached(&executable, &args, &worker.cwd, &env, &stdout, &stderr)?;
+        match orchestrator::spawn_detached(&executable, &args, &worker.cwd, &env, &stdout, &stderr)
+        {
+            Ok(pid) => pid,
+            Err(error) => {
+                let message = format!("could not spawn worker process: {error}");
+                let _ = store.restore_worker_turn(label, old_status, old_turn, message);
+                return Err(error.into());
+            }
+        };
     let process = ProcessRecord {
         pid,
         turn,
@@ -625,17 +629,16 @@ fn attach_worker(context: &OrchestrateContext, worker: &WorkerRecord) -> Result<
     let config = context.config.to_string_lossy().into_owned();
     let data = context.data.to_string_lossy().into_owned();
     let session = session.to_string();
+    let mut args = vec!["--engine", context.engine];
+    if context.explicit_config {
+        args.extend(["--config-dir", &config]);
+    }
+    if context.explicit_data {
+        args.extend(["--data-dir", &data]);
+    }
+    args.extend(["open", &session]);
     let status = std::process::Command::new(std::env::current_exe()?)
-        .args([
-            "--engine",
-            context.engine,
-            "--config-dir",
-            &config,
-            "--data-dir",
-            &data,
-            "open",
-            &session,
-        ])
+        .args(args)
         .status()?;
     if !status.success() {
         bail!("attach exited with {status}");

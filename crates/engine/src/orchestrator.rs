@@ -1,5 +1,5 @@
 use chrono::{DateTime, Utc};
-use hl_core::{AgentEvent, SessionId, StopReason};
+use hl_core::{AgentEvent, SessionId};
 use serde::{Deserialize, Serialize};
 use sha2::Digest as _;
 use std::cell::RefCell;
@@ -298,11 +298,30 @@ fn lock_file(path: &Path) -> Result<RunLock> {
     Ok(RunLock { _file: file })
 }
 
+fn secure_dir(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+fn secure_file(file: &File) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
 fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing parent"))?;
     fs::create_dir_all(parent)?;
+    secure_dir(parent)?;
     let temporary = parent.join(format!(
         ".{}.{}.tmp",
         path.file_name()
@@ -312,6 +331,7 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     ));
     {
         let mut file = File::create(&temporary)?;
+        secure_file(&file)?;
         file.write_all(bytes)?;
         file.sync_all()?;
     }
@@ -593,6 +613,7 @@ impl OrchestratorStore {
         let mut encoded = serde_json::to_vec(&envelope)?;
         encoded.push(b'\n');
         let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
+        secure_file(&file)?;
         file.write_all(&encoded)?;
         self.event_sequence_cache
             .borrow_mut()
@@ -681,6 +702,76 @@ impl OrchestratorStore {
         Ok(refreshed)
     }
 
+    pub fn reserve_worker_turn(
+        &mut self,
+        label: &str,
+    ) -> Result<(WorkerRecord, WorkerStatus, u64)> {
+        let _lock = self.lock()?;
+        let mut worker = self.worker(label)?;
+        if matches!(
+            worker.status,
+            WorkerStatus::Running
+                | WorkerStatus::WaitingForApproval
+                | WorkerStatus::WaitingForInput
+        ) || worker.process.as_ref().is_some_and(|process| {
+            pid_alive(process.pid)
+                && worker.output.result_success.is_none()
+                && !worker.output.cancelled
+        }) {
+            return Err(invalid(format!("worker {label:?} is already running")));
+        }
+        let old_status = worker.status;
+        let old_turn = worker.turn;
+        worker.turn += 1;
+        worker.process = None;
+        worker.status = WorkerStatus::Running;
+        worker.error = None;
+        worker.output.result_success = None;
+        worker.output.result_error = None;
+        worker.output.waiting_for_approval = false;
+        worker.output.waiting_for_input = false;
+        worker.output.cancelled = false;
+        worker.output.last_error = None;
+        worker.updated_at = Utc::now();
+        self.save_worker(&worker)?;
+        drop(_lock);
+        if old_status != worker.status {
+            self.append_event(OrchestrationEvent::WorkerStatusChanged {
+                worker: worker.id,
+                from: old_status,
+                to: worker.status,
+            })?;
+        }
+        Ok((worker, old_status, old_turn))
+    }
+
+    pub fn restore_worker_turn(
+        &mut self,
+        label: &str,
+        status: WorkerStatus,
+        turn: u64,
+        error: String,
+    ) -> Result<WorkerRecord> {
+        let _lock = self.lock()?;
+        let mut worker = self.worker(label)?;
+        let old_status = worker.status;
+        worker.status = status;
+        worker.turn = turn;
+        worker.process = None;
+        worker.error = Some(error);
+        worker.updated_at = Utc::now();
+        self.save_worker(&worker)?;
+        drop(_lock);
+        if old_status != worker.status {
+            self.append_event(OrchestrationEvent::WorkerStatusChanged {
+                worker: worker.id,
+                from: old_status,
+                to: worker.status,
+            })?;
+        }
+        Ok(worker)
+    }
+
     pub fn mark_worker_running(
         &mut self,
         label: &str,
@@ -729,7 +820,7 @@ impl OrchestratorStore {
         if let Some(process) = &worker.process
             && pid_alive(process.pid)
         {
-            terminate_pid(process.pid);
+            terminate_pid(process.pid)?;
         }
         worker.status = WorkerStatus::Cancelled;
         worker.output.cancelled = true;
@@ -859,6 +950,9 @@ enum HeadlessLine {
         cwd: PathBuf,
         branch: Option<String>,
     },
+    SessionBound {
+        resume_session: SessionId,
+    },
     Agent {
         event: AgentEvent,
     },
@@ -884,7 +978,9 @@ fn apply_headless_line(cursor: &mut OutputCursor, line: HeadlessLine) {
             cursor.result_error = None;
             cursor.waiting_for_approval = false;
             cursor.waiting_for_input = false;
-            cursor.cancelled = false;
+        }
+        HeadlessLine::SessionBound { resume_session } => {
+            cursor.session_id = Some(resume_session);
         }
         HeadlessLine::Agent { event } => {
             cursor.event_count += 1;
@@ -901,10 +997,9 @@ fn apply_headless_line(cursor: &mut OutputCursor, line: HeadlessLine) {
                 AgentEvent::QuestionRequest { .. } | AgentEvent::PlanProposal(_) => {
                     cursor.waiting_for_input = true;
                 }
-                AgentEvent::TurnEnded(reason) => {
+                AgentEvent::TurnEnded(_) => {
                     cursor.waiting_for_approval = false;
                     cursor.waiting_for_input = false;
-                    cursor.cancelled = reason == StopReason::Cancelled;
                 }
                 AgentEvent::Error(error) => {
                     cursor.last_error = Some(error.message);
@@ -1019,17 +1114,17 @@ fn derive_status(worker: &WorkerRecord) -> WorkerStatus {
     if worker.output.result_success == Some(true) {
         return WorkerStatus::Done;
     }
-    if worker.output.waiting_for_approval {
-        return WorkerStatus::WaitingForApproval;
-    }
-    if worker.output.waiting_for_input {
-        return WorkerStatus::WaitingForInput;
-    }
     if worker
         .process
         .as_ref()
         .is_some_and(|process| pid_alive(process.pid))
     {
+        if worker.output.waiting_for_approval {
+            return WorkerStatus::WaitingForApproval;
+        }
+        if worker.output.waiting_for_input {
+            return WorkerStatus::WaitingForInput;
+        }
         return WorkerStatus::Running;
     }
     if worker.process.is_some() {
@@ -1053,7 +1148,9 @@ pub fn spawn_detached(
         fs::create_dir_all(parent)?;
     }
     let stdout = OpenOptions::new().create(true).append(true).open(stdout)?;
+    secure_file(&stdout)?;
     let stderr = OpenOptions::new().create(true).append(true).open(stderr)?;
+    secure_file(&stderr)?;
     let mut command = std::process::Command::new(program);
     command
         .args(args)
@@ -1063,6 +1160,11 @@ pub fn spawn_detached(
         .stderr(stderr);
     for (key, value) in env {
         command.env(key, value);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        command.process_group(0);
     }
     let child = command.spawn()?;
     Ok(child.id())
@@ -1080,24 +1182,47 @@ pub fn pid_alive(pid: u32) -> bool {
     };
     match rustix::process::test_kill_process(pid) {
         Ok(()) => true,
-        Err(error) => error != rustix::io::Errno::NOENT,
+        Err(error) => error != rustix::io::Errno::SRCH,
     }
 }
 
 #[cfg(not(unix))]
-pub fn pid_alive(_pid: u32) -> bool {
-    true
+pub fn pid_alive(pid: u32) -> bool {
+    let pid_text = pid.to_string();
+    let filter = format!("PID eq {pid_text}");
+    std::process::Command::new("tasklist")
+        .args(["/FI", &filter])
+        .output()
+        .map(|output| {
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains(&pid_text)
+        })
+        .unwrap_or(false)
 }
 
 #[cfg(unix)]
-pub fn terminate_pid(pid: u32) {
-    if let Some(pid) = pid_raw(pid) {
-        let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
+pub fn terminate_pid(pid: u32) -> std::io::Result<()> {
+    let Some(pid) = pid_raw(pid) else {
+        return Ok(());
+    };
+    match rustix::process::kill_process_group(pid, rustix::process::Signal::TERM) {
+        Ok(()) | Err(rustix::io::Errno::SRCH) => Ok(()),
+        Err(error) => Err(std::io::Error::from(error)),
     }
 }
 
 #[cfg(not(unix))]
-pub fn terminate_pid(_pid: u32) {}
+pub fn terminate_pid(pid: u32) -> std::io::Result<()> {
+    let pid_text = pid.to_string();
+    let output = std::process::Command::new("taskkill")
+        .args(["/PID", &pid_text, "/T", "/F"])
+        .output()?;
+    if output.status.success() {
+        return Ok(());
+    }
+    Err(std::io::Error::other(
+        String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+    ))
+}
 
 pub fn read_tail(path: &Path, lines: usize) -> Result<Vec<String>> {
     if lines == 0 || !path.exists() {
@@ -1216,5 +1341,86 @@ mod tests {
         assert_eq!(store.worker("worker").unwrap().id, worker.id);
         assert_eq!(store.events().unwrap().len(), 1);
         assert_eq!(current_run(temporary.path()).unwrap(), Some(store.run().id));
+    }
+    #[test]
+    fn cancellation_survives_later_turn_output() {
+        let mut cursor = OutputCursor {
+            cancelled: true,
+            ..OutputCursor::default()
+        };
+        apply_headless_line(
+            &mut cursor,
+            HeadlessLine::Agent {
+                event: AgentEvent::TurnEnded(hl_core::StopReason::Cancelled),
+            },
+        );
+        assert!(cursor.cancelled);
+    }
+
+    #[test]
+    fn reserve_worker_turn_rejects_a_concurrent_send() {
+        let temporary = tempfile::tempdir().unwrap();
+        let mut store = OrchestratorStore::init(
+            temporary.path(),
+            Some("test".into()),
+            None,
+            PathBuf::from("/tmp"),
+        )
+        .unwrap();
+        store
+            .add_worker(
+                "worker".into(),
+                WorkerDriver::structured("hyperlattice", None, None, None),
+                Vec::new(),
+                PathBuf::from("/tmp"),
+                false,
+                None,
+            )
+            .unwrap();
+        let (worker, _, _) = store.reserve_worker_turn("worker").unwrap();
+        assert_eq!(worker.status, WorkerStatus::Running);
+        assert!(store.reserve_worker_turn("worker").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn control_plane_files_are_private() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let temporary = tempfile::tempdir().unwrap();
+        let mut store = OrchestratorStore::init(
+            temporary.path(),
+            Some("test".into()),
+            None,
+            PathBuf::from("/tmp"),
+        )
+        .unwrap();
+        store
+            .append_event(OrchestrationEvent::ContextUpdated { key: "test".into() })
+            .unwrap();
+        let run_dir = temporary.path().join(store.run().id.to_string());
+        assert_eq!(
+            run_dir.metadata().unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            run_dir
+                .join("run.json")
+                .metadata()
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert_eq!(
+            run_dir
+                .join("events.jsonl")
+                .metadata()
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
     }
 }

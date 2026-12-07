@@ -737,6 +737,8 @@ async fn run_cli(args: Args) -> Result<()> {
                     config: paths.config,
                     data: paths.data,
                     engine: engine_name(args.engine),
+                    explicit_config: explicit_config_path,
+                    explicit_data: explicit_data_path,
                 },
                 command,
             )

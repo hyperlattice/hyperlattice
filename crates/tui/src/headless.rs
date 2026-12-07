@@ -100,6 +100,10 @@ enum JsonLine<'a> {
         cwd: &'a PathBuf,
         parent: Option<SessionId>,
     },
+    SessionBound {
+        session: SessionId,
+        resume_session: SessionId,
+    },
     Agent {
         session: SessionId,
         event: &'a AgentEvent,
@@ -387,6 +391,18 @@ async fn execute(
             bail!("engine stopped during the run");
         };
         match event {
+            EngineEvent::SessionBound {
+                session: id,
+                resume_session,
+                ..
+            } if id == session => {
+                if options.json {
+                    emit(&JsonLine::SessionBound {
+                        session,
+                        resume_session,
+                    })?;
+                }
+            }
             EngineEvent::Agent { session: id, event } if id == session => {
                 if options.json {
                     emit(&JsonLine::Agent {

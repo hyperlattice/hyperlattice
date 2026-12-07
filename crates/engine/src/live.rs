@@ -1970,20 +1970,31 @@ impl Live {
         match notice {
             SessionNotice::Bound { session, native_id } => {
                 let mut archived = None;
+                let mut bound = None;
                 if let Some(entry) = self.sessions.get_mut(&session) {
                     entry.native = Some(native_id.clone());
                     entry.fork = None;
                     let account = entry.account;
                     archived = entry.meta.archived.then(|| native_id.clone());
+                    if let Some(record) = self.profiles.get(account) {
+                        bound = Some(history::session_id(&record.slug, &native_id));
+                    }
                     if account != AccountSlot::DevinMain.id()
                         && account != AccountSlot::CursorMain.id()
                         && let Some(record) = self.profiles.get(account)
                     {
-                        self.owners.insert(native_id, record.slug.clone());
+                        self.owners.insert(native_id.clone(), record.slug.clone());
                         if let Ok(text) = toml::to_string(&self.owners) {
                             let _ = write_atomic(&self.profiles.data.join(OWNERS_FILE), &text);
                         }
                     }
+                }
+                if let Some(resume_session) = bound {
+                    self.emit(EngineEvent::SessionBound {
+                        session,
+                        native_id: native_id.clone(),
+                        resume_session,
+                    });
                 }
                 if let Some(native) = archived {
                     self.remember_archived(native, true);
@@ -3378,6 +3389,16 @@ mod tests {
             live.superseded.get(&(entry.account, "native-1".into())),
             Some(&session)
         );
+        assert!(events.try_recv().is_ok_and(|event| matches!(
+            event,
+            EngineEvent::SessionBound {
+                session: id,
+                native_id,
+                resume_session,
+            } if id == session
+                && native_id == "fork-thread"
+                && resume_session == history::session_id("codex-main", "fork-thread")
+        )));
         assert!(events.try_recv().is_ok_and(|event| matches!(
             event,
             EngineEvent::SessionReverted { session: id, turn: 1 } if id == session

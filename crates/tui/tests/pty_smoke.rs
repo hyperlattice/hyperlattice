@@ -558,7 +558,7 @@ fn prompt_history_survives_restarting_the_binary() {
 
     let (_master, child, mut screen) = launch();
     let first = (|| {
-        screen.wait_for("Hyperlattice")?;
+        screen.wait_for("anything")?;
         screen.send(prompt.as_bytes());
         screen.wait_for_prompt(prompt)?;
         screen.send(b"\r");
@@ -573,7 +573,7 @@ fn prompt_history_survives_restarting_the_binary() {
 
     let (_master, child, mut screen) = launch();
     let second = (|| {
-        screen.wait_for("Hyperlattice")?;
+        screen.wait_for("anything")?;
         screen.send(&[0x12]);
         screen.wait_for("Reverse search prompt history")?;
         screen.send(b"across rest");
