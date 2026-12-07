@@ -1499,7 +1499,7 @@ pub fn scan_shared_context_entries<V: ContextEntryVisitor>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn scan_constant_reference_entries<'a, V: ContextEntryVisitor>(
+fn scan_constant_reference_entries<'a, V: ContextEntryVisitor, const WORKER_WIDTH: u8>(
     entry_count: usize,
     worker_reader: &mut Reader<'a>,
     strings: &[&'a str],
@@ -1535,7 +1535,7 @@ fn scan_constant_reference_entries<'a, V: ContextEntryVisitor>(
                 .checked_add(time_delta)
                 .ok_or(ContextCodecError::InvalidVarInt)?;
         }
-        let encoded_worker = u64::from(worker_reader.byte()?);
+        let encoded_worker = worker_reader.fixed_uint(WORKER_WIDTH)?;
         let author_worker = if encoded_worker == 0 {
             None
         } else {
@@ -1668,7 +1668,32 @@ fn scan_shared_context_entry_section<'a, V: ContextEntryVisitor>(
         time_width,
     ) {
         (DELTA_COLUMN, DELTA_COLUMN, 1, 0, 0) => {
-            scan_constant_reference_entries(
+            scan_constant_reference_entries::<V, 1>(
+                entry_count,
+                &mut worker_reader,
+                strings,
+                workers,
+                first_key,
+                key_base,
+                key_modulus,
+                constant_key_delta,
+                first_value,
+                value_base,
+                value_modulus,
+                constant_value_delta,
+                previous_version,
+                previous_time,
+                constant_version_delta,
+                constant_time_delta,
+                visitor,
+            )?;
+            if reader.remaining() != 0 {
+                return Err(ContextCodecError::TrailingBytes(reader.remaining()));
+            }
+            return Ok(());
+        }
+        (DELTA_COLUMN, DELTA_COLUMN, 2, 0, 0) => {
+            scan_constant_reference_entries::<V, 2>(
                 entry_count,
                 &mut worker_reader,
                 strings,

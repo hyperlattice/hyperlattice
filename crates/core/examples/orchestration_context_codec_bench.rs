@@ -146,7 +146,11 @@ fn run_workload(unique_values: bool) {
         .ok()
         .and_then(|value| value.parse().ok())
         .unwrap_or(100_000);
-    let context = context(entries, 64, unique_values);
+    let workers = std::env::var("WORKERS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(64);
+    let context = context(entries, workers, unique_values);
     let json_encode = bench(|| serde_json::to_vec(black_box(&context)).unwrap());
     let json = serde_json::to_vec(&context).unwrap();
     let compact_encode = bench(|| encode_shared_context(black_box(&context)).unwrap());
