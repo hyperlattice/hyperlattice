@@ -73,12 +73,22 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
                         latest = Some(snapshot);
                     }
                     Some(SnapshotFrame::Delta(delta)) => {
-                        if latest
-                            .as_mut()
-                            .is_some_and(|base| apply_snapshot_delta_in_place(base, &delta))
+                        let mut redraw_status = false;
+                        let applied = latest.as_mut().is_some_and(|base| {
+                            let labels_changed = base.session_label != delta.session_label
+                                || base.window_label != delta.window_label;
+                            let locked_before = focused_input_locked(base);
+                            if !apply_snapshot_delta_in_place(base, &delta) {
+                                return false;
+                            }
+                            redraw_status =
+                                labels_changed || locked_before != focused_input_locked(base);
+                            true
+                        });
+                        if applied
                             && let Some(snapshot) = latest.as_ref()
                         {
-                            draw_delta(snapshot, &delta)?;
+                            draw_delta(snapshot, &delta, redraw_status)?;
                         }
                     }
                     None => {}
@@ -295,8 +305,12 @@ fn render_frame(snapshot: &Snapshot, previous: Option<&Snapshot>) -> std::io::Re
     Ok(out)
 }
 
-fn draw_delta(snapshot: &Snapshot, delta: &crate::render::SnapshotDelta) -> Result<()> {
-    let frame = render_frame_delta(snapshot, delta)?;
+fn draw_delta(
+    snapshot: &Snapshot,
+    delta: &crate::render::SnapshotDelta,
+    redraw_status: bool,
+) -> Result<()> {
+    let frame = render_frame_delta(snapshot, delta, redraw_status)?;
     let mut out = std::io::stdout().lock();
     out.write_all(&frame)?;
     out.flush()?;
@@ -306,6 +320,7 @@ fn draw_delta(snapshot: &Snapshot, delta: &crate::render::SnapshotDelta) -> Resu
 fn render_frame_delta(
     snapshot: &Snapshot,
     delta: &crate::render::SnapshotDelta,
+    redraw_status: bool,
 ) -> std::io::Result<Vec<u8>> {
     let capacity = delta
         .panes
@@ -335,20 +350,32 @@ fn render_frame_delta(
             }
         }
     }
-    draw_chrome(&mut out, snapshot)?;
+    if redraw_status {
+        draw_status(&mut out, snapshot)?;
+    }
+    draw_cursor(&mut out, snapshot)?;
     Ok(out)
 }
 
 fn draw_chrome(out: &mut Vec<u8>, snapshot: &Snapshot) -> std::io::Result<()> {
     draw_dividers(out, snapshot)?;
-    let status_y = snapshot.rows;
-    write_move(out, 0, status_y)?;
-    out.write_all(b"\x1b[7m\x1b[2K")?;
-    let locked = snapshot
+    draw_status(out, snapshot)?;
+    draw_cursor(out, snapshot)
+}
+
+fn focused_input_locked(snapshot: &Snapshot) -> bool {
+    snapshot
         .panes
         .iter()
         .find(|pane| pane.focused)
-        .is_some_and(|pane| pane.input_locked);
+        .is_some_and(|pane| pane.input_locked)
+}
+
+fn draw_status(out: &mut Vec<u8>, snapshot: &Snapshot) -> std::io::Result<()> {
+    let status_y = snapshot.rows;
+    write_move(out, 0, status_y)?;
+    out.write_all(b"\x1b[7m\x1b[2K")?;
+    let locked = focused_input_locked(snapshot);
     let status = format!(
         " {} / {}{}  |  Ctrl-B d detach  c window  n/p pane  z zoom  x close ",
         snapshot.session_label,
@@ -357,6 +384,10 @@ fn draw_chrome(out: &mut Vec<u8>, snapshot: &Snapshot) -> std::io::Result<()> {
     );
     out.write_all(status.as_bytes())?;
     out.write_all(b"\x1b[m")?;
+    Ok(())
+}
+
+fn draw_cursor(out: &mut Vec<u8>, snapshot: &Snapshot) -> std::io::Result<()> {
     if let Some(pane) = snapshot
         .panes
         .iter()
@@ -529,11 +560,12 @@ mod tests {
         };
         let mut in_place = before.clone();
         assert!(apply_snapshot_delta_in_place(&mut in_place, &delta));
-        let frame = render_frame_delta(&in_place, &delta).unwrap();
+        let frame = render_frame_delta(&in_place, &delta, false).unwrap();
         let text = String::from_utf8_lossy(&frame);
         assert!(text.contains("second"));
         assert!(!text.contains("stable"));
         assert_eq!(text.matches("\x1b[K").count(), 1);
+        assert!(!text.contains("Ctrl-B"));
     }
 
     #[test]
