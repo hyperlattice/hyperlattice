@@ -52,6 +52,22 @@ fn styled_partial_rows_keep_default_empty_tail() {
 }
 
 #[test]
+fn spanned_plain_inline_rows_trim_default_empty_tail() {
+    let mut parser = vt100::Parser::new(4, 12, 20);
+    parser.process(b"\x1b[32mab\x1b[m");
+
+    let mut data = Vec::new();
+    let ranges = parser
+        .screen()
+        .write_inline_rows(12, 1, b"\x1b[m", &mut data);
+    let row = &data[ranges[0].clone()];
+    assert!(
+        !row.contains(&b' '),
+        "inline row included default trailing blanks: {row:?}"
+    );
+}
+
+#[test]
 fn same_style_jump_write_does_not_fill_the_gap() {
     let mut parser = vt100::Parser::new(4, 12, 20);
     parser.process(b"\x1b[32mab\x1b[1;6Hcd");

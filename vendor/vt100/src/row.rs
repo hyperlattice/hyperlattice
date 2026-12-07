@@ -1267,12 +1267,16 @@ impl Row {
                 start,
                 end,
             } => {
-                let limit = bytes.len().min(width);
+                let mut limit = bytes.len().min(width);
+                let span_end = usize::from(*end).min(limit);
+                while limit > span_end && limit > 0 && bytes[limit - 1] == 0 {
+                    limit -= 1;
+                }
                 if limit == 0 {
                     return;
                 }
                 let span_start = usize::from(*start).min(limit);
-                let span_end = usize::from(*end).min(limit);
+                let span_end = span_end.min(limit);
                 let styled = styled_attrs(cells);
                 let default_attrs = crate::attrs::Attrs::default();
                 for (index, byte) in bytes.iter().enumerate().take(limit) {
