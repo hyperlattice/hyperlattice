@@ -25,11 +25,11 @@ enum StreamMessageKind {
 }
 
 impl StreamMessageKind {
-    fn as_str(self) -> &'static str {
+    fn key_prefix(self) -> char {
         match self {
-            Self::AgentMessage => "agent-message",
-            Self::AgentThought => "agent-thought",
-            Self::UserMessage => "user-message",
+            Self::AgentMessage => 'a',
+            Self::AgentThought => 't',
+            Self::UserMessage => 'u',
         }
     }
 }
@@ -158,7 +158,7 @@ fn append_streamed_message(
     if text.is_empty() {
         return;
     }
-    let event_id = write_streamed_event_id(key_scratch, session_id, kind, message_id);
+    let event_id = write_streamed_event_id(key_scratch, kind, message_id);
     caches.ensure_shared(session_id).tail_mut().append_live(
         event_id,
         source,
@@ -176,7 +176,7 @@ fn replace_streamed_message(
     text: &str,
     source: MessageSource,
 ) {
-    let event_id = write_streamed_event_id(key_scratch, session_id, kind, message_id);
+    let event_id = write_streamed_event_id(key_scratch, kind, message_id);
     caches.ensure_shared(session_id).tail_mut().replace_live(
         event_id,
         source,
@@ -187,15 +187,11 @@ fn replace_streamed_message(
 
 fn write_streamed_event_id<'a>(
     scratch: &'a mut String,
-    session_id: &str,
     kind: StreamMessageKind,
     message_id: &str,
 ) -> &'a str {
     scratch.clear();
-    scratch.push_str("acp:");
-    scratch.push_str(session_id);
-    scratch.push(':');
-    scratch.push_str(kind.as_str());
+    scratch.push(kind.key_prefix());
     scratch.push(':');
     scratch.push_str(message_id);
     scratch
@@ -676,18 +672,18 @@ mod tests {
         let prefix = "m".repeat(300);
         let first = write_streamed_event_id(
             &mut scratch,
-            "devin-one",
             StreamMessageKind::AgentMessage,
             &format!("{prefix}-one"),
         )
         .to_owned();
         let second = write_streamed_event_id(
             &mut scratch,
-            "devin-one",
             StreamMessageKind::AgentMessage,
             &format!("{prefix}-two"),
         );
         assert_ne!(first, second);
+        assert!(!first.contains("devin-one"));
+        assert_eq!(first.len(), prefix.len() + 6);
     }
 
     #[test]
