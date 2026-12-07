@@ -6,9 +6,13 @@ use hashbrown::HashMap;
 use std::fmt;
 use std::sync::Arc;
 
+use crate::codec::{
+    BinaryError, Reader, chunk_uint, integer_width, unzigzag, write_fixed_uint, write_svarint,
+    write_uvarint, zigzag,
+};
+
 const MAGIC: &[u8; 4] = b"HLUC";
 const VERSION: u8 = 1;
-const MAX_VARINT_BYTES: usize = 10;
 pub const MAX_COMPRESSED_CONTEXT_UPDATE_EXPANSION: usize = 256 * 1024 * 1024;
 
 #[derive(Debug)]
@@ -64,45 +68,15 @@ impl fmt::Display for ContextUpdateCodecError {
 
 impl std::error::Error for ContextUpdateCodecError {}
 
-fn write_uvarint(out: &mut Vec<u8>, mut value: u64) {
-    while value >= 0x80 {
-        out.push((value as u8 & 0x7f) | 0x80);
-        value >>= 7;
-    }
-    out.push(value as u8);
-}
-
-fn zigzag(value: i64) -> u64 {
-    ((value << 1) ^ (value >> 63)) as u64
-}
-
-fn unzigzag(value: u64) -> i64 {
-    ((value >> 1) as i64) ^ -((value & 1) as i64)
-}
-
-fn write_svarint(out: &mut Vec<u8>, value: i64) {
-    write_uvarint(out, zigzag(value));
-}
-
-fn integer_width(maximum: u64) -> u8 {
-    if maximum <= u64::from(u8::MAX) {
-        1
-    } else if maximum <= u64::from(u16::MAX) {
-        2
-    } else if maximum <= u64::from(u32::MAX) {
-        4
-    } else {
-        8
-    }
-}
-
-fn write_fixed_uint(out: &mut Vec<u8>, value: u64, width: u8) {
-    match width {
-        1 => out.push(value as u8),
-        2 => out.extend_from_slice(&(value as u16).to_le_bytes()),
-        4 => out.extend_from_slice(&(value as u32).to_le_bytes()),
-        8 => out.extend_from_slice(&value.to_le_bytes()),
-        _ => unreachable!("invalid integer width"),
+impl From<BinaryError> for ContextUpdateCodecError {
+    fn from(err: BinaryError) -> Self {
+        match err {
+            BinaryError::Truncated => Self::Truncated,
+            BinaryError::InvalidUtf8 => Self::InvalidUtf8,
+            BinaryError::InvalidVarInt
+            | BinaryError::InvalidWidth
+            | BinaryError::InvalidBool(_) => Self::InvalidVarInt,
+        }
     }
 }
 
@@ -251,7 +225,7 @@ pub fn encode_context_update_journal(
     }
 
     for update in updates {
-        write_fixed_uint(&mut out, scope_indices[&update.scope], scope_width);
+        write_fixed_uint(&mut out, scope_indices[&update.scope], scope_width)?;
     }
     for update in updates {
         let encoded = update
@@ -259,14 +233,14 @@ pub fn encode_context_update_journal(
             .as_ref()
             .map(|subject| u64::from(interner.indices[subject.as_ref()]) + 1)
             .unwrap_or(0);
-        write_fixed_uint(&mut out, encoded, subject_width);
+        write_fixed_uint(&mut out, encoded, subject_width)?;
     }
     for update in updates {
         let encoded = update
             .worker
             .map(|worker| worker_indices[&worker] + 1)
             .unwrap_or(0);
-        write_fixed_uint(&mut out, encoded, worker_width);
+        write_fixed_uint(&mut out, encoded, worker_width)?;
     }
     for update in updates {
         out.push(match update.kind {
@@ -279,99 +253,15 @@ pub fn encode_context_update_journal(
     }
     if sequence_width != 0 {
         for delta in sequence_deltas {
-            write_fixed_uint(&mut out, delta, sequence_width);
+            write_fixed_uint(&mut out, delta, sequence_width)?;
         }
     }
     if time_width != 0 {
         for delta in time_deltas {
-            write_fixed_uint(&mut out, delta, time_width);
+            write_fixed_uint(&mut out, delta, time_width)?;
         }
     }
     Ok(out)
-}
-
-struct Reader<'a> {
-    bytes: &'a [u8],
-    position: usize,
-}
-
-impl<'a> Reader<'a> {
-    fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, position: 0 }
-    }
-
-    fn remaining(&self) -> usize {
-        self.bytes.len() - self.position
-    }
-
-    fn byte(&mut self) -> Result<u8, ContextUpdateCodecError> {
-        let byte = *self
-            .bytes
-            .get(self.position)
-            .ok_or(ContextUpdateCodecError::Truncated)?;
-        self.position += 1;
-        Ok(byte)
-    }
-
-    fn bytes(&mut self, len: usize) -> Result<&'a [u8], ContextUpdateCodecError> {
-        if self.remaining() < len {
-            return Err(ContextUpdateCodecError::Truncated);
-        }
-        let start = self.position;
-        self.position += len;
-        Ok(&self.bytes[start..start + len])
-    }
-
-    fn fixed_uint(&mut self, width: u8) -> Result<u64, ContextUpdateCodecError> {
-        match width {
-            1 => Ok(u64::from(self.byte()?)),
-            2 => Ok(u64::from(u16::from_le_bytes(
-                self.bytes(2)?.try_into().unwrap(),
-            ))),
-            4 => Ok(u64::from(u32::from_le_bytes(
-                self.bytes(4)?.try_into().unwrap(),
-            ))),
-            8 => Ok(u64::from_le_bytes(self.bytes(8)?.try_into().unwrap())),
-            _ => Err(ContextUpdateCodecError::InvalidVarInt),
-        }
-    }
-
-    fn uuid(&mut self) -> Result<uuid::Uuid, ContextUpdateCodecError> {
-        Ok(uuid::Uuid::from_bytes(self.bytes(16)?.try_into().unwrap()))
-    }
-
-    fn uvarint(&mut self) -> Result<u64, ContextUpdateCodecError> {
-        let first = self.byte()?;
-        if first < 0x80 {
-            return Ok(u64::from(first));
-        }
-        let mut value = u64::from(first & 0x7f);
-        for shift in (7..MAX_VARINT_BYTES * 7).step_by(7) {
-            let byte = self.byte()?;
-            let low = u64::from(byte & 0x7f);
-            if shift == 63 && low > 1 {
-                return Err(ContextUpdateCodecError::InvalidVarInt);
-            }
-            value |= low << shift;
-            if byte & 0x80 == 0 {
-                return Ok(value);
-            }
-        }
-        Err(ContextUpdateCodecError::InvalidVarInt)
-    }
-
-    fn count(&mut self) -> Result<usize, ContextUpdateCodecError> {
-        let count =
-            usize::try_from(self.uvarint()?).map_err(|_| ContextUpdateCodecError::InvalidVarInt)?;
-        if count > self.remaining() {
-            return Err(ContextUpdateCodecError::Truncated);
-        }
-        Ok(count)
-    }
-
-    fn svarint(&mut self) -> Result<i64, ContextUpdateCodecError> {
-        Ok(unzigzag(self.uvarint()?))
-    }
 }
 
 fn read_borrowed_string_table<'a>(
@@ -625,17 +515,6 @@ fn optional_worker_at(
         .ok_or(ContextUpdateCodecError::InvalidVarInt)
 }
 
-#[inline(always)]
-fn chunk_uint<const WIDTH: u8>(chunk: &[u8]) -> u64 {
-    match WIDTH {
-        1 => u64::from(chunk[0]),
-        2 => u64::from(u16::from_le_bytes(chunk.try_into().unwrap())),
-        4 => u64::from(u32::from_le_bytes(chunk.try_into().unwrap())),
-        8 => u64::from_le_bytes(chunk.try_into().unwrap()),
-        _ => unreachable!("invalid integer width"),
-    }
-}
-
 fn scan_columns_fixed<
     V: ContextUpdateJournalVisitor,
     const SCOPE_WIDTH: u8,
@@ -683,7 +562,7 @@ fn scan_columns_fixed<
                     sequence_chunks
                         .next()
                         .ok_or(ContextUpdateCodecError::Truncated)?,
-                ))
+                )?)
             };
             sequence = ((sequence as i64).wrapping_add(sequence_delta)) as u64;
             let time_delta = if TIME_WIDTH == 0 {
@@ -693,7 +572,7 @@ fn scan_columns_fixed<
                     time_chunks
                         .next()
                         .ok_or(ContextUpdateCodecError::Truncated)?,
-                ))
+                )?)
             };
             nanos = nanos
                 .checked_add(time_delta)
@@ -707,7 +586,7 @@ fn scan_columns_fixed<
                     scope_chunks
                         .next()
                         .ok_or(ContextUpdateCodecError::Truncated)?,
-                ),
+                )?,
             )?,
             kind_at(
                 kind_bytes
@@ -721,7 +600,7 @@ fn scan_columns_fixed<
                     subject_chunks
                         .next()
                         .ok_or(ContextUpdateCodecError::Truncated)?,
-                ),
+                )?,
             )?,
             optional_worker_at(
                 &header.workers,
@@ -729,7 +608,7 @@ fn scan_columns_fixed<
                     worker_chunks
                         .next()
                         .ok_or(ContextUpdateCodecError::Truncated)?,
-                ),
+                )?,
             )?,
             CompactTimestamp(nanos),
         );
@@ -961,10 +840,8 @@ pub fn decode_context_update_journal_lz4_with_limit(
     bytes: &[u8],
     maximum_uncompressed_bytes: usize,
 ) -> Result<Vec<u8>, ContextUpdateCodecError> {
-    if bytes.len() < 4 {
-        return Err(ContextUpdateCodecError::InvalidCompression);
-    }
-    let uncompressed_bytes = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
+    let uncompressed_bytes = crate::codec::uncompressed_len(bytes)
+        .map_err(|_| ContextUpdateCodecError::InvalidCompression)?;
     if uncompressed_bytes > maximum_uncompressed_bytes {
         return Err(ContextUpdateCodecError::CompressedUpdatesTooLarge {
             uncompressed_bytes,
