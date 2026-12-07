@@ -144,8 +144,12 @@ struct ReferenceColumn {
     deltas: Vec<u64>,
 }
 
-fn analyze_reference_column(references: &[u64], absolute_width: u8) -> ReferenceColumn {
-    if references.len() < 2 {
+fn analyze_reference_column(
+    entry_count: usize,
+    reference_at: &impl Fn(usize) -> u64,
+    absolute_width: u8,
+) -> ReferenceColumn {
+    if entry_count < 2 {
         return ReferenceColumn {
             width_byte: absolute_width,
             first: 0,
@@ -155,20 +159,41 @@ fn analyze_reference_column(references: &[u64], absolute_width: u8) -> Reference
             deltas: Vec::new(),
         };
     }
-    let base = *references.iter().min().unwrap_or(&0);
-    let maximum_reference = *references.iter().max().unwrap_or(&0);
-    let ring = maximum_reference - base + 1;
-    let mut deltas = Vec::with_capacity(references.len() - 1);
-    let mut maximum_delta = 0u64;
-    for pair in references.windows(2) {
-        let delta = zigzag(modular_delta(pair[0] - base, pair[1] - base, ring));
-        maximum_delta = maximum_delta.max(delta);
-        deltas.push(delta);
+    let mut base = u64::MAX;
+    let mut maximum_reference = 0u64;
+    for index in 0..entry_count {
+        let reference = reference_at(index);
+        base = base.min(reference);
+        maximum_reference = maximum_reference.max(reference);
     }
-    let constant_delta = if deltas.iter().all(|delta| *delta == deltas[0]) {
-        Some(deltas[0])
+    let ring = maximum_reference - base + 1;
+    let mut maximum_delta = 0u64;
+    let mut first_delta = None;
+    let mut constant = true;
+    let mut previous = reference_at(0) - base;
+    for index in 1..entry_count {
+        let current = reference_at(index) - base;
+        let delta = zigzag(modular_delta(previous, current, ring));
+        maximum_delta = maximum_delta.max(delta);
+        if let Some(first) = first_delta {
+            constant &= delta == first;
+        } else {
+            first_delta = Some(delta);
+        }
+        previous = current;
+    }
+    let constant_delta = constant.then_some(first_delta.unwrap_or(0));
+    let deltas = if constant_delta.is_some() {
+        Vec::new()
     } else {
-        None
+        let mut deltas = Vec::with_capacity(entry_count - 1);
+        let mut previous = reference_at(0) - base;
+        for index in 1..entry_count {
+            let current = reference_at(index) - base;
+            deltas.push(zigzag(modular_delta(previous, current, ring)));
+            previous = current;
+        }
+        deltas
     };
     let delta_width = constant_delta
         .map(|_| 0)
@@ -176,7 +201,7 @@ fn analyze_reference_column(references: &[u64], absolute_width: u8) -> Reference
     if delta_width < absolute_width {
         ReferenceColumn {
             width_byte: DELTA_COLUMN | delta_width,
-            first: references[0],
+            first: reference_at(0),
             base,
             modulus: ring,
             constant_delta: constant_delta.unwrap_or(0),
@@ -206,7 +231,12 @@ fn write_reference_header(out: &mut Vec<u8>, column: &ReferenceColumn) {
     }
 }
 
-fn write_reference_column(out: &mut Vec<u8>, references: &[u64], column: &ReferenceColumn) {
+fn write_reference_column(
+    out: &mut Vec<u8>,
+    entry_count: usize,
+    reference_at: &impl Fn(usize) -> u64,
+    column: &ReferenceColumn,
+) {
     let width = column.width_byte & !DELTA_COLUMN;
     if column.width_byte & DELTA_COLUMN != 0 {
         if width != 0 {
@@ -215,8 +245,8 @@ fn write_reference_column(out: &mut Vec<u8>, references: &[u64], column: &Refere
             }
         }
     } else {
-        for reference in references {
-            write_fixed_uint(out, *reference, width);
+        for index in 0..entry_count {
+            write_fixed_uint(out, reference_at(index), width);
         }
     }
 }
@@ -295,28 +325,20 @@ pub fn encode_context_entry_journal(
         time_deltas.push(time_delta);
     }
 
-    let key_references = entries
-        .iter()
-        .map(|entry| u64::from(interner.indices[entry.key.as_ref()]))
-        .collect::<Vec<_>>();
-    let value_references = entries
-        .iter()
-        .map(|entry| u64::from(interner.indices[entry.value.as_ref()]))
-        .collect::<Vec<_>>();
-    let worker_references = entries
-        .iter()
-        .map(|entry| {
-            entry
-                .author_worker
-                .map(|worker| worker_indices[&worker] + 1)
-                .unwrap_or(0)
-        })
-        .collect::<Vec<_>>();
+    let key_reference_at = |index: usize| u64::from(interner.indices[entries[index].key.as_ref()]);
+    let value_reference_at =
+        |index: usize| u64::from(interner.indices[entries[index].value.as_ref()]);
+    let worker_reference_at = |index: usize| {
+        entries[index]
+            .author_worker
+            .map(|worker| worker_indices[&worker] + 1)
+            .unwrap_or(0)
+    };
     let string_width = integer_width(interner.values.len().saturating_sub(1) as u64);
     let worker_width = integer_width(workers.len() as u64);
-    let key_column = analyze_reference_column(&key_references, string_width);
-    let value_column = analyze_reference_column(&value_references, string_width);
-    let worker_column = analyze_reference_column(&worker_references, worker_width);
+    let key_column = analyze_reference_column(entries.len(), &key_reference_at, string_width);
+    let value_column = analyze_reference_column(entries.len(), &value_reference_at, string_width);
+    let worker_column = analyze_reference_column(entries.len(), &worker_reference_at, worker_width);
     let constant_version_delta = if !version_deltas.is_empty()
         && version_deltas
             .iter()
@@ -369,9 +391,14 @@ pub fn encode_context_entry_journal(
     write_reference_header(&mut out, &key_column);
     write_reference_header(&mut out, &value_column);
     write_reference_header(&mut out, &worker_column);
-    write_reference_column(&mut out, &key_references, &key_column);
-    write_reference_column(&mut out, &value_references, &value_column);
-    write_reference_column(&mut out, &worker_references, &worker_column);
+    write_reference_column(&mut out, entries.len(), &key_reference_at, &key_column);
+    write_reference_column(&mut out, entries.len(), &value_reference_at, &value_column);
+    write_reference_column(
+        &mut out,
+        entries.len(),
+        &worker_reference_at,
+        &worker_column,
+    );
     if version_width != 0 {
         for delta in version_deltas {
             write_fixed_uint(&mut out, delta, version_width);
