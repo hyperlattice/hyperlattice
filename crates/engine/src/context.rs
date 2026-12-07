@@ -469,7 +469,13 @@ impl ContextStore {
              ORDER BY key
              LIMIT ?3"
         ))?;
-        let sqlite_limit = limit.map(|limit| limit as i64).unwrap_or(-1);
+        let sqlite_limit = limit
+            .map(i64::try_from)
+            .transpose()
+            .map_err(|_| {
+                ContextError::InvalidInput("context list limit exceeds SQLite range".into())
+            })?
+            .unwrap_or(-1);
         let mut rows = statement.query(params![run.to_string(), bound, sqlite_limit])?;
         let mut summaries = Vec::new();
         while let Some(row) = rows.next()? {
@@ -1545,6 +1551,11 @@ mod tests {
             .unwrap();
         let keys: Vec<_> = next.iter().map(|entry| entry.key.as_str()).collect();
         assert_eq!(keys, ["alps"]);
+        assert!(
+            store
+                .entry_summaries_page(run, None, None, Some(usize::MAX))
+                .is_err()
+        );
     }
 
     #[test]
