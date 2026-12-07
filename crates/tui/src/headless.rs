@@ -164,7 +164,9 @@ async fn wait_for_launch_gate() -> Result<()> {
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    bail!("orchestrated worker launch was not released")
+    // An unreleased launch was never committed to the control plane. Exit
+    // silently so its output files cannot poison a later committed turn.
+    std::process::exit(2);
 }
 
 pub async fn run(engine: EngineHandle, options: ExecOptions) -> Result<i32> {
