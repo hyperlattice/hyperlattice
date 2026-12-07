@@ -392,7 +392,10 @@ mod tests {
         let removed = stored_session("session:source");
         persistence.upsert_session(&removed).unwrap();
         persistence
-            .write_session_batch(std::slice::from_ref(&moved), &[removed.id.clone()])
+            .write_session_batch(
+                std::slice::from_ref(&moved),
+                std::slice::from_ref(&removed.id),
+            )
             .unwrap();
         let sessions = load_persisted_sessions(temp.path());
         assert_eq!(sessions.len(), 1);
