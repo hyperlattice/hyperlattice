@@ -441,10 +441,12 @@ pub(super) fn shared_literal_filter_prefix(prefixes: &[&str]) -> String {
         }
         shared.truncate(shared_len);
     }
-    if let Some(last_separator) = shared.rfind('/') {
-        shared.truncate(last_separator);
-    } else if prefixes.len() > 1 {
-        shared.clear();
+    if prefixes.len() > 1 && prefixes.iter().any(|prefix| *prefix != *first) {
+        if let Some(last_separator) = shared.rfind('/') {
+            shared.truncate(last_separator);
+        } else {
+            shared.clear();
+        }
     }
     shared
 }
@@ -1381,6 +1383,14 @@ mod tests {
         assert_eq!(
             shared_literal_filter_prefix(&["src/café/**", "src/cafê/**"]),
             "src"
+        );
+        assert_eq!(
+            shared_literal_filter_prefix(&["src/feature"]),
+            "src/feature"
+        );
+        assert_eq!(
+            shared_literal_filter_prefix(&["src/feature", "src/feature"]),
+            "src/feature"
         );
     }
 
