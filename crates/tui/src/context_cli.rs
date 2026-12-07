@@ -348,7 +348,9 @@ pub fn run(data_dir: PathBuf, command: ContextCommand) -> Result<()> {
             worker,
             worker_id,
             json,
-        } => commands::handoff(&mut store, scope, summary, files, branch, status, questions, worker, worker_id, json),
+        } => commands::handoff(
+            &mut store, scope, summary, files, branch, status, questions, worker, worker_id, json,
+        ),
         ContextCommand::Watch {
             scope,
             json,
@@ -356,9 +358,8 @@ pub fn run(data_dir: PathBuf, command: ContextCommand) -> Result<()> {
             once,
             interval_ms,
         } => commands::watch(&mut store, scope, json, after, once, interval_ms),
-        ContextCommand::Preamble {
-            scope,
-            max_bytes,
-        } => commands::preamble(&mut store, scope, max_bytes),
+        ContextCommand::Preamble { scope, max_bytes } => {
+            commands::preamble(&mut store, scope, max_bytes)
+        }
     }
 }
