@@ -439,3 +439,55 @@ fn context_rejects_missing_run_and_invalid_keys() {
         "{stderr}"
     );
 }
+
+#[test]
+fn watch_can_coalesce_repeated_subjects() {
+    let dir = tempfile::tempdir().unwrap();
+    for (key, value) in [("alpha", "first"), ("alpha", "second"), ("beta", "value")] {
+        assert_ok(&context(
+            dir.path(),
+            "worker-a",
+            &["set", key, value, "--run", RUN],
+        ));
+    }
+
+    let output = context(
+        dir.path(),
+        "reader",
+        &[
+            "watch",
+            "--run",
+            RUN,
+            "--after",
+            "0",
+            "--once",
+            "--json",
+            "--coalesce",
+        ],
+    );
+    assert_ok(&output);
+    let events = json_lines(&output);
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0]["subject"], "alpha");
+    assert_eq!(events[1]["subject"], "beta");
+    assert!(events[0]["sequence"].as_u64().unwrap() < events[1]["sequence"].as_u64().unwrap());
+
+    let output = context(
+        dir.path(),
+        "reader",
+        &[
+            "watch",
+            "--run",
+            RUN,
+            "--after",
+            "2",
+            "--once",
+            "--json",
+            "--coalesce",
+        ],
+    );
+    assert_ok(&output);
+    let events = json_lines(&output);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["subject"], "beta");
+}

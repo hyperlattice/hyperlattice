@@ -269,6 +269,80 @@ impl ContextStore {
     }
 
 
+    pub fn coalesced_updates_since(
+        &self,
+        scope: ContextScope,
+        after_sequence: u64,
+        limit: usize,
+    ) -> Result<Vec<ContextUpdate>> {
+        self.coalesced_updates(scope, None, after_sequence, limit)
+    }
+
+
+    pub fn coalesced_updates_since_kind(
+        &self,
+        scope: ContextScope,
+        kind: ContextUpdateKind,
+        after_sequence: u64,
+        limit: usize,
+    ) -> Result<Vec<ContextUpdate>> {
+        self.coalesced_updates(scope, Some(kind), after_sequence, limit)
+    }
+
+
+    pub(super) fn coalesced_updates(
+        &self,
+        scope: ContextScope,
+        kind: Option<ContextUpdateKind>,
+        after_sequence: u64,
+        limit: usize,
+    ) -> Result<Vec<ContextUpdate>> {
+        let mut sql = String::from(
+            "SELECT e.id, e.kind, e.key, e.worker, e.updated_at
+             FROM (
+                SELECT id, kind FROM context_latest_events
+                WHERE scope = ?1 AND id > ?2",
+        );
+        let mut bindings = vec![
+            rusqlite::types::Value::from(scope.storage_key()),
+            rusqlite::types::Value::from(after_sequence as i64),
+        ];
+        if let Some(kind) = kind {
+            sql.push_str(" AND kind = ?3");
+            bindings.push(kind.slug().to_owned().into());
+        }
+        sql.push_str(&format!(
+            " ORDER BY id LIMIT ?{}\n             ) latest
+             JOIN context_events e ON e.id = latest.id
+             ORDER BY e.id",
+            bindings.len() + 1
+        ));
+        bindings.push((limit as i64).into());
+        let mut statement = self.connection.prepare_cached(&sql)?;
+        let rows = statement.query_map(params_from_iter(bindings), |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, i64>(4)?,
+            ))
+        })?;
+        rows.map(|row| {
+            let (sequence, kind, key, worker, updated_at) = row?;
+            Ok(ContextUpdate {
+                sequence: sequence as u64,
+                scope,
+                kind: parse_update_kind(&kind)?,
+                subject: key.map(|key| shared_text(&key)),
+                worker: parse_optional_worker_id(worker)?,
+                updated_at: time(updated_at),
+            })
+        })
+        .collect()
+    }
+
+
     pub fn latest_sequence(&self, scope: ContextScope) -> Result<u64> {
         let sequence: Option<i64> = self.connection.query_row(
             "SELECT MAX(id) FROM context_events WHERE scope = ?1",

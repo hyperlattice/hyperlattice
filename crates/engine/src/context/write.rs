@@ -94,14 +94,31 @@ impl ContextStore {
                 worker TEXT,
                 updated_at INTEGER NOT NULL
             ) STRICT;
+            CREATE TABLE IF NOT EXISTS context_migrations (
+                name TEXT PRIMARY KEY,
+                applied_at INTEGER NOT NULL
+            ) STRICT;
+            CREATE TABLE IF NOT EXISTS context_latest_events (
+                scope TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                subject_key TEXT NOT NULL,
+                subject_worker TEXT NOT NULL,
+                id INTEGER NOT NULL,
+                PRIMARY KEY(scope, kind, subject_key, subject_worker)
+            ) STRICT, WITHOUT ROWID;
             CREATE INDEX IF NOT EXISTS entries_key_versions
                 ON entries(scope, key, version);
             CREATE INDEX IF NOT EXISTS context_events_scope_id
                 ON context_events(scope, id);
             CREATE INDEX IF NOT EXISTS context_events_scope_kind_id
-                ON context_events(scope, kind, id);",
+                ON context_events(scope, kind, id);
+            CREATE INDEX IF NOT EXISTS context_latest_events_scope_id
+                ON context_latest_events(scope, id);
+            CREATE INDEX IF NOT EXISTS context_latest_events_scope_kind_id
+                ON context_latest_events(scope, kind, id);",
         )?;
         migrate_context_schema(&mut connection)?;
+        ensure_latest_event_projection(&mut connection)?;
         connection.execute_batch(
             "CREATE INDEX IF NOT EXISTS handoffs_scope_preamble
                 ON handoffs(scope, updated_at DESC, worker, verification_status, summary_preview);",

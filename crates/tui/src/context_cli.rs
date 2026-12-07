@@ -200,6 +200,8 @@ pub enum ContextCommand {
         once: bool,
         #[arg(long, value_enum, help = "Only print this update kind")]
         kind: Option<CliContextUpdateKind>,
+        #[arg(long, help = "Only print the latest update for each subject")]
+        coalesce: bool,
         #[arg(long, default_value_t = 250, help = "Polling interval in milliseconds")]
         interval_ms: u64,
     },
@@ -353,8 +355,9 @@ pub fn run(data_dir: PathBuf, command: ContextCommand) -> Result<()> {
             after,
             once,
             kind,
+            coalesce,
             interval_ms,
-        } => commands::watch(&mut store, scope, json, after, once, kind, interval_ms),
+        } => commands::watch(&mut store, scope, json, after, once, kind, coalesce, interval_ms),
         ContextCommand::Preamble {
             scope,
             max_bytes,

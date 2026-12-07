@@ -138,7 +138,7 @@ pub(super) fn handoff(store: &mut ContextStore, scope: ContextScopeArgs, summary
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn watch(store: &mut ContextStore, scope: ContextScopeArgs, json: bool, after: Option<u64>, once: bool, kind: Option<CliContextUpdateKind>, interval_ms: u64) -> Result<()> {
+pub(super) fn watch(store: &mut ContextStore, scope: ContextScopeArgs, json: bool, after: Option<u64>, once: bool, kind: Option<CliContextUpdateKind>, coalesce: bool, interval_ms: u64) -> Result<()> {
             let scope = scope.resolve()?;
             let mut sequence = match after {
                 Some(after) => after,
@@ -148,14 +148,24 @@ pub(super) fn watch(store: &mut ContextStore, scope: ContextScopeArgs, json: boo
             };
             const WATCH_BATCH_SIZE: usize = 100;
             loop {
-                let updates = if let Some(kind) = kind {
-                    store
+                let updates = match (kind, coalesce) {
+                    (Some(kind), true) => store
+                        .coalesced_updates_since_kind(
+                            scope,
+                            kind.into(),
+                            sequence,
+                            WATCH_BATCH_SIZE,
+                        )
+                        .map_err(|error| eyre!("{error}"))?,
+                    (Some(kind), false) => store
                         .updates_since_kind(scope, kind.into(), sequence, WATCH_BATCH_SIZE)
-                        .map_err(|error| eyre!("{error}"))?
-                } else {
-                    store
+                        .map_err(|error| eyre!("{error}"))?,
+                    (None, true) => store
+                        .coalesced_updates_since(scope, sequence, WATCH_BATCH_SIZE)
+                        .map_err(|error| eyre!("{error}"))?,
+                    (None, false) => store
                         .updates_since(scope, sequence, WATCH_BATCH_SIZE)
-                        .map_err(|error| eyre!("{error}"))?
+                        .map_err(|error| eyre!("{error}"))?,
                 };
                 let page_len = updates.len();
                 for update in updates {

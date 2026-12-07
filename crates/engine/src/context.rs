@@ -3,7 +3,9 @@ use hl_core::{
     ContextEntry, ContextScope, ContextUpdate, ContextUpdateKind, HandoffRecord, OwnershipRecord,
     RunBrief, SharedContext, SharedText, VerificationStatus, WorkerId, WorkerLabel,
 };
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{
+    Connection, OptionalExtension, Transaction, TransactionBehavior, params, params_from_iter,
+};
 use serde_json::json;
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -102,6 +104,39 @@ use migrate::{table_exists, table_has_column};
 
 
 
+pub(super) fn ensure_latest_event_projection(connection: &mut Connection) -> Result<()> {
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let applied: Option<i64> = transaction
+        .query_row(
+            "SELECT applied_at FROM context_migrations WHERE name = 'latest-events-v1'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if applied.is_some() {
+        transaction.commit()?;
+        return Ok(());
+    }
+    transaction.execute(
+        "INSERT OR REPLACE INTO context_latest_events(scope, kind, subject_key, subject_worker, id)
+         SELECT scope, kind,
+                CASE WHEN kind = 'entry' THEN COALESCE(key, '') ELSE '' END,
+                CASE WHEN kind IN ('handoff', 'ownership') THEN COALESCE(worker, '') ELSE '' END,
+                MAX(id)
+         FROM context_events
+         GROUP BY scope, kind,
+                  CASE WHEN kind = 'entry' THEN COALESCE(key, '') ELSE '' END,
+                  CASE WHEN kind IN ('handoff', 'ownership') THEN COALESCE(worker, '') ELSE '' END",
+        [],
+    )?;
+    transaction.execute(
+        "INSERT INTO context_migrations(name, applied_at) VALUES ('latest-events-v1', ?1)",
+        params![now_ms()],
+    )?;
+    transaction.commit()?;
+    Ok(())
+}
+
 
 pub(super) fn ensure_private_file(path: &Path) -> Result<()> {
     let mut options = std::fs::OpenOptions::new();
@@ -155,18 +190,30 @@ pub(super) fn insert_event(
     worker: Option<&str>,
     updated_at: i64,
 ) -> Result<()> {
-    transaction
+    let kind_name = update_kind_name(kind);
+    let (subject_key, subject_worker) = match kind {
+        ContextUpdateKind::Entry => (key.unwrap_or(""), ""),
+        ContextUpdateKind::Handoff | ContextUpdateKind::Ownership => ("", worker.unwrap_or("")),
+        ContextUpdateKind::RunCreated | ContextUpdateKind::Brief => ("", ""),
+    };
+    let id = transaction
         .prepare_cached(
             "INSERT INTO context_events(scope, kind, key, worker, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             RETURNING id",
         )?
-        .execute(params![
-            scope,
-            update_kind_name(kind),
-            key,
-            worker,
-            updated_at
-        ])?;
+        .query_row(params![scope, kind_name, key, worker, updated_at], |row| {
+            row.get::<_, i64>(0)
+        })?;
+    transaction
+        .prepare_cached(
+            "INSERT INTO context_latest_events(scope, kind, subject_key, subject_worker, id)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(scope, kind, subject_key, subject_worker) DO UPDATE SET
+                id = excluded.id
+             WHERE excluded.id > context_latest_events.id",
+        )?
+        .execute(params![scope, kind_name, subject_key, subject_worker, id])?;
     Ok(())
 }
 
@@ -643,6 +690,60 @@ mod tests {
             .unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].subject.as_deref(), Some("second"));
+    }
+
+    #[test]
+    fn coalesced_updates_return_only_latest_subject_events() {
+        let (_dir, mut store) = store();
+        store.set_brief(scope(), "goal", &[], &[]).unwrap();
+        let (worker, _) = labeled_worker("writer");
+        store.set_entry(scope(), "alpha", "first", None).unwrap();
+        store
+            .set_entry(scope(), "alpha", "second", Some(&worker))
+            .unwrap();
+        store.set_entry(scope(), "beta", "value", None).unwrap();
+
+        let updates = store.coalesced_updates_since(scope(), 0, 10).unwrap();
+        assert_eq!(updates.len(), 3);
+        assert_eq!(updates[1].subject.as_deref(), Some("alpha"));
+        assert_eq!(updates[2].subject.as_deref(), Some("beta"));
+        assert!(updates[1].sequence < updates[2].sequence);
+
+        let entries = store
+            .coalesced_updates_since_kind(scope(), ContextUpdateKind::Entry, 0, 10)
+            .unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].subject.as_deref(), Some("alpha"));
+        let after_alpha = entries[0].sequence;
+        let entries = store
+            .coalesced_updates_since_kind(scope(), ContextUpdateKind::Entry, after_alpha, 10)
+            .unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].subject.as_deref(), Some("beta"));
+    }
+
+    #[test]
+    fn latest_event_projection_is_backfilled_for_existing_databases() {
+        let (dir, mut store) = store();
+        let (worker, _) = labeled_worker("writer");
+        store.set_entry(scope(), "alpha", "first", None).unwrap();
+        store
+            .set_entry(scope(), "alpha", "second", Some(&worker))
+            .unwrap();
+        drop(store);
+        let connection = rusqlite::Connection::open(dir.path().join("context.sqlite3")).unwrap();
+        connection
+            .execute_batch(
+                "DELETE FROM context_latest_events;
+                 DELETE FROM context_migrations WHERE name = 'latest-events-v1';",
+            )
+            .unwrap();
+        drop(connection);
+
+        let store = ContextStore::open(dir.path()).unwrap();
+        let updates = store.coalesced_updates_since(scope(), 0, 10).unwrap();
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].subject.as_deref(), Some("alpha"));
     }
 
     #[test]
