@@ -80,9 +80,34 @@ pub(super) fn get(store: &mut ContextStore, key: String, scope: ContextScopeArgs
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn list(store: &mut ContextStore, scope: ContextScopeArgs, json: bool, values: bool) -> Result<()> {
+pub(super) fn list(store: &mut ContextStore, scope: ContextScopeArgs, json: bool, values: bool, prefix: Option<String>, after: Option<String>, limit: Option<usize>) -> Result<()> {
             let scope = scope.resolve()?;
-            if json {
+            let paged = prefix.is_some() || after.is_some() || limit.is_some();
+            if paged {
+                if values {
+                    bail!("--values cannot be combined with --prefix, --after, or --limit");
+                }
+                let entries = store
+                    .entry_summary_page(
+                        scope,
+                        prefix.as_deref(),
+                        after.as_deref(),
+                        limit.unwrap_or(100),
+                    )
+                    .map_err(|error| eyre!("{error}"))?;
+                for entry in entries {
+                    if json {
+                        print_json_line(&entry)?;
+                    } else {
+                        writeln!(
+                            std::io::stdout().lock(),
+                            "{}\tv{}",
+                            entry.key,
+                            entry.version
+                        )?;
+                    }
+                }
+            } else if json {
                 let written = if values {
                     store
                         .fold_entries(scope, Ok(()), |result, entry| {

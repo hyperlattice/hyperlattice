@@ -118,7 +118,7 @@ pub enum ContextCommand {
         worker: Option<String>,
         #[arg(
             long,
-            help = "Canonical worker UUID (defaults to HYPERLATTICE_WORKER_ID)"
+            help = "Canonical worker UUID (defaults to HYPERLATTICE_WORKER_ID or a random per-process UUID)"
         )]
         worker_id: Option<String>,
         #[arg(long, help = "Print machine-readable JSON")]
@@ -144,6 +144,12 @@ pub enum ContextCommand {
             help = "Include full entry values in JSON output"
         )]
         values: bool,
+        #[arg(long, help = "Only list keys with this prefix")]
+        prefix: Option<String>,
+        #[arg(long, help = "Resume listing after this key")]
+        after: Option<String>,
+        #[arg(long, help = "Maximum entries to print")]
+        limit: Option<usize>,
     },
     #[command(about = "Publish a structured worker handoff")]
     Handoff {
@@ -169,7 +175,7 @@ pub enum ContextCommand {
         worker: Option<String>,
         #[arg(
             long,
-            help = "Canonical worker UUID (defaults to HYPERLATTICE_WORKER_ID)"
+            help = "Canonical worker UUID (defaults to HYPERLATTICE_WORKER_ID or a random per-process UUID)"
         )]
         worker_id: Option<String>,
         #[arg(long, help = "Print machine-readable JSON")]
@@ -208,19 +214,15 @@ fn context_worker(
                 .map_err(|error| eyre!("invalid worker id: {error}"))
         })
         .transpose()?;
-    let env_id = if explicit_id.is_some() {
-        None
-    } else {
-        std::env::var("HYPERLATTICE_WORKER_ID")
-            .ok()
-            .filter(|worker| !worker.trim().is_empty())
-            .map(|worker| {
-                worker
-                    .parse::<WorkerId>()
-                    .map_err(|error| eyre!("invalid HYPERLATTICE_WORKER_ID: {error}"))
-            })
-            .transpose()?
-    };
+    let env_id = std::env::var("HYPERLATTICE_WORKER_ID")
+        .ok()
+        .filter(|worker| !worker.trim().is_empty())
+        .map(|worker| {
+            worker
+                .parse::<WorkerId>()
+                .map_err(|error| eyre!("invalid HYPERLATTICE_WORKER_ID: {error}"))
+        })
+        .transpose()?;
     if explicit_label
         .as_deref()
         .is_some_and(|worker| worker.trim().is_empty())
@@ -236,9 +238,7 @@ fn context_worker(
         bail!("worker label cannot be empty");
     }
     let label = WorkerLabel::new(label);
-    let worker_id = explicit_id.or(env_id).ok_or_else(|| {
-        eyre!("pass --worker-id or set HYPERLATTICE_WORKER_ID for worker-authored writes")
-    })?;
+    let worker_id = explicit_id.or(env_id).unwrap_or_else(WorkerId::random);
     Ok((label, worker_id))
 }
 
@@ -334,7 +334,10 @@ pub fn run(data_dir: PathBuf, command: ContextCommand) -> Result<()> {
             scope,
             json,
             values,
-        } => commands::list(&mut store, scope, json, values),
+            prefix,
+            after,
+            limit,
+        } => commands::list(&mut store, scope, json, values, prefix, after, limit),
         ContextCommand::Handoff {
             scope,
             summary,
