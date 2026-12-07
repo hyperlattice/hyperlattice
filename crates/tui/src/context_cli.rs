@@ -1,5 +1,5 @@
 #![allow(unused_imports)]
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use clap::{Subcommand, ValueEnum};
 use eyre::{Result, bail, eyre};
 use hl_core::{
@@ -401,6 +401,16 @@ fn verification_status_name(status: VerificationStatus) -> &'static str {
         VerificationStatus::Blocked => "blocked",
         VerificationStatus::Failed => "failed",
     }
+}
+
+#[derive(serde::Serialize)]
+struct BorrowedContextEntry<'a> {
+    key: &'a str,
+    value: &'a str,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    author_worker: Option<&'a WorkerId>,
+    version: u64,
+    updated_at: &'a DateTime<Utc>,
 }
 
 fn print_json_line(value: &impl serde::Serialize) -> Result<()> {

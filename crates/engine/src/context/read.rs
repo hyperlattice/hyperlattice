@@ -50,6 +50,40 @@ impl ContextStore {
     }
 
 
+    pub fn with_entry<T>(
+        &self,
+        scope: ContextScope,
+        key: &str,
+        fold: impl FnOnce(&ContextEntryMetadata, &str) -> T,
+    ) -> Result<Option<T>> {
+        validate_key(key)?;
+        self.connection
+            .prepare_cached(
+                "SELECT value, author_worker, version, updated_at
+                 FROM entries WHERE scope = ?1 AND key = ?2",
+            )?
+            .query_row(params![scope.storage_key(), key], |row| {
+                let author_worker = row
+                    .get::<_, Option<String>>(1)?
+                    .map(|worker| {
+                        worker.parse().map_err(|error: uuid::Error| {
+                            rusqlite::types::FromSqlError::Other(error.into())
+                        })
+                    })
+                    .transpose()?;
+                let metadata = ContextEntryMetadata {
+                    author_worker,
+                    version: row.get::<_, i64>(2)? as u64,
+                    updated_at: time(row.get::<_, i64>(3)?),
+                };
+                let value = row.get_ref(0)?.as_str()?;
+                Ok(fold(&metadata, value))
+            })
+            .optional()
+            .map_err(Into::into)
+    }
+
+
     pub fn entries(&self, scope: ContextScope) -> Result<Vec<ContextEntry>> {
         self.fold_entries(scope, Vec::new(), |mut entries, entry| {
             entries.push(entry);

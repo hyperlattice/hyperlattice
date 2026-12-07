@@ -70,15 +70,31 @@ pub(super) fn set(store: &mut ContextStore, key: String, value: String, scope: C
 #[allow(clippy::too_many_arguments)]
 pub(super) fn get(store: &mut ContextStore, key: String, scope: ContextScopeArgs, json: bool) -> Result<()> {
             let scope = scope.resolve()?;
-            let entry = store
-                .entry(scope, &key)
+            let written = store
+                .with_entry(scope, &key, |metadata, value| {
+                    let stdout = std::io::stdout();
+                    let mut out = stdout.lock();
+                    if json {
+                        serde_json::to_writer(
+                            &mut out,
+                            &BorrowedContextEntry {
+                                key: &key,
+                                value,
+                                author_worker: metadata.author_worker.as_ref(),
+                                version: metadata.version,
+                                updated_at: &metadata.updated_at,
+                            },
+                        )
+                        .map_err(std::io::Error::other)?;
+                        out.write_all(b"\n")?;
+                        out.flush()
+                    } else {
+                        writeln!(out, "{}", terminal_safe(value))
+                    }
+                })
                 .map_err(|error| eyre!("{error}"))?
                 .ok_or_else(|| eyre!("no context entry named {key}"))?;
-            if json {
-                print_json_line(&entry)?;
-            } else {
-                println!("{}", terminal_safe(&entry.value));
-            }
+            written?;
     Ok(())
 }
 

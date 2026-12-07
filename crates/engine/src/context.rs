@@ -123,6 +123,13 @@ pub(super) fn parse_optional_worker_id(value: Option<String>) -> Result<Option<W
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContextEntryMetadata {
+    pub author_worker: Option<WorkerId>,
+    pub version: u64,
+    pub updated_at: chrono::DateTime<chrono::Utc>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OwnershipStreamRecord {
     pub worker: WorkerId,
     pub label: WorkerLabel,
@@ -1853,6 +1860,27 @@ mod tests {
     }
 
     #[test]
+    fn borrowed_entry_reads_metadata_and_borrowed_value() {
+        let (_dir, mut store) = store();
+        let entry = store
+            .set_entry(scope(), "contract", "large-value", None)
+            .unwrap();
+        let borrowed = store
+            .with_entry(scope(), "contract", |metadata, value| {
+                (metadata.version, metadata.updated_at, value.len())
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(borrowed, (1, entry.updated_at, "large-value".len()));
+        assert!(
+            store
+                .with_entry(scope(), "missing", |_metadata, value| value.len())
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
     fn entry_previews_are_bounded_and_backfilled() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("context.sqlite3");
@@ -2574,10 +2602,10 @@ mod tests {
                 .len(),
             1
         );
-        let streamed = store
+        let borrowed = store
             .fold_ownership_edit_overlaps(scope(), &duplicated, None, 0usize, |count, _| count + 1)
             .unwrap();
-        assert_eq!(streamed, 1);
+        assert_eq!(borrowed, 1);
         assert!(
             store
                 .ownership_edit_overlaps(scope(), &[PathBuf::from("crates/core/src/lib.rs")], None,)
