@@ -12,7 +12,6 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 impl ContextStore {
-
     pub fn brief(&self, scope: ContextScope) -> Result<Option<RunBrief>> {
         self.connection
             .prepare_cached(
@@ -43,7 +42,6 @@ impl ContextStore {
             .transpose()
     }
 
-
     pub fn entry(&self, scope: ContextScope, key: &str) -> Result<Option<ContextEntry>> {
         validate_key(key)?;
         self.connection
@@ -56,14 +54,12 @@ impl ContextStore {
             .map_err(Into::into)
     }
 
-
     pub fn entries(&self, scope: ContextScope) -> Result<Vec<ContextEntry>> {
         self.fold_entries(scope, Vec::new(), |mut entries, entry| {
             entries.push(entry);
             entries
         })
     }
-
 
     pub fn fold_entry_keys<T>(
         &self,
@@ -84,7 +80,6 @@ impl ContextStore {
         Ok(acc)
     }
 
-
     pub fn fold_entries<T>(
         &self,
         scope: ContextScope,
@@ -102,7 +97,6 @@ impl ContextStore {
         }
         Ok(acc)
     }
-
 
     pub fn handoffs(&self, scope: ContextScope) -> Result<Vec<HandoffRecord>> {
         let mut statement = self.connection.prepare_cached(
@@ -137,7 +131,6 @@ impl ContextStore {
         .collect()
     }
 
-
     pub fn ownership(&self, scope: ContextScope) -> Result<Vec<OwnershipRecord>> {
         let mut statement = self.connection.prepare_cached(
             "SELECT worker, worker_label, worktree_path, branch, owned_globs_json
@@ -166,7 +159,6 @@ impl ContextStore {
         .collect()
     }
 
-
     pub fn shared_context(&self, scope: ContextScope) -> Result<SharedContext> {
         let (run, project) = match scope {
             ContextScope::Run(run) => (Some(run), None),
@@ -181,7 +173,6 @@ impl ContextStore {
             ownership: self.ownership(scope)?,
         })
     }
-
 
     pub fn updates_since(
         &self,
@@ -202,7 +193,6 @@ impl ContextStore {
         )?;
         rows.map(|row| decode_update(scope, row?)).collect()
     }
-
 
     pub fn updates_since_kind(
         &self,
@@ -229,7 +219,6 @@ impl ContextStore {
         )?;
         rows.map(|row| decode_update(scope, row?)).collect()
     }
-
 
     pub fn updates_since_kinds(
         &self,
@@ -262,7 +251,6 @@ impl ContextStore {
         selected.sort_unstable_by_key(|update: &ContextUpdate| update.sequence);
         Ok(selected)
     }
-
 
     pub fn coalesced_updates_since_kinds(
         &self,
@@ -301,7 +289,6 @@ impl ContextStore {
         Ok(selected)
     }
 
-
     pub fn entry_updates_since(
         &self,
         scope: ContextScope,
@@ -328,7 +315,6 @@ impl ContextStore {
         )?;
         rows.map(|row| decode_update(scope, row?)).collect()
     }
-
 
     pub fn coalesced_entry_updates_since(
         &self,
@@ -361,7 +347,6 @@ impl ContextStore {
         )?;
         rows.map(|row| decode_update(scope, row?)).collect()
     }
-
 
     pub fn entry_updates_since_keys(
         &self,
@@ -398,7 +383,6 @@ impl ContextStore {
         selected.sort_unstable_by_key(|update: &ContextUpdate| update.sequence);
         Ok(selected)
     }
-
 
     pub fn coalesced_entry_updates_since_keys(
         &self,
@@ -441,7 +425,6 @@ impl ContextStore {
         Ok(selected)
     }
 
-
     pub fn worker_updates_since(
         &self,
         scope: ContextScope,
@@ -470,7 +453,6 @@ impl ContextStore {
         )?;
         rows.map(|row| decode_update(scope, row?)).collect()
     }
-
 
     pub fn coalesced_worker_updates_since(
         &self,
@@ -505,7 +487,6 @@ impl ContextStore {
         )?;
         rows.map(|row| decode_update(scope, row?)).collect()
     }
-
 
     pub fn updates_since_workers(
         &self,
@@ -548,7 +529,6 @@ impl ContextStore {
         Ok(selected)
     }
 
-
     pub fn coalesced_updates_since_workers(
         &self,
         scope: ContextScope,
@@ -589,7 +569,6 @@ impl ContextStore {
         selected.sort_unstable_by_key(|update: &ContextUpdate| update.sequence);
         Ok(selected)
     }
-
 
     pub fn updates_since_worker_kinds(
         &self,
@@ -639,7 +618,6 @@ impl ContextStore {
         Ok(selected)
     }
 
-
     pub fn coalesced_updates_since_worker_kinds(
         &self,
         scope: ContextScope,
@@ -688,8 +666,11 @@ impl ContextStore {
         Ok(selected)
     }
 
-
-    pub(super) fn entry_keys_in_prefix(&self, scope: ContextScope, prefix: &str) -> Result<Vec<String>> {
+    pub(super) fn entry_keys_in_prefix(
+        &self,
+        scope: ContextScope,
+        prefix: &str,
+    ) -> Result<Vec<String>> {
         let upper = update_prefix_successor(prefix);
         let mut sql = String::from(
             "SELECT subject_key FROM context_latest_events
@@ -710,7 +691,6 @@ impl ContextStore {
         rows.collect::<std::result::Result<Vec<_>, _>>()
             .map_err(Into::into)
     }
-
 
     pub fn entry_updates_since_prefix(
         &self,
@@ -736,7 +716,6 @@ impl ContextStore {
         selected.sort_unstable_by_key(|update: &ContextUpdate| update.sequence);
         Ok(selected)
     }
-
 
     pub fn coalesced_entry_updates_since_prefix(
         &self,
@@ -784,7 +763,6 @@ impl ContextStore {
         rows.map(|row| decode_update(scope, row?)).collect()
     }
 
-
     pub fn entry_updates_since_prefixes(
         &self,
         scope: ContextScope,
@@ -829,7 +807,6 @@ impl ContextStore {
         selected.sort_unstable_by_key(|update: &ContextUpdate| update.sequence);
         Ok(selected)
     }
-
 
     pub fn coalesced_entry_updates_since_prefixes(
         &self,
@@ -886,7 +863,6 @@ impl ContextStore {
         Ok(selected)
     }
 
-
     pub fn entry_updates_since_keys_and_prefixes(
         &self,
         scope: ContextScope,
@@ -934,7 +910,6 @@ impl ContextStore {
         selected.sort_unstable_by_key(|update: &ContextUpdate| update.sequence);
         Ok(selected)
     }
-
 
     pub fn coalesced_entry_updates_since_keys_and_prefixes(
         &self,
@@ -999,7 +974,6 @@ impl ContextStore {
         Ok(selected)
     }
 
-
     pub fn coalesced_updates_since(
         &self,
         scope: ContextScope,
@@ -1008,7 +982,6 @@ impl ContextStore {
     ) -> Result<Vec<ContextUpdate>> {
         self.coalesced_updates(scope, None, after_sequence, limit)
     }
-
 
     pub fn coalesced_updates_since_kind(
         &self,
@@ -1019,7 +992,6 @@ impl ContextStore {
     ) -> Result<Vec<ContextUpdate>> {
         self.coalesced_updates(scope, Some(kind), after_sequence, limit)
     }
-
 
     pub(super) fn coalesced_updates(
         &self,
@@ -1054,13 +1026,15 @@ impl ContextStore {
         rows.map(|row| decode_update(scope, row?)).collect()
     }
 
-
-    pub(super) fn count_rows(&self, sql: &str, bindings: Vec<rusqlite::types::Value>) -> Result<u64> {
+    pub(super) fn count_rows(
+        &self,
+        sql: &str,
+        bindings: Vec<rusqlite::types::Value>,
+    ) -> Result<u64> {
         let mut statement = self.connection.prepare_cached(sql)?;
         let count: i64 = statement.query_row(params_from_iter(bindings), |row| row.get(0))?;
         Ok(count as u64)
     }
-
 
     pub(super) fn count_update_stream(
         &self,
@@ -1083,7 +1057,6 @@ impl ContextStore {
         self.count_rows(&sql, bindings)
     }
 
-
     pub fn count_updates_since(&self, scope: ContextScope, after_sequence: u64) -> Result<u64> {
         self.count_update_stream(
             scope,
@@ -1093,7 +1066,6 @@ impl ContextStore {
             after_sequence,
         )
     }
-
 
     pub fn count_coalesced_updates_since(
         &self,
@@ -1108,7 +1080,6 @@ impl ContextStore {
             after_sequence,
         )
     }
-
 
     pub fn count_updates_since_kinds(
         &self,
@@ -1134,7 +1105,6 @@ impl ContextStore {
         Ok(total)
     }
 
-
     pub fn count_coalesced_updates_since_kinds(
         &self,
         scope: ContextScope,
@@ -1158,7 +1128,6 @@ impl ContextStore {
         }
         Ok(total)
     }
-
 
     pub fn count_updates_since_worker_kinds(
         &self,
@@ -1196,7 +1165,6 @@ impl ContextStore {
         Ok(total)
     }
 
-
     pub fn count_coalesced_updates_since_worker_kinds(
         &self,
         scope: ContextScope,
@@ -1233,7 +1201,6 @@ impl ContextStore {
         }
         Ok(total)
     }
-
 
     pub(super) fn count_entry_update_key_streams(
         &self,
@@ -1344,7 +1311,6 @@ impl ContextStore {
         Ok(total)
     }
 
-
     pub fn count_entry_updates_since_keys_and_prefixes(
         &self,
         scope: ContextScope,
@@ -1354,7 +1320,6 @@ impl ContextStore {
     ) -> Result<u64> {
         self.count_entry_update_key_streams(scope, keys, prefixes, after_sequence, false)
     }
-
 
     pub fn count_coalesced_entry_updates_since_keys_and_prefixes(
         &self,
@@ -1366,7 +1331,6 @@ impl ContextStore {
         self.count_entry_update_key_streams(scope, keys, prefixes, after_sequence, true)
     }
 
-
     pub fn latest_sequence(&self, scope: ContextScope) -> Result<u64> {
         let sequence: Option<i64> = self.connection.query_row(
             "SELECT MAX(id) FROM context_events WHERE scope = ?1",
@@ -1375,7 +1339,6 @@ impl ContextStore {
         )?;
         Ok(sequence.unwrap_or(0) as u64)
     }
-
 
     pub(super) fn handoff_previews(
         &self,
@@ -1402,5 +1365,4 @@ impl ContextStore {
         })
         .collect()
     }
-
 }
