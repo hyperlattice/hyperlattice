@@ -231,7 +231,7 @@ fn ownership_round_trips_through_the_cli() {
             "--glob",
             "crates/engine/**",
             "--branch",
-            "worker-a",
+            "worker-\u{1b}[31ma",
         ],
     ));
     let output = context(dir.path(), "reader", &["ownership", "--run", RUN, "--json"]);
@@ -239,8 +239,14 @@ fn ownership_round_trips_through_the_cli() {
     let rows = json_lines(&output);
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["worker"], "worker-a");
-    assert_eq!(rows[0]["branch"], "worker-a");
+    assert_eq!(rows[0]["branch"], "worker-\u{1b}[31ma");
     assert_eq!(rows[0]["owned_globs"][0], "crates/engine/**");
+
+    let human = context(dir.path(), "reader", &["ownership", "--run", RUN]);
+    assert_ok(&human);
+    let stdout = String::from_utf8(human.stdout).unwrap();
+    assert!(!stdout.contains('\u{1b}'), "{stdout}");
+    assert!(stdout.contains('�'), "{stdout}");
 }
 
 #[test]
