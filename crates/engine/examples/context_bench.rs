@@ -301,7 +301,7 @@ fn seed_brief(root: &Path, brief_len: usize) -> Result<String, String> {
     let mut preamble_preview = format!(
         "Goal: bench goal\nConstraints:\n- {huge_constraint}\nVerification commands:\n- cargo test\n"
     );
-    preamble_preview.truncate(4096);
+    preamble_preview.truncate(16384);
     connection
         .execute(
             "INSERT INTO briefs(
@@ -598,11 +598,12 @@ fn preview_handoff_list(root: &Path) -> Result<String, String> {
 
 fn sqlite_brief_preamble(root: &Path) -> Result<String, String> {
     let store = ContextStore::open(&root.join("sqlite")).map_err(|error| error.to_string())?;
+    let max_bytes = env_usize("CONTEXT_BENCH_PREAMBLE_BYTES", 8192);
     let started = Instant::now();
     let mut bytes = 0usize;
     for _ in 0..1000 {
         bytes += store
-            .render_preamble(scope(), 4096)
+            .render_preamble(scope(), max_bytes)
             .map_err(|error| error.to_string())?
             .len();
     }
@@ -616,6 +617,7 @@ fn sqlite_brief_preamble(root: &Path) -> Result<String, String> {
 
 fn full_brief_preamble(root: &Path) -> Result<String, String> {
     let store = ContextStore::open(&root.join("sqlite")).map_err(|error| error.to_string())?;
+    let max_bytes = env_usize("CONTEXT_BENCH_PREAMBLE_BYTES", 8192);
     let started = Instant::now();
     let mut bytes = 0usize;
     for _ in 0..3 {
@@ -631,8 +633,8 @@ fn full_brief_preamble(root: &Path) -> Result<String, String> {
             preamble.push_str("Constraints:\n");
             for constraint in &brief.constraints {
                 let line = format!("- {constraint}\n");
-                if preamble.len() < 4096 {
-                    let remaining = 4096 - preamble.len();
+                if preamble.len() < max_bytes {
+                    let remaining = max_bytes - preamble.len();
                     let end = remaining.min(line.len());
                     preamble.push_str(&line[..end]);
                 }

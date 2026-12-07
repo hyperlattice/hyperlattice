@@ -61,7 +61,7 @@ impl From<rusqlite::types::FromSqlError> for ContextError {
 }
 
 pub(super) const PREAMBLE_HANDOFF_LIMIT: usize = 3;
-pub(super) const BRIEF_PREAMBLE_PREVIEW_BYTES: usize = 4096;
+pub(super) const BRIEF_PREAMBLE_PREVIEW_BYTES: usize = 16384;
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct HandoffPreview {
@@ -808,6 +808,50 @@ mod tests {
     }
 
     #[test]
+    fn brief_previews_are_regenerated_when_the_budget_expands() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("context.sqlite3");
+        let constraint = "x".repeat(20000);
+        {
+            let connection = rusqlite::Connection::open(&path).unwrap();
+            connection
+                .execute_batch(
+                    "CREATE TABLE briefs (
+                        scope TEXT PRIMARY KEY,
+                        goal TEXT NOT NULL,
+                        constraints_json TEXT NOT NULL,
+                        verification_json TEXT NOT NULL,
+                        preamble_preview TEXT NOT NULL DEFAULT '',
+                        updated_at INTEGER NOT NULL
+                    ) STRICT, WITHOUT ROWID;
+                    PRAGMA user_version = 8;",
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO briefs VALUES (?1, 'legacy goal', ?2, '[\"cargo test\"]', 'short preview', 0)",
+                    params![
+                        scope().storage_key(),
+                        serde_json::to_string(&[&constraint]).unwrap()
+                    ],
+                )
+                .unwrap();
+        }
+        let store = ContextStore::open_database(&path).unwrap();
+        let preview_len: i64 = store
+            .connection
+            .query_row(
+                "SELECT length(preamble_preview) FROM briefs WHERE scope = ?1",
+                params![scope().storage_key()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(preview_len as usize, BRIEF_PREAMBLE_PREVIEW_BYTES);
+        let preamble = store.render_preamble(scope(), 8192).unwrap();
+        assert!(preamble.contains(&"x".repeat(5000)), "{preamble}");
+    }
+
+    #[test]
     fn entry_previews_are_bounded_and_backfilled() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("context.sqlite3");
@@ -949,7 +993,7 @@ mod tests {
     #[test]
     fn larger_preambles_decode_briefs_beyond_the_preview_budget() {
         let (_dir, mut store) = store();
-        let constraint = "x".repeat(5000);
+        let constraint = "x".repeat(20000);
         store
             .set_brief(
                 scope(),
@@ -958,7 +1002,7 @@ mod tests {
                 &["verify".to_owned()],
             )
             .unwrap();
-        let preamble = store.render_preamble(scope(), 8192).unwrap();
+        let preamble = store.render_preamble(scope(), 32768).unwrap();
         assert!(preamble.contains(&constraint), "{preamble}");
         assert!(preamble.contains("- verify"), "{preamble}");
     }
