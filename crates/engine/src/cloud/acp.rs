@@ -1,5 +1,5 @@
-use super::client::{CloudError, CloudStreamSession};
-use agent_client_protocol::schema::ProtocolVersion;
+use super::client::{CloudError, CloudStreamPromptState, CloudStreamSession};
+use agent_client_protocol::schema::{MaybeUndefined, ProtocolVersion};
 use agent_client_protocol::v2::{ConnectionTo, schema};
 use agent_client_protocol::{Agent, Client, ConnectTo, Error, Lines};
 use futures_util::{SinkExt, StreamExt};
@@ -361,69 +361,90 @@ impl DevinAcpClient {
                 .block_task()
                 .await?;
 
-                let mut session_ids = Vec::new();
-                let mut setup_error = None;
-                let mut new_requests = Vec::new();
-                for (index, prompt) in prompts.iter().enumerate() {
+                let prompt_count = prompts.len();
+                let session_states =
+                    std::sync::Arc::new(std::sync::Mutex::new(vec![
+                        None::<CloudStreamSession>;
+                        prompt_count
+                    ]));
+                let mut setup_tasks = futures_util::stream::FuturesUnordered::new();
+                for (index, prompt) in prompts.into_iter().enumerate() {
                     let mut new_session = schema::NewSessionRequest::new("/");
                     if let Some(org_id) = &org_id {
                         let mut meta = serde_json::Map::new();
                         meta.insert("cognition.ai/orgId".to_owned(), org_id.clone().into());
                         new_session = new_session.meta(meta);
                     }
-                    new_requests.push((
-                        index,
-                        prompt.clone(),
-                        cx.build_session_from(new_session).start_session(),
-                    ));
-                }
-
-                let mut created = Vec::new();
-                for (index, prompt, request) in new_requests {
-                    match request.block_task().await {
-                        Ok(opened) => {
-                            let session = opened.session;
-                            let session_id = session.session_id().to_string();
-                            if let Some(created_session) = &created_session
-                                && let Ok(mut created_session) = created_session.lock()
-                            {
-                                *created_session = Some(session_id.clone());
-                            }
-                            if let Ok(mut expected_sessions) = expected_sessions.lock() {
-                                expected_sessions.insert(session_id.clone());
-                            }
-                            session_ids.push(CloudStreamSession {
+                    let cx = cx.clone();
+                    let expected_sessions = std::sync::Arc::clone(&expected_sessions);
+                    let created_session = created_session.clone();
+                    let session_states = std::sync::Arc::clone(&session_states);
+                    setup_tasks.push(async move {
+                        let opened = cx
+                            .build_session_from(new_session)
+                            .start_session()
+                            .block_task()
+                            .await
+                            .map_err(|error| (index, error))?;
+                        let session = opened.session;
+                        let session_id = session.session_id().to_string();
+                        if let Some(created_session) = &created_session
+                            && let Ok(mut created_session) = created_session.lock()
+                        {
+                            *created_session = Some(session_id.clone());
+                        }
+                        if let Ok(mut expected_sessions) = expected_sessions.lock() {
+                            expected_sessions.insert(session_id.clone());
+                        }
+                        if let Ok(mut states) = session_states.lock() {
+                            states[index] = Some(CloudStreamSession {
                                 prompt_index: index,
                                 session_id: session_id.clone(),
-                                prompt_accepted: false,
+                                prompt_state: CloudStreamPromptState::Unconfirmed,
                             });
-                            created.push((index, prompt, session));
                         }
-                        Err(error) => {
-                            setup_error.get_or_insert((index, error.to_string()));
-                        }
-                    }
-                }
-                {
-                    let mut prompt_requests = Vec::new();
-                    for (created_index, (_, prompt, session)) in created.iter().enumerate() {
-                        prompt_requests
-                            .push((created_index, session.send_prompt(prompt).block_task()));
-                    }
-                    for (created_index, request) in prompt_requests {
-                        let (index, _, _) = &created[created_index];
-                        match request.await {
+                        match session.send_prompt(prompt).block_task().await {
                             Ok(_) => {
-                                if let Some(started) = session_ids.get_mut(created_index) {
-                                    started.prompt_accepted = true;
+                                if let Ok(mut states) = session_states.lock()
+                                    && let Some(started) =
+                                        states.get_mut(index).and_then(Option::as_mut)
+                                {
+                                    started.prompt_state = CloudStreamPromptState::Accepted;
                                 }
+                                Ok((index, session_id))
                             }
                             Err(error) => {
-                                setup_error.get_or_insert((*index, error.to_string()));
+                                if let Ok(mut states) = session_states.lock()
+                                    && let Some(started) =
+                                        states.get_mut(index).and_then(Option::as_mut)
+                                {
+                                    started.prompt_state =
+                                        if agent_client_protocol::is_incoming_transport_closed(
+                                            &error,
+                                        ) || agent_client_protocol::is_connection_terminated(
+                                            &error,
+                                        ) {
+                                            CloudStreamPromptState::Unconfirmed
+                                        } else {
+                                            CloudStreamPromptState::Rejected
+                                        };
+                                }
+                                Err((index, error))
                             }
                         }
+                    });
+                }
+
+                let mut setup_error = None;
+                while let Some(result) = setup_tasks.next().await {
+                    if let Err((index, error)) = result {
+                        setup_error.get_or_insert((index, error.to_string()));
                     }
                 }
+                let session_ids = session_states
+                    .lock()
+                    .map(|states| states.iter().flatten().cloned().collect::<Vec<_>>())
+                    .unwrap_or_default();
 
                 if let Some((index, message)) = setup_error {
                     return Ok((
@@ -484,6 +505,7 @@ struct AcpStreamProcessor<F> {
     on_event: F,
     active: std::collections::HashSet<String>,
     counts: std::collections::HashMap<String, usize>,
+    completed: std::collections::HashSet<String>,
     expected_sessions: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
 }
 
@@ -499,6 +521,7 @@ where
             on_event,
             active: std::collections::HashSet::new(),
             counts: std::collections::HashMap::new(),
+            completed: std::collections::HashSet::new(),
             expected_sessions,
         }
     }
@@ -518,6 +541,7 @@ where
                         .lock()
                         .map(|expected| expected.contains(&session_id))
                         .unwrap_or(false)
+                    && self.completed.insert(session_id.clone())
                 {
                     completion = Some(stop_reason.clone());
                 }
@@ -613,30 +637,24 @@ impl AcpStreamEvent {
                     text,
                 })
             }
-            schema::SessionUpdate::AgentMessage(message) => message
-                .content
-                .value()
-                .and_then(|content| full_text(content))
-                .map(|text| Self::AgentMessageSnapshot {
+            schema::SessionUpdate::AgentMessage(message) => {
+                snapshot_text(&message.content).map(|text| Self::AgentMessageSnapshot {
                     message_id: message.message_id.to_string(),
                     text,
-                }),
-            schema::SessionUpdate::AgentThought(message) => message
-                .content
-                .value()
-                .and_then(|content| full_text(content))
-                .map(|text| Self::AgentThoughtSnapshot {
+                })
+            }
+            schema::SessionUpdate::AgentThought(message) => {
+                snapshot_text(&message.content).map(|text| Self::AgentThoughtSnapshot {
                     message_id: message.message_id.to_string(),
                     text,
-                }),
-            schema::SessionUpdate::UserMessage(message) => message
-                .content
-                .value()
-                .and_then(|content| full_text(content))
-                .map(|text| Self::UserMessageSnapshot {
+                })
+            }
+            schema::SessionUpdate::UserMessage(message) => {
+                snapshot_text(&message.content).map(|text| Self::UserMessageSnapshot {
                     message_id: message.message_id.to_string(),
                     text,
-                }),
+                })
+            }
             schema::SessionUpdate::StateUpdate(state) => {
                 Some(Self::State(AcpStreamState::from(state)))
             }
@@ -690,6 +708,14 @@ fn text_block(content: schema::ContentBlock) -> Option<String> {
     match content {
         schema::ContentBlock::Text(text) => Some(text.text),
         _ => None,
+    }
+}
+
+fn snapshot_text(content: &MaybeUndefined<Vec<schema::ContentBlock>>) -> Option<String> {
+    match content {
+        MaybeUndefined::Undefined => None,
+        MaybeUndefined::Null => Some(String::new()),
+        MaybeUndefined::Value(blocks) => Some(full_text(blocks).unwrap_or_default()),
     }
 }
 

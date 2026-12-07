@@ -14,7 +14,8 @@ pub use cli::{
     extract_session_id, extract_session_url,
 };
 pub use client::{
-    CloudError, CloudStreamSession, DevinCloudApi, SessionsSyncStats, WorkerPollOutcome,
+    CloudError, CloudStreamPromptState, CloudStreamSession, DevinCloudApi, SessionsSyncStats,
+    WorkerPollOutcome,
 };
 pub use directory::{CloudSessionDirectory, CloudSessionSummary};
 pub use fleet::CloudFleetDriver;

@@ -1,6 +1,7 @@
 use futures_util::{SinkExt, StreamExt};
 use hl_engine::cloud::{
-    AcpStreamEvent, AcpStreamState, CloudError, CloudStreamSession, DevinAcpClient,
+    AcpStreamEvent, AcpStreamState, CloudError, CloudStreamPromptState, CloudStreamSession,
+    DevinAcpClient,
 };
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
@@ -352,6 +353,7 @@ async fn acp_full_agent_message_snapshot_is_forwarded() {
                     for update in [
                         json!({"sessionUpdate":"state_update","state":"running"}),
                         json!({"sessionUpdate":"agent_message","messageId":"agent-message","content":[{"type":"text","text":"Build passed"}]}),
+                        json!({"sessionUpdate":"agent_message","messageId":"agent-message","content":[]}),
                         json!({"sessionUpdate":"state_update","state":"idle","stopReason":"end_turn"}),
                     ] {
                         websocket.send(Message::Text(notification("devin-one", update).into())).await.unwrap();
@@ -380,6 +382,13 @@ async fn acp_full_agent_message_snapshot_is_forwarded() {
             == AcpStreamEvent::AgentMessageSnapshot {
                 message_id: "agent-message".to_owned(),
                 text: "Build passed".to_owned(),
+            }
+    }));
+    assert!(events.lock().unwrap().iter().any(|event| {
+        *event
+            == AcpStreamEvent::AgentMessageSnapshot {
+                message_id: "agent-message".to_owned(),
+                text: String::new(),
             }
     }));
     server.abort();
@@ -490,7 +499,7 @@ async fn acp_batch_setup_error_reports_started_worker_ids() {
                 vec![CloudStreamSession {
                     prompt_index: 0,
                     session_id: "devin-started".to_owned(),
-                    prompt_accepted: true,
+                    prompt_state: CloudStreamPromptState::Accepted,
                 }]
             );
         }
@@ -500,7 +509,7 @@ async fn acp_batch_setup_error_reports_started_worker_ids() {
 }
 
 #[tokio::test]
-async fn acp_batch_publishes_session_setup_requests_concurrently() {
+async fn acp_batch_ready_workers_do_not_wait_for_slow_provisioning() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let server = tokio::spawn(async move {
@@ -519,16 +528,17 @@ async fn acp_batch_publishes_session_setup_requests_concurrently() {
                 "session/new" => {
                     new_sessions += 1;
                     if new_sessions == 1 {
-                        delayed_new = Some(id);
+                        websocket.send(Message::Text(response(&id, json!({"sessionId":"devin-one"})).into())).await.unwrap();
                     } else {
-                        let first = delayed_new.take().unwrap();
-                        websocket.send(Message::Text(response(&first, json!({"sessionId":"devin-one"})).into())).await.unwrap();
-                        websocket.send(Message::Text(response(&id, json!({"sessionId":"devin-two"})).into())).await.unwrap();
+                        delayed_new = Some(id);
                     }
                 }
                 "session/prompt" => {
-                    websocket.send(Message::Text(response(&id, json!({"messageId":"user-message"})).into())).await.unwrap();
                     let session_id = request["params"]["sessionId"].as_str().unwrap().to_owned();
+                    if session_id == "devin-one" && let Some(delayed) = delayed_new.take() {
+                        websocket.send(Message::Text(response(&delayed, json!({"sessionId":"devin-two"})).into())).await.unwrap();
+                    }
+                    websocket.send(Message::Text(response(&id, json!({"messageId":"user-message"})).into())).await.unwrap();
                     for update in [
                         json!({"sessionUpdate":"state_update","state":"running"}),
                         json!({"sessionUpdate":"state_update","state":"idle","stopReason":"end_turn"}),
@@ -551,7 +561,7 @@ async fn acp_batch_publishes_session_setup_requests_concurrently() {
         client.stream_prompt_batch(vec!["one".to_owned(), "two".to_owned()], |_| {}),
     )
     .await
-    .expect("session setup remained serialized")
+    .expect("ready worker waited for slow session provisioning")
     .unwrap();
     assert_eq!(outcomes.len(), 2);
     server.abort();
@@ -574,7 +584,17 @@ async fn acp_resume_synchronizes_current_state_without_replay() {
                 "initialize" => websocket.send(Message::Text(response(&id, json!({"protocolVersion":2,"info":{"name":"mock","version":"1"},"capabilities":{}})).into())).await.unwrap(),
                 "session/resume" => {
                     let session_id = request["params"]["sessionId"].as_str().unwrap().to_owned();
-                    websocket.send(Message::Text(notification(&session_id, json!({"sessionUpdate":"state_update","state":"idle","stopReason":"end_turn"})).into())).await.unwrap();
+                    if session_id == "devin-one" {
+                        for update in [
+                            json!({"sessionUpdate":"state_update","state":"idle","stopReason":"end_turn"}),
+                            json!({"sessionUpdate":"state_update","state":"running"}),
+                            json!({"sessionUpdate":"state_update","state":"idle","stopReason":"end_turn"}),
+                        ] {
+                            websocket.send(Message::Text(notification(&session_id, update).into())).await.unwrap();
+                        }
+                    } else {
+                        websocket.send(Message::Text(notification(&session_id, json!({"sessionUpdate":"state_update","state":"idle","stopReason":"end_turn"})).into())).await.unwrap();
+                    }
                     websocket.send(Message::Text(response(&id, json!({})).into())).await.unwrap();
                 }
                 other => panic!("unexpected ACP method {other}"),
@@ -587,15 +607,68 @@ async fn acp_resume_synchronizes_current_state_without_replay() {
         Some("org-test"),
     )
     .unwrap();
-    let outcomes = client
-        .stream_resumed_sessions(vec!["devin-one".to_owned(), "devin-two".to_owned()], |_| {})
-        .await
-        .unwrap();
+    let outcomes = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        client
+            .stream_resumed_sessions(vec!["devin-one".to_owned(), "devin-two".to_owned()], |_| {}),
+    )
+    .await
+    .expect("repeated idle transitions deadlocked resume")
+    .unwrap();
     assert_eq!(outcomes.len(), 2);
     assert!(
         outcomes
             .iter()
             .all(|outcome| outcome.stop_reason == "end_turn")
     );
+    server.abort();
+}
+
+#[tokio::test]
+async fn acp_prompt_close_before_reply_is_unconfirmed() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut websocket = tokio_tungstenite::accept_async(socket).await.unwrap();
+        while let Some(frame) = websocket.next().await {
+            let Ok(Message::Text(text)) = frame else {
+                continue;
+            };
+            let request: Value = serde_json::from_str(&text).unwrap();
+            let id = request["id"].clone();
+            match request["method"].as_str().unwrap() {
+                "initialize" => websocket.send(Message::Text(response(&id, json!({"protocolVersion":2,"info":{"name":"mock","version":"1"},"capabilities":{}})).into())).await.unwrap(),
+                "session/new" => websocket.send(Message::Text(response(&id, json!({"sessionId":"devin-one"})).into())).await.unwrap(),
+                "session/prompt" => {
+                    websocket.send(Message::Text(notification("devin-one", json!({"sessionUpdate":"user_message","messageId":"user-message","content":[{"type":"text","text":"hello"}]})).into())).await.unwrap();
+                    websocket.close(None).await.unwrap();
+                    break;
+                }
+                other => panic!("unexpected ACP method {other}"),
+            }
+        }
+    });
+    let client = DevinAcpClient::with_url(
+        format!("ws://127.0.0.1:{port}/acp/live"),
+        "test-token",
+        Some("org-test"),
+    )
+    .unwrap();
+    let error = client
+        .stream_prompt_batch(vec!["hello".to_owned()], |_| {})
+        .await
+        .unwrap_err();
+    match error {
+        CloudError::Stream {
+            started_sessions, ..
+        } => {
+            assert_eq!(
+                started_sessions[0].prompt_state,
+                CloudStreamPromptState::Unconfirmed
+            );
+        }
+        other => panic!("unexpected error: {other}"),
+    }
     server.abort();
 }

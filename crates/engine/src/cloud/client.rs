@@ -521,11 +521,28 @@ pub enum WorkerPollOutcome {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CloudStreamPromptState {
+    Unconfirmed,
+    Accepted,
+    Rejected,
+}
+
+impl std::fmt::Display for CloudStreamPromptState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unconfirmed => write!(f, "unconfirmed"),
+            Self::Accepted => write!(f, "accepted"),
+            Self::Rejected => write!(f, "rejected"),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CloudStreamSession {
     pub prompt_index: usize,
     pub session_id: String,
-    pub prompt_accepted: bool,
+    pub prompt_state: CloudStreamPromptState,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -564,8 +581,8 @@ impl fmt::Display for CloudError {
                     for session in started_sessions {
                         write!(
                             f,
-                            " {}/{}(prompt_accepted={})",
-                            session.prompt_index, session.session_id, session.prompt_accepted
+                            " {}/{}(prompt_state={})",
+                            session.prompt_index, session.session_id, session.prompt_state
                         )?;
                     }
                 }
