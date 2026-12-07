@@ -1223,7 +1223,6 @@ pub enum AcpSessionStatus {
     Open,
     Saved,
     Unknown,
-    Other(String),
 }
 
 impl From<schema::SessionStatus> for AcpSessionStatus {
@@ -1231,8 +1230,7 @@ impl From<schema::SessionStatus> for AcpSessionStatus {
         match status {
             schema::SessionStatus::Open => Self::Open,
             schema::SessionStatus::Saved => Self::Saved,
-            schema::SessionStatus::Other(status) => Self::Other(status),
-            _ => Self::Unknown,
+            _ => Self::Saved,
         }
     }
 }

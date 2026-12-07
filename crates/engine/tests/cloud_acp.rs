@@ -1012,6 +1012,8 @@ async fn fleet_driver_checks_statuses_over_one_streaming_connection() {
                     let session_id = request["params"]["sessionId"].as_str().unwrap();
                     let result = if session_id == "devin-open" {
                         json!({"status":"open","state":{"state":"running"}})
+                    } else if session_id == "devin-custom" {
+                        json!({"status":"_parked"})
                     } else {
                         json!({"status":"saved"})
                     };
@@ -1030,16 +1032,22 @@ async fn fleet_driver_checks_statuses_over_one_streaming_connection() {
     let backend = DevinCloudBackend::new(None, DevinCloudCli::default()).with_acp(Some(acp));
     let driver = CloudFleetDriver::new(backend, SessionsQuery::default());
     let outcomes = driver
-        .stream_worker_statuses(vec!["devin-open".to_owned(), "devin-saved".to_owned()])
+        .stream_worker_statuses(vec![
+            "devin-open".to_owned(),
+            "devin-saved".to_owned(),
+            "devin-custom".to_owned(),
+        ])
         .await
         .unwrap();
-    assert_eq!(outcomes.len(), 2);
+    assert_eq!(outcomes.len(), 3);
     assert_eq!(outcomes[0].session_id, "devin-open");
     assert_eq!(outcomes[0].status, AcpSessionStatus::Open);
     assert_eq!(outcomes[0].foreground_state, Some(AcpStreamState::Running));
     assert_eq!(outcomes[1].session_id, "devin-saved");
     assert_eq!(outcomes[1].status, AcpSessionStatus::Saved);
     assert_eq!(outcomes[1].foreground_state, None);
+    assert_eq!(outcomes[2].session_id, "devin-custom");
+    assert_eq!(outcomes[2].status, AcpSessionStatus::Saved);
     assert!(outcomes.iter().all(|outcome| outcome.error.is_none()));
     server.abort();
 }
