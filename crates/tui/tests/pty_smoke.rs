@@ -6,6 +6,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 const ROWS: u16 = 30;
+const SETUP_ROWS: u16 = 40;
 const COLS: u16 = 120;
 const PATIENCE: Duration = Duration::from_secs(30);
 
@@ -609,7 +610,7 @@ fn setup_guides_a_first_sign_in_with_the_official_cli() {
 
     let pty = native_pty_system()
         .openpty(PtySize {
-            rows: ROWS,
+            rows: SETUP_ROWS,
             cols: COLS,
             pixel_width: 0,
             pixel_height: 0,
@@ -638,7 +639,7 @@ fn setup_guides_a_first_sign_in_with_the_official_cli() {
     let mut screen = Screen {
         output,
         input: pty.master.take_writer().unwrap(),
-        parser: vt100::Parser::new(ROWS, COLS, 0),
+        parser: vt100::Parser::new(SETUP_ROWS, COLS, 0),
         raw: Vec::new(),
     };
 
