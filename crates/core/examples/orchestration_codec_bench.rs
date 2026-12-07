@@ -215,7 +215,7 @@ fn run_workload(unique_output: bool) {
     assert_eq!(checksum, scan_compressed(&compressed));
 
     println!(
-        "{},{},{},{},{:.2},{},{},{},{:.2},{},{},{},{:.2},{:.2}",
+        "{},{},{},{},{:.2},{},{},{},{:.2},{},{},{},{},{:.2},{:.2}",
         if unique_output {
             "unique-output"
         } else {
@@ -231,6 +231,7 @@ fn run_workload(unique_output: bool) {
         json_encode_time.as_secs_f64() / compact_encode_time.as_secs_f64(),
         compressed_encode_time.as_micros(),
         json_decode_time.as_micros(),
+        compact_decode_time.as_micros(),
         compressed_decode_time.as_micros(),
         json_decode_time.as_secs_f64() / compact_decode_time.as_secs_f64(),
         json_decode_time.as_secs_f64() / compressed_decode_time.as_secs_f64(),
@@ -239,7 +240,7 @@ fn run_workload(unique_output: bool) {
 
 fn main() {
     println!(
-        "workload,events,json_bytes,compact_bytes,memory_reduction,compressed_bytes,json_encode_us,compact_encode_us,encode_speedup,compressed_encode_us,json_decode_us,compressed_decode_us,decode_speedup,compressed_decode_speedup"
+        "workload,events,json_bytes,compact_bytes,memory_reduction,compressed_bytes,json_encode_us,compact_encode_us,encode_speedup,compressed_encode_us,json_decode_us,compact_decode_us,compressed_decode_us,decode_speedup,compressed_decode_speedup"
     );
     run_workload(false);
     run_workload(true);
