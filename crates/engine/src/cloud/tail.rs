@@ -8,6 +8,9 @@ const DEFAULT_MAX_MESSAGES: usize = 128;
 const DEFAULT_MAX_BYTES: usize = 128 * 1024;
 const DEFAULT_MAX_MESSAGE_BYTES: usize = 16 * 1024;
 const DEFAULT_SEEN_IDS: usize = 512;
+const MAX_MESSAGE_OBJECT_BYTES: usize = 64 * 1024;
+const MAX_METADATA_STRING_BYTES: usize = 4 * 1024;
+const MAX_LITERAL_BYTES: usize = 64;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TailMessage {
@@ -535,6 +538,7 @@ pub struct MessagePageMetadata {
     pub has_next_page: bool,
     pub total: Option<u64>,
     pub items_seen: usize,
+    pub oversized_items: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -580,6 +584,7 @@ pub struct MessagePageParser {
     in_items: bool,
     items_arr_depth: usize,
     item: Option<Vec<u8>>,
+    item_overflow: bool,
     spare_item: Option<Vec<u8>>,
     active_string: Option<Vec<u8>>,
     pending_string: Option<Vec<u8>>,
@@ -589,6 +594,7 @@ pub struct MessagePageParser {
     has_next_page: bool,
     total: Option<u64>,
     items_seen: usize,
+    oversized_items: usize,
     offset: usize,
 }
 
@@ -608,6 +614,7 @@ impl MessagePageParser {
             in_items: false,
             items_arr_depth: 0,
             item: None,
+            item_overflow: false,
             spare_item: None,
             active_string: None,
             pending_string: None,
@@ -617,6 +624,7 @@ impl MessagePageParser {
             has_next_page: false,
             total: None,
             items_seen: 0,
+            oversized_items: 0,
             offset: 0,
         }
     }
@@ -627,12 +635,12 @@ impl MessagePageParser {
             if self.in_string && !self.escaped {
                 let haystack = &bytes[position..];
                 let Some(special) = memchr::memchr2(b'\\', b'"', haystack) else {
-                    self.append_string_slice(haystack);
+                    self.append_string_slice(haystack)?;
                     self.offset = self.offset.saturating_add(haystack.len());
                     break;
                 };
                 if special > 0 {
-                    self.append_string_slice(&haystack[..special]);
+                    self.append_string_slice(&haystack[..special])?;
                     self.offset = self.offset.saturating_add(special);
                 }
                 position += special;
@@ -645,12 +653,35 @@ impl MessagePageParser {
         Ok(())
     }
 
-    fn append_string_slice(&mut self, bytes: &[u8]) {
-        if let Some(item) = &mut self.item {
-            item.extend_from_slice(bytes);
-        }
+    fn append_string_slice(&mut self, bytes: &[u8]) -> Result<(), MessageParseError> {
+        self.append_item_slice(bytes);
         if let Some(active) = &mut self.active_string {
+            if active.len().saturating_add(bytes.len()) > MAX_METADATA_STRING_BYTES {
+                return Err(self.error("oversized top-level string"));
+            }
             active.extend_from_slice(bytes);
+        }
+        Ok(())
+    }
+
+    fn push_item_byte(&mut self, byte: u8) {
+        if let Some(item) = &mut self.item {
+            if item.len() < MAX_MESSAGE_OBJECT_BYTES {
+                item.push(byte);
+            } else {
+                self.item_overflow = true;
+            }
+        }
+    }
+
+    fn append_item_slice(&mut self, bytes: &[u8]) {
+        if let Some(item) = &mut self.item {
+            let remaining = MAX_MESSAGE_OBJECT_BYTES.saturating_sub(item.len());
+            let kept = remaining.min(bytes.len());
+            item.extend_from_slice(&bytes[..kept]);
+            if kept < bytes.len() {
+                self.item_overflow = true;
+            }
         }
     }
 
@@ -672,6 +703,7 @@ impl MessagePageParser {
             has_next_page: self.has_next_page,
             total: self.total,
             items_seen: self.items_seen,
+            oversized_items: self.oversized_items,
         })
     }
 
@@ -684,10 +716,11 @@ impl MessagePageParser {
 
     fn feed_byte(&mut self, byte: u8, tail: &mut MessageTail) -> Result<(), MessageParseError> {
         if self.in_string {
-            if let Some(item) = &mut self.item {
-                item.push(byte);
-            }
+            self.push_item_byte(byte);
             if let Some(active) = &mut self.active_string {
+                if active.len() >= MAX_METADATA_STRING_BYTES {
+                    return Err(self.error("oversized top-level string"));
+                }
                 active.push(byte);
             }
             if self.escaped {
@@ -718,18 +751,17 @@ impl MessagePageParser {
                     return Ok(());
                 }
             } else {
-                self.literal
-                    .as_mut()
-                    .expect("literal checked above")
-                    .push(byte);
+                let literal = self.literal.as_mut().expect("literal checked above");
+                if literal.len() >= MAX_LITERAL_BYTES {
+                    return Err(self.error("oversized scalar value"));
+                }
+                literal.push(byte);
                 return Ok(());
             }
         }
 
         if byte.is_ascii_whitespace() {
-            if let Some(item) = &mut self.item {
-                item.push(byte);
-            }
+            self.push_item_byte(byte);
             return Ok(());
         }
 
@@ -741,9 +773,7 @@ impl MessagePageParser {
         }
 
         if byte == b'"' {
-            if let Some(item) = &mut self.item {
-                item.push(byte);
-            }
+            self.push_item_byte(byte);
             self.in_string = true;
             self.escaped = false;
             if self.item.is_none() && self.at_top_level() {
@@ -761,6 +791,7 @@ impl MessagePageParser {
                 let mut item = self.spare_item.take().unwrap_or_default();
                 item.push(byte);
                 self.item = Some(item);
+                self.item_overflow = false;
                 self.obj_depth = self.obj_depth.saturating_add(1);
                 return Ok(());
             }
@@ -871,9 +902,7 @@ impl MessagePageParser {
         byte: u8,
         tail: &mut MessageTail,
     ) -> Result<(), MessageParseError> {
-        if let Some(item) = &mut self.item {
-            item.push(byte);
-        }
+        self.push_item_byte(byte);
         match byte {
             b'{' => {
                 self.obj_depth = self.obj_depth.saturating_add(1);
@@ -882,7 +911,13 @@ impl MessagePageParser {
                 self.obj_depth = self.obj_depth.saturating_sub(1);
                 if self.obj_depth == 1 {
                     let mut item = self.item.take().expect("item is present while feeding it");
-                    self.parse_item(&item, tail)?;
+                    if self.item_overflow {
+                        self.oversized_items = self.oversized_items.saturating_add(1);
+                        self.items_seen = self.items_seen.saturating_add(1);
+                    } else {
+                        self.parse_item(&item, tail)?;
+                    }
+                    self.item_overflow = false;
                     item.clear();
                     self.spare_item = Some(item);
                 }
@@ -957,6 +992,43 @@ mod tests {
             assert!(messages[0].text.contains("hello"));
             assert_eq!(messages[1].created_at, 11);
         }
+    }
+
+    #[test]
+    fn oversized_message_objects_are_bounded_and_reported() {
+        let huge_message = "x".repeat(MAX_MESSAGE_OBJECT_BYTES * 2);
+        let page = format!(
+            r#"{{"items":[{{"event_id":"huge","source":"devin","message":"{huge_message}","created_at":10}}],"has_next_page":false}}"#
+        );
+        let mut parser = MessagePageParser::new();
+        let mut tail = MessageTail::default();
+        let split = page.len() / 2;
+        parser.feed(&page.as_bytes()[..split], &mut tail).unwrap();
+        assert!(
+            parser
+                .item
+                .as_ref()
+                .map(|item| item.len() <= MAX_MESSAGE_OBJECT_BYTES)
+                .unwrap_or(false)
+        );
+        parser.feed(&page.as_bytes()[split..], &mut tail).unwrap();
+        let metadata = parser.finish().unwrap();
+        assert_eq!(metadata.items_seen, 1);
+        assert_eq!(metadata.oversized_items, 1);
+        assert!(tail.is_empty());
+    }
+
+    #[test]
+    fn oversized_top_level_strings_are_rejected_without_unbounded_capture() {
+        let cursor = "x".repeat(MAX_METADATA_STRING_BYTES * 2);
+        let page = format!(r#"{{"items":[],"end_cursor":"{cursor}","has_next_page":false}}"#);
+        let mut parser = MessagePageParser::new();
+        let mut tail = MessageTail::default();
+        assert!(
+            parser
+                .feed(page.as_bytes(), &mut tail)
+                .is_err_and(|error| error.message.contains("oversized top-level string"))
+        );
     }
 
     #[test]
