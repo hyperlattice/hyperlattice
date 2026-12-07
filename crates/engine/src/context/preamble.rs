@@ -41,7 +41,7 @@ impl ContextStore {
             );
         }
         let mut ownership_statement = self.connection.prepare_cached(
-            "SELECT worker, owned_globs_preview FROM ownership WHERE scope = ?1 ORDER BY worker",
+            "SELECT worker_label, owned_globs_preview FROM ownership WHERE scope = ?1 ORDER BY worker",
         )?;
         let mut ownership_rows = ownership_statement.query(params![scope.storage_key()])?;
         let mut wrote_ownership = false;
@@ -65,7 +65,7 @@ impl ContextStore {
                     &mut output,
                     &format!(
                         "- {} [{}]: {}\n",
-                        handoff.worker,
+                        handoff.label,
                         status_name(handoff.verification_status),
                         handoff.summary_preview
                     ),
