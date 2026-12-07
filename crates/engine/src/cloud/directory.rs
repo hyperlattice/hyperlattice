@@ -5,6 +5,8 @@ use super::types::{
 use std::collections::HashMap;
 use std::sync::Arc;
 
+const MAX_SESSION_TITLE_BYTES: usize = 4 * 1024;
+
 /// Compact projection of a cloud session retained by the orchestrator.
 ///
 /// The full API object carries account, playbook, usage, child-session, and
@@ -12,6 +14,8 @@ use std::sync::Arc;
 /// can also be derived from the session id, so it is not duplicated here.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CloudSessionSummary {
+    /// Display title bounded to 4 KiB so hostile or malformed directory
+    /// entries cannot make retained fleet memory scale with unbounded titles.
     pub title: Option<Box<str>>,
     pub status: DevinSessionStatus,
     pub status_detail: Option<DevinSessionStatusDetail>,
@@ -28,7 +32,7 @@ impl CloudSessionSummary {
     }
 
     fn matches_session(&self, session: &DevinSession) -> bool {
-        self.title.as_deref() == session.title.as_deref()
+        self.title.as_deref() == session.title.as_deref().map(bounded_title)
             && self.status == session.status
             && self.status_detail == session.status_detail
             && self.updated_at == session.updated_at
@@ -38,7 +42,10 @@ impl CloudSessionSummary {
 impl From<&DevinSession> for CloudSessionSummary {
     fn from(session: &DevinSession) -> Self {
         Self {
-            title: session.title.as_deref().map(Into::into),
+            title: session
+                .title
+                .as_deref()
+                .map(|title| bounded_title(title).into()),
             status: session.status,
             status_detail: session.status_detail,
             updated_at: session.updated_at,
@@ -49,12 +56,29 @@ impl From<&DevinSession> for CloudSessionSummary {
 impl From<DevinSession> for CloudSessionSummary {
     fn from(session: DevinSession) -> Self {
         Self {
-            title: session.title.map(String::into_boxed_str),
+            title: session.title.map(bounded_boxed_title),
             status: session.status,
             status_detail: session.status_detail,
             updated_at: session.updated_at,
         }
     }
+}
+
+fn bounded_title(title: &str) -> &str {
+    if title.len() <= MAX_SESSION_TITLE_BYTES {
+        return title;
+    }
+    let mut end = MAX_SESSION_TITLE_BYTES;
+    while end > 0 && !title.is_char_boundary(end) {
+        end -= 1;
+    }
+    &title[..end]
+}
+
+fn bounded_boxed_title(mut title: String) -> Box<str> {
+    let end = bounded_title(&title).len();
+    title.truncate(end);
+    title.into_boxed_str()
 }
 
 /// Compact session directory maintained from incremental
@@ -161,6 +185,26 @@ mod tests {
         session.is_archived = true;
         assert!(directory.observe(&session));
         assert!(directory.is_empty());
+    }
+
+    #[test]
+    fn scan_observation_bounds_retained_titles() {
+        let mut directory = CloudSessionDirectory::default();
+        let title = format!("{}é", "x".repeat(MAX_SESSION_TITLE_BYTES));
+        let session = DevinSession {
+            session_id: "devin-one".into(),
+            title: Some(title),
+            status: DevinSessionStatus::Running,
+            updated_at: 10,
+            ..DevinSession::default()
+        };
+        directory.observe_scan(session.clone()).unwrap();
+        let retained = directory.get("devin-one").unwrap();
+        assert_eq!(
+            retained.title.as_deref().map(str::len),
+            Some(MAX_SESSION_TITLE_BYTES)
+        );
+        assert!(directory.observe_scan(session).is_none());
     }
 
     #[test]
