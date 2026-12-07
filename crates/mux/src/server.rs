@@ -594,6 +594,18 @@ fn ansi_palette_color(index: u8) -> (u8, u8, u8) {
     }
 }
 
+type CaptureCache = (
+    u64,
+    u16,
+    u16,
+    CaptureFormat,
+    bool,
+    bool,
+    std::sync::Arc<str>,
+);
+
+const MAX_CACHED_CAPTURE_BASE64_BYTES: usize = 256 * 1024;
+
 struct PaneCore {
     parser: vt100::Parser<PaneCallbacks>,
     status: PaneStatus,
@@ -602,6 +614,7 @@ struct PaneCore {
     output_bytes: u64,
     title: Option<String>,
     formatted_rows: Option<(u64, u16, u16, Vec<bytes::Bytes>)>,
+    formatted_capture: Option<CaptureCache>,
 }
 
 struct PaneHandle {
@@ -1505,6 +1518,7 @@ fn spawn_process(
             output_bytes: 0,
             title: None,
             formatted_rows: None,
+            formatted_capture: None,
         })),
         input: Mutex::new(Some(input.clone())),
         master: Mutex::new(Some(pty.master)),
@@ -2798,15 +2812,59 @@ fn capture(
         session.as_deref(),
         window.as_deref(),
     )?;
-    let core = pane.core.lock().unwrap();
-    let bytes = match format {
-        CaptureFormat::Text => capture_text(core.parser.screen(), trim, unwrap).into_bytes(),
-        CaptureFormat::Vt => capture_vt(core.parser.screen(), trim, unwrap),
-        CaptureFormat::Html => capture_html(core.parser.screen(), trim, unwrap).into_bytes(),
+    let mut core = pane.core.lock().unwrap();
+    let revision = pane.dirty.load(Ordering::Relaxed);
+    let key = (revision, core.rows, core.cols, format, trim, unwrap);
+    let bytes_base64 = match &core.formatted_capture {
+        Some((
+            cached_revision,
+            cached_rows,
+            cached_cols,
+            cached_format,
+            cached_trim,
+            cached_unwrap,
+            cached,
+        )) if (
+            *cached_revision,
+            *cached_rows,
+            *cached_cols,
+            *cached_format,
+            *cached_trim,
+            *cached_unwrap,
+        ) == key =>
+        {
+            cached.clone()
+        }
+        _ => {
+            let bytes = match format {
+                CaptureFormat::Text => {
+                    capture_text(core.parser.screen(), trim, unwrap).into_bytes()
+                }
+                CaptureFormat::Vt => capture_vt(core.parser.screen(), trim, unwrap),
+                CaptureFormat::Html => {
+                    capture_html(core.parser.screen(), trim, unwrap).into_bytes()
+                }
+            };
+            let encoded: std::sync::Arc<str> = base64::engine::general_purpose::STANDARD
+                .encode(bytes)
+                .into();
+            if encoded.len() <= MAX_CACHED_CAPTURE_BASE64_BYTES {
+                core.formatted_capture = Some((
+                    revision,
+                    core.rows,
+                    core.cols,
+                    format,
+                    trim,
+                    unwrap,
+                    encoded.clone(),
+                ));
+            }
+            encoded
+        }
     };
     Ok(wire::CaptureResult {
         pane: pane.id.clone(),
-        bytes_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
+        bytes_base64,
         status: core.status.clone(),
     })
 }

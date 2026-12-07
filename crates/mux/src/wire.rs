@@ -287,7 +287,7 @@ pub struct CreatedPane {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CaptureResult {
     pub pane: PaneId,
-    pub bytes_base64: String,
+    pub bytes_base64: std::sync::Arc<str>,
     pub status: crate::model::PaneStatus,
 }
 

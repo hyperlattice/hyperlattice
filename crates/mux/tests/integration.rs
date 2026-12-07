@@ -70,7 +70,7 @@ async fn direct_input_frames_reach_panes() {
         };
         let bytes = base64::Engine::decode(
             &base64::engine::general_purpose::STANDARD,
-            &capture.bytes_base64,
+            capture.bytes_base64.as_ref(),
         )
         .unwrap();
         let text = String::from_utf8_lossy(&bytes);
@@ -144,7 +144,7 @@ async fn session_split_input_capture_resize_and_close() {
         };
         let bytes = base64::Engine::decode(
             &base64::engine::general_purpose::STANDARD,
-            &capture.bytes_base64,
+            capture.bytes_base64.as_ref(),
         )
         .unwrap();
         let text = String::from_utf8_lossy(&bytes);
@@ -538,7 +538,7 @@ async fn pane_spawn_scrollback_overrides_the_server_limit() {
         };
         let bytes = base64::Engine::decode(
             &base64::engine::general_purpose::STANDARD,
-            &capture.bytes_base64,
+            capture.bytes_base64.as_ref(),
         )
         .unwrap();
         let text = String::from_utf8_lossy(&bytes);
@@ -818,7 +818,7 @@ async fn capture_contains(client: &MuxClient, session: &str, pane: &str, needle:
         };
         let bytes = base64::Engine::decode(
             &base64::engine::general_purpose::STANDARD,
-            &capture.bytes_base64,
+            capture.bytes_base64.as_ref(),
         )
         .unwrap();
         let text = String::from_utf8_lossy(&bytes);
@@ -932,7 +932,7 @@ async fn capture_honors_window_targets() {
         };
         let bytes = base64::Engine::decode(
             &base64::engine::general_purpose::STANDARD,
-            &capture.bytes_base64,
+            capture.bytes_base64.as_ref(),
         )
         .unwrap();
         let text = String::from_utf8_lossy(&bytes);
@@ -1210,7 +1210,7 @@ async fn live_panes_move_across_sessions_without_restarting() {
         };
         let bytes = base64::Engine::decode(
             &base64::engine::general_purpose::STANDARD,
-            &capture.bytes_base64,
+            capture.bytes_base64.as_ref(),
         )
         .unwrap();
         let text = String::from_utf8_lossy(&bytes);
@@ -2005,7 +2005,7 @@ os.write(1, data.hex().encode())
         };
         let bytes = base64::Engine::decode(
             &base64::engine::general_purpose::STANDARD,
-            &capture.bytes_base64,
+            capture.bytes_base64.as_ref(),
         )
         .unwrap();
         let text = String::from_utf8_lossy(&bytes);
