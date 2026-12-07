@@ -415,6 +415,38 @@ fn check_edits_preflights_overlap_warnings_and_can_fail() {
 }
 
 #[test]
+fn check_edits_relativizes_absolute_files_with_worktree_root() {
+    let dir = tempfile::tempdir().unwrap();
+    assert_ok(&context(
+        dir.path(),
+        "worker-a",
+        &["own", "--run", RUN, "--glob", "crates/engine/**"],
+    ));
+    let worktree = dir.path().join("sibling-worktree");
+    std::fs::create_dir_all(&worktree).unwrap();
+    let changed = worktree.join("crates/engine/src/context.rs");
+    let changed = changed.to_str().unwrap();
+    let worktree = worktree.to_str().unwrap();
+    let output = context(
+        dir.path(),
+        "worker-b",
+        &[
+            "check-edits",
+            "--run",
+            RUN,
+            "--file",
+            changed,
+            "--worktree",
+            worktree,
+        ],
+    );
+    assert_ok(&output);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("worker-a"), "{stdout}");
+    assert!(stdout.contains("crates/engine/**"), "{stdout}");
+}
+
+#[test]
 fn handoffs_warn_when_changed_files_overlap_other_ownership() {
     let dir = tempfile::tempdir().unwrap();
     assert_ok(&context(

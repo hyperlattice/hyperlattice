@@ -6,7 +6,7 @@ use hl_core::{
     ContextScope, HandoffRecord, OrchestrationRunId, OwnershipRecord, ProjectId,
     VerificationStatus, WorkerId, WorkerLabel,
 };
-use hl_engine::context::{ContextStore, update_json};
+use hl_engine::context::{ContextStore, OwnershipEditOverlap, update_json};
 use std::borrow::Cow;
 use std::io::Write;
 use std::path::PathBuf;
@@ -228,6 +228,8 @@ pub enum ContextCommand {
         scope: ContextScopeArgs,
         #[arg(long = "file", help = "Changed file path; repeat for multiple files")]
         files: Vec<PathBuf>,
+        #[arg(long, help = "Worktree root used to relativize absolute changed files")]
+        worktree: Option<PathBuf>,
         #[arg(long, help = "Exclude this worker label's existing claims")]
         worker: Option<String>,
         #[arg(long, help = "Canonical worker UUID to exclude")]
@@ -468,11 +470,12 @@ pub fn run(data_dir: PathBuf, command: ContextCommand) -> Result<()> {
         ContextCommand::CheckEdits {
             scope,
             files,
+            worktree,
             worker,
             worker_id,
             json,
             fail,
-        } => commands::check_edits(&mut store, scope, files, worker, worker_id, json, fail),
+        } => commands::check_edits(&mut store, scope, files, worktree, worker, worker_id, json, fail),
         ContextCommand::Ownership {
             scope,
             json,

@@ -374,6 +374,7 @@ impl ContextStore {
             &transaction,
             scope,
             &handoff.changed_files,
+            None,
             Some(&handoff.worker),
         )?;
         transaction.execute(
