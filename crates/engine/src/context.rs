@@ -745,6 +745,7 @@ impl ContextStore {
         Ok(overlaps)
     }
 
+    /// Folds overlaps inside the ownership write transaction; keep the callback fast and nonblocking.
     pub fn claim_ownership_with_overlap_fold<T>(
         &mut self,
         scope: ContextScope,
