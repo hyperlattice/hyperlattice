@@ -124,6 +124,7 @@ fn pure_ui_modules_do_not_perform_io() {
             "headless.rs",
             "keymap.rs",
             "main.rs",
+            "mcp_server.rs",
             "orchestrate/attach.rs",
             "orchestrate/mod.rs",
             "orchestrate/print.rs",
@@ -137,6 +138,7 @@ fn pure_ui_modules_do_not_perform_io() {
             "runtime.rs",
             "settings_transfer.rs",
             "setup.rs",
+            "skill.rs",
             "theme.rs",
         ],
     );

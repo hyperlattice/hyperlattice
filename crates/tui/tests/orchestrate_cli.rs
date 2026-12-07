@@ -129,6 +129,10 @@ fn pty_worker_can_be_sent_input_and_cancelled() {
         home,
         &["orchestrate", "cancel", "pty-worker"],
     ));
+    assert_success(&hyperlattice(
+        home,
+        &["orchestrate", "cancel", "pty-worker"],
+    ));
     let status = hyperlattice(home, &["orchestrate", "status", "pty-worker"]);
     assert_success(&status);
     assert!(String::from_utf8_lossy(&status.stdout).contains("pty-worker\tcancelled"));

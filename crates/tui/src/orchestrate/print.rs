@@ -77,22 +77,25 @@ fn print_event(envelope: &EventEnvelope) {
     );
 }
 
-fn print_worker_output(worker: &WorkerRecord, tail: usize, json: bool) -> Result<()> {
-    let Some(process) = &worker.process else {
-        return Ok(());
+pub(crate) struct StructuredRead {
+    pub rows: Vec<String>,
+    pub text: String,
+    pub errors: Vec<String>,
+}
+
+pub(crate) fn read_structured_output(worker: &WorkerRecord, tail: usize) -> Result<StructuredRead> {
+    let mut result = StructuredRead {
+        rows: Vec::new(),
+        text: String::new(),
+        errors: Vec::new(),
     };
-    let rows = orchestrator::read_tail(&process.stdout, tail)?;
-    if json {
-        for row in rows {
-            println!("{row}");
-        }
-        return Ok(());
-    }
-    let mut text = String::new();
-    let mut errors = Vec::new();
+    let Some(process) = &worker.process else {
+        return Ok(result);
+    };
+    result.rows = orchestrator::read_tail(&process.stdout, tail)?;
     let mut final_response = None;
-    for row in rows {
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(&row) else {
+    for row in &result.rows {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(row) else {
             continue;
         };
         match value.get("type").and_then(|kind| kind.as_str()) {
@@ -102,7 +105,7 @@ fn print_worker_output(worker: &WorkerRecord, tail: usize, json: bool) -> Result
                     .and_then(|event| event.get("TextDelta"))
                     .and_then(|delta| delta.as_str())
                 {
-                    text.push_str(delta);
+                    result.text.push_str(delta);
                 }
                 if let Some(error) = value
                     .get("event")
@@ -110,7 +113,7 @@ fn print_worker_output(worker: &WorkerRecord, tail: usize, json: bool) -> Result
                     .and_then(|error| error.get("message"))
                     .and_then(|message| message.as_str())
                 {
-                    errors.push(error.to_owned());
+                    result.errors.push(error.to_owned());
                 }
             }
             Some("result") => {
@@ -119,28 +122,39 @@ fn print_worker_output(worker: &WorkerRecord, tail: usize, json: bool) -> Result
                     .and_then(|response| response.as_str())
                     .map(str::to_owned);
                 if let Some(error) = value.get("error").and_then(|error| error.as_str()) {
-                    errors.push(error.to_owned());
+                    result.errors.push(error.to_owned());
                 }
             }
             _ => {}
         }
     }
-    if text.is_empty()
+    if result.text.is_empty()
         && let Some(response) = final_response
     {
-        text = response;
+        result.text = response;
     }
-    print!("{text}");
-    if !text.ends_with('\n') && !text.is_empty() {
+    Ok(result)
+}
+
+fn print_worker_output(worker: &WorkerRecord, tail: usize, json: bool) -> Result<()> {
+    let output = read_structured_output(worker, tail)?;
+    if json {
+        for row in output.rows {
+            println!("{row}");
+        }
+        return Ok(());
+    }
+    print!("{}", output.text);
+    if !output.text.ends_with('\n') && !output.text.is_empty() {
         println!();
     }
-    for error in errors {
+    for error in output.errors {
         eprintln!("{error}");
     }
     Ok(())
 }
 
-fn print_diff(worker: &WorkerRecord) -> Result<()> {
+pub(crate) fn worker_diff_text(worker: &WorkerRecord) -> Result<String> {
     let output = std::process::Command::new("git")
         .args(["diff", "--"])
         .current_dir(&worker.cwd)
@@ -152,7 +166,11 @@ fn print_diff(worker: &WorkerRecord) -> Result<()> {
             String::from_utf8_lossy(&output.stderr)
         );
     }
-    print!("{}", String::from_utf8_lossy(&output.stdout));
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn print_diff(worker: &WorkerRecord) -> Result<()> {
+    print!("{}", worker_diff_text(worker)?);
     Ok(())
 }
 

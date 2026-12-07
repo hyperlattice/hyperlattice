@@ -161,9 +161,15 @@ hyperlattice orchestrate wait schema api --timeout 30m
 hyperlattice orchestrate events --tail 20
 ```
 
+Install the portable lead-agent instructions and MCP server definition with `hyperlattice skill setup` (or inspect them with `hyperlattice skill setup --print`). The MCP server itself runs as `hyperlattice mcp-server` and exposes the orchestration lifecycle as structured tools.
+
 `orchestrate status` and `ls` refresh worker state incrementally from the bounded execution logs rather than rescanning prior output. `read --json` prints raw execution events, while the default output renders the worker's assistant text. `read --diff` prints the worker worktree's current `git diff`, `attach` opens the worker's native provider CLI session (or the Hyperlattice interface for Hyperlattice workers), and `cancel` terminates a non-terminal worker. Use `--run` with a run id, unique id prefix, or run name when the current run is not the intended target. `--json` is available on the creation, listing, status, wait, cancel, read, and event surfaces. Structured workers receive `HYPERLATTICE_RUN_ID` and `HYPERLATTICE_WORKER_ID` in their environment.
 
 Native interactive CLIs can run in persistent `hl-mux` panes with `--driver pty --cmd <command>`. PTY workers support `send`, `read`, `wait`, `attach`, `cancel`, status events, and `--worktree`; their screen capture remains bounded by the multiplexor scrollback. Use `--server` plus `HYPERLATTICE_MUX_TOKEN` for a multiplexor endpoint; non-loopback remote endpoints must use encrypted `ssh://` transport.
+
+### MCP orchestration server
+
+`hyperlattice mcp-server` serves the orchestrator over MCP stdio for agents that support MCP tools. It exposes `orchestrate_init`, `orchestrate_spawn`, `orchestrate_status`, `orchestrate_list`, `orchestrate_send`, `orchestrate_read`, `orchestrate_wait`, `orchestrate_cancel`, and `orchestrate_events`. Tool arguments mirror the CLI, including `driver`, `cmd`, `worktree`, `owns`, `tail`, `timeout`, and `run` selection. The server reuses orchestration state and terminal mux connections inside one process instead of spawning a CLI process for every tool call. `orchestrate_events` returns bounded batches (100 events by default) and a run-scoped `cursor`/`next_since` pair so agents can poll incrementally without losing events when more output arrives between polls.
 
 ## Terminal multiplexor
 

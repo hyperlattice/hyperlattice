@@ -8,8 +8,15 @@ use clap::{Args, Subcommand, ValueEnum};
 use eyre::Result;
 use hl_engine::orchestrator::{self, OrchestratorStore, WorkerDriver};
 use print::{print_json_line, print_workers};
-use pty::{close_pty, refresh_worker_any};
 use std::path::PathBuf;
+
+pub(crate) use print::{read_structured_output, worker_diff_text};
+pub(crate) use pty::{
+    cancel_pty_worker, capture_pty_text, connect_mux, pty_shell_command, refresh_worker_any,
+    refresh_workers_selected, send_pty, spawn_pty, validate_mux_endpoint,
+};
+pub(crate) use spawn::{build_structured_driver, spawn_structured};
+pub(crate) use wait::{parse_duration, wait_workers};
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
 pub enum DriverKind {
@@ -144,6 +151,7 @@ pub enum OrchestrateCommand {
     },
 }
 
+#[derive(Clone)]
 pub struct OrchestrateContext {
     pub config: PathBuf,
     pub data: PathBuf,
@@ -154,7 +162,7 @@ pub struct OrchestrateContext {
 }
 
 impl OrchestrateContext {
-    fn root(&self) -> PathBuf {
+    pub(crate) fn root(&self) -> PathBuf {
         self.data.join("orchestrator")
     }
 }
@@ -232,11 +240,12 @@ async fn cancel_worker(
     json: bool,
 ) -> Result<()> {
     let mut store = open_store(context, selector.run.as_deref())?;
-    let worker = refresh_worker_any(context, &mut store, &label, None).await?;
-    if !worker.status.terminal() && matches!(worker.driver, WorkerDriver::PtyMux { .. }) {
-        close_pty(context, &worker).await?;
-    }
-    let worker = store.cancel_worker(&label)?;
+    let _ = refresh_worker_any(context, &mut store, &label, None).await?;
+    let worker = if matches!(store.worker(&label)?.driver, WorkerDriver::PtyMux { .. }) {
+        cancel_pty_worker(context, &mut store, &label, None).await?
+    } else {
+        store.cancel_worker(&label)?
+    };
     if json {
         print_json_line(&worker)?;
     } else {
@@ -245,7 +254,7 @@ async fn cancel_worker(
     Ok(())
 }
 
-pub(super) fn open_store(
+pub(crate) fn open_store(
     context: &OrchestrateContext,
     selector: Option<&str>,
 ) -> Result<OrchestratorStore> {
@@ -383,7 +392,7 @@ mod tests {
             .add_worker(
                 WorkerLabel::new("worker"),
                 WorkerDriver::PtyMux {
-                    server: Some("tcp://127.0.0.1:9000".into()),
+                    server: None,
                     session: Some("session".into()),
                     pane: Some("pane".into()),
                     command: vec!["sh".into()],
@@ -443,6 +452,28 @@ mod tests {
         store.cancel_worker("worker").unwrap();
         let worker = record_missing_pty_worker(&mut store, "worker", &current).unwrap();
         assert_eq!(worker.status, WorkerStatus::Cancelled);
+    }
+
+    #[test]
+    fn active_cancellation_marks_a_missing_pane_cancelled() {
+        let temporary = tempfile::tempdir().unwrap();
+        let (mut store, current) = pty_worker_store(&temporary);
+        store.request_worker_cancellation("worker").unwrap();
+        let worker = record_missing_pty_worker(&mut store, "worker", &current).unwrap();
+        assert_eq!(worker.status, WorkerStatus::Cancelled);
+    }
+
+    #[test]
+    fn abandoned_cancellation_marks_a_missing_pane_failed() {
+        let temporary = tempfile::tempdir().unwrap();
+        let (mut store, current) = pty_worker_store(&temporary);
+        store.request_worker_cancellation("worker").unwrap();
+        let mut worker = store.worker("worker").unwrap();
+        worker.output.cancel_owner_pid = Some((i32::MAX - 1) as u32);
+        store.save_worker(&worker).unwrap();
+        let worker = record_missing_pty_worker(&mut store, "worker", &current).unwrap();
+        assert_eq!(worker.status, WorkerStatus::Failed);
+        assert!(!worker.output.cancel_requested);
     }
 
     #[test]

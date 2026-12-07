@@ -15,6 +15,7 @@ use hyperlattice::orchestrate::{OrchestrateCommand, OrchestrateContext};
 use hyperlattice::paths::{Launch, Paths, launch_dir};
 use hyperlattice::settings_transfer;
 use hyperlattice::setup;
+use hyperlattice::skill::SkillCommand;
 use hyperlattice::{export, runtime, watch};
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
@@ -97,6 +98,13 @@ enum CliCommand {
         connection: hl_mux::cli::ConnectionArgs,
         #[command(subcommand)]
         command: hl_mux::cli::MuxCommand,
+    },
+    #[command(about = "Serve orchestration tools over MCP stdio")]
+    McpServer,
+    #[command(about = "Install agent skills for Hyperlattice orchestration")]
+    Skill {
+        #[command(subcommand)]
+        command: SkillCommand,
     },
     #[command(about = "Coordinate multiple agent workers")]
     Orchestrate {
@@ -498,7 +506,7 @@ fn main() -> Result<()> {
             .num_threads(*jobs)
             .build_global();
     }
-    let batch = args.command.is_some();
+    let batch = args.command.is_some() && !matches!(args.command, Some(CliCommand::McpServer));
     let runtime = if batch {
         tokio::runtime::Builder::new_current_thread()
     } else {
@@ -729,6 +737,28 @@ async fn run_cli(args: Args) -> Result<()> {
         }) => {
             let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
             return hl_mux::cli::run_mux(paths.data.join("mux"), command, connection).await;
+        }
+        Some(CliCommand::McpServer) => {
+            let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
+            return hyperlattice::mcp_server::serve(OrchestrateContext {
+                config: paths.config,
+                data: paths.data,
+                engine: engine_name(args.engine),
+                explicit_config: explicit_config_path,
+                explicit_data: explicit_data_path,
+                adopt: adopt_defaults,
+            })
+            .await;
+        }
+        Some(CliCommand::Skill { command }) => {
+            let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
+            return hyperlattice::skill::run(
+                &paths.config,
+                &paths.data,
+                explicit_config_path,
+                explicit_data_path,
+                command,
+            );
         }
         Some(CliCommand::Orchestrate { command }) => {
             let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
