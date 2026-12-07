@@ -86,7 +86,6 @@ impl From<CliVerificationStatus> for VerificationStatus {
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
 pub enum CliContextUpdateKind {
-    RunCreated,
     Brief,
     Entry,
     Handoff,
@@ -96,7 +95,6 @@ pub enum CliContextUpdateKind {
 impl From<CliContextUpdateKind> for ContextUpdateKind {
     fn from(value: CliContextUpdateKind) -> Self {
         match value {
-            CliContextUpdateKind::RunCreated => Self::RunCreated,
             CliContextUpdateKind::Brief => Self::Brief,
             CliContextUpdateKind::Entry => Self::Entry,
             CliContextUpdateKind::Handoff => Self::Handoff,

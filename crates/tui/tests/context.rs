@@ -252,6 +252,31 @@ fn symlinked_project_directory_matches_its_project_uuid() {
 }
 
 #[test]
+fn watch_rejects_update_kinds_the_store_never_emits() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = context(
+        dir.path(),
+        "reader",
+        &[
+            "watch",
+            "--run",
+            RUN,
+            "--after",
+            "0",
+            "--once",
+            "--kind",
+            "run-created",
+        ],
+    );
+    assert_ne!(output.status.code(), Some(0));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("invalid value 'run-created'"),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
 fn watch_once_drains_all_update_pages() {
     let dir = tempfile::tempdir().unwrap();
     let scope = hl_core::ContextScope::Run(RUN.parse().unwrap());
