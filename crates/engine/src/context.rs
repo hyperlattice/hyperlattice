@@ -1472,39 +1472,55 @@ fn fold_ownership_edit_overlaps_in<T>(
     let mut seen_files = std::collections::HashSet::new();
     for (index, changed_path) in changed_files.iter().enumerate() {
         let changed_file = normalized_changed_file(changed_path)?;
-        let match_path = if changed_path.is_absolute() {
-            canonicalize_changed_path(changed_path)
+        let match_paths = if changed_path.is_absolute() {
+            let canonical = canonicalize_changed_path(changed_path);
+            let lexical = normalize_path_components(dunce::simplified(changed_path));
+            let mut paths = vec![canonical];
+            if lexical != paths[0] {
+                paths.push(lexical);
+            }
+            paths
         } else {
-            changed_path.clone()
+            vec![changed_path.clone()]
         };
-        let project_relative = if changed_path.is_absolute() {
-            worktree_root.as_ref().and_then(|root| {
-                match_path
-                    .strip_prefix(root)
-                    .ok()
-                    .and_then(|relative| normalized_changed_file(relative).ok())
-            })
+        let mut project_relatives = Vec::new();
+        if changed_path.is_absolute()
+            && let Some(root) = worktree_root.as_ref()
+        {
+            for match_path in &match_paths {
+                if let Ok(relative) = match_path.strip_prefix(root)
+                    && let Ok(relative) = normalized_changed_file(relative)
+                    && !project_relatives.contains(&relative)
+                {
+                    project_relatives.push(relative);
+                }
+            }
+        }
+        let scan_files = if changed_path.is_absolute() {
+            if project_relatives.is_empty() {
+                vec![String::new()]
+            } else {
+                project_relatives.clone()
+            }
         } else {
-            None
+            vec![changed_file.clone()]
         };
-        let scan_file = if changed_path.is_absolute() {
-            project_relative.clone().unwrap_or_default()
+        let absolute_paths = if changed_path.is_absolute() {
+            match_paths
+                .iter()
+                .map(|path| path.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
         } else {
-            changed_file.clone()
-        };
-        let absolute_path = if changed_path.is_absolute() {
-            match_path.to_string_lossy().into_owned()
-        } else {
-            String::new()
+            Vec::new()
         };
         if seen_files.insert((changed_file.clone(), changed_path.is_absolute())) {
             normalized_files.push((
                 index,
                 changed_file,
-                scan_file,
-                project_relative,
-                match_path,
-                absolute_path,
+                scan_files,
+                project_relatives,
+                match_paths,
+                absolute_paths,
             ));
         }
     }
@@ -1531,10 +1547,13 @@ fn fold_ownership_edit_overlaps_in<T>(
             UNION
             SELECT worker, glob_index, literal_prefix, worktree_path
             FROM ownership_glob_index
-            WHERE scope = ?1 AND ?4 <> '' AND worktree_path <> '' AND (
+            WHERE scope = ?1 AND (?4 <> '' OR ?5 <> '') AND worktree_path <> '' AND (
                 worktree_path = ?4
                 OR substr(?4, 1, length(worktree_path) + 1) = worktree_path || '/'
-                OR substr(?4, 1, length(worktree_path) + 1) = worktree_path || '\\'
+                OR substr(?4, 1, length(worktree_path) + 1) = worktree_path || char(92)
+                OR worktree_path = ?5
+                OR substr(?5, 1, length(worktree_path) + 1) = worktree_path || '/'
+                OR substr(?5, 1, length(worktree_path) + 1) = worktree_path || char(92)
             )
          ) candidates
          JOIN ownership ON ownership.scope = ?1 AND ownership.worker = candidates.worker
@@ -1543,102 +1562,121 @@ fn fold_ownership_edit_overlaps_in<T>(
             OR candidates.literal_prefix = ?3
             OR substr(?3, 1, length(candidates.literal_prefix) + 1) = candidates.literal_prefix || '/'
             OR substr(candidates.literal_prefix, 1, length(?3) + 1) = ?3 || '/'
-            OR (?4 <> '' AND candidates.worktree_path <> '' AND (
+            OR ((?4 <> '' OR ?5 <> '') AND candidates.worktree_path <> '' AND (
                 candidates.worktree_path = ?4
                 OR substr(?4, 1, length(candidates.worktree_path) + 1) = candidates.worktree_path || '/'
-                OR substr(?4, 1, length(candidates.worktree_path) + 1) = candidates.worktree_path || '\'
+                OR substr(?4, 1, length(candidates.worktree_path) + 1) = candidates.worktree_path || char(92)
+                OR candidates.worktree_path = ?5
+                OR substr(?5, 1, length(candidates.worktree_path) + 1) = candidates.worktree_path || '/'
+                OR substr(?5, 1, length(candidates.worktree_path) + 1) = candidates.worktree_path || char(92)
             ))
          ORDER BY candidates.worker, candidates.glob_index",
     )?;
     let mut matcher_cache: std::collections::HashMap<Arc<str>, Arc<globset::GlobMatcher>> =
         std::collections::HashMap::new();
     let mut acc = init;
-    for (index, changed_file, scan_file, project_relative, match_path, absolute_path) in
+    for (index, changed_file, scan_files, project_relatives, match_paths, absolute_paths) in
         normalized_files
     {
         let changed_path = &changed_files[index];
-        let changed_prefix = if scan_file.is_empty() {
-            String::new()
-        } else {
-            ownership_literal_prefix(&scan_file)
-        };
-        let changed_root = ownership_root_component(&changed_prefix);
-        let mut rows = candidates.query(params![
-            scope_key,
-            changed_root,
-            changed_prefix,
-            absolute_path
-        ])?;
-        while let Some(row) = rows.next()? {
-            let worker = row.get::<_, String>(0)?;
-            if exclude_worker.is_some_and(|excluded| excluded.to_string() == worker) {
-                continue;
-            }
-            let _glob_index = row.get::<_, i64>(1)? as usize;
-            let owned_prefix = row.get::<_, String>(2)?;
-            let owned_glob = row.get::<_, Option<String>>(3)?;
-            let worktree_path = row.get::<_, Option<String>>(4)?;
-            let label = row.get::<_, String>(5)?;
-            let Some(owned_glob) = owned_glob else {
-                continue;
-            };
-            let worker_id = parse_worker_id(worker.clone())?;
-            let normalized_glob = normalized_glob_pattern(&owned_glob);
-            let exact_glob = !normalized_glob
-                .chars()
-                .any(|character| matches!(character, '*' | '?' | '[' | ']' | '{' | '}' | '\\'));
-            let matcher = if exact_glob {
-                None
-            } else if let Some(matcher) = matcher_cache.get(normalized_glob.as_ref()) {
-                Some(matcher.clone())
+        let first_absolute = absolute_paths.first().map(String::as_str).unwrap_or("");
+        let second_absolute = absolute_paths.get(1).map(String::as_str).unwrap_or("");
+        let mut seen_candidates = std::collections::HashSet::new();
+        for scan_file in scan_files {
+            let changed_prefix = if scan_file.is_empty() {
+                String::new()
             } else {
-                let Some(matcher) = globset::Glob::new(normalized_glob.as_ref())
-                    .map(|glob| Arc::new(glob.compile_matcher()))
-                    .ok()
-                else {
+                ownership_literal_prefix(&scan_file)
+            };
+            let changed_root = ownership_root_component(&changed_prefix);
+            let mut rows = candidates.query(params![
+                scope_key,
+                changed_root,
+                changed_prefix,
+                first_absolute,
+                second_absolute
+            ])?;
+            while let Some(row) = rows.next()? {
+                let worker = row.get::<_, String>(0)?;
+                let glob_index = row.get::<_, i64>(1)? as usize;
+                if exclude_worker.is_some_and(|excluded| excluded.to_string() == worker) {
+                    continue;
+                }
+                let owned_prefix = row.get::<_, String>(2)?;
+                let owned_glob = row.get::<_, Option<String>>(3)?;
+                let worktree_path = row.get::<_, Option<String>>(4)?;
+                let label = row.get::<_, String>(5)?;
+                let Some(owned_glob) = owned_glob else {
                     continue;
                 };
-                if matcher_cache.len() < 16 {
-                    matcher_cache.insert(Arc::from(normalized_glob.as_ref()), matcher.clone());
-                }
-                Some(matcher)
-            };
-            let glob_matches = |candidate: &str| match &matcher {
-                Some(matcher) => matcher.is_match(candidate),
-                None => candidate == normalized_glob.as_ref(),
-            };
-            let worktree_relative = if changed_path.is_absolute() {
-                worktree_path.as_deref().and_then(|worktree| {
-                    match_path
-                        .strip_prefix(worktree)
+                let worker_id = parse_worker_id(worker.clone())?;
+                let normalized_glob = normalized_glob_pattern(&owned_glob);
+                let exact_glob = !normalized_glob
+                    .chars()
+                    .any(|character| matches!(character, '*' | '?' | '[' | ']' | '{' | '}' | '\\'));
+                let matcher = if exact_glob {
+                    None
+                } else if let Some(matcher) = matcher_cache.get(normalized_glob.as_ref()) {
+                    Some(matcher.clone())
+                } else {
+                    let Some(matcher) = globset::Glob::new(normalized_glob.as_ref())
+                        .map(|glob| Arc::new(glob.compile_matcher()))
                         .ok()
-                        .and_then(|relative| normalized_changed_file(relative).ok())
-                })
-            } else {
-                None
-            };
-            if !literal_prefixes_overlap(&changed_prefix, &owned_prefix)
-                && worktree_relative.is_none()
-            {
-                continue;
+                    else {
+                        continue;
+                    };
+                    if matcher_cache.len() < 16 {
+                        matcher_cache.insert(Arc::from(normalized_glob.as_ref()), matcher.clone());
+                    }
+                    Some(matcher)
+                };
+                let glob_matches = |candidate: &str| match &matcher {
+                    Some(matcher) => matcher.is_match(candidate),
+                    None => candidate == normalized_glob.as_ref(),
+                };
+                let mut worktree_relatives = Vec::new();
+                if changed_path.is_absolute()
+                    && let Some(worktree) = worktree_path.as_deref()
+                {
+                    for match_path in &match_paths {
+                        if let Ok(relative) = match_path.strip_prefix(worktree)
+                            && let Ok(relative) = normalized_changed_file(relative)
+                            && !worktree_relatives.contains(&relative)
+                        {
+                            worktree_relatives.push(relative);
+                        }
+                    }
+                }
+                if !literal_prefixes_overlap(&changed_prefix, &owned_prefix)
+                    && worktree_relatives.is_empty()
+                {
+                    continue;
+                }
+                if !seen_candidates.insert((worker.clone(), glob_index)) {
+                    continue;
+                }
+                let matches_worktree_relative = worktree_relatives
+                    .iter()
+                    .any(|relative| glob_matches(relative));
+                let matches_project_relative = project_relatives
+                    .iter()
+                    .any(|relative| glob_matches(relative));
+                if !glob_matches(&changed_file)
+                    && !matches_worktree_relative
+                    && !matches_project_relative
+                {
+                    continue;
+                }
+                acc = fold(
+                    acc,
+                    OwnershipEditOverlap {
+                        worker: worker_id,
+                        label: WorkerLabel::new(label),
+                        owned_glob,
+                        changed_file: changed_file.clone(),
+                    },
+                );
             }
-            let matches_worktree_relative = worktree_relative.as_deref().is_some_and(&glob_matches);
-            let matches_project_relative = project_relative.as_deref().is_some_and(&glob_matches);
-            if !glob_matches(&changed_file)
-                && !matches_worktree_relative
-                && !matches_project_relative
-            {
-                continue;
-            }
-            acc = fold(
-                acc,
-                OwnershipEditOverlap {
-                    worker: worker_id,
-                    label: WorkerLabel::new(label),
-                    owned_glob,
-                    changed_file: changed_file.clone(),
-                },
-            );
         }
     }
     Ok(acc)
@@ -3030,6 +3068,31 @@ mod tests {
         assert_eq!(overlaps[0].owned_glob, "nested/src/**");
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn ownership_edit_overlaps_include_owner_relative_nested_windows_worktrees() {
+        let (_dir, mut store) = store();
+        store
+            .set_ownership(
+                scope(),
+                &OwnershipRecord {
+                    worktree: PathBuf::from(r"C:\worktrees"),
+                    ..ownership_record("worker-a", &["nested/src/**"])
+                },
+            )
+            .unwrap();
+        let overlaps = store
+            .ownership_edit_overlaps_with_worktree(
+                scope(),
+                &[PathBuf::from(r"C:\worktrees\nested\src\lib.rs")],
+                Path::new(r"C:\worktrees\nested"),
+                None,
+            )
+            .unwrap();
+        assert_eq!(overlaps.len(), 1);
+        assert_eq!(overlaps[0].owned_glob, "nested/src/**");
+    }
+
     #[cfg(unix)]
     #[test]
     fn ownership_edit_overlaps_canonicalize_symlinked_editor_roots() {
@@ -3055,6 +3118,50 @@ mod tests {
             .ownership_edit_overlaps_with_worktree(scope(), &[link.join("src/lib.rs")], &link, None)
             .unwrap();
         assert_eq!(overlaps.len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ownership_edit_overlaps_match_symlink_paths_and_targets() {
+        use std::os::unix::fs::symlink;
+
+        let (dir, mut store) = store();
+        let owner_root = dir.path().join("owner");
+        let target_root = dir.path().join("target");
+        std::fs::create_dir_all(&owner_root).unwrap();
+        std::fs::create_dir_all(&target_root).unwrap();
+        let target = target_root.join("target.rs");
+        std::fs::write(&target, "fn target() {}").unwrap();
+        let link = owner_root.join("link.rs");
+        symlink(&target, &link).unwrap();
+        store
+            .set_ownership(
+                scope(),
+                &OwnershipRecord {
+                    worktree: owner_root.clone(),
+                    ..ownership_record("worker-a", &["link.rs"])
+                },
+            )
+            .unwrap();
+        store
+            .set_ownership(
+                scope(),
+                &OwnershipRecord {
+                    worktree: target_root,
+                    ..ownership_record("worker-b", &["target.rs"])
+                },
+            )
+            .unwrap();
+
+        let overlaps = store
+            .ownership_edit_overlaps_with_worktree(scope(), &[link], &owner_root, None)
+            .unwrap();
+        let mut globs = overlaps
+            .iter()
+            .map(|overlap| overlap.owned_glob.as_str())
+            .collect::<Vec<_>>();
+        globs.sort_unstable();
+        assert_eq!(globs, ["link.rs", "target.rs"]);
     }
 
     #[cfg(unix)]
