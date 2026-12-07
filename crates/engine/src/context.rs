@@ -3,6 +3,7 @@ use hl_core::{
     RunBrief, SharedContext, VerificationStatus, WorkerLabel,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use serde::Serialize;
 use serde_json::json;
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -58,6 +59,14 @@ impl From<rusqlite::types::FromSqlError> for ContextError {
 }
 
 const PREAMBLE_HANDOFF_LIMIT: usize = 3;
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct HandoffPreview {
+    pub worker: WorkerLabel,
+    pub verification_status: VerificationStatus,
+    pub summary_preview: String,
+    pub updated_at: chrono::DateTime<chrono::Utc>,
+}
 
 pub struct ContextStore {
     connection: Connection,
@@ -502,6 +511,47 @@ impl ContextStore {
         .collect()
     }
 
+    pub fn fold_handoffs<T>(
+        &self,
+        scope: ContextScope,
+        limit: usize,
+        init: T,
+        mut fold: impl FnMut(T, HandoffRecord) -> T,
+    ) -> Result<T> {
+        let limit = limit.min(i64::MAX as usize) as i64;
+        let mut statement = self.connection.prepare_cached(
+            "SELECT worker, summary, changed_files_json, branch, verification_status,
+                    open_questions_json, updated_at
+             FROM handoffs WHERE scope = ?1
+             ORDER BY updated_at DESC, worker
+             LIMIT ?2",
+        )?;
+        let mut rows = statement.query(params![scope.storage_key(), limit])?;
+        let mut acc = init;
+        while let Some(row) = rows.next()? {
+            let worker: String = row.get(0)?;
+            let summary: String = row.get(1)?;
+            let files: String = row.get(2)?;
+            let branch: Option<String> = row.get(3)?;
+            let status: String = row.get(4)?;
+            let questions: String = row.get(5)?;
+            let updated_at: i64 = row.get(6)?;
+            acc = fold(
+                acc,
+                HandoffRecord {
+                    worker: WorkerLabel::new(worker),
+                    summary,
+                    changed_files: serde_json::from_str(&files)?,
+                    branch,
+                    verification_status: parse_status(&status)?,
+                    open_questions: serde_json::from_str(&questions)?,
+                    updated_at: time(updated_at),
+                },
+            );
+        }
+        Ok(acc)
+    }
+
     pub fn set_ownership(
         &mut self,
         scope: ContextScope,
@@ -631,13 +681,13 @@ impl ContextStore {
         Ok(sequence.unwrap_or(0) as u64)
     }
 
-    fn handoff_previews(
+    pub fn handoff_previews(
         &self,
         scope: ContextScope,
         limit: usize,
-    ) -> Result<Vec<(String, VerificationStatus, String)>> {
+    ) -> Result<Vec<HandoffPreview>> {
         let mut statement = self.connection.prepare_cached(
-            "SELECT worker, verification_status, summary_preview
+            "SELECT worker, verification_status, summary_preview, updated_at
              FROM handoffs
              WHERE scope = ?1
              ORDER BY updated_at DESC, worker
@@ -648,11 +698,17 @@ impl ContextStore {
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
             ))
         })?;
         rows.map(|row| {
-            let (worker, status, summary) = row?;
-            Ok((worker, parse_status(&status)?, inline_text(&summary)))
+            let (worker, status, summary, updated_at) = row?;
+            Ok(HandoffPreview {
+                worker: WorkerLabel::new(worker),
+                verification_status: parse_status(&status)?,
+                summary_preview: inline_text(&summary),
+                updated_at: time(updated_at),
+            })
         })
         .collect()
     }
@@ -690,10 +746,15 @@ impl ContextStore {
         let handoffs = self.handoff_previews(scope, PREAMBLE_HANDOFF_LIMIT)?;
         if !handoffs.is_empty() {
             push_bounded(&mut output, "Recent handoffs:\n", max_bytes);
-            for (worker, status, summary) in handoffs {
+            for handoff in handoffs {
                 push_bounded(
                     &mut output,
-                    &format!("- {worker} [{}]: {summary}\n", status_name(status)),
+                    &format!(
+                        "- {} [{}]: {}\n",
+                        handoff.worker,
+                        status_name(handoff.verification_status),
+                        handoff.summary_preview
+                    ),
                     max_bytes,
                 );
             }

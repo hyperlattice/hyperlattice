@@ -155,6 +155,20 @@ pub enum ContextCommand {
         #[arg(long, help = "Print machine-readable JSON")]
         json: bool,
     },
+    #[command(about = "List structured worker handoffs")]
+    Handoffs {
+        #[command(flatten)]
+        scope: ContextScopeArgs,
+        #[arg(long, help = "Print newline-delimited JSON")]
+        json: bool,
+        #[arg(
+            long,
+            help = "Stream complete handoff payloads instead of bounded previews"
+        )]
+        full: bool,
+        #[arg(long, default_value_t = 100, help = "Maximum handoffs to print")]
+        limit: usize,
+    },
     #[command(about = "Watch shared context updates")]
     Watch {
         #[command(flatten)]
@@ -232,6 +246,14 @@ fn truncate_bytes(value: &str, max_bytes: usize) -> &str {
         end -= 1;
     }
     &value[..end]
+}
+
+fn verification_status_name(status: VerificationStatus) -> &'static str {
+    match status {
+        VerificationStatus::Ok => "ok",
+        VerificationStatus::Blocked => "blocked",
+        VerificationStatus::Failed => "failed",
+    }
 }
 
 fn print_json_line(value: &impl serde::Serialize) -> Result<()> {
@@ -383,6 +405,64 @@ pub fn run(data_dir: PathBuf, command: ContextCommand) -> Result<()> {
                     "Recorded handoff for {}",
                     terminal_safe(&handoff.worker.to_string())
                 );
+            }
+        }
+        ContextCommand::Handoffs {
+            scope,
+            json,
+            full,
+            limit,
+        } => {
+            let scope = scope.resolve()?;
+            if limit == 0 {
+                bail!("--limit must be at least 1");
+            }
+            if full {
+                let written = store
+                    .fold_handoffs(
+                        scope,
+                        limit,
+                        Ok(()),
+                        |result: std::io::Result<()>, handoff| {
+                            result.and_then(|()| {
+                                let stdout = std::io::stdout();
+                                let mut out = stdout.lock();
+                                if json {
+                                    serde_json::to_writer(&mut out, &handoff)
+                                        .map_err(std::io::Error::other)?;
+                                    out.write_all(b"\n")?;
+                                    out.flush()
+                                } else {
+                                    writeln!(
+                                        out,
+                                        "{}\t{}\t{}",
+                                        terminal_safe(&handoff.worker.to_string()),
+                                        verification_status_name(handoff.verification_status),
+                                        terminal_safe(&handoff.summary)
+                                    )
+                                }
+                            })
+                        },
+                    )
+                    .map_err(|error| eyre!("{error}"))?;
+                written?;
+            } else {
+                for handoff in store
+                    .handoff_previews(scope, limit)
+                    .map_err(|error| eyre!("{error}"))?
+                {
+                    if json {
+                        print_json_line(&handoff)?;
+                    } else {
+                        println!(
+                            "{}\t{}\t{}\t{}",
+                            terminal_safe(&handoff.worker.to_string()),
+                            verification_status_name(handoff.verification_status),
+                            terminal_safe(&handoff.summary_preview),
+                            handoff.updated_at.to_rfc3339()
+                        );
+                    }
+                }
             }
         }
         ContextCommand::Watch {

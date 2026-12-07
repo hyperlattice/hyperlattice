@@ -219,6 +219,52 @@ fn symlinked_project_directory_matches_its_project_uuid() {
 }
 
 #[test]
+fn handoffs_list_bounded_previews_or_stream_full_payloads() {
+    let dir = tempfile::tempdir().unwrap();
+    let summary = format!("start{}tail", "x".repeat(300));
+    assert_ok(&context(
+        dir.path(),
+        "worker-a",
+        &[
+            "handoff",
+            "--run",
+            RUN,
+            "--summary",
+            &summary,
+            "--files",
+            "crates/engine/src/context.rs",
+            "--question",
+            "open question",
+        ],
+    ));
+
+    let output = context(dir.path(), "reader", &["handoffs", "--run", RUN, "--json"]);
+    assert_ok(&output);
+    let rows = json_lines(&output);
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0]["summary_preview"].as_str().unwrap().len() <= 160);
+    assert!(
+        !rows[0]["summary_preview"]
+            .as_str()
+            .unwrap()
+            .ends_with("tail")
+    );
+    assert!(rows[0].get("changed_files").is_none());
+
+    let output = context(
+        dir.path(),
+        "reader",
+        &["handoffs", "--run", RUN, "--json", "--full"],
+    );
+    assert_ok(&output);
+    let rows = json_lines(&output);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["summary"], summary);
+    assert_eq!(rows[0]["changed_files"][0], "crates/engine/src/context.rs");
+    assert_eq!(rows[0]["open_questions"][0], "open question");
+}
+
+#[test]
 fn watch_once_drains_all_update_pages() {
     let dir = tempfile::tempdir().unwrap();
     let scope = hl_core::ContextScope::Run(RUN.parse().unwrap());
