@@ -139,6 +139,13 @@ pub enum ContextCommand {
         #[arg(long, help = "Print newline-delimited JSON")]
         json: bool,
     },
+    #[command(about = "Print shared context statistics")]
+    Stats {
+        #[command(flatten)]
+        scope: ContextScopeArgs,
+        #[arg(long, help = "Print machine-readable JSON")]
+        json: bool,
+    },
     #[command(about = "Publish a structured worker handoff")]
     Handoff {
         #[command(flatten)]
@@ -315,6 +322,10 @@ pub fn run(data_dir: PathBuf, command: ContextCommand) -> Result<()> {
             scope,
             json,
         } => commands::list(&mut store, scope, json),
+        ContextCommand::Stats {
+            scope,
+            json,
+        } => commands::stats(&mut store, scope, json),
         ContextCommand::Handoff {
             scope,
             summary,

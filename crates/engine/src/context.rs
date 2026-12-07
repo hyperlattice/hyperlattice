@@ -86,6 +86,15 @@ pub(super) fn parse_optional_worker_id(value: Option<String>) -> Result<Option<W
     value.map(parse_worker_id).transpose()
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct ContextStats {
+    pub entries: u64,
+    pub handoffs: u64,
+    pub ownership: u64,
+    pub latest_sequence: u64,
+    pub has_brief: bool,
+}
+
 pub struct ContextStore {
     connection: Connection,
 }
@@ -676,6 +685,21 @@ mod tests {
         let store = ContextStore::open(&root).unwrap();
         assert_eq!(store.entries(scope()).unwrap().len(), 200);
         assert_eq!(store.latest_sequence(scope()).unwrap(), 200);
+    }
+
+    #[test]
+    fn stats_count_scope_data_without_loading_payloads() {
+        let (_dir, mut store) = store();
+        store.set_brief(scope(), "goal", &[], &[]).unwrap();
+        store.set_entry(scope(), "first", "value", None).unwrap();
+        store.set_entry(scope(), "second", "value", None).unwrap();
+
+        let stats = store.stats(scope()).unwrap();
+        assert_eq!(stats.entries, 2);
+        assert_eq!(stats.handoffs, 0);
+        assert_eq!(stats.ownership, 0);
+        assert_eq!(stats.latest_sequence, 3);
+        assert!(stats.has_brief);
     }
 
     #[test]
