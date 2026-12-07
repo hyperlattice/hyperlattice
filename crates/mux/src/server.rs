@@ -1522,7 +1522,7 @@ impl ServerState {
         if matches.is_empty() {
             return;
         }
-        let event_json: Arc<str> = serde_json::to_string(event).unwrap_or_default().into();
+        let event_json: Arc<str> = Self::automation_event_json(event).into();
         let event_kind: Arc<str> = event.kind.as_str().into();
         let event_session: Option<Arc<str>> = event
             .session
