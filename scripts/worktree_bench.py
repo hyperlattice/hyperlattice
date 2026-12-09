@@ -53,6 +53,13 @@ def clear_cache(root):
     shutil.rmtree(cache_path(root), ignore_errors=True)
 
 
+def has_cache_bucket(root):
+    path = cache_path(root)
+    return path.is_dir() and any(
+        entry.is_dir() and not entry.name.startswith('.') for entry in path.iterdir()
+    )
+
+
 def parse_duration(text):
     try:
         return float(text)
@@ -211,6 +218,8 @@ def main():
     parser.add_argument('--json-out')
     parser.add_argument('--use-existing', action='store_true', help='benchmark an existing repository instead of generating a deterministic fixture; moving-head requires a clean disposable clone')
     args = parser.parse_args()
+    if args.scenario == 'moving-head' and args.moving_changes > 500:
+        raise RuntimeError('moving-head cache movement supports at most 500 changed files; larger moves intentionally fall back to plain git')
 
     root = Path(args.repo).resolve()
     fixture_files = args.files
@@ -249,7 +258,7 @@ def main():
             # Prime the cache at the starting commit, as one completed worktree creation
             # would in normal use. Each measured cached run then starts one commit later.
             primed, process = measure(binary, root, 'cached', 1, -1, 'prime')
-            if not cache_path(root).is_dir():
+            if not has_cache_bucket(root):
                 raise RuntimeError('moving-head prime did not create a checkout cache; repository is unsupported')
             process['primed'] = True
             processes.append(process)
