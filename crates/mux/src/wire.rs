@@ -25,6 +25,38 @@ pub const CAPABILITY_CAPTURE_ZSTD: &str = "capture-zstd";
 pub const MAX_FRAME: usize = 96 * 1024 * 1024;
 pub const MAX_CLIPBOARD_BYTES: usize = 8 * 1024 * 1024;
 
+pub fn decode_zstd_frame_with(
+    decompressor: &mut zstd::bulk::Decompressor<'_>,
+    encoded: &[u8],
+    max_decoded: usize,
+) -> Option<Vec<u8>> {
+    if let Ok(Some(size)) = zstd::zstd_safe::get_frame_content_size(encoded) {
+        if size > max_decoded as u64 {
+            return None;
+        }
+        return decompressor.decompress(encoded, size as usize).ok();
+    }
+
+    use std::io::Read as _;
+    let decoder = zstd::stream::read::Decoder::new(encoded).ok()?;
+    let mut limited = decoder.take((max_decoded as u64).saturating_add(1));
+    let mut decoded = Vec::new();
+    limited.read_to_end(&mut decoded).ok()?;
+    if decoded.len() > max_decoded {
+        return None;
+    }
+    decoded.shrink_to_fit();
+    Some(decoded)
+}
+
+pub fn decode_zstd_frame(encoded: &[u8], max_decoded: usize) -> Option<Vec<u8>> {
+    decode_zstd_frame_with(
+        &mut zstd::bulk::Decompressor::new().ok()?,
+        encoded,
+        max_decoded,
+    )
+}
+
 pub const fn clipboard_encoded_len(decoded: usize) -> usize {
     decoded.div_ceil(3) * 4
 }
@@ -316,18 +348,7 @@ impl CaptureResult {
                 }
                 lz4_flex::block::decompress_size_prepended(&bytes).ok()
             }
-            Some("zstd") => {
-                use std::io::Read as _;
-                let decoder = zstd::stream::read::Decoder::new(bytes.as_slice()).ok()?;
-                let mut limited = decoder.take((MAX_FRAME as u64).saturating_add(1));
-                let mut decoded = Vec::new();
-                limited.read_to_end(&mut decoded).ok()?;
-                if decoded.len() > MAX_FRAME {
-                    return None;
-                }
-                decoded.shrink_to_fit();
-                Some(decoded)
-            }
+            Some("zstd") => decode_zstd_frame(&bytes, MAX_FRAME),
             _ => None,
         }
     }

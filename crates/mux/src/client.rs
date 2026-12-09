@@ -1,5 +1,5 @@
 use crate::model::{Event, PaneId};
-use crate::render::{decode_snapshot_lz4, decode_snapshot_zstd};
+use crate::render::{decode_snapshot_lz4, decode_snapshot_zstd_with};
 use crate::server::{connect_stream, read_server_file, start_detached};
 use crate::wire::{self, Frame, Request, RequestEnvelope, Response, ResponseEnvelope};
 use bytes::Bytes;
@@ -77,6 +77,7 @@ impl MuxClient {
         let read_events = events.clone();
         let read_snapshots = snapshots.clone();
         let read_task = tokio::spawn(async move {
+            let mut zstd_decompressor = None;
             loop {
                 let frame = match wire::read_frame(&mut reader).await {
                     Ok(Some(frame)) => frame,
@@ -110,7 +111,12 @@ impl MuxClient {
                         }
                     }
                     wire::FRAME_SNAPSHOT_ZSTD => {
-                        if let Some(payload) = decode_snapshot_zstd(&frame.payload) {
+                        if zstd_decompressor.is_none() {
+                            zstd_decompressor = zstd::bulk::Decompressor::new().ok();
+                        }
+                        if let Some(payload) = zstd_decompressor.as_mut().and_then(|decompressor| {
+                            decode_snapshot_zstd_with(decompressor, &frame.payload)
+                        }) {
                             read_snapshots.send_replace(Some(payload));
                         }
                     }

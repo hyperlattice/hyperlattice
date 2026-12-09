@@ -3176,6 +3176,16 @@ fn resolve_pane_with_window(
     Ok(pane)
 }
 
+fn compress_capture_zstd(payload: &[u8]) -> Option<Vec<u8>> {
+    let mut compressor = zstd::bulk::Compressor::new(1).ok()?;
+    compressor
+        .set_parameter(zstd::zstd_safe::CParameter::WindowLog(14))
+        .ok()?;
+    let mut compressed = compressor.compress(payload).ok()?;
+    compressed.shrink_to_fit();
+    Some(compressed)
+}
+
 struct CaptureOptions {
     format: CaptureFormat,
     trim: bool,
@@ -3211,7 +3221,7 @@ fn capture(
     let mut encoding = None;
     let mut payload = bytes;
     if capture_zstd
-        && let Ok(compressed) = zstd::bulk::compress(&payload, 1)
+        && let Some(compressed) = compress_capture_zstd(&payload)
         && compressed.len() < payload.len()
     {
         encoding = Some("zstd".into());
