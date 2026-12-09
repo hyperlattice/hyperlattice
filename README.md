@@ -192,6 +192,7 @@ hyperlattice mux --server tcp://host.example:7411 --token <token> attach build
 | `/` | List commands such as `/new`, `/resume`, `/model`, and `/permissions` |
 | `/note [text]` | Attach a searchable note to the current session; submit an empty note to clear it |
 | `/pin-project` | Pin the active chat's project at the top of the chats list; run it again to unpin |
+| `/archive-project` | Hide the active chat's project from the chats list; restore it with `/archived-projects` |
 | `Alt+P` and `Shift+Tab` | Open the model or permission picker |
 | `Ctrl+P` or `Ctrl+Shift+P` | Search commands, projects, sessions, and settings. Use `Ctrl+Shift+P` when the shell has focus. |
 | `Ctrl+B` or `«` | Hide the session sidebar. `Ctrl+B` or `≡` shows it again |
