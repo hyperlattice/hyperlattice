@@ -55,20 +55,28 @@ fn main() {
                 Err(error) => Err(error.to_string()),
             }
         };
-        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let create_ms = started.elapsed().as_secs_f64() * 1000.0;
         match created {
             Ok(()) => {
+                let status_started = Instant::now();
+                let clean = clean(&target);
+                let status_ms = status_started.elapsed().as_secs_f64() * 1000.0;
+                let cleanup_started = Instant::now();
+                if std::env::var_os("HL_WTBENCH_KEEP").is_none() {
+                    cleanup(&root, &branch, &target);
+                }
+                let cleanup_ms = cleanup_started.elapsed().as_secs_f64() * 1000.0;
+                let total_ms = started.elapsed().as_secs_f64() * 1000.0;
                 println!(
-                    "{{\"iteration\":{index},\"elapsed_ms\":{elapsed_ms:.3},\"clean\":{}}}",
-                    clean(&target)
+                    "{{\"iteration\":{index},\"create_ms\":{create_ms:.3},\"status_ms\":{status_ms:.3},\"cleanup_ms\":{cleanup_ms:.3},\"total_ms\":{total_ms:.3},\"clean\":{clean}}}"
                 );
             }
             Err(error) => {
+                if std::env::var_os("HL_WTBENCH_KEEP").is_none() {
+                    cleanup(&root, &branch, &target);
+                }
                 println!("{{\"iteration\":{index},\"error\":{error:?}}}");
             }
-        }
-        if std::env::var_os("HL_WTBENCH_KEEP").is_none() {
-            cleanup(&root, &branch, &target);
         }
     }
 }
