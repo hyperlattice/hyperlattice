@@ -65,7 +65,6 @@ pub struct State {
     templates: Vec<Template>,
     pending_template: Option<String>,
     suppress_input_shortcuts: bool,
-    paste_inline_once: bool,
     input_revision: u64,
     render_input_cache: RefCell<Option<InputRenderCache>>,
 }
@@ -115,7 +114,6 @@ pub enum Msg {
     Key(KeyEvent),
     Mouse(MouseEvent),
     Paste(String),
-    PasteInline(String),
     LargePaste {
         path: PathBuf,
         bytes: usize,
@@ -294,10 +292,6 @@ fn format_size(bytes: usize) -> String {
     }
 }
 
-pub(crate) fn paste_inline_once(state: &State) -> bool {
-    state.paste_inline_once
-}
-
 fn submit(session: SessionId, prompt: Prompt) -> Action {
     Action::SubmitPrompt {
         session,
@@ -307,11 +301,12 @@ fn submit(session: SessionId, prompt: Prompt) -> Action {
 }
 
 fn start_chat(state: &mut State, text: String) -> Vec<Action> {
-    if text.trim().is_empty() {
+    if text.trim().is_empty() && state.attachments.is_empty() {
         return Vec::new();
     }
+    let attachments = std::mem::take(&mut state.attachments);
     reset_input(state);
-    vec![Action::Command(Command::with_arg("session.start", text))]
+    vec![Action::StartChat { text, attachments }]
 }
 
 fn enqueue(state: &mut State, cx: &UpdateCx, text: String) -> Vec<Action> {
@@ -602,8 +597,7 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             }
             "composer.paste" => return vec![Action::Effect(Effect::ReadClipboard)],
             "composer.pasteInline" => {
-                state.paste_inline_once = true;
-                return vec![Action::Effect(Effect::ReadClipboard)];
+                return vec![Action::Effect(Effect::ReadClipboardInline)];
             }
             "composer.account" => {
                 return vec![Action::Command(Command {
@@ -1407,13 +1401,6 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             state.attachments.push(attachment);
         }
         Msg::Paste(text) => {
-            state.paste_inline_once = false;
-            state
-                .input
-                .insert_str(text.replace("\r\n", "\n").replace('\r', "\n"));
-            state.slash = None;
-        }
-        Msg::PasteInline(text) => {
             state
                 .input
                 .insert_str(text.replace("\r\n", "\n").replace('\r', "\n"));
@@ -1990,7 +1977,7 @@ fn command_starts_turn(command: &Command) -> bool {
 
 fn starts_turn(state: &State, cx: &UpdateCx, actions: &[Action]) -> bool {
     actions.iter().any(|action| match action {
-        Action::SubmitPrompt { .. } | Action::SteerTurn { .. } => true,
+        Action::SubmitPrompt { .. } | Action::SteerTurn { .. } | Action::StartChat { .. } => true,
         Action::Command(command) => {
             if command.id == "composer.presets" {
                 preset_starts_turn(state, cx, command)
@@ -4176,10 +4163,13 @@ mod tests {
                 &mut state,
                 Action::Command(crate::commands::Command::new("composer.pasteInline")),
             ),
-            vec![Effect::ReadClipboard]
+            vec![Effect::ReadClipboardInline]
         );
         let text = "y".repeat(32 * 1024);
-        update(&mut state, Action::Clipboard(Clip::Text(text.clone())));
+        update(
+            &mut state,
+            Action::InlineClipboard(Clip::Text(text.clone())),
+        );
         assert_eq!(state.composer.input.lines().join("\n"), text);
         assert!(state.composer.attachments.is_empty());
     }

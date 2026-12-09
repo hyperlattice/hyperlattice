@@ -287,15 +287,20 @@ pub fn prepare_large_paste(
     paths: &Paths,
     actions: &ActionSender,
 ) -> Action {
+    if let Action::InlineClipboard(clip) = action {
+        return match clip {
+            clipboard::Clip::Text(text) => Action::Paste(text),
+            clipboard::Clip::Image(attachment) => {
+                Action::Clipboard(clipboard::Clip::Image(attachment))
+            }
+        };
+    }
     let (text, inline_action) = match action {
         Action::Paste(text) => (text, false),
         Action::Clipboard(clipboard::Clip::Text(text)) => (text, true),
         other => return other,
     };
-    if text.len() < composer::LARGE_PASTE_BYTES
-        || composer::paste_inline_once(&state.composer)
-        || !app::paste_targets_composer(state)
-    {
+    if text.len() < composer::LARGE_PASTE_BYTES || !app::paste_targets_composer(state) {
         return if inline_action {
             Action::Clipboard(clipboard::Clip::Text(text))
         } else {
@@ -624,13 +629,26 @@ async fn event_loop(
                     });
                     None
                 }
-                Effect::ReadClipboard => match clipboard::read() {
-                    Ok(clip) => {
-                        let _ = actions.send(Action::Clipboard(clip));
-                        None
+                Effect::ReadClipboard | Effect::ReadClipboardInline => {
+                    let inline = matches!(effect, Effect::ReadClipboardInline);
+                    match clipboard::read() {
+                        Ok(clip) => {
+                            let action = if inline {
+                                Action::InlineClipboard(clip)
+                            } else {
+                                Action::Clipboard(clip)
+                            };
+                            let _ = actions.send(action);
+                            None
+                        }
+                        Err(error) => Some(error),
                     }
-                    Err(error) => Some(error),
-                },
+                }
+                Effect::PasteClipboardText(text) => {
+                    let action = prepare_large_paste(state, Action::Paste(text), paths, actions);
+                    let _ = actions.send(action);
+                    None
+                }
                 Effect::LoadTheme(name) => {
                     let (theme, warnings) = Theme::load(&paths.config, Some(&name));
                     if theme.name.as_ref() == name {
@@ -2809,7 +2827,7 @@ mod tests {
                 &mut state,
                 Action::Command(crate::commands::Command::new("composer.pasteInline")),
             ),
-            vec![Effect::ReadClipboard]
+            vec![Effect::ReadClipboardInline]
         );
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths {
@@ -2818,7 +2836,12 @@ mod tests {
         };
         let (actions, _rx) = tokio::sync::mpsc::unbounded_channel();
         let text = "x".repeat(32 * 1024);
-        let action = prepare_large_paste(&state, Action::Paste(text.clone()), &paths, &actions);
+        let action = prepare_large_paste(
+            &state,
+            Action::InlineClipboard(clipboard::Clip::Text(text.clone())),
+            &paths,
+            &actions,
+        );
         assert!(matches!(action, Action::Paste(pasted) if pasted == text));
         assert!(!paths.data.join("pasted-text").exists());
     }
