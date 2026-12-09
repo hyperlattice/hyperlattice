@@ -215,13 +215,13 @@ class Proxy:
             state[0]=None
     def forward_limited(self, source, dest):
         while not self.stop.is_set():
-            try: data=source.recv(4096)
+            try: data=source.recv(1024)
             except OSError: break
             if not data: break
             self.server_to_client_bytes += len(data)
             for byte in data: self.tap_frame(bytes([byte]))
-            # Account for the whole chunk before sending it; this creates small
-            # bursts but a stable average rate over multi-KiB frames.
+            # Account for the whole chunk before sending it. Small chunks keep
+            # the shaped rate close to steady TCP packet delivery.
             time.sleep(len(data)/self.rate)
             try: dest.sendall(data)
             except OSError: break

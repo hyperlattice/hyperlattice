@@ -63,17 +63,16 @@ pub fn compress_encoded_snapshot_zstd(encoded: &[u8]) -> Option<Bytes> {
     compress_encoded_snapshot_zstd_with(&mut snapshot_zstd_compressor()?, encoded)
 }
 
+pub fn decode_snapshot_zstd_with(
+    decompressor: &mut zstd::bulk::Decompressor<'_>,
+    encoded: &[u8],
+) -> Option<Bytes> {
+    crate::wire::decode_zstd_frame_with(decompressor, encoded, crate::wire::MAX_FRAME)
+        .map(Bytes::from)
+}
+
 pub fn decode_snapshot_zstd(encoded: &[u8]) -> Option<Bytes> {
-    use std::io::Read as _;
-    let decoder = zstd::stream::read::Decoder::new(encoded).ok()?;
-    let mut limited = decoder.take((crate::wire::MAX_FRAME as u64).saturating_add(1));
-    let mut decoded = Vec::new();
-    limited.read_to_end(&mut decoded).ok()?;
-    if decoded.len() > crate::wire::MAX_FRAME {
-        return None;
-    }
-    decoded.shrink_to_fit();
-    Some(Bytes::from(decoded))
+    crate::wire::decode_zstd_frame(encoded, crate::wire::MAX_FRAME).map(Bytes::from)
 }
 
 fn put_status(out: &mut BytesMut, status: &PaneStatus) {
