@@ -731,14 +731,30 @@ impl Model {
             return false;
         };
         let folded = group_case(&normalized);
-        let canonical = self
+        let mut canonical = self
             .groups
             .values()
             .find(|existing| group_case(existing) == folded)
             .cloned()
-            .unwrap_or(normalized);
+            .unwrap_or_else(|| normalized.clone());
+        let mut changed = false;
+        let already_in_group = self
+            .session_group(session)
+            .is_some_and(|existing| group_case(existing) == folded);
+        if canonical != normalized && already_in_group {
+            for existing in self.groups.values_mut() {
+                if *existing == canonical {
+                    *existing = normalized.clone();
+                    changed = true;
+                }
+            }
+            canonical = normalized;
+        }
         if self.session_group(session) == Some(canonical.as_str()) {
-            return false;
+            if changed {
+                self.session_order_revision += 1;
+            }
+            return changed;
         }
         self.groups.insert(session, canonical);
         self.session_order_revision += 1;
@@ -1485,29 +1501,29 @@ mod tests {
         assert!(model.set_session_group(first.id, "Release Validation"));
         assert!(model.set_session_group(second.id, "release   validation"));
         assert_eq!(model.session_group(second.id), Some("Release Validation"));
-        assert!(!model.set_session_group(second.id, "RELEASE VALIDATION"));
+        assert!(model.set_session_group(second.id, "RELEASE VALIDATION"));
         assert!(model.has_group(first.id, "release validation"));
         assert_eq!(
             model.all_groups(),
-            vec![("Release Validation".to_owned(), 2)]
+            vec![("RELEASE VALIDATION".to_owned(), 2)]
         );
         assert_eq!(
             model.group_name(session_group_key("release validation")),
-            Some("Release Validation")
+            Some("RELEASE VALIDATION")
         );
 
         let mut prefs = Prefs::default();
         model.write_group_prefs(&mut prefs);
         let mut reloaded = Model::new(Utc::now());
         reloaded.apply_group_prefs(&prefs);
-        assert_eq!(reloaded.session_group(first.id), Some("Release Validation"));
+        assert_eq!(reloaded.session_group(first.id), Some("RELEASE VALIDATION"));
 
         model.apply(EngineEvent::SessionReplaced {
             old: first.id,
             new: replaced.clone(),
         });
         assert!(model.session_group(first.id).is_none());
-        assert_eq!(model.session_group(replaced.id), Some("Release Validation"));
+        assert_eq!(model.session_group(replaced.id), Some("RELEASE VALIDATION"));
 
         assert!(model.set_session_group(replaced.id, ""));
         assert!(model.session_group(replaced.id).is_none());

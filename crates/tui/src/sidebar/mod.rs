@@ -449,6 +449,7 @@ pub fn captures_input(state: &State) -> bool {
 pub fn apply_prefs(state: &mut State, prefs: &Prefs) {
     state.open = prefs.sidebar_open;
     state.collapsed = prefs.collapsed_projects.iter().copied().collect();
+    state.collapsed_groups = prefs.collapsed_groups.iter().copied().collect();
     state.pinned = prefs.pinned_sessions.iter().copied().collect();
     state.by_group = prefs.sidebar_by_group;
     state.by_account = prefs.sidebar_by_account && !state.by_group;
@@ -459,6 +460,8 @@ pub fn write_prefs(state: &State, prefs: &mut Prefs) {
     prefs.sidebar_open = state.open;
     prefs.collapsed_projects = state.collapsed.iter().copied().collect();
     prefs.collapsed_projects.sort_unstable();
+    prefs.collapsed_groups = state.collapsed_groups.iter().copied().collect();
+    prefs.collapsed_groups.sort_unstable();
     prefs.pinned_sessions = state.pinned.iter().copied().collect();
     prefs.pinned_sessions.sort_unstable();
     prefs.sidebar_by_account = state.by_account;
@@ -848,7 +851,22 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             "sidebar.filterGroup" => match command.arg.as_deref() {
                 Some(arg) => {
                     let trimmed = arg.trim();
-                    if trimmed.is_empty()
+                    let existing = normalize_group_name(trimmed).and_then(|group| {
+                        cx.model.all_groups().into_iter().find_map(|(existing, _)| {
+                            (group_case(&existing) == group_case(&group)).then_some(existing)
+                        })
+                    });
+                    if let Some(group) = existing {
+                        state.group_filter = Some(group);
+                        state.shape_revision += 1;
+                        let filtered_rows = crate::sidebar::rows(state, cx.model);
+                        if !state
+                            .cursor
+                            .is_some_and(|cursor| filtered_rows.contains(&cursor))
+                        {
+                            state.cursor = filtered_rows.first().copied();
+                        }
+                    } else if trimmed.is_empty()
                         || trimmed.eq_ignore_ascii_case("all")
                         || trimmed.eq_ignore_ascii_case("clear")
                     {
@@ -856,15 +874,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                             state.shape_revision += 1;
                         }
                     } else if let Some(group) = normalize_group_name(trimmed) {
-                        let canonical = cx
-                            .model
-                            .all_groups()
-                            .into_iter()
-                            .find_map(|(existing, _)| {
-                                (group_case(&existing) == group_case(&group)).then_some(existing)
-                            })
-                            .unwrap_or(group);
-                        state.group_filter = Some(canonical);
+                        state.group_filter = Some(group);
                         state.shape_revision += 1;
                         let filtered_rows = crate::sidebar::rows(state, cx.model);
                         if !state
@@ -956,6 +966,31 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                         if command.id == "sidebar.more" {
                             state.expanded_groups.insert(group);
                             state.shape_revision += 1;
+                            if state.cursor == Some(Row::MoreGroup(group)) {
+                                let mut sessions: Vec<_> = cx
+                                    .model
+                                    .sessions()
+                                    .filter(|meta| !meta.archived)
+                                    .filter(|meta| {
+                                        cx.model
+                                            .session_group(meta.id)
+                                            .map(session_group_key)
+                                            .unwrap_or(0)
+                                            == group
+                                    })
+                                    .collect();
+                                sessions
+                                    .sort_by_key(|session| std::cmp::Reverse(session.updated_at));
+                                let sessions = pinned_first(state, sessions);
+                                let pinned = sessions
+                                    .iter()
+                                    .take_while(|session| state.pinned.contains(&session.id))
+                                    .count();
+                                let initial = pinned.max(INITIAL_SESSIONS);
+                                if let Some(session) = sessions.get(initial) {
+                                    state.cursor = Some(Row::Session(session.id));
+                                }
+                            }
                         } else {
                             state.cursor = Some(Row::Group(group));
                             if state.filter.is_empty() {
@@ -963,6 +998,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                                     state.collapsed_groups.insert(group);
                                 }
                                 state.shape_revision += 1;
+                                return vec![Action::Effect(Effect::SavePrefs)];
                             }
                         }
                     }
@@ -1903,6 +1939,74 @@ mod tests {
         update(&mut state, Action::Command(Command::new("sidebar.group")));
         assert!(state.prefs().sidebar_by_account);
         assert!(render(&state).contains(" Claude main"));
+    }
+
+    #[test]
+    fn group_filter_accepts_a_group_named_all() {
+        let mut state = booted(100, 30);
+        press(&mut state, "ctrl+b");
+        let session = state.model.active.unwrap();
+        assert!(state.model.set_session_group(session, "All"));
+
+        update(
+            &mut state,
+            Action::Command(Command::with_arg("sidebar.filterGroup", "all")),
+        );
+
+        assert_eq!(state.sidebar.group_filter.as_deref(), Some("All"));
+        assert!(render(&state).contains("group:All"));
+    }
+
+    #[test]
+    fn collapsed_groups_are_saved_to_preferences() {
+        let mut state = booted(100, 30);
+        press(&mut state, "ctrl+b");
+        let session = state.model.active.unwrap();
+        assert!(state.model.set_session_group(session, "Release"));
+        update(&mut state, Action::Command(Command::new("sidebar.group")));
+        update(&mut state, Action::Command(Command::new("sidebar.group")));
+        let key = crate::model::session_group_key("Release");
+
+        let effects = update(
+            &mut state,
+            Action::Command(Command::with_arg("sidebar.expand", format!("group:{key}"))),
+        );
+
+        assert_eq!(effects, vec![Effect::SavePrefs]);
+        assert!(state.sidebar.collapsed_groups.contains(&key));
+        assert!(state.prefs().collapsed_groups.contains(&key));
+    }
+
+    #[test]
+    fn show_more_in_group_mode_selects_the_first_newly_shown_chat() {
+        let mut state = booted(100, 30);
+        press(&mut state, "ctrl+b");
+        let mut grouped: Vec<_> = state
+            .model
+            .sessions()
+            .take(INITIAL_SESSIONS + 1)
+            .map(|session| (session.id, session.updated_at))
+            .collect();
+        for (session, _) in &grouped {
+            assert!(state.model.set_session_group(*session, "Release"));
+        }
+        grouped.sort_by_key(|(_, updated_at)| std::cmp::Reverse(*updated_at));
+        let first_new = grouped[INITIAL_SESSIONS].0;
+        update(&mut state, Action::Command(Command::new("sidebar.group")));
+        update(&mut state, Action::Command(Command::new("sidebar.group")));
+        let key = crate::model::session_group_key("Release");
+        let visible = rows(&state.sidebar, &state.model);
+        assert!(visible.contains(&Row::MoreGroup(key)), "{visible:?}");
+        state.sidebar.cursor = Some(Row::MoreGroup(key));
+        drop(visible);
+
+        update(
+            &mut state,
+            Action::Command(Command::with_arg("sidebar.more", format!("group:{key}"))),
+        );
+
+        assert_eq!(state.sidebar.cursor, Some(Row::Session(first_new)));
+        assert!(!rows(&state.sidebar, &state.model).contains(&Row::MoreGroup(key)));
     }
 
     #[test]

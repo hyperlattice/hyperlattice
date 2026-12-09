@@ -4195,6 +4195,7 @@ fn apply_group_input(state: &mut AppState, session: SessionId, raw: &str) -> Vec
             "Enter a group name up to 48 characters without control characters.",
         )];
     }
+    let before = state.model.session_group(session).map(str::to_owned);
     if state.model.set_session_group(session, input) {
         let message = if let Some(group) = state.model.session_group(session) {
             notice(
@@ -4205,6 +4206,20 @@ fn apply_group_input(state: &mut AppState, session: SessionId, raw: &str) -> Vec
             notice(NoticeLevel::Info, "Cleared the session group.")
         };
         vec![Action::Effect(Effect::SavePrefs), message]
+    } else if clearing {
+        vec![notice(
+            NoticeLevel::Info,
+            if before.is_some() {
+                "The session group is already clear."
+            } else {
+                "No session group is assigned."
+            },
+        )]
+    } else if let Some(group) = before {
+        vec![notice(
+            NoticeLevel::Info,
+            format!("Session is already in group {group}."),
+        )]
     } else {
         Vec::new()
     }
