@@ -367,6 +367,30 @@ async fn event_loop(
                     let _ = engine.send(command);
                     None
                 }
+                Effect::CreateScratchSession { account } => {
+                    let scratch = paths.data.join("scratch");
+                    let id = uuid::Uuid::new_v4().simple().to_string();
+                    let name = format!("{}-{}", Utc::now().format("%Y%m%d-%H%M%S"), &id[..8]);
+                    let cwd = scratch.join(name);
+                    match std::fs::create_dir_all(&cwd) {
+                        Ok(()) => {
+                            let project = hl_engine::history::project_id(&scratch);
+                            let _ = engine.send(EngineCommand::AddProject {
+                                root: scratch.clone(),
+                            });
+                            let _ = engine.send(EngineCommand::CreateSessionIn {
+                                account,
+                                project,
+                                cwd,
+                            });
+                            None
+                        }
+                        Err(error) => Some(format!(
+                            "Could not create scratch folder {}: {error}",
+                            cwd.display()
+                        )),
+                    }
+                }
                 Effect::Launch(launch) => {
                     let result = hand_off(terminal, input, &launch).await;
                     let _ = engine.send(EngineCommand::LaunchEnded {

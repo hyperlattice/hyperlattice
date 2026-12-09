@@ -22,6 +22,11 @@ pub enum EngineCommand {
         account: AccountId,
         project: ProjectId,
     },
+    CreateSessionIn {
+        account: AccountId,
+        project: ProjectId,
+        cwd: PathBuf,
+    },
     CreateWorktreeSession {
         account: AccountId,
         project: ProjectId,

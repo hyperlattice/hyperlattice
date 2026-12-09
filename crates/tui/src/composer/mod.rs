@@ -3132,6 +3132,7 @@ const SLASH_NAMES: &[(&str, &str)] = &[
     ("clipboard", "app.clipboardHistory"),
     ("init", "session.init"),
     ("rename", "session.rename"),
+    ("scratch", "session.newScratch"),
     ("tag", "session.tag"),
     ("note", "session.note"),
     ("untag", "session.untag"),

@@ -168,6 +168,9 @@ pub enum GitAction {
 pub enum Effect {
     Alert,
     Engine(EngineCommand),
+    CreateScratchSession {
+        account: AccountId,
+    },
     Quit,
     CopyText(String),
     ReadClipboard,
@@ -624,6 +627,7 @@ pub fn commands() -> Vec<CommandSpec> {
         ),
         ("chat.toggle", "Chat: collapse or expand the side chat pane"),
         ("session.new", "Session: new session"),
+        ("session.newScratch", "Session: new scratch session"),
         (
             "session.newWorktree",
             "Session: new session in an isolated Git worktree",
@@ -2486,6 +2490,23 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                 env!("CARGO_PKG_VERSION")
             ),
         )]),
+        "session.newScratch" => {
+            let account = settings::default_account(&state.settings)
+                .or_else(|| state.model.active_session().map(|session| session.account))
+                .or_else(|| state.model.session_accounts().next().map(|account| account.id));
+            match account {
+                Some(account) => {
+                    state.select_created_session = true;
+                    Some(vec![Action::Effect(Effect::CreateScratchSession {
+                        account,
+                    })])
+                }
+                None => Some(vec![notice(
+                    NoticeLevel::Warning,
+                    "No account is available.",
+                )]),
+            }
+        }
         "session.new" => {
             let explicit_project = command
                 .arg
@@ -4902,6 +4923,17 @@ mod tests {
                 }))
             );
         }
+    }
+
+    #[test]
+    fn ctrl_alt_n_creates_a_scratch_session_with_the_current_account() {
+        let mut state = booted(100, 30);
+        let account = state.model.active_session().unwrap().account;
+
+        let effects = press(&mut state, "ctrl+alt+n");
+
+        assert_eq!(effects, vec![Effect::CreateScratchSession { account }]);
+        assert!(state.select_created_session);
     }
 
     #[test]
