@@ -30,6 +30,15 @@ def statm_rss(pid):
     except (FileNotFoundError, IndexError, ValueError):
         return 0
 
+def proc_vmhwm(pid):
+    try:
+        for line in Path(f'/proc/{pid}/status').read_text().splitlines():
+            if line.startswith('VmHWM:'):
+                return int(line.split()[1]) * 1024
+    except (FileNotFoundError, IndexError, ValueError):
+        pass
+    return 0
+
 def process_tree(root):
     parents = {}
     for entry in Path('/proc').iterdir():
@@ -59,15 +68,23 @@ class RssSampler:
         self.samples = 0
         self.stop = threading.Event()
         self.thread = threading.Thread(target=self.loop, daemon=True)
+    def sample_once(self):
+        tree = process_tree(self.pid)
+        total = sum(statm_rss(pid) for pid in tree)
+        server = statm_rss(self.pid)
+        hwm = sum(proc_vmhwm(pid) for pid in tree)
+        server_hwm = proc_vmhwm(self.pid)
+        self.peak = max(self.peak, total)
+        self.server_peak = max(self.server_peak, server)
+        self.children_peak = max(self.children_peak, total - server)
+        self.hwm_peak = max(getattr(self, 'hwm_peak', 0), hwm)
+        self.server_hwm_peak = max(getattr(self, 'server_hwm_peak', 0), server_hwm)
+        self.children_hwm_peak = max(getattr(self, 'children_hwm_peak', 0), hwm - server_hwm)
+        self.samples += 1
+
     def loop(self):
         while not self.stop.is_set():
-            tree = process_tree(self.pid)
-            total = sum(statm_rss(pid) for pid in tree)
-            server = statm_rss(self.pid)
-            self.peak = max(self.peak, total)
-            self.server_peak = max(self.server_peak, server)
-            self.children_peak = max(self.children_peak, total - server)
-            self.samples += 1
+            self.sample_once()
             time.sleep(.02)
     def __enter__(self):
         self.thread.start()
@@ -75,13 +92,10 @@ class RssSampler:
     def __exit__(self, *args):
         self.stop.set()
         self.thread.join()
-        # Sample once more after the workload completes.
-        tree = process_tree(self.pid)
-        total = sum(statm_rss(pid) for pid in tree)
-        server = statm_rss(self.pid)
-        self.peak = max(self.peak, total)
-        self.server_peak = max(self.server_peak, server)
-        self.children_peak = max(self.children_peak, total - server)
+        # Sample once more after the workload completes. VmHWM is a lifetime
+        # high-water mark per process, so this final sample captures peaks that
+        # fell between periodic samples for every process still alive.
+        self.sample_once()
 
 def inspect_pane(binary, home, pane):
     return json.loads(cli(binary, home, 'pane', 'inspect', pane, '--json'))
@@ -348,6 +362,9 @@ def one_iteration(binary, panes, bytes_per_pane, scrollback, workload):
                 'peak_rss_bytes': sampler.peak,
                 'server_peak_rss_bytes': sampler.server_peak,
                 'children_peak_rss_bytes': sampler.children_peak,
+                'peak_hwm_bytes': getattr(sampler, 'hwm_peak', 0),
+                'server_peak_hwm_bytes': getattr(sampler, 'server_hwm_peak', 0),
+                'children_peak_hwm_bytes': getattr(sampler, 'children_hwm_peak', 0),
                 'rss_samples': sampler.samples,
                 **output,
             }
@@ -359,8 +376,22 @@ def one_iteration(binary, panes, bytes_per_pane, scrollback, workload):
                 server.kill()
                 server.wait()
 
+def validity(rows):
+    errors = sum(row['errors'] for row in rows)
+    exact = sum(row['exact_panes'] for row in rows)
+    total = sum(row['pane_count'] for row in rows)
+    completed = sum(row['completed_bytes'] for row in rows)
+    expected = sum(row['expected_bytes'] for row in rows)
+    if errors:
+        return {'valid': False, 'reason': f'{errors} captured pane output(s) failed validation'}
+    if exact != total:
+        return {'valid': False, 'reason': f'only {exact}/{total} panes parsed the exact expected byte count'}
+    if completed != expected:
+        return {'valid': False, 'reason': f'completed bytes {completed} != expected {expected}'}
+    return {'valid': True, 'reason': 'all panes validated with exact byte counts and expected terminal content'}
+
 def summarize(rows):
-    keys = ['pane_create_ms', 'attach_ms', 'mib_per_second', 'peak_rss_bytes', 'server_peak_rss_bytes', 'children_peak_rss_bytes']
+    keys = ['pane_create_ms', 'attach_ms', 'mib_per_second', 'peak_rss_bytes', 'server_peak_rss_bytes', 'children_peak_rss_bytes', 'peak_hwm_bytes', 'server_peak_hwm_bytes', 'children_peak_hwm_bytes']
     out = {}
     for key in keys:
         values = [row[key] for row in rows]
@@ -382,29 +413,42 @@ def main():
     parser.add_argument('--bytes-per-pane', type=int, default=8 * 1024 * 1024)
     parser.add_argument('--scrollback', type=int, default=2000)
     parser.add_argument('--workload', choices=['uniform', 'mixed', 'styled'], default='uniform')
+    parser.add_argument('--warmup', type=int, default=1)
     parser.add_argument('--json-out')
     args = parser.parse_args()
     if args.binary:
         rows = [one_iteration(args.binary, args.panes, args.bytes_per_pane, args.scrollback, args.workload) for _ in range(args.runs)]
-        result = {'binary': os.path.abspath(args.binary), 'workload': args.workload, 'rows': rows, 'summary': summarize(rows)}
+        result = {'binary': os.path.abspath(args.binary), 'workload': args.workload, 'rows': rows, 'summary': summarize(rows), 'valid': validity(rows)}
     else:
         results = {'baseline': [], 'candidate': []}
-        for index in range(args.runs):
+        for index in range(args.runs + args.warmup):
             first, second = ('baseline', 'candidate') if index % 2 == 0 else ('candidate', 'baseline')
             for side in (first, second):
                 binary = args.baseline if side == 'baseline' else args.candidate
-                results[side].append(one_iteration(binary, args.panes, args.bytes_per_pane, args.scrollback, args.workload))
+                row = one_iteration(binary, args.panes, args.bytes_per_pane, args.scrollback, args.workload)
+                if index >= args.warmup:
+                    results[side].append(row)
         result = {
             'workload': args.workload,
-            'baseline': {'binary': os.path.abspath(args.baseline), 'rows': results['baseline'], 'summary': summarize(results['baseline'])},
-            'candidate': {'binary': os.path.abspath(args.candidate), 'rows': results['candidate'], 'summary': summarize(results['candidate'])},
+            'warmup_iterations_discarded': args.warmup,
+            'baseline': {'binary': os.path.abspath(args.baseline), 'rows': results['baseline'], 'summary': summarize(results['baseline']), 'valid': validity(results['baseline'])},
+            'candidate': {'binary': os.path.abspath(args.candidate), 'rows': results['candidate'], 'summary': summarize(results['candidate']), 'valid': validity(results['candidate'])},
         }
         ratios = {}
-        for key, higher_better in [('pane_create_ms', False), ('attach_ms', False), ('mib_per_second', True), ('peak_rss_bytes', False)]:
+        for key, higher_better in [('pane_create_ms', False), ('attach_ms', False), ('mib_per_second', True), ('peak_rss_bytes', False), ('peak_hwm_bytes', False)]:
             base = result['baseline']['summary'][key]['median']
             cand = result['candidate']['summary'][key]['median']
             ratios[key] = (cand / base) if higher_better else (base / cand)
-        result['improvement_ratio'] = ratios
+        reasons = []
+        for side in ('baseline', 'candidate'):
+            if not result[side]['valid']['valid']:
+                reasons.append(f"{side}: {result[side]['valid']['reason']}")
+        result['improvement_ratio'] = {
+            'valid': not reasons,
+            'invalid_reasons': reasons,
+            'note': 'ratios compare workloads whose captured output failed validation; the sides did not produce equivalent output' if reasons else 'both sides produced validated equivalent output',
+            'ratios': ratios,
+        }
     result['machine'] = {
         'cores': os.cpu_count(),
         'loadavg': list(os.getloadavg()),
