@@ -156,6 +156,7 @@ fn collect_prefs(source: &Path, files: &mut Vec<File>) -> io::Result<()> {
     };
     prefs.collapsed_projects.clear();
     prefs.pinned_sessions.clear();
+    prefs.snoozed_sessions.clear();
     prefs.last_session = None;
     prefs.auto_verify.clear();
     let text = toml::to_string(&prefs).map_err(io::Error::other)?;
@@ -218,6 +219,7 @@ fn portable_contents(path: &str, contents: Vec<u8>) -> io::Result<Vec<u8>> {
         toml::from_str(&text).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     prefs.collapsed_projects.clear();
     prefs.pinned_sessions.clear();
+    prefs.snoozed_sessions.clear();
     prefs.last_session = None;
     prefs.auto_verify.clear();
     toml::to_string(&prefs)

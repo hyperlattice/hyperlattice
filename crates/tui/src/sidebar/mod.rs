@@ -127,6 +127,15 @@ pub(crate) fn shape_revision(state: &State) -> u64 {
     state.shape_revision
 }
 
+pub(crate) fn selected_session(state: &State, model: &Model) -> Option<SessionId> {
+    let rows = rows(state, model);
+    let selected = cursor(state, model, &rows);
+    match rows.get(selected) {
+        Some(Row::Session(session)) => Some(*session),
+        _ => None,
+    }
+}
+
 fn matches_filter(state: &State, model: &Model, session: SessionId) -> bool {
     state
         .tag_filter
@@ -389,6 +398,7 @@ fn read_idle_chats(state: &State, cx: &UpdateCx) -> Vec<SessionId> {
                 && model.active != Some(id)
                 && cx.active != Some(id)
                 && !state.pinned.contains(&id)
+                && !model.is_snoozed(id)
         })
         .collect()
 }
@@ -573,6 +583,7 @@ fn menu_items(row: Row) -> &'static [(&'static str, &'static str)] {
             ("Fork", "session.fork"),
             ("Open in CLI", "session.openInCli"),
             ("Tag", "session.tag"),
+            ("Snooze / unsnooze", "session.snooze"),
         ],
         Row::Project(_) => &[
             ("New session", "session.new"),
@@ -1134,12 +1145,16 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
                 let Some(session) = cx.model.session(session) else {
                     continue;
                 };
-                let (mark, role) = match cx.model.mark(session.id) {
-                    StatusMark::Idle => (' ', Role::StatusIdle),
-                    StatusMark::Running => ('●', Role::StatusRunning),
-                    StatusMark::Waiting => ('?', Role::StatusWaiting),
-                    StatusMark::Failed => ('!', Role::StatusFailed),
-                    StatusMark::Unread => ('●', Role::StatusUnread),
+                let (mark, role) = if cx.model.is_snoozed(session.id) {
+                    ('z', Role::TextFaint)
+                } else {
+                    match cx.model.mark(session.id) {
+                        StatusMark::Idle => (' ', Role::StatusIdle),
+                        StatusMark::Running => ('●', Role::StatusRunning),
+                        StatusMark::Waiting => ('?', Role::StatusWaiting),
+                        StatusMark::Failed => ('!', Role::StatusFailed),
+                        StatusMark::Unread => ('●', Role::StatusUnread),
+                    }
                 };
                 buf.set_stringn(
                     area.x + 2,

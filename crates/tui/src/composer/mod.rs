@@ -198,6 +198,10 @@ pub fn commands() -> Vec<CommandSpec> {
             "composer.steer",
             "Composer: steer the running turn with current input",
         ),
+        (
+            "composer.sendAndNext",
+            "Composer: send prompt and jump to next attention chat",
+        ),
         ("composer.queue", "Composer: queue a follow-up prompt"),
         (
             "composer.research",
@@ -1018,6 +1022,29 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     })];
                 }
                 return steer(state, cx, text);
+            }
+            "composer.sendAndNext" => {
+                if is_empty(state) {
+                    return vec![Action::Notify(Notice {
+                        level: NoticeLevel::Info,
+                        text: "Type a prompt before sending, or press Alt+N for next attention."
+                            .into(),
+                    })];
+                }
+                let queued_before = cx.active.map_or(0, |session| queued(state, session));
+                let mut actions = submit_current_input(state, cx);
+                let queued_after = cx.active.map_or(0, |session| queued(state, session));
+                let dispatched = queued_after > queued_before
+                    || actions.iter().any(|action| {
+                        matches!(
+                            action,
+                            Action::SubmitPrompt { .. } | Action::SteerTurn { .. }
+                        )
+                    });
+                if dispatched {
+                    actions.push(Action::Command(Command::new("session.nextAttention")));
+                }
+                return actions;
             }
             "composer.queue" => {
                 if let Some(session) = command.target {
@@ -3093,6 +3120,7 @@ fn slash_usage(name: &str) -> &'static str {
         "rename" => " [title]",
         "tag" | "untag" | "filter-tag" => " [tag]",
         "note" => " [text]",
+        "snooze" => " [duration|off]",
         "export" | "import" => " [path]",
         "find" | "search-all" | "grep" | "recall" => " <text>",
         "commit" => " [message]",
@@ -3110,6 +3138,8 @@ const SLASH_NAMES: &[(&str, &str)] = &[
     ("next", "session.next"),
     ("next-waiting", "session.nextAttention"),
     ("inbox", "session.inbox"),
+    ("snooze", "session.snooze"),
+    ("unsnooze", "session.unsnooze"),
     ("prev", "session.prev"),
     ("tree", "session.tree"),
     ("fork", "session.fork"),

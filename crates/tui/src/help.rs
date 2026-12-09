@@ -53,6 +53,11 @@ fn lines(keymap: &Keymap) -> Vec<Line> {
     vec![
         Line::Section("Prompt"),
         literal("Enter", "Send, or steer the running turn"),
+        bound(
+            "composer.sendAndNext",
+            "Ctrl+Enter",
+            "Send and jump to next attention chat",
+        ),
         literal("Tab", "Queue a follow-up while a turn runs"),
         literal("Alt+Enter", "New line"),
         literal("Alt+Up", "Edit the last queued prompt"),
@@ -75,6 +80,12 @@ fn lines(keymap: &Keymap) -> Vec<Line> {
             "Next / previous chat",
         ),
         literal("Alt+1..9", "Jump to a chat by number"),
+        bound(
+            "session.nextAttention",
+            "Alt+N",
+            "Next chat needing attention",
+        ),
+        bound("session.snooze", "Alt+Z", "Snooze or unsnooze this chat"),
         bound("session.tree", "Ctrl+Shift+T", "Conversation tree"),
         Line::Section("Split screen"),
         literal("/spawn", "Add a shell or agent pane"),

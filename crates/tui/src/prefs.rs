@@ -1,3 +1,4 @@
+use chrono::{DateTime, Utc};
 use hl_core::{AccountId, ProjectId, SessionId};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -28,6 +29,13 @@ pub struct Template {
     pub text: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SessionSnooze {
+    Until { until: DateTime<Utc> },
+    Indefinite,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Prefs {
@@ -53,6 +61,7 @@ pub struct Prefs {
     pub templates: Vec<Template>,
     pub session_tags: BTreeMap<SessionId, Vec<String>>,
     pub session_notes: BTreeMap<SessionId, String>,
+    pub snoozed_sessions: BTreeMap<SessionId, SessionSnooze>,
 }
 
 impl Default for Prefs {
@@ -80,6 +89,7 @@ impl Default for Prefs {
             templates: Vec::new(),
             session_tags: BTreeMap::new(),
             session_notes: BTreeMap::new(),
+            snoozed_sessions: BTreeMap::new(),
         }
     }
 }
@@ -179,6 +189,15 @@ mod tests {
                 SessionId::from_u128(11),
                 "investigate billing regression".into(),
             )]),
+            snoozed_sessions: BTreeMap::from([
+                (
+                    SessionId::from_u128(11),
+                    SessionSnooze::Until {
+                        until: DateTime::from_timestamp(1_900_000_000, 0).unwrap(),
+                    },
+                ),
+                (SessionId::from_u128(12), SessionSnooze::Indefinite),
+            ]),
         };
         prefs.save(&path).unwrap();
         assert_eq!(Prefs::load(&path), prefs);
