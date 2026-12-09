@@ -2579,11 +2579,17 @@ fn parse_custom_snooze(input: &str, now: DateTime<Utc>) -> Option<Option<DateTim
         let apply_meridiem = |mut hour: u32, suffix: &str| -> Option<u32> {
             match suffix {
                 "am" => {
+                    if !(1..=12).contains(&hour) {
+                        return None;
+                    }
                     if hour == 12 {
                         hour = 0;
                     }
                 }
                 "pm" => {
+                    if !(1..=12).contains(&hour) {
+                        return None;
+                    }
                     if hour < 12 {
                         hour += 12;
                     }
@@ -2623,21 +2629,24 @@ fn parse_custom_snooze(input: &str, now: DateTime<Utc>) -> Option<Option<DateTim
         } else {
             parse_clock(rest)?
         };
-        return Some(local_datetime(today.succ_opt()?, hour, minute));
+        return Some(Some(local_datetime(today.succ_opt()?, hour, minute)?));
     }
 
     if let Some((hour, minute)) = parse_clock(&text) {
-        return Some(time_of_day(hour, minute));
+        return Some(Some(time_of_day(hour, minute)?));
     }
 
     if text.chars().next().is_some_and(|c| c.is_ascii_digit()) && text.len() >= 10 {
         let mut parts = text.splitn(2, ' ');
-        let date = chrono::NaiveDate::parse_from_str(parts.next()?, "%Y-%m-%d").ok()?;
-        let (hour, minute) = match parts.next().map(str::trim) {
-            None | Some("") => (9, 0),
-            Some(clock) => parse_clock(clock)?,
-        };
-        return Some(local_datetime(date, hour, minute));
+        if let Ok(date) = chrono::NaiveDate::parse_from_str(parts.next().unwrap_or(""), "%Y-%m-%d")
+        {
+            let (hour, minute) = match parts.next().map(str::trim) {
+                None | Some("") => (9, 0),
+                Some(clock) => parse_clock(clock)?,
+            };
+            let deadline = local_datetime(date, hour, minute)?;
+            return (deadline > now).then_some(Some(deadline));
+        }
     }
 
     let mut seconds = 0i64;
@@ -2681,7 +2690,8 @@ fn parse_custom_snooze(input: &str, now: DateTime<Utc>) -> Option<Option<DateTim
     if !consumed && seconds == 0 || seconds <= 0 {
         return None;
     }
-    Some(Some(now + chrono::Duration::seconds(seconds)))
+    let delta = chrono::Duration::try_seconds(seconds)?;
+    Some(Some(now.checked_add_signed(delta)?))
 }
 
 fn deadline_detail(until: Option<DateTime<Utc>>) -> String {
@@ -5936,10 +5946,31 @@ mod tests {
             parse_custom_snooze("1 day", now),
             Some(Some(now + chrono::Duration::days(1)))
         );
+        assert_eq!(
+            parse_custom_snooze("10 minutes", now),
+            Some(Some(now + chrono::Duration::minutes(10)))
+        );
+        assert_eq!(
+            parse_custom_snooze("1 hour 30m", now),
+            Some(Some(now + chrono::Duration::minutes(90)))
+        );
+        assert_eq!(
+            parse_custom_snooze("2 hours 30 minutes", now),
+            Some(Some(now + chrono::Duration::minutes(150)))
+        );
         assert_eq!(parse_custom_snooze("indefinitely", now), Some(None));
         assert_eq!(parse_custom_snooze("garbage", now), None);
         assert_eq!(parse_custom_snooze("90", now), None);
         assert_eq!(parse_custom_snooze("", now), None);
+        assert_eq!(parse_custom_snooze("0am", now), None);
+        assert_eq!(parse_custom_snooze("13pm", now), None);
+        assert_eq!(parse_custom_snooze("23am", now), None);
+        assert_eq!(parse_custom_snooze("2020-01-01", now), None);
+        assert_eq!(parse_custom_snooze("1000000000000 weeks", now), None);
+        assert_eq!(
+            parse_custom_snooze("12pm", now).map(|d| d.map(|d| d > now)),
+            Some(Some(true))
+        );
 
         let Some(Some(evening)) = parse_custom_snooze("9pm", now) else {
             panic!("9pm parses");
