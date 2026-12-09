@@ -23,7 +23,10 @@ pub(crate) fn search_key(value: &str) -> String {
 pub(crate) fn folding_useful(value: &str) -> bool {
     !value.is_ascii()
         && value.chars().any(|ch| {
-            ch.is_alphabetic() || matches!(ch, '\u{2018}' | '\u{2019}') || is_combining_mark(ch)
+            !ch.is_ascii()
+                && (ch.is_alphabetic()
+                    || matches!(ch, '\u{2018}' | '\u{2019}')
+                    || is_combining_mark(ch))
         })
 }
 
