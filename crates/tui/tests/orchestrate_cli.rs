@@ -603,3 +603,66 @@ fn read_diff_json_is_machine_readable() {
     assert_eq!(value["worker"]["label"], "diff-worker");
     assert!(value["diff"].is_string(), "{value}");
 }
+
+#[cfg(unix)]
+#[test]
+fn duplicate_worktree_spawn_does_not_create_git_side_effects() {
+    let temporary = tempfile::tempdir().unwrap();
+    let home = temporary.path().join("home");
+    let repo = temporary.path().join("repo");
+    std::fs::create_dir(&home).unwrap();
+    init_git_repo(&repo);
+    assert_success(&hyperlattice(&home, &["orchestrate", "init"]));
+    assert_success(&hyperlattice(
+        &home,
+        &[
+            "orchestrate",
+            "spawn",
+            "duplicate-worker",
+            "--driver",
+            "pty",
+            "--cmd",
+            "echo first",
+            "--worktree",
+            "--branch",
+            "first-branch",
+            "--cwd",
+            repo.to_str().unwrap(),
+        ],
+    ));
+    let duplicate = hyperlattice(
+        &home,
+        &[
+            "orchestrate",
+            "spawn",
+            "duplicate-worker",
+            "--driver",
+            "pty",
+            "--cmd",
+            "echo duplicate",
+            "--worktree",
+            "--branch",
+            "leaked-branch",
+            "--cwd",
+            repo.to_str().unwrap(),
+        ],
+    );
+    assert!(!duplicate.status.success());
+    assert!(
+        String::from_utf8_lossy(&duplicate.stderr).contains("already exists"),
+        "{}",
+        String::from_utf8_lossy(&duplicate.stderr)
+    );
+    assert!(!repo.join(".worktrees/leaked-branch").exists());
+    let branches = Command::new("git")
+        .current_dir(&repo)
+        .args(["branch", "--list", "leaked-branch"])
+        .output()
+        .unwrap();
+    assert!(
+        branches.stdout.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&branches.stdout)
+    );
+    let _ = hyperlattice(&home, &["mux", "server", "stop"]);
+}
