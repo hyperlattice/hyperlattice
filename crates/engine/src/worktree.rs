@@ -55,7 +55,7 @@ fn git_stdout(root: &Path, args: &[&str]) -> Option<String> {
 
 #[cfg(target_os = "macos")]
 fn prepare_cache(root: &Path) -> Option<CheckoutCache> {
-    let commit = git_stdout(root, &["rev-parse", "HEAD^{commit}"])?;
+    let tree = git_stdout(root, &["rev-parse", "HEAD^{tree}"])?;
     if git_stdout(root, &["rev-parse", "--show-object-format"])? != "sha1" {
         return None;
     }
@@ -92,8 +92,6 @@ fn prepare_cache(root: &Path) -> Option<CheckoutCache> {
     }
 
     let mut hash = Sha256::new();
-    hash.update(commit.as_bytes());
-    hash.update([0]);
     hash.update(version.as_bytes());
     hash.update([0]);
     hash.update(config.as_bytes());
@@ -121,7 +119,8 @@ fn prepare_cache(root: &Path) -> Option<CheckoutCache> {
         hash.update(contents.len().to_be_bytes());
         hash.update(contents);
     }
-    let key = format!("{}-{}", commit, hex(&hash.finalize()[..8]));
+    let fingerprint = hex(&hash.finalize()[..8]);
+    let key = format!("{tree}-{fingerprint}");
     let parent = PathBuf::from(common).join("hl-checkout-cache-v2");
     let bucket = parent.join(&key);
     let files = bucket.join("files");
@@ -143,8 +142,209 @@ fn prepare_cache(root: &Path) -> Option<CheckoutCache> {
     let staging_files = staging.join("files");
     let staging_index = staging.join("index");
     let _ = std::fs::remove_dir_all(&staging);
-    std::fs::create_dir_all(&staging_files).ok()?;
+    std::fs::create_dir_all(&staging).ok()?;
 
+    let base = select_base(root, &parent, &fingerprint, &tree);
+    if !populate_staging(
+        root,
+        &tree,
+        &staging,
+        &staging_files,
+        &staging_index,
+        base.as_ref(),
+    ) || uses_filter(root, &staging_index) != Some(false)
+    {
+        let _ = std::fs::remove_dir_all(&staging);
+        return None;
+    }
+    if std::fs::rename(&staging, &bucket).is_err() {
+        let _ = std::fs::remove_dir_all(&staging);
+        if !files.is_dir() || !index.is_file() {
+            return None;
+        }
+    }
+    prune_caches(&parent, &key);
+    Some(CheckoutCache { files, index })
+}
+
+#[cfg(target_os = "macos")]
+struct CacheEntry {
+    tree: String,
+    files: PathBuf,
+    index: PathBuf,
+    modified: Option<std::time::SystemTime>,
+}
+
+#[cfg(target_os = "macos")]
+struct TreeChanges {
+    count: usize,
+    attributes: bool,
+    added: Vec<Vec<u8>>,
+}
+
+#[cfg(target_os = "macos")]
+fn git_bytes(root: &Path, args: &[&str]) -> Option<Vec<u8>> {
+    let output = git_command().current_dir(root).args(args).output().ok()?;
+    output.status.success().then_some(output.stdout)
+}
+
+#[cfg(target_os = "macos")]
+fn cache_entries(parent: &Path, fingerprint: &str) -> Vec<CacheEntry> {
+    let mut entries: Vec<_> = std::fs::read_dir(parent)
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(std::result::Result::ok)
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let (tree, entry_fingerprint) = name.split_once('-')?;
+            if tree.len() != 40
+                || !tree.bytes().all(|byte| byte.is_ascii_hexdigit())
+                || entry_fingerprint != fingerprint
+            {
+                return None;
+            }
+            let directory = entry.path();
+            let files = directory.join("files");
+            let index = directory.join("index");
+            (files.is_dir() && index.is_file()).then(|| CacheEntry {
+                tree: tree.to_owned(),
+                files,
+                index,
+                modified: entry
+                    .metadata()
+                    .and_then(|metadata| metadata.modified())
+                    .ok(),
+            })
+        })
+        .collect();
+    entries.sort_by_key(|entry| entry.modified);
+    entries.reverse();
+    entries
+}
+
+#[cfg(target_os = "macos")]
+fn changed_paths(root: &Path, from: &str, to: &str) -> Option<TreeChanges> {
+    let output = git_bytes(
+        root,
+        &[
+            "diff-tree",
+            "-r",
+            "-z",
+            "--no-renames",
+            "--name-status",
+            from,
+            to,
+        ],
+    )?;
+    let fields: Vec<_> = output.split(|byte| *byte == 0).collect();
+    let mut changes = TreeChanges {
+        count: 0,
+        attributes: false,
+        added: Vec::new(),
+    };
+    let mut index = 0;
+    while index + 1 < fields.len() {
+        let status = fields[index];
+        let path = fields[index + 1];
+        if status.is_empty() {
+            break;
+        }
+        changes.count += 1;
+        if path == b".gitattributes" || path.ends_with(b"/.gitattributes") {
+            changes.attributes = true;
+        }
+        if status.first() == Some(&b'A') {
+            changes.added.push(path.to_vec());
+        }
+        index += 2;
+    }
+    Some(changes)
+}
+
+#[cfg(target_os = "macos")]
+fn folded_path(bytes: &[u8]) -> String {
+    use unicode_normalization::UnicodeNormalization as _;
+    String::from_utf8_lossy(bytes)
+        .nfc()
+        .collect::<String>()
+        .to_lowercase()
+}
+
+#[cfg(target_os = "macos")]
+fn path_prefixes(path: &[u8]) -> Vec<&[u8]> {
+    let mut prefixes: Vec<_> = path
+        .iter()
+        .enumerate()
+        .filter(|(_, byte)| **byte == b'/')
+        .map(|(index, _)| &path[..index])
+        .filter(|prefix| !prefix.is_empty())
+        .collect();
+    prefixes.push(path);
+    prefixes
+}
+
+#[cfg(target_os = "macos")]
+fn case_safe_reuse(root: &Path, index: &Path, changes: &TreeChanges) -> bool {
+    use std::collections::HashMap;
+    if changes.added.is_empty() {
+        return true;
+    }
+    let Some(files) = git_index_output(root, index, &["ls-files", "-z"]) else {
+        return false;
+    };
+    let mut spellings: HashMap<String, Vec<u8>> = HashMap::new();
+    for file in files
+        .split(|byte| *byte == 0)
+        .filter(|file| !file.is_empty())
+    {
+        for prefix in path_prefixes(file) {
+            spellings
+                .entry(folded_path(prefix))
+                .or_insert_with(|| prefix.to_vec());
+        }
+    }
+    for added in &changes.added {
+        let prefixes = path_prefixes(added);
+        for (position, prefix) in prefixes.iter().enumerate() {
+            let is_file = position + 1 == prefixes.len();
+            if let Some(existing) = spellings.get(&folded_path(prefix))
+                && (existing.as_slice() != *prefix || is_file)
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+#[cfg(target_os = "macos")]
+fn select_base(
+    root: &Path,
+    parent: &Path,
+    fingerprint: &str,
+    target_tree: &str,
+) -> Option<CacheEntry> {
+    const REBUILD_AFTER_CHANGED_FILES: usize = 500;
+    for entry in cache_entries(parent, fingerprint) {
+        if entry.tree == target_tree {
+            continue;
+        }
+        let Some(changes) = changed_paths(root, &entry.tree, target_tree) else {
+            continue;
+        };
+        if changes.count <= REBUILD_AFTER_CHANGED_FILES
+            && !changes.attributes
+            && case_safe_reuse(root, &entry.index, &changes)
+        {
+            return Some(entry);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn cache_git_command(root: &Path) -> std::process::Command {
     let mut command = git_command();
     command.current_dir(root);
     for setting in [
@@ -160,27 +360,85 @@ fn prepare_cache(root: &Path) -> Option<CheckoutCache> {
     ] {
         command.arg("-c").arg(setting);
     }
-    let populated = command
-        .args(["read-tree", "--reset", "-u", &commit])
-        .env("GIT_INDEX_FILE", &staging_index)
-        .env("GIT_WORK_TREE", &staging_files)
+    command
+}
+
+#[cfg(target_os = "macos")]
+fn read_tree(root: &Path, index: &Path, files: &Path, args: &[&str]) -> Option<()> {
+    cache_git_command(root)
+        .args(args)
+        .env("GIT_INDEX_FILE", index)
+        .env("GIT_WORK_TREE", files)
         .output()
         .ok()
         .filter(|output| output.status.success())
-        .and_then(|_| restat_index_file(&staging_index, &staging_index, &staging_files, false));
+        .and_then(|_| restat_index_file(index, index, files, false))
+}
 
-    if populated.is_none() || uses_filter(root, &staging_index) != Some(false) {
-        let _ = std::fs::remove_dir_all(&staging);
-        return None;
+#[cfg(target_os = "macos")]
+fn clone_directory(source: &Path, target: &Path) -> std::io::Result<()> {
+    let parent = target.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+    let name = target.file_name().ok_or(std::io::ErrorKind::InvalidInput)?;
+    let source = std::fs::File::open(source)?;
+    let destination_parent = std::fs::File::open(parent)?;
+    rustix::fs::fclonefileat(
+        &source,
+        &destination_parent,
+        name,
+        rustix::fs::CloneFlags::NOFOLLOW,
+    )
+    .map_err(std::io::Error::from)
+}
+
+#[cfg(target_os = "macos")]
+fn populate_full(
+    root: &Path,
+    tree: &str,
+    staging: &Path,
+    files: &Path,
+    index: &Path,
+) -> Option<()> {
+    let _ = std::fs::remove_dir_all(staging);
+    std::fs::create_dir_all(files).ok()?;
+    read_tree(root, index, files, &["read-tree", "--reset", "-u", tree])
+}
+
+#[cfg(target_os = "macos")]
+fn populate_moved(
+    root: &Path,
+    tree: &str,
+    staging: &Path,
+    files: &Path,
+    index: &Path,
+    base: &CacheEntry,
+) -> Option<()> {
+    let _ = std::fs::remove_dir_all(staging);
+    std::fs::create_dir_all(staging).ok()?;
+    clone_directory(&base.files, files).ok()?;
+    restat_index_file(&base.index, index, files, true)?;
+    read_tree(
+        root,
+        index,
+        files,
+        &["read-tree", "-m", "-u", &base.tree, tree],
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn populate_staging(
+    root: &Path,
+    tree: &str,
+    staging: &Path,
+    files: &Path,
+    index: &Path,
+    base: Option<&CacheEntry>,
+) -> bool {
+    if let Some(base) = base
+        && populate_moved(root, tree, staging, files, index, base).is_some()
+    {
+        return true;
     }
-    if std::fs::rename(&staging, &bucket).is_err() {
-        let _ = std::fs::remove_dir_all(&staging);
-        if !files.is_dir() || !index.is_file() {
-            return None;
-        }
-    }
-    prune_caches(&parent, &key);
-    Some(CheckoutCache { files, index })
+    populate_full(root, tree, staging, files, index).is_some()
 }
 
 #[cfg(target_os = "macos")]
@@ -803,6 +1061,45 @@ mod tests {
         )
         .unwrap();
         assert_clean_worktree(&root.join(".worktrees/relative"), "relative");
+    }
+
+    #[test]
+    fn moving_heads_reuse_unchanged_cached_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("project");
+        init_repository(&root);
+        let first = root.join(".worktrees/first");
+        create(&root, "first", &first).unwrap();
+        let first_mtime = std::fs::metadata(first.join("src/café.txt"))
+            .and_then(|metadata| metadata.modified())
+            .unwrap();
+
+        std::fs::write(root.join("README.md"), "changed contents\n").unwrap();
+        std::fs::write(root.join("new.txt"), "new contents\n").unwrap();
+        git(&root, &["add", "--", "README.md", "new.txt"]);
+        git(
+            &root,
+            &[
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "user.name=test",
+                "commit",
+                "-qm",
+                "second",
+            ],
+        );
+        let second = root.join(".worktrees/second");
+        create(&root, "second", &second).unwrap();
+        assert_clean_worktree(&second, "second");
+        assert_eq!(
+            std::fs::read_to_string(second.join("new.txt")).unwrap(),
+            "new contents\n"
+        );
+        let second_mtime = std::fs::metadata(second.join("src/café.txt"))
+            .and_then(|metadata| metadata.modified())
+            .unwrap();
+        assert_eq!(first_mtime, second_mtime);
     }
 
     #[test]
