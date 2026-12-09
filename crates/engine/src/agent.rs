@@ -374,19 +374,22 @@ pub(crate) fn compact_prompt(instructions: Option<&str>) -> String {
     }
 }
 
+fn skip_leading_combining_marks(text: &str, mut start: usize) -> usize {
+    while let Some(character) = text.get(start..).and_then(|tail| tail.chars().next()) {
+        if !unicode_normalization::char::is_combining_mark(character) {
+            break;
+        }
+        start += character.len_utf8();
+    }
+    start
+}
+
 fn tail_start(text: &str, limit: usize) -> usize {
     let mut start = text.len().saturating_sub(limit);
     while !text.is_char_boundary(start) {
         start += 1;
     }
-    while text[start..]
-        .chars()
-        .next()
-        .is_some_and(unicode_normalization::char::is_combining_mark)
-    {
-        start += text[start..].chars().next().unwrap().len_utf8();
-    }
-    start
+    skip_leading_combining_marks(text, start)
 }
 
 pub(crate) fn push_tail(text: &mut String, delta: &str, limit: usize) -> bool {
@@ -403,7 +406,7 @@ pub(crate) fn push_tail(text: &mut String, delta: &str, limit: usize) -> bool {
         while !text.is_char_boundary(start) {
             start += 1;
         }
-        text.drain(..start);
+        text.drain(..skip_leading_combining_marks(text, start));
     }
     text.push_str(delta);
     overflow > 0
@@ -548,6 +551,9 @@ mod tests {
         assert_eq!(output, "🙂");
         assert!(output.len() <= 4);
         assert_eq!(tail_start("xxe\u{301}tail", 6), 5);
+        let mut output = "xxe\u{301}".to_string();
+        assert!(push_tail(&mut output, "tail", 6));
+        assert_eq!(output, "tail");
     }
 
     #[tokio::test]

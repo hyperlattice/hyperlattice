@@ -1774,7 +1774,11 @@ fn clip(text: &str, limit: usize) -> String {
             {
                 end += text[end..].chars().next().unwrap().len_utf8();
             }
-            format!("{}…", &text[..end])
+            if end == text.len() {
+                text.to_owned()
+            } else {
+                format!("{}…", &text[..end])
+            }
         }
         None => text.to_owned(),
     }
@@ -2128,6 +2132,7 @@ mod tests {
     #[test]
     fn clipped_text_keeps_decomposed_accents_with_their_letter() {
         assert_eq!(clip("abce\u{301}xyz", 4), "abce\u{301}…");
+        assert_eq!(clip("abce\u{301}", 4), "abce\u{301}");
     }
 
     #[cfg(target_os = "macos")]
