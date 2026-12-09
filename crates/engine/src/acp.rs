@@ -1060,6 +1060,7 @@ impl AcpClient {
             id: request_id,
             tool_call: tool_call_id,
             title,
+            detail: permission_detail(tool_call),
             options,
         });
         Ok(())
@@ -1566,6 +1567,56 @@ fn extract_content_text(block: &Value) -> Option<String> {
             .or_else(|| block.get("uri").and_then(Value::as_str).map(str::to_owned)),
         _ => None,
     }
+}
+
+fn permission_detail(tool_call: &Value) -> Option<String> {
+    let mut lines: Vec<String> = Vec::new();
+    let mut push = |value: Option<&Value>| {
+        if let Some(text) = value.and_then(Value::as_str)
+            && !text.trim().is_empty()
+            && !lines.iter().any(|line| line == text)
+        {
+            lines.push(text.to_owned());
+        }
+    };
+    if let Some(raw) = tool_call.get("rawInput") {
+        for key in ["command", "CommandLine", "command_line", "commandLine"] {
+            push(raw.get(key));
+        }
+        for key in [
+            "path",
+            "filePath",
+            "file_path",
+            "relativePath",
+            "filename",
+            "fileName",
+            "newPath",
+            "oldPath",
+        ] {
+            push(raw.get(key));
+        }
+    }
+    for location in tool_call
+        .get("locations")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        push(location.get("path"));
+    }
+    for item in tool_call
+        .get("content")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        match item.get("type").and_then(Value::as_str) {
+            Some("diff") => push(item.get("path")),
+            Some("terminal") => push(item.get("command")),
+            _ => {}
+        }
+    }
+    (!lines.is_empty()).then(|| clip_text(&lines.join("\n"), 1000))
 }
 
 fn parse_tool_content(update: &Value) -> Vec<ToolContent> {
@@ -2851,6 +2902,21 @@ mod tests {
                 .as_deref()
                 .is_some_and(|msg| msg.contains("Cursor authenticate failed")
                     && msg.contains("Authentication required"))
+        );
+    }
+    #[test]
+    fn permission_details_use_verbatim_commands_and_file_paths() {
+        let detail = permission_detail(&json!({
+            "rawInput": {
+                "CommandLine": "cargo test --workspace",
+                "file_path": "src/main.rs"
+            }
+        }))
+        .unwrap();
+        assert_eq!(detail, "cargo test --workspace\nsrc/main.rs");
+        assert_eq!(
+            permission_detail(&json!({"rawInput": {"command_line": "printf '%s' hi"}})),
+            Some("printf '%s' hi".into())
         );
     }
 }

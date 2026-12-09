@@ -8,6 +8,7 @@ use hl_core::{
     AccountId, AccountSlot, EngineCommand, Notice, NoticeLevel, ProjectId, SessionId,
     SessionStatus, UsageState,
 };
+use hl_engine::history;
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Margin, Rect};
@@ -20,6 +21,15 @@ use unicode_width::UnicodeWidthStr;
 
 const INITIAL_SESSIONS: usize = 10;
 const ARCHIVE_READ: &str = "archive-read";
+
+fn project_pref_contains(set: &HashSet<ProjectId>, project: &hl_core::Project) -> bool {
+    set.contains(&project.id) || set.contains(&history::legacy_project_id(&project.root))
+}
+
+fn remove_project_pref(set: &mut HashSet<ProjectId>, project: &hl_core::Project) {
+    set.remove(&project.id);
+    set.remove(&history::legacy_project_id(&project.root));
+}
 
 #[derive(Clone, Debug)]
 pub struct State {
@@ -261,7 +271,7 @@ fn uncached_rows(state: &State, model: &Model) -> Vec<Row> {
             continue;
         }
         rows.push(Row::Project(project.id));
-        if state.collapsed.contains(&project.id) {
+        if project_pref_contains(&state.collapsed, project) {
             continue;
         }
         let (sessions, pinned) = if state.pinned.is_empty() {
@@ -275,7 +285,8 @@ fn uncached_rows(state: &State, model: &Model) -> Vec<Row> {
             (sessions, pinned)
         };
         let initial = pinned.max(INITIAL_SESSIONS);
-        let show_more = sessions.len() > initial && !state.expanded.contains(&project.id);
+        let show_more =
+            sessions.len() > initial && !project_pref_contains(&state.expanded, project);
         let limit = if show_more { initial } else { sessions.len() };
         rows.extend(
             sessions
@@ -781,7 +792,14 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     } else {
                         state.cursor = Some(Row::Project(project));
                         if state.filter.is_empty() {
-                            if !state.collapsed.remove(&project) {
+                            let collapsed = cx.model.project(project).is_some_and(|record| {
+                                project_pref_contains(&state.collapsed, record)
+                            });
+                            if collapsed {
+                                if let Some(record) = cx.model.project(project) {
+                                    remove_project_pref(&mut state.collapsed, record);
+                                }
+                            } else {
                                 state.collapsed.insert(project);
                             }
                             state.shape_revision += 1;
@@ -861,7 +879,10 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                             .map(|meta| Row::Account(meta.account));
                     }
                 } else if let Some(project) = project {
-                    let collapsed = state.collapsed.contains(&project);
+                    let collapsed = cx
+                        .model
+                        .project(project)
+                        .is_some_and(|record| project_pref_contains(&state.collapsed, record));
                     if collapsed == (key.code == KeyCode::Right) {
                         return vec![cmd("sidebar.expand", project)];
                     }
@@ -1099,7 +1120,8 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
             }
             Row::Project(project) => {
                 if let Some(project) = cx.model.project(project) {
-                    let caret = if state.filter.is_empty() && state.collapsed.contains(&project.id)
+                    let caret = if state.filter.is_empty()
+                        && project_pref_contains(&state.collapsed, project)
                     {
                         '▸'
                     } else {
@@ -1360,10 +1382,28 @@ pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
 #[cfg(test)]
 mod tests {
     use super::{INITIAL_SESSIONS, Row, rows, sessions_in_order};
+    #[cfg(target_os = "macos")]
+    use super::{project_pref_contains, remove_project_pref};
     use crate::app::{Action, Effect, update};
     use crate::commands::Command;
     use crate::testing::{booted, press, render, type_text};
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn legacy_project_ids_still_match_unicode_project_state() {
+        let root = std::path::PathBuf::from("/tmp/e\u{301}");
+        let project = hl_core::Project {
+            id: hl_engine::history::project_id(&root),
+            root: root.clone(),
+            name: "project".into(),
+        };
+        let mut saved = std::collections::HashSet::new();
+        saved.insert(hl_engine::history::legacy_project_id(&root));
+        assert!(project_pref_contains(&saved, &project));
+        remove_project_pref(&mut saved, &project);
+        assert!(saved.is_empty());
+    }
 
     #[test]
     fn verification_results_show_a_session_badge() {

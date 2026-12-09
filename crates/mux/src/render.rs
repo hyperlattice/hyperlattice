@@ -694,6 +694,25 @@ mod tests {
     }
 
     #[test]
+    fn capture_unwraps_softwrapped_scrollback_without_stale_cells() {
+        let alphabet = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+        let total = 32 * 1024;
+        let bytes: Vec<u8> = (0..total)
+            .map(|index| alphabet[index % alphabet.len()])
+            .collect();
+        let mut parser = vt100::Parser::new(24, 80, 128);
+        for chunk in bytes.chunks(8192) {
+            parser.process(chunk);
+        }
+        let expected = String::from_utf8(bytes).unwrap();
+        let captured = capture_text(parser.screen(), false, true);
+        let captured = captured.trim_end_matches('\n');
+        let tail = &expected[expected.len() - captured.len()..];
+        assert_eq!(captured, tail);
+        assert!(captured.len() < 128 * 80 + 24 * 80);
+    }
+
+    #[test]
     fn one_row_terminal_scrolling_does_not_panic() {
         let mut parser = vt100::Parser::new(1, 3, 10);
         parser.process(b"abcdef");

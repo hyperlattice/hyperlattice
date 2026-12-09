@@ -929,13 +929,9 @@ impl Live {
                     .filter(|b| !b.trim().is_empty())
                     .unwrap_or_else(|| format!("hl-{}", Utc::now().format("%m%d-%H%M%S")));
                 let wt_dir = root.join(".worktrees").join(branch.replace('/', "-"));
-                let created = std::process::Command::new("git")
-                    .current_dir(&root)
-                    .args(["worktree", "add", "-b", &branch])
-                    .arg(&wt_dir)
-                    .output();
+                let created = crate::worktree::create(&root, &branch, &wt_dir);
                 match created {
-                    Ok(output) if output.status.success() => {
+                    Ok(()) => {
                         let meta = SessionMeta {
                             id: SessionId::random(),
                             account,
@@ -964,17 +960,10 @@ impl Live {
                         self.emit_prompt_commands(id);
                         self.start_agent(id, true);
                     }
-                    Ok(output) => {
-                        let err = String::from_utf8_lossy(&output.stderr);
-                        self.notice(
-                            NoticeLevel::Warning,
-                            format!("Could not create worktree: {}", err.trim()),
-                        );
-                    }
                     Err(err) => {
                         self.notice(
                             NoticeLevel::Warning,
-                            format!("Could not run git worktree: {err}"),
+                            format!("Could not create worktree: {err}"),
                         );
                     }
                 }
@@ -4725,5 +4714,67 @@ command = "isolated-command"
                 .iter()
                 .any(|(k, v)| k == "NO_OPEN_BROWSER" && v == "1")
         );
+    }
+
+    #[tokio::test]
+    async fn create_worktree_session_materializes_a_clean_git_worktree() {
+        let (_data, mut live, _events, _notices) = test_live(pending_connector());
+        let repository = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let output = crate::process::git_command()
+                .current_dir(repository.path())
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "Test User"]);
+        std::fs::write(repository.path().join("file.txt"), "contents\n").unwrap();
+        git(&["add", "file.txt"]);
+        git(&["commit", "-qm", "initial"]);
+
+        let project = ProjectId::random();
+        live.projects.insert(
+            project,
+            Project {
+                id: project,
+                root: repository.path().to_owned(),
+                name: "repository".into(),
+            },
+        );
+        live.handle(EngineCommand::CreateWorktreeSession {
+            account: AccountSlot::CodexMain.id(),
+            project,
+            branch: Some("feature/test".into()),
+        });
+        crate::worktree::drain_cache_tasks();
+
+        let worktree = repository.path().join(".worktrees/feature-test");
+        assert_eq!(
+            std::fs::read_to_string(worktree.join("file.txt")).unwrap(),
+            "contents\n"
+        );
+        assert!(worktree.join(".git").is_file());
+        let status = crate::process::git_command()
+            .current_dir(&worktree)
+            .args(["status", "--short"])
+            .output()
+            .unwrap();
+        assert!(status.status.success());
+        assert_eq!(String::from_utf8_lossy(&status.stdout), "");
+        let entry = live
+            .sessions
+            .values()
+            .find(|entry| entry.meta.project == project)
+            .expect("the worktree session was created");
+        assert!(entry.meta.worktree);
+        assert_eq!(entry.meta.cwd, worktree);
+        assert_eq!(entry.meta.branch.as_deref(), Some("feature/test"));
     }
 }

@@ -795,6 +795,17 @@ fn pty_size(rows: u16, cols: u16) -> PtySize {
     }
 }
 
+fn interactive_shell_args(shell: &Path) -> &'static [&'static str] {
+    let name = shell.file_name();
+    if !cfg!(windows) && name.is_some_and(|name| name == "zsh") {
+        return &["-o", "nopromptsp"];
+    }
+    if cfg!(target_os = "macos") && name.is_some_and(|name| name == "bash") {
+        return &["-l"];
+    }
+    &[]
+}
+
 fn open_shell(
     pane: shell::PaneId,
     cwd: Option<&Path>,
@@ -814,7 +825,10 @@ fn open_shell(
     let program = std::env::var_os(shell_env)
         .filter(|program| !program.is_empty())
         .unwrap_or_else(|| fallback.into());
-    let mut command = CommandBuilder::new(program);
+    let mut command = CommandBuilder::new(&program);
+    for arg in interactive_shell_args(Path::new(&program)) {
+        command.arg(arg);
+    }
     command.env("TERM", "xterm-256color");
     if let Some(cwd) = cwd {
         command.cwd(cwd);
@@ -1072,7 +1086,7 @@ async fn version(provider: ProviderId) -> String {
 }
 
 fn git_command(cwd: &Path) -> std::process::Command {
-    let mut command = std::process::Command::new("git");
+    let mut command = hl_engine::process::git_command();
     command.current_dir(cwd).args([
         "--no-pager",
         "--no-optional-locks",
@@ -1369,7 +1383,7 @@ fn git_patch(cwd: &Path, file: &review::Change) -> Result<String, String> {
 }
 
 fn git_project_files(cwd: &Path, limit: usize) -> Option<Vec<String>> {
-    let mut child = std::process::Command::new("git")
+    let mut child = hl_engine::process::git_command()
         .args([
             "ls-files",
             "--cached",
@@ -3011,6 +3025,27 @@ mod tests {
         let file = create_prompt_file("secret draft").unwrap();
         let mode = std::fs::metadata(&file).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600, "{mode:o}");
+    }
+
+    #[test]
+    fn interactive_shell_args_match_the_shell_platform_behavior() {
+        assert_eq!(
+            interactive_shell_args(Path::new("/bin/zsh")),
+            if cfg!(windows) {
+                &[][..]
+            } else {
+                &["-o", "nopromptsp"][..]
+            }
+        );
+        assert_eq!(
+            interactive_shell_args(Path::new("/bin/bash")),
+            if cfg!(target_os = "macos") {
+                &["-l"][..]
+            } else {
+                &[][..]
+            }
+        );
+        assert!(interactive_shell_args(Path::new("/bin/sh")).is_empty());
     }
 
     fn test_shell_process() -> (
