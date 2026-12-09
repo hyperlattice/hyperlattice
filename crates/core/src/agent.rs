@@ -333,6 +333,11 @@ fn fold_latin_char(c: char) -> Option<&'static str> {
 }
 
 fn push_folded_search_char(out: &mut String, folding_latin: &mut bool, c: char) {
+    if matches!(c, '\u{2018}' | '\u{2019}') {
+        *folding_latin = false;
+        out.push('\'');
+        return;
+    }
     if is_latin_combining_mark(c) {
         if !*folding_latin {
             out.push(c);
@@ -363,8 +368,35 @@ pub fn fold_search_text(text: &str) -> String {
     }
     let mut out = String::with_capacity(text.len());
     let mut folding_latin = false;
-    for c in text.to_lowercase().chars() {
-        push_folded_search_char(&mut out, &mut folding_latin, c);
+    let mut ascii_start = 0;
+    for (index, c) in text.char_indices() {
+        if c.is_ascii() {
+            continue;
+        }
+        if ascii_start < index {
+            let segment = &text[ascii_start..index];
+            let start = out.len();
+            out.push_str(segment);
+            out[start..].make_ascii_lowercase();
+            folding_latin = segment
+                .as_bytes()
+                .last()
+                .is_some_and(u8::is_ascii_alphabetic);
+        }
+        let next = text[index + c.len_utf8()..].chars().next();
+        if matches!(c, 'Σ' | 'σ') && !next.is_some_and(char::is_alphabetic) {
+            push_folded_search_char(&mut out, &mut folding_latin, 'ς');
+        } else {
+            for lower in c.to_lowercase() {
+                push_folded_search_char(&mut out, &mut folding_latin, lower);
+            }
+        }
+        ascii_start = index + c.len_utf8();
+    }
+    if ascii_start < text.len() {
+        let start = out.len();
+        out.push_str(&text[ascii_start..]);
+        out[start..].make_ascii_lowercase();
     }
     out
 }
@@ -511,6 +543,7 @@ mod tests {
         ));
         assert_eq!(folded_search_range("aßc", "ss"), Some((1, 3)));
         assert_eq!(folded_search_range("Créer", "creer"), Some((0, 6)));
+        assert_eq!(fold_search_text("l’atelier"), "l'atelier");
     }
 
     #[test]
@@ -519,5 +552,7 @@ mod tests {
             fold_search_text("\u{6771}\u{4eac} Café"),
             "\u{6771}\u{4eac} cafe"
         );
+        assert_eq!(fold_search_text("ΟΣ"), "ος");
+        assert_eq!(fold_search_text("ΟΣΑ"), "οσα");
     }
 }
