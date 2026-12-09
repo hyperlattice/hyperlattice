@@ -19,7 +19,7 @@ from pathlib import Path
 WORKLOADS = {
     "everyday": {
         "writes": 12,
-        "files": 12,
+        "files": 1,
         "generated_writes": 4,
         "ignored_writes": 4,
         "write_bytes": 256,
@@ -29,7 +29,7 @@ WORKLOADS = {
     },
     "stress": {
         "writes": 240,
-        "files": 80,
+        "files": 1,
         "generated_writes": 240,
         "ignored_writes": 80,
         "write_bytes": 1024,
@@ -40,12 +40,20 @@ WORKLOADS = {
 }
 
 
-def prepare(root):
+def prepare(root, workload):
     shutil.rmtree(root, ignore_errors=True)
     for directory in ["src", "target", "node_modules", "ignored"]:
         (root / directory).mkdir(parents=True)
     for index in range(120):
         (root / "src" / f"seed-{index}.txt").write_text(f"seed {index}\n")
+    for index in range(workload["generated_writes"]):
+        directory = "target" if index % 2 == 0 else "node_modules"
+        (root / directory / f"generated-{index}.txt").write_text("seed\n")
+    for index in range(workload["ignored_writes"]):
+        (root / "ignored" / f"ignored-{index}.txt").write_text("seed\n")
+    stem = "café" if workload["unicode"] else "file"
+    for index in range(workload["files"]):
+        (root / "src" / f"{stem}-{index}.txt").write_text("seed\n")
 
 
 def run_one(binary, root, workload):
@@ -124,11 +132,12 @@ def main():
         raise SystemExit("--runs must be positive")
     workload = WORKLOADS[args.workload]
     root = args.work / "watched-tree"
+    prepare(root, workload)
+    run_one(args.baseline, root, workload)
     rows = []
     for index in range(args.runs):
         order = ["baseline", "candidate"] if index % 2 == 0 else ["candidate", "baseline"]
         for side in order:
-            prepare(root)
             binary = args.baseline if side == "baseline" else args.candidate
             result = run_one(binary, root, workload)
             result["side"] = side

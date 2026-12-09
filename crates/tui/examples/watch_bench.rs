@@ -46,6 +46,18 @@ async fn main() -> Result<()> {
     let ignores = ["ignored/**".to_owned()];
     let mut watcher = FsWatcher::watch(&root, false, &ignores)?;
     tokio::time::sleep(Duration::from_millis(settle_ms)).await;
+    loop {
+        match tokio::time::timeout(
+            Duration::from_millis(50),
+            watcher.wait_for_change(Duration::from_millis(20)),
+        )
+        .await
+        {
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => return Err(error),
+            Err(_) => break,
+        }
+    }
 
     let start = Instant::now();
     for index in 0..generated_writes {
