@@ -659,6 +659,42 @@ mod tests {
         );
     }
 
+    #[test]
+    fn cancelled_structured_workers_cannot_start_new_turns() {
+        let temporary = tempfile::tempdir().unwrap();
+        let mut store = OrchestratorStore::init(
+            temporary.path(),
+            Some("test".into()),
+            None,
+            PathBuf::from("/tmp"),
+        )
+        .unwrap();
+        let mut worker = store
+            .add_worker(
+                WorkerLabel::new("worker"),
+                structured_driver(WorkerProvider::Hyperlattice, None, None, None),
+                Vec::new(),
+                PathBuf::from("/tmp"),
+                false,
+                None,
+            )
+            .unwrap();
+        worker.status = WorkerStatus::Cancelled;
+        store.save_worker(&worker).unwrap();
+        let error = store
+            .start_worker_turn("worker", |_| {
+                Ok(ProcessLaunch {
+                    program: PathBuf::from("/bin/sh"),
+                    args: vec!["-c".into(), "true".into()],
+                    env: BTreeMap::new(),
+                    stdout: temporary.path().join("worker.stdout"),
+                    stderr: temporary.path().join("worker.stderr"),
+                })
+            })
+            .unwrap_err();
+        assert!(error.to_string().contains("cancelled"), "{error}");
+    }
+
     #[cfg(unix)]
     #[test]
     fn control_plane_files_are_private() {
