@@ -189,6 +189,7 @@ struct Live {
     configs: HashMap<SessionId, SessionConfig>,
     goals: HashMap<SessionId, SessionGoal>,
     projects: HashMap<ProjectId, Project>,
+    project_ids: HashMap<PathBuf, ProjectId>,
     owners: BTreeMap<String, String>,
     archived: BTreeSet<String>,
     launches: HashMap<u64, Pending>,
@@ -496,6 +497,7 @@ async fn run(
         configs: HashMap::new(),
         goals: HashMap::new(),
         projects: HashMap::new(),
+        project_ids: HashMap::new(),
         owners,
         archived: load_archived(&options.data),
         launches: HashMap::new(),
@@ -706,7 +708,13 @@ impl Live {
     }
 
     fn project_for(&mut self, dir: &Path) -> ProjectId {
-        let id = history::project_id(dir);
+        let id = if let Some(id) = self.project_ids.get(dir) {
+            *id
+        } else {
+            let id = history::project_id(dir);
+            self.project_ids.insert(dir.to_owned(), id);
+            id
+        };
         self.projects.entry(id).or_insert_with(|| Project {
             id,
             root: dir.to_owned(),
@@ -3157,6 +3165,7 @@ mod tests {
             configs: HashMap::new(),
             goals: HashMap::new(),
             projects: HashMap::new(),
+            project_ids: HashMap::new(),
             owners: BTreeMap::new(),
             archived: BTreeSet::new(),
             launches: HashMap::new(),

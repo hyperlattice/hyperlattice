@@ -2147,21 +2147,28 @@ mod tests {
         let nested = exact.join("NestedDir");
         std::fs::create_dir(&nested).unwrap();
         assert_eq!(project_id(&nested), project_id(&exact.join("nesteddir")));
+
+        let sharp_s = temp.path().join("Stra\u{00df}e");
+        std::fs::create_dir(&sharp_s).unwrap();
+        assert_eq!(
+            project_id(&sharp_s),
+            project_id(&temp.path().join("strasse"))
+        );
     }
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn macos_disk_spelling_does_not_resolve_symlinked_project_paths() {
+    fn macos_disk_spelling_unifies_symlinked_project_paths() {
         let temp = tempfile::tempdir().unwrap();
         let target = temp.path().join("TargetProject");
         std::fs::create_dir(&target).unwrap();
         let link = temp.path().join("LinkedProject");
         std::os::unix::fs::symlink(&target, &link).unwrap();
 
-        assert_ne!(project_id(&target), project_id(&link));
+        assert_eq!(project_id(&target), project_id(&link));
         assert_eq!(
             crate::paths::disk_spelling_path(&link).as_ref(),
-            link.as_path()
+            target.canonicalize().unwrap().as_path()
         );
     }
 
