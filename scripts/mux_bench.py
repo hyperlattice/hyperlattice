@@ -459,7 +459,7 @@ def main():
         'cores': os.cpu_count(),
         'loadavg_end': list(os.getloadavg()),
     }
-    result['rss_scope'] = 'server_tree_peak_rss_bytes is the sampled peak RSS of the mux server plus its pane child processes; short-lived CLI client processes are excluded'
+    result['rss_scope'] = 'server_tree_peak_rss_bytes is the sampled peak RSS of the mux server plus its pane child processes; short-lived CLI client processes are excluded. Samples are requested every 20 ms but process inspection overhead can lengthen the interval and miss shorter-lived peaks. Summing per-process RSS can count shared pages once per process.'
     text = json.dumps(result, indent=2)
     if args.json_out:
         Path(args.json_out).write_text(text + '\n')

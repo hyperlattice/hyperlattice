@@ -334,7 +334,7 @@ def main():
             'cores': os.cpu_count(),
             'loadavg_end': list(os.getloadavg()) if hasattr(os, 'getloadavg') else None,
         },
-        'rss_scope': 'max_tree_rss_bytes is the peak sampled sum of resident memory across each benchmark process and its live descendants, including git child processes and cache-build threads; time_max_rss_bytes preserves the single largest rusage value reported by /usr/bin/time',
+        'rss_scope': 'max_tree_rss_bytes is the peak sampled sum of resident memory across each benchmark process and its live descendants, including git child processes and cache-build threads; time_max_rss_bytes preserves the single largest rusage value reported by /usr/bin/time. Samples are requested every 20 ms but each one starts ps, so the effective interval is about 40 ms on macOS and shorter-lived peaks can be missed. Summing per-process RSS can count shared pages once per process.',
         'cache_accounting': accounting,
     }
     text = json.dumps(result, indent=2)
