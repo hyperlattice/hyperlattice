@@ -25,7 +25,7 @@ fn generated_path(path: &Path, root: &Path, include_generated: bool) -> bool {
     if include_generated {
         return false;
     }
-    let Ok(relative) = path.strip_prefix(root) else {
+    let Some(relative) = hl_core::paths::strip_prefix_equivalent(path, root) else {
         return false;
     };
     relative
@@ -35,8 +35,8 @@ fn generated_path(path: &Path, root: &Path, include_generated: bool) -> bool {
 
 fn ignored_path(path: &Path, root: &Path, ignore: Option<&GlobSet>) -> bool {
     ignore.is_some_and(|ignore| {
-        let relative = path.strip_prefix(root).unwrap_or(path);
-        ignore.is_match(relative)
+        let relative = hl_core::paths::strip_prefix_equivalent(path, root);
+        ignore.is_match(relative.as_deref().unwrap_or(path))
     })
 }
 
@@ -255,9 +255,24 @@ pub fn prompt_with_paths(template: &str, paths: &[PathBuf]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{FsWatcher, prompt_with_paths};
-    use std::path::PathBuf;
+    use super::{FsWatcher, generated_path, ignored_path, prompt_with_paths};
+    use std::path::{Path, PathBuf};
     use std::time::Duration;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn unicode_root_prefixes_still_filter_generated_and_ignored_paths() {
+        let root = Path::new("/tmp/e\u{301}root");
+        let generated = Path::new("/tmp/\u{e9}root/target/output.txt");
+        let ignored = Path::new("/tmp/\u{e9}root/ignored/output.txt");
+        assert!(generated_path(generated, root, false));
+
+        let ignore = globset::GlobSetBuilder::new()
+            .add(globset::Glob::new("ignored/**").unwrap())
+            .build()
+            .unwrap();
+        assert!(ignored_path(ignored, root, Some(&ignore)));
+    }
 
     #[tokio::test]
     async fn waits_for_a_settled_file_write() {
