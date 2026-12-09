@@ -6,6 +6,7 @@ use crate::model::Model;
 use crate::picker::{Item, Kind, Purpose, SettingKind, Spec};
 use crate::prefs::{Prefs, Preset, Template};
 use crate::prompt_history;
+use crate::review::{ReviewComment, format_review_comments};
 use crate::theme::Role;
 use crate::{paths, ui};
 use chrono::{DateTime, Duration, Utc};
@@ -43,6 +44,7 @@ enum Modal {
 pub struct State {
     input: TextArea<'static>,
     attachments: Vec<Attachment>,
+    review_comments: Vec<ReviewComment>,
     queues: HashMap<SessionId, VecDeque<Prompt>>,
     drafts: HashMap<SessionId, Draft>,
     session: Option<SessionId>,
@@ -97,6 +99,7 @@ struct RenderedInput {
 struct Draft {
     input: TextArea<'static>,
     attachments: Vec<Attachment>,
+    review_comments: Vec<ReviewComment>,
     history: Option<(usize, TextArea<'static>)>,
     suppress_input_shortcuts: bool,
 }
@@ -127,6 +130,8 @@ pub enum Msg {
     TurnCancelled(SessionId),
     PromptHistoryLoaded(Vec<String>),
     Attach(Attachment),
+    AddReviewComment(ReviewComment),
+    RemoveReviewComment(usize),
     Picked {
         tag: String,
         value: String,
@@ -245,8 +250,12 @@ pub fn captures_input(state: &State) -> bool {
     state.slash.is_some() || state.modal.is_some()
 }
 
+fn has_chips(state: &State) -> bool {
+    !state.attachments.is_empty() || !state.review_comments.is_empty()
+}
+
 pub fn is_empty(state: &State) -> bool {
-    state.input.is_empty() && state.attachments.is_empty()
+    state.input.is_empty() && !has_chips(state)
 }
 
 pub(crate) fn draft_text(state: &State) -> Option<String> {
@@ -255,7 +264,7 @@ pub(crate) fn draft_text(state: &State) -> Option<String> {
 }
 
 pub fn height(state: &State) -> u16 {
-    let lines = state.input.lines().len() + usize::from(!state.attachments.is_empty());
+    let lines = state.input.lines().len() + usize::from(has_chips(state));
     u16::try_from(lines).unwrap_or(u16::MAX)
 }
 
@@ -294,6 +303,19 @@ fn enqueue(state: &mut State, cx: &UpdateCx, text: String) -> Vec<Action> {
     enqueue_with_shortcuts(state, cx, text, true)
 }
 
+fn take_prompt_text_with_comments(state: &mut State, text: String) -> String {
+    let comments = std::mem::take(&mut state.review_comments);
+    if comments.is_empty() {
+        return text;
+    }
+    let formatted = format_review_comments(&comments);
+    if text.trim().is_empty() {
+        formatted
+    } else {
+        format!("{text}\n\n{formatted}")
+    }
+}
+
 fn enqueue_with_shortcuts(
     state: &mut State,
     cx: &UpdateCx,
@@ -301,11 +323,13 @@ fn enqueue_with_shortcuts(
     expand_shortcuts: bool,
 ) -> Vec<Action> {
     let Some(session) = cx.active else {
+        let text = take_prompt_text_with_comments(state, text);
         return start_chat(state, text);
     };
-    if text.is_empty() && state.attachments.is_empty() {
+    if text.is_empty() && !has_chips(state) {
         return Vec::new();
     }
+    let text = take_prompt_text_with_comments(state, text);
     let prompt = Prompt {
         text,
         attachments: std::mem::take(&mut state.attachments),
@@ -327,9 +351,10 @@ fn send_with_shortcuts(
     expand_shortcuts: bool,
 ) -> Vec<Action> {
     let Some(session) = cx.active else {
+        let text = take_prompt_text_with_comments(state, text);
         return start_chat(state, text);
     };
-    if text.is_empty() && state.attachments.is_empty() {
+    if text.is_empty() && !has_chips(state) {
         return Vec::new();
     }
     if cx.model.turn_running(session) {
@@ -343,6 +368,7 @@ fn send_with_shortcuts(
         }
         return enqueue_with_shortcuts(state, cx, text, expand_shortcuts);
     }
+    let text = take_prompt_text_with_comments(state, text);
     let prompt = Prompt {
         text,
         attachments: std::mem::take(&mut state.attachments),
@@ -413,9 +439,10 @@ fn steer(state: &mut State, cx: &UpdateCx, text: String) -> Vec<Action> {
     let Some(session) = cx.active else {
         return Vec::new();
     };
-    if text.is_empty() && state.attachments.is_empty() {
+    if text.is_empty() && !has_chips(state) {
         return Vec::new();
     }
+    let text = take_prompt_text_with_comments(state, text);
     let attachments = std::mem::take(&mut state.attachments);
     reset_input(state);
     if cx.model.turn_running(session) {
@@ -560,6 +587,7 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 if !is_empty(state) {
                     reset_input(state);
                     state.attachments.clear();
+                    state.review_comments.clear();
                     state.last_ctrl_c = None;
                 } else {
                     let now = cx.model.now;
@@ -1011,7 +1039,7 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     .arg
                     .filter(|v| !v.trim().is_empty())
                     .unwrap_or_else(|| state.input.lines().join("\n").trim().to_owned());
-                if text.is_empty() && state.attachments.is_empty() {
+                if text.is_empty() && !has_chips(state) {
                     return vec![Action::Notify(Notice {
                         level: NoticeLevel::Info,
                         text: "Type a message after /steer to steer the running turn.".into(),
@@ -1042,7 +1070,7 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     .arg
                     .filter(|v| !v.trim().is_empty())
                     .unwrap_or_else(|| state.input.lines().join("\n").trim().to_owned());
-                if text.is_empty() && state.attachments.is_empty() {
+                if text.is_empty() && !has_chips(state) {
                     return vec![Action::Notify(Notice {
                         level: NoticeLevel::Info,
                         text: "Type a message after /queue to queue a follow-up.".into(),
@@ -1167,7 +1195,7 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                             },
                         )];
                     }
-                    if text.trim().is_empty() && state.attachments.is_empty() {
+                    if text.trim().is_empty() && !has_chips(state) {
                         return Vec::new();
                     }
                     return send_with_shortcuts(state, cx, text, project.is_none());
@@ -1185,6 +1213,7 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 let draft = Draft {
                     input: std::mem::take(&mut state.input),
                     attachments: std::mem::take(&mut state.attachments),
+                    review_comments: std::mem::take(&mut state.review_comments),
                     history: state.history.take(),
                     suppress_input_shortcuts: state.suppress_input_shortcuts,
                 };
@@ -1192,6 +1221,7 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 if let Some(session) = state.session
                     && (!draft.input.is_empty()
                         || !draft.attachments.is_empty()
+                        || !draft.review_comments.is_empty()
                         || draft.history.is_some())
                 {
                     state.drafts.insert(session, draft);
@@ -1202,6 +1232,7 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 {
                     state.input = draft.input;
                     state.attachments = draft.attachments;
+                    state.review_comments = draft.review_comments;
                     state.history = draft.history;
                     state.suppress_input_shortcuts = draft.suppress_input_shortcuts;
                 }
@@ -1216,6 +1247,7 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             if state.session == Some(session) {
                 reset_input(state);
                 state.attachments.clear();
+                state.review_comments.clear();
                 state.session = None;
             }
         }
@@ -1261,6 +1293,18 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     return choose_slash(state, entries, index);
                 }
                 state.slash = None;
+            }
+            if let Some(row) = chip_row_rect(state, *cx.layout)
+                && ui::contains(row, mouse.column, mouse.row)
+            {
+                if let Some(index) = review_chip_layout(state, row)
+                    .into_iter()
+                    .find(|chip| (chip.x..chip.x + chip.width).contains(&mouse.column))
+                    .map(|chip| chip.index)
+                {
+                    state.review_comments.remove(index);
+                }
+                return Vec::new();
             }
             let Some(area) = [cx.layout.controls, cx.layout.footer]
                 .into_iter()
@@ -1378,6 +1422,14 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             }
             state.attachments.push(attachment);
         }
+        Msg::AddReviewComment(comment) => {
+            state.review_comments.push(comment);
+        }
+        Msg::RemoveReviewComment(index) => {
+            if index < state.review_comments.len() {
+                state.review_comments.remove(index);
+            }
+        }
         Msg::Paste(text) => {
             state
                 .input
@@ -1435,6 +1487,7 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 let draft = state.drafts.entry(session).or_insert_with(|| Draft {
                     input: TextArea::default(),
                     attachments: Vec::new(),
+                    review_comments: Vec::new(),
                     history: None,
                     suppress_input_shortcuts: false,
                 });
@@ -1680,7 +1733,9 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     state.input.undo();
                 }
                 KeyCode::Backspace if state.input.is_empty() => {
-                    state.attachments.pop();
+                    if state.review_comments.pop().is_none() {
+                        state.attachments.pop();
+                    }
                 }
                 KeyCode::Char(c)
                     if !key.modifiers.intersects(
@@ -1730,7 +1785,7 @@ fn submit_current_input(state: &mut State, cx: &UpdateCx) -> Vec<Action> {
 fn submit_input(state: &mut State, cx: &UpdateCx, input: &str) -> Vec<Action> {
     let text = input.trim();
     if !state.suppress_input_shortcuts
-        && state.attachments.is_empty()
+        && !has_chips(state)
         && let Some(rest) = text.strip_prefix('!')
     {
         let (local_only, command) = match rest.strip_prefix('!') {
@@ -1768,7 +1823,7 @@ fn submit_input(state: &mut State, cx: &UpdateCx, input: &str) -> Vec<Action> {
         .flatten()
         .any(|entry| entry.name.eq_ignore_ascii_case(slash_name));
     if !state.suppress_input_shortcuts
-        && (state.attachments.is_empty() || (project_slash && !builtin_slash_name(slash_name)))
+        && (!has_chips(state) || (project_slash && !builtin_slash_name(slash_name)))
         && let Some(command) = resolve_slash_command(text, cx, cx.active, None)
     {
         if command.id == "session.bugCatcher" && cx.active.is_none() {
@@ -1868,6 +1923,7 @@ fn insert_template(state: &mut State, index: usize, background: Option<SessionId
         let draft = state.drafts.entry(session).or_insert_with(|| Draft {
             input: TextArea::default(),
             attachments: Vec::new(),
+            review_comments: Vec::new(),
             history: None,
             suppress_input_shortcuts: false,
         });
@@ -2661,14 +2717,12 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
     }
     if cx.layout.composer_framed {
         let editor = cx.layout.input.intersection(inner);
-        if !state.attachments.is_empty() && editor.bottom() < inner.bottom() {
-            let count = state.attachments.len();
-            buf.set_stringn(
-                editor.x,
-                editor.bottom(),
-                format!("[{count} attached]"),
-                usize::from(editor.width),
-                cx.theme.fg(Role::Accent),
+        if has_chips(state) && editor.bottom() < inner.bottom() {
+            render_chips(
+                state,
+                cx,
+                Rect::new(editor.x, editor.bottom(), editor.width, 1),
+                buf,
             );
         }
         render_input(state, cx, editor, buf);
@@ -2692,18 +2746,119 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
         return;
     }
     let mut editor = Rect::new(inner.x + 2, inner.y, inner.width - 2, inner.height);
-    if !state.attachments.is_empty() && editor.height > 1 {
+    if has_chips(state) && editor.height > 1 {
         editor.height -= 1;
-        let count = state.attachments.len();
-        buf.set_stringn(
-            editor.x,
-            editor.bottom(),
-            format!("[{count} attached]"),
-            usize::from(editor.width),
-            cx.theme.fg(Role::TextMuted),
+        render_chips(
+            state,
+            cx,
+            Rect::new(editor.x, editor.bottom(), editor.width, 1),
+            buf,
         );
     }
     render_input(state, cx, editor, buf);
+}
+
+struct ReviewChip {
+    index: usize,
+    x: u16,
+    width: u16,
+    label: String,
+}
+
+fn chip_row_rect(state: &State, layout: Layout) -> Option<Rect> {
+    if !has_chips(state) {
+        return None;
+    }
+    let inner = layout.composer.inner(Margin::new(1, 1));
+    if inner.is_empty() {
+        return None;
+    }
+    if layout.composer_framed {
+        let editor = layout.input.intersection(inner);
+        (editor.bottom() < inner.bottom()).then_some(Rect::new(
+            editor.x,
+            editor.bottom(),
+            editor.width,
+            1,
+        ))
+    } else if inner.width > 2 && inner.height > 1 {
+        Some(Rect::new(
+            inner.x + 2,
+            inner.bottom() - 1,
+            inner.width - 2,
+            1,
+        ))
+    } else {
+        None
+    }
+}
+
+fn review_chip_layout(state: &State, row: Rect) -> Vec<ReviewChip> {
+    let mut chips = Vec::new();
+    let mut x = row.x;
+    if !state.attachments.is_empty() {
+        let prefix = format!("[{} attached] ", state.attachments.len());
+        let width = u16::try_from(prefix.width()).unwrap_or(u16::MAX);
+        x = x.saturating_add(width);
+    }
+    for (index, comment) in state.review_comments.iter().enumerate() {
+        let label = comment.chip_label();
+        let width = u16::try_from(label.width()).unwrap_or(u16::MAX);
+        if x.saturating_add(width) > row.right() {
+            break;
+        }
+        chips.push(ReviewChip {
+            index,
+            x,
+            width,
+            label,
+        });
+        x = x.saturating_add(width).saturating_add(1);
+    }
+    chips
+}
+
+fn render_chips(state: &State, cx: &ViewCx, row: Rect, buf: &mut Buffer) {
+    if row.is_empty() {
+        return;
+    }
+    let mut x = row.x;
+    if !state.attachments.is_empty() {
+        let label = format!("[{} attached]", state.attachments.len());
+        let width = u16::try_from(label.width()).unwrap_or(u16::MAX);
+        buf.set_stringn(
+            x,
+            row.y,
+            &label,
+            usize::from(row.right().saturating_sub(x)),
+            cx.theme.fg(Role::Accent),
+        );
+        x = x.saturating_add(width).saturating_add(1);
+    }
+    let chips = review_chip_layout(state, row);
+    let shown = chips.len();
+    let chip_style = cx.theme.pair(Role::Accent, Role::SelectionBg);
+    for chip in chips {
+        buf.set_style(Rect::new(chip.x, row.y, chip.width, 1), chip_style);
+        buf.set_stringn(
+            chip.x,
+            row.y,
+            &chip.label,
+            usize::from(chip.width),
+            chip_style,
+        );
+        x = chip.x.saturating_add(chip.width).saturating_add(1);
+    }
+    let remaining = state.review_comments.len().saturating_sub(shown);
+    if remaining > 0 && x < row.right() {
+        buf.set_stringn(
+            x,
+            row.y,
+            format!("+{remaining} more"),
+            usize::from(row.right().saturating_sub(x)),
+            cx.theme.fg(Role::TextMuted),
+        );
+    }
 }
 
 fn render_input(state: &State, cx: &ViewCx, editor: Rect, buf: &mut Buffer) {
@@ -2737,7 +2892,7 @@ fn render_input(state: &State, cx: &ViewCx, editor: Rect, buf: &mut Buffer) {
     });
     input.set_cursor_line_style(input.style());
     input.set_selection_style(cx.theme.pair(Role::SelectionFg, Role::SelectionBg));
-    if state.attachments.is_empty() {
+    if !has_chips(state) {
         input.set_placeholder_text(placeholder(cx.model, cx.active, editor.width));
         input.set_placeholder_style(cx.theme.fg(Role::ComposerPlaceholder));
     } else {
