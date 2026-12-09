@@ -101,7 +101,9 @@ def component_summary(rows, mode, cache_state, key):
     values = [
         row[key]
         for row in rows
-        if row['mode'] == mode and row['cache_state'] == cache_state and key in row
+        if row['mode'] == mode
+        and (cache_state is None or row['cache_state'] == cache_state)
+        and key in row
     ]
     return summarize(values) if values else None
 
@@ -114,6 +116,7 @@ def main():
     parser.add_argument('--file-bytes', type=int, default=2400)
     parser.add_argument('--operations', type=int, default=5, help='direct and warm cached operations per repeat')
     parser.add_argument('--repeats', type=int, default=3, help='repeats; also the number of cold-cache samples')
+    parser.add_argument('--scenario', choices=['same-head', 'moving-head'], default='same-head')
     parser.add_argument('--json-out')
     args = parser.parse_args()
 
@@ -124,55 +127,98 @@ def main():
     processes = []
     clear_cache(root)
 
-    for repeat in range(args.repeats):
-        phases = ['direct', 'cold', 'warm'] if repeat % 2 == 0 else ['cold', 'warm', 'direct']
-        for phase in phases:
-            if phase == 'direct':
-                measured, process = measure(binary, root, 'direct', args.operations, repeat, 'uncached')
-            elif phase == 'cold':
-                clear_cache(root)
-                measured, process = measure(binary, root, 'cached', 1, repeat, 'cold')
-                if not cache_path(root).is_dir():
-                    raise RuntimeError('cached run did not create a checkout cache; fixture is unsupported')
-            else:
-                measured, process = measure(binary, root, 'cached', args.operations, repeat, 'warm')
-            rows.extend(measured)
+    if args.scenario == 'same-head':
+        for repeat in range(args.repeats):
+            phases = ['direct', 'cold', 'warm'] if repeat % 2 == 0 else ['cold', 'warm', 'direct']
+            for phase in phases:
+                if phase == 'direct':
+                    measured, process = measure(binary, root, 'direct', args.operations, repeat, 'uncached')
+                elif phase == 'cold':
+                    clear_cache(root)
+                    measured, process = measure(binary, root, 'cached', 1, repeat, 'cold')
+                    if not cache_path(root).is_dir():
+                        raise RuntimeError('cached run did not create a checkout cache; fixture is unsupported')
+                else:
+                    measured, process = measure(binary, root, 'cached', args.operations, repeat, 'warm')
+                rows.extend(measured)
+                processes.append(process)
+    else:
+        base_commit = git(root, ['rev-parse', 'HEAD']).stdout.decode().strip()
+        moving = root / 'moving-benchmark-file.txt'
+        try:
+            # Prime the cache at the starting commit, as one completed worktree creation
+            # would in normal use. Each measured cached run then starts one commit later.
+            primed, process = measure(binary, root, 'cached', 1, -1, 'prime')
+            process['primed'] = True
             processes.append(process)
+            for repeat in range(args.repeats):
+                moving.write_text(f'moving benchmark commit {repeat}\n')
+                git(root, ['add', '--', moving.name])
+                git(root, ['-c', 'user.email=bench@example.com', '-c', 'user.name=bench', 'commit', '-qm', f'moving {repeat}'])
+                phases = ['direct', 'moving'] if repeat % 2 == 0 else ['moving', 'direct']
+                for phase in phases:
+                    if phase == 'direct':
+                        measured, process = measure(binary, root, 'direct', 1, repeat, 'uncached-moving-head')
+                    else:
+                        measured, process = measure(binary, root, 'cached', 1, repeat, 'moving-head')
+                    rows.extend(measured)
+                    processes.append(process)
+        finally:
+            git(root, ['reset', '--hard', '-q', base_commit], check=False)
 
     direct = [row for row in rows if row['mode'] == 'direct']
     cold = [row for row in rows if row['cache_state'] == 'cold']
     warm = [row for row in rows if row['cache_state'] == 'warm']
+    moving_head = [row for row in rows if row['cache_state'] == 'moving-head']
     errors = [row for row in rows if 'error' in row]
     unclean = [row for row in rows if row.get('clean') is not True]
 
     def total(rowset):
-        return summarize([row['total_ms'] for row in rowset if 'total_ms' in row])
+        values = [row['total_ms'] for row in rowset if 'total_ms' in row]
+        return summarize(values) if values else None
 
     components = {}
-    for label, mode, state in [('direct', 'direct', 'uncached'), ('cached_cold', 'cached', 'cold'), ('cached_warm', 'cached', 'warm')]:
+    for label, mode, state in [
+        ('direct', 'direct', None),
+        ('cached_cold', 'cached', 'cold'),
+        ('cached_warm', 'cached', 'warm'),
+        ('cached_moving_head', 'cached', 'moving-head'),
+    ]:
         components[label] = {
             key: component_summary(rows, mode, state, key)
             for key in ['create_ms', 'status_ms', 'cleanup_ms', 'total_ms']
         }
 
+    summary = {
+        'direct_total_ms': total(direct),
+        'components': components,
+        'errors': len(errors),
+        'unclean_worktrees': len(unclean),
+    }
     direct_median = total(direct)['median']
-    cold_median = total(cold)['median']
-    warm_median = total(warm)['median']
+    if args.scenario == 'same-head':
+        cold_median = total(cold)['median']
+        warm_median = total(warm)['median']
+        summary.update({
+            'cached_cold_total_ms': total(cold),
+            'cached_warm_total_ms': total(warm),
+            'cold_total_speedup': direct_median / cold_median,
+            'warm_total_speedup': direct_median / warm_median,
+        })
+        accounting = 'each cold sample starts after deleting the private cache; warm samples explicitly reuse it; total_ms includes creation, first git status, and cleanup'
+    else:
+        moving_median = total(moving_head)['median']
+        summary.update({
+            'cached_moving_head_total_ms': total(moving_head),
+            'moving_head_total_speedup': direct_median / moving_median,
+        })
+        accounting = 'the cache is primed at the prior commit, then each measured cached operation happens after one new commit; direct and cached operations at the same HEAD include creation, first git status, and cleanup'
     result = {
-        'fixture': {'repo': str(root), 'files': args.files, 'file_bytes': args.file_bytes},
+        'fixture': {'repo': str(root), 'files': args.files, 'file_bytes': args.file_bytes, 'scenario': args.scenario},
         'binary': str(binary),
         'rows': rows,
         'processes': processes,
-        'summary': {
-            'direct_total_ms': total(direct),
-            'cached_cold_total_ms': total(cold),
-            'cached_warm_total_ms': total(warm),
-            'components': components,
-            'cold_total_speedup': direct_median / cold_median,
-            'warm_total_speedup': direct_median / warm_median,
-            'errors': len(errors),
-            'unclean_worktrees': len(unclean),
-        },
+        'summary': summary,
         'machine': {
             'platform': platform.platform(),
             'python': platform.python_version(),
@@ -180,7 +226,7 @@ def main():
             'loadavg_end': list(os.getloadavg()) if hasattr(os, 'getloadavg') else None,
         },
         'rss_scope': 'max_tree_rss_bytes is the largest resident-set value reported by /usr/bin/time for each benchmark process tree; it is dominated by git child processes and is not isolated Hyperlattice memory',
-        'cache_accounting': 'each cold sample starts after deleting the private cache; warm samples explicitly reuse it; total_ms includes creation, first git status, and cleanup',
+        'cache_accounting': accounting,
     }
     text = json.dumps(result, indent=2)
     if args.json_out:
