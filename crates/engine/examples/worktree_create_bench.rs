@@ -26,10 +26,11 @@ fn clean(target: &Path) -> bool {
 
 fn main() {
     let mut args = std::env::args().skip(1);
-    let root = PathBuf::from(
+    let root = std::path::absolute(PathBuf::from(
         args.next()
             .expect("usage: worktree_create_bench ROOT COUNT direct|cached"),
-    );
+    ))
+    .expect("could not resolve the repository path");
     let count: usize = args.next().expect("count").parse().unwrap();
     let cached = match args.next().as_deref() {
         Some("direct") => false,

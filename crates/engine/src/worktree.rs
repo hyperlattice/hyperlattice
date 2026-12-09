@@ -13,7 +13,8 @@ pub fn create(root: &Path, branch: &str, target: &Path) -> Result<(), String> {
     let target = if target.is_absolute() {
         target
     } else {
-        resolved = root.join(target);
+        resolved = std::path::absolute(root.join(target))
+            .map_err(|error| format!("could not resolve the worktree target: {error}"))?;
         &resolved
     };
     #[cfg(target_os = "macos")]
@@ -228,8 +229,10 @@ fn uses_filter(root: &Path, index: &Path) -> Option<bool> {
     let fields: Vec<_> = output.split(|byte| *byte == 0).collect();
     Some(
         fields
-            .chunks_exact(3)
-            .any(|field| field.get(1) == Some(&b"filter".as_slice())),
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .any(|field| field[1] == b"filter"),
     )
 }
 
