@@ -84,6 +84,10 @@ pub enum Action {
         decision: PlanDecision,
     },
     InsertComposerText(String),
+    JumpToTranscriptItem {
+        session: SessionId,
+        item_index: usize,
+    },
     ShellCompleted {
         session: SessionId,
         command: String,
@@ -1104,6 +1108,34 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
         }
         Action::InsertComposerText(text) => {
             vec![Action::Composer(composer::Msg::InsertText(text))]
+        }
+        Action::JumpToTranscriptItem {
+            session,
+            item_index,
+        } => {
+            let valid = state
+                .model
+                .transcripts
+                .get(&session)
+                .and_then(|transcript| transcript.items.get(item_index))
+                .is_some_and(|item| {
+                    matches!(
+                        item,
+                        transcript::Item::Assistant(_) | transcript::Item::PlanProposal(_)
+                    )
+                });
+            if valid {
+                vec![
+                    Action::SelectSession(session),
+                    Action::Focus(Focus::Transcript),
+                    Action::Transcript(transcript::Msg::JumpToItem(item_index)),
+                ]
+            } else {
+                vec![notice(
+                    NoticeLevel::Info,
+                    "That quote citation no longer exists in its transcript.",
+                )]
+            }
         }
         Action::ShellCompleted {
             session,
@@ -4043,6 +4075,59 @@ fn on_picked(state: &mut AppState, purpose: Purpose, value: String) -> Vec<Actio
             Action::Effect(Effect::CopyText(value)),
             notice(NoticeLevel::Success, "Copied to clipboard."),
         ],
+        Purpose::QuoteSelect { candidates } => {
+            let Some(citation) = value
+                .parse::<usize>()
+                .ok()
+                .and_then(|index| candidates.get(index).cloned())
+            else {
+                return Vec::new();
+            };
+            vec![Action::OpenPicker(picker::Spec {
+                title: "Quote note (optional, Enter to attach)".into(),
+                kind: picker::Kind::Input {
+                    initial: String::new(),
+                },
+                purpose: Purpose::QuoteComment(citation),
+            })]
+        }
+        Purpose::QuoteComment(mut citation) => {
+            let trimmed = value.trim();
+            citation.comment = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+            vec![
+                Action::Composer(composer::Msg::AttachCitation(citation)),
+                Action::Focus(Focus::Composer),
+                notice(NoticeLevel::Success, "Attached quote citation."),
+            ]
+        }
+        Purpose::JumpCitation => {
+            let Some(citation) = value
+                .parse::<usize>()
+                .ok()
+                .and_then(|index| composer::citations(&state.composer).get(index))
+            else {
+                return Vec::new();
+            };
+            vec![Action::JumpToTranscriptItem {
+                session: citation.session,
+                item_index: citation.item_index(),
+            }]
+        }
+        Purpose::RemoveCitation => {
+            if value == "all" {
+                return vec![
+                    Action::Composer(composer::Msg::ClearCitations),
+                    notice(NoticeLevel::Info, "Cleared quote citations."),
+                ];
+            }
+            let Some(index) = value.parse::<usize>().ok() else {
+                return Vec::new();
+            };
+            vec![
+                Action::Composer(composer::Msg::RemoveCitation(index)),
+                notice(NoticeLevel::Info, "Removed quote citation."),
+            ]
+        }
         Purpose::ClipboardHistory => on_paste(state, value),
         Purpose::RebindKey { command, arg, when } if !value.is_empty() => {
             let combo = match KeyCombo::parse(&value) {

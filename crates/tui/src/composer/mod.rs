@@ -8,6 +8,7 @@ use crate::prefs::{Prefs, Preset, Template};
 use crate::prompt_history;
 use crate::review::{ReviewComment, format_review_comments};
 use crate::theme::Role;
+use crate::transcript::{QuoteCitation, format_prompt_with_citations};
 use crate::{paths, ui};
 use chrono::{DateTime, Duration, Utc};
 use hl_core::{
@@ -45,6 +46,7 @@ pub struct State {
     input: TextArea<'static>,
     attachments: Vec<Attachment>,
     review_comments: Vec<ReviewComment>,
+    citations: Vec<QuoteCitation>,
     queues: HashMap<SessionId, VecDeque<Prompt>>,
     drafts: HashMap<SessionId, Draft>,
     session: Option<SessionId>,
@@ -100,6 +102,7 @@ struct Draft {
     input: TextArea<'static>,
     attachments: Vec<Attachment>,
     review_comments: Vec<ReviewComment>,
+    citations: Vec<QuoteCitation>,
     history: Option<(usize, TextArea<'static>)>,
     suppress_input_shortcuts: bool,
 }
@@ -108,6 +111,8 @@ struct Draft {
 struct Prompt {
     text: String,
     attachments: Vec<Attachment>,
+    review_comments: Vec<ReviewComment>,
+    citations: Vec<QuoteCitation>,
     expand_shortcuts: bool,
 }
 
@@ -132,6 +137,9 @@ pub enum Msg {
     Attach(Attachment),
     AddReviewComment(ReviewComment),
     RemoveReviewComment(usize),
+    AttachCitation(QuoteCitation),
+    RemoveCitation(usize),
+    ClearCitations,
     Picked {
         tag: String,
         value: String,
@@ -141,6 +149,18 @@ pub enum Msg {
 pub fn commands() -> Vec<CommandSpec> {
     [
         ("composer.clear", "Composer: clear the input"),
+        (
+            "composer.citations",
+            "Composer: jump to an attached quote citation",
+        ),
+        (
+            "composer.removeCitation",
+            "Composer: remove an attached quote citation",
+        ),
+        (
+            "composer.clearCitations",
+            "Composer: remove all attached quote citations",
+        ),
         ("composer.paste", "Composer: paste from the clipboard"),
         ("composer.account", "Composer: switch active account"),
         ("composer.model", "Composer: choose a model"),
@@ -255,11 +275,17 @@ pub fn captures_input(state: &State) -> bool {
 }
 
 fn has_chips(state: &State) -> bool {
-    !state.attachments.is_empty() || !state.review_comments.is_empty()
+    !state.attachments.is_empty()
+        || !state.review_comments.is_empty()
+        || !state.citations.is_empty()
 }
 
 pub fn is_empty(state: &State) -> bool {
     state.input.is_empty() && !has_chips(state)
+}
+
+pub fn citations(state: &State) -> &[QuoteCitation] {
+    &state.citations
 }
 
 pub(crate) fn draft_text(state: &State) -> Option<String> {
@@ -287,15 +313,45 @@ pub fn queued(state: &State, session: SessionId) -> usize {
     state.queues.get(&session).map_or(0, VecDeque::len)
 }
 
+fn take_citations_for_session(state: &mut State, session: SessionId) -> Vec<QuoteCitation> {
+    std::mem::take(&mut state.citations)
+        .into_iter()
+        .filter(|citation| citation.session == session)
+        .collect()
+}
+
+fn format_outgoing_prompt(
+    citations: &[QuoteCitation],
+    review_comments: &[ReviewComment],
+    text: &str,
+) -> String {
+    let with_comments = if review_comments.is_empty() {
+        text.to_owned()
+    } else {
+        let formatted = format_review_comments(review_comments);
+        if text.trim().is_empty() {
+            formatted
+        } else {
+            format!("{text}\n\n{formatted}")
+        }
+    };
+    format_prompt_with_citations(citations, &with_comments)
+}
+
 fn submit(session: SessionId, prompt: Prompt) -> Action {
+    let text = format_outgoing_prompt(&prompt.citations, &prompt.review_comments, &prompt.text);
     Action::SubmitPrompt {
         session,
-        text: prompt.text,
+        text,
         attachments: prompt.attachments,
     }
 }
 
 fn start_chat(state: &mut State, text: String) -> Vec<Action> {
+    state.citations.clear();
+    let citations: Vec<QuoteCitation> = Vec::new();
+    let review_comments = std::mem::take(&mut state.review_comments);
+    let text = format_outgoing_prompt(&citations, &review_comments, &text);
     if text.trim().is_empty() {
         return Vec::new();
     }
@@ -307,19 +363,6 @@ fn enqueue(state: &mut State, cx: &UpdateCx, text: String) -> Vec<Action> {
     enqueue_with_shortcuts(state, cx, text, true)
 }
 
-fn take_prompt_text_with_comments(state: &mut State, text: String) -> String {
-    let comments = std::mem::take(&mut state.review_comments);
-    if comments.is_empty() {
-        return text;
-    }
-    let formatted = format_review_comments(&comments);
-    if text.trim().is_empty() {
-        formatted
-    } else {
-        format!("{text}\n\n{formatted}")
-    }
-}
-
 fn enqueue_with_shortcuts(
     state: &mut State,
     cx: &UpdateCx,
@@ -327,16 +370,16 @@ fn enqueue_with_shortcuts(
     expand_shortcuts: bool,
 ) -> Vec<Action> {
     let Some(session) = cx.active else {
-        let text = take_prompt_text_with_comments(state, text);
         return start_chat(state, text);
     };
     if text.is_empty() && !has_chips(state) {
         return Vec::new();
     }
-    let text = take_prompt_text_with_comments(state, text);
     let prompt = Prompt {
         text,
         attachments: std::mem::take(&mut state.attachments),
+        review_comments: std::mem::take(&mut state.review_comments),
+        citations: take_citations_for_session(state, session),
         expand_shortcuts,
     };
     reset_input(state);
@@ -359,7 +402,6 @@ fn send_with_shortcuts(
     expand_shortcuts: bool,
 ) -> Vec<Action> {
     let Some(session) = cx.active else {
-        let text = take_prompt_text_with_comments(state, text);
         return start_chat(state, text);
     };
     if text.is_empty() && !has_chips(state) {
@@ -376,10 +418,11 @@ fn send_with_shortcuts(
         }
         return enqueue_with_shortcuts(state, cx, text, expand_shortcuts);
     }
-    let text = take_prompt_text_with_comments(state, text);
     let prompt = Prompt {
         text,
         attachments: std::mem::take(&mut state.attachments),
+        review_comments: std::mem::take(&mut state.review_comments),
+        citations: take_citations_for_session(state, session),
         expand_shortcuts,
     };
     reset_input(state);
@@ -450,8 +493,10 @@ fn steer(state: &mut State, cx: &UpdateCx, text: String) -> Vec<Action> {
     if text.is_empty() && !has_chips(state) {
         return Vec::new();
     }
-    let text = take_prompt_text_with_comments(state, text);
     let attachments = std::mem::take(&mut state.attachments);
+    let review_comments = std::mem::take(&mut state.review_comments);
+    let citations = take_citations_for_session(state, session);
+    let text = format_outgoing_prompt(&citations, &review_comments, &text);
     reset_input(state);
     if cx.model.turn_running(session) {
         vec![Action::SteerTurn {
@@ -596,6 +641,7 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     reset_input(state);
                     state.attachments.clear();
                     state.review_comments.clear();
+                    state.citations.clear();
                     state.last_ctrl_c = None;
                 } else {
                     let now = cx.model.now;
@@ -609,6 +655,65 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     return vec![Action::Notify(Notice {
                         level: NoticeLevel::Info,
                         text: "Press Ctrl+C again to exit (or Ctrl+D).".into(),
+                    })];
+                }
+            }
+            "composer.citations" => {
+                if state.citations.is_empty() {
+                    return vec![Action::Notify(Notice {
+                        level: NoticeLevel::Info,
+                        text: "No quote citations attached.".into(),
+                    })];
+                }
+                let items: Vec<Item> = state
+                    .citations
+                    .iter()
+                    .enumerate()
+                    .map(|(index, citation)| {
+                        Item::new(index.to_string(), citation.picker_label())
+                            .detail(citation.picker_detail())
+                    })
+                    .collect();
+                return vec![Action::OpenPicker(Spec {
+                    title: "Jump to quote citation".into(),
+                    kind: Kind::List(items),
+                    purpose: Purpose::JumpCitation,
+                })];
+            }
+            "composer.removeCitation" => {
+                if state.citations.is_empty() {
+                    return vec![Action::Notify(Notice {
+                        level: NoticeLevel::Info,
+                        text: "No quote citations attached.".into(),
+                    })];
+                }
+                let mut items: Vec<Item> = state
+                    .citations
+                    .iter()
+                    .enumerate()
+                    .map(|(index, citation)| {
+                        Item::new(index.to_string(), citation.picker_label())
+                            .detail(citation.picker_detail())
+                    })
+                    .collect();
+                if state.citations.len() > 1 {
+                    items.push(
+                        Item::new("all", "Remove all quote citations")
+                            .detail(format!("{} attached", state.citations.len())),
+                    );
+                }
+                return vec![Action::OpenPicker(Spec {
+                    title: "Remove quote citation".into(),
+                    kind: Kind::List(items),
+                    purpose: Purpose::RemoveCitation,
+                })];
+            }
+            "composer.clearCitations" => {
+                if !state.citations.is_empty() {
+                    state.citations.clear();
+                    return vec![Action::Notify(Notice {
+                        level: NoticeLevel::Info,
+                        text: "Cleared quote citations.".into(),
                     })];
                 }
             }
@@ -1089,6 +1194,8 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     let prompt = Prompt {
                         text,
                         attachments: Vec::new(),
+                        review_comments: Vec::new(),
+                        citations: Vec::new(),
                         expand_shortcuts: true,
                     };
                     if cx.model.turn_running(session) {
@@ -1135,6 +1242,8 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                         Prompt {
                             text,
                             attachments: Vec::new(),
+                            review_comments: Vec::new(),
+                            citations: Vec::new(),
                             expand_shortcuts: true,
                         },
                     )];
@@ -1152,6 +1261,8 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     state.input = TextArea::default();
                     state.input.insert_str(&prompt.text);
                     state.attachments = prompt.attachments;
+                    state.review_comments = prompt.review_comments;
+                    state.citations = prompt.citations;
                     state.suppress_input_shortcuts = !prompt.expand_shortcuts;
                     return vec![Action::Focus(Focus::Composer)];
                 }
@@ -1222,6 +1333,8 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                             Prompt {
                                 text,
                                 attachments: Vec::new(),
+                                review_comments: Vec::new(),
+                                citations: Vec::new(),
                                 expand_shortcuts: project.is_none(),
                             },
                         )];
@@ -1245,6 +1358,7 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     input: std::mem::take(&mut state.input),
                     attachments: std::mem::take(&mut state.attachments),
                     review_comments: std::mem::take(&mut state.review_comments),
+                    citations: std::mem::take(&mut state.citations),
                     history: state.history.take(),
                     suppress_input_shortcuts: state.suppress_input_shortcuts,
                 };
@@ -1253,6 +1367,7 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     && (!draft.input.is_empty()
                         || !draft.attachments.is_empty()
                         || !draft.review_comments.is_empty()
+                        || !draft.citations.is_empty()
                         || draft.history.is_some())
                 {
                     state.drafts.insert(session, draft);
@@ -1264,6 +1379,7 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     state.input = draft.input;
                     state.attachments = draft.attachments;
                     state.review_comments = draft.review_comments;
+                    state.citations = draft.citations;
                     state.history = draft.history;
                     state.suppress_input_shortcuts = draft.suppress_input_shortcuts;
                 }
@@ -1279,6 +1395,7 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 reset_input(state);
                 state.attachments.clear();
                 state.review_comments.clear();
+                state.citations.clear();
                 state.session = None;
             }
         }
@@ -1328,14 +1445,7 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             if let Some(row) = chip_row_rect(state, *cx.layout)
                 && ui::contains(row, mouse.column, mouse.row)
             {
-                if let Some(index) = review_chip_layout(state, row)
-                    .into_iter()
-                    .find(|chip| (chip.x..chip.x + chip.width).contains(&mouse.column))
-                    .map(|chip| chip.index)
-                {
-                    state.review_comments.remove(index);
-                }
-                return Vec::new();
+                return click_chip(state, row, mouse.column).into_iter().collect();
             }
             let Some(area) = [cx.layout.controls, cx.layout.footer]
                 .into_iter()
@@ -1461,6 +1571,17 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 state.review_comments.remove(index);
             }
         }
+        Msg::AttachCitation(citation) => {
+            state.citations.push(citation);
+        }
+        Msg::RemoveCitation(index) => {
+            if index < state.citations.len() {
+                state.citations.remove(index);
+            }
+        }
+        Msg::ClearCitations => {
+            state.citations.clear();
+        }
         Msg::Paste(text) => {
             state
                 .input
@@ -1492,11 +1613,15 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 let suppress_shortcuts = queue.iter().any(|prompt| !prompt.expand_shortcuts);
                 let mut texts = Vec::new();
                 let mut attachments = Vec::new();
+                let mut review_comments = Vec::new();
+                let mut citations = Vec::new();
                 while let Some(prompt) = queue.pop_front() {
                     if !prompt.text.is_empty() {
                         texts.push(prompt.text);
                     }
                     attachments.extend(prompt.attachments);
+                    review_comments.extend(prompt.review_comments);
+                    citations.extend(prompt.citations);
                 }
                 if cx.active == Some(session) {
                     let existing = state.input.lines().join("\n");
@@ -1506,6 +1631,8 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     state.input = TextArea::default();
                     state.input.insert_str(texts.join("\n\n"));
                     state.attachments.extend(attachments);
+                    state.review_comments.extend(review_comments);
+                    state.citations.extend(citations);
                     state.suppress_input_shortcuts = suppress_shortcuts;
                     return vec![
                         Action::Focus(Focus::Composer),
@@ -1519,6 +1646,7 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     input: TextArea::default(),
                     attachments: Vec::new(),
                     review_comments: Vec::new(),
+                    citations: Vec::new(),
                     history: None,
                     suppress_input_shortcuts: false,
                 });
@@ -1547,6 +1675,14 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 draft.attachments = attachments
                     .into_iter()
                     .chain(std::mem::take(&mut draft.attachments))
+                    .collect();
+                draft.review_comments = review_comments
+                    .into_iter()
+                    .chain(std::mem::take(&mut draft.review_comments))
+                    .collect();
+                draft.citations = citations
+                    .into_iter()
+                    .chain(std::mem::take(&mut draft.citations))
                     .collect();
                 draft.suppress_input_shortcuts |= suppress_shortcuts;
                 return vec![Action::Notify(Notice {
@@ -1764,7 +1900,7 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     state.input.undo();
                 }
                 KeyCode::Backspace if state.input.is_empty() => {
-                    if state.review_comments.pop().is_none() {
+                    if state.citations.pop().is_none() && state.review_comments.pop().is_none() {
                         state.attachments.pop();
                     }
                 }
@@ -1955,6 +2091,7 @@ fn insert_template(state: &mut State, index: usize, background: Option<SessionId
             input: TextArea::default(),
             attachments: Vec::new(),
             review_comments: Vec::new(),
+            citations: Vec::new(),
             history: None,
             suppress_input_shortcuts: false,
         });
@@ -2089,6 +2226,8 @@ fn dispatch_prompt(
     }
     if prompt.expand_shortcuts
         && prompt.attachments.is_empty()
+        && prompt.review_comments.is_empty()
+        && prompt.citations.is_empty()
         && let Some(rest) = text.strip_prefix('!')
     {
         let (local_only, command) = match rest.strip_prefix('!') {
@@ -2108,6 +2247,8 @@ fn dispatch_prompt(
     }
     if prompt.expand_shortcuts
         && prompt.attachments.is_empty()
+        && prompt.review_comments.is_empty()
+        && prompt.citations.is_empty()
         && let Some(command) = resolve_slash_command(text, cx, Some(session), Some(session))
     {
         let _ = state;
@@ -2285,6 +2426,8 @@ fn apply_preset(
         let prompt = Prompt {
             text: prompt,
             attachments: Vec::new(),
+            review_comments: Vec::new(),
+            citations: Vec::new(),
             expand_shortcuts: true,
         };
         let text = prompt.text.trim();
@@ -2789,8 +2932,13 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
     render_input(state, cx, editor, buf);
 }
 
-struct ReviewChip {
-    index: usize,
+enum ComposerChipKind {
+    ReviewComment(usize),
+    Citation(usize),
+}
+
+struct ComposerChip {
+    kind: ComposerChipKind,
     x: u16,
     width: u16,
     label: String,
@@ -2800,7 +2948,13 @@ fn chip_row_rect(state: &State, layout: Layout) -> Option<Rect> {
     if !has_chips(state) {
         return None;
     }
-    let inner = layout.composer.inner(Margin::new(1, 1));
+    let inner = Block::default()
+        .borders(if layout.composer_framed {
+            Borders::ALL
+        } else {
+            Borders::TOP
+        })
+        .inner(layout.composer);
     if inner.is_empty() {
         return None;
     }
@@ -2815,7 +2969,7 @@ fn chip_row_rect(state: &State, layout: Layout) -> Option<Rect> {
     } else if inner.width > 2 && inner.height > 1 {
         Some(Rect::new(
             inner.x + 2,
-            inner.bottom() - 1,
+            inner.bottom().saturating_sub(1),
             inner.width - 2,
             1,
         ))
@@ -2824,7 +2978,7 @@ fn chip_row_rect(state: &State, layout: Layout) -> Option<Rect> {
     }
 }
 
-fn review_chip_layout(state: &State, row: Rect) -> Vec<ReviewChip> {
+fn composer_chip_layout(state: &State, row: Rect) -> (Vec<ComposerChip>, usize) {
     let mut chips = Vec::new();
     let mut x = row.x;
     if !state.attachments.is_empty() {
@@ -2838,15 +2992,31 @@ fn review_chip_layout(state: &State, row: Rect) -> Vec<ReviewChip> {
         if x.saturating_add(width) > row.right() {
             break;
         }
-        chips.push(ReviewChip {
-            index,
+        chips.push(ComposerChip {
+            kind: ComposerChipKind::ReviewComment(index),
             x,
             width,
             label,
         });
         x = x.saturating_add(width).saturating_add(1);
     }
-    chips
+    for (index, citation) in state.citations.iter().enumerate() {
+        let label = citation.chip_label();
+        let width = u16::try_from(label.width()).unwrap_or(u16::MAX);
+        if x.saturating_add(width) > row.right() {
+            break;
+        }
+        chips.push(ComposerChip {
+            kind: ComposerChipKind::Citation(index),
+            x,
+            width,
+            label,
+        });
+        x = x.saturating_add(width).saturating_add(1);
+    }
+    let total = state.review_comments.len() + state.citations.len();
+    let remaining = total.saturating_sub(chips.len());
+    (chips, remaining)
 }
 
 fn render_chips(state: &State, cx: &ViewCx, row: Rect, buf: &mut Buffer) {
@@ -2866,21 +3036,20 @@ fn render_chips(state: &State, cx: &ViewCx, row: Rect, buf: &mut Buffer) {
         );
         x = x.saturating_add(width).saturating_add(1);
     }
-    let chips = review_chip_layout(state, row);
-    let shown = chips.len();
-    let chip_style = cx.theme.pair(Role::Accent, Role::SelectionBg);
+    let (chips, remaining) = composer_chip_layout(state, row);
+    let review_style = cx.theme.pair(Role::Accent, Role::SelectionBg);
+    let citation_style = cx.theme.fg(Role::Accent);
     for chip in chips {
-        buf.set_style(Rect::new(chip.x, row.y, chip.width, 1), chip_style);
-        buf.set_stringn(
-            chip.x,
-            row.y,
-            &chip.label,
-            usize::from(chip.width),
-            chip_style,
-        );
+        let style = match chip.kind {
+            ComposerChipKind::ReviewComment(_) => {
+                buf.set_style(Rect::new(chip.x, row.y, chip.width, 1), review_style);
+                review_style
+            }
+            ComposerChipKind::Citation(_) => citation_style,
+        };
+        buf.set_stringn(chip.x, row.y, &chip.label, usize::from(chip.width), style);
         x = chip.x.saturating_add(chip.width).saturating_add(1);
     }
-    let remaining = state.review_comments.len().saturating_sub(shown);
     if remaining > 0 && x < row.right() {
         buf.set_stringn(
             x,
@@ -2892,6 +3061,34 @@ fn render_chips(state: &State, cx: &ViewCx, row: Rect, buf: &mut Buffer) {
     }
 }
 
+fn click_chip(state: &mut State, row: Rect, col: u16) -> Option<Action> {
+    let (chips, _) = composer_chip_layout(state, row);
+    let chip = chips
+        .into_iter()
+        .find(|chip| (chip.x..chip.x.saturating_add(chip.width)).contains(&col))?;
+    match chip.kind {
+        ComposerChipKind::ReviewComment(index) => {
+            state.review_comments.remove(index);
+            None
+        }
+        ComposerChipKind::Citation(index) => {
+            if col >= chip.x.saturating_add(chip.width.saturating_sub(2)) {
+                state.citations.remove(index);
+                return Some(Action::Notify(Notice {
+                    level: NoticeLevel::Info,
+                    text: "Removed quote citation.".into(),
+                }));
+            }
+            state
+                .citations
+                .get(index)
+                .map(|citation| Action::JumpToTranscriptItem {
+                    session: citation.session,
+                    item_index: citation.item_index(),
+                })
+        }
+    }
+}
 fn render_input(state: &State, cx: &ViewCx, editor: Rect, buf: &mut Buffer) {
     if editor.is_empty() {
         return;
@@ -6017,5 +6214,342 @@ mod tests {
         assert_eq!(send(&mut state), "Foreground draft");
         update(&mut state, Action::SelectSession(other));
         assert!(render(&state).contains("│ Plan before coding"));
+    }
+
+    #[test]
+    fn quote_citations_attach_jump_remove_and_round_trip_assistant_and_plan() {
+        let mut state = booted(100, 30);
+        let session = state.model.active.unwrap();
+        let plan_id = hl_core::RequestId::new("plan-retry");
+        {
+            let transcript = state.model.transcripts.entry(session).or_default();
+            transcript.apply(&hl_core::AgentEvent::TextDelta(
+                "Keep the retry budget bounded.\nLog every fallback.".into(),
+            ));
+            transcript.apply(&hl_core::AgentEvent::PlanProposal(hl_core::PlanProposal {
+                id: plan_id.clone(),
+                title: "Retry hardening".into(),
+                summary: "Bound retries and emit telemetry.".into(),
+                steps: vec![hl_core::PlanItem {
+                    content: "Cap exponential backoff at 30s".into(),
+                    status: hl_core::PlanStatus::Pending,
+                }],
+            }));
+        }
+
+        // 1. Quote an assistant line with an optional comment via alt+q.
+        press(&mut state, "alt+q");
+        assert!(render(&state).contains("Quote from transcript or plan"));
+        type_text(&mut state, "retry budget");
+        press(&mut state, "enter");
+        assert!(render(&state).contains("Quote note (optional"));
+        type_text(&mut state, "Make this configurable");
+        press(&mut state, "enter");
+
+        assert_eq!(super::citations(&state.composer).len(), 1);
+        assert_eq!(
+            super::citations(&state.composer)[0].quote,
+            "Keep the retry budget bounded."
+        );
+        assert_eq!(
+            super::citations(&state.composer)[0].comment.as_deref(),
+            Some("Make this configurable")
+        );
+        assert!(render(&state).contains("Keep the retry budget"));
+
+        // 2. Quote a proposed plan step with no comment.
+        press(&mut state, "alt+q");
+        type_text(&mut state, "exponential backoff");
+        press(&mut state, "enter");
+        press(&mut state, "enter");
+
+        assert_eq!(super::citations(&state.composer).len(), 2);
+        assert!(matches!(
+            &super::citations(&state.composer)[1].source,
+            crate::transcript::QuoteSource::Plan { request_id, title, .. }
+                if *request_id == plan_id.to_string() && title == "Retry hardening"
+        ));
+
+        // 3. Jump to a citation chip via composer.citations picker.
+        update(
+            &mut state,
+            Action::Command(Command::new("composer.citations")),
+        );
+        assert!(render(&state).contains("Jump to quote citation"));
+        press(&mut state, "enter");
+        assert_eq!(state.focus, Focus::Transcript);
+
+        // 4. Add a third quote, then remove it via Backspace on empty composer.
+        press(&mut state, "alt+q");
+        type_text(&mut state, "Log every fallback");
+        press(&mut state, "enter");
+        press(&mut state, "enter");
+        assert_eq!(super::citations(&state.composer).len(), 3);
+        assert_eq!(state.focus, Focus::Composer);
+        press(&mut state, "backspace");
+        assert_eq!(super::citations(&state.composer).len(), 2);
+
+        // 5. Send prompt and verify structured quote context round-trips for both assistant & plan.
+        type_text(&mut state, "Apply both changes.");
+        let outgoing = send(&mut state);
+        assert!(outgoing.contains("[Quoted context]"));
+        assert!(outgoing.contains("- source: assistant_message (item #"));
+        assert!(outgoing.contains("Keep the retry budget bounded."));
+        assert!(outgoing.contains("comment: \"Make this configurable\""));
+        assert!(outgoing.contains(&format!("- source: plan (id: {plan_id}, item #")));
+        assert!(outgoing.contains("title: \"Retry hardening\""));
+        assert!(outgoing.contains("Cap exponential backoff at 30s"));
+        assert!(outgoing.ends_with("[/Quoted context]\n\nApply both changes."));
+        assert!(super::citations(&state.composer).is_empty());
+    }
+
+    #[test]
+    fn quote_citations_persist_in_session_drafts_and_support_picker_removal() {
+        let mut state = booted(100, 30);
+        let first = state.model.active.unwrap();
+        let other = state
+            .model
+            .sessions
+            .iter()
+            .find(|meta| meta.id != first)
+            .unwrap()
+            .id;
+        state
+            .model
+            .transcripts
+            .entry(first)
+            .or_default()
+            .apply(&hl_core::AgentEvent::TextDelta(
+                "Cache invalidation uses versioned keys.".into(),
+            ));
+
+        press(&mut state, "alt+q");
+        type_text(&mut state, "versioned keys");
+        press(&mut state, "enter");
+        press(&mut state, "enter");
+        assert_eq!(super::citations(&state.composer).len(), 1);
+
+        // Switch away and back; citation chip persists in session draft.
+        update(&mut state, Action::SelectSession(other));
+        assert!(super::citations(&state.composer).is_empty());
+        update(&mut state, Action::SelectSession(first));
+        assert_eq!(super::citations(&state.composer).len(), 1);
+
+        // Remove via composer.removeCitation picker.
+        update(
+            &mut state,
+            Action::Command(Command::new("composer.removeCitation")),
+        );
+        assert!(render(&state).contains("Remove quote citation"));
+        press(&mut state, "enter");
+        assert!(super::citations(&state.composer).is_empty());
+        assert!(super::is_empty(&state.composer));
+    }
+
+    #[test]
+    fn review_comments_and_quote_citations_coexist_render_hit_test_and_format_deterministically() {
+        let mut state = booted(120, 30);
+        let first = state.model.active.unwrap();
+        let other = state
+            .model
+            .sessions
+            .iter()
+            .find(|meta| meta.id != first)
+            .unwrap()
+            .id;
+        state
+            .model
+            .transcripts
+            .entry(first)
+            .or_default()
+            .apply(&hl_core::AgentEvent::TextDelta(
+                "Avoid allocating in the hot loop.".into(),
+            ));
+
+        let comment = crate::review::ReviewComment {
+            path: std::path::PathBuf::from("src/parser.rs"),
+            start_line: 12,
+            end_line: 15,
+            snippet: "let buf = Vec::new();".into(),
+            comment: "Reuse a scratch buffer here.".into(),
+        };
+        let citation = crate::transcript::QuoteCitation {
+            session: first,
+            source: crate::transcript::QuoteSource::Assistant { item_index: 0 },
+            quote: "Avoid allocating in the hot loop.".into(),
+            comment: Some("Apply this to parser too".into()),
+        };
+
+        state
+            .composer
+            .attachments
+            .push(Attachment::File(std::path::PathBuf::from("notes.txt")));
+        update(
+            &mut state,
+            Action::Composer(Msg::AddReviewComment(comment.clone())),
+        );
+        update(
+            &mut state,
+            Action::Composer(Msg::AttachCitation(citation.clone())),
+        );
+
+        let screen = render(&state);
+        assert!(screen.contains("[1 attached]"));
+        assert!(screen.contains("[parser.rs:12-15 ×]"));
+        assert!(screen.contains("Avoid allocating in the"));
+
+        // Draft persistence across session switches preserves all three chip kinds.
+        update(&mut state, Action::SelectSession(other));
+        assert!(super::is_empty(&state.composer));
+        update(&mut state, Action::SelectSession(first));
+        assert_eq!(state.composer.attachments.len(), 1);
+        assert_eq!(state.composer.review_comments.len(), 1);
+        assert_eq!(state.composer.citations.len(), 1);
+
+        // Mouse hit-testing on unified chip row: click citation body -> jump to transcript.
+        let row = super::chip_row_rect(&state.composer, state.layout).expect("chip row present");
+        let (chips, _) = super::composer_chip_layout(&state.composer, row);
+        assert_eq!(chips.len(), 2);
+        let review_chip_x = chips[0].x;
+        let citation_chip_x = chips[1].x;
+        let citation_remove_x = chips[1].x + chips[1].width - 2;
+
+        let click = |col: u16, row_y: u16| {
+            Action::Mouse(ratatui::crossterm::event::MouseEvent {
+                kind: ratatui::crossterm::event::MouseEventKind::Down(
+                    ratatui::crossterm::event::MouseButton::Left,
+                ),
+                column: col,
+                row: row_y,
+                modifiers: ratatui::crossterm::event::KeyModifiers::NONE,
+            })
+        };
+
+        update(&mut state, click(citation_chip_x, row.y));
+        assert_eq!(state.focus, Focus::Transcript);
+        assert_eq!(state.composer.citations.len(), 1);
+
+        // Click citation × removes only the citation, keeping the review comment and attachment.
+        update(&mut state, click(citation_remove_x, row.y));
+        assert!(state.composer.citations.is_empty());
+        assert_eq!(state.composer.review_comments.len(), 1);
+        assert_eq!(state.composer.attachments.len(), 1);
+
+        // Click review comment chip removes only the review comment, keeping the attachment.
+        update(&mut state, click(review_chip_x, row.y));
+        assert!(state.composer.review_comments.is_empty());
+        assert_eq!(state.composer.attachments.len(), 1);
+
+        // Re-add both, submit with user prompt, verify deterministic non-duplicated ordering.
+        update(&mut state, Action::Composer(Msg::AddReviewComment(comment)));
+        update(&mut state, Action::Composer(Msg::AttachCitation(citation)));
+        update(&mut state, Action::Focus(Focus::Composer));
+        type_text(&mut state, "Please update both.");
+        let outgoing = send(&mut state);
+
+        let quote_pos = outgoing.find("[Quoted context]").expect("quote block");
+        let quote_end = outgoing.find("[/Quoted context]").expect("quote end");
+        let prompt_pos = outgoing.find("Please update both.").expect("user prompt");
+        let review_pos = outgoing
+            .find("Reuse a scratch buffer here.")
+            .expect("review comment");
+        assert!(quote_pos < quote_end);
+        assert!(quote_end < prompt_pos);
+        assert!(prompt_pos < review_pos);
+        assert_eq!(outgoing.matches("[Quoted context]").count(), 1);
+        assert_eq!(outgoing.matches("Reuse a scratch buffer here.").count(), 1);
+        assert!(super::is_empty(&state.composer));
+    }
+
+    #[test]
+    fn clipped_citation_chips_are_not_clickable_and_chips_do_not_swallow_commands() {
+        let mut state = booted(100, 30);
+        let session = state.model.active.unwrap();
+        let citation = crate::transcript::QuoteCitation {
+            session,
+            source: crate::transcript::QuoteSource::Assistant { item_index: 0 },
+            quote: "A relatively long quoted assistant response".into(),
+            comment: None,
+        };
+        update(&mut state, Action::Composer(Msg::AttachCitation(citation)));
+        assert_eq!(state.composer.citations.len(), 1);
+
+        let narrow = ratatui::layout::Rect::new(0, 0, 8, 1);
+        let (chips, remaining) = super::composer_chip_layout(&state.composer, narrow);
+        assert!(chips.is_empty());
+        assert_eq!(remaining, 1);
+        assert!(super::click_chip(&mut state.composer, narrow, 7).is_none());
+        assert_eq!(state.composer.citations.len(), 1);
+
+        update(&mut state, Action::Focus(Focus::Composer));
+        type_text(&mut state, "!pwd");
+        let effects = press(&mut state, "enter");
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::RunShellCommand { .. }))
+        );
+        assert!(effects.iter().any(|effect| matches!(
+            effect,
+            Effect::Engine(EngineCommand::Prompt { text, .. })
+                if text.contains("[Quoted context]") && text.contains("!pwd")
+        )));
+
+        let citation = crate::transcript::QuoteCitation {
+            session,
+            source: crate::transcript::QuoteSource::Assistant { item_index: 0 },
+            quote: "A relatively long quoted assistant response".into(),
+            comment: None,
+        };
+        update(&mut state, Action::Composer(Msg::AttachCitation(citation)));
+        type_text(&mut state, "/vim");
+        let effects = press(&mut state, "enter");
+        assert!(effects.contains(&Effect::SavePrefs));
+        assert_eq!(state.composer.citations.len(), 1);
+    }
+
+    #[test]
+    fn backspace_and_queue_cancel_preserve_both_chip_kinds() {
+        let mut state = booted(100, 30);
+        let session = state.model.active.unwrap();
+        let comment = crate::review::ReviewComment {
+            path: std::path::PathBuf::from("src/lib.rs"),
+            start_line: 4,
+            end_line: 4,
+            snippet: "pub fn run() {}".into(),
+            comment: "Document error cases.".into(),
+        };
+        let citation = crate::transcript::QuoteCitation {
+            session,
+            source: crate::transcript::QuoteSource::Assistant { item_index: 0 },
+            quote: "Return a typed error.".into(),
+            comment: None,
+        };
+
+        update(&mut state, Action::Composer(Msg::AddReviewComment(comment)));
+        update(&mut state, Action::Composer(Msg::AttachCitation(citation)));
+        update(&mut state, Action::Focus(Focus::Composer));
+
+        // Queue while turn is running, then cancel: both chip kinds restore without double-formatting.
+        state
+            .model
+            .status
+            .insert(session, hl_core::SessionStatus::Running);
+        update(&mut state, Action::Command(Command::new("composer.queue")));
+        assert!(super::is_empty(&state.composer));
+        assert_eq!(super::queued(&state.composer, session), 1);
+
+        update(&mut state, Action::Composer(Msg::TurnCancelled(session)));
+        assert_eq!(state.composer.citations.len(), 1);
+        assert_eq!(state.composer.review_comments.len(), 1);
+        assert!(state.composer.input.is_empty());
+
+        // Backspace pops citation first, then review comment.
+        press(&mut state, "backspace");
+        assert!(state.composer.citations.is_empty());
+        assert_eq!(state.composer.review_comments.len(), 1);
+        press(&mut state, "backspace");
+        assert!(state.composer.review_comments.is_empty());
+        assert!(super::is_empty(&state.composer));
     }
 }

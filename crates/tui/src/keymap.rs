@@ -610,6 +610,7 @@ const DEFAULTS: &[(&str, &str, Option<&str>, Option<&str>)] = &[
         Some("!terminalFocus"),
     ),
     ("alt+c", "transcript.copyLast", None, Some("!terminalFocus")),
+    ("alt+q", "transcript.quote", None, Some("!terminalFocus")),
     (
         "ctrl+x",
         "transcript.copyLast",

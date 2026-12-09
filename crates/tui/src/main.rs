@@ -2942,7 +2942,8 @@ fn session_search_cache_key(query: &str, sessions: &[&SessionMeta], engine: Engi
         EngineKind::Live => b"live\0".as_slice(),
         EngineKind::Fake => b"fake\0".as_slice(),
     });
-    hash.update(query.as_bytes());
+    let folded_query = hl_core::fold_search_text(query);
+    hash.update(folded_query.as_bytes());
     hash.update([0]);
     let mut sessions = sessions.to_vec();
     sessions.sort_unstable_by_key(|session| session.id);
@@ -3961,6 +3962,44 @@ mod tests {
         assert_eq!(
             snippet_at("status ΟΣ complete", "ος").as_deref(),
             Some("status ΟΣ complete")
+        );
+    }
+
+    #[test]
+    fn session_search_cache_key_shares_equivalent_folded_queries() {
+        let now = chrono::Utc::now();
+        let session = SessionMeta {
+            id: SessionId::random(),
+            account: hl_core::AccountId::random(),
+            project: hl_core::ProjectId::random(),
+            title: "Café notes".into(),
+            cwd: PathBuf::from("/tmp/project"),
+            branch: None,
+            updated_at: now,
+            archived: false,
+            worktree: false,
+            parent: None,
+        };
+        let sessions = [&session];
+
+        let cafe = session_search_cache_key("cafe", &sessions, EngineKind::Live);
+        let upper = session_search_cache_key("CAFE", &sessions, EngineKind::Live);
+        let accented = session_search_cache_key("Café", &sessions, EngineKind::Live);
+        let decomposed = session_search_cache_key("Cafe\u{0301}", &sessions, EngineKind::Live);
+        let other = session_search_cache_key("resume", &sessions, EngineKind::Live);
+
+        assert_eq!(cafe, upper);
+        assert_eq!(cafe, accented);
+        assert_eq!(cafe, decomposed);
+        assert_ne!(cafe, other);
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut counts = std::collections::HashMap::new();
+        counts.insert(session.id, 3usize);
+        write_session_search_cache(dir.path(), &cafe, &counts);
+        assert_eq!(
+            read_session_search_cache(dir.path(), &accented),
+            Some(counts)
         );
     }
 

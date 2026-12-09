@@ -17,6 +17,7 @@ pub(super) struct Row {
     pub fold: Option<Fold>,
     pub user_marker: bool,
     pub copy: Option<Arc<str>>,
+    pub item_index: Option<usize>,
 }
 
 const CACHE_ENTRIES: usize = 256;
@@ -548,7 +549,11 @@ pub(super) fn rows(
                 let open = state.verbose || state.expanded.contains(&fold);
                 let caret = if open { "▾" } else { "▸" };
                 let summary = format!("  {caret} {} work rows · {}", group.len(), work_title(item));
+                let item_start = rows.len();
                 push(&mut rows, Line::styled(summary, surface), Some(fold), width);
+                for row in &mut rows[item_start..] {
+                    row.item_index = Some(index);
+                }
                 if !open {
                     rows.push(blank());
                     continue;
@@ -562,6 +567,7 @@ pub(super) fn rows(
                 let open = state.verbose || state.expanded.contains(&fold);
                 let caret = if open { "▾" } else { "▸" };
                 let summary = format!("  {indent}{caret} {}", work_title(item));
+                let item_start = rows.len();
                 push(&mut rows, Line::styled(summary, surface), Some(fold), width);
                 if open {
                     for mut line in work_body(item, theme) {
@@ -569,8 +575,12 @@ pub(super) fn rows(
                         push(&mut rows, line, None, width);
                     }
                 }
+                for row in &mut rows[item_start..] {
+                    row.item_index = Some(index);
+                }
             }
         } else {
+            let item_start = rows.len();
             match item {
                 Item::User(text) => {
                     let start = rows.len();
@@ -745,6 +755,9 @@ pub(super) fn rows(
                     unreachable!("work items are grouped")
                 }
             }
+            for row in &mut rows[item_start..] {
+                row.item_index = Some(index);
+            }
         }
         rows.push(blank());
     }
@@ -891,6 +904,7 @@ fn blank() -> Row {
         fold: None,
         user_marker: false,
         copy: None,
+        item_index: None,
     }
 }
 
@@ -908,6 +922,7 @@ fn push(rows: &mut Vec<Row>, line: Line<'static>, fold: Option<Fold>, width: u16
             fold,
             user_marker: false,
             copy: None,
+            item_index: None,
         });
         return;
     }
@@ -949,6 +964,7 @@ fn push(rows: &mut Vec<Row>, line: Line<'static>, fold: Option<Fold>, width: u16
             fold,
             user_marker: false,
             copy: None,
+            item_index: None,
         });
         start = end;
     }
