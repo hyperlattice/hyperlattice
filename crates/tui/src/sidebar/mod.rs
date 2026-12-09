@@ -38,6 +38,7 @@ pub struct State {
     by_group: bool,
     collapsed_groups: HashSet<u64>,
     expanded_groups: HashSet<u64>,
+    pinned_groups: HashSet<u64>,
     filter: String,
     shape_revision: u64,
     rows_cache: RefCell<Option<RowsCache>>,
@@ -61,6 +62,7 @@ impl Default for State {
             by_group: false,
             collapsed_groups: HashSet::new(),
             expanded_groups: HashSet::new(),
+            pinned_groups: HashSet::new(),
             filter: String::new(),
             shape_revision: 0,
             rows_cache: RefCell::new(None),
@@ -164,7 +166,10 @@ fn sessions_by_custom_group<'a>(
     if !ungrouped.is_empty() {
         out.push((0, "Ungrouped".to_owned(), ungrouped));
     }
-    out
+    let (pinned, unpinned): (Vec<_>, Vec<_>) = out
+        .into_iter()
+        .partition(|(key, _, _)| *key != 0 && state.pinned_groups.contains(key));
+    pinned.into_iter().chain(unpinned).collect()
 }
 
 pub(crate) fn shape_revision(state: &State) -> u64 {
@@ -432,6 +437,7 @@ pub fn commands() -> Vec<CommandSpec> {
             "sidebar.filterGroup",
             "Sidebar: filter chats by custom group",
         ),
+        ("sidebar.pinGroup", "Sidebar: pin or unpin a custom group"),
     ]
     .into_iter()
     .map(|(id, title)| CommandSpec::new(id, title))
@@ -450,6 +456,7 @@ pub fn apply_prefs(state: &mut State, prefs: &Prefs) {
     state.open = prefs.sidebar_open;
     state.collapsed = prefs.collapsed_projects.iter().copied().collect();
     state.collapsed_groups = prefs.collapsed_groups.iter().copied().collect();
+    state.pinned_groups = prefs.pinned_groups.iter().copied().collect();
     state.pinned = prefs.pinned_sessions.iter().copied().collect();
     state.by_group = prefs.sidebar_by_group;
     state.by_account = prefs.sidebar_by_account && !state.by_group;
@@ -473,6 +480,8 @@ pub fn write_prefs(state: &State, prefs: &mut Prefs) {
     prefs.collapsed_projects.sort_unstable();
     prefs.collapsed_groups = state.collapsed_groups.iter().copied().collect();
     prefs.collapsed_groups.sort_unstable();
+    prefs.pinned_groups = state.pinned_groups.iter().copied().collect();
+    prefs.pinned_groups.sort_unstable();
     prefs.pinned_sessions = state.pinned.iter().copied().collect();
     prefs.pinned_sessions.sort_unstable();
     prefs.sidebar_by_account = state.by_account;
@@ -706,7 +715,8 @@ fn menu_items(row: Row) -> &'static [(&'static str, &'static str)] {
             ("Open in editor", "project.openInEditor"),
             ("Remove", "project.remove"),
         ],
-        Row::Group(_) | Row::More(_) | Row::MoreGroup(_) => &[],
+        Row::Group(_) => &[("Pin or unpin group", "sidebar.pinGroup")],
+        Row::More(_) | Row::MoreGroup(_) => &[],
     }
 }
 
@@ -722,7 +732,8 @@ fn choose_menu(state: &mut State, menu: Menu) -> Vec<Action> {
     let action = match menu.target {
         Row::Project(project) => cmd(id, project),
         Row::Session(session) => cmd(id, session),
-        Row::Account(_) | Row::Group(_) | Row::More(_) | Row::MoreGroup(_) => return Vec::new(),
+        Row::Group(group) => cmd(id, format!("group:{group}")),
+        Row::Account(_) | Row::More(_) | Row::MoreGroup(_) => return Vec::new(),
     };
     vec![action]
 }
@@ -935,6 +946,31 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     state.shape_revision += 1;
                 }
                 return set_filter(state, "");
+            }
+            "sidebar.pinGroup" => {
+                let group = command
+                    .arg
+                    .as_deref()
+                    .and_then(|arg| arg.strip_prefix("group:")?.parse::<u64>().ok())
+                    .or_else(|| match rows.get(selected)? {
+                        Row::Group(group) | Row::MoreGroup(group) => Some(*group),
+                        Row::Session(session) => {
+                            cx.model.session_group(*session).map(session_group_key)
+                        }
+                        _ => None,
+                    });
+                if let Some(group) = group.filter(|group| *group != 0) {
+                    if !state.pinned_groups.remove(&group) {
+                        state.pinned_groups.insert(group);
+                    }
+                    state.shape_revision += 1;
+                    state.cursor = Some(Row::Group(group));
+                    return vec![Action::Effect(Effect::SavePrefs)];
+                }
+                return vec![Action::Notify(Notice {
+                    level: NoticeLevel::Info,
+                    text: "Choose a custom group to pin.".into(),
+                })];
             }
             "sidebar.pin" => {
                 let session = command
@@ -1452,6 +1488,15 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
                     width.saturating_sub(6),
                     style.fg(theme.color(Role::SidebarHeading)),
                 );
+                if group != 0 && state.pinned_groups.contains(&group) && area.width > 8 {
+                    buf.set_stringn(
+                        area.right() - 2,
+                        y,
+                        "*",
+                        1,
+                        style.fg(theme.color(Role::Accent)),
+                    );
+                }
             }
             Row::Session(session) => {
                 let Some(session) = cx.model.session(session) else {
@@ -1986,6 +2031,72 @@ mod tests {
         assert_eq!(effects, vec![Effect::SavePrefs]);
         assert!(state.sidebar.collapsed_groups.contains(&key));
         assert!(state.prefs().collapsed_groups.contains(&key));
+    }
+
+    #[test]
+    fn pinned_groups_move_first_and_stay_in_preferences() {
+        let mut state = booted(100, 30);
+        press(&mut state, "ctrl+b");
+        let sessions: Vec<_> = state.model.sessions().map(|session| session.id).collect();
+        assert!(state.model.set_session_group(sessions[0], "Alpha"));
+        assert!(state.model.set_session_group(sessions[1], "Zulu"));
+        update(&mut state, Action::Command(Command::new("sidebar.group")));
+        update(&mut state, Action::Command(Command::new("sidebar.group")));
+        let alpha = crate::model::session_group_key("Alpha");
+        let zulu = crate::model::session_group_key("Zulu");
+        assert_eq!(rows(&state.sidebar, &state.model)[0], Row::Group(alpha));
+
+        let effects = update(
+            &mut state,
+            Action::Command(Command::with_arg(
+                "sidebar.pinGroup",
+                format!("group:{zulu}"),
+            )),
+        );
+
+        assert_eq!(effects, vec![Effect::SavePrefs]);
+        assert_eq!(rows(&state.sidebar, &state.model)[0], Row::Group(zulu));
+        assert!(state.prefs().pinned_groups.contains(&zulu));
+        assert!(
+            render(&state)
+                .lines()
+                .any(|line| line.contains("Zulu") && line.contains('*'))
+        );
+
+        update(
+            &mut state,
+            Action::Command(Command::with_arg(
+                "sidebar.pinGroup",
+                format!("group:{zulu}"),
+            )),
+        );
+        assert_eq!(rows(&state.sidebar, &state.model)[0], Row::Group(alpha));
+        assert!(!state.prefs().pinned_groups.contains(&zulu));
+    }
+
+    #[test]
+    fn the_group_context_menu_pins_a_group() {
+        use ratatui::crossterm::event::MouseButton;
+        let mut state = booted(100, 30);
+        press(&mut state, "ctrl+b");
+        let session = state.model.active.unwrap();
+        assert!(state.model.set_session_group(session, "Release"));
+        update(&mut state, Action::Command(Command::new("sidebar.group")));
+        update(&mut state, Action::Command(Command::new("sidebar.group")));
+        let key = crate::model::session_group_key("Release");
+
+        update(
+            &mut state,
+            Action::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Right),
+                column: 6,
+                row: 2,
+                modifiers: KeyModifiers::NONE,
+            }),
+        );
+        assert!(render(&state).contains("Pin or unpin group"));
+        assert_eq!(press(&mut state, "enter"), vec![Effect::SavePrefs]);
+        assert!(state.prefs().pinned_groups.contains(&key));
     }
 
     #[test]
