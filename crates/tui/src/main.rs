@@ -7,6 +7,7 @@ use hl_core::{
 };
 use hl_engine::accounts;
 use hl_engine::fake::{self, FakeOptions};
+use hl_engine::history;
 use hl_engine::live::{self, LiveOptions};
 use hyperlattice::automation::{self, AutomationCommand};
 use hyperlattice::clipboard::{self, ClipboardEntry};
@@ -33,6 +34,13 @@ fn terminal_safe(text: &str) -> String {
             }
         })
         .collect()
+}
+
+fn project_id_matches(project: &hl_core::Project, wanted: &str) -> bool {
+    project.id.to_string().eq_ignore_ascii_case(wanted)
+        || history::legacy_project_id(&project.root)
+            .to_string()
+            .eq_ignore_ascii_case(wanted)
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -864,7 +872,7 @@ async fn run_cli(args: Args) -> Result<()> {
                 .as_deref()
                 .and_then(|requested| std::fs::canonicalize(requested).ok());
             let project_matches = |project: &hl_core::Project, wanted: &str| {
-                project.id.to_string().eq_ignore_ascii_case(wanted)
+                project_id_matches(project, wanted)
                     || project.name.eq_ignore_ascii_case(wanted)
                     || wanted_project_path.as_ref().is_some_and(|path| {
                         hl_core::paths::equivalent(
@@ -1121,7 +1129,7 @@ async fn run_cli(args: Args) -> Result<()> {
                 .as_deref()
                 .and_then(|requested| std::fs::canonicalize(requested).ok());
             let project_matches = |project: &hl_core::Project, wanted: &str| {
-                project.id.to_string().eq_ignore_ascii_case(wanted)
+                project_id_matches(project, wanted)
                     || project.name.eq_ignore_ascii_case(wanted)
                     || wanted_project_path.as_ref().is_some_and(|path| {
                         hl_core::paths::equivalent(
@@ -2010,7 +2018,7 @@ async fn run_cli(args: Args) -> Result<()> {
                         .projects
                         .iter()
                         .filter(|project| {
-                            project.id.to_string().eq_ignore_ascii_case(wanted)
+                            project_id_matches(project, wanted)
                                 || project.name.eq_ignore_ascii_case(wanted)
                                 || hl_core::paths::equivalent(&project.root, &wanted_path)
                         })
@@ -3670,6 +3678,22 @@ fn run_cursor_cli_login(no_open_browser: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn project_selectors_accept_legacy_unicode_ids() {
+        let root = PathBuf::from("/tmp/e\u{301}");
+        let project = hl_core::Project {
+            id: history::project_id(&root),
+            root: root.clone(),
+            name: "project".into(),
+        };
+        assert!(project_id_matches(
+            &project,
+            &history::legacy_project_id(&root).to_string()
+        ));
+        assert!(project_id_matches(&project, &project.id.to_string()));
+    }
 
     #[test]
     fn transcript_search_normalizes_unicode_case_on_both_sides() {
