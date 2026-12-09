@@ -16,20 +16,15 @@ fn main() {
         .and_then(|v| v.parse().ok())
         .unwrap_or(200);
     let mut state = booted(120, 40);
-    let text = "abcdefghij ".repeat(size / 11 + 1);
-    let text = &text[..size];
+    let mut text = "abcdefghij ".repeat(size / 11 + 1);
+    text.truncate(size);
     let dirs = tempfile::tempdir().unwrap();
     let paths = Paths {
         config: dirs.path().join("config"),
         data: dirs.path().join("data"),
     };
     let (actions, _inbox) = tokio::sync::mpsc::unbounded_channel();
-    let action = prepare_large_paste(
-        &state,
-        app::Action::Paste(text.to_owned()),
-        &paths,
-        &actions,
-    );
+    let action = prepare_large_paste(&state, app::Action::Paste(text), &paths, &actions);
     app::update(&mut state, action);
     let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
     terminal.draw(|frame| app::view(&state, frame)).unwrap();
