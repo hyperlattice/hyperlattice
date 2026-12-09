@@ -1615,14 +1615,17 @@ fn row_text(row: &render::Row) -> Cow<'_, str> {
     }
 }
 
-fn contains_case_insensitive(haystack: &str, needle: &str) -> bool {
-    if !haystack.is_ascii() || !needle.is_ascii() {
-        return haystack.to_lowercase().contains(needle);
+fn contains_folded_search(haystack: &str, folded_needle: &str) -> bool {
+    if folded_needle.is_empty() {
+        return false;
+    }
+    if !haystack.is_ascii() || !folded_needle.is_ascii() {
+        return hl_core::fold_search_text(haystack).contains(folded_needle);
     }
     let haystack = haystack.as_bytes();
-    let needle = needle.as_bytes();
+    let needle = folded_needle.as_bytes();
     let Some((&first, rest)) = needle.split_first() else {
-        return true;
+        return false;
     };
     let first = first.to_ascii_lowercase();
     let first_upper = first.to_ascii_uppercase();
@@ -1641,12 +1644,17 @@ fn contains_case_insensitive(haystack: &str, needle: &str) -> bool {
     false
 }
 
+#[cfg(test)]
+fn contains_case_insensitive(haystack: &str, needle: &str) -> bool {
+    contains_folded_search(haystack, &hl_core::fold_search_text(needle))
+}
+
 fn search_matches(
     cache: &RefCell<Option<SearchMatchesCache>>,
     rows: &Rows,
     query: &str,
 ) -> Arc<Vec<usize>> {
-    let needle = query.trim().to_lowercase();
+    let needle = hl_core::fold_search_text(query.trim());
     if needle.is_empty() {
         cache.borrow_mut().take();
         return Arc::new(Vec::new());
@@ -1670,7 +1678,7 @@ fn search_matches(
     {
         return Arc::clone(matches);
     }
-    let matches_row = |row: &render::Row| contains_case_insensitive(&row_text(row), &needle);
+    let matches_row = |row: &render::Row| contains_folded_search(&row_text(row), &needle);
     let matches = Arc::new(
         if let Some((query, previous)) = previous
             && needle.starts_with(&query)
@@ -2902,6 +2910,18 @@ mod tests {
     fn case_insensitive_search_preserves_unicode_fallback() {
         assert!(contains_case_insensitive("RÉSUMÉ details", "sumé"));
         assert!(contains_case_insensitive("Straße details", "straße"));
+    }
+
+    #[test]
+    fn search_matches_decomposed_accentless_and_stroke_spellings() {
+        assert!(contains_case_insensitive("Cafe\u{301} review", "cafe"));
+        assert!(contains_case_insensitive(
+            "Kestrel ło details",
+            "kestrel lo"
+        ));
+        assert!(contains_case_insensitive("Straße details", "strasse"));
+        assert!(contains_case_insensitive("don’t details", "don't"));
+        assert!(!contains_case_insensitive("plain details", "\u{301}"));
     }
 
     #[test]
