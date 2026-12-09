@@ -24,31 +24,31 @@ def wait_file(path, timeout=5):
         time.sleep(.01)
     raise TimeoutError(f"waiting for {path}")
 
-def statm_rss(pid):
-    try:
-        return int(Path(f'/proc/{pid}/statm').read_text().split()[1]) * os.sysconf('SC_PAGE_SIZE')
-    except (FileNotFoundError, IndexError, ValueError):
-        return 0
+def process_rows():
+    result = run(['ps', '-axo', 'pid=,ppid=,rss='])
+    if result.returncode != 0:
+        return {}
+    rows = {}
+    for line in result.stdout.splitlines():
+        parts = line.split()
+        if len(parts) >= 3:
+            try:
+                rows[int(parts[0])] = (int(parts[1]), int(parts[2]) * 1024)
+            except ValueError:
+                pass
+    return rows
 
 def process_tree(root):
-    parents = {}
-    for entry in Path('/proc').iterdir():
-        if not entry.name.isdigit():
-            continue
-        try:
-            stat = (entry / 'stat').read_text()
-            parents[int(entry.name)] = int(stat[stat.rfind(')') + 2:].split()[1])
-        except (FileNotFoundError, ProcessLookupError, IndexError, ValueError, PermissionError):
-            pass
+    rows = process_rows()
     seen = {root}
     changed = True
     while changed:
         changed = False
-        for pid, ppid in parents.items():
+        for pid, (ppid, _rss) in rows.items():
             if ppid in seen and pid not in seen:
                 seen.add(pid)
                 changed = True
-    return seen
+    return seen, rows
 
 class RssSampler:
     def __init__(self, pid):
@@ -61,9 +61,9 @@ class RssSampler:
         self.thread = threading.Thread(target=self.loop, daemon=True)
     def loop(self):
         while not self.stop.is_set():
-            tree = process_tree(self.pid)
-            total = sum(statm_rss(pid) for pid in tree)
-            server = statm_rss(self.pid)
+            tree, rows = process_tree(self.pid)
+            total = sum(rows.get(pid, (0, 0))[1] for pid in tree)
+            server = rows.get(self.pid, (0, 0))[1]
             self.peak = max(self.peak, total)
             self.server_peak = max(self.server_peak, server)
             self.children_peak = max(self.children_peak, total - server)
@@ -76,9 +76,9 @@ class RssSampler:
         self.stop.set()
         self.thread.join()
         # Sample once more after the workload completes.
-        tree = process_tree(self.pid)
-        total = sum(statm_rss(pid) for pid in tree)
-        server = statm_rss(self.pid)
+        tree, rows = process_tree(self.pid)
+        total = sum(rows.get(pid, (0, 0))[1] for pid in tree)
+        server = rows.get(self.pid, (0, 0))[1]
         self.peak = max(self.peak, total)
         self.server_peak = max(self.server_peak, server)
         self.children_peak = max(self.children_peak, total - server)
@@ -197,7 +197,7 @@ class PaneProbe:
 
 def validate_output_shape(binary, home, session, pane, bytes_per_pane, cols, workload):
     text = cli(binary, home, 'capture', '--session', session, '--block', pane, '--format', 'text')
-    lines = [line for line in text.splitlines() if line]
+    lines = [line.rstrip() for line in text.splitlines() if line.rstrip()]
     if not lines:
         return 'capture had no output rows'
     if workload in ('mixed', 'styled'):

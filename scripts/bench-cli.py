@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Reproducible batch-mode benchmark for Hyperlattice CLI binaries.
 
-Requires Linux with /usr/bin/time. The generated corpus is deterministic: same
+Supports macOS and Linux /usr/bin/time. The generated corpus is deterministic: same
 file bytes, sizes, and modification times for every run.
 """
 
@@ -13,6 +13,7 @@ import shutil
 import statistics
 import subprocess
 import sys
+import platform
 import time
 from pathlib import Path
 
@@ -285,22 +286,39 @@ def tree_hash(root):
 
 def run(binary, home, args):
     stderr = home.parent / "benchmark.stderr"
+    command = ["/usr/bin/time"]
+    if platform.system() == "Darwin":
+        command.append("-l")
+    elif platform.system() == "Linux":
+        command.extend(["-f", "elapsed=%e maxrss_kb=%M"])
+    command.extend([str(binary), "--home", str(home)] + args)
     with stderr.open("wb") as errors:
         start = time.perf_counter()
-        proc = subprocess.run(
-            ["/usr/bin/time", "-f", "elapsed=%e maxrss_kb=%M", str(binary), "--home", str(home)]
-            + args,
-            stdout=subprocess.PIPE,
-            stderr=errors,
-        )
+        proc = subprocess.run(command, stdout=subprocess.PIPE, stderr=errors)
         wall = time.perf_counter() - start
     text = stderr.read_text(errors="replace")
-    values = dict(token.split("=", 1) for token in text.split() if "=" in token)
+    maxrss = 0
+    peak_footprint = 0
+    real = None
+    if platform.system() == "Darwin":
+        for line in text.splitlines():
+            parts = line.split()
+            if len(parts) >= 2 and parts[1] == "real":
+                real = float(parts[0])
+            if "maximum resident set size" in line:
+                maxrss = int(parts[0]) // 1024
+            elif "peak memory footprint" in line:
+                peak_footprint = int(parts[0]) // 1024
+    else:
+        values = dict(token.split("=", 1) for token in text.split() if "=" in token)
+        real = float(values.get("elapsed", "nan"))
+        maxrss = int(values.get("maxrss_kb", "0"))
     return {
         "exit": proc.returncode,
         "wall_s": wall,
-        "elapsed_s": float(values.get("elapsed", "nan")),
-        "maxrss_kb": int(values.get("maxrss_kb", "0")),
+        "elapsed_s": real if real is not None else wall,
+        "maxrss_kb": maxrss,
+        "peak_footprint_kb": peak_footprint,
         "stdout": proc.stdout,
     }
 
@@ -317,6 +335,7 @@ def sequence(binary, home, export_dir):
             "wall_s": result["wall_s"],
             "elapsed_s": result["elapsed_s"],
             "maxrss_kb": result["maxrss_kb"],
+            "peak_footprint_kb": result["peak_footprint_kb"],
         }
         if export:
             row["output_sha256"] = tree_hash(export_dir)
