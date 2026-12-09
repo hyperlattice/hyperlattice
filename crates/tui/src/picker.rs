@@ -89,6 +89,8 @@ pub enum Purpose {
     RenameSession(SessionId),
     SnoozeSession(SessionId),
     SnoozeGroup(u64),
+    SnoozeGroupTarget,
+    WakeGroupTarget,
     WakeSnoozedSession,
     TagSession(SessionId),
     GroupSession(SessionId),
