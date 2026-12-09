@@ -312,7 +312,11 @@ fn start_chat(state: &mut State, text: String) -> Vec<Action> {
     }
     let attachments = std::mem::take(&mut state.attachments);
     reset_input(state);
-    vec![Action::StartPrompt { text, attachments }]
+    vec![Action::StartPrompt {
+        text,
+        attachments,
+        select: true,
+    }]
 }
 
 fn enqueue(state: &mut State, cx: &UpdateCx, text: String) -> Vec<Action> {
@@ -576,6 +580,11 @@ fn advance_after_submit(
         )
     });
     if submitted || queued_prompt {
+        for action in &mut actions {
+            if let Action::StartPrompt { select, .. } = action {
+                *select = false;
+            }
+        }
         actions.push(Action::Command(Command::new("session.next")));
     }
     actions

@@ -65,6 +65,7 @@ pub enum Action {
     StartPrompt {
         text: String,
         attachments: Vec<Attachment>,
+        select: bool,
     },
     SubmitPrompt {
         session: SessionId,
@@ -944,9 +945,11 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
             vec![Action::Transcript(transcript::Msg::Follow)]
         }
         Action::SelectSession(session) => select_session(state, session),
-        Action::StartPrompt { text, attachments } => {
-            start_session_with_prompt(state, text, attachments)
-        }
+        Action::StartPrompt {
+            text,
+            attachments,
+            select,
+        } => start_session_with_prompt(state, text, attachments, select),
         Action::SubmitPrompt {
             session,
             text,
@@ -1514,10 +1517,13 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
             follow_ups.extend(compare_created(state, meta.id, meta.account));
         }
         EngineEvent::SessionUpserted(meta)
-            if state.select_created_session && state.model.session(meta.id).is_none() =>
+            if (state.select_created_session || state.pending_side_prompt.is_some())
+                && state.model.session(meta.id).is_none() =>
         {
-            state.select_created_session = false;
-            follow_ups.push(Action::SelectSession(meta.id));
+            if state.select_created_session {
+                state.select_created_session = false;
+                follow_ups.push(Action::SelectSession(meta.id));
+            }
             if let Some(title) = state.pending_new_title.take() {
                 follow_ups.push(Action::Effect(Effect::Engine(
                     EngineCommand::RenameSession {
@@ -1774,6 +1780,7 @@ fn start_session_with_prompt(
     state: &mut AppState,
     text: String,
     attachments: Vec<Attachment>,
+    select: bool,
 ) -> Vec<Action> {
     let anchor = state
         .main_session
@@ -1788,7 +1795,7 @@ fn start_session_with_prompt(
         .or_else(|| state.model.session_accounts().next().map(|a| a.id));
     match (project, account) {
         (Some(project), Some(account)) => {
-            state.select_created_session = true;
+            state.select_created_session = select;
             state.pending_side_prompt =
                 (!text.is_empty() || !attachments.is_empty()).then_some((text, attachments));
             vec![Action::Effect(Effect::Engine(
@@ -2599,6 +2606,7 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                 state,
                 text.unwrap_or_default(),
                 Vec::new(),
+                true,
             ))
         }
         "session.finishWorktree" => target_session(state, &command).and_then(|session| {
@@ -4986,13 +4994,30 @@ mod tests {
 
         let effects = press(&mut state, "ctrl+enter");
 
-        assert!(
-            effects.iter().any(|effect| matches!(
-                effect,
-                Effect::Engine(EngineCommand::CreateSession { .. })
-            ))
+        let Some(Effect::Engine(EngineCommand::CreateSession { account, project })) = effects
+            .iter()
+            .find(|effect| matches!(effect, Effect::Engine(EngineCommand::CreateSession { .. })))
+        else {
+            panic!("expected CreateSession, got {effects:?}");
+        };
+        let (account, project) = (*account, *project);
+        let advanced_to = state.model.active.expect("advanced to another chat");
+        let created = SessionId::from_u128(0xD002);
+        let mut meta = compare_session(0xD002, account, project);
+        meta.id = created;
+        let effects = update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionUpserted(meta)),
         );
-        assert!(state.model.active.is_some());
+        assert!(
+            effects.contains(&Effect::Engine(EngineCommand::Prompt {
+                session: created,
+                text: "start in the background".into(),
+                attachments: Vec::new(),
+            })),
+            "unexpected effects: {effects:?}"
+        );
+        assert_eq!(state.model.active, Some(advanced_to));
     }
 
     #[test]
