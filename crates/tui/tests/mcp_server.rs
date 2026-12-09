@@ -528,3 +528,104 @@ fn skill_setup_writes_agent_instructions_and_mcp_config() {
     assert!(skill.contains("orchestrate_spawn"));
     assert!(config.contains("mcp-server"));
 }
+
+#[test]
+fn mcp_wait_rejects_unknown_worker_labels() {
+    let temporary = tempfile::tempdir().unwrap();
+    let home = temporary.path();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_hyperlattice"))
+        .arg("--engine")
+        .arg("fake")
+        .arg("--home")
+        .arg(home)
+        .arg("mcp-server")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    write_request(&mut child, &tool(1, "orchestrate_init", json!({})));
+    write_request(
+        &mut child,
+        &tool(
+            2,
+            "orchestrate_wait",
+            json!({ "labels": ["missing-worker"], "timeout": "60s" }),
+        ),
+    );
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let first = read_response(&mut stdout).unwrap();
+    let second = read_response(&mut stdout).unwrap();
+    assert_eq!(first["id"], 1);
+    assert_eq!(second["id"], 2);
+    assert_eq!(second["result"]["isError"], true);
+    assert!(
+        second["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("no worker matches"),
+        "{second}"
+    );
+    drop(child.stdin.take());
+    assert!(child.wait().unwrap().success());
+}
+
+#[cfg(unix)]
+#[test]
+fn mcp_wait_notifications_are_ignored_and_eof_exits() {
+    let temporary = tempfile::tempdir().unwrap();
+    let home = temporary.path();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_hyperlattice"))
+        .arg("--engine")
+        .arg("fake")
+        .arg("--home")
+        .arg(home)
+        .arg("mcp-server")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    write_request(&mut child, &tool(1, "orchestrate_init", json!({})));
+    write_request(
+        &mut child,
+        &tool(
+            2,
+            "orchestrate_spawn",
+            json!({ "label": "interactive", "driver": "pty", "cmd": "exec /bin/sh" }),
+        ),
+    );
+    write_request(
+        &mut child,
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "tools/call",
+            "params": {
+                "name": "orchestrate_wait",
+                "arguments": { "labels": ["interactive"], "timeout": "60s" }
+            }
+        }),
+    );
+    drop(child.stdin.take());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        if child.try_wait().unwrap().is_some() {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "mcp server hung after stdin EOF"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(child.wait().unwrap().success());
+    let stop = Command::new(env!("CARGO_BIN_EXE_hyperlattice"))
+        .arg("--engine")
+        .arg("fake")
+        .arg("--home")
+        .arg(home)
+        .args(["mux", "server", "stop"])
+        .output()
+        .unwrap();
+    assert!(stop.status.success() || String::from_utf8_lossy(&stop.stderr).contains("not running"));
+}

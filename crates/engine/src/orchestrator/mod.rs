@@ -822,6 +822,44 @@ mod tests {
     }
 
     #[test]
+    fn stale_cancellation_lease_can_be_reacquired() {
+        let temporary = tempfile::tempdir().unwrap();
+        let mut store = OrchestratorStore::init(
+            temporary.path(),
+            Some("test".into()),
+            None,
+            PathBuf::from("/tmp"),
+        )
+        .unwrap();
+        store
+            .add_worker(
+                WorkerLabel::new("worker"),
+                structured_driver(WorkerProvider::Hyperlattice, None, None, None),
+                Vec::new(),
+                PathBuf::from("/tmp"),
+                false,
+                None,
+            )
+            .unwrap();
+        store
+            .update_worker("worker", |worker| worker.status = WorkerStatus::Running)
+            .unwrap();
+        store.request_worker_cancellation("worker").unwrap();
+        let mut worker = store.worker("worker").unwrap();
+        worker.output.cancel_owner_pid = Some((i32::MAX - 1) as u32);
+        worker.output.cancel_requested_at = Some(Utc::now() - chrono::Duration::minutes(5));
+        store.save_worker(&worker).unwrap();
+        let worker = store.request_worker_cancellation("worker").unwrap();
+        assert_eq!(worker.output.cancel_owner_pid, Some(std::process::id()));
+        assert!(
+            Utc::now()
+                .signed_duration_since(worker.output.cancel_requested_at.unwrap())
+                .num_seconds()
+                < 60
+        );
+    }
+
+    #[test]
     fn abandoned_cancellation_request_does_not_block_completion() {
         let temporary = tempfile::tempdir().unwrap();
         let mut store = OrchestratorStore::init(
