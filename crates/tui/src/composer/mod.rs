@@ -69,6 +69,7 @@ pub struct State {
     templates: Vec<Template>,
     pending_template: Option<String>,
     suppress_input_shortcuts: bool,
+    paste_inline_once: bool,
     input_revision: u64,
     render_input_cache: RefCell<Option<InputRenderCache>>,
 }
@@ -122,6 +123,11 @@ pub enum Msg {
     Key(KeyEvent),
     Mouse(MouseEvent),
     Paste(String),
+    PasteInline(String),
+    LargePaste {
+        path: PathBuf,
+        bytes: usize,
+    },
     InsertText(String),
     SetText(String),
     ExternalEdited(String),
@@ -162,6 +168,10 @@ pub fn commands() -> Vec<CommandSpec> {
             "Composer: remove all attached quote citations",
         ),
         ("composer.paste", "Composer: paste from the clipboard"),
+        (
+            "composer.pasteInline",
+            "Composer: paste inline without a file attachment",
+        ),
         ("composer.account", "Composer: switch active account"),
         ("composer.model", "Composer: choose a model"),
         (
@@ -336,6 +346,20 @@ fn format_outgoing_prompt(
         }
     };
     format_prompt_with_citations(citations, &with_comments)
+}
+
+pub(crate) const LARGE_PASTE_BYTES: usize = 32 * 1024;
+
+fn format_size(bytes: usize) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
+    } else {
+        format!("{:.1} KiB", bytes as f64 / 1024.0)
+    }
+}
+
+pub(crate) fn paste_inline_once(state: &State) -> bool {
+    state.paste_inline_once
 }
 
 fn submit(session: SessionId, prompt: Prompt) -> Action {
@@ -718,6 +742,10 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 }
             }
             "composer.paste" => return vec![Action::Effect(Effect::ReadClipboard)],
+            "composer.pasteInline" => {
+                state.paste_inline_once = true;
+                return vec![Action::Effect(Effect::ReadClipboard)];
+            }
             "composer.account" => {
                 return vec![Action::Command(Command {
                     id: "accounts.switch".into(),
@@ -1583,10 +1611,32 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             state.citations.clear();
         }
         Msg::Paste(text) => {
+            state.paste_inline_once = false;
             state
                 .input
                 .insert_str(text.replace("\r\n", "\n").replace('\r', "\n"));
             state.slash = None;
+        }
+        Msg::PasteInline(text) => {
+            state
+                .input
+                .insert_str(text.replace("\r\n", "\n").replace('\r', "\n"));
+            state.slash = None;
+        }
+        Msg::LargePaste { path, bytes } => {
+            let name = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "pasted text".into());
+            state.attachments.push(Attachment::File(path));
+            state.slash = None;
+            return vec![Action::Notify(Notice {
+                level: NoticeLevel::Info,
+                text: format!(
+                    "Large paste attached as {name} ({}). Use Ctrl+Alt+V to paste inline.",
+                    format_size(bytes)
+                ),
+            })];
         }
         Msg::TurnEnded(session) => {
             let mut actions = Vec::new();
@@ -4476,6 +4526,52 @@ mod tests {
                 attachments: Vec::new(),
             })]
         );
+    }
+
+    #[test]
+    fn a_large_paste_attachment_is_rendered_as_file_context() {
+        let mut state = booted(100, 30);
+        update(&mut state, Action::Focus(Focus::Composer));
+        let path = std::path::PathBuf::from("/tmp/pasted-large-paste.txt");
+        update(
+            &mut state,
+            Action::Composer(Msg::LargePaste {
+                path: path.clone(),
+                bytes: 32 * 1024,
+            }),
+        );
+        assert_eq!(state.composer.input.lines().join("\n"), "");
+        assert_eq!(state.composer.attachments, vec![Attachment::File(path)]);
+        assert!(render(&state).contains("[1 attached]"));
+    }
+
+    #[test]
+    fn small_paste_stays_inline_and_normalizes_line_endings() {
+        let mut state = booted(100, 30);
+        update(&mut state, Action::Focus(Focus::Composer));
+        update(&mut state, Action::Paste("first\r\nsecond\rthird".into()));
+        assert_eq!(
+            state.composer.input.lines().join("\n"),
+            "first\nsecond\nthird"
+        );
+        assert!(state.composer.attachments.is_empty());
+    }
+
+    #[test]
+    fn inline_paste_command_keeps_large_text_in_the_composer() {
+        let mut state = booted(100, 30);
+        update(&mut state, Action::Focus(Focus::Composer));
+        assert_eq!(
+            update(
+                &mut state,
+                Action::Command(crate::commands::Command::new("composer.pasteInline")),
+            ),
+            vec![Effect::ReadClipboard]
+        );
+        let text = "y".repeat(32 * 1024);
+        update(&mut state, Action::Clipboard(Clip::Text(text.clone())));
+        assert_eq!(state.composer.input.lines().join("\n"), text);
+        assert!(state.composer.attachments.is_empty());
     }
 
     #[test]

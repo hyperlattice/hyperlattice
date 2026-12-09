@@ -296,6 +296,68 @@ fn apply_action(state: &mut AppState, action: Action, effects: &mut Vec<Effect>)
     needed
 }
 
+fn write_large_paste(data_dir: &Path, text: &str) -> io::Result<PathBuf> {
+    let root = data_dir.join("pasted-text");
+    std::fs::create_dir_all(&root)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))?;
+    }
+    let name = format!(
+        "paste-{}-{}.txt",
+        Utc::now().format("%Y%m%d%H%M%S"),
+        uuid::Uuid::new_v4().simple()
+    );
+    let path = root.join(name);
+    let mut file = tempfile::NamedTempFile::new_in(&root)?;
+    file.write_all(text.as_bytes())?;
+    file.persist(&path).map_err(|error| error.error)?;
+    Ok(path)
+}
+
+pub fn prepare_large_paste(
+    state: &AppState,
+    action: Action,
+    paths: &Paths,
+    actions: &ActionSender,
+) -> Action {
+    let (text, inline_action) = match action {
+        Action::Paste(text) => (text, false),
+        Action::Clipboard(clipboard::Clip::Text(text)) => (text, true),
+        other => return other,
+    };
+    if text.len() < composer::LARGE_PASTE_BYTES
+        || composer::paste_inline_once(&state.composer)
+        || !app::paste_targets_composer(state)
+    {
+        return if inline_action {
+            Action::Clipboard(clipboard::Clip::Text(text))
+        } else {
+            Action::Paste(text)
+        };
+    }
+    match write_large_paste(&paths.data, &text) {
+        Ok(path) => Action::Composer(composer::Msg::LargePaste {
+            path,
+            bytes: text.len(),
+        }),
+        Err(error) => {
+            let _ = actions.send(Action::Notify(Notice {
+                level: NoticeLevel::Warning,
+                text: format!(
+                    "Could not attach the large paste, so it was inserted inline: {error}"
+                ),
+            }));
+            if inline_action {
+                Action::Clipboard(clipboard::Clip::Text(text))
+            } else {
+                Action::Paste(text)
+            }
+        }
+    }
+}
+
 fn input_driven(action: &Action) -> bool {
     matches!(action, Action::Key(_) | Action::Mouse(_) | Action::Paste(_))
 }
@@ -374,6 +436,7 @@ async fn event_loop(
         };
         let input_action = input_driven(&action);
         retire_shell_action(&mut shells, &action);
+        let action = prepare_large_paste(state, action, paths, actions);
         let needed = apply_action(state, action, &mut effects);
         redraw |= needed;
         immediate_redraw |= needed && input_action;
@@ -382,6 +445,7 @@ async fn event_loop(
                 Ok(action) => {
                     let input_action = input_driven(&action);
                     retire_shell_action(&mut shells, &action);
+                    let action = prepare_large_paste(state, action, paths, actions);
                     let needed = apply_action(state, action, &mut effects);
                     redraw |= needed;
                     immediate_redraw |= needed && input_action;
@@ -3050,6 +3114,62 @@ mod tests {
         assert!(read_import_file(&path, 2).is_err());
         std::fs::write(&path, [0xff]).unwrap();
         assert!(read_import_file(&path, 3).is_err());
+    }
+
+    #[test]
+    fn large_paste_preparation_writes_exact_private_text_and_attaches_it() {
+        let state = testing::booted(80, 24);
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config: dir.path().join("config"),
+            data: dir.path().join("data"),
+        };
+        let (actions, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let text = format!("{}\r\naccented café end", "x".repeat(32 * 1024));
+        let action = prepare_large_paste(&state, Action::Paste(text.clone()), &paths, &actions);
+        let Action::Composer(composer::Msg::LargePaste { path, bytes }) = action else {
+            panic!("large paste becomes an attachment");
+        };
+        assert_eq!(bytes, text.len());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            assert_eq!(
+                std::fs::metadata(path.parent().unwrap())
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o700
+            );
+        }
+    }
+
+    #[test]
+    fn inline_paste_preparation_bypasses_the_file_attachment() {
+        let mut state = testing::booted(80, 24);
+        assert_eq!(
+            app::update(
+                &mut state,
+                Action::Command(crate::commands::Command::new("composer.pasteInline")),
+            ),
+            vec![Effect::ReadClipboard]
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config: dir.path().join("config"),
+            data: dir.path().join("data"),
+        };
+        let (actions, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let text = "x".repeat(32 * 1024);
+        let action = prepare_large_paste(&state, Action::Paste(text.clone()), &paths, &actions);
+        assert!(matches!(action, Action::Paste(pasted) if pasted == text));
+        assert!(!paths.data.join("pasted-text").exists());
     }
 
     #[test]

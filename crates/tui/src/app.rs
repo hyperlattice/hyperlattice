@@ -1597,6 +1597,17 @@ fn open_clipboard_history(entries: Vec<ClipboardEntry>) -> Vec<Action> {
     })]
 }
 
+pub(crate) fn paste_targets_composer(state: &AppState) -> bool {
+    !picker::captures_input(&state.picker)
+        && !settings::captures_input(&state.settings)
+        && !dialog::captures_input(&state.dialog)
+        && !palette::captures_input(&state.palette)
+        && !review::captures_input(&state.review)
+        && !inspector::captures_input(&state.inspector)
+        && !tree::captures_input(&state.tree)
+        && state.focus != Focus::Terminal
+}
+
 fn on_paste(state: &mut AppState, text: String) -> Vec<Action> {
     vec![if picker::captures_input(&state.picker) {
         Action::Picker(picker::Msg::Paste(text))
