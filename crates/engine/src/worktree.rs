@@ -156,9 +156,11 @@ fn prune_caches(parent: &Path, current: &str) {
         if entry.file_name().to_string_lossy() == current {
             continue;
         }
-        let mut trash = entry.file_name();
-        trash.push(format!(".trash-{}", std::process::id()));
-        let trash = parent.join(trash);
+        let trash = parent.join(format!(
+            ".trash-{}-{}",
+            entry.file_name().to_string_lossy(),
+            std::process::id()
+        ));
         if std::fs::rename(entry.path(), &trash).is_ok() {
             let _ = std::fs::remove_dir_all(trash);
         }
