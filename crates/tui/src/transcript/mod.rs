@@ -21,6 +21,7 @@ use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use ratatui::layout::Rect;
+use ratatui::text::Line;
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashSet, VecDeque};
@@ -1558,6 +1559,18 @@ impl Rows {
     }
 }
 
+fn find_row_sequence(rows: &[render::Row], sample: &[Arc<Line<'static>>]) -> Option<usize> {
+    if sample.is_empty() || rows.len() < sample.len() {
+        return None;
+    }
+    rows.windows(sample.len()).position(|window| {
+        window
+            .iter()
+            .zip(sample)
+            .all(|(row, line)| row.line.as_ref() == line.as_ref())
+    })
+}
+
 fn all_rows(
     state: &State,
     model: &Model,
@@ -1760,15 +1773,20 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             state.selected = None;
         }
         Msg::HistoryPrepended => {
-            let before = state
-                .rows_cache
-                .borrow()
-                .as_ref()
-                .map(|cache| cache.rows.len());
+            let before = state.rows_cache.borrow().as_ref().map(|cache| {
+                let sample = cache
+                    .rows
+                    .iter()
+                    .take(256)
+                    .map(|row| Arc::clone(&row.line))
+                    .collect::<Vec<_>>();
+                (cache.rows.len(), sample)
+            });
             let area = body(cx.layout.transcript, cx.focus, state.raw_output);
             let rows = all_rows(state, cx.model, cx.active, cx.keymap, cx.theme, area.width);
-            if let Some(before) = before {
-                let added = rows.middle.len().saturating_sub(before);
+            if let Some((before_len, sample)) = before {
+                let added = find_row_sequence(&rows.middle, &sample)
+                    .unwrap_or_else(|| rows.middle.len().saturating_sub(before_len));
                 if added > 0
                     && let Some(top) = state.top
                 {
@@ -2542,6 +2560,71 @@ mod tests {
             }),
         );
         assert!(state.transcript.top.unwrap_or_default() > 0);
+    }
+
+    #[test]
+    fn prepended_history_does_not_count_appended_rows_when_preserving_the_viewport() {
+        let mut state = booted(100, 30);
+        let session = state.model.active.expect("active session");
+        let newer_answer = (0..40)
+            .map(|line| format!("newer answer row {line}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        dispatch(
+            &mut state,
+            Action::Engine(EngineEvent::History {
+                session,
+                events: vec![
+                    AgentEvent::UserMessage("newer question".into()),
+                    AgentEvent::TextDelta(newer_answer.clone()),
+                    AgentEvent::TurnEnded(StopReason::EndTurn),
+                ],
+                complete: false,
+            }),
+        );
+        render(&state);
+        dispatch(
+            &mut state,
+            Action::Command(Command::new("transcript.scrollToTop")),
+        );
+        render(&state);
+        let (before_len, sample) = {
+            let cache = state.transcript.rows_cache.borrow();
+            let cache = cache.as_ref().expect("rendered transcript rows");
+            (
+                cache.rows.len(),
+                cache
+                    .rows
+                    .iter()
+                    .take(256)
+                    .map(|row| Arc::clone(&row.line))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        dispatch(
+            &mut state,
+            Action::Engine(EngineEvent::History {
+                session,
+                events: vec![
+                    AgentEvent::UserMessage("older question".into()),
+                    AgentEvent::TextDelta("older answer\nwith another row".into()),
+                    AgentEvent::TurnEnded(StopReason::EndTurn),
+                    AgentEvent::UserMessage("newer question".into()),
+                    AgentEvent::TextDelta(newer_answer),
+                    AgentEvent::TurnEnded(StopReason::EndTurn),
+                    AgentEvent::UserMessage("latest question".into()),
+                    AgentEvent::TextDelta("latest answer\nwith appended rows".into()),
+                    AgentEvent::TurnEnded(StopReason::EndTurn),
+                ],
+                complete: true,
+            }),
+        );
+        render(&state);
+        let cache = state.transcript.rows_cache.borrow();
+        let rows = &cache.as_ref().expect("rendered transcript rows").rows;
+        let prepended_rows = find_row_sequence(rows, &sample).expect("old rows after prepending");
+        assert_eq!(state.transcript.top, Some(prepended_rows));
+        assert!(prepended_rows < rows.len() - before_len);
     }
 
     fn replay(events: &[AgentEvent]) -> Transcript {

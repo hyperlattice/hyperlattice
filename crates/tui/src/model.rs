@@ -454,40 +454,18 @@ impl Model {
                 }
                 if replace {
                     self.transcripts.insert(session, transcript);
-                } else if let Some(skip) = extension
-                    && let Some(existing) = self.transcripts.get_mut(&session)
-                {
-                    existing.extend_items(
-                        transcript
-                            .items
-                            .into_iter()
-                            .filter(|item| !local_overlay(item))
-                            .skip(skip),
-                    );
-                } else {
-                    if let Some(skip) = extension
-                        && let Some(existing) = self.transcripts.get_mut(&session)
-                    {
-                        existing.extend_items(
-                            transcript
-                                .items
-                                .iter()
-                                .filter(|item| !local_overlay(item))
-                                .skip(skip)
-                                .cloned(),
-                        );
-                    }
-                    if let Some(count) = prepend
-                        && let Some(existing) = self.transcripts.get_mut(&session)
-                    {
+                } else if let Some(existing) = self.transcripts.get_mut(&session) {
+                    let items: Vec<_> = transcript
+                        .items
+                        .into_iter()
+                        .filter(|item| !local_overlay(item))
+                        .collect();
+                    if let Some(count) = prepend {
                         self.history_prepend = Some((session, count));
-                        existing.prepend_items(
-                            transcript
-                                .items
-                                .into_iter()
-                                .filter(|item| !local_overlay(item))
-                                .take(count),
-                        );
+                        existing.prepend_items(items.iter().take(count).cloned());
+                    }
+                    if let Some(skip) = extension {
+                        existing.extend_items(items.into_iter().skip(skip));
                     }
                 }
                 self.refresh_attention(session);
@@ -1402,6 +1380,60 @@ mod tests {
             })
             .collect();
         assert_eq!(users, ["older question", "newer question", "live question"]);
+    }
+
+    #[test]
+    fn complete_history_prepends_and_extends_around_a_persisted_live_turn() {
+        let id = SessionId::from_u128(1);
+        let mut model = Model::new(Utc::now());
+        model.apply(EngineEvent::History {
+            session: id,
+            events: vec![
+                AgentEvent::UserMessage("newer question".into()),
+                AgentEvent::TextDelta("newer answer".into()),
+            ],
+            complete: false,
+        });
+        model.apply(EngineEvent::Agent {
+            session: id,
+            event: AgentEvent::UserMessage("live question".into()),
+        });
+        model.apply(EngineEvent::Agent {
+            session: id,
+            event: AgentEvent::TextDelta("live answer".into()),
+        });
+        model.apply(EngineEvent::History {
+            session: id,
+            events: vec![
+                AgentEvent::UserMessage("older question".into()),
+                AgentEvent::TextDelta("older answer".into()),
+                AgentEvent::UserMessage("newer question".into()),
+                AgentEvent::TextDelta("newer answer".into()),
+                AgentEvent::UserMessage("live question".into()),
+                AgentEvent::TextDelta("live answer".into()),
+                AgentEvent::UserMessage("latest question".into()),
+                AgentEvent::TextDelta("latest answer".into()),
+            ],
+            complete: true,
+        });
+
+        let users: Vec<_> = model.transcripts[&id]
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                crate::transcript::Item::User(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            users,
+            [
+                "older question",
+                "newer question",
+                "live question",
+                "latest question"
+            ]
+        );
     }
 
     #[test]
