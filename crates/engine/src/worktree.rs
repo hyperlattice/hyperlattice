@@ -622,7 +622,7 @@ fn cache_git_command(root: &Path) -> std::process::Command {
         "core.fsmonitor=false",
         "core.sparseCheckout=false",
         "core.hooksPath=/dev/null",
-        "checkout.workers=0",
+        "checkout.workers=1",
         "submodule.recurse=false",
     ] {
         command.arg("-c").arg(setting);
@@ -768,7 +768,7 @@ fn hex(bytes: &[u8]) -> String {
 
 #[cfg(target_os = "macos")]
 fn interrupted_owner(name: &str) -> Option<u32> {
-    if name.starts_with(".tmp-") {
+    if name.starts_with(".tmp-") || name.starts_with(".attributes-") {
         let mut parts = name.rsplit('-');
         parts.next()?;
         parts.next()?.parse().ok()
@@ -780,13 +780,14 @@ fn interrupted_owner(name: &str) -> Option<u32> {
 }
 
 #[cfg(target_os = "macos")]
-fn process_running(process_id: u32) -> bool {
+fn process_running(process_id: u32) -> Option<bool> {
     std::process::Command::new("/bin/ps")
         .args(["-p", &process_id.to_string(), "-o", "pid="])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()
-        .is_ok_and(|status| status.success())
+        .ok()
+        .map(|status| status.success())
 }
 
 #[cfg(target_os = "macos")]
@@ -795,14 +796,18 @@ fn cleanup_interrupted_cache_work(parent: &Path) {
         return;
     };
     for entry in entries.filter_map(std::result::Result::ok) {
-        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-            continue;
-        }
         let name = entry.file_name().to_string_lossy().into_owned();
         let Some(owner) = interrupted_owner(&name) else {
             continue;
         };
-        if process_running(owner) {
+        if process_running(owner).unwrap_or(true) {
+            continue;
+        }
+        if entry.file_type().is_ok_and(|kind| kind.is_file()) {
+            let _ = std::fs::remove_file(entry.path());
+            continue;
+        }
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
             continue;
         }
         let trash = parent.join(format!(
@@ -1421,10 +1426,12 @@ mod tests {
         let cache = root.join(".git/hl-checkout-cache-v2");
         let stale_build = cache.join(".tmp-stale-99999999-0");
         let stale_trash = cache.join(".trash-stale-99999999");
+        let stale_attributes = cache.join(".attributes-99999999-stale");
         std::fs::create_dir_all(&stale_build).unwrap();
         std::fs::create_dir_all(&stale_trash).unwrap();
         std::fs::write(stale_build.join("leftover"), []).unwrap();
         std::fs::write(stale_trash.join("leftover"), []).unwrap();
+        std::fs::write(&stale_attributes, []).unwrap();
 
         let target = root.join(".worktrees/cleanup");
         create(&root, "cleanup", &target).unwrap();
@@ -1432,6 +1439,7 @@ mod tests {
         assert_clean_worktree(&target, "cleanup");
         assert!(!stale_build.exists());
         assert!(!stale_trash.exists());
+        assert!(!stale_attributes.exists());
         assert!(
             !std::fs::read_dir(&cache)
                 .unwrap()
