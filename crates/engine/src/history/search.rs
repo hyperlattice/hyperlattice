@@ -8,6 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hasher};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
+use std::sync::OnceLock;
 
 const PARALLEL_SEARCH_BYTES: usize = 1024 * 1024;
 const SNIPPET_CONTEXT: usize = 48;
@@ -43,7 +44,7 @@ enum Revision {
 struct Text {
     original: String,
     folded: String,
-    non_ascii: bool,
+    non_ascii: OnceLock<bool>,
 }
 
 impl Text {
@@ -52,7 +53,6 @@ impl Text {
         if text.is_empty() {
             return;
         }
-        self.non_ascii |= !text.is_ascii();
         self.original.push_str(text);
         self.original.push('\n');
         let start = self.folded.len();
@@ -65,7 +65,6 @@ impl Text {
         if self.original.is_empty() {
             *self = other;
         } else {
-            self.non_ascii |= other.non_ascii;
             self.original.push_str(&other.original);
             self.folded.push_str(&other.folded);
         }
@@ -481,7 +480,7 @@ impl Matcher {
                     if let Some(at) = finder.find(text.folded.as_bytes()) {
                         return Some(snippet(&text.original, at, finder.needle().len()));
                     }
-                    if !text.non_ascii {
+                    if !*text.non_ascii.get_or_init(|| !text.original.is_ascii()) {
                         return None;
                     }
                     folded_search_range(&text.original, query)
