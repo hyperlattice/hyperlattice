@@ -121,6 +121,9 @@ pub enum Purpose {
     ChangeDir {
         session: SessionId,
     },
+    MoveProject {
+        session: SessionId,
+    },
     SetGoal {
         session: SessionId,
     },

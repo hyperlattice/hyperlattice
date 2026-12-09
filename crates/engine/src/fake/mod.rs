@@ -564,6 +564,23 @@ impl World {
                     text: format!("Working directory changed to {}.", cwd.display()),
                 }));
             }
+            EngineCommand::MoveSessionProject { session, project } => {
+                if let Some(root) = self
+                    .projects
+                    .iter()
+                    .find(|candidate| candidate.id == project)
+                    .map(|project| project.root.clone())
+                {
+                    self.update_session(session, |meta| {
+                        meta.cwd = root.clone();
+                        meta.project = project;
+                    });
+                    self.emit(EngineEvent::Notice(Notice {
+                        level: NoticeLevel::Info,
+                        text: format!("Chat moved to {}.", root.display()),
+                    }));
+                }
+            }
             EngineCommand::SwitchAccount { session, account } => {
                 let Some(original) = self
                     .sessions

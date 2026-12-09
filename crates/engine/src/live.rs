@@ -217,6 +217,7 @@ struct Live {
     history_generation: HashMap<SessionId, u64>,
     cleared_native: HashSet<String>,
     steered: HashSet<SessionId>,
+    missing_workspace_notices: HashSet<SessionId>,
     reverting: HashMap<SessionId, PendingRevert>,
     superseded: HashMap<(AccountId, String), SessionId>,
     preparing: HashMap<SessionId, Preparing>,
@@ -526,6 +527,7 @@ async fn run(
         history_generation: HashMap::new(),
         cleared_native: load_cleared_native(&options.data),
         steered: HashSet::new(),
+        missing_workspace_notices: HashSet::new(),
         reverting: HashMap::new(),
         superseded: HashMap::new(),
         preparing: HashMap::new(),
@@ -1032,11 +1034,38 @@ impl Live {
                     );
                 }
                 self.close_agent(session);
+                self.missing_workspace_notices.remove(&session);
                 self.update(session, |meta| meta.cwd = cwd.clone());
                 self.emit_prompt_commands(session);
                 self.notice(
                     NoticeLevel::Info,
                     format!("Working directory changed to {}.", cwd.display()),
+                );
+            }
+            EngineCommand::MoveSessionProject { session, project } => {
+                let Some(root) = self
+                    .projects
+                    .get(&project)
+                    .map(|project| project.root.clone())
+                else {
+                    return self.notice(NoticeLevel::Warning, "That project is gone.");
+                };
+                if !root.is_dir() {
+                    return self.notice(
+                        NoticeLevel::Warning,
+                        format!("{} is not a directory.", root.display()),
+                    );
+                }
+                self.close_agent(session);
+                self.missing_workspace_notices.remove(&session);
+                self.update(session, |meta| {
+                    meta.cwd = root.clone();
+                    meta.project = project;
+                });
+                self.emit_prompt_commands(session);
+                self.notice(
+                    NoticeLevel::Info,
+                    format!("Chat moved to {}.", root.display()),
                 );
             }
             EngineCommand::SwitchAccount { session, account } => {
@@ -1876,6 +1905,23 @@ impl Live {
         }
     }
 
+    fn missing_workspace(&mut self, session: SessionId, cwd: &Path) -> bool {
+        if cwd.is_dir() {
+            self.missing_workspace_notices.remove(&session);
+            return false;
+        }
+        if self.missing_workspace_notices.insert(session) {
+            self.notice(
+                NoticeLevel::Warning,
+                format!(
+                    "Workspace folder {} no longer exists. Use /cd or /move-project to choose a new folder before continuing.",
+                    cwd.display()
+                ),
+            );
+        }
+        true
+    }
+
     fn dispatch(&mut self, session: SessionId, control: SessionControl) {
         let prompt = match &control {
             SessionControl::Prompt { text, attachments }
@@ -1930,9 +1976,15 @@ impl Live {
             },
             None => control,
         };
+        let missing_workspace = !cwd.is_dir();
         if let Some(handle) = self.spawn_agent(session, account, cwd, native_id, fork, false) {
             let _ = handle.send(control);
             self.agents.insert(session, handle);
+        } else if missing_workspace {
+            self.emit(EngineEvent::SessionStatus {
+                session,
+                status: SessionStatus::Failed,
+            });
         }
     }
 
@@ -2175,7 +2227,7 @@ impl Live {
     }
 
     fn spawn_agent(
-        &self,
+        &mut self,
         session: SessionId,
         account: AccountId,
         cwd: PathBuf,
@@ -2183,6 +2235,9 @@ impl Live {
         fork: Option<ForkLaunch>,
         warm: bool,
     ) -> Option<AgentHandle> {
+        if self.missing_workspace(session, &cwd) {
+            return None;
+        }
         let provider = self.provider_of(account)?;
         let (label, handshake, acp_auth_method) = match provider {
             ProviderId::Codex => ("Codex", Duration::from_secs(60), None),
@@ -2391,15 +2446,19 @@ impl Live {
                 "The forked chat has not connected to its provider yet.",
             );
         }
+        let (account, native, cwd) = (entry.account, entry.native.clone(), entry.meta.cwd.clone());
+        if self.missing_workspace(session, &cwd) {
+            return;
+        }
         let Some(mut launch) = native_session(
             &self.profiles,
-            entry.account,
-            entry.native.as_deref(),
+            account,
+            native.as_deref(),
             prompt.as_deref(),
         ) else {
             return self.notice(NoticeLevel::Warning, "That account is unavailable.");
         };
-        launch.cwd = Some(entry.meta.cwd.clone()).filter(|cwd| cwd.is_dir());
+        launch.cwd = Some(cwd);
         launch.id = self.next_id();
         self.launches.insert(
             launch.id,
@@ -3412,6 +3471,7 @@ mod tests {
             history_generation: HashMap::new(),
             cleared_native: HashSet::new(),
             steered: HashSet::new(),
+            missing_workspace_notices: HashSet::new(),
             reverting: HashMap::new(),
             superseded: HashMap::new(),
             preparing: HashMap::new(),
@@ -3428,6 +3488,141 @@ mod tests {
             events,
         };
         (data, live, event_rx, notice_rx)
+    }
+
+    fn insert_test_session(live: &mut Live, cwd: PathBuf, native: Option<String>) -> SessionId {
+        let session = SessionId::random();
+        let account = AccountSlot::CodexMain.id();
+        live.sessions.insert(
+            session,
+            Entry {
+                meta: SessionMeta {
+                    id: session,
+                    account,
+                    project: ProjectId::random(),
+                    title: "Workspace test".into(),
+                    cwd,
+                    branch: None,
+                    updated_at: Utc::now(),
+                    archived: false,
+                    worktree: false,
+                    parent: None,
+                },
+                account,
+                native,
+                source: None,
+                fork: None,
+                history_cutoff: None,
+            },
+        );
+        session
+    }
+
+    fn drain_engine_events(events: &mut mpsc::UnboundedReceiver<EngineEvent>) -> Vec<EngineEvent> {
+        let mut drained = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            drained.push(event);
+        }
+        drained
+    }
+
+    #[tokio::test]
+    async fn move_session_project_updates_project_and_working_directory() {
+        let (_data, mut live, mut events, _notices) =
+            test_live(mock_connector(Vec::new(), |_, _| async move {}));
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        live.handle(EngineCommand::AddProject {
+            root: first.path().to_owned(),
+        });
+        live.handle(EngineCommand::AddProject {
+            root: second.path().to_owned(),
+        });
+        let first_project = history::project_id(first.path());
+        let second_project = history::project_id(second.path());
+        live.handle(EngineCommand::CreateSession {
+            account: AccountSlot::CodexMain.id(),
+            project: first_project,
+        });
+        let session = drain_engine_events(&mut events)
+            .into_iter()
+            .find_map(|event| match event {
+                EngineEvent::SessionUpserted(meta) => Some(meta.id),
+                _ => None,
+            })
+            .expect("creating the session emits its metadata");
+
+        live.handle(EngineCommand::MoveSessionProject {
+            session,
+            project: second_project,
+        });
+
+        let meta = &live.sessions.get(&session).unwrap().meta;
+        assert_eq!(meta.project, second_project);
+        assert_eq!(meta.cwd, second.path());
+        let events = drain_engine_events(&mut events);
+        assert!(events.iter().any(|event| matches!(
+            event,
+            EngineEvent::SessionUpserted(meta)
+                if meta.id == session && meta.project == second_project && meta.cwd == second.path()
+        )));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            EngineEvent::Notice(Notice { level: NoticeLevel::Info, text })
+                if text.starts_with("Chat moved to ")
+        )));
+    }
+
+    #[tokio::test]
+    async fn missing_workspace_blocks_agent_and_cli_fallback_until_recovered() {
+        let (_data, mut live, mut events, _notices) =
+            test_live(mock_connector(Vec::new(), |_, _| async move {}));
+        let parent = tempfile::tempdir().unwrap();
+        let missing = parent.path().join("deleted-workspace");
+        let session = insert_test_session(&mut live, missing.clone(), Some("native-1".into()));
+
+        live.handle(EngineCommand::Prompt {
+            session,
+            text: "continue".into(),
+            attachments: Vec::new(),
+        });
+        live.handle(EngineCommand::Prompt {
+            session,
+            text: "continue again".into(),
+            attachments: Vec::new(),
+        });
+        let prompt_events = drain_engine_events(&mut events);
+        let warnings = prompt_events
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event,
+                    EngineEvent::Notice(Notice { level: NoticeLevel::Warning, text })
+                        if text.contains("no longer exists") && text.contains("/move-project")
+                )
+            })
+            .count();
+        assert_eq!(warnings, 1, "the missing workspace warning is not spammed");
+        assert!(prompt_events.iter().any(|event| matches!(
+            event,
+            EngineEvent::SessionStatus { session: id, status: SessionStatus::Failed } if *id == session
+        )));
+        assert!(!live.agents.contains_key(&session));
+
+        live.handle(EngineCommand::OpenInCli { session });
+        let cli_events = drain_engine_events(&mut events);
+        assert!(
+            !cli_events
+                .iter()
+                .any(|event| matches!(event, EngineEvent::Launch(_)))
+        );
+
+        std::fs::create_dir(&missing).unwrap();
+        live.handle(EngineCommand::ChangeDirectory {
+            session,
+            cwd: missing.clone(),
+        });
+        assert!(live.missing_workspace_notices.is_empty());
     }
 
     #[test]
