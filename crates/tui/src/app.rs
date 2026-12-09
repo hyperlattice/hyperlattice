@@ -4399,7 +4399,7 @@ fn open_group_target_picker(state: &AppState, wake: bool) -> Vec<Action> {
         if wake && !state.model.is_snoozed(meta.id) {
             continue;
         }
-        if !wake && state.model.is_snoozed(meta.id) {
+        if !wake && (state.model.is_snoozed(meta.id) || state.model.attention(meta.id).is_some()) {
             continue;
         }
         let key = crate::model::session_group_key(name);
@@ -4450,6 +4450,21 @@ fn apply_snooze_group_choice(state: &mut AppState, group: u64, value: &str) -> V
         Some(state.model.now + chrono::Duration::seconds(seconds))
     };
     let name = group_name(state, group);
+    let members: std::collections::HashSet<_> = group_members(state, group).into_iter().collect();
+    let successor = state.model.active.and_then(|active| {
+        if !members.contains(&active) {
+            return None;
+        }
+        let order = crate::sidebar::sessions_in_order(&state.sidebar, &state.model);
+        let position = order.iter().position(|id| *id == active)?;
+        order
+            .iter()
+            .cycle()
+            .skip(position + 1)
+            .take(order.len().saturating_sub(1))
+            .copied()
+            .find(|id| *id != active && !members.contains(id))
+    });
     let mut snoozed = 0usize;
     let mut skipped = 0usize;
     for session in group_members(state, group) {
@@ -4480,7 +4495,16 @@ fn apply_snooze_group_choice(state: &mut AppState, group: u64, value: &str) -> V
         Action::Effect(Effect::SavePrefs),
         notice(NoticeLevel::Success, text),
     ];
-    actions.extend(ensure_active_visible(state));
+    if state
+        .model
+        .active
+        .is_some_and(|active| state.model.is_snoozed(active))
+    {
+        match successor.filter(|next| !state.model.is_snoozed(*next)) {
+            Some(next) => actions.extend(select_session(state, next)),
+            None => actions.extend(ensure_active_visible(state)),
+        }
+    }
     actions
 }
 
@@ -7510,6 +7534,44 @@ mod tests {
             state.model.active,
             Some(expected_next),
             "focus must move to the next chat in the sidebar order, not the top"
+        );
+    }
+
+    #[test]
+    fn snoozing_a_group_moves_focus_to_the_next_chat_outside_it() {
+        let mut state = booted(140, 34);
+        press(&mut state, "ctrl+b");
+        let order = crate::sidebar::sessions_in_order(&state.sidebar, &state.model);
+        assert!(order.len() > 4);
+        // Group two adjacent attention-free chats; the open one is the first of them.
+        let window = order
+            .windows(3)
+            .find(|w| w[..2].iter().all(|id| state.model.attention(*id).is_none()))
+            .expect("fixture needs two adjacent attention-free chats with a successor");
+        let [first, second, expected_next] = window else {
+            unreachable!();
+        };
+        let (first, second, expected_next) = (*first, *second, *expected_next);
+        state.model.set_session_group(first, "zeta");
+        state.model.set_session_group(second, "zeta");
+        update(
+            &mut state,
+            Action::Command(Command::with_arg("session.select", first.to_string())),
+        );
+        let key = crate::model::session_group_key("zeta");
+        update(
+            &mut state,
+            Action::Command(Command::with_arg(
+                "session.snoozeGroup",
+                format!("group:{key}"),
+            )),
+        );
+        press(&mut state, "enter");
+        assert!(state.model.is_snoozed(first));
+        assert_eq!(
+            state.model.active,
+            Some(expected_next),
+            "focus must move to the next chat outside the snoozed group"
         );
     }
 
