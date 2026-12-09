@@ -4,6 +4,7 @@ use crate::keymap::Keymap;
 use crate::output::BatchBackend;
 use crate::paths::Launch;
 use crate::paths::Paths;
+use crate::pr_watch;
 use crate::prefs::Prefs;
 use crate::prompt_history;
 use crate::theme::{ColorDepth, Theme};
@@ -13,6 +14,7 @@ use eyre::Result;
 use futures_util::StreamExt;
 use hl_core::{
     AgentEvent, EngineCommand, EngineEvent, NativeLaunch, Notice, NoticeLevel, ProviderId,
+    SessionId,
 };
 use hl_engine::EngineHandle;
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
@@ -286,6 +288,7 @@ async fn event_loop(
         input,
     } = channels;
     let mut shells = HashMap::<shell::PaneId, ShellProcess>::new();
+    let mut pr_watches = PrWatchHandles::default();
     let mut redraw = true;
     let mut last_draw = None::<Instant>;
     let mut pending = VecDeque::new();
@@ -532,6 +535,41 @@ async fn event_loop(
                     when.as_deref(),
                 )
                 .err(),
+                Effect::Git(GitAction::StartPrWatch {
+                    session,
+                    cwd,
+                    pr,
+                    interval_secs,
+                }) => {
+                    let actions = actions.clone();
+                    let data_dir = paths.data.clone();
+                    let handle = spawn_pr_watch(session, cwd, pr, interval_secs, data_dir, actions);
+                    pr_watches.insert(session, handle);
+                    None
+                }
+                Effect::Git(GitAction::StopPrWatch { session }) => {
+                    let removed = pr_watches.remove(session);
+                    if removed {
+                        let _ = actions.send(Action::PrWatchStatus {
+                            session,
+                            notice: Notice {
+                                level: NoticeLevel::Info,
+                                text: "Stopped PR watch.".into(),
+                            },
+                            stopped: true,
+                        });
+                    } else {
+                        let _ = actions.send(Action::PrWatchStatus {
+                            session,
+                            notice: Notice {
+                                level: NoticeLevel::Info,
+                                text: "PR watch is not active for this session.".into(),
+                            },
+                            stopped: true,
+                        });
+                    }
+                    None
+                }
                 Effect::Git(git_action) => {
                     let actions = actions.clone();
                     let data = paths.data.clone();
@@ -2372,7 +2410,139 @@ fn run_git_action(git_action: GitAction, actions: &ActionSender, data: &Path) {
                 Err(err) => notify(NoticeLevel::Error, format!("Could not run gh: {err}")),
             }
         }
+        GitAction::StartPrWatch { .. } | GitAction::StopPrWatch { .. } => {}
     }
+}
+
+#[derive(Default)]
+struct PrWatchHandles(HashMap<SessionId, tokio::task::AbortHandle>);
+
+impl PrWatchHandles {
+    fn insert(&mut self, session: SessionId, handle: tokio::task::AbortHandle) {
+        if let Some(previous) = self.0.insert(session, handle) {
+            previous.abort();
+        }
+    }
+
+    fn remove(&mut self, session: SessionId) -> bool {
+        if let Some(handle) = self.0.remove(&session) {
+            handle.abort();
+            true
+        } else {
+            false
+        }
+    }
+}
+
+impl Drop for PrWatchHandles {
+    fn drop(&mut self) {
+        for (_, handle) in self.0.drain() {
+            handle.abort();
+        }
+    }
+}
+
+fn spawn_pr_watch(
+    session: SessionId,
+    cwd: PathBuf,
+    pr: Option<String>,
+    interval_secs: u64,
+    data_dir: PathBuf,
+    actions: ActionSender,
+) -> tokio::task::AbortHandle {
+    let interval = Duration::from_secs(interval_secs.max(1));
+    let store_path = pr_watch::PrWatchStore::path(&data_dir);
+    let config = pr_watch::WatchConfig::default();
+    let task = tokio::spawn(async move {
+        let mut consecutive_errors = 0u32;
+        loop {
+            match pr_watch::fetch_pr_snapshot(&cwd, pr.as_deref()).await {
+                Ok(snapshot) => {
+                    consecutive_errors = 0;
+                    let decision = match pr_watch::PrWatchStore::load(&store_path) {
+                        Ok(mut store) => {
+                            let state = store.watches.entry(snapshot.url.clone()).or_default();
+                            let decision =
+                                pr_watch::evaluate_poll(state, &snapshot, &config, Utc::now());
+                            if let Err(error) = store.save(&store_path) {
+                                let _ = actions.send(Action::PrWatchStatus {
+                                    session,
+                                    notice: Notice {
+                                        level: NoticeLevel::Warning,
+                                        text: format!("Could not save PR watch state: {error}"),
+                                    },
+                                    stopped: false,
+                                });
+                            }
+                            decision
+                        }
+                        Err(error) => {
+                            let _ = actions.send(Action::PrWatchStatus {
+                                session,
+                                notice: Notice {
+                                    level: NoticeLevel::Warning,
+                                    text: format!("Could not load PR watch state: {error}"),
+                                },
+                                stopped: false,
+                            });
+                            let mut state = pr_watch::PrWatchState::default();
+                            pr_watch::evaluate_poll(&mut state, &snapshot, &config, Utc::now())
+                        }
+                    };
+                    let stopped = decision.stop.is_some();
+                    if decision.should_wake {
+                        let prompt =
+                            pr_watch::format_wakeup_prompt(&snapshot, &decision.events, None);
+                        let _ = actions.send(Action::PrWatchWakeup {
+                            session,
+                            prompt,
+                            notice: decision.notice,
+                            stopped,
+                        });
+                    } else if let Some(text) = decision.notice {
+                        let level = if stopped {
+                            NoticeLevel::Success
+                        } else {
+                            NoticeLevel::Info
+                        };
+                        let _ = actions.send(Action::PrWatchStatus {
+                            session,
+                            notice: Notice { level, text },
+                            stopped,
+                        });
+                    }
+                    if stopped {
+                        break;
+                    }
+                }
+                Err(error) => {
+                    let decision = pr_watch::record_read_error(
+                        &mut consecutive_errors,
+                        &error.to_string(),
+                        &config,
+                    );
+                    let level = if decision.stop {
+                        NoticeLevel::Error
+                    } else {
+                        NoticeLevel::Warning
+                    };
+                    let _ = actions.send(Action::PrWatchStatus {
+                        session,
+                        notice: Notice {
+                            level,
+                            text: decision.notice,
+                        },
+                        stopped: decision.stop,
+                    });
+                    if decision.stop {
+                        break;
+                    }
+                }
+            }
+            tokio::time::sleep(interval).await;
+        }
+    });
+    task.abort_handle()
 }
 
 fn load_inspector(

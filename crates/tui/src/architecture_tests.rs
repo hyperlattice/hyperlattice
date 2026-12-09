@@ -126,6 +126,7 @@ fn pure_ui_modules_do_not_perform_io() {
             "main.rs",
             "output.rs",
             "paths.rs",
+            "pr_watch.rs",
             "prefs.rs",
             "prompt_history.rs",
             "runtime.rs",
