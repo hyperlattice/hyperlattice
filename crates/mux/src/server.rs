@@ -1722,26 +1722,35 @@ fn exceeds_canonical_line(bytes: &[u8]) -> bool {
 }
 
 #[cfg(unix)]
-fn interactive_shell_spawn(spec: &crate::model::CommandSpec) -> bool {
-    let program = if spec.argv.is_empty() && !spec.shell_none {
-        spec.shell
-            .clone()
-            .or_else(|| std::env::var("SHELL").ok())
-            .filter(|shell| !shell.is_empty())
-            .unwrap_or_else(|| "/bin/sh".into())
+fn interactive_shell_program(spec: &crate::model::CommandSpec) -> Option<String> {
+    if spec.argv.is_empty() && !spec.shell_none {
+        Some(
+            spec.shell
+                .clone()
+                .or_else(|| std::env::var("SHELL").ok())
+                .filter(|shell| !shell.is_empty())
+                .unwrap_or_else(|| "/bin/sh".into()),
+        )
     } else if spec.shell_none {
-        let Some(program) = spec.argv.first() else {
-            return false;
-        };
-        program.clone()
+        spec.argv.first().cloned()
     } else {
-        return false;
-    };
-    let shell = Path::new(&program)
+        None
+    }
+}
+
+#[cfg(unix)]
+fn interactive_shell_name(spec: &crate::model::CommandSpec) -> Option<String> {
+    let program = interactive_shell_program(spec)?;
+    Path::new(&program)
         .file_name()
         .and_then(|name| name.to_str())
-        .is_some_and(|name| matches!(name, "sh" | "bash" | "zsh" | "fish" | "dash" | "ksh"));
-    if !shell {
+        .filter(|name| matches!(*name, "sh" | "bash" | "zsh" | "fish" | "dash" | "ksh"))
+        .map(str::to_owned)
+}
+
+#[cfg(unix)]
+fn interactive_shell_spawn(spec: &crate::model::CommandSpec) -> bool {
+    if interactive_shell_name(spec).is_none() {
         return false;
     }
     if spec.argv.is_empty() {
@@ -1750,6 +1759,21 @@ fn interactive_shell_spawn(spec: &crate::model::CommandSpec) -> bool {
     !spec.argv[1..].iter().any(|arg| {
         arg == "-c" || arg == "--command" || (!arg.starts_with('-') && !arg.contains('='))
     })
+}
+
+/// Shells expected to enable a line editor can safely wait for raw mode: startup
+/// output followed by quiet time is not readiness, because an rc file may print
+/// and then run a slow initialization step before readline starts. Shells that
+/// do not normally provide a line editor still use output plus quiet time as a
+/// bounded fallback. bash --noediting is detected explicitly; other ways of
+/// replacing or disabling the shell during startup can still hold the write.
+#[cfg(unix)]
+fn interactive_shell_waits_for_line_editor(spec: &crate::model::CommandSpec) -> bool {
+    match interactive_shell_name(spec).as_deref() {
+        Some("bash") => !spec.argv.iter().skip(1).any(|arg| arg == "--noediting"),
+        Some("zsh" | "fish" | "ksh") => true,
+        _ => false,
+    }
 }
 
 #[cfg(unix)]
@@ -1776,14 +1800,17 @@ fn startup_millis(start: std::time::Instant) -> u64 {
     start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
 }
 
-/// Wait for a line editor when possible. If the shell never enters raw mode,
-/// output followed by three quiet seconds is the fallback readiness signal: a
-/// silent canonical shell is indistinguishable from a still-starting shell, so
+/// Wait for a line editor when one is expected. Shells without a line editor
+/// use output followed by three quiet seconds as a bounded fallback. A silent
+/// canonical shell is indistinguishable from a still-starting shell, so
 /// correctness requires continuing to hold an overlong line in that case.
 #[cfg(unix)]
 fn wait_for_shell_input_ready(
     master: &Arc<Mutex<Option<Box<dyn MasterPty + Send>>>>,
     output_activity_ms: &AtomicU64,
+    output_open: &AtomicBool,
+    process_exited: &AtomicBool,
+    wait_for_line_editor: bool,
     startup_clock: std::time::Instant,
 ) -> bool {
     loop {
@@ -1792,7 +1819,11 @@ fn wait_for_shell_input_ready(
         }
         let last_output = output_activity_ms.load(Ordering::Relaxed);
         let quiet_ms = startup_millis(startup_clock).saturating_sub(last_output);
-        if !terminal_input_master_open(master) || (last_output != u64::MAX && quiet_ms >= 3_000) {
+        if process_exited.load(Ordering::Relaxed)
+            || !output_open.load(Ordering::Relaxed)
+            || !terminal_input_master_open(master)
+            || (!wait_for_line_editor && last_output != u64::MAX && quiet_ms >= 3_000)
+        {
             return false;
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
@@ -1843,11 +1874,21 @@ fn spawn_process(
     #[cfg(unix)]
     let gate_shell_input = interactive_shell_spawn(&command_spec);
     #[cfg(unix)]
+    let wait_for_line_editor = interactive_shell_waits_for_line_editor(&command_spec);
+    #[cfg(unix)]
     let startup_clock = std::time::Instant::now();
     #[cfg(unix)]
     let output_activity_ms = Arc::new(AtomicU64::new(u64::MAX));
     #[cfg(unix)]
+    let output_open = Arc::new(AtomicBool::new(true));
+    #[cfg(unix)]
+    let process_exited = Arc::new(AtomicBool::new(false));
+    #[cfg(unix)]
     let input_output_activity_ms = Arc::clone(&output_activity_ms);
+    #[cfg(unix)]
+    let input_output_open = Arc::clone(&output_open);
+    #[cfg(unix)]
+    let input_process_exited = Arc::clone(&process_exited);
     let (input, input_rx) = std::sync::mpsc::sync_channel::<bytes::Bytes>(64);
     std::thread::spawn(move || {
         #[cfg(unix)]
@@ -1861,6 +1902,9 @@ fn spawn_process(
                     let _ = wait_for_shell_input_ready(
                         &input_master,
                         &input_output_activity_ms,
+                        &input_output_open,
+                        &input_process_exited,
+                        wait_for_line_editor,
                         startup_clock,
                     );
                     shell_starting = false;
@@ -1904,6 +1948,8 @@ fn spawn_process(
     });
     #[cfg(unix)]
     let read_output_activity_ms = Arc::clone(&output_activity_ms);
+    #[cfg(unix)]
+    let read_output_open = Arc::clone(&output_open);
     let read_core = Arc::clone(&handle.core);
     let read_input = input.clone();
     let read_dirty = Arc::clone(&handle.dirty);
@@ -1972,7 +2018,11 @@ fn spawn_process(
                 );
             }
         }
+        #[cfg(unix)]
+        read_output_open.store(false, Ordering::Relaxed);
     });
+    #[cfg(unix)]
+    let exit_process_exited = Arc::clone(&process_exited);
     let exit_core = Arc::clone(&handle.core);
     let exit_dirty = Arc::clone(&handle.dirty);
     let exit_pane = id.clone();
@@ -1981,6 +2031,8 @@ fn spawn_process(
     let keep_open = spawn.keep_open;
     std::thread::spawn(move || {
         let status = child.wait();
+        #[cfg(unix)]
+        exit_process_exited.store(true, Ordering::Relaxed);
         let code = status.map(|status| status.exit_code() as i32).unwrap_or(1);
         {
             let mut core = exit_core.lock().unwrap();
@@ -4348,6 +4400,50 @@ mod tests {
         let first = first.recv().await.unwrap();
         let second = second.recv().await.unwrap();
         assert!(Arc::ptr_eq(&first, &second));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shell_line_editor_expectations_cover_default_and_noediting_bash() {
+        fn spec(
+            argv: Vec<&str>,
+            shell: Option<&str>,
+            shell_none: bool,
+        ) -> crate::model::CommandSpec {
+            crate::model::CommandSpec {
+                argv: argv.into_iter().map(str::to_owned).collect(),
+                shell: shell.map(str::to_owned),
+                shell_none,
+                interactive: false,
+                env: Vec::new(),
+            }
+        }
+
+        assert!(interactive_shell_waits_for_line_editor(&spec(
+            vec![],
+            Some("/bin/bash"),
+            false
+        )));
+        assert!(interactive_shell_waits_for_line_editor(&spec(
+            vec!["/bin/bash"],
+            None,
+            true
+        )));
+        assert!(!interactive_shell_waits_for_line_editor(&spec(
+            vec!["/bin/bash", "--noediting"],
+            None,
+            true
+        )));
+        assert!(!interactive_shell_waits_for_line_editor(&spec(
+            vec!["/bin/sh"],
+            None,
+            true
+        )));
+        assert!(interactive_shell_waits_for_line_editor(&spec(
+            vec!["/bin/zsh"],
+            None,
+            true
+        )));
     }
 
     #[cfg(target_os = "macos")]
