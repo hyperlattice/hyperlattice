@@ -1201,6 +1201,7 @@ impl ServerState {
             capabilities: vec![
                 "pane_scrollback".into(),
                 wire::CAPABILITY_SNAPSHOT_LZ4.into(),
+                wire::CAPABILITY_CAPTURE_LZ4.into(),
             ],
             pid: std::process::id(),
             endpoint: self.endpoint.clone(),
@@ -1256,6 +1257,10 @@ async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result
         .capabilities
         .iter()
         .any(|capability| capability == wire::CAPABILITY_SNAPSHOT_LZ4);
+    let capture_lz4 = hello
+        .capabilities
+        .iter()
+        .any(|capability| capability == wire::CAPABILITY_CAPTURE_LZ4);
     let client_id = uuid::Uuid::new_v4().to_string();
     state.event_for(
         "client_connected",
@@ -1289,15 +1294,20 @@ async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result
                 let state = Arc::clone(&state);
                 let outgoing = outgoing.clone();
                 tokio::spawn(async move {
-                    let response =
-                        match handle_request(state, envelope.op, outgoing.clone(), snapshot_lz4)
-                            .await
-                        {
-                            Ok(response) => ResponseEnvelope::ok(envelope.request_id, response),
-                            Err(error) => {
-                                ResponseEnvelope::error(envelope.request_id, error.to_string())
-                            }
-                        };
+                    let response = match handle_request(
+                        state,
+                        envelope.op,
+                        outgoing.clone(),
+                        snapshot_lz4,
+                        capture_lz4,
+                    )
+                    .await
+                    {
+                        Ok(response) => ResponseEnvelope::ok(envelope.request_id, response),
+                        Err(error) => {
+                            ResponseEnvelope::error(envelope.request_id, error.to_string())
+                        }
+                    };
                     if let Ok(frame) = Frame::json(wire::FRAME_RESPONSE, &response) {
                         let _ = outgoing.send(frame).await;
                     }
@@ -1346,6 +1356,7 @@ async fn handle_request(
     op: Request,
     outgoing: mpsc::Sender<Frame>,
     snapshot_lz4: bool,
+    capture_lz4: bool,
 ) -> Result<Response> {
     match op {
         Request::Ping => Ok(Response::Pong),
@@ -1464,7 +1475,19 @@ async fn handle_request(
             format,
             trim,
             unwrap,
-        } => capture(&state, pane, session, window, format, trim, unwrap).map(Response::Capture),
+        } => capture(
+            &state,
+            pane,
+            session,
+            window,
+            CaptureOptions {
+                format,
+                trim,
+                unwrap,
+                lz4: capture_lz4,
+            },
+        )
+        .map(Response::Capture),
         Request::SwapPanes { first, second } => {
             swap_panes(&state, &first, &second)?;
             Ok(Response::Done)
@@ -3145,15 +3168,26 @@ fn resolve_pane_with_window(
     Ok(pane)
 }
 
+struct CaptureOptions {
+    format: CaptureFormat,
+    trim: bool,
+    unwrap: bool,
+    lz4: bool,
+}
+
 fn capture(
     state: &Arc<ServerState>,
     pane: Option<String>,
     session: Option<String>,
     window: Option<String>,
-    format: CaptureFormat,
-    trim: bool,
-    unwrap: bool,
+    options: CaptureOptions,
 ) -> Result<wire::CaptureResult> {
+    let CaptureOptions {
+        format,
+        trim,
+        unwrap,
+        lz4: capture_lz4,
+    } = options;
     let pane = resolve_pane_with_window(
         state,
         pane.as_deref(),
@@ -3166,9 +3200,19 @@ fn capture(
         CaptureFormat::Vt => capture_vt(core.parser.screen(), trim, unwrap),
         CaptureFormat::Html => capture_html(core.parser.screen(), trim, unwrap).into_bytes(),
     };
+    let mut encoding = None;
+    let mut payload = bytes;
+    if capture_lz4 {
+        let compressed = lz4_flex::block::compress_prepend_size(&payload);
+        if compressed.len() < payload.len() {
+            encoding = Some("lz4".into());
+            payload = compressed;
+        }
+    }
     Ok(wire::CaptureResult {
         pane: pane.id.clone(),
-        bytes_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
+        bytes_base64: base64::engine::general_purpose::STANDARD.encode(payload),
+        encoding,
         status: core.status.clone(),
     })
 }

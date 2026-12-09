@@ -68,11 +68,7 @@ async fn direct_input_frames_reach_panes() {
         else {
             panic!("unexpected response");
         };
-        let bytes = base64::Engine::decode(
-            &base64::engine::general_purpose::STANDARD,
-            &capture.bytes_base64,
-        )
-        .unwrap();
+        let bytes = capture.decode_bytes().unwrap();
         let text = String::from_utf8_lossy(&bytes);
         if text.contains("direct-input-ok") {
             break;
@@ -142,11 +138,7 @@ async fn session_split_input_capture_resize_and_close() {
         else {
             panic!("unexpected response");
         };
-        let bytes = base64::Engine::decode(
-            &base64::engine::general_purpose::STANDARD,
-            &capture.bytes_base64,
-        )
-        .unwrap();
+        let bytes = capture.decode_bytes().unwrap();
         let text = String::from_utf8_lossy(&bytes);
         if text.contains("mux-integration-ok") {
             break text.into_owned();
@@ -536,11 +528,7 @@ async fn pane_spawn_scrollback_overrides_the_server_limit() {
         else {
             panic!("unexpected response");
         };
-        let bytes = base64::Engine::decode(
-            &base64::engine::general_purpose::STANDARD,
-            &capture.bytes_base64,
-        )
-        .unwrap();
+        let bytes = capture.decode_bytes().unwrap();
         let text = String::from_utf8_lossy(&bytes);
         if text.contains("n12") {
             assert!(
@@ -816,11 +804,7 @@ async fn capture_contains(client: &MuxClient, session: &str, pane: &str, needle:
         else {
             panic!("unexpected response");
         };
-        let bytes = base64::Engine::decode(
-            &base64::engine::general_purpose::STANDARD,
-            &capture.bytes_base64,
-        )
-        .unwrap();
+        let bytes = capture.decode_bytes().unwrap();
         let text = String::from_utf8_lossy(&bytes);
         if text.contains(needle) {
             return;
@@ -930,11 +914,7 @@ async fn capture_honors_window_targets() {
         else {
             panic!("unexpected response");
         };
-        let bytes = base64::Engine::decode(
-            &base64::engine::general_purpose::STANDARD,
-            &capture.bytes_base64,
-        )
-        .unwrap();
+        let bytes = capture.decode_bytes().unwrap();
         let text = String::from_utf8_lossy(&bytes);
         if text.contains("first-window-marker") {
             break;
@@ -1456,11 +1436,7 @@ async fn live_panes_move_across_sessions_without_restarting() {
         else {
             panic!("unexpected response");
         };
-        let bytes = base64::Engine::decode(
-            &base64::engine::general_purpose::STANDARD,
-            &capture.bytes_base64,
-        )
-        .unwrap();
+        let bytes = capture.decode_bytes().unwrap();
         let text = String::from_utf8_lossy(&bytes);
         if text.contains("mux-move-still-live") {
             break;
@@ -2251,11 +2227,7 @@ os.write(1, data.hex().encode())
         else {
             panic!("unexpected response");
         };
-        let bytes = base64::Engine::decode(
-            &base64::engine::general_purpose::STANDARD,
-            &capture.bytes_base64,
-        )
-        .unwrap();
+        let bytes = capture.decode_bytes().unwrap();
         let text = String::from_utf8_lossy(&bytes);
         if text.contains(&expected) {
             break;
@@ -2319,4 +2291,54 @@ async fn compressed_attach_snapshots_decode() {
         assert!(Instant::now() < deadline, "snapshot missing shell output");
     }
     client.detach().await.unwrap();
+}
+
+#[tokio::test]
+async fn compressed_capture_decodes_large_repetitive_output() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("compressed-capture".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let pane = created.pane_ids[0].clone();
+    client
+        .input(&pane, b"python3 -c 'print(\"x\"*8000)'\n")
+        .await
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let Response::Capture(capture) = client
+            .request(Request::Capture {
+                pane: Some(pane.to_string()),
+                session: Some(created.session_id.to_string()),
+                window: None,
+                format: hl_mux::model::CaptureFormat::Text,
+                trim: true,
+                unwrap: false,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        let bytes = capture.decode_bytes().unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        if text.matches('x').count() > 7_000 {
+            assert_eq!(capture.encoding.as_deref(), Some("lz4"));
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "capture missing repetitive output: {text}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
 }
