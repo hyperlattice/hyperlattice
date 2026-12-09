@@ -170,6 +170,7 @@ pub struct Model {
     pub tags: HashMap<SessionId, Vec<String>>,
     pub groups: HashMap<SessionId, String>,
     pub notes: HashMap<SessionId, String>,
+    pub snoozed: HashMap<SessionId, Option<DateTime<Utc>>>,
     pub transcripts: HashMap<SessionId, Transcript>,
     pub prompt_commands: HashMap<SessionId, Vec<PromptCommand>>,
     pub token_usage: HashMap<SessionId, TokenUsage>,
@@ -246,6 +247,7 @@ impl Model {
             tags: HashMap::new(),
             groups: HashMap::new(),
             notes: HashMap::new(),
+            snoozed: HashMap::new(),
             transcripts: HashMap::new(),
             prompt_commands: HashMap::new(),
             token_usage: HashMap::new(),
@@ -342,6 +344,7 @@ impl Model {
                 self.tags.remove(&session);
                 self.groups.remove(&session);
                 self.notes.remove(&session);
+                self.snoozed.remove(&session);
                 self.session_order_revision += 1;
                 self.forget_missing_sessions();
             }
@@ -351,6 +354,12 @@ impl Model {
                     self.acknowledged_failures.remove(&session);
                 }
                 self.status.insert(session, status);
+                if matches!(
+                    status,
+                    SessionStatus::WaitingPermission | SessionStatus::Failed
+                ) {
+                    self.wake_session(session);
+                }
             }
             EngineEvent::SessionConfig { session, config } => {
                 self.configs.insert(session, config);
@@ -382,6 +391,9 @@ impl Model {
                 }
                 if let Some(note) = self.notes.remove(&old) {
                     self.notes.entry(id).or_insert(note);
+                }
+                if let Some(snoozed) = self.snoozed.remove(&old) {
+                    self.snoozed.entry(id).or_insert(snoozed);
                 }
                 self.session_order_revision += 1;
                 if self.active == Some(old) {
@@ -476,6 +488,7 @@ impl Model {
                         | AgentEvent::UserMessage(_)
                 );
                 let error = matches!(&event, AgentEvent::Error(_));
+                let turn_ended = matches!(&event, AgentEvent::TurnEnded(_));
                 self.transcripts
                     .entry(session)
                     .or_default()
@@ -490,6 +503,12 @@ impl Model {
                 }
                 if self.active != Some(session) {
                     self.unread.insert(session);
+                    if !self.turn_running(session) {
+                        self.wake_session(session);
+                    }
+                }
+                if needs_input || error || turn_ended {
+                    self.wake_session(session);
                 }
             }
             EngineEvent::TokenUsage { session, usage } => {
@@ -786,6 +805,78 @@ impl Model {
             .collect();
     }
 
+    pub fn snooze_state(&self, session: SessionId) -> Option<Option<DateTime<Utc>>> {
+        self.snoozed.get(&session).copied()
+    }
+
+    pub fn is_snoozed(&self, session: SessionId) -> bool {
+        self.snooze_state(session)
+            .is_some_and(|until| until.is_none_or(|until| until > self.now))
+    }
+
+    pub fn snooze_session(&mut self, session: SessionId, until: Option<DateTime<Utc>>) -> bool {
+        if self.session(session).is_none() || self.snooze_state(session) == Some(until) {
+            return false;
+        }
+        self.snoozed.insert(session, until);
+        self.session_order_revision += 1;
+        true
+    }
+
+    pub fn wake_session(&mut self, session: SessionId) -> bool {
+        let changed = self.snoozed.remove(&session).is_some();
+        if changed {
+            self.session_order_revision += 1;
+        }
+        changed
+    }
+
+    pub fn wake_expired_snoozes(&mut self, now: DateTime<Utc>) -> Vec<SessionId> {
+        let expired: Vec<_> = self
+            .snoozed
+            .iter()
+            .filter_map(|(&session, until)| {
+                until.is_some_and(|until| until <= now).then_some(session)
+            })
+            .collect();
+        for session in &expired {
+            self.snoozed.remove(session);
+        }
+        if !expired.is_empty() {
+            self.session_order_revision += 1;
+        }
+        expired
+    }
+
+    pub fn apply_snooze_prefs(&mut self, prefs: &Prefs) {
+        self.snoozed.clear();
+        for (&session, value) in &prefs.snoozed_sessions {
+            let until = if value == "indefinite" {
+                Some(None)
+            } else {
+                DateTime::parse_from_rfc3339(value)
+                    .ok()
+                    .map(|at| Some(at.with_timezone(&Utc)))
+            };
+            if let Some(until) = until {
+                self.snoozed.insert(session, until);
+            }
+        }
+        self.session_order_revision += 1;
+    }
+
+    pub fn write_snooze_prefs(&self, prefs: &mut Prefs) {
+        prefs.snoozed_sessions = self
+            .snoozed
+            .iter()
+            .map(|(&session, until)| {
+                let value =
+                    until.map_or_else(|| "indefinite".to_owned(), |until| until.to_rfc3339());
+                (session, value)
+            })
+            .collect();
+    }
+
     pub fn session_note(&self, session: SessionId) -> Option<&str> {
         self.notes.get(&session).map(String::as_str)
     }
@@ -876,7 +967,10 @@ impl Model {
     pub fn attention_count(&self) -> usize {
         let counts = |session| {
             self.session(session).is_some_and(|meta| {
-                !meta.archived && Some(session) != self.active && self.attention(session).is_some()
+                !meta.archived
+                    && !self.is_snoozed(session)
+                    && Some(session) != self.active
+                    && self.attention(session).is_some()
             })
         };
         let mut count = self
@@ -905,6 +999,7 @@ impl Model {
         let mut inbox: Vec<_> = self
             .sessions()
             .filter(|session| !session.archived)
+            .filter(|session| !self.is_snoozed(session.id))
             .filter(|session| Some(session.id) != self.active)
             .filter_map(|session| self.attention(session.id).map(|need| (need, session)))
             .collect();
@@ -1529,6 +1624,59 @@ mod tests {
         assert!(model.session_group(replaced.id).is_none());
         model.apply(EngineEvent::SessionRemoved(second.id));
         assert!(model.session_group(second.id).is_none());
+    }
+
+    #[test]
+    fn snoozes_round_trip_migrate_and_wake_on_attention_or_expiry() {
+        let proj = project(1, "app");
+        let first = session(10, proj.id, 5, false);
+        let replaced = session(11, proj.id, 1, false);
+        let now = Utc::now();
+        let mut model = Model::new(now);
+        model.apply(EngineEvent::Snapshot(Snapshot {
+            accounts: Vec::new(),
+            projects: vec![proj],
+            sessions: vec![first.clone()],
+            usage: Vec::new(),
+            capabilities: Vec::new(),
+            workspace: None,
+        }));
+
+        let wake_at = now + chrono::Duration::hours(1);
+        assert!(model.snooze_session(first.id, Some(wake_at)));
+        assert!(model.is_snoozed(first.id));
+        let mut prefs = Prefs::default();
+        model.write_snooze_prefs(&mut prefs);
+        assert_eq!(prefs.snoozed_sessions[&first.id], wake_at.to_rfc3339());
+        let mut reloaded = Model::new(now);
+        reloaded.apply_snooze_prefs(&prefs);
+        assert!(reloaded.is_snoozed(first.id));
+
+        model.apply(EngineEvent::SessionReplaced {
+            old: first.id,
+            new: replaced.clone(),
+        });
+        assert!(model.is_snoozed(replaced.id));
+        model.apply(EngineEvent::SessionStatus {
+            session: replaced.id,
+            status: SessionStatus::WaitingPermission,
+        });
+        assert!(!model.is_snoozed(replaced.id));
+
+        assert!(model.snooze_session(replaced.id, None));
+        model.apply(EngineEvent::Agent {
+            session: replaced.id,
+            event: AgentEvent::TurnEnded(hl_core::StopReason::EndTurn),
+        });
+        assert!(!model.is_snoozed(replaced.id));
+
+        assert!(model.snooze_session(replaced.id, Some(now - chrono::Duration::seconds(1))));
+        assert!(!model.is_snoozed(replaced.id));
+        assert_eq!(model.wake_expired_snoozes(now), vec![replaced.id]);
+        assert!(model.snooze_session(replaced.id, None));
+        assert!(model.is_snoozed(replaced.id));
+        assert!(model.wake_expired_snoozes(now).is_empty());
+        assert!(model.is_snoozed(replaced.id));
     }
 
     #[test]

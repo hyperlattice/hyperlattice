@@ -200,6 +200,10 @@ pub fn commands() -> Vec<CommandSpec> {
         ),
         ("composer.queue", "Composer: queue a follow-up prompt"),
         (
+            "composer.sendAndNext",
+            "Composer: send the prompt and open the next chat",
+        ),
+        (
             "composer.research",
             "Composer: research a topic with math and diagrams",
         ),
@@ -1018,6 +1022,26 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     })];
                 }
                 return steer(state, cx, text);
+            }
+            "composer.sendAndNext" => {
+                let input = state.input.lines().join("\n");
+                let text = input.trim();
+                let plain_prompt = cx.active.is_some()
+                    && !text.is_empty()
+                    && !text.starts_with('/')
+                    && !text.starts_with('!')
+                    && cx
+                        .active
+                        .is_some_and(|session| !cx.model.turn_running(session));
+                let mut actions = submit_current_input(state, cx);
+                if plain_prompt
+                    && actions
+                        .iter()
+                        .any(|action| matches!(action, Action::SubmitPrompt { .. }))
+                {
+                    actions.push(Action::Command(Command::new("session.next")));
+                }
+                return actions;
             }
             "composer.queue" => {
                 if let Some(session) = command.target {
@@ -3093,6 +3117,7 @@ fn slash_usage(name: &str) -> &'static str {
         "rename" => " [title]",
         "tag" | "untag" | "filter-tag" => " [tag]",
         "session-group" | "filter-group" => " [group]",
+        "snooze" => " [duration]",
         "note" => " [text]",
         "export" | "import" => " [path]",
         "find" | "search-all" | "grep" | "recall" => " <text>",
@@ -3140,6 +3165,8 @@ const SLASH_NAMES: &[(&str, &str)] = &[
     ("filter-tag", "sidebar.filterTag"),
     ("filter-group", "sidebar.filterGroup"),
     ("session", "session.info"),
+    ("snooze", "session.snooze"),
+    ("wake", "session.wake"),
     ("archive", "session.archive"),
     ("unarchive", "session.unarchive"),
     ("archive-read", "sidebar.archiveRead"),

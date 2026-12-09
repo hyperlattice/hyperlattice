@@ -556,6 +556,12 @@ const DEFAULTS: &[(&str, &str, Option<&str>, Option<&str>)] = &[
     ),
     ("alt+s", "accounts.switch", None, Some("composerFocus")),
     ("ctrl+,", "settings.open", None, None),
+    (
+        "ctrl+enter",
+        "composer.sendAndNext",
+        None,
+        Some("composerFocus"),
+    ),
     ("ctrl+v", "composer.paste", None, Some("composerFocus")),
     ("alt+v", "composer.paste", None, Some("composerFocus")),
     ("ctrl+alt+v", "composer.paste", None, Some("composerFocus")),

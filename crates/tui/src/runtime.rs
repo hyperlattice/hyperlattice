@@ -233,7 +233,13 @@ struct Channels<'a> {
 }
 
 fn tick_needs_redraw(state: &AppState, now: chrono::DateTime<Utc>) -> bool {
-    if notices::has_visible(&state.notices) {
+    if notices::has_visible(&state.notices)
+        || state
+            .model
+            .snoozed
+            .values()
+            .any(|until| until.is_some_and(|until| until <= now))
+    {
         return true;
     }
     if now.timestamp() / 60 != state.model.now.timestamp() / 60 {
@@ -2716,6 +2722,24 @@ mod tests {
         assert!(needs_redraw(
             &state,
             &Action::Tick(now + Duration::minutes(1))
+        ));
+    }
+
+    #[test]
+    fn ticks_redraw_when_a_snooze_expires() {
+        let mut state = testing::booted(80, 24);
+        state.model.status.set_all(hl_core::SessionStatus::Idle);
+        let now = testing::now();
+        state.model.now = now;
+        let session = state.model.active.unwrap();
+        assert!(
+            state
+                .model
+                .snooze_session(session, Some(now + Duration::seconds(10)))
+        );
+        assert!(needs_redraw(
+            &state,
+            &Action::Tick(now + Duration::seconds(10))
         ));
     }
 
