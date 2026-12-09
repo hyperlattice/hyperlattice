@@ -45,6 +45,7 @@ pub struct Prefs {
     pub collapsed_projects: Vec<ProjectId>,
     pub pinned_sessions: Vec<SessionId>,
     pub sidebar_by_account: bool,
+    pub sidebar_by_group: bool,
     pub last_session: Option<SessionId>,
     pub theme: Option<String>,
     pub default_account: Option<AccountId>,
@@ -61,6 +62,7 @@ pub struct Prefs {
     pub templates: Vec<Template>,
     pub session_tags: BTreeMap<SessionId, Vec<String>>,
     pub session_notes: BTreeMap<SessionId, String>,
+    pub session_groups: BTreeMap<SessionId, String>,
     #[serde(default, deserialize_with = "deserialize_snoozed_sessions")]
     pub snoozed_sessions: BTreeMap<SessionId, SessionSnooze>,
 }
@@ -106,6 +108,7 @@ impl Default for Prefs {
             collapsed_projects: Vec::new(),
             pinned_sessions: Vec::new(),
             sidebar_by_account: false,
+            sidebar_by_group: false,
             last_session: None,
             theme: None,
             default_account: None,
@@ -122,6 +125,7 @@ impl Default for Prefs {
             templates: Vec::new(),
             session_tags: BTreeMap::new(),
             session_notes: BTreeMap::new(),
+            session_groups: BTreeMap::new(),
             snoozed_sessions: BTreeMap::new(),
         }
     }
@@ -179,6 +183,7 @@ mod tests {
             collapsed_projects: vec![ProjectId::from_u128(7)],
             pinned_sessions: vec![SessionId::from_u128(11)],
             sidebar_by_account: true,
+            sidebar_by_group: false,
             last_session: Some(SessionId::from_u128(9)),
             theme: Some("light".into()),
             default_account: Some(AccountId::from_u128(3)),
@@ -221,6 +226,10 @@ mod tests {
             session_notes: BTreeMap::from([(
                 SessionId::from_u128(11),
                 "investigate billing regression".into(),
+            )]),
+            session_groups: BTreeMap::from([(
+                SessionId::from_u128(11),
+                "Release validation".into(),
             )]),
             snoozed_sessions: BTreeMap::from([
                 (
