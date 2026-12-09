@@ -190,6 +190,7 @@ hyperlattice mux --server tcp://host.example:7411 --token <token> attach build
 | `Ctrl+C` | Close a menu, interrupt a turn, or clear an idle draft |
 | `Ctrl+D` or `Ctrl+Q` | Exit from an empty, idle prompt with `Ctrl+D`. Exit from any pane with `Ctrl+Q`. |
 | `/` | List commands such as `/new`, `/resume`, `/model`, and `/permissions` |
+| `@` | Mention a project file, or insert another project folder path into the prompt |
 | `/note [text]` | Attach a searchable note to the current session; submit an empty note to clear it |
 | `Alt+P` and `Shift+Tab` | Open the model or permission picker |
 | `Ctrl+P` or `Ctrl+Shift+P` | Search commands, projects, sessions, and settings. Use `Ctrl+Shift+P` when the shell has focus. |

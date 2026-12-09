@@ -1228,14 +1228,16 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 state.mention_request = None;
                 return Vec::new();
             };
+            let projects = cx.model.projects().map(|project| {
+                let root = project.root.to_string_lossy().into_owned();
+                Item::new(root.clone(), project.name.clone())
+                    .detail(format!("Project folder · {root}"))
+            });
+            let files = paths.into_iter().map(|path| Item::new(path.clone(), path));
             return vec![Action::OpenPicker(Spec {
                 title: "Mention a project file".into(),
                 kind: Kind::Search {
-                    items: paths
-                        .into_iter()
-                        .map(|path| Item::new(path.clone(), path))
-                        .collect::<Vec<_>>()
-                        .into(),
+                    items: projects.chain(files).collect::<Vec<_>>().into(),
                     initial,
                 },
                 purpose: Purpose::Module {
@@ -1283,9 +1285,12 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 && let Some(session) = cx.active_session().filter(|session| session.id == id)
                 && let Some(query) = mention_query(state, row, start) =>
         {
-            state
-                .attachments
-                .push(Attachment::File(session.cwd.join(PathBuf::from(&value))));
+            let path = PathBuf::from(&value);
+            if !path.is_absolute() {
+                state
+                    .attachments
+                    .push(Attachment::File(session.cwd.join(path)));
+            }
             state
                 .input
                 .move_cursor(CursorMove::Jump(row as u16, (start + 1) as u16));
@@ -4950,6 +4955,29 @@ mod tests {
             })),
             "{effects:?}"
         );
+    }
+
+    #[test]
+    fn a_project_mention_inserts_the_folder_without_attaching_it() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active_session().unwrap().clone();
+        type_text(&mut state, "@hyp");
+        update(
+            &mut state,
+            Action::Composer(Msg::Files {
+                session: session.id,
+                paths: vec!["src/lib.rs".into()],
+            }),
+        );
+
+        press(&mut state, "enter");
+
+        assert_eq!(
+            super::draft_text(&state.composer).as_deref(),
+            Some("@/home/dev/code/hyperlattice ")
+        );
+        assert!(state.composer.attachments.is_empty());
     }
 
     #[test]
