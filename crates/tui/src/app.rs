@@ -860,6 +860,50 @@ fn retarget(state: &mut AppState, target: Option<terminal::PaneId>) -> Vec<Actio
     actions
 }
 
+fn attention_agent_event(event: &AgentEvent) -> bool {
+    !matches!(
+        event,
+        AgentEvent::TextItemStarted
+            | AgentEvent::PermissionResolved { .. }
+            | AgentEvent::TurnEnded(_)
+    )
+}
+
+fn apply_snooze_maintenance(
+    state: &mut AppState,
+    check_due: bool,
+    attention_event: Option<(SessionId, sidebar::AttentionEvent)>,
+) -> Vec<Action> {
+    let mut changed = false;
+    let mut woke_count = 0;
+    if check_due {
+        let due = sidebar::wake_due(&mut state.sidebar, &state.model);
+        changed |= due.changed();
+        woke_count += due.woke.len();
+    }
+    if let Some((session, event)) = attention_event
+        && sidebar::wake_for_attention_change(&mut state.sidebar, &state.model, session, event)
+    {
+        changed = true;
+        woke_count += 1;
+    }
+    let mut actions = Vec::new();
+    if changed {
+        actions.push(Action::Effect(Effect::SavePrefs));
+    }
+    if woke_count > 0 {
+        actions.push(notice(
+            NoticeLevel::Info,
+            if woke_count == 1 {
+                "A snoozed chat woke.".to_owned()
+            } else {
+                format!("{woke_count} snoozed chats woke.")
+            },
+        ));
+    }
+    actions
+}
+
 fn run(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) {
     let mut queue = VecDeque::from([action]);
     while let Some(action) = queue.pop_front() {
@@ -880,19 +924,8 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
         }
         Action::Tick(now) => {
             state.model.now = now;
-            let woke = sidebar::wake_due(&mut state.sidebar, &state.model);
             let mut actions = notices::update(&mut state.notices, notices::Msg::Tick, &cx!(state));
-            if !woke.is_empty() {
-                actions.push(Action::Effect(Effect::SavePrefs));
-                actions.push(notice(
-                    NoticeLevel::Info,
-                    if woke.len() == 1 {
-                        "A snoozed chat woke.".to_owned()
-                    } else {
-                        format!("{} snoozed chats woke.", woke.len())
-                    },
-                ));
-            }
+            actions.extend(apply_snooze_maintenance(state, true, None));
             actions
         }
         Action::Engine(event) => on_engine(state, event),
@@ -1685,7 +1718,26 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
             format!("Could not recall that chat: {error}"),
         ));
     }
+    let attention_event = match &event {
+        EngineEvent::Agent { session, event } if attention_agent_event(event) => {
+            Some((*session, sidebar::AttentionEvent::Activity))
+        }
+        EngineEvent::History { session, .. } => {
+            Some((*session, sidebar::AttentionEvent::Hydration))
+        }
+        EngineEvent::SessionStatus { session, .. } => {
+            Some((*session, sidebar::AttentionEvent::Status))
+        }
+        _ => None,
+    };
+    let check_due = is_snapshot
+        || matches!(
+            &event,
+            EngineEvent::SessionRemoved(_) | EngineEvent::SessionReplaced { .. }
+        )
+        || matches!(&event, EngineEvent::SessionUpserted(meta) if meta.archived);
     state.model.apply(event);
+    follow_ups.extend(apply_snooze_maintenance(state, check_due, attention_event));
     if let Some(session) = auto_verify_session
         && let Some(meta) = state.model.session(session)
         && state.auto_verify.iter().any(|cwd| cwd == &meta.cwd)
@@ -1724,7 +1776,10 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
                     let restored = state
                         .restore_session
                         .take()
-                        .filter(|session| state.model.session(*session).is_some())
+                        .filter(|session| {
+                            state.model.session(*session).is_some()
+                                && !sidebar::is_snoozed(&state.sidebar, *session)
+                        })
                         .or_else(|| {
                             sidebar::sessions_in_order(&state.sidebar, &state.model)
                                 .first()
@@ -2534,7 +2589,7 @@ fn finish_snooze(
             "That chat is no longer available.",
         )];
     }
-    sidebar::snooze(&mut state.sidebar, session, until);
+    sidebar::snooze(&mut state.sidebar, &state.model, session, until);
     let mut actions = vec![
         Action::Effect(Effect::SavePrefs),
         notice(
@@ -3384,10 +3439,13 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
         },
         "session.snooze" => target_session(state, &command).map(|session| snooze_picker(state, session)),
         "session.wake" => match &command.arg {
-            Some(arg) => arg
-                .parse::<SessionId>()
-                .ok()
-                .map(|session| wake_session(state, session)),
+            Some(arg) => Some(match arg.parse::<SessionId>() {
+                Ok(session) => wake_session(state, session),
+                Err(_) => vec![notice(
+                    NoticeLevel::Warning,
+                    "Usage: /wake [chat id]",
+                )],
+            }),
             None => Some(wake_picker(state)),
         },
         "session.archive" => target_session(state, &command)
@@ -4651,7 +4709,7 @@ pub fn view(state: &AppState, frame: &mut Frame) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::{booted, press, render, type_text};
+    use crate::testing::{booted, press, render, type_text, with_prefs};
     use hl_core::{AgentQuestion, RequestId};
 
     #[test]
@@ -5545,18 +5603,137 @@ mod tests {
         press(&mut state, "enter");
         assert!(sidebar::is_snoozed(&state.sidebar, background));
 
-        update(
+        let effects = update(
             &mut state,
             Action::Engine(EngineEvent::Agent {
                 session: background,
                 event: AgentEvent::TextDelta("more".into()),
             }),
         );
-        let now = state.model.now;
-        let effects = update(&mut state, Action::Tick(now));
         assert!(effects.contains(&Effect::SavePrefs));
         assert!(!sidebar::is_snoozed(&state.sidebar, background));
         assert!(sidebar::sessions_in_order(&state.sidebar, &state.model).contains(&background));
+    }
+
+    #[test]
+    fn existing_attention_does_not_immediately_wake_a_snoozed_chat() {
+        let mut state = booted(100, 30);
+        let session = SessionId::from_u128(0xC01);
+        assert!(state.model.attention(session).is_some());
+        update(
+            &mut state,
+            Action::Command(Command::with_arg("session.snooze", session.to_string())),
+        );
+        press(&mut state, "enter");
+        assert!(sidebar::is_snoozed(&state.sidebar, session));
+
+        let now = state.model.now;
+        let effects = update(&mut state, Action::Tick(now));
+        assert!(!effects.contains(&Effect::SavePrefs));
+        assert!(sidebar::is_snoozed(&state.sidebar, session));
+
+        let effects = update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::Error(hl_core::ProviderError {
+                    message: "new failure".into(),
+                    retryable: false,
+                }),
+            }),
+        );
+        assert!(effects.contains(&Effect::SavePrefs));
+        assert!(!sidebar::is_snoozed(&state.sidebar, session));
+    }
+
+    #[test]
+    fn startup_ticks_do_not_prune_snoozes_or_restore_them_as_active() {
+        let session = SessionId::from_u128(0xC10);
+        let mut prefs = Prefs {
+            last_session: Some(session),
+            ..Prefs::default()
+        };
+        prefs.snoozed_sessions.insert(
+            session,
+            crate::prefs::SnoozedSession {
+                until: None,
+                attention: crate::prefs::SnoozeAttention::default(),
+            },
+        );
+        let mut state = with_prefs(100, 30, prefs);
+        let now = state.model.now;
+        let effects = update(&mut state, Action::Tick(now));
+        assert!(!effects.contains(&Effect::SavePrefs));
+        assert!(sidebar::is_snoozed(&state.sidebar, session));
+
+        for event in hl_engine::fake::fixture(crate::testing::now()).startup_events() {
+            update(&mut state, Action::Engine(event));
+        }
+        assert!(sidebar::is_snoozed(&state.sidebar, session));
+        assert_ne!(state.model.active, Some(session));
+    }
+
+    #[test]
+    fn unread_output_present_before_snooze_does_not_wake_when_the_turn_ends() {
+        let mut state = booted(100, 30);
+        let session = SessionId::from_u128(0xC10);
+        state.model.unread.insert(session);
+        state.model.status.insert(session, SessionStatus::Running);
+        update(
+            &mut state,
+            Action::Command(Command::with_arg("session.snooze", session.to_string())),
+        );
+        press(&mut state, "enter");
+        assert!(sidebar::is_snoozed(&state.sidebar, session));
+
+        let effects = update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionStatus {
+                session,
+                status: SessionStatus::Idle,
+            }),
+        );
+        assert!(!effects.contains(&Effect::SavePrefs));
+        assert!(sidebar::is_snoozed(&state.sidebar, session));
+
+        let effects = update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::TextDelta("new output".into()),
+            }),
+        );
+        assert!(effects.contains(&Effect::SavePrefs));
+        assert!(!sidebar::is_snoozed(&state.sidebar, session));
+    }
+
+    #[test]
+    fn invalid_wake_arguments_show_a_usage_warning() {
+        let mut state = booted(100, 30);
+        type_text(&mut state, "/wake nope");
+        press(&mut state, "enter");
+        assert!(render(&state).contains("Usage: /wake [chat id]"));
+    }
+
+    #[test]
+    fn existing_attention_baseline_survives_restart_without_waking() {
+        let session = SessionId::from_u128(0xC01);
+        let mut original = booted(100, 30);
+        update(
+            &mut original,
+            Action::Command(Command::with_arg("session.snooze", session.to_string())),
+        );
+        press(&mut original, "enter");
+        assert!(sidebar::is_snoozed(&original.sidebar, session));
+        let mut prefs = original.prefs();
+        prefs.last_session = Some(session);
+
+        let mut restarted = with_prefs(100, 30, prefs);
+        for event in hl_engine::fake::fixture(crate::testing::now()).startup_events() {
+            update(&mut restarted, Action::Engine(event));
+        }
+        assert!(sidebar::is_snoozed(&restarted.sidebar, session));
+        assert_ne!(restarted.model.active, Some(session));
     }
 
     #[test]

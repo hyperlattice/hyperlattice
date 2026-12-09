@@ -7,7 +7,9 @@ use crate::paths::Paths;
 use crate::prefs::Prefs;
 use crate::prompt_history;
 use crate::theme::{ColorDepth, Theme};
-use crate::{composer, inspector, notices, review, settings, terminal as shell, transcript};
+use crate::{
+    composer, inspector, notices, review, settings, sidebar, terminal as shell, transcript,
+};
 use chrono::Utc;
 use eyre::Result;
 use futures_util::StreamExt;
@@ -237,6 +239,10 @@ fn tick_needs_redraw(state: &AppState, now: chrono::DateTime<Utc>) -> bool {
         return true;
     }
     if now.timestamp() / 60 != state.model.now.timestamp() / 60 {
+        return true;
+    }
+    let soon = now + chrono::Duration::milliseconds(TICK.as_millis() as i64);
+    if sidebar::earliest_snooze_deadline(&state.sidebar).is_some_and(|deadline| deadline <= soon) {
         return true;
     }
     let frame = |at: chrono::DateTime<Utc>| {
@@ -2716,6 +2722,25 @@ mod tests {
         assert!(needs_redraw(
             &state,
             &Action::Tick(now + Duration::minutes(1))
+        ));
+    }
+
+    #[test]
+    fn imminent_snooze_deadlines_make_idle_ticks_significant() {
+        let mut state = testing::booted(80, 24);
+        state.model.status.set_all(hl_core::SessionStatus::Idle);
+        let now = testing::now();
+        state.model.now = now;
+        let session = state.model.active.unwrap();
+        sidebar::snooze(
+            &mut state.sidebar,
+            &state.model,
+            session,
+            Some(now + Duration::milliseconds(300)),
+        );
+        assert!(needs_redraw(
+            &state,
+            &Action::Tick(now + Duration::milliseconds(100))
         ));
     }
 

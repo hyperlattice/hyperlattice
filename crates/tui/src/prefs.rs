@@ -25,9 +25,33 @@ pub struct CommandUse {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
+pub struct SnoozeAttention {
+    pub unread: bool,
+    pub waiting: bool,
+    pub failed: bool,
+    pub transcript_items: usize,
+    pub errors: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<String>,
+}
+
+impl SnoozeAttention {
+    fn is_empty(&self) -> bool {
+        self == &Self::default()
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SnoozedSession {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub until: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "SnoozeAttention::is_empty")]
+    pub attention: SnoozeAttention,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -154,6 +178,16 @@ mod tests {
                                 .unwrap()
                                 .with_timezone(&Utc),
                         ),
+                        attention: SnoozeAttention {
+                            unread: true,
+                            waiting: true,
+                            failed: false,
+                            transcript_items: 7,
+                            errors: 1,
+                            permission: Some("permission-1".into()),
+                            question: None,
+                            plan: None,
+                        },
                     },
                 ),
                 (SessionId::from_u128(12), SnoozedSession::default()),

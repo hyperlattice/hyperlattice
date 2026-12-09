@@ -2,7 +2,7 @@ use crate::app::{Action, Effect, Focus, UpdateCx, ViewCx};
 use crate::commands::{Command, CommandSpec};
 use crate::model::{Model, StatusMark, normalize_tag};
 use crate::picker::{self, Kind, Purpose, Spec};
-use crate::prefs::Prefs;
+use crate::prefs::{Prefs, SnoozeAttention};
 use crate::{theme::Role, ui};
 use hl_core::{
     AccountId, AccountSlot, EngineCommand, Notice, NoticeLevel, ProjectId, SessionId,
@@ -22,13 +22,19 @@ const INITIAL_SESSIONS: usize = 10;
 const ARCHIVE_READ: &str = "archive-read";
 
 #[derive(Clone, Debug)]
+struct Snooze {
+    until: Option<chrono::DateTime<chrono::Utc>>,
+    attention: SnoozeAttention,
+}
+
+#[derive(Clone, Debug)]
 pub struct State {
     open: bool,
     cursor: Option<Row>,
     collapsed: HashSet<ProjectId>,
     expanded: HashSet<ProjectId>,
     pinned: HashSet<SessionId>,
-    snoozed: HashMap<SessionId, Option<chrono::DateTime<chrono::Utc>>>,
+    snoozed: HashMap<SessionId, Snooze>,
     tag_filter: Option<String>,
     menu: Option<Menu>,
     usage_offset: usize,
@@ -270,6 +276,27 @@ fn uncached_rows(state: &State, model: &Model) -> Vec<Row> {
         if state.collapsed.contains(&project.id) {
             continue;
         }
+        if state.pinned.is_empty()
+            && !state.snoozed.is_empty()
+            && !state.expanded.contains(&project.id)
+        {
+            let mut limited: Vec<_> = sessions
+                .into_iter()
+                .filter(|session| !state.snoozed.contains_key(&session.id))
+                .take(INITIAL_SESSIONS + 1)
+                .collect();
+            let show_more = limited.len() > INITIAL_SESSIONS;
+            limited.truncate(INITIAL_SESSIONS);
+            rows.extend(limited.into_iter().map(|session| Row::Session(session.id)));
+            if show_more {
+                rows.push(Row::More(project.id));
+            }
+            continue;
+        }
+        let mut sessions = sessions;
+        if !state.snoozed.is_empty() {
+            sessions.retain(|session| !state.snoozed.contains_key(&session.id));
+        }
         let (sessions, pinned) = if state.pinned.is_empty() {
             (sessions, 0)
         } else {
@@ -316,8 +343,57 @@ fn rows(state: &State, model: &Model) -> Rc<Vec<Row>> {
     rows
 }
 
-pub fn snooze(state: &mut State, session: SessionId, until: Option<chrono::DateTime<chrono::Utc>>) {
-    state.snoozed.insert(session, until);
+fn attention_snapshot(model: &Model, session: SessionId) -> SnoozeAttention {
+    let transcript = model.transcripts.get(&session);
+    SnoozeAttention {
+        unread: model.unread.contains(&session),
+        waiting: model.attention_pending.contains(&session)
+            || model.status_of(session) == SessionStatus::WaitingPermission,
+        failed: model.status_of(session) == SessionStatus::Failed,
+        transcript_items: transcript.map_or(0, |transcript| transcript.items.len()),
+        errors: transcript.map_or(0, |transcript| {
+            transcript
+                .items
+                .iter()
+                .filter(|item| matches!(item, crate::transcript::Item::Error(_)))
+                .count()
+        }),
+        permission: transcript
+            .and_then(|transcript| transcript.pending_permission())
+            .map(|prompt| prompt.id.to_string()),
+        question: transcript
+            .and_then(|transcript| transcript.pending_question())
+            .map(|prompt| prompt.id.to_string()),
+        plan: transcript
+            .and_then(|transcript| transcript.pending_plan())
+            .map(|prompt| prompt.proposal.id.to_string()),
+    }
+}
+
+fn new_attention_evidence(before: &SnoozeAttention, current: &SnoozeAttention) -> bool {
+    current.transcript_items > before.transcript_items
+        || current.errors > before.errors
+        || (!before.unread && current.unread)
+        || (!before.waiting && current.waiting)
+        || (!before.failed && current.failed)
+        || (current.permission != before.permission && current.permission.is_some())
+        || (current.question != before.question && current.question.is_some())
+        || (current.plan != before.plan && current.plan.is_some())
+}
+
+pub fn snooze(
+    state: &mut State,
+    model: &Model,
+    session: SessionId,
+    until: Option<chrono::DateTime<chrono::Utc>>,
+) {
+    state.snoozed.insert(
+        session,
+        Snooze {
+            until,
+            attention: attention_snapshot(model, session),
+        },
+    );
     state.shape_revision += 1;
 }
 
@@ -329,8 +405,7 @@ pub fn wake(state: &mut State, session: SessionId) -> bool {
     woke
 }
 
-#[cfg(test)]
-pub fn is_snoozed(state: &State, session: SessionId) -> bool {
+pub(crate) fn is_snoozed(state: &State, session: SessionId) -> bool {
     state.snoozed.contains_key(&session)
 }
 
@@ -338,33 +413,103 @@ pub fn snoozed_sessions(state: &State) -> Vec<(SessionId, Option<chrono::DateTim
     let mut sessions: Vec<_> = state
         .snoozed
         .iter()
-        .map(|(id, until)| (*id, *until))
+        .map(|(id, snooze)| (*id, snooze.until))
         .collect();
     sessions.sort_unstable();
     sessions
 }
 
-pub fn wake_due(state: &mut State, model: &Model) -> Vec<SessionId> {
-    let now = model.now;
-    let entries: Vec<_> = state
-        .snoozed
-        .iter()
-        .map(|(id, until)| (*id, *until))
-        .collect();
-    let mut woke = Vec::new();
-    for (session, until) in entries {
-        let should_wake = match model.session(session) {
-            None => true,
-            Some(meta) if meta.archived => true,
-            Some(_) => {
-                until.is_some_and(|until| until <= now) || model.attention(session).is_some()
-            }
-        };
-        if should_wake && wake(state, session) {
-            woke.push(session);
-        }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AttentionEvent {
+    Activity,
+    Hydration,
+    Status,
+}
+
+pub fn wake_for_attention_change(
+    state: &mut State,
+    model: &Model,
+    session: SessionId,
+    event: AttentionEvent,
+) -> bool {
+    let Some(snooze) = state.snoozed.get(&session) else {
+        return false;
+    };
+    if model.session(session).is_none_or(|meta| meta.archived) {
+        return false;
     }
-    woke
+    let evidence = match event {
+        AttentionEvent::Activity => true,
+        AttentionEvent::Hydration => {
+            let current = attention_snapshot(model, session);
+            new_attention_evidence(&snooze.attention, &current)
+        }
+        AttentionEvent::Status => {
+            (!snooze.attention.waiting
+                && (model.attention_pending.contains(&session)
+                    || model.status_of(session) == SessionStatus::WaitingPermission))
+                || (!snooze.attention.failed && model.status_of(session) == SessionStatus::Failed)
+                || (!snooze.attention.unread && model.unread.contains(&session))
+        }
+    };
+    if !evidence {
+        return false;
+    }
+    state.snoozed.remove(&session);
+    state.shape_revision += 1;
+    true
+}
+
+pub(crate) struct WakeDue {
+    pub woke: Vec<SessionId>,
+    pub pruned: Vec<SessionId>,
+}
+
+impl WakeDue {
+    pub(crate) fn changed(&self) -> bool {
+        !self.woke.is_empty() || !self.pruned.is_empty()
+    }
+}
+
+pub fn wake_due(state: &mut State, model: &Model) -> WakeDue {
+    let mut result = WakeDue {
+        woke: Vec::new(),
+        pruned: Vec::new(),
+    };
+    if state.snoozed.is_empty() {
+        return result;
+    }
+    let now = model.now;
+    state.snoozed.retain(|session, snooze| {
+        let Some(meta) = model.session(*session) else {
+            if model.snapshot_loaded {
+                result.pruned.push(*session);
+                return false;
+            }
+            return true;
+        };
+        if meta.archived {
+            result.pruned.push(*session);
+            return false;
+        }
+        if snooze.until.is_some_and(|until| until <= now) {
+            result.woke.push(*session);
+            return false;
+        }
+        true
+    });
+    if result.changed() {
+        state.shape_revision += 1;
+    }
+    result
+}
+
+pub(crate) fn earliest_snooze_deadline(state: &State) -> Option<chrono::DateTime<chrono::Utc>> {
+    state
+        .snoozed
+        .values()
+        .filter_map(|snooze| snooze.until)
+        .min()
 }
 
 pub fn commands() -> Vec<CommandSpec> {
@@ -403,7 +548,15 @@ pub fn apply_prefs(state: &mut State, prefs: &Prefs) {
     state.snoozed = prefs
         .snoozed_sessions
         .iter()
-        .map(|(session, snooze)| (*session, snooze.until))
+        .map(|(session, snooze)| {
+            (
+                *session,
+                Snooze {
+                    until: snooze.until,
+                    attention: snooze.attention.clone(),
+                },
+            )
+        })
         .collect();
     state.by_account = prefs.sidebar_by_account;
     state.shape_revision += 1;
@@ -418,7 +571,15 @@ pub fn write_prefs(state: &State, prefs: &mut Prefs) {
     prefs.snoozed_sessions = state
         .snoozed
         .iter()
-        .map(|(session, until)| (*session, crate::prefs::SnoozedSession { until: *until }))
+        .map(|(session, snooze)| {
+            (
+                *session,
+                crate::prefs::SnoozedSession {
+                    until: snooze.until,
+                    attention: snooze.attention.clone(),
+                },
+            )
+        })
         .collect();
     prefs.sidebar_by_account = state.by_account;
 }
@@ -1427,7 +1588,7 @@ pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
 
 #[cfg(test)]
 mod tests {
-    use super::{INITIAL_SESSIONS, Row, rows, sessions_in_order};
+    use super::{INITIAL_SESSIONS, Row, rows, sessions_in_order, snooze};
     use crate::app::{Action, Effect, update};
     use crate::commands::Command;
     use crate::testing::{booted, press, render, type_text};
@@ -1459,6 +1620,14 @@ mod tests {
             },
         );
         assert!(row(&state).contains('✓'));
+    }
+
+    #[test]
+    fn snoozed_chats_leave_the_default_project_rows() {
+        let mut state = booted(100, 30);
+        let session = state.model.active.unwrap();
+        snooze(&mut state.sidebar, &state.model, session, None);
+        assert!(!rows(&state.sidebar, &state.model).contains(&Row::Session(session)));
     }
 
     #[test]
