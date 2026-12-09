@@ -618,14 +618,22 @@ fn archive_read(state: &State, cx: &UpdateCx, confirmed: &str) -> Vec<Action> {
         return no_read_idle_chats();
     }
     let count = candidates.len();
+    let undo_ops: Vec<crate::app::UndoOp> = candidates
+        .iter()
+        .map(|session| crate::app::UndoOp::Unarchive { session: *session })
+        .collect();
     let mut actions: Vec<Action> = candidates
         .into_iter()
         .map(|session| Action::Effect(Effect::Engine(EngineCommand::ArchiveSession { session })))
         .collect();
     actions.push(notify(
         NoticeLevel::Success,
-        format!("Archived {}. /unarchive restores them.", chats(count)),
+        format!("Archived {}. Ctrl+Z undoes this.", chats(count)),
     ));
+    actions.push(crate::app::Action::RecordUndo {
+        label: format!("archive of {}", chats(count)),
+        ops: undo_ops,
+    });
     actions
 }
 
@@ -1058,7 +1066,10 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                             text: format!("{state_word} group {name}. Ctrl+Z undoes this."),
                         }),
                         crate::app::Action::RecordUndo {
-                            label: format!("{} of group {name}", state_word.to_lowercase()),
+                            label: format!(
+                                "{} of group {name}",
+                                if pinned { "pin" } else { "unpin" }
+                            ),
                             ops: vec![crate::app::UndoOp::SetGroupPinned {
                                 group,
                                 pinned: !pinned,

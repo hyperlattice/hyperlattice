@@ -28,6 +28,7 @@ pub enum Msg {
     Tick,
     Command(Command),
     Mouse(MouseEvent),
+    DismissUndoable,
 }
 
 pub fn commands() -> Vec<CommandSpec> {
@@ -63,6 +64,15 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             });
         }
         Msg::Tick => state.entries.retain(|entry| entry.expires > cx.model.now),
+        Msg::DismissUndoable => {
+            if state
+                .entries
+                .back()
+                .is_some_and(|entry| entry.notice.text.contains("undoes this"))
+            {
+                state.entries.pop_back();
+            }
+        }
         Msg::Command(command) if command.id == "notices.dismiss" => {
             state.entries.pop_front();
         }

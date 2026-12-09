@@ -82,6 +82,7 @@ fn lines(keymap: &Keymap) -> Vec<Line> {
         literal("Alt+1..9", "Jump to a chat by number"),
         literal("/snooze", "Hide a chat until later"),
         literal("/wake", "Bring a snoozed chat back"),
+        bound("session.undo", "Ctrl+Z", "Undo a snooze, archive, or pin"),
         bound("session.tree", "Ctrl+Shift+T", "Conversation tree"),
         Line::Section("Split screen"),
         literal("/spawn", "Add a shell or agent pane"),
