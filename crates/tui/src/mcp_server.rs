@@ -96,7 +96,6 @@ pub async fn serve(context: OrchestrateContext) -> Result<()> {
     let mut input = BufReader::new(tokio::io::stdin()).lines();
     let output = Arc::new(tokio::sync::Mutex::new(tokio::io::stdout()));
     let mut state = ServerState::new(&context);
-    let mut wait_tasks = Vec::new();
     while let Some(line) = input.next_line().await? {
         if line.trim().is_empty() {
             continue;
@@ -108,10 +107,10 @@ pub async fn serve(context: OrchestrateContext) -> Result<()> {
             let message = message.clone();
             let context = context.clone();
             let output = Arc::clone(&output);
-            wait_tasks.push(tokio::spawn(async move {
+            tokio::spawn(async move {
                 let response = handle_wait_message(context, message).await;
                 let _ = write_response(&output, response).await;
-            }));
+            });
             continue;
         }
         let response = match parsed {
@@ -125,9 +124,6 @@ pub async fn serve(context: OrchestrateContext) -> Result<()> {
         if let Some(response) = response {
             write_response(&output, response).await?;
         }
-    }
-    for task in wait_tasks {
-        let _ = task.await;
     }
     Ok(())
 }
@@ -145,7 +141,8 @@ async fn write_response(
 }
 
 fn is_wait_call(message: &Value) -> bool {
-    message.get("method").and_then(Value::as_str) == Some("tools/call")
+    message.get("id").is_some()
+        && message.get("method").and_then(Value::as_str) == Some("tools/call")
         && message
             .get("params")
             .and_then(|params| params.get("name"))

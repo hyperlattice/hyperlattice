@@ -485,7 +485,9 @@ impl OrchestratorStore {
     pub fn request_worker_cancellation(&mut self, label: &str) -> Result<WorkerRecord> {
         let _lock = self.lock()?;
         let mut worker = self.worker(label)?;
-        if worker.status.terminal() || worker.output.cancel_requested {
+        if worker.status.terminal()
+            || (worker.output.cancel_requested && cancellation_request_active(&worker))
+        {
             return Ok(worker);
         }
         if matches!(&worker.driver, WorkerDriver::PtyMux { pane: None, .. }) {
