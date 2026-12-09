@@ -1238,7 +1238,8 @@ impl Row {
         match &self.storage {
             RowStorage::Fresh(_) => {}
             RowStorage::Plain(bytes) => {
-                let mut end = bytes.len().min(width);
+                let logical_len = plain_logical_len(bytes, self.dirty, self.fresh_len);
+                let mut end = logical_len.min(width);
                 while end > 0 && bytes[end - 1] == 0 {
                     end -= 1;
                 }
@@ -1323,13 +1324,18 @@ impl Row {
 
     pub fn write_contents(&self, contents: &mut String, start: u16, width: u16, wrapping: bool) {
         let plain_bytes = match &self.storage {
-            RowStorage::Plain(bytes) => Some(bytes.as_slice()),
-            RowStorage::StyledPlain { bytes, .. } if !self.dirty => Some(&bytes[..]),
+            RowStorage::Plain(bytes) => Some((
+                bytes.as_slice(),
+                plain_logical_len(bytes, self.dirty, self.fresh_len),
+            )),
+            RowStorage::StyledPlain { bytes, .. } if !self.dirty => Some((&bytes[..], bytes.len())),
             _ => None,
         };
-        if let Some(bytes) = plain_bytes {
+        if let Some((bytes, logical_len)) = plain_bytes {
             let start_index = usize::from(start);
-            let end_index = start_index.saturating_add(usize::from(width)).min(bytes.len());
+            let end_index = start_index
+                .saturating_add(usize::from(width))
+                .min(logical_len);
             let mut wrote = false;
             if start_index < end_index {
                 let range = &bytes[start_index..end_index];

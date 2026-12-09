@@ -716,6 +716,19 @@ mod tests {
     }
 
     #[test]
+    fn capture_does_not_reuse_stale_plain_row_bytes() {
+        let mut parser = vt100::Parser::new(24, 80, 2000);
+        let input = vec![b'x'; 8192];
+        parser.process(&input);
+        let text = capture_text(parser.screen(), false, false);
+        assert_eq!(text.chars().filter(|c| *c == 'x').count(), input.len());
+        let lines: Vec<_> = text.lines().collect();
+        assert_eq!(lines.len(), 103);
+        assert!(lines[..102].iter().all(|line| line.len() == 80));
+        assert_eq!(lines[102].len(), 32);
+    }
+
+    #[test]
     fn printable_fast_path_is_chunking_invariant() {
         let mut input = vec![b'x'; 2000];
         input.extend_from_slice(b"\r\n\x1b[1;32mok\x1b[m rest");
