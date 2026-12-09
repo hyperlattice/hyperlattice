@@ -6,7 +6,7 @@ cleanup. Cold-cache samples are created by deleting the fixture's private cache
 before each one-shot cached run; warm samples reuse that cache explicitly.
 """
 
-import argparse, json, os, platform, shutil, statistics, subprocess, time
+import argparse, json, os, platform, shutil, statistics, subprocess, threading, time
 from pathlib import Path
 
 
@@ -65,16 +65,70 @@ def parse_time(stderr):
     return elapsed, peak
 
 
+def process_rows():
+    result = run(['ps', '-axo', 'pid=,ppid=,rss='])
+    if result.returncode != 0:
+        return {}
+    rows = {}
+    for line in result.stdout.decode(errors='replace').splitlines():
+        parts = line.split()
+        if len(parts) >= 3:
+            try:
+                rows[int(parts[0])] = (int(parts[1]), int(parts[2]) * 1024)
+            except ValueError:
+                pass
+    return rows
+
+
+def process_tree_rss(root):
+    rows = process_rows()
+    seen = {root}
+    changed = True
+    while changed:
+        changed = False
+        for pid, (ppid, _rss) in rows.items():
+            if ppid in seen and pid not in seen:
+                seen.add(pid)
+                changed = True
+    return sum(rows.get(pid, (0, 0))[1] for pid in seen)
+
+
+class RssSampler:
+    def __init__(self, pid):
+        self.pid = pid
+        self.peak = 0
+        self.samples = 0
+        self.stop = threading.Event()
+        self.thread = threading.Thread(target=self.loop, daemon=True)
+
+    def loop(self):
+        while not self.stop.is_set():
+            self.peak = max(self.peak, process_tree_rss(self.pid))
+            self.samples += 1
+            time.sleep(0.02)
+
+    def __enter__(self):
+        self.thread.start()
+        return self
+
+    def __exit__(self, *_args):
+        self.stop.set()
+        self.thread.join()
+        self.peak = max(self.peak, process_tree_rss(self.pid))
+
+
 def measure(binary, root, mode, count, repeat, cache_state):
     command = ['/usr/bin/time', '-l', str(binary), str(root), str(count), mode]
     started = time.perf_counter()
-    proc = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    with RssSampler(proc.pid) as sampler:
+        stdout, stderr = proc.communicate()
     wall = time.perf_counter() - started
-    elapsed, peak = parse_time(proc.stderr.decode(errors='replace'))
+    elapsed, time_peak = parse_time(stderr.decode(errors='replace'))
     if proc.returncode != 0:
-        raise RuntimeError(f'{mode} benchmark failed: {proc.stderr.decode(errors="replace")}')
+        raise RuntimeError(f'{mode} benchmark failed: {stderr.decode(errors="replace")}')
     rows = []
-    for line in proc.stdout.decode().splitlines():
+    for line in stdout.decode().splitlines():
         row = json.loads(line)
         row['mode'] = mode
         row['repeat'] = repeat
@@ -88,7 +142,9 @@ def measure(binary, root, mode, count, repeat, cache_state):
         'repeat': repeat,
         'wall_s': wall,
         'time_elapsed_s': elapsed,
-        'max_tree_rss_bytes': peak,
+        'max_tree_rss_bytes': sampler.peak,
+        'time_max_rss_bytes': time_peak,
+        'rss_samples': sampler.samples,
     }
     return rows, process
 
@@ -244,7 +300,7 @@ def main():
             'cores': os.cpu_count(),
             'loadavg_end': list(os.getloadavg()) if hasattr(os, 'getloadavg') else None,
         },
-        'rss_scope': 'max_tree_rss_bytes is the largest resident-set value reported by /usr/bin/time for each benchmark process tree; it is dominated by git child processes and cache-build threads in the benchmark process, and is not isolated Hyperlattice memory',
+        'rss_scope': 'max_tree_rss_bytes is the peak sampled sum of resident memory across each benchmark process and its live descendants, including git child processes and cache-build threads; time_max_rss_bytes preserves the single largest rusage value reported by /usr/bin/time',
         'cache_accounting': accounting,
     }
     text = json.dumps(result, indent=2)
