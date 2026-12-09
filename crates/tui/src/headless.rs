@@ -462,6 +462,12 @@ async fn execute(
                 }
                 break;
             }
+            EngineEvent::Notice(notice) if notice.level == NoticeLevel::Warning => {
+                if options.json {
+                    emit(&JsonLine::Notice { notice: &notice })?;
+                }
+                eprintln!("warning: {}", notice.text);
+            }
             EngineEvent::Notice(notice) if notice.level == NoticeLevel::Error => {
                 if options.json {
                     emit(&JsonLine::Notice { notice: &notice })?;

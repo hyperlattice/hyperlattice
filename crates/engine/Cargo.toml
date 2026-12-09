@@ -17,6 +17,7 @@ form_urlencoded.workspace = true
 hl-core.workspace = true
 memchr.workspace = true
 open.workspace = true
+process-wrap.workspace = true
 rayon.workspace = true
 rusqlite.workspace = true
 rustix.workspace = true

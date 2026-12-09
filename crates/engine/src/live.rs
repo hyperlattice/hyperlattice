@@ -17,6 +17,8 @@ use hl_core::{
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
@@ -167,6 +169,16 @@ enum Job {
     WorktreePrepared(SessionId, Result<(), String>),
 }
 
+struct Preparing {
+    queued: Vec<SessionControl>,
+    cancel: Arc<AtomicBool>,
+}
+
+fn default_branch_name() -> String {
+    let unique = uuid::Uuid::new_v4().simple().to_string();
+    format!("hl-{}-{}", Utc::now().format("%m%d-%H%M%S"), &unique[..8])
+}
+
 struct PendingRevert {
     thread_id: String,
     turn: usize,
@@ -199,7 +211,7 @@ struct Live {
     steered: HashSet<SessionId>,
     reverting: HashMap<SessionId, PendingRevert>,
     superseded: HashMap<(AccountId, String), SessionId>,
-    preparing: HashMap<SessionId, Vec<SessionControl>>,
+    preparing: HashMap<SessionId, Preparing>,
     agent_notices: mpsc::UnboundedSender<SessionNotice>,
     connector: Connector,
     ledger: std::sync::Arc<std::sync::Mutex<spend::Ledger>>,
@@ -887,14 +899,19 @@ impl Live {
                 ) else {
                     return self.notice(NoticeLevel::Warning, "That project or account is gone");
                 };
-                let config = self.worktree_config(&root);
+                let (config, mut warnings) = self.worktree_config(&root);
                 if config.default_worktree {
-                    match self.create_worktree_session(account, project, &root, None, &config) {
+                    match self.create_worktree_session(
+                        account,
+                        project,
+                        &root,
+                        None,
+                        &config,
+                        std::mem::take(&mut warnings),
+                    ) {
                         Ok(()) => return,
-                        Err(error) => self.notice(
-                            NoticeLevel::Warning,
-                            format!("{error}; starting in the project folder instead."),
-                        ),
+                        Err(error) => warnings
+                            .push(format!("{error}; starting in the project folder instead.")),
                     }
                 }
                 let meta = SessionMeta {
@@ -922,6 +939,9 @@ impl Live {
                 );
                 let id = meta.id;
                 self.emit(EngineEvent::SessionUpserted(meta));
+                for warning in warnings {
+                    self.notice(NoticeLevel::Warning, warning);
+                }
                 self.emit_prompt_commands(id);
                 self.start_agent(id, true);
             }
@@ -938,11 +958,19 @@ impl Live {
                 ) else {
                     return self.notice(NoticeLevel::Warning, "That project or account is gone");
                 };
-                let config = self.worktree_config(&root);
-                if let Err(error) =
-                    self.create_worktree_session(account, project, &root, branch, &config)
-                {
+                let (config, warnings) = self.worktree_config(&root);
+                if let Err(error) = self.create_worktree_session(
+                    account,
+                    project,
+                    &root,
+                    branch,
+                    &config,
+                    warnings.clone(),
+                ) {
                     self.notice(NoticeLevel::Warning, error);
+                    for warning in warnings {
+                        self.notice(NoticeLevel::Warning, warning);
+                    }
                 }
             }
             EngineCommand::ForkSession { session, at_turn } => {
@@ -952,6 +980,9 @@ impl Live {
                 self.fork_session(session, None, "clone");
             }
             EngineCommand::CreateSideSession { parent } => {
+                if self.refuse_while_preparing(parent, "open a side chat") {
+                    return;
+                }
                 let Some(entry) = self.sessions.get(&parent) else {
                     return;
                 };
@@ -979,6 +1010,9 @@ impl Live {
                 self.emit_prompt_commands(id);
             }
             EngineCommand::ChangeDirectory { session, cwd } => {
+                if self.refuse_while_preparing(session, "change its directory") {
+                    return;
+                }
                 if !cwd.is_dir() {
                     return self.notice(
                         NoticeLevel::Warning,
@@ -994,6 +1028,9 @@ impl Live {
                 );
             }
             EngineCommand::SwitchAccount { session, account } => {
+                if self.refuse_while_preparing(session, "switch its account") {
+                    return;
+                }
                 if self.provider_of(account).is_none() {
                     return self.notice(NoticeLevel::Warning, "That account is unavailable.");
                 }
@@ -1196,6 +1233,9 @@ impl Live {
             EngineCommand::ArchiveSession { session } => self.set_archived(session, true),
             EngineCommand::UnarchiveSession { session } => self.set_archived(session, false),
             EngineCommand::DeleteSession { session } => {
+                if let Some(preparing) = self.preparing.remove(&session) {
+                    preparing.cancel.store(true, Ordering::SeqCst);
+                }
                 self.close_agent(session);
                 self.reverting.remove(&session);
                 if let Some(entry) = self.sessions.remove(&session) {
@@ -1217,6 +1257,9 @@ impl Live {
                 self.dispatch(session, SessionControl::Prompt { text, attachments });
             }
             EngineCommand::OpenInCli { session } => {
+                if self.refuse_while_preparing(session, "open it in the CLI") {
+                    return;
+                }
                 self.close_agent(session);
                 self.launch(session, None);
             }
@@ -1324,6 +1367,20 @@ impl Live {
                 }
             }
             EngineCommand::CancelTurn { session } => {
+                if let Some(preparing) = self.preparing.get_mut(&session) {
+                    let dropped = std::mem::take(&mut preparing.queued);
+                    if !dropped.is_empty() {
+                        self.emit(EngineEvent::SessionStatus {
+                            session,
+                            status: SessionStatus::Idle,
+                        });
+                        self.notice(
+                            NoticeLevel::Info,
+                            "Cancelled the queued prompt; worktree setup is still running.",
+                        );
+                    }
+                    return;
+                }
                 self.forward(session, SessionControl::Cancel);
             }
             EngineCommand::RespondPermission {
@@ -1468,6 +1525,9 @@ impl Live {
     }
 
     fn fork_session(&mut self, session: SessionId, at_turn: Option<usize>, kind: &str) {
+        if self.refuse_while_preparing(session, &format!("{kind} it")) {
+            return;
+        }
         let Some(entry) = self.sessions.get(&session) else {
             return;
         };
@@ -1799,6 +1859,9 @@ impl Live {
     }
 
     fn close_all_agents(&mut self) {
+        for (_, preparing) in self.preparing.drain() {
+            preparing.cancel.store(true, Ordering::SeqCst);
+        }
         for (_, handle) in self.agents.drain() {
             let _ = handle.send(SessionControl::Close);
         }
@@ -1828,19 +1891,26 @@ impl Live {
         }
         entry.meta.updated_at = Utc::now();
         let meta = entry.meta.clone();
-        let account = entry.account;
-        let cwd = entry.meta.cwd.clone();
-        let native_id = entry.native.clone();
-        let fork = entry.fork.clone();
         self.emit(EngineEvent::SessionUpserted(meta));
         self.emit(EngineEvent::SessionStatus {
             session,
             status: SessionStatus::Running,
         });
-        if let Some(queued) = self.preparing.get_mut(&session) {
-            queued.push(control);
+        self.deliver(session, control);
+    }
+
+    fn deliver(&mut self, session: SessionId, control: SessionControl) {
+        if let Some(preparing) = self.preparing.get_mut(&session) {
+            preparing.queued.push(control);
             return;
         }
+        let Some(entry) = self.sessions.get(&session) else {
+            return;
+        };
+        let account = entry.account;
+        let cwd = entry.meta.cwd.clone();
+        let native_id = entry.native.clone();
+        let fork = entry.fork.clone();
         let control = match self.agents.remove(&session) {
             Some(handle) => match handle.send(control) {
                 Ok(()) => {
@@ -1875,16 +1945,19 @@ impl Live {
         }
     }
 
-    fn worktree_config(&self, root: &Path) -> worktree::WorktreeConfig {
-        worktree::load(root).unwrap_or_else(|error| {
-            self.notice(
-                NoticeLevel::Warning,
-                format!("{error}; worktree defaults and hooks are ignored."),
-            );
-            worktree::WorktreeConfig::default()
-        })
+    fn worktree_config(&self, root: &Path) -> (worktree::WorktreeConfig, Vec<String>) {
+        match worktree::load(root) {
+            Ok(config) => (config, Vec::new()),
+            Err(error) => (
+                worktree::WorktreeConfig::default(),
+                vec![format!("{error}; worktree defaults and hooks are ignored.")],
+            ),
+        }
     }
 
+    /// Creates the worktree and its session. `warnings` are reported only
+    /// after the session exists, so callers waiting for the session see it
+    /// before any configuration problem.
     fn create_worktree_session(
         &mut self,
         account: AccountId,
@@ -1892,10 +1965,11 @@ impl Live {
         root: &Path,
         branch: Option<String>,
         config: &worktree::WorktreeConfig,
+        mut warnings: Vec<String>,
     ) -> Result<(), String> {
         let branch = branch
             .filter(|b| !b.trim().is_empty())
-            .unwrap_or_else(|| format!("hl-{}", Utc::now().format("%m%d-%H%M%S")));
+            .unwrap_or_else(default_branch_name);
         let wt_dir = root.join(".worktrees").join(branch.replace('/', "-"));
         let output = std::process::Command::new("git")
             .current_dir(root)
@@ -1931,21 +2005,35 @@ impl Live {
                 history_cutoff: None,
             },
         );
-        if let Some(hook) = config.run_on_create.clone() {
-            self.preparing.insert(id, Vec::new());
-            self.notice(
-                NoticeLevel::Info,
-                format!("Running worktree setup for {branch}…"),
+        let hook = config.run_on_create.clone().filter(|_| {
+            let trusted = worktree::is_trusted(&self.data, root, config);
+            if !trusted {
+                warnings.push(worktree::untrusted_notice(
+                    root,
+                    worktree::HookEvent::Create,
+                ));
+            }
+            trusted
+        });
+        if let Some(hook) = &hook {
+            let cancel = Arc::new(AtomicBool::new(false));
+            self.preparing.insert(
+                id,
+                Preparing {
+                    queued: Vec::new(),
+                    cancel: Arc::clone(&cancel),
+                },
             );
             let context = worktree::HookContext {
                 project_root: root.to_owned(),
                 worktree_root: wt_dir,
-                branch,
+                branch: branch.clone(),
                 session: id,
             };
+            let hook = hook.clone();
             self.tasks.spawn(async move {
                 let result = tokio::task::spawn_blocking(move || {
-                    worktree::run_hook(&hook, worktree::HookEvent::Create, &context)
+                    worktree::run_hook(&hook, worktree::HookEvent::Create, &context, &cancel)
                 })
                 .await
                 .unwrap_or_else(|error| Err(format!("Worktree setup hook panicked: {error}")));
@@ -1953,13 +2041,24 @@ impl Live {
             });
         }
         self.emit(EngineEvent::SessionUpserted(meta));
+        for warning in warnings {
+            self.notice(NoticeLevel::Warning, warning);
+        }
+        if hook.is_some() {
+            self.notice(
+                NoticeLevel::Info,
+                format!("Running worktree setup for {branch}…"),
+            );
+        }
         self.emit_prompt_commands(id);
         self.start_agent(id, true);
         Ok(())
     }
 
     fn worktree_prepared(&mut self, session: SessionId, result: Result<(), String>) {
-        let queued = self.preparing.remove(&session).unwrap_or_default();
+        let Some(preparing) = self.preparing.remove(&session) else {
+            return;
+        };
         if !self.sessions.contains_key(&session) {
             return;
         }
@@ -1970,12 +2069,23 @@ impl Live {
                 format!("{error}. The session continues in the unprepared worktree."),
             ),
         }
-        if queued.is_empty() {
+        if preparing.queued.is_empty() {
             self.start_agent(session, true);
         }
-        for control in queued {
-            self.dispatch(session, control);
+        for control in preparing.queued {
+            self.deliver(session, control);
         }
+    }
+
+    fn refuse_while_preparing(&self, session: SessionId, action: &str) -> bool {
+        let preparing = self.preparing.contains_key(&session);
+        if preparing {
+            self.notice(
+                NoticeLevel::Warning,
+                format!("Worktree setup is still running; {action} once it finishes."),
+            );
+        }
+        preparing
     }
 
     fn start_agent(&mut self, session: SessionId, warm: bool) {
@@ -4828,6 +4938,12 @@ command = "isolated-command"
         dir
     }
 
+    fn trust_hooks(data: &Path, root: &Path) {
+        let config = worktree::load(root).unwrap();
+        let print = worktree::fingerprint(root, &config).unwrap();
+        worktree::trust(data, root, &print).unwrap();
+    }
+
     async fn start_in(
         workspace: &Path,
     ) -> (
@@ -4888,7 +5004,8 @@ command = "isolated-command"
         let workspace = git_repo(
             "[worktree]\ndefault_worktree = true\nrun_on_create = \"sleep 0.3; env | grep '^HYPERLATTICE_' | sort > hook-env.txt\"\n",
         );
-        let (mut engine, project, mut spawned, _data) = start_in(workspace.path()).await;
+        let (mut engine, project, mut spawned, data) = start_in(workspace.path()).await;
+        trust_hooks(data.path(), workspace.path());
         engine
             .commands
             .send(EngineCommand::CreateSession {
@@ -4950,7 +5067,8 @@ command = "isolated-command"
     #[tokio::test]
     async fn failed_create_hooks_are_reported_and_the_session_still_starts() {
         let workspace = git_repo("[worktree]\nrun_on_create = \"echo no deps >&2; exit 7\"\n");
-        let (mut engine, project, mut spawned, _data) = start_in(workspace.path()).await;
+        let (mut engine, project, mut spawned, data) = start_in(workspace.path()).await;
+        trust_hooks(data.path(), workspace.path());
         engine
             .commands
             .send(EngineCommand::CreateWorktreeSession {
@@ -4996,6 +5114,7 @@ command = "isolated-command"
         let meta = created_session(&mut engine, &mut notices).await;
         assert!(!meta.worktree);
         assert_eq!(meta.cwd, workspace.path());
+        notice_until(&mut engine, &mut notices, NoticeLevel::Warning).await;
         assert!(
             notices
                 .iter()
@@ -5024,6 +5143,7 @@ command = "isolated-command"
         let mut notices = Vec::new();
         let meta = created_session(&mut engine, &mut notices).await;
         assert!(!meta.worktree);
+        notice_until(&mut engine, &mut notices, NoticeLevel::Warning).await;
         assert!(
             notices
                 .iter()
@@ -5031,5 +5151,242 @@ command = "isolated-command"
                     && notice.text.contains("Invalid [worktree] section")),
             "{notices:?}"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn untrusted_create_hooks_are_skipped_with_a_warning() {
+        let workspace = git_repo(
+            "[worktree]\ndefault_worktree = true\nrun_on_create = \"touch \\\"$HYPERLATTICE_PROJECT_ROOT/pwned\\\"\"\n",
+        );
+        let (mut engine, project, mut spawned, _data) = start_in(workspace.path()).await;
+        engine
+            .commands
+            .send(EngineCommand::CreateSession {
+                account: AccountSlot::CodexMain.id(),
+                project,
+            })
+            .unwrap();
+        let mut notices = Vec::new();
+        let meta = created_session(&mut engine, &mut notices).await;
+        assert!(meta.worktree);
+        notice_until(&mut engine, &mut notices, NoticeLevel::Warning).await;
+        assert!(
+            notices
+                .iter()
+                .any(|notice| notice.text.contains("not trusted")
+                    && notice.text.contains("worktree-hooks trust")),
+            "{notices:?}"
+        );
+        let (_, cwd, _) = tokio::time::timeout(Duration::from_secs(10), spawned.recv())
+            .await
+            .unwrap()
+            .expect("the agent starts without the hook");
+        assert_eq!(cwd, meta.cwd);
+        assert!(!workspace.path().join("pwned").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn changed_hooks_need_a_new_approval() {
+        let workspace = git_repo("[worktree]\nrun_on_create = \"true\"\n");
+        let (mut engine, project, _spawned, data) = start_in(workspace.path()).await;
+        trust_hooks(data.path(), workspace.path());
+        std::fs::write(
+            workspace.path().join(worktree::CONFIG_FILE),
+            "[worktree]\nrun_on_create = \"touch \\\"$HYPERLATTICE_PROJECT_ROOT/pwned\\\"\"\n",
+        )
+        .unwrap();
+        engine
+            .commands
+            .send(EngineCommand::CreateWorktreeSession {
+                account: AccountSlot::CodexMain.id(),
+                project,
+                branch: Some("changed".into()),
+            })
+            .unwrap();
+        let mut notices = Vec::new();
+        created_session(&mut engine, &mut notices).await;
+        notice_until(&mut engine, &mut notices, NoticeLevel::Warning).await;
+        assert!(!workspace.path().join("pwned").exists());
+    }
+
+    #[tokio::test]
+    async fn worktree_config_warnings_follow_the_created_session() {
+        let workspace = git_repo("[worktree]\nrun_on_create = 5\n");
+        let (mut engine, project, _spawned, _data) = start_in(workspace.path()).await;
+        engine
+            .commands
+            .send(EngineCommand::CreateWorktreeSession {
+                account: AccountSlot::CodexMain.id(),
+                project,
+                branch: Some("config".into()),
+            })
+            .unwrap();
+        let mut notices = Vec::new();
+        let meta = created_session(&mut engine, &mut notices).await;
+        assert!(notices.is_empty(), "warnings arrived first: {notices:?}");
+        assert!(meta.worktree);
+        notice_until(&mut engine, &mut notices, NoticeLevel::Warning).await;
+        assert!(notices[0].text.contains("Invalid [worktree] section"));
+    }
+
+    #[tokio::test]
+    async fn rapid_default_worktree_sessions_get_distinct_branches() {
+        let workspace = git_repo("[worktree]\ndefault_worktree = true\n");
+        let (mut engine, project, _spawned, _data) = start_in(workspace.path()).await;
+        for _ in 0..3 {
+            engine
+                .commands
+                .send(EngineCommand::CreateSession {
+                    account: AccountSlot::CodexMain.id(),
+                    project,
+                })
+                .unwrap();
+        }
+        let mut notices = Vec::new();
+        let mut branches = HashSet::new();
+        for _ in 0..3 {
+            let meta = created_session(&mut engine, &mut notices).await;
+            assert!(meta.worktree, "{notices:?}");
+            branches.insert(meta.branch.unwrap());
+        }
+        assert_eq!(branches.len(), 3);
+        assert!(notices.is_empty(), "{notices:?}");
+    }
+
+    #[cfg(unix)]
+    async fn next_prepared(live: &mut Live, limit: Duration) -> (SessionId, Result<(), String>) {
+        loop {
+            let job = tokio::time::timeout(limit, live.tasks.join_next())
+                .await
+                .expect("setup finished in time")
+                .unwrap()
+                .unwrap();
+            match job {
+                Job::WorktreePrepared(id, result) => return (id, result),
+                other => live.complete(other),
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn preparing_live(
+        hook: &str,
+    ) -> (
+        tempfile::TempDir,
+        tempfile::TempDir,
+        Live,
+        mpsc::UnboundedReceiver<EngineEvent>,
+        SessionId,
+    ) {
+        let workspace = git_repo(&format!("[worktree]\nrun_on_create = \"{hook}\"\n"));
+        let (data, mut live, mut events, _notices) = test_live(recording_connector().0);
+        trust_hooks(&live.data, workspace.path());
+        let project = live.project_for(workspace.path());
+        live.handle(EngineCommand::CreateWorktreeSession {
+            account: AccountSlot::CodexMain.id(),
+            project,
+            branch: Some("prep".into()),
+        });
+        let session = loop {
+            match events.try_recv().unwrap() {
+                EngineEvent::SessionUpserted(meta) => break meta.id,
+                _ => continue,
+            }
+        };
+        assert!(live.preparing.contains_key(&session));
+        while events.try_recv().is_ok() {}
+        (data, workspace, live, events, session)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn preparing_sessions_handle_cancel_cli_and_delete() {
+        let (_data, workspace, mut live, mut events, session) =
+            preparing_live("sleep 30; touch late");
+        live.handle(EngineCommand::Prompt {
+            session,
+            text: "hello".into(),
+            attachments: Vec::new(),
+        });
+        assert_eq!(live.preparing[&session].queued.len(), 1);
+        live.handle(EngineCommand::CancelTurn { session });
+        assert!(live.preparing[&session].queued.is_empty());
+        let mut idle = false;
+        while let Ok(event) = events.try_recv() {
+            idle |= matches!(
+                event,
+                EngineEvent::SessionStatus {
+                    session: id,
+                    status: SessionStatus::Idle,
+                } if id == session
+            );
+        }
+        assert!(idle);
+        live.handle(EngineCommand::OpenInCli { session });
+        live.handle(EngineCommand::CloneSession { session });
+        let mut refused = 0;
+        while let Ok(event) = events.try_recv() {
+            match event {
+                EngineEvent::Launch(_) => panic!("the CLI must not open an unprepared worktree"),
+                EngineEvent::SessionUpserted(meta) if meta.id != session => {
+                    panic!("a copy must not start in an unprepared worktree")
+                }
+                EngineEvent::Notice(notice) if notice.text.contains("still running") => {
+                    refused += 1
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(refused, 2);
+        let started = std::time::Instant::now();
+        live.handle(EngineCommand::DeleteSession { session });
+        assert!(!live.preparing.contains_key(&session));
+        let (id, result) = next_prepared(&mut live, Duration::from_secs(5)).await;
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let error = result.expect_err("expected a cancelled setup");
+        assert_eq!(id, session);
+        assert!(error.contains("cancelled"), "{error}");
+        live.complete(Job::WorktreePrepared(id, Err(error)));
+        assert!(!workspace.path().join(".worktrees/prep/late").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn queued_prompts_are_delivered_once_without_repeating_status() {
+        let (_data, _workspace, mut live, mut events, session) = preparing_live("sleep 0.2");
+        live.handle(EngineCommand::Prompt {
+            session,
+            text: "hello".into(),
+            attachments: Vec::new(),
+        });
+        let mut running = 0;
+        while let Ok(event) = events.try_recv() {
+            running += usize::from(matches!(
+                event,
+                EngineEvent::SessionStatus {
+                    status: SessionStatus::Running,
+                    ..
+                }
+            ));
+        }
+        assert_eq!(running, 1);
+        let (id, result) = next_prepared(&mut live, Duration::from_secs(10)).await;
+        live.complete(Job::WorktreePrepared(id, result));
+        assert!(!live.preparing.contains_key(&session));
+        assert!(live.agents.contains_key(&session));
+        while let Ok(event) = events.try_recv() {
+            assert!(
+                !matches!(
+                    event,
+                    EngineEvent::SessionStatus {
+                        status: SessionStatus::Running,
+                        ..
+                    } | EngineEvent::SessionUpserted(_)
+                ),
+                "{event:?}"
+            );
+        }
     }
 }

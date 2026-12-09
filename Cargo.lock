@@ -829,6 +829,7 @@ dependencies = [
  "hl-core",
  "memchr",
  "open",
+ "process-wrap",
  "rayon",
  "rusqlite",
  "rustix",

@@ -534,8 +534,9 @@ async fn event_loop(
                 .err(),
                 Effect::Git(git_action) => {
                     let actions = actions.clone();
+                    let data = paths.data.clone();
                     tokio::task::spawn_blocking(move || {
-                        run_git_action(git_action, &actions);
+                        run_git_action(git_action, &actions, &data);
                     });
                     None
                 }
@@ -2045,7 +2046,7 @@ async fn edit_in_external_editor(
     }
 }
 
-fn run_git_action(git_action: GitAction, actions: &ActionSender) {
+fn run_git_action(git_action: GitAction, actions: &ActionSender, data: &Path) {
     let notify = |level, text: String| {
         let _ = actions.send(Action::Notify(Notice { level, text }));
     };
@@ -2207,7 +2208,20 @@ fn run_git_action(git_action: GitAction, actions: &ActionSender) {
                 }
             }
             let finish_hook = match hl_engine::worktree::load(&root) {
-                Ok(config) => config.run_on_finish,
+                Ok(config) if config.run_on_finish.is_none() => None,
+                Ok(config) if hl_engine::worktree::is_trusted(data, &root, &config) => {
+                    config.run_on_finish
+                }
+                Ok(_) => {
+                    notify(
+                        NoticeLevel::Warning,
+                        hl_engine::worktree::untrusted_notice(
+                            &root,
+                            hl_engine::worktree::HookEvent::Finish,
+                        ),
+                    );
+                    None
+                }
                 Err(err) => {
                     notify(NoticeLevel::Error, format!("{err}; the worktree was kept."));
                     return;
@@ -2220,10 +2234,15 @@ fn run_git_action(git_action: GitAction, actions: &ActionSender) {
                     branch: branch.clone(),
                     session,
                 };
+                notify(
+                    NoticeLevel::Info,
+                    format!("Running worktree finish hook for {branch}…"),
+                );
                 if let Err(err) = hl_engine::worktree::run_hook(
                     &hook,
                     hl_engine::worktree::HookEvent::Finish,
                     &context,
+                    &AtomicBool::new(false),
                 ) {
                     notify(NoticeLevel::Error, format!("{err}. The worktree was kept."));
                     return;
@@ -2268,6 +2287,49 @@ fn run_git_action(git_action: GitAction, actions: &ActionSender) {
                 ),
             }
             let _ = actions.send(Action::WorktreeFinished { session });
+        }
+        GitAction::ReviewWorktreeHooks { root } => match hl_engine::worktree::load(&root) {
+            Ok(config) => match hl_engine::worktree::fingerprint(&root, &config) {
+                None => notify(
+                    NoticeLevel::Info,
+                    format!(
+                        "{} does not configure worktree hooks.",
+                        root.join(hl_engine::worktree::CONFIG_FILE).display()
+                    ),
+                ),
+                Some(_) if hl_engine::worktree::is_trusted(data, &root, &config) => notify(
+                    NoticeLevel::Info,
+                    "This project's worktree hooks are already trusted.".into(),
+                ),
+                Some(fingerprint) => {
+                    let _ = actions.send(Action::WorktreeHooksReviewed {
+                        root,
+                        fingerprint,
+                        hooks: config.hook_lines(),
+                    });
+                }
+            },
+            Err(err) => notify(NoticeLevel::Warning, err),
+        },
+        GitAction::TrustWorktreeHooks { root, fingerprint } => {
+            let current = hl_engine::worktree::load(&root)
+                .ok()
+                .and_then(|config| hl_engine::worktree::fingerprint(&root, &config));
+            if current.as_deref() != Some(fingerprint.as_str()) {
+                notify(
+                    NoticeLevel::Warning,
+                    "The worktree hooks changed after review; review them again before trusting."
+                        .into(),
+                );
+                return;
+            }
+            match hl_engine::worktree::trust(data, &root, &fingerprint) {
+                Ok(()) => notify(
+                    NoticeLevel::Success,
+                    "Trusted this project's worktree hooks.".into(),
+                ),
+                Err(err) => notify(NoticeLevel::Error, err),
+            }
         }
         GitAction::CreatePr { cwd, title } => {
             let gh = executable("gh");
@@ -3218,6 +3280,7 @@ mod tests {
         );
         let session = SessionId::random();
         let (actions, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let data = tempfile::tempdir().unwrap();
         run_git_action(
             GitAction::FinishWorktree {
                 session,
@@ -3226,6 +3289,7 @@ mod tests {
                 branch: "feature".into(),
             },
             &actions,
+            data.path(),
         );
         assert!(!wt.exists());
         let branches = git_command(&root)
@@ -3250,6 +3314,7 @@ mod tests {
         );
         std::fs::write(wt.join("new.txt"), "dirty").unwrap();
         let (actions, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let data = tempfile::tempdir().unwrap();
         run_git_action(
             GitAction::FinishWorktree {
                 session: SessionId::random(),
@@ -3258,6 +3323,7 @@ mod tests {
                 branch: "dirty".into(),
             },
             &actions,
+            data.path(),
         );
         assert!(wt.exists());
         let mut finished = false;
@@ -3277,6 +3343,7 @@ mod tests {
         );
         git_ok(&wt, &["switch", "--detach"]);
         let (actions, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let data = tempfile::tempdir().unwrap();
         run_git_action(
             GitAction::FinishWorktree {
                 session: SessionId::random(),
@@ -3285,6 +3352,7 @@ mod tests {
                 branch: "detached".into(),
             },
             &actions,
+            data.path(),
         );
         assert!(wt.exists());
         let mut finished = false;
@@ -3306,6 +3374,7 @@ mod tests {
         git_ok(&wt, &["add", "change.txt"]);
         git_ok(&wt, &["commit", "-m", "unmerged"]);
         let (actions, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let data = tempfile::tempdir().unwrap();
         run_git_action(
             GitAction::FinishWorktree {
                 session: SessionId::random(),
@@ -3314,6 +3383,7 @@ mod tests {
                 branch: "unmerged".into(),
             },
             &actions,
+            data.path(),
         );
         assert!(wt.exists());
         let branches = git_command(&root)
@@ -3326,6 +3396,97 @@ mod tests {
             finished |= matches!(action, Action::WorktreeFinished { .. });
         }
         assert!(!finished);
+    }
+
+    fn trust_worktree_hooks(data: &Path, root: &Path) {
+        let config = hl_engine::worktree::load(root).unwrap();
+        let print = hl_engine::worktree::fingerprint(root, &config).unwrap();
+        hl_engine::worktree::trust(data, root, &print).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn untrusted_finish_hooks_are_skipped_with_a_warning() {
+        let (_dir, root) = repo();
+        std::fs::write(
+            root.join(".hyperlattice.toml"),
+            "[worktree]\nrun_on_finish = \"touch \\\"$HYPERLATTICE_PROJECT_ROOT/pwned\\\"\"\n",
+        )
+        .unwrap();
+        let wt = root.join(".worktrees").join("untrusted");
+        git_ok(
+            &root,
+            &["worktree", "add", "-b", "untrusted", wt.to_str().unwrap()],
+        );
+        let (actions, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let data = tempfile::tempdir().unwrap();
+        run_git_action(
+            GitAction::FinishWorktree {
+                session: SessionId::random(),
+                cwd: wt.clone(),
+                root: root.clone(),
+                branch: "untrusted".into(),
+            },
+            &actions,
+            data.path(),
+        );
+        assert!(!root.join("pwned").exists());
+        assert!(!wt.exists());
+        let mut warned = false;
+        while let Ok(action) = rx.try_recv() {
+            if let Action::Notify(notice) = action {
+                warned |=
+                    notice.level == NoticeLevel::Warning && notice.text.contains("not trusted");
+            }
+        }
+        assert!(warned);
+    }
+
+    #[test]
+    fn reviewing_and_trusting_worktree_hooks_requires_the_reviewed_commands() {
+        let (_dir, root) = repo();
+        let config = root.join(".hyperlattice.toml");
+        std::fs::write(&config, "[worktree]\nrun_on_create = \"make setup\"\n").unwrap();
+        let (actions, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let data = tempfile::tempdir().unwrap();
+        run_git_action(
+            GitAction::ReviewWorktreeHooks { root: root.clone() },
+            &actions,
+            data.path(),
+        );
+        let Ok(Action::WorktreeHooksReviewed {
+            fingerprint, hooks, ..
+        }) = rx.try_recv()
+        else {
+            panic!("expected a review");
+        };
+        assert_eq!(hooks, ["run_on_create (timeout 300s): make setup"]);
+        std::fs::write(&config, "[worktree]\nrun_on_create = \"make evil\"\n").unwrap();
+        run_git_action(
+            GitAction::TrustWorktreeHooks {
+                root: root.clone(),
+                fingerprint: fingerprint.clone(),
+            },
+            &actions,
+            data.path(),
+        );
+        let loaded = hl_engine::worktree::load(&root).unwrap();
+        assert!(!hl_engine::worktree::is_trusted(
+            data.path(),
+            &root,
+            &loaded
+        ));
+        std::fs::write(&config, "[worktree]\nrun_on_create = \"make setup\"\n").unwrap();
+        run_git_action(
+            GitAction::TrustWorktreeHooks {
+                root: root.clone(),
+                fingerprint,
+            },
+            &actions,
+            data.path(),
+        );
+        let loaded = hl_engine::worktree::load(&root).unwrap();
+        assert!(hl_engine::worktree::is_trusted(data.path(), &root, &loaded));
     }
 
     #[cfg(unix)]
@@ -3348,6 +3509,8 @@ mod tests {
         );
         let session = SessionId::random();
         let (actions, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let data = tempfile::tempdir().unwrap();
+        trust_worktree_hooks(data.path(), &root);
         run_git_action(
             GitAction::FinishWorktree {
                 session,
@@ -3356,6 +3519,7 @@ mod tests {
                 branch: "hooked".into(),
             },
             &actions,
+            data.path(),
         );
         assert!(!wt.exists());
         assert_eq!(
@@ -3390,6 +3554,8 @@ mod tests {
             &["worktree", "add", "-b", "kept", wt.to_str().unwrap()],
         );
         let (actions, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let data = tempfile::tempdir().unwrap();
+        trust_worktree_hooks(data.path(), &root);
         run_git_action(
             GitAction::FinishWorktree {
                 session: SessionId::random(),
@@ -3398,6 +3564,7 @@ mod tests {
                 branch: "kept".into(),
             },
             &actions,
+            data.path(),
         );
         assert!(wt.exists());
         let mut finished = false;
@@ -3435,6 +3602,8 @@ mod tests {
             &["worktree", "add", "-b", "slow", wt.to_str().unwrap()],
         );
         let (actions, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let data = tempfile::tempdir().unwrap();
+        trust_worktree_hooks(data.path(), &root);
         let started = std::time::Instant::now();
         run_git_action(
             GitAction::FinishWorktree {
@@ -3444,6 +3613,7 @@ mod tests {
                 branch: "slow".into(),
             },
             &actions,
+            data.path(),
         );
         assert!(started.elapsed() < std::time::Duration::from_secs(10));
         assert!(wt.exists());

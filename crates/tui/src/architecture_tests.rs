@@ -132,6 +132,7 @@ fn pure_ui_modules_do_not_perform_io() {
             "settings_transfer.rs",
             "setup.rs",
             "theme.rs",
+            "worktree_hooks.rs",
         ],
     );
     assert!(violations.is_empty(), "{}", violations.join("\n"));

@@ -14,7 +14,7 @@ use hyperlattice::headless::{self, Permission as ExecPermission};
 use hyperlattice::paths::{Launch, Paths, launch_dir};
 use hyperlattice::settings_transfer;
 use hyperlattice::setup;
-use hyperlattice::{export, runtime, watch};
+use hyperlattice::{export, runtime, watch, worktree_hooks};
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 use std::io::{IsTerminal, Read, Write, stdin, stdout};
@@ -375,6 +375,11 @@ enum CliCommand {
     Delete {
         #[arg(help = "Session id, or @last for the most recently updated session")]
         session: String,
+    },
+    #[command(about = "Review, trust, or revoke a project's worktree hooks")]
+    WorktreeHooks {
+        #[command(subcommand)]
+        command: worktree_hooks::WorktreeHooksCommand,
     },
 }
 
@@ -751,6 +756,17 @@ async fn run_cli(args: Args) -> Result<()> {
                 )?;
             }
             return Ok(());
+        }
+        Some(CliCommand::WorktreeHooks { command }) => {
+            let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
+            let interactive = stdin().is_terminal();
+            return worktree_hooks::run(
+                &paths.data,
+                command,
+                &mut stdin().lock(),
+                &mut stdout(),
+                interactive,
+            );
         }
         Some(CliCommand::Clipboard { command }) => {
             let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;

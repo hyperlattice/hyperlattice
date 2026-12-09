@@ -94,6 +94,10 @@ pub enum Purpose {
     FilterTag,
     DeleteSession(SessionId),
     FinishWorktree(SessionId),
+    TrustWorktreeHooks {
+        root: std::path::PathBuf,
+        fingerprint: String,
+    },
     RewindTurn {
         session: SessionId,
     },
