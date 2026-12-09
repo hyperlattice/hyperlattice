@@ -962,6 +962,7 @@ async fn run_cli(args: Args) -> Result<()> {
                 }
                 sessions.retain(|session| match_counts.contains_key(&session.id));
                 if snippets && !sessions.is_empty() {
+                    let folded_query = hl_core::fold_search_text(&query);
                     let mut pending: std::collections::HashSet<_> =
                         sessions.iter().map(|session| session.id).collect();
                     engine.commands.send(EngineCommand::LoadHistoryBatch {
@@ -977,7 +978,7 @@ async fn run_cli(args: Args) -> Result<()> {
                                     .find(|meta| meta.id == session)
                                     .is_some_and(|meta| {
                                         hl_core::fold_search_text(&meta.title)
-                                            .contains(&hl_core::fold_search_text(&query))
+                                            .contains(&folded_query)
                                     });
                                 let snippet = transcript_snippet(&events, &query);
                                 search_hits.insert(session, (title_match, snippet));

@@ -1615,9 +1615,10 @@ fn row_text(row: &render::Row) -> Cow<'_, str> {
     }
 }
 
+/// `needle` must already be folded with [`fold_search_text`].
 fn contains_case_insensitive(haystack: &str, needle: &str) -> bool {
     if !haystack.is_ascii() || !needle.is_ascii() {
-        return fold_search_text(haystack).contains(&fold_search_text(needle));
+        return fold_search_text(haystack).contains(needle);
     }
     let haystack = haystack.as_bytes();
     let needle = needle.as_bytes();
@@ -2900,15 +2901,30 @@ mod tests {
 
     #[test]
     fn case_insensitive_search_preserves_unicode_fallback() {
-        assert!(contains_case_insensitive("RÉSUMÉ details", "sumé"));
-        assert!(contains_case_insensitive("Straße details", "straße"));
+        assert!(contains_case_insensitive(
+            "RÉSUMÉ details",
+            &fold_search_text("sumé")
+        ));
+        assert!(contains_case_insensitive(
+            "Straße details",
+            &fold_search_text("straße")
+        ));
     }
 
     #[test]
     fn case_insensitive_search_folds_accents_and_curly_quotes() {
-        assert!(contains_case_insensitive("RÉSUMÉ details", "resume"));
-        assert!(contains_case_insensitive("Cre\u{0301}er details", "creer"));
-        assert!(contains_case_insensitive("Ada’s details", "ada's"));
+        assert!(contains_case_insensitive(
+            "RÉSUMÉ details",
+            &fold_search_text("resume")
+        ));
+        assert!(contains_case_insensitive(
+            "Cre\u{0301}er details",
+            &fold_search_text("creer")
+        ));
+        assert!(contains_case_insensitive(
+            "Ada’s details",
+            &fold_search_text("ada's")
+        ));
     }
 
     #[test]
