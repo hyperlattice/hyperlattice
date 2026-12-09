@@ -1844,7 +1844,8 @@ mod tests {
                     argv: vec![
                         "/bin/bash".into(),
                         "-c".into(),
-                        "stty -echo 2>/dev/null; exec env PS1='bash-test$ ' /bin/bash".into(),
+                        "stty -echo 2>/dev/null; exec env PS1='bash-test$ ' /bin/bash --norc"
+                            .into(),
                     ],
                     cwd: None,
                     keep_open: false,
