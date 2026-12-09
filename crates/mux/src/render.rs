@@ -42,6 +42,40 @@ pub fn decode_snapshot_lz4(encoded: &[u8]) -> Option<Bytes> {
         .map(Bytes::from)
 }
 
+pub fn snapshot_zstd_compressor() -> Option<zstd::bulk::Compressor<'static>> {
+    let mut compressor = zstd::bulk::Compressor::new(1).ok()?;
+    compressor
+        .set_parameter(zstd::zstd_safe::CParameter::WindowLog(14))
+        .ok()?;
+    Some(compressor)
+}
+
+pub fn compress_encoded_snapshot_zstd_with(
+    compressor: &mut zstd::bulk::Compressor<'static>,
+    encoded: &[u8],
+) -> Option<Bytes> {
+    let mut compressed = compressor.compress(encoded).ok()?;
+    compressed.shrink_to_fit();
+    Some(Bytes::from(compressed))
+}
+
+pub fn compress_encoded_snapshot_zstd(encoded: &[u8]) -> Option<Bytes> {
+    compress_encoded_snapshot_zstd_with(&mut snapshot_zstd_compressor()?, encoded)
+}
+
+pub fn decode_snapshot_zstd(encoded: &[u8]) -> Option<Bytes> {
+    use std::io::Read as _;
+    let decoder = zstd::stream::read::Decoder::new(encoded).ok()?;
+    let mut limited = decoder.take((crate::wire::MAX_FRAME as u64).saturating_add(1));
+    let mut decoded = Vec::new();
+    limited.read_to_end(&mut decoded).ok()?;
+    if decoded.len() > crate::wire::MAX_FRAME {
+        return None;
+    }
+    decoded.shrink_to_fit();
+    Some(Bytes::from(decoded))
+}
+
 fn put_status(out: &mut BytesMut, status: &PaneStatus) {
     out.put_u8(match status {
         PaneStatus::Running => 0,
@@ -809,7 +843,9 @@ mod tests {
         };
         let encoded = encode_snapshot(&snapshot);
         let compressed = compress_encoded_snapshot(&encoded);
-        assert_eq!(decode_snapshot_lz4(&compressed), Some(encoded));
+        assert_eq!(decode_snapshot_lz4(&compressed), Some(encoded.clone()));
+        let compressed = compress_encoded_snapshot_zstd(&encoded).unwrap();
+        assert_eq!(decode_snapshot_zstd(&compressed), Some(encoded));
     }
 
     fn delta_test_snapshot(revision: u64, rows: &[&'static [u8]], cursor_col: u16) -> Snapshot {

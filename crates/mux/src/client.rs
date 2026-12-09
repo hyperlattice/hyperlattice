@@ -1,5 +1,7 @@
 use crate::model::{Event, PaneId};
-use crate::render::{Snapshot, apply_snapshot_delta, decode_snapshot, decode_snapshot_lz4};
+use crate::render::{
+    Snapshot, apply_snapshot_delta, decode_snapshot, decode_snapshot_lz4, decode_snapshot_zstd,
+};
 use crate::server::{connect_stream, read_server_file, start_detached};
 use crate::wire::{self, Frame, Request, RequestEnvelope, Response, ResponseEnvelope};
 use bytes::Bytes;
@@ -57,6 +59,7 @@ impl MuxClient {
                     client: "hyperlattice-cli".into(),
                     capabilities: vec![
                         wire::CAPABILITY_SNAPSHOT_LZ4.into(),
+                        wire::CAPABILITY_SNAPSHOT_ZSTD.into(),
                         wire::CAPABILITY_SNAPSHOT_DELTA.into(),
                         wire::CAPABILITY_CAPTURE_ZSTD.into(),
                     ],
@@ -116,6 +119,14 @@ impl MuxClient {
                             read_snapshots.send_replace(Some(snapshot));
                         }
                     }
+                    wire::FRAME_SNAPSHOT_ZSTD => {
+                        if let Some(payload) = decode_snapshot_zstd(&frame.payload)
+                            && let Some(snapshot) = decode_snapshot(&payload)
+                        {
+                            current_snapshot = Some(snapshot.clone());
+                            read_snapshots.send_replace(Some(snapshot));
+                        }
+                    }
                     wire::FRAME_SNAPSHOT_DELTA => {
                         if let Some(next) = current_snapshot
                             .as_ref()
@@ -127,6 +138,16 @@ impl MuxClient {
                     }
                     wire::FRAME_SNAPSHOT_DELTA_LZ4 => {
                         if let Some(delta) = decode_snapshot_lz4(&frame.payload)
+                            && let Some(next) = current_snapshot
+                                .as_ref()
+                                .and_then(|previous| apply_snapshot_delta(previous, &delta))
+                        {
+                            current_snapshot = Some(next.clone());
+                            read_snapshots.send_replace(Some(next));
+                        }
+                    }
+                    wire::FRAME_SNAPSHOT_DELTA_ZSTD => {
+                        if let Some(delta) = decode_snapshot_zstd(&frame.payload)
                             && let Some(next) = current_snapshot
                                 .as_ref()
                                 .and_then(|previous| apply_snapshot_delta(previous, &delta))

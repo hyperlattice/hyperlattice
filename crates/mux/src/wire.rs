@@ -18,8 +18,11 @@ pub const FRAME_DETACH: u8 = 9;
 pub const FRAME_SNAPSHOT_LZ4: u8 = 10;
 pub const FRAME_SNAPSHOT_DELTA: u8 = 11;
 pub const FRAME_SNAPSHOT_DELTA_LZ4: u8 = 12;
+pub const FRAME_SNAPSHOT_ZSTD: u8 = 13;
+pub const FRAME_SNAPSHOT_DELTA_ZSTD: u8 = 14;
 
 pub const CAPABILITY_SNAPSHOT_LZ4: &str = "snapshot-lz4";
+pub const CAPABILITY_SNAPSHOT_ZSTD: &str = "snapshot-zstd";
 pub const CAPABILITY_SNAPSHOT_DELTA: &str = "snapshot-delta";
 pub const CAPABILITY_CAPTURE_ZSTD: &str = "capture-zstd";
 

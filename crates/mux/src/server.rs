@@ -5,7 +5,8 @@ use crate::model::{
 };
 use crate::render::{
     Snapshot, SnapshotPane, capture_html, capture_text, capture_vt, compress_encoded_snapshot,
-    encode_snapshot, encode_snapshot_delta, pane_rows,
+    compress_encoded_snapshot_zstd_with, encode_snapshot, encode_snapshot_delta, pane_rows,
+    snapshot_zstd_compressor,
 };
 use crate::wire::{
     self, AttachAccept, ClipboardContents, CreatedPane, CreatedSession, Frame, MAX_CLIPBOARD_BYTES,
@@ -1201,6 +1202,7 @@ impl ServerState {
             capabilities: vec![
                 "pane_scrollback".into(),
                 wire::CAPABILITY_SNAPSHOT_LZ4.into(),
+                wire::CAPABILITY_SNAPSHOT_ZSTD.into(),
                 wire::CAPABILITY_SNAPSHOT_DELTA.into(),
                 wire::CAPABILITY_CAPTURE_ZSTD.into(),
             ],
@@ -1258,6 +1260,10 @@ async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result
         .capabilities
         .iter()
         .any(|capability| capability == wire::CAPABILITY_SNAPSHOT_LZ4);
+    let snapshot_zstd = hello
+        .capabilities
+        .iter()
+        .any(|capability| capability == wire::CAPABILITY_SNAPSHOT_ZSTD);
     let snapshot_delta = hello
         .capabilities
         .iter()
@@ -1304,6 +1310,7 @@ async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result
                         envelope.op,
                         outgoing.clone(),
                         snapshot_lz4,
+                        snapshot_zstd,
                         snapshot_delta,
                         capture_zstd,
                     )
@@ -1362,6 +1369,7 @@ async fn handle_request(
     op: Request,
     outgoing: mpsc::Sender<Frame>,
     snapshot_lz4: bool,
+    snapshot_zstd: bool,
     snapshot_delta: bool,
     capture_zstd: bool,
 ) -> Result<Response> {
@@ -1544,6 +1552,7 @@ async fn handle_request(
                 accepted.session.clone(),
                 outgoing,
                 snapshot_lz4,
+                snapshot_zstd,
                 snapshot_delta,
             ));
             Ok(Response::Attach(accepted))
@@ -4013,12 +4022,18 @@ pub async fn render_attached(
     session_id: SessionId,
     outgoing: mpsc::Sender<Frame>,
     snapshot_lz4: bool,
+    snapshot_zstd: bool,
     snapshot_delta: bool,
 ) {
     let mut interval = tokio::time::interval(std::time::Duration::from_millis(16));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last = None;
     let mut sent_snapshot: Option<Snapshot> = None;
+    let mut zstd_compressor = if snapshot_zstd {
+        snapshot_zstd_compressor()
+    } else {
+        None
+    };
     loop {
         if outgoing.is_closed() {
             break;
@@ -4033,20 +4048,34 @@ pub async fn render_attached(
                 } else {
                     None
                 };
-                let (raw_kind, lz4_kind, payload) = if let Some(payload) = delta_payload {
+                let (raw_kind, lz4_kind, zstd_kind, payload) = if let Some(payload) = delta_payload
+                {
                     (
                         wire::FRAME_SNAPSHOT_DELTA,
                         wire::FRAME_SNAPSHOT_DELTA_LZ4,
+                        wire::FRAME_SNAPSHOT_DELTA_ZSTD,
                         payload,
                     )
                 } else {
                     (
                         wire::FRAME_SNAPSHOT,
                         wire::FRAME_SNAPSHOT_LZ4,
+                        wire::FRAME_SNAPSHOT_ZSTD,
                         encode_snapshot(&snapshot),
                     )
                 };
-                let frame = if snapshot_lz4 {
+                let zstd_compressed = zstd_compressor
+                    .as_mut()
+                    .and_then(|compressor| {
+                        compress_encoded_snapshot_zstd_with(compressor, &payload)
+                    })
+                    .filter(|compressed| compressed.len() < payload.len());
+                let frame = if let Some(compressed) = zstd_compressed {
+                    Frame {
+                        kind: zstd_kind,
+                        payload: compressed,
+                    }
+                } else if snapshot_lz4 {
                     let compressed = compress_encoded_snapshot(&payload);
                     if compressed.len() < payload.len() {
                         Frame {
@@ -4069,7 +4098,9 @@ pub async fn render_attached(
                     last = Some(version);
                     sent_snapshot = Some(snapshot);
                 } else {
-                    tokio::time::sleep(std::time::Duration::from_millis(16)).await;
+                    // A congested client is already behind, so batch the next refresh
+                    // into a newer delta instead of queueing every intermediate frame.
+                    tokio::time::sleep(std::time::Duration::from_millis(32)).await;
                 }
             }
             Some((version, None)) => {
