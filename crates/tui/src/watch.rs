@@ -1,5 +1,6 @@
 use eyre::{Result, eyre};
 use globset::{Glob, GlobSet, GlobSetBuilder};
+use notify::event::ModifyKind;
 use notify::{EventKind, RecursiveMode, Watcher as _};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -40,6 +41,25 @@ fn ignored_path(path: &Path, root: &Path, ignore: Option<&GlobSet>) -> bool {
     })
 }
 
+fn explicit_root_change(kind: EventKind) -> bool {
+    matches!(
+        kind,
+        EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_))
+    )
+}
+
+fn relevant_path(
+    event: &notify::Event,
+    path: &Path,
+    root: &Path,
+    include_generated: bool,
+    ignore: Option<&GlobSet>,
+) -> bool {
+    (!hl_core::paths::equivalent(path, root) || explicit_root_change(event.kind))
+        && !generated_path(path, root, include_generated)
+        && !ignored_path(path, root, ignore)
+}
+
 fn relevant_event(
     event: &notify::Event,
     root: &Path,
@@ -55,11 +75,10 @@ fn relevant_event(
             hl_core::paths::equivalent(path, target) && !ignored_path(path, root, ignore)
         });
     }
-    event.paths.iter().any(|path| {
-        !hl_core::paths::equivalent(path, root)
-            && !generated_path(path, root, include_generated)
-            && !ignored_path(path, root, ignore)
-    })
+    event
+        .paths
+        .iter()
+        .any(|path| relevant_path(event, path, root, include_generated, ignore))
 }
 
 fn collect_relevant(
@@ -86,11 +105,7 @@ fn collect_relevant(
             event
                 .paths
                 .iter()
-                .filter(|path| {
-                    !hl_core::paths::equivalent(path, root)
-                        && !generated_path(path, root, include_generated)
-                        && !ignored_path(path, root, ignore)
-                })
+                .filter(|path| relevant_path(event, path, root, include_generated, ignore))
                 .cloned(),
         );
     }
@@ -315,6 +330,25 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(changed, vec![file.canonicalize().unwrap()]);
+    }
+
+    #[tokio::test]
+    async fn deleting_a_watched_root_triggers_a_change() {
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("watched");
+        std::fs::create_dir(&root).unwrap();
+        let canonical = root.canonicalize().unwrap();
+        let mut watcher = FsWatcher::watch(&root, false, &[]).unwrap();
+        let wait =
+            tokio::spawn(async move { watcher.wait_for_change(Duration::from_millis(20)).await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        std::fs::remove_dir(&root).unwrap();
+        let changed = tokio::time::timeout(Duration::from_secs(2), wait)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(changed, vec![canonical]);
     }
 
     #[tokio::test]
