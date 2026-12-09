@@ -255,8 +255,12 @@ pub fn prompt_with_paths(template: &str, paths: &[PathBuf]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{FsWatcher, generated_path, ignored_path, prompt_with_paths};
-    use std::path::{Path, PathBuf};
+    use super::{FsWatcher, prompt_with_paths};
+    #[cfg(target_os = "macos")]
+    use super::{generated_path, ignored_path};
+    #[cfg(target_os = "macos")]
+    use std::path::Path;
+    use std::path::PathBuf;
     use std::time::Duration;
 
     #[cfg(target_os = "macos")]
