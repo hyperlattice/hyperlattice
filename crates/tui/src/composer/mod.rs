@@ -309,6 +309,13 @@ pub fn queued(state: &State, session: SessionId) -> usize {
     state.queues.get(&session).map_or(0, VecDeque::len)
 }
 
+fn take_citations_for_session(state: &mut State, session: SessionId) -> Vec<QuoteCitation> {
+    std::mem::take(&mut state.citations)
+        .into_iter()
+        .filter(|citation| citation.session == session)
+        .collect()
+}
+
 fn format_outgoing_prompt(
     citations: &[QuoteCitation],
     review_comments: &[ReviewComment],
@@ -337,7 +344,8 @@ fn submit(session: SessionId, prompt: Prompt) -> Action {
 }
 
 fn start_chat(state: &mut State, text: String) -> Vec<Action> {
-    let citations = std::mem::take(&mut state.citations);
+    state.citations.clear();
+    let citations: Vec<QuoteCitation> = Vec::new();
     let review_comments = std::mem::take(&mut state.review_comments);
     let text = format_outgoing_prompt(&citations, &review_comments, &text);
     if text.trim().is_empty() {
@@ -367,7 +375,7 @@ fn enqueue_with_shortcuts(
         text,
         attachments: std::mem::take(&mut state.attachments),
         review_comments: std::mem::take(&mut state.review_comments),
-        citations: std::mem::take(&mut state.citations),
+        citations: take_citations_for_session(state, session),
         expand_shortcuts,
     };
     reset_input(state);
@@ -406,7 +414,7 @@ fn send_with_shortcuts(
         text,
         attachments: std::mem::take(&mut state.attachments),
         review_comments: std::mem::take(&mut state.review_comments),
-        citations: std::mem::take(&mut state.citations),
+        citations: take_citations_for_session(state, session),
         expand_shortcuts,
     };
     reset_input(state);
@@ -479,7 +487,7 @@ fn steer(state: &mut State, cx: &UpdateCx, text: String) -> Vec<Action> {
     }
     let attachments = std::mem::take(&mut state.attachments);
     let review_comments = std::mem::take(&mut state.review_comments);
-    let citations = std::mem::take(&mut state.citations);
+    let citations = take_citations_for_session(state, session);
     let text = format_outgoing_prompt(&citations, &review_comments, &text);
     reset_input(state);
     if cx.model.turn_running(session) {
@@ -1951,7 +1959,7 @@ fn submit_input(state: &mut State, cx: &UpdateCx, input: &str) -> Vec<Action> {
         .flatten()
         .any(|entry| entry.name.eq_ignore_ascii_case(slash_name));
     if !state.suppress_input_shortcuts
-        && (!has_chips(state) || (project_slash && !builtin_slash_name(slash_name)))
+        && (state.attachments.is_empty() || (project_slash && !builtin_slash_name(slash_name)))
         && let Some(command) = resolve_slash_command(text, cx, cx.active, None)
     {
         if command.id == "session.bugCatcher" && cx.active.is_none() {
@@ -2962,13 +2970,9 @@ fn composer_chip_layout(state: &State, row: Rect) -> (Vec<ComposerChip>, usize) 
         x = x.saturating_add(width).saturating_add(1);
     }
     for (index, citation) in state.citations.iter().enumerate() {
-        if x >= row.right() {
-            break;
-        }
         let label = citation.chip_label();
-        let avail = row.right().saturating_sub(x);
-        let width = u16::try_from(label.width()).unwrap_or(avail).min(avail);
-        if width == 0 {
+        let width = u16::try_from(label.width()).unwrap_or(u16::MAX);
+        if x.saturating_add(width) > row.right() {
             break;
         }
         chips.push(ComposerChip {
@@ -3047,7 +3051,10 @@ fn click_chip(state: &mut State, row: Rect, col: u16) -> Option<Action> {
             state
                 .citations
                 .get(index)
-                .map(|citation| Action::JumpToTranscriptItem(citation.item_index()))
+                .map(|citation| Action::JumpToTranscriptItem {
+                    session: citation.session,
+                    item_index: citation.item_index(),
+                })
         }
     }
 }
@@ -6252,7 +6259,7 @@ mod tests {
         assert!(outgoing.contains("[Quoted context]"));
         assert!(outgoing.contains("- source: assistant_message (item #"));
         assert!(outgoing.contains("Keep the retry budget bounded."));
-        assert!(outgoing.contains("comment: Make this configurable"));
+        assert!(outgoing.contains("comment: \"Make this configurable\""));
         assert!(outgoing.contains(&format!("- source: plan (id: {plan_id}, item #")));
         assert!(outgoing.contains("title: \"Retry hardening\""));
         assert!(outgoing.contains("Cap exponential backoff at 30s"));
@@ -6331,6 +6338,7 @@ mod tests {
             comment: "Reuse a scratch buffer here.".into(),
         };
         let citation = crate::transcript::QuoteCitation {
+            session: first,
             source: crate::transcript::QuoteSource::Assistant { item_index: 0 },
             quote: "Avoid allocating in the hot loop.".into(),
             comment: Some("Apply this to parser too".into()),
@@ -6418,6 +6426,53 @@ mod tests {
     }
 
     #[test]
+    fn clipped_citation_chips_are_not_clickable_and_chips_do_not_swallow_commands() {
+        let mut state = booted(100, 30);
+        let session = state.model.active.unwrap();
+        let citation = crate::transcript::QuoteCitation {
+            session,
+            source: crate::transcript::QuoteSource::Assistant { item_index: 0 },
+            quote: "A relatively long quoted assistant response".into(),
+            comment: None,
+        };
+        update(&mut state, Action::Composer(Msg::AttachCitation(citation)));
+        assert_eq!(state.composer.citations.len(), 1);
+
+        let narrow = ratatui::layout::Rect::new(0, 0, 8, 1);
+        let (chips, remaining) = super::composer_chip_layout(&state.composer, narrow);
+        assert!(chips.is_empty());
+        assert_eq!(remaining, 1);
+        assert!(super::click_chip(&mut state.composer, narrow, 7).is_none());
+        assert_eq!(state.composer.citations.len(), 1);
+
+        update(&mut state, Action::Focus(Focus::Composer));
+        type_text(&mut state, "!pwd");
+        let effects = press(&mut state, "enter");
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::RunShellCommand { .. }))
+        );
+        assert!(effects.iter().any(|effect| matches!(
+            effect,
+            Effect::Engine(EngineCommand::Prompt { text, .. })
+                if text.contains("[Quoted context]") && text.contains("!pwd")
+        )));
+
+        let citation = crate::transcript::QuoteCitation {
+            session,
+            source: crate::transcript::QuoteSource::Assistant { item_index: 0 },
+            quote: "A relatively long quoted assistant response".into(),
+            comment: None,
+        };
+        update(&mut state, Action::Composer(Msg::AttachCitation(citation)));
+        type_text(&mut state, "/vim");
+        let effects = press(&mut state, "enter");
+        assert!(effects.contains(&Effect::SavePrefs));
+        assert_eq!(state.composer.citations.len(), 1);
+    }
+
+    #[test]
     fn backspace_and_queue_cancel_preserve_both_chip_kinds() {
         let mut state = booted(100, 30);
         let session = state.model.active.unwrap();
@@ -6429,6 +6484,7 @@ mod tests {
             comment: "Document error cases.".into(),
         };
         let citation = crate::transcript::QuoteCitation {
+            session,
             source: crate::transcript::QuoteSource::Assistant { item_index: 0 },
             quote: "Return a typed error.".into(),
             comment: None,

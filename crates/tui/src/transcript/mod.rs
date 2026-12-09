@@ -13,8 +13,8 @@ use crate::{paths, ui};
 use hashbrown::HashMap;
 use hl_core::{
     AgentEvent, AgentQuestion, FileDiff, Notice, NoticeLevel, PermissionOption, PlanDecision,
-    PlanItem, PlanProposal, ProviderError, RequestId, ReviewResult, SessionStatus, StopReason,
-    SubagentInfo, ToolCall, ToolCallId, ToolContent, ToolStatus,
+    PlanItem, PlanProposal, ProviderError, RequestId, ReviewResult, SessionId, SessionStatus,
+    StopReason, SubagentInfo, ToolCall, ToolCallId, ToolContent, ToolStatus,
 };
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{
@@ -131,6 +131,7 @@ impl QuoteSource {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QuoteCitation {
+    pub session: SessionId,
     pub source: QuoteSource,
     pub quote: String,
     pub comment: Option<String>,
@@ -222,7 +223,7 @@ pub fn format_prompt_with_citations(citations: &[QuoteCitation], prompt: &str) -
             .map(str::trim)
             .filter(|comment| !comment.is_empty())
         {
-            out.push_str(&format!("  comment: {comment}\n"));
+            out.push_str(&format!("  comment: {comment:?}\n"));
         }
     }
     out.push_str("[/Quoted context]");
@@ -1378,11 +1379,38 @@ fn selected_text(rows: &Rows, selection: Selection) -> String {
     parts.join("\n")
 }
 
+fn quote_source_from_selection(
+    transcript: &Transcript,
+    rows: &Rows,
+    selection: Selection,
+) -> Option<QuoteSource> {
+    let (start, end) = selection.span();
+    let mut item_indices = HashSet::new();
+    for row_index in start.0..=end.0 {
+        if let Some(item_index) = rows.get(row_index).and_then(|row| row.item_index) {
+            item_indices.insert(item_index);
+        }
+    }
+    if item_indices.len() != 1 {
+        return None;
+    }
+    let item_index = item_indices.into_iter().next()?;
+    match transcript.items.get(item_index) {
+        Some(Item::Assistant(_)) => Some(QuoteSource::Assistant { item_index }),
+        Some(Item::PlanProposal(plan)) => Some(QuoteSource::Plan {
+            item_index,
+            request_id: plan.proposal.id.to_string(),
+            title: plan.proposal.title.clone(),
+        }),
+        _ => None,
+    }
+}
+
 pub fn is_selecting(state: &State) -> bool {
     state.selection.is_some_and(|selection| selection.dragging)
 }
 
-pub fn quote_candidates(transcript: &Transcript) -> Vec<QuoteCitation> {
+pub fn quote_candidates(transcript: &Transcript, session: SessionId) -> Vec<QuoteCitation> {
     const MAX_CANDIDATES: usize = 60;
     let mut candidates = Vec::new();
     for (item_index, item) in transcript.items.iter().enumerate().rev() {
@@ -1399,6 +1427,7 @@ pub fn quote_candidates(transcript: &Transcript) -> Vec<QuoteCitation> {
                 let summary = plan.proposal.summary.trim();
                 if !summary.is_empty() {
                     candidates.push(QuoteCitation {
+                        session,
                         source: source.clone(),
                         quote: summary.to_owned(),
                         comment: None,
@@ -1411,6 +1440,7 @@ pub fn quote_candidates(transcript: &Transcript) -> Vec<QuoteCitation> {
                     let step_text = step.content.trim();
                     if !step_text.is_empty() {
                         candidates.push(QuoteCitation {
+                            session,
                             source: source.clone(),
                             quote: step_text.to_owned(),
                             comment: None,
@@ -1421,6 +1451,7 @@ pub fn quote_candidates(transcript: &Transcript) -> Vec<QuoteCitation> {
                     let title = plan.proposal.title.trim();
                     if !title.is_empty() {
                         candidates.push(QuoteCitation {
+                            session,
                             source,
                             quote: title.to_owned(),
                             comment: None,
@@ -1440,6 +1471,7 @@ pub fn quote_candidates(transcript: &Transcript) -> Vec<QuoteCitation> {
                         break;
                     }
                     candidates.push(QuoteCitation {
+                        session,
                         source: source.clone(),
                         quote: (*line).to_owned(),
                         comment: None,
@@ -1447,6 +1479,7 @@ pub fn quote_candidates(transcript: &Transcript) -> Vec<QuoteCitation> {
                 }
                 if lines.len() > 1 && candidates.len() < MAX_CANDIDATES {
                     candidates.push(QuoteCitation {
+                        session,
                         source,
                         quote: text.trim().to_owned(),
                         comment: None,
@@ -2314,8 +2347,13 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 ];
             }
             if command.id == "transcript.quote" {
-                let target = command.target.or(cx.active);
-                let Some(transcript) = target.and_then(|id| cx.model.transcripts.get(&id)) else {
+                let Some(target) = command.target.or(cx.active) else {
+                    return vec![Action::Notify(Notice {
+                        level: NoticeLevel::Info,
+                        text: "No active transcript to quote from.".into(),
+                    })];
+                };
+                let Some(transcript) = cx.model.transcripts.get(&target) else {
                     return vec![Action::Notify(Notice {
                         level: NoticeLevel::Info,
                         text: "No active transcript to quote from.".into(),
@@ -2323,22 +2361,25 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 };
                 if let Some(selection) = state.selection {
                     let area = body(cx.layout.transcript, cx.focus, state.raw_output);
-                    let rows =
-                        all_rows(state, cx.model, cx.active, cx.keymap, cx.theme, area.width);
+                    let rows = all_rows(
+                        state,
+                        cx.model,
+                        Some(target),
+                        cx.keymap,
+                        cx.theme,
+                        area.width,
+                    );
                     let quote = selected_text(&rows, selection).trim().to_owned();
                     if !quote.is_empty() {
-                        let start_row = selection.span().0.0;
-                        let item_index = rows
-                            .get(start_row)
-                            .and_then(|row| row.item_index)
-                            .unwrap_or_else(|| transcript.items.len().saturating_sub(1));
-                        let source = match transcript.items.get(item_index) {
-                            Some(Item::PlanProposal(plan)) => QuoteSource::Plan {
-                                item_index,
-                                request_id: plan.proposal.id.to_string(),
-                                title: plan.proposal.title.clone(),
-                            },
-                            _ => QuoteSource::Assistant { item_index },
+                        let Some(source) =
+                            quote_source_from_selection(transcript, &rows, selection)
+                        else {
+                            state.selection = None;
+                            return vec![Action::Notify(Notice {
+                                level: NoticeLevel::Info,
+                                text: "Select assistant or plan text from one transcript item to quote."
+                                    .into(),
+                            })];
                         };
                         state.selection = None;
                         return vec![Action::OpenPicker(picker::Spec {
@@ -2347,6 +2388,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                                 initial: String::new(),
                             },
                             purpose: Purpose::QuoteComment(QuoteCitation {
+                                session: target,
                                 source,
                                 quote,
                                 comment: None,
@@ -2354,7 +2396,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                         })];
                     }
                 }
-                let candidates = quote_candidates(transcript);
+                let candidates = quote_candidates(transcript, target);
                 if candidates.is_empty() {
                     return vec![Action::Notify(Notice {
                         level: NoticeLevel::Info,
@@ -3388,6 +3430,40 @@ mod tests {
     }
 
     #[test]
+    fn quote_selection_requires_one_assistant_or_plan_item() {
+        let mut transcript = Transcript::default();
+        transcript.items.push(Item::User("user prompt".into()));
+        transcript
+            .items
+            .push(Item::Assistant("assistant answer".into()));
+        let row = |item_index| render::Row {
+            line: Arc::new(ratatui::text::Line::raw("text")),
+            fold: None,
+            user_marker: false,
+            copy: None,
+            item_index,
+        };
+        let rows = Rows {
+            prefix: Vec::new(),
+            middle: Arc::new(vec![row(Some(0)), row(Some(1)), row(None)]),
+            suffix: Vec::new(),
+        };
+        let selection = |start, end| Selection {
+            anchor: (start, 0),
+            head: (end, 1),
+            dragging: true,
+        };
+
+        assert!(matches!(
+            quote_source_from_selection(&transcript, &rows, selection(1, 1)),
+            Some(QuoteSource::Assistant { item_index: 1 })
+        ));
+        assert!(quote_source_from_selection(&transcript, &rows, selection(0, 0)).is_none());
+        assert!(quote_source_from_selection(&transcript, &rows, selection(0, 1)).is_none());
+        assert!(quote_source_from_selection(&transcript, &rows, selection(2, 2)).is_none());
+    }
+
+    #[test]
     fn quote_candidates_extract_assistant_lines_and_plan_proposals() {
         let mut transcript = Transcript::default();
         transcript.apply(&AgentEvent::UserMessage("Plan the migration".into()));
@@ -3411,7 +3487,7 @@ mod tests {
             ],
         }));
 
-        let candidates = quote_candidates(&transcript);
+        let candidates = quote_candidates(&transcript, SessionId::from_u128(7));
         assert!(candidates.iter().any(|c| {
             matches!(
                 &c.source,
@@ -3442,11 +3518,13 @@ mod tests {
 
         let citations = vec![
             QuoteCitation {
+                session: SessionId::from_u128(7),
                 source: QuoteSource::Assistant { item_index: 1 },
                 quote: "First keep the existing parser.".into(),
                 comment: Some("Keep backward compatibility".into()),
             },
             QuoteCitation {
+                session: SessionId::from_u128(7),
                 source: QuoteSource::Plan {
                     item_index: 2,
                     request_id: "plan-42".into(),
@@ -3461,7 +3539,7 @@ mod tests {
         assert!(formatted.contains("[Quoted context]"));
         assert!(formatted.contains("- source: assistant_message (item #2)"));
         assert!(formatted.contains("  quote: \"First keep the existing parser.\""));
-        assert!(formatted.contains("  comment: Keep backward compatibility"));
+        assert!(formatted.contains("  comment: \"Keep backward compatibility\""));
         assert!(
             formatted
                 .contains("- source: plan (id: plan-42, item #3, title: \"Schema migration\")")

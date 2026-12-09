@@ -83,7 +83,10 @@ pub enum Action {
         decision: PlanDecision,
     },
     InsertComposerText(String),
-    JumpToTranscriptItem(usize),
+    JumpToTranscriptItem {
+        session: SessionId,
+        item_index: usize,
+    },
     ShellCompleted {
         session: SessionId,
         command: String,
@@ -1057,10 +1060,34 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
         Action::InsertComposerText(text) => {
             vec![Action::Composer(composer::Msg::InsertText(text))]
         }
-        Action::JumpToTranscriptItem(item_index) => vec![
-            Action::Focus(Focus::Transcript),
-            Action::Transcript(transcript::Msg::JumpToItem(item_index)),
-        ],
+        Action::JumpToTranscriptItem {
+            session,
+            item_index,
+        } => {
+            let valid = state
+                .model
+                .transcripts
+                .get(&session)
+                .and_then(|transcript| transcript.items.get(item_index))
+                .is_some_and(|item| {
+                    matches!(
+                        item,
+                        transcript::Item::Assistant(_) | transcript::Item::PlanProposal(_)
+                    )
+                });
+            if valid {
+                vec![
+                    Action::SelectSession(session),
+                    Action::Focus(Focus::Transcript),
+                    Action::Transcript(transcript::Msg::JumpToItem(item_index)),
+                ]
+            } else {
+                vec![notice(
+                    NoticeLevel::Info,
+                    "That quote citation no longer exists in its transcript.",
+                )]
+            }
+        }
         Action::ShellCompleted {
             session,
             command,
@@ -3826,7 +3853,10 @@ fn on_picked(state: &mut AppState, purpose: Purpose, value: String) -> Vec<Actio
             else {
                 return Vec::new();
             };
-            vec![Action::JumpToTranscriptItem(citation.item_index())]
+            vec![Action::JumpToTranscriptItem {
+                session: citation.session,
+                item_index: citation.item_index(),
+            }]
         }
         Purpose::RemoveCitation => {
             if value == "all" {

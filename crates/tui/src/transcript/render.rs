@@ -549,7 +549,11 @@ pub(super) fn rows(
                 let open = state.verbose || state.expanded.contains(&fold);
                 let caret = if open { "▾" } else { "▸" };
                 let summary = format!("  {caret} {} work rows · {}", group.len(), work_title(item));
+                let item_start = rows.len();
                 push(&mut rows, Line::styled(summary, surface), Some(fold), width);
+                for row in &mut rows[item_start..] {
+                    row.item_index = Some(index);
+                }
                 if !open {
                     rows.push(blank());
                     continue;
@@ -563,12 +567,16 @@ pub(super) fn rows(
                 let open = state.verbose || state.expanded.contains(&fold);
                 let caret = if open { "▾" } else { "▸" };
                 let summary = format!("  {indent}{caret} {}", work_title(item));
+                let item_start = rows.len();
                 push(&mut rows, Line::styled(summary, surface), Some(fold), width);
                 if open {
                     for mut line in work_body(item, theme) {
                         line.style = theme.bg(Role::WorkBg).patch(line.style);
                         push(&mut rows, line, None, width);
                     }
+                }
+                for row in &mut rows[item_start..] {
+                    row.item_index = Some(index);
                 }
             }
         } else {
