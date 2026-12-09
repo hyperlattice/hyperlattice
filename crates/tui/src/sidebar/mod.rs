@@ -1381,9 +1381,9 @@ pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        INITIAL_SESSIONS, Row, project_pref_contains, remove_project_pref, rows, sessions_in_order,
-    };
+    use super::{INITIAL_SESSIONS, Row, rows, sessions_in_order};
+    #[cfg(target_os = "macos")]
+    use super::{project_pref_contains, remove_project_pref};
     use crate::app::{Action, Effect, update};
     use crate::commands::Command;
     use crate::testing::{booted, press, render, type_text};
