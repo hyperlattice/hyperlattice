@@ -111,7 +111,8 @@ pub fn project_id(cwd: &Path) -> ProjectId {
 fn normalize(path: &Path) -> String {
     #[cfg(target_os = "macos")]
     let text = {
-        let comparison = crate::paths::unicode_comparison_path(path);
+        let disk_spelling = crate::paths::disk_spelling_path(path);
+        let comparison = crate::paths::unicode_comparison_path(disk_spelling.as_ref());
         comparison.as_ref().to_string_lossy().into_owned()
     };
     #[cfg(not(target_os = "macos"))]
@@ -2132,6 +2133,36 @@ mod tests {
         let missing_nfc = temp.path().join("missing-\u{00e9}");
         let missing_nfd = temp.path().join("missing-e\u{0301}");
         assert_eq!(project_id(&missing_nfc), project_id(&missing_nfd));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_project_identity_uses_disk_casing() {
+        let temp = tempfile::tempdir().unwrap();
+        let exact = temp.path().join("CaSeProject");
+        std::fs::create_dir(&exact).unwrap();
+        let folded = temp.path().join("caseproject");
+        assert_eq!(project_id(&exact), project_id(&folded));
+
+        let nested = exact.join("NestedDir");
+        std::fs::create_dir(&nested).unwrap();
+        assert_eq!(project_id(&nested), project_id(&exact.join("nesteddir")));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_disk_spelling_does_not_resolve_symlinked_project_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("TargetProject");
+        std::fs::create_dir(&target).unwrap();
+        let link = temp.path().join("LinkedProject");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        assert_ne!(project_id(&target), project_id(&link));
+        assert_eq!(
+            crate::paths::disk_spelling_path(&link).as_ref(),
+            link.as_path()
+        );
     }
 
     #[test]
