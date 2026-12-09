@@ -4947,6 +4947,49 @@ mod tests {
     }
 
     #[test]
+    fn queued_stash_and_send_next_do_not_touch_another_chats_draft() {
+        for queued_command in ["/queue /stash", "/queue /send-next"] {
+            let mut state = booted(100, 30);
+            press(&mut state, "alt+4");
+            let session = state.model.active.unwrap();
+            let other = state
+                .model
+                .sessions()
+                .find(|meta| meta.id != session)
+                .unwrap()
+                .id;
+            type_text(&mut state, "start the turn");
+            press(&mut state, "enter");
+            type_text(&mut state, queued_command);
+            press(&mut state, "enter");
+            assert_eq!(composer::queued(&state.composer, session), 1);
+
+            update(&mut state, Action::SelectSession(other));
+            update(&mut state, Action::Focus(Focus::Composer));
+            type_text(&mut state, "draft in the other chat");
+            let effects = update(
+                &mut state,
+                Action::Engine(EngineEvent::Agent {
+                    session,
+                    event: AgentEvent::TurnEnded(StopReason::EndTurn),
+                }),
+            );
+
+            assert_eq!(
+                composer::draft_text(&state.composer).as_deref(),
+                Some("draft in the other chat"),
+                "{queued_command} changed the foreground draft"
+            );
+            assert!(!effects.iter().any(|effect| matches!(
+                effect,
+                Effect::Engine(EngineCommand::Prompt { session: prompt_session, .. })
+                    if *prompt_session == other
+            )));
+            assert_eq!(state.model.active, Some(other));
+        }
+    }
+
+    #[test]
     fn typed_send_next_sends_its_prompt_and_advances() {
         let mut state = booted(100, 30);
         press(&mut state, "alt+4");

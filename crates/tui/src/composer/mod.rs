@@ -779,8 +779,28 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             "composer.pasteInline" => {
                 return vec![Action::Effect(Effect::ReadClipboardInline)];
             }
-            "composer.stash" => return stash_or_restore(state, cx),
+            "composer.stash" => {
+                if command
+                    .target
+                    .is_some_and(|target| Some(target) != cx.active)
+                {
+                    return vec![Action::Notify(Notice {
+                        level: NoticeLevel::Info,
+                        text: "Stash commands apply to the foreground composer.".into(),
+                    })];
+                }
+                return stash_or_restore(state, cx);
+            }
             "composer.sendNext" => {
+                if command
+                    .target
+                    .is_some_and(|target| Some(target) != cx.active)
+                {
+                    return vec![Action::Notify(Notice {
+                        level: NoticeLevel::Info,
+                        text: "Send-next applies to the foreground composer.".into(),
+                    })];
+                }
                 if let Some(text) = command.arg.filter(|value| !value.trim().is_empty()) {
                     return submit_arg_and_next(state, cx, text);
                 }
