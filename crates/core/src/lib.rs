@@ -18,7 +18,9 @@ pub use agent::{
     PermissionOption, PlanDecision, PlanItem, PlanProposal, PlanStatus, ProviderError,
     QuestionOption, RevertScope, ReviewFinding, ReviewResult, ReviewTarget, SessionGoal,
     StopReason, SubagentInfo, TerminalOutput, TokenUsage, ToolCall, ToolContent, ToolKind,
-    ToolStatus, ToolUpdate, append_event_search_text, event_matches_search, event_search_text,
+    ToolStatus, ToolUpdate, append_event_search_text, event_matches_folded_search,
+    event_matches_search, event_search_text, fold_search_character, fold_search_character_len,
+    fold_search_string, fold_search_text,
 };
 pub use capabilities::{Capabilities, ModeInfo, ModelInfo, SlashCommand};
 pub use ids::{

@@ -8,7 +8,7 @@ use chrono::{DateTime, Utc};
 use hl_core::{
     AccountId, AccountSlot, AgentEvent, ProjectId, ProviderId, SessionId, StopReason, ToolCall,
     ToolCallId, ToolContent, ToolKind, ToolStatus, ToolUpdate, append_event_search_text,
-    event_matches_search, event_search_text,
+    event_matches_folded_search, event_search_text, fold_search_string, fold_search_text,
 };
 use rayon::prelude::*;
 use serde::de::value::MapAccessDeserializer;
@@ -709,13 +709,13 @@ fn load_cached_inner(
     Ok(events)
 }
 
-const SEARCH_CACHE_MAGIC: &[u8; 8] = b"HLSRCH03";
+const SEARCH_CACHE_MAGIC: &[u8; 8] = b"HLSRCH04";
 const SEARCH_FILTER_BYTES: usize = 8192;
 const SEARCH_CACHE_HEADER: usize = 8 + 8 + 8 + 4 + 8 + SEARCH_FILTER_BYTES;
 
 fn search_cache_key(kind: &str, path: &Path) -> String {
     let mut hash = Sha256::new();
-    hash.update(b"hyperlattice-history-search-v2\0");
+    hash.update(b"hyperlattice-history-search-v3\0");
     hash.update(kind.as_bytes());
     hash.update([0]);
     hash.update(path.as_os_str().as_encoded_bytes());
@@ -833,7 +833,7 @@ fn count_and_write_search_cache(
             .iter()
             .filter(|event| {
                 memchr::memmem::find(
-                    lowercase_search_text(event_search_text(event)).as_bytes(),
+                    fold_search_string(event_search_text(event)).as_bytes(),
                     needle,
                 )
                 .is_some()
@@ -863,7 +863,7 @@ fn count_and_write_search_cache(
                     }
                     text.clear();
                     append_event_search_text(&mut text, event);
-                    let mut lowered = lowercase_search_text(std::mem::take(&mut text));
+                    let mut lowered = fold_search_string(std::mem::take(&mut text));
                     search_filter_add(&mut filter, lowered.as_bytes());
                     if memchr::memmem::find(lowered.as_bytes(), needle).is_some() {
                         matches += 1;
@@ -889,28 +889,20 @@ fn count_and_write_search_cache(
     matches
 }
 
-fn lowercase_search_text(mut text: String) -> String {
-    if text.is_ascii() {
-        text.make_ascii_lowercase();
-        text
-    } else {
-        text.to_lowercase()
-    }
-}
-
 pub fn count_matches_cached(
     source: &Source,
     cache_root: &Path,
     query: &str,
     truncate_turn: Option<usize>,
 ) -> Result<usize, String> {
-    let needle = query.to_lowercase().into_bytes();
+    let folded_query = fold_search_text(query);
+    let needle = folded_query.clone().into_bytes();
     let direct_count = |events: Vec<AgentEvent>| {
         truncate_turn
             .map(|turn| truncate(&events, turn))
             .unwrap_or(events)
             .iter()
-            .filter(|event| event_matches_search(event, query))
+            .filter(|event| event_matches_folded_search(event, &folded_query))
             .count()
     };
     if truncate_turn.is_some() {
@@ -2416,12 +2408,12 @@ mod tests {
         let source = Source::Codex(transcript);
         let events = load(&source).unwrap();
         assert!(!events.is_empty());
-        for query in ["PARSER", "résumé parser", "missing token"] {
+        for query in ["PARSER", "résumé parser", "resume parser", "missing token"] {
             assert_eq!(
                 count_matches_cached(&source, dir.path(), query, None).unwrap(),
                 events
                     .iter()
-                    .filter(|event| event_matches_search(event, query))
+                    .filter(|event| hl_core::event_matches_search(event, query))
                     .count(),
                 "{query}"
             );
@@ -2429,7 +2421,7 @@ mod tests {
                 count_matches_cached(&source, dir.path(), query, None).unwrap(),
                 events
                     .iter()
-                    .filter(|event| event_matches_search(event, query))
+                    .filter(|event| hl_core::event_matches_search(event, query))
                     .count(),
                 "{query} cached"
             );

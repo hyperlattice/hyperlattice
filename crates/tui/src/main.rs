@@ -918,7 +918,7 @@ async fn run_cli(args: Args) -> Result<()> {
                 .as_deref()
                 .map(str::trim)
                 .filter(|query| !query.is_empty())
-                .map(str::to_lowercase);
+                .map(hl_core::fold_search_text);
             if search.is_none() && search_arg_empty {
                 bail!("--search cannot be empty");
             }
@@ -975,7 +975,9 @@ async fn run_cli(args: Args) -> Result<()> {
                                 let title_match = sessions
                                     .iter()
                                     .find(|meta| meta.id == session)
-                                    .is_some_and(|meta| meta.title.to_lowercase().contains(&query));
+                                    .is_some_and(|meta| {
+                                        hl_core::fold_search_text(&meta.title).contains(&query)
+                                    });
                                 let snippet = transcript_snippet(&events, &query);
                                 search_hits.insert(session, (title_match, snippet));
                             }
@@ -2637,17 +2639,12 @@ fn transcript_snippet(events: &[hl_core::AgentEvent], query: &str) -> Option<Str
 }
 
 fn snippet_at(text: &str, query: &str) -> Option<String> {
-    let query = query.to_lowercase();
+    let query = hl_core::fold_search_text(query);
     let mut folded = String::new();
     let mut original_starts = Vec::new();
-    let mut chars = text.char_indices().peekable();
-    while let Some((original_start, ch)) = chars.next() {
+    for (original_start, ch) in text.char_indices() {
         original_starts.push((folded.len(), original_start));
-        if ch == 'Σ' && !chars.peek().is_some_and(|(_, next)| next.is_alphabetic()) {
-            folded.push('ς');
-        } else {
-            folded.extend(ch.to_lowercase());
-        }
+        hl_core::fold_search_character(ch, &mut |folded_char| folded.push(folded_char));
     }
     let at = folded.find(&query)?;
     let bytes = folded.as_bytes();
@@ -2694,7 +2691,7 @@ fn snippet_at(text: &str, query: &str) -> Option<String> {
 
 fn session_search_cache_key(query: &str, sessions: &[&SessionMeta], engine: EngineKind) -> String {
     let mut hash = Sha256::new();
-    hash.update(b"hyperlattice-session-search-v2\0");
+    hash.update(b"hyperlattice-session-search-v3\0");
     hash.update(match engine {
         EngineKind::Live => b"live\0".as_slice(),
         EngineKind::Fake => b"fake\0".as_slice(),
@@ -2727,7 +2724,7 @@ fn read_session_search_cache(
 ) -> Option<std::collections::HashMap<SessionId, usize>> {
     let text = std::fs::read_to_string(session_search_cache_path(data, key)).ok()?;
     let cache: SessionSearchCache = serde_json::from_str(&text).ok()?;
-    if cache.version != 1 {
+    if cache.version != 2 {
         return None;
     }
     cache
@@ -2747,7 +2744,7 @@ fn write_session_search_cache(
         return;
     }
     let cache = SessionSearchCache {
-        version: 1,
+        version: 2,
         matches: matches
             .iter()
             .map(|(id, matches)| (id.to_string(), *matches))
@@ -3704,6 +3701,14 @@ mod tests {
         assert_eq!(
             snippet_at("status ΟΣ complete", "ος").as_deref(),
             Some("status ΟΣ complete")
+        );
+        assert_eq!(
+            snippet_at("aller au CAFÉ maintenant", "cafe").as_deref(),
+            Some("aller au CAFÉ maintenant")
+        );
+        assert_eq!(
+            snippet_at("Die Straße ist fertig", "strasse").as_deref(),
+            Some("Die Straße ist fertig")
         );
     }
 

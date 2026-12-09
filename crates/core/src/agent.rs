@@ -298,10 +298,75 @@ fn content_search_text(out: &mut String, content: &[ToolContent]) {
     }
 }
 
+pub fn fold_search_character(character: char, emit: &mut impl FnMut(char)) {
+    if matches!(character, '\u{2018}' | '\u{2019}') {
+        emit('\'');
+        return;
+    }
+    unicode_normalization::char::decompose_compatible(character, |decomposed| {
+        if unicode_normalization::char::is_combining_mark(decomposed) {
+            return;
+        }
+        for lowered in decomposed.to_lowercase() {
+            if unicode_normalization::char::is_combining_mark(lowered) {
+                continue;
+            }
+            if lowered == 'ß' {
+                emit('s');
+                emit('s');
+                continue;
+            }
+            // Stroke letters do not decompose to their plain Latin look-alike.
+            let lowered = match lowered {
+                'ł' => 'l',
+                'ø' => 'o',
+                'đ' | 'ð' => 'd',
+                'ħ' => 'h',
+                'ı' => 'i',
+                'ς' => 'σ',
+                other => other,
+            };
+            emit(lowered);
+        }
+    });
+}
+
+pub fn fold_search_character_len(character: char) -> usize {
+    let mut len = 0;
+    fold_search_character(character, &mut |folded| len += folded.len_utf8());
+    len
+}
+
+pub fn fold_search_text(text: &str) -> String {
+    if text.is_ascii() {
+        return text.to_ascii_lowercase();
+    }
+    let mut folded = String::with_capacity(text.len());
+    for character in text.chars() {
+        if character.is_ascii() {
+            folded.push(character.to_ascii_lowercase());
+        } else {
+            fold_search_character(character, &mut |folded_char| folded.push(folded_char));
+        }
+    }
+    folded
+}
+
+pub fn fold_search_string(mut text: String) -> String {
+    if text.is_ascii() {
+        text.make_ascii_lowercase();
+        text
+    } else {
+        fold_search_text(&text)
+    }
+}
+
+pub fn event_matches_folded_search(event: &AgentEvent, folded_query: &str) -> bool {
+    fold_search_string(event_search_text(event)).contains(folded_query)
+}
+
 pub fn event_matches_search(event: &AgentEvent, query: &str) -> bool {
-    event_search_text(event)
-        .to_lowercase()
-        .contains(&query.to_lowercase())
+    event_matches_folded_search(event, &fold_search_text(query))
 }
 
 pub fn event_search_text(event: &AgentEvent) -> String {
