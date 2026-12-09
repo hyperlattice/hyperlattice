@@ -843,6 +843,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "hl-mac-proc"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "hl-mux"
 version = "0.1.0"
 dependencies = [
@@ -854,6 +861,7 @@ dependencies = [
  "eyre",
  "futures-util",
  "hashbrown",
+ "hl-mac-proc",
  "nix 0.28.0",
  "portable-pty",
  "serde",

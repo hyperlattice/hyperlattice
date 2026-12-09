@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/core", "crates/engine", "crates/mux", "crates/tui"]
+members = ["crates/core", "crates/engine", "crates/mac-proc", "crates/mux", "crates/tui"]
 
 [workspace.package]
 version = "0.1.0"
@@ -33,6 +33,7 @@ futures-util = { version = "0.3", default-features = false, features = ["alloc"]
 form_urlencoded = "1.2"
 image = { version = "0.25", default-features = false, features = ["png"] }
 memchr = "2.7"
+libc = "0.2"
 lz4_flex = { version = "0.11", default-features = false, features = ["std", "frame", "safe-encode"] }
 nucleo-matcher = "0.3"
 notify = "9"

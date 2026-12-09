@@ -1223,19 +1223,7 @@ fn rss_bytes() -> Option<u64> {
     }
     #[cfg(target_os = "macos")]
     {
-        let output = std::process::Command::new("/bin/ps")
-            .args(["-o", "rss=", "-p", &std::process::id().to_string()])
-            .output()
-            .ok()?;
-        if !output.status.success() {
-            return None;
-        }
-        let value = String::from_utf8_lossy(&output.stdout)
-            .split_whitespace()
-            .next()?
-            .parse::<u64>()
-            .ok()?;
-        value.checked_mul(1024)
+        hl_mac_proc::process_rss_bytes(std::process::id())
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
@@ -2877,6 +2865,11 @@ async fn process_cwd(pid: u32) -> Option<String> {
     }
     #[cfg(target_os = "macos")]
     {
+        if let Some(cwd) =
+            hl_mac_proc::process_cwd(pid).map(|path| path.to_string_lossy().into_owned())
+        {
+            return Some(cwd);
+        }
         let output = tokio::process::Command::new("/usr/sbin/lsof")
             .args(["-a", "-p", &pid.to_string(), "-d", "cwd", "-Fn0"])
             .output()

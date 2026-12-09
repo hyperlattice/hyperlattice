@@ -29,3 +29,6 @@ tempfile.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.28", features = ["term"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+hl-mac-proc = { path = "../mac-proc" }
