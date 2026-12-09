@@ -2672,6 +2672,63 @@ fn inspect_pane(
     Ok(pane.info(window))
 }
 
+/// Decode the printable escaping lsof applies to file names in `-F` output.
+/// Literal carets are inherently ambiguous with lsof's control-character form;
+/// paths containing that uncommon byte sequence cannot be represented exactly.
+#[cfg(target_os = "macos")]
+fn unescape_lsof_name(bytes: &[u8]) -> Vec<u8> {
+    fn hex_value(byte: u8) -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            b'A'..=b'F' => Some(byte - b'A' + 10),
+            _ => None,
+        }
+    }
+
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'\\' && index + 1 < bytes.len() {
+            let escaped = match bytes[index + 1] {
+                b'b' => Some((b'\x08', 2)),
+                b'f' => Some((b'\x0c', 2)),
+                b'n' => Some((b'\n', 2)),
+                b'r' => Some((b'\r', 2)),
+                b't' => Some((b'\t', 2)),
+                b'\\' => Some((b'\\', 2)),
+                b'x' if index + 3 < bytes.len()
+                    && hex_value(bytes[index + 2]).is_some()
+                    && hex_value(bytes[index + 3]).is_some() =>
+                {
+                    Some((
+                        hex_value(bytes[index + 2]).unwrap() * 16
+                            + hex_value(bytes[index + 3]).unwrap(),
+                        4,
+                    ))
+                }
+                _ => None,
+            };
+            if let Some((byte, width)) = escaped {
+                decoded.push(byte);
+                index += width;
+                continue;
+            }
+        }
+        if bytes[index] == b'^'
+            && index + 1 < bytes.len()
+            && (b'@'..=b'_').contains(&bytes[index + 1])
+        {
+            decoded.push(bytes[index + 1] - b'@');
+            index += 2;
+            continue;
+        }
+        decoded.push(bytes[index]);
+        index += 1;
+    }
+    decoded
+}
+
 async fn process_cwd(pid: u32) -> Option<String> {
     #[cfg(target_os = "linux")]
     {
@@ -2682,18 +2739,20 @@ async fn process_cwd(pid: u32) -> Option<String> {
     #[cfg(target_os = "macos")]
     {
         let output = tokio::process::Command::new("/usr/sbin/lsof")
-            .args(["-a", "-p", &pid.to_string(), "-d", "cwd", "-Fn"])
+            .args(["-a", "-p", &pid.to_string(), "-d", "cwd", "-Fn0"])
             .output()
             .await
             .ok()?;
         if !output.status.success() {
             return None;
         }
-        String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .find_map(|line| line.strip_prefix('n'))
-            .filter(|path| path.starts_with('/'))
-            .map(str::to_owned)
+        output
+            .stdout
+            .split(|byte| *byte == 0)
+            .find_map(|field| field.strip_prefix(b"n"))
+            .map(unescape_lsof_name)
+            .filter(|path| path.starts_with(b"/"))
+            .map(|path| String::from_utf8_lossy(&path).into_owned())
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
@@ -4265,6 +4324,27 @@ mod tests {
         let first = first.recv().await.unwrap();
         let second = second.recv().await.unwrap();
         assert!(Arc::ptr_eq(&first, &second));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn lsof_field_names_decode_printable_escapes() {
+        assert_eq!(
+            unescape_lsof_name(b"/tmp/line\\nfeed"),
+            b"/tmp/line\nfeed".to_vec()
+        );
+        assert_eq!(
+            unescape_lsof_name(b"/tmp/back\\\\n-literal"),
+            b"/tmp/back\\n-literal".to_vec()
+        );
+        assert_eq!(
+            unescape_lsof_name(b"/tmp/hex\\x7f"),
+            b"/tmp/hex\x7f".to_vec()
+        );
+        assert_eq!(
+            unescape_lsof_name(b"/tmp/control^G"),
+            b"/tmp/control\x07".to_vec()
+        );
     }
 
     #[cfg(target_os = "macos")]

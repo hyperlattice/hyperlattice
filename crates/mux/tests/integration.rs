@@ -20,6 +20,22 @@ fn shell_spawn() -> SpawnRequest {
     }
 }
 
+fn bash_ansi_c_quote(text: &str) -> String {
+    let mut quoted = String::from("$'");
+    for character in text.chars() {
+        match character {
+            '\\' => quoted.push_str("\\\\"),
+            '\'' => quoted.push_str("\\'"),
+            '\n' => quoted.push_str("\\n"),
+            '\r' => quoted.push_str("\\r"),
+            '\t' => quoted.push_str("\\t"),
+            _ => quoted.push(character),
+        }
+    }
+    quoted.push('\'');
+    quoted
+}
+
 async fn server_client() -> (TempDir, MuxClient) {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().to_path_buf();
@@ -273,6 +289,49 @@ async fn pane_cwd_tracks_shell_directory_changes() {
         assert!(
             Instant::now() < deadline,
             "pane cwd did not become {expected}: {cwd:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let newline_dir = _temp.path().join("line\nfeed");
+    std::fs::create_dir(&newline_dir).unwrap();
+    let command = format!(
+        "cd {}\n",
+        bash_ansi_c_quote(&newline_dir.display().to_string())
+    );
+    client
+        .request(Request::Input {
+            pane: pane.clone(),
+            session: Some(session.clone()),
+            data_base64: base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                command.as_bytes(),
+            ),
+        })
+        .await
+        .unwrap();
+    let expected = std::fs::canonicalize(&newline_dir)
+        .unwrap_or_else(|_| newline_dir.clone())
+        .display()
+        .to_string();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let Response::PaneCwd(cwd) = client
+            .request(Request::PaneCwd {
+                pane: Some(pane.clone()),
+                session: Some(session.clone()),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        if cwd.live && cwd.cwd == expected {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "pane cwd did not become {expected:?}: {cwd:?}"
         );
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
