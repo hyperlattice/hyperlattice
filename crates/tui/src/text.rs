@@ -18,6 +18,15 @@ pub(crate) fn search_key(value: &str) -> String {
         .replace(['\u{2018}', '\u{2019}'], "'")
 }
 
+/// True when accent folding can change how this text compares, so callers can
+/// skip the normalization pass for rows that only contain symbols or ASCII.
+pub(crate) fn folding_useful(value: &str) -> bool {
+    !value.is_ascii()
+        && value.chars().any(|ch| {
+            ch.is_alphabetic() || matches!(ch, '\u{2018}' | '\u{2019}') || is_combining_mark(ch)
+        })
+}
+
 pub(crate) fn non_ascii_search_key(value: &str) -> Option<Box<str>> {
     (!value.is_ascii()).then(|| search_key(value).into_boxed_str())
 }
