@@ -448,7 +448,7 @@ fn steer(state: &mut State, cx: &UpdateCx, text: String) -> Vec<Action> {
 const PROMPT_STASH_LIMIT: usize = 100;
 const PROMPT_STASH_IMAGE_BYTES_LIMIT: u64 = 80 * 1024 * 1024;
 
-fn hex_digest(data: &[u8]) -> String {
+pub(crate) fn hex_digest(data: &[u8]) -> String {
     Sha256::digest(data)
         .iter()
         .map(|byte| format!("{byte:02x}"))
@@ -598,14 +598,17 @@ fn stash_or_restore(state: &mut State) -> Vec<Action> {
                     Attachment::Image { data, .. } => data.len() as u64,
                     Attachment::File(_) => 0,
                 })
-                .sum();
+                .fold(0, u64::saturating_add);
             let existing_image_bytes: u64 = state
                 .prompt_stash
                 .iter()
                 .flat_map(|entry| entry.images.iter())
                 .map(|image| image.size_bytes)
-                .sum();
-            if existing_image_bytes + prospective_image_bytes > PROMPT_STASH_IMAGE_BYTES_LIMIT {
+                .fold(0, u64::saturating_add);
+            if prospective_image_bytes > 0
+                && existing_image_bytes.saturating_add(prospective_image_bytes)
+                    > PROMPT_STASH_IMAGE_BYTES_LIMIT
+            {
                 return vec![Action::Notify(Notice {
                     level: NoticeLevel::Warning,
                     text: "Prompt stash image storage is full; restore or send an image draft before stashing another.".into(),
@@ -5656,6 +5659,28 @@ mod tests {
         assert!(!effects.contains(&Effect::SavePrefs));
         assert!(render(&state).contains("keep this draft"));
         assert!(render(&state).contains("image storage is full"));
+    }
+
+    #[test]
+    fn text_only_stashes_still_work_when_image_storage_is_full() {
+        let mut state = booted(120, 30);
+        press(&mut state, "alt+4");
+        state
+            .composer
+            .prompt_stash
+            .push_back(crate::prefs::PromptStashEntry {
+                text: "large image draft".into(),
+                images: vec![crate::prefs::StashedImage {
+                    mime: "image/png".into(),
+                    file: PathBuf::from("prompt-stash-images/existing.png"),
+                    size_bytes: u64::MAX,
+                }],
+                ..crate::prefs::PromptStashEntry::default()
+            });
+        type_text(&mut state, "text only");
+        let effects = press(&mut state, "ctrl+s");
+        assert!(effects.contains(&Effect::SavePrefs));
+        assert_eq!(state.composer.prompt_stash.len(), 2);
     }
 
     #[test]
