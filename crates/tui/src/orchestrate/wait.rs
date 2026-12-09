@@ -47,6 +47,9 @@ pub(crate) async fn wait_workers(
     if labels.is_empty() {
         bail!("no workers to wait for");
     }
+    for label in &labels {
+        store.worker(label)?;
+    }
     let shared_client = if labels.iter().any(|label| {
         store
             .worker(label)

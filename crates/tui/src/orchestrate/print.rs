@@ -153,7 +153,6 @@ fn print_worker_output(worker: &WorkerRecord, tail: usize, json: bool) -> Result
     }
     Ok(())
 }
-
 pub(crate) fn worker_diff_text(worker: &WorkerRecord) -> Result<String> {
     let output = std::process::Command::new("git")
         .args(["diff", "--"])
@@ -208,7 +207,14 @@ pub(super) async fn read_worker(
     let mut store = open_store(context, selector.run.as_deref())?;
     let worker = refresh_worker_any(context, &mut store, &label, None).await?;
     if diff {
-        print_diff(&worker)?;
+        if json {
+            print_json_line(&serde_json::json!({
+                "worker": worker,
+                "diff": worker_diff_text(&worker)?,
+            }))?;
+        } else {
+            print_diff(&worker)?;
+        }
     } else if matches!(worker.driver, WorkerDriver::PtyMux { .. }) {
         print_pty_output(context, &worker, tail, json).await?;
     } else {
