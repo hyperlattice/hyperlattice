@@ -89,9 +89,12 @@ def main() -> None:
         "benchmark": "composer-paste",
         "rounds": args.rounds,
         "frames": args.frames,
+        "warmups_per_side": 1,
         "sizes": {},
     }
     for size in args.sizes:
+        for binary in (args.baseline, args.candidate):
+            run(binary, size, args.frames)
         rows = {"baseline": [], "candidate": []}
         for round_index in range(args.rounds):
             order = (("baseline", args.baseline), ("candidate", args.candidate))
