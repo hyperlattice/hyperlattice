@@ -2706,7 +2706,7 @@ fn remove_pane_from_session(session: &mut Session, pane_id: &PaneId) -> Result<W
     if was_root {
         session.rebuild_window_target_index();
     } else {
-        session.refresh_pane_membership(pane_id);
+        session.pane_window_index.remove(pane_id);
     }
     session.revision += 1;
     Ok(window_id)
