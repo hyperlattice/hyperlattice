@@ -16,7 +16,6 @@ use rayon::prelude::*;
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::sync::Arc;
-use unicode_normalization::char::is_combining_mark;
 use unicode_normalization::{UnicodeNormalization, is_nfc};
 
 #[derive(Clone, Debug, Default)]
@@ -193,12 +192,7 @@ fn ascii_folded_text(text: &str) -> Cow<'_, str> {
     if text.is_ascii() {
         return Cow::Borrowed(text);
     }
-    Cow::Owned(
-        text.nfkd()
-            .filter(|character| !is_combining_mark(*character))
-            .flat_map(char::to_lowercase)
-            .collect(),
-    )
+    Cow::Owned(hl_core::fold_search_text(text))
 }
 
 fn nfc_text(text: &str) -> Cow<'_, str> {
@@ -919,6 +913,35 @@ mod tests {
                     "accent-folded direct match omitted the decomposed title"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn ascii_queries_match_stroke_sharp_s_and_curly_apostrophe_titles() {
+        let mut state = booted(100, 30);
+        let session = state.model.sessions().next().unwrap().id;
+        let mut renamed = state.model.session(session).unwrap().clone();
+        renamed.title = "Kestrel ło Straße don’t".into();
+        state
+            .model
+            .apply(hl_core::EngineEvent::SessionUpserted(renamed));
+        let registry = Registry::builtin();
+        for query in ["kestrel lo", "strasse", "don't"] {
+            let matches = matches(
+                &State {
+                    query: query.into(),
+                    ..State::default()
+                },
+                &registry,
+                &state.model,
+            );
+            assert!(
+                matches
+                    .entries
+                    .iter()
+                    .any(|entry| entry.label == "Kestrel ło Straße don’t"),
+                "query {query:?} omitted the folded title"
+            );
         }
     }
 
