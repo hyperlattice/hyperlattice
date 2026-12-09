@@ -41,6 +41,10 @@ pub enum EngineCommand {
         session: SessionId,
         cwd: PathBuf,
     },
+    MoveSession {
+        session: SessionId,
+        project: ProjectId,
+    },
     SwitchAccount {
         session: SessionId,
         account: AccountId,

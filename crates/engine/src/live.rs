@@ -1027,6 +1027,27 @@ impl Live {
                     format!("Working directory changed to {}.", cwd.display()),
                 );
             }
+            EngineCommand::MoveSession { session, project } => {
+                let Some(root) = self
+                    .projects
+                    .get(&project)
+                    .map(|project| project.root.clone())
+                else {
+                    return self.notice(NoticeLevel::Warning, "The project no longer exists.");
+                };
+                self.close_agent(session);
+                self.update(session, |meta| {
+                    meta.project = project;
+                    meta.cwd = root.clone();
+                    meta.branch = None;
+                    meta.worktree = false;
+                });
+                self.emit_prompt_commands(session);
+                self.notice(
+                    NoticeLevel::Info,
+                    format!("Chat moved to {}.", root.display()),
+                );
+            }
             EngineCommand::SwitchAccount { session, account } => {
                 if self.provider_of(account).is_none() {
                     return self.notice(NoticeLevel::Warning, "That account is unavailable.");
@@ -3239,6 +3260,59 @@ mod tests {
             events.try_recv(),
             Ok(EngineEvent::HistoryError { session: got, error })
                 if got == session && error == "read failed"
+        ));
+    }
+
+    #[tokio::test]
+    async fn moving_a_session_switches_it_to_the_project_workspace() {
+        let (_data, mut live, mut events, _notices) =
+            test_live(mock_connector(Vec::new(), |_, _| async move {}));
+        let account = AccountSlot::CodexMain.id();
+        let session = SessionId::random();
+        let original = tempfile::tempdir().unwrap();
+        let target = tempfile::tempdir().unwrap();
+        let project = ProjectId::random();
+        live.projects.insert(
+            project,
+            Project {
+                id: project,
+                root: target.path().to_owned(),
+                name: "target".into(),
+            },
+        );
+        live.sessions.insert(
+            session,
+            Entry {
+                meta: SessionMeta {
+                    id: session,
+                    account,
+                    project: ProjectId::random(),
+                    title: "Move me".into(),
+                    cwd: original.path().to_owned(),
+                    branch: Some("worktree-branch".into()),
+                    updated_at: Utc::now(),
+                    archived: false,
+                    worktree: true,
+                    parent: None,
+                },
+                account,
+                native: None,
+                source: None,
+                fork: None,
+                history_cutoff: None,
+            },
+        );
+
+        live.handle(EngineCommand::MoveSession { session, project });
+
+        assert!(matches!(
+            events.try_recv(),
+            Ok(EngineEvent::SessionUpserted(meta))
+                if meta.id == session
+                    && meta.project == project
+                    && meta.cwd == target.path()
+                    && meta.branch.is_none()
+                    && !meta.worktree
         ));
     }
 

@@ -198,6 +198,8 @@ hyperlattice mux --server tcp://host.example:7411 --token <token> attach build
 | `Ctrl+Shift+G` or `/grid <count>` | Split the right side into a grid of chats sized to the available space. `/orchestrate [pane]` marks a pane as the controller |
 | `Ctrl+Alt+D` | Split with a shell |
 | `/terminal` | Open a regular shell terminal tab |
+| `/cd <path>` | Change the chat's working folder |
+| `/move` | Move the chat to another project workspace |
 | `/research <topic>` | Ask for a research brief using LaTeX and diagrams where useful |
 | `/recall <text>` | Search other chats, choose a match, and insert bounded relevant context into the current prompt |
 | `Alt+G` or `/diff` | Review Git changes in the active session's workspace |
