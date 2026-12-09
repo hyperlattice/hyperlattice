@@ -514,6 +514,18 @@ const DEFAULTS: &[(&str, &str, Option<&str>, Option<&str>)] = &[
         Some("terminalFocus"),
     ),
     (
+        "alt+shift+u",
+        "terminal.scrollPageUp",
+        None,
+        Some("terminalFocus"),
+    ),
+    (
+        "alt+shift+d",
+        "terminal.scrollPageDown",
+        None,
+        Some("terminalFocus"),
+    ),
+    (
         "ctrl+shift+home",
         "terminal.scrollStart",
         None,

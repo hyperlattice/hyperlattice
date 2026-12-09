@@ -2447,6 +2447,10 @@ mod tests {
         assert!(offset(&state) >= page_up);
         press(&mut state, "ctrl+shift+end");
         assert_eq!(offset(&state), 0);
+        press(&mut state, "alt+shift+u");
+        assert!(offset(&state) > 0);
+        press(&mut state, "alt+shift+d");
+        assert_eq!(offset(&state), 0);
     }
 
     #[test]
