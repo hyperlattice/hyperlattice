@@ -534,7 +534,13 @@ fn hidden_work(item: &Item, visibility: WorkVisibility) -> bool {
     }
 }
 
-fn zen_intermediate_assistants(transcript: &Transcript) -> hashbrown::HashSet<usize> {
+fn zen_intermediate_assistants(
+    transcript: &Transcript,
+    start_item: usize,
+) -> hashbrown::HashSet<usize> {
+    // Items before `start_item` are never rendered, and hiding all but the last
+    // assistant of a turn is invariant to truncating the turn's earlier items,
+    // so scanning only the rendered suffix classifies visible items identically.
     let mut hidden = hashbrown::HashSet::new();
     let mut turn_assistants = Vec::new();
     let mut finish_turn = |assistants: &mut Vec<usize>| {
@@ -543,7 +549,7 @@ fn zen_intermediate_assistants(transcript: &Transcript) -> hashbrown::HashSet<us
         }
         assistants.clear();
     };
-    for (index, item) in transcript.items.iter().enumerate() {
+    for (index, item) in transcript.items.iter().enumerate().skip(start_item) {
         match item {
             Item::User(_) | Item::TurnEnd(_) => finish_turn(&mut turn_assistants),
             Item::Assistant(_) => turn_assistants.push(index),
@@ -569,7 +575,7 @@ pub(super) fn rows(
         .max(start_item);
     let prewarmed = prewarm_assistant_rows(state, transcript, theme, width, skip, stable_items);
     let zen_intermediate = (state.work_visibility == WorkVisibility::Zen)
-        .then(|| zen_intermediate_assistants(transcript));
+        .then(|| zen_intermediate_assistants(transcript, skip));
     let mut items = transcript.items[skip..]
         .iter()
         .enumerate()
@@ -1883,6 +1889,45 @@ fn code_lines(content: &str, language: &str, theme: &Theme) -> Vec<Line<'static>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zen_scan_truncation_classifies_visible_items_identically() {
+        let mut transcript = crate::transcript::Transcript::default();
+        for turn in 0..4 {
+            for event in [
+                hl_core::AgentEvent::UserMessage(format!("prompt {turn}")),
+                hl_core::AgentEvent::TextDelta(format!("first reply {turn}")),
+                hl_core::AgentEvent::ToolCall(hl_core::ToolCall {
+                    id: hl_core::ToolCallId::new(format!("tool {turn}")),
+                    kind: hl_core::ToolKind::Execute,
+                    title: format!("tool {turn}"),
+                    status: hl_core::ToolStatus::Completed,
+                    content: Vec::new(),
+                }),
+                hl_core::AgentEvent::TextDelta(format!("final reply {turn}")),
+                hl_core::AgentEvent::TurnEnded(hl_core::StopReason::EndTurn),
+            ] {
+                transcript.apply(&event);
+            }
+        }
+        let assistants = transcript
+            .items
+            .iter()
+            .filter(|item| matches!(item, crate::transcript::Item::Assistant(_)))
+            .count();
+        assert!(assistants >= 8, "test needs multiple assistants per turn");
+        let full = zen_intermediate_assistants(&transcript, 0);
+        for start in [1, 3, 5, 8, 11] {
+            let truncated = zen_intermediate_assistants(&transcript, start);
+            for index in start..transcript.items.len() {
+                assert_eq!(
+                    full.contains(&index),
+                    truncated.contains(&index),
+                    "index {index} differs for start {start}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn bounded_caches_evict_by_bytes() {
