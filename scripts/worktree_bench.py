@@ -209,7 +209,7 @@ def main():
     parser.add_argument('--scenario', choices=['same-head', 'moving-head'], default='same-head')
     parser.add_argument('--moving-changes', type=int, default=1, help='files modified in each moving-head commit')
     parser.add_argument('--json-out')
-    parser.add_argument('--use-existing', action='store_true', help='benchmark an existing repository instead of generating a deterministic fixture')
+    parser.add_argument('--use-existing', action='store_true', help='benchmark an existing repository instead of generating a deterministic fixture; moving-head requires a clean disposable clone')
     args = parser.parse_args()
 
     root = Path(args.repo).resolve()
@@ -217,6 +217,8 @@ def main():
     if args.use_existing:
         if not root.is_dir() or git(root, ['rev-parse', '--verify', 'HEAD'], check=False).returncode != 0:
             raise RuntimeError(f'{root} is not a repository with a checked-out commit')
+        if args.scenario == 'moving-head' and git(root, ['status', '--porcelain']).stdout:
+            raise RuntimeError('moving-head --use-existing requires a clean disposable clone')
         fixture_files = len(git(root, ['ls-files']).stdout.decode(errors='replace').splitlines())
     else:
         fixture(root, args.files, args.file_bytes)
@@ -247,6 +249,8 @@ def main():
             # Prime the cache at the starting commit, as one completed worktree creation
             # would in normal use. Each measured cached run then starts one commit later.
             primed, process = measure(binary, root, 'cached', 1, -1, 'prime')
+            if not cache_path(root).is_dir():
+                raise RuntimeError('moving-head prime did not create a checkout cache; repository is unsupported')
             process['primed'] = True
             processes.append(process)
             for repeat in range(args.repeats):
@@ -330,7 +334,7 @@ def main():
         })
         accounting = 'the cache is primed at the prior commit, then each measured cached operation happens after one new commit; direct and cached operations at the same HEAD include creation, first git status, and cleanup; cache_wait_ms is completed before the next commit and excluded from total_ms because cache warming is asynchronous in normal use; total_with_wait_ms includes it'
     result = {
-        'fixture': {'repo': str(root), 'files': fixture_files, 'file_bytes': args.file_bytes, 'scenario': args.scenario, 'moving_changes': args.moving_changes, 'use_existing': args.use_existing},
+        'fixture': {'repo': str(root), 'files': fixture_files, 'file_bytes': None if args.use_existing else args.file_bytes, 'scenario': args.scenario, 'moving_changes': args.moving_changes, 'moving_change_shape': 'synthetic root files' if args.scenario == 'moving-head' else None, 'use_existing': args.use_existing},
         'binary': str(binary),
         'rows': rows,
         'processes': processes,
