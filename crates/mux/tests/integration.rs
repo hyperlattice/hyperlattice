@@ -1595,6 +1595,163 @@ async fn rename_updates_session_window_and_pane_labels() {
 }
 
 #[tokio::test]
+async fn pane_membership_index_tracks_cross_window_swaps_splits_and_closes() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: None,
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let first_window = created.window_id.clone();
+    let first = created.pane_ids[0].clone();
+
+    let Response::CreatedPane(first_split) = client
+        .request(Request::CreatePane {
+            session: Some(session.clone()),
+            window: None,
+            anchor: Some(first.to_string()),
+            direction: Some(hl_mux::model::SplitDirection::Right),
+            ratio: 50,
+            new_window: false,
+            focus: false,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let first_partner = first_split.pane_ids[0].clone();
+
+    let Response::CreatedPane(second_window) = client
+        .request(Request::CreatePane {
+            session: Some(session.clone()),
+            window: None,
+            anchor: None,
+            direction: None,
+            ratio: 50,
+            new_window: true,
+            focus: false,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let second_window_id = second_window.window_id.clone();
+    let second = second_window.pane_ids[0].clone();
+    let Response::CreatedPane(second_split) = client
+        .request(Request::CreatePane {
+            session: Some(session.clone()),
+            window: None,
+            anchor: Some(second.to_string()),
+            direction: Some(hl_mux::model::SplitDirection::Below),
+            ratio: 50,
+            new_window: false,
+            focus: false,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let moving = second_split.pane_ids[0].clone();
+
+    client
+        .request(Request::SwapPanes {
+            first: first.to_string(),
+            second: moving.to_string(),
+        })
+        .await
+        .unwrap();
+
+    async fn pane_window(
+        client: &MuxClient,
+        pane: &hl_mux::model::PaneId,
+    ) -> Option<hl_mux::model::WindowId> {
+        let Response::Pane(info) = client
+            .request(Request::InspectPane {
+                target: pane.to_string(),
+                session: None,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        info.window
+    }
+    assert_eq!(
+        pane_window(&client, &first).await,
+        Some(second_window_id.clone())
+    );
+    assert_eq!(
+        pane_window(&client, &moving).await,
+        Some(first_window.clone())
+    );
+
+    client
+        .request(Request::ClosePanes {
+            targets: vec![second.to_string()],
+            session: Some(session.clone()),
+        })
+        .await
+        .unwrap();
+    let err = client
+        .request(Request::CreatePane {
+            session: Some(session.clone()),
+            window: None,
+            anchor: Some(second.to_string()),
+            direction: Some(hl_mux::model::SplitDirection::Right),
+            ratio: 50,
+            new_window: false,
+            focus: false,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("split anchor"));
+
+    for (anchor, expected_window) in [
+        (first.clone(), second_window_id.clone()),
+        (moving.clone(), first_window.clone()),
+    ] {
+        let Response::CreatedPane(split) = client
+            .request(Request::CreatePane {
+                session: Some(session.clone()),
+                window: None,
+                anchor: Some(anchor.to_string()),
+                direction: Some(hl_mux::model::SplitDirection::Right),
+                ratio: 50,
+                new_window: false,
+                focus: false,
+                spawn: shell_spawn(),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        let created = split.pane_ids[0].clone();
+        assert_eq!(pane_window(&client, &created).await, Some(expected_window));
+    }
+
+    assert_eq!(
+        pane_window(&client, &first_partner).await,
+        Some(first_window)
+    );
+}
+
+#[tokio::test]
 async fn swap_panes_exchanges_layout_positions() {
     let (_temp, client) = server_client().await;
     let Response::CreatedSession(created) = client
