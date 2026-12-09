@@ -9,6 +9,13 @@ struct CheckoutCache {
 }
 
 pub fn create(root: &Path, branch: &str, target: &Path) -> Result<(), String> {
+    let resolved;
+    let target = if target.is_absolute() {
+        target
+    } else {
+        resolved = root.join(target);
+        &resolved
+    };
     #[cfg(target_os = "macos")]
     {
         if let Some(cache) = prepare_cache(root) {
@@ -51,17 +58,19 @@ fn prepare_cache(root: &Path) -> Option<CheckoutCache> {
     if git_stdout(root, &["rev-parse", "--show-object-format"])? != "sha1" {
         return None;
     }
-    let index_hook = git_stdout(
-        root,
-        &[
-            "rev-parse",
-            "--path-format=absolute",
-            "--git-path",
-            "hooks/post-index-change",
-        ],
-    )?;
-    if Path::new(&index_hook).exists() {
-        return None;
+    for hook in ["post-index-change", "post-checkout"] {
+        let hook = git_stdout(
+            root,
+            &[
+                "rev-parse",
+                "--path-format=absolute",
+                "--git-path",
+                &format!("hooks/{hook}"),
+            ],
+        )?;
+        if Path::new(&hook).exists() {
+            return None;
+        }
     }
     let common = git_stdout(
         root,
@@ -70,8 +79,13 @@ fn prepare_cache(root: &Path) -> Option<CheckoutCache> {
     let version = git_stdout(root, &["version"])?;
     let config = git_stdout(root, &["config", "--show-origin", "--list"])?;
     if config.lines().any(|line| {
-        line.to_lowercase()
-            .contains("extensions.worktreeconfig=true")
+        let setting = line.split_once('\t').map_or(line, |(_, setting)| setting);
+        let (key, value) = setting.split_once('=').unwrap_or((setting, "true"));
+        key.eq_ignore_ascii_case("extensions.worktreeconfig")
+            && !matches!(
+                value.to_ascii_lowercase().as_str(),
+                "false" | "no" | "off" | "0"
+            )
     }) {
         return None;
     }
@@ -117,7 +131,13 @@ fn prepare_cache(root: &Path) -> Option<CheckoutCache> {
     }
 
     std::fs::create_dir_all(&parent).ok()?;
-    let unique = format!("{}-{}", key, std::process::id());
+    static NEXT_STAGING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let unique = format!(
+        "{}-{}-{}",
+        key,
+        std::process::id(),
+        NEXT_STAGING.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    );
     let staging = parent.join(format!(".tmp-{unique}"));
     let staging_files = staging.join("files");
     let staging_index = staging.join("index");
@@ -256,6 +276,19 @@ fn prune_caches(parent: &Path, current: &str) {
 }
 
 #[cfg(target_os = "macos")]
+fn rollback_worktree(root: &Path, branch: &str, target: &Path) {
+    let _ = git_command()
+        .current_dir(root)
+        .args(["worktree", "remove", "--force"])
+        .arg(target)
+        .output();
+    let _ = git_command()
+        .current_dir(root)
+        .args(["branch", "-D", branch])
+        .output();
+}
+
+#[cfg(target_os = "macos")]
 fn create_cached(
     root: &Path,
     branch: &str,
@@ -276,10 +309,12 @@ fn create_cached(
         if reset_hard(target) {
             return Ok(());
         }
+        rollback_worktree(root, branch, target);
         return Err(error);
     }
 
     let Some(index) = worktree_index(target) else {
+        rollback_worktree(root, branch, target);
         return Err("could not locate the worktree index".into());
     };
     if restat_index_file(&cache.index, &index, target, true).is_some() {
@@ -288,6 +323,7 @@ fn create_cached(
     if reset_hard(target) {
         Ok(())
     } else {
+        rollback_worktree(root, branch, target);
         Err("could not initialize the worktree index".into())
     }
 }
@@ -449,6 +485,9 @@ mod index {
             return None;
         }
         let count = u32_at(&bytes, 8) as usize;
+        if count > (bytes.len() - 12 - SHA1_BYTES) / ENTRY_FIXED_BYTES {
+            return None;
+        }
         let mut entries = Vec::with_capacity(count);
         let mut offset = 12usize;
         for _ in 0..count {
@@ -708,6 +747,59 @@ mod tests {
                 .map(|mut entries| entries.next().is_some())
                 .unwrap_or(false)
         );
+    }
+
+    #[test]
+    fn worktree_config_boolean_synonyms_fall_back_to_plain_git() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("project");
+        init_repository(&root);
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(root.join(".git/config"))
+            .and_then(|mut file| {
+                use std::io::Write as _;
+                write!(file, "\n[extensions]\n\tworktreeConfig = 1\n")
+            })
+            .unwrap();
+        let target = root.join(".worktrees/configured");
+        create(&root, "configured", &target).unwrap();
+        assert_clean_worktree(&target, "configured");
+        assert!(
+            !std::fs::read_dir(root.join(".git/hl-checkout-cache-v2"))
+                .map(|mut entries| entries.next().is_some())
+                .unwrap_or(false)
+        );
+    }
+
+    #[test]
+    fn post_checkout_hooks_fall_back_to_plain_git() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("project");
+        init_repository(&root);
+        std::fs::write(root.join(".git/hooks/post-checkout"), "#!/bin/sh\nexit 0\n").unwrap();
+        let target = root.join(".worktrees/post-checkout");
+        create(&root, "post-checkout", &target).unwrap();
+        assert_clean_worktree(&target, "post-checkout");
+        assert!(
+            !std::fs::read_dir(root.join(".git/hl-checkout-cache-v2"))
+                .map(|mut entries| entries.next().is_some())
+                .unwrap_or(false)
+        );
+    }
+
+    #[test]
+    fn relative_cached_targets_are_resolved_from_the_repository() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("project");
+        init_repository(&root);
+        create(
+            &root,
+            "relative",
+            Path::new(".worktrees").join("relative").as_path(),
+        )
+        .unwrap();
+        assert_clean_worktree(&root.join(".worktrees/relative"), "relative");
     }
 
     #[test]
