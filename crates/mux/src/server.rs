@@ -710,6 +710,11 @@ struct PaneCore {
     formatted_rows: Option<(u64, u16, u16, Vec<bytes::Bytes>)>,
 }
 
+struct PaneInput {
+    writer: Option<Box<dyn std::io::Write + Send>>,
+    sender: Option<std::sync::mpsc::SyncSender<bytes::Bytes>>,
+}
+
 struct PaneHandle {
     id: PaneId,
     session: RwLock<SessionId>,
@@ -718,7 +723,7 @@ struct PaneHandle {
     pid: Option<u32>,
     argv: Vec<String>,
     core: Arc<Mutex<PaneCore>>,
-    input: Mutex<Option<std::sync::mpsc::SyncSender<bytes::Bytes>>>,
+    input: Mutex<Option<PaneInput>>,
     master: Mutex<Option<Box<dyn MasterPty + Send>>>,
     killer: Mutex<Option<Box<dyn ChildKiller + Send + Sync>>>,
     input_locked: AtomicBool,
@@ -749,12 +754,33 @@ impl PaneHandle {
         }
     }
 
+    fn input_sender(&self) -> Option<std::sync::mpsc::SyncSender<bytes::Bytes>> {
+        let mut input = self.input.lock().unwrap();
+        let input = input.as_mut()?;
+        if input.sender.is_none() {
+            let mut writer = input.writer.take()?;
+            let (sender, receiver) = std::sync::mpsc::sync_channel::<bytes::Bytes>(64);
+            std::thread::spawn(move || {
+                for bytes in receiver {
+                    if writer
+                        .write_all(&bytes)
+                        .and_then(|()| writer.flush())
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+            input.sender = Some(sender);
+        }
+        input.sender.clone()
+    }
+
     fn write_input(&self, bytes: bytes::Bytes) -> Result<()> {
         if self.input_locked.load(Ordering::Relaxed) {
             bail!("pane {} input is locked", self.id);
         }
-        let input = self.input.lock().unwrap().clone();
-        let Some(input) = input else {
+        let Some(input) = self.input_sender() else {
             bail!("pane {} is closed", self.id);
         };
         input
@@ -1786,7 +1812,7 @@ fn spawn_process(
         .master
         .try_clone_reader()
         .map_err(|err| eyre!(err.to_string()))?;
-    let mut writer = pty
+    let writer = pty
         .master
         .take_writer()
         .map_err(|err| eyre!(err.to_string()))?;
@@ -1804,18 +1830,6 @@ fn spawn_process(
     drop(pty.slave);
     let pid = child.process_id();
     let killer = child.clone_killer();
-    let (input, input_rx) = std::sync::mpsc::sync_channel::<bytes::Bytes>(64);
-    std::thread::spawn(move || {
-        for bytes in input_rx {
-            if writer
-                .write_all(&bytes)
-                .and_then(|()| writer.flush())
-                .is_err()
-            {
-                break;
-            }
-        }
-    });
     let handle = Arc::new(PaneHandle {
         id: id.clone(),
         session: RwLock::new(session.clone()),
@@ -1837,14 +1851,16 @@ fn spawn_process(
             title: None,
             formatted_rows: None,
         })),
-        input: Mutex::new(Some(input.clone())),
+        input: Mutex::new(Some(PaneInput {
+            writer: Some(writer),
+            sender: None,
+        })),
         master: Mutex::new(Some(pty.master)),
         killer: Mutex::new(Some(killer)),
         input_locked: AtomicBool::new(false),
         dirty: Arc::new(AtomicU64::new(1)),
     });
     let read_core = Arc::clone(&handle.core);
-    let read_input = input.clone();
     let read_dirty = Arc::clone(&handle.dirty);
     let pane_for_read = id.clone();
     let handle_for_read = Arc::clone(&handle);
@@ -1877,7 +1893,9 @@ fn spawn_process(
                 (replies, title, resize, clipboard_copy)
             };
             for reply in replies {
-                let _ = read_input.send(reply);
+                if let Some(input) = handle_for_read.input_sender() {
+                    let _ = input.send(reply);
+                }
             }
             if let Some((rows, cols)) = resize {
                 let mut core = read_core.lock().unwrap();
