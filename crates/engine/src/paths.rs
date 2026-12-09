@@ -70,8 +70,8 @@ pub fn unicode_forms_are_equivalent(path: &Path) -> bool {
     let normalized = text.nfc().collect::<String>();
     let decomposed = text.nfd().collect::<String>();
     normalized == decomposed
-        || unicode_form_strings_are_aliases(&normalized, &decomposed)
         || unicode_normalization_insensitive_volume(path)
+        || unicode_form_strings_are_aliases(&normalized, &decomposed)
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -95,8 +95,8 @@ pub fn unicode_comparison_path(path: &Path) -> Cow<'_, Path> {
         return Cow::Borrowed(path);
     }
     let decomposed = text.nfd().collect::<String>();
-    if unicode_form_strings_are_aliases(&normalized, &decomposed)
-        || unicode_normalization_insensitive_volume(path)
+    if unicode_normalization_insensitive_volume(path)
+        || unicode_form_strings_are_aliases(&normalized, &decomposed)
     {
         Cow::Owned(PathBuf::from(normalized))
     } else {
