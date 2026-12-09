@@ -1268,14 +1268,19 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             else {
                 return Vec::new();
             };
-            return bar(state, cx.model, cx.active, cx.focus, area)
-                .into_iter()
-                .find(|chip| {
-                    chip.clickable() && (chip.x..chip.x + chip.width).contains(&mouse.column)
-                })
-                .map(|chip| Action::Command(Command::new(chip.command)))
-                .into_iter()
-                .collect();
+            return bar(
+                state,
+                cx.model,
+                cx.active,
+                cx.focus,
+                area,
+                cx.usage_show_remaining,
+            )
+            .into_iter()
+            .find(|chip| chip.clickable() && (chip.x..chip.x + chip.width).contains(&mouse.column))
+            .map(|chip| Action::Command(Command::new(chip.command)))
+            .into_iter()
+            .collect();
         }
         Msg::Picked { tag, value }
             if tag == "mention"
@@ -2791,7 +2796,14 @@ fn view_bar(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
         return;
     }
     let theme = cx.theme;
-    let chips = bar(state, cx.model, cx.active, cx.focus, area);
+    let chips = bar(
+        state,
+        cx.model,
+        cx.active,
+        cx.focus,
+        area,
+        cx.usage_show_remaining,
+    );
     for pair in chips.windows(2) {
         if pair[0].left && pair[1].left {
             buf.set_stringn(
@@ -2900,6 +2912,7 @@ fn bar(
     active: Option<SessionId>,
     focus: Focus,
     area: Rect,
+    usage_show_remaining: bool,
 ) -> Vec<Chip> {
     let entry = |label: String, command: &'static str, left: bool| {
         let width = u16::try_from(label.width()).unwrap_or(u16::MAX);
@@ -2911,7 +2924,7 @@ fn bar(
             width,
         }
     };
-    let mut present: Vec<Chip> = chip_entries(state, model, active)
+    let mut present: Vec<Chip> = chip_entries(state, model, active, usage_show_remaining)
         .into_iter()
         .map(|(label, command)| entry(label, command, true))
         .collect();
@@ -2964,6 +2977,7 @@ fn chip_entries(
     state: &State,
     model: &Model,
     active: Option<SessionId>,
+    usage_show_remaining: bool,
 ) -> Vec<(String, &'static str)> {
     let Some(session) = active.and_then(|id| model.session(id)) else {
         return Vec::new();
@@ -3022,7 +3036,11 @@ fn chip_entries(
                     .into_iter()
                     .flat_map(hl_core::UsageState::windows)
                     .find(|window| ui::window_name(&window.label) == name)
-                    .map(|window| (format!("{name} {:.0}%", window.used_pct), "usage.open"))
+                    .map(|window| {
+                        let (pct, suffix) =
+                            ui::usage_display(window.used_pct, usage_show_remaining);
+                        (format!("{name} {pct:.0}% {suffix}"), "usage.open")
+                    })
             }
             "effort" => has(|caps| !caps.efforts.is_empty())
                 .then(|| value(|cfg| cfg.effort.as_ref()).unwrap_or_else(|| "default".into()))
@@ -3460,7 +3478,7 @@ pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
 
 fn view_modal(state: &State, modal: Modal, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
     let preview = matches!(modal, Modal::StatusLine { .. }).then(|| {
-        let chips: Vec<String> = chip_entries(state, cx.model, cx.active)
+        let chips: Vec<String> = chip_entries(state, cx.model, cx.active, cx.usage_show_remaining)
             .into_iter()
             .map(|(label, _)| label)
             .collect();
@@ -5556,19 +5574,34 @@ mod tests {
         );
         press(&mut state, "left");
         assert!(
-            render(&state).contains("Preview: codex-large  high effort  Week 55%  standard speed")
+            render(&state)
+                .contains("Preview: codex-large  high effort  Week 55% used  standard speed")
         );
         assert_eq!(press(&mut state, "enter"), vec![Effect::SavePrefs]);
         let screen = render(&state);
         assert!(!screen.contains("Command bar"));
         assert!(
-            screen.contains("codex-large · high effort · Week 55% · standard speed"),
+            screen.contains("codex-large · high effort · Week 55% used · standard speed"),
             "{screen}"
         );
         assert_eq!(
             state.prefs().status_line.unwrap(),
             ["model", "effort", "context", "weekly-limit", "speed"]
         );
+    }
+
+    #[test]
+    fn usage_statusline_chips_follow_the_remaining_preference() {
+        let prefs = crate::prefs::Prefs {
+            usage_show_remaining: true,
+            save_prompt_history: false,
+            ..crate::prefs::Prefs::default()
+        };
+        let mut state = crate::testing::booted_with_prefs(120, 30, prefs);
+        press(&mut state, "alt+4");
+        type_text(&mut state, "/statusline weekly-limit");
+        press(&mut state, "enter");
+        assert!(render(&state).contains("Week 45% left"));
     }
 
     #[test]

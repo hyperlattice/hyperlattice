@@ -1,5 +1,6 @@
 use crate::prefs::Prefs;
 use crate::transcript::Transcript;
+use crate::ui;
 use chrono::{DateTime, Utc};
 use hashbrown::{HashMap, HashSet};
 use hl_core::{
@@ -1001,7 +1002,7 @@ impl Model {
             .collect()
     }
 
-    pub fn usage_summary(&self, account: AccountId) -> String {
+    pub fn usage_summary(&self, account: AccountId, show_remaining: bool) -> String {
         match self.usage.get(&account) {
             None => "no reading yet".into(),
             Some(UsageState::Unavailable(reason)) => reason.clone(),
@@ -1009,7 +1010,10 @@ impl Model {
             Some(state) => state
                 .windows()
                 .iter()
-                .map(|window| format!("{} {:.0}%", window.label, window.used_pct))
+                .map(|window| {
+                    let (pct, suffix) = ui::usage_display(window.used_pct, show_remaining);
+                    format!("{} {pct:.0}% {suffix}", window.label)
+                })
                 .collect::<Vec<_>>()
                 .join("  "),
         }

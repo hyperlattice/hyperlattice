@@ -122,6 +122,7 @@ pub enum Action {
         themes: Vec<String>,
         prefs: Box<Prefs>,
     },
+    SetUsageShowRemaining(bool),
     SessionImported {
         title: String,
         cwd: PathBuf,
@@ -229,6 +230,7 @@ pub struct UpdateCx<'a> {
     pub themes: &'a [String],
     pub focus: Focus,
     pub active: Option<SessionId>,
+    pub usage_show_remaining: bool,
 }
 
 pub struct ViewCx<'a> {
@@ -240,6 +242,7 @@ pub struct ViewCx<'a> {
     pub keymap: &'a Keymap,
     pub focus: Focus,
     pub active: Option<SessionId>,
+    pub usage_show_remaining: bool,
 }
 
 macro_rules! active_lookups {
@@ -310,6 +313,7 @@ pub struct AppState {
     pub notices: notices::State,
     pub help: help::State,
     pub tree: tree::State,
+    usage_show_remaining: bool,
     target: Option<terminal::PaneId>,
     main_session: Option<SessionId>,
     idle_transcript: transcript::State,
@@ -350,6 +354,7 @@ macro_rules! cx {
             themes: &$state.themes,
             focus: $state.focus,
             active: $state.model.active,
+            usage_show_remaining: $state.usage_show_remaining,
         }
     };
 }
@@ -398,6 +403,7 @@ impl AppState {
             notices: notices::State::default(),
             help: help::State::default(),
             tree: tree::State::default(),
+            usage_show_remaining: options.prefs.usage_show_remaining,
             target: None,
             main_session: None,
             idle_transcript,
@@ -437,6 +443,7 @@ impl AppState {
             theme: self.theme_pref.clone(),
             chat_open: self.chat_open,
             auto_verify: self.auto_verify.clone(),
+            usage_show_remaining: self.usage_show_remaining,
             ..Prefs::default()
         };
         sidebar::write_prefs(&self.sidebar, &mut prefs);
@@ -1160,6 +1167,7 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
             state.model.apply_tag_prefs(&prefs);
             state.model.apply_note_prefs(&prefs);
             state.chat_open = prefs.chat_open;
+            state.usage_show_remaining = prefs.usage_show_remaining;
             state.auto_verify = prefs.auto_verify;
             vec![notice(
                 NoticeLevel::Success,
@@ -1197,6 +1205,10 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
                 cwd,
                 events,
             }));
+            Vec::new()
+        }
+        Action::SetUsageShowRemaining(show_remaining) => {
+            state.usage_show_remaining = show_remaining;
             Vec::new()
         }
         Action::Effect(Effect::RunInTerminal { cwd, command }) => {
@@ -2023,8 +2035,11 @@ fn compare_command(state: &mut AppState, prompt: Option<&str>) -> Vec<Action> {
         picker::Item::new("start", format!("Start {count} chats")).detail("one per account below"),
     ];
     items.extend(accounts.iter().map(|account| {
-        picker::Item::new("cancel", format!("  · {}", account.display_name()))
-            .detail(state.model.usage_summary(account.id))
+        picker::Item::new("cancel", format!("  · {}", account.display_name())).detail(
+            state
+                .model
+                .usage_summary(account.id, state.usage_show_remaining),
+        )
     }));
     state.compare = Some(Compare {
         project,
@@ -2511,7 +2526,7 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                     .into_iter()
                     .map(|account| {
                         picker::Item::new(account.id.to_string(), account.display_name())
-                            .detail(state.model.usage_summary(account.id))
+                            .detail(state.model.usage_summary(account.id, state.usage_show_remaining))
                     })
                     .collect();
                 vec![Action::OpenPicker(picker::Spec {
@@ -2586,7 +2601,7 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                 .into_iter()
                 .map(|account| {
                     picker::Item::new(account.id.to_string(), account.display_name())
-                        .detail(state.model.usage_summary(account.id))
+                        .detail(state.model.usage_summary(account.id, state.usage_show_remaining))
                 })
                 .collect();
             vec![Action::OpenPicker(picker::Spec {
@@ -4196,7 +4211,9 @@ fn account_picker_items(state: &AppState) -> Vec<picker::Item> {
             } else {
                 format!("  {}", account.display_name())
             };
-            let usage = state.model.usage_summary(account.id);
+            let usage = state
+                .model
+                .usage_summary(account.id, state.usage_show_remaining);
             let detail = match &account.identity {
                 Some(identity) => match &identity.plan {
                     Some(plan) => format!("{usage}  ·  {plan}"),
@@ -4382,6 +4399,7 @@ pub fn view(state: &AppState, frame: &mut Frame) {
         keymap: &state.keymap,
         focus: state.focus,
         active: state.model.active,
+        usage_show_remaining: state.usage_show_remaining,
     };
     let buf = frame.buffer_mut();
     buf.set_style(layout.area, state.theme.pair(Role::Text, Role::Bg));

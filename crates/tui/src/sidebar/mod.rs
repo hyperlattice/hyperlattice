@@ -1301,7 +1301,9 @@ fn view_usage(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
                         cx.model.usage.get(&account.id),
                         Some(UsageState::Stale { .. })
                     );
-                let [filled, track] = ui::meter(window.used_pct, 5, theme);
+                let (display_pct, _) = ui::usage_display(window.used_pct, cx.usage_show_remaining);
+                let [filled, track] =
+                    ui::meter_with_role(display_pct, 5, theme, ui::usage_role(window.used_pct));
                 let reset = ui::reset_at(cx.model.now, window)
                     .map(|at| ui::until_short(cx.model.now, at))
                     .unwrap_or_default();
@@ -1311,7 +1313,7 @@ fn view_usage(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
                     Span::styled(
                         format!(
                             " {:>4}",
-                            format!("{}{:.0}%", if stale { "~" } else { "" }, window.used_pct)
+                            format!("{}{:.0}%", if stale { "~" } else { "" }, display_pct)
                         ),
                         theme.fg(ui::usage_role(window.used_pct)),
                     ),
@@ -1321,7 +1323,7 @@ fn view_usage(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
             }
             Some(_) => {}
             None => {
-                let summary = cx.model.usage_summary(account.id);
+                let summary = cx.model.usage_summary(account.id, cx.usage_show_remaining);
                 let room = area.right().saturating_sub(label_end + 1);
                 let width = (summary.chars().count() as u16).min(room);
                 buf.set_stringn(
