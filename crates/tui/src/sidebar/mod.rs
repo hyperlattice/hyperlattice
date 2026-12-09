@@ -271,7 +271,7 @@ fn sessions_in_order_filtered(
 }
 
 fn filter_case(value: &str) -> String {
-    value.to_lowercase().replace('ς', "σ")
+    crate::text::search_key(value)
 }
 
 fn uncached_rows(state: &State, model: &Model) -> Vec<Row> {
@@ -2031,6 +2031,24 @@ mod tests {
         assert_eq!(effects, vec![Effect::SavePrefs]);
         assert!(state.sidebar.collapsed_groups.contains(&key));
         assert!(state.prefs().collapsed_groups.contains(&key));
+    }
+
+    #[test]
+    fn the_sidebar_filter_matches_without_requiring_accents() {
+        let mut state = booted(100, 30);
+        press(&mut state, "ctrl+b");
+        let session = state.model.active.unwrap();
+        state
+            .model
+            .sessions
+            .iter_mut()
+            .find(|meta| meta.id == session)
+            .unwrap()
+            .title = "Précision review".into();
+        state.sidebar.filter = "precision".into();
+        assert!(rows(&state.sidebar, &state.model).contains(&Row::Session(session)));
+        state.sidebar.filter = "précision".into();
+        assert!(rows(&state.sidebar, &state.model).contains(&Row::Session(session)));
     }
 
     #[test]
