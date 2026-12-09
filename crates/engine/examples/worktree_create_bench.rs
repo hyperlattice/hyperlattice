@@ -67,14 +67,18 @@ fn main() {
                 }
                 let cleanup_ms = cleanup_started.elapsed().as_secs_f64() * 1000.0;
                 let total_ms = started.elapsed().as_secs_f64() * 1000.0;
+                let cache_wait_started = Instant::now();
+                worktree::drain_cache_tasks();
+                let cache_wait_ms = cache_wait_started.elapsed().as_secs_f64() * 1000.0;
                 println!(
-                    "{{\"iteration\":{index},\"create_ms\":{create_ms:.3},\"status_ms\":{status_ms:.3},\"cleanup_ms\":{cleanup_ms:.3},\"total_ms\":{total_ms:.3},\"clean\":{clean}}}"
+                    "{{\"iteration\":{index},\"create_ms\":{create_ms:.3},\"status_ms\":{status_ms:.3},\"cleanup_ms\":{cleanup_ms:.3},\"total_ms\":{total_ms:.3},\"cache_wait_ms\":{cache_wait_ms:.3},\"clean\":{clean}}}"
                 );
             }
             Err(error) => {
                 if std::env::var_os("HL_WTBENCH_KEEP").is_none() {
                     cleanup(&root, &branch, &target);
                 }
+                worktree::drain_cache_tasks();
                 println!("{{\"iteration\":{index},\"error\":{error:?}}}");
             }
         }
