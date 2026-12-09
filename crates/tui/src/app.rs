@@ -2533,6 +2533,157 @@ fn snooze_deadline(value: &str, now: DateTime<Utc>) -> Option<Option<DateTime<Ut
     Some(Some(now + chrono::Duration::seconds(seconds)))
 }
 
+fn local_datetime(date: chrono::NaiveDate, hour: u32, minute: u32) -> Option<DateTime<Utc>> {
+    let naive = date.and_hms_opt(hour, minute, 0)?;
+    Some(
+        Local
+            .from_local_datetime(&naive)
+            .single()?
+            .with_timezone(&Utc),
+    )
+}
+
+/// Parses a custom snooze duration or time such as `90m`, `1h30m`, `2 hours`,
+/// `9pm`, `21:30`, `tomorrow 8am`, or `2026-12-10 18:00`.
+fn parse_custom_snooze(input: &str, now: DateTime<Utc>) -> Option<Option<DateTime<Utc>>> {
+    let text = input.trim().to_lowercase();
+    if text.is_empty() {
+        return None;
+    }
+    if matches!(
+        text.as_str(),
+        "indefinite" | "indefinitely" | "forever" | "manual"
+    ) {
+        return Some(None);
+    }
+    let now_local = now.with_timezone(&Local).naive_local();
+    let today = now_local.date();
+
+    let time_of_day = |hour: u32, minute: u32| -> Option<DateTime<Utc>> {
+        let mut date = today;
+        let mut deadline = local_datetime(date, hour, minute)?;
+        if deadline <= now {
+            date = date.succ_opt()?;
+            deadline = local_datetime(date, hour, minute)?;
+        }
+        Some(deadline)
+    };
+
+    fn split_digits(value: &str) -> (&str, &str) {
+        let rest = value.trim_start_matches(|c: char| c.is_ascii_digit());
+        value.split_at(value.len() - rest.len())
+    }
+    let split_digits = split_digits as fn(&str) -> (&str, &str);
+    let parse_clock = |value: &str| -> Option<(u32, u32)> {
+        let value = value.trim().replace(' ', "");
+        let apply_meridiem = |mut hour: u32, suffix: &str| -> Option<u32> {
+            match suffix {
+                "am" => {
+                    if hour == 12 {
+                        hour = 0;
+                    }
+                }
+                "pm" => {
+                    if hour < 12 {
+                        hour += 12;
+                    }
+                }
+                "" => {}
+                _ => return None,
+            }
+            (hour < 24).then_some(hour)
+        };
+        if let Some((hour, minute)) = value.split_once(':') {
+            let (digits, suffix) = split_digits(minute);
+            let minute: u32 = digits.parse().ok()?;
+            let hour: u32 = hour.parse().ok()?;
+            if minute > 59 {
+                return None;
+            }
+            let hour = apply_meridiem(hour, suffix)?;
+            return Some((hour, minute));
+        }
+        let (digits, suffix) = split_digits(&value);
+        if digits.is_empty()
+            || suffix.is_empty()
+            || !suffix.chars().all(|c| c.is_ascii_alphabetic())
+        {
+            return None;
+        }
+        if !matches!(suffix, "am" | "pm") {
+            return None;
+        }
+        let hour: u32 = digits.parse().ok()?;
+        Some((apply_meridiem(hour, suffix)?, 0))
+    };
+
+    if let Some(rest) = text.strip_prefix("tomorrow") {
+        let (hour, minute) = if rest.trim().is_empty() {
+            (9, 0)
+        } else {
+            parse_clock(rest)?
+        };
+        return Some(local_datetime(today.succ_opt()?, hour, minute));
+    }
+
+    if let Some((hour, minute)) = parse_clock(&text) {
+        return Some(time_of_day(hour, minute));
+    }
+
+    if text.chars().next().is_some_and(|c| c.is_ascii_digit()) && text.len() >= 10 {
+        let mut parts = text.splitn(2, ' ');
+        let date = chrono::NaiveDate::parse_from_str(parts.next()?, "%Y-%m-%d").ok()?;
+        let (hour, minute) = match parts.next().map(str::trim) {
+            None | Some("") => (9, 0),
+            Some(clock) => parse_clock(clock)?,
+        };
+        return Some(local_datetime(date, hour, minute));
+    }
+
+    let mut seconds = 0i64;
+    let mut digits = String::new();
+    let mut unit = String::new();
+    let mut consumed = false;
+    let mut flush = |digits: &mut String, unit: &mut String| -> Option<()> {
+        if digits.is_empty() {
+            return None;
+        }
+        let amount: i64 = digits.parse().ok()?;
+        let factor = match unit.trim() {
+            "s" | "sec" | "secs" | "second" | "seconds" => 1,
+            "m" | "min" | "mins" | "minute" | "minutes" => 60,
+            "h" | "hr" | "hrs" | "hour" | "hours" => 3600,
+            "d" | "day" | "days" => 86400,
+            "w" | "week" | "weeks" => 604800,
+            _ => return None,
+        };
+        seconds = seconds.checked_add(amount.checked_mul(factor)?)?;
+        digits.clear();
+        unit.clear();
+        Some(())
+    };
+    for c in text.chars() {
+        if c.is_ascii_digit() {
+            if !unit.is_empty() && !digits.is_empty() {
+                flush(&mut digits, &mut unit)?;
+                consumed = true;
+            }
+            digits.push(c);
+        } else if c.is_whitespace() {
+            continue;
+        } else if c.is_ascii_alphabetic() {
+            unit.push(c);
+        } else {
+            return None;
+        }
+    }
+    flush(&mut digits, &mut unit)?;
+    if !consumed && seconds == 0 || seconds <= 0 {
+        return None;
+    }
+    Some(Some(now + chrono::Duration::seconds(seconds)))
+}
+
 fn deadline_detail(until: Option<DateTime<Utc>>) -> String {
     until.map_or_else(
         || "Wake manually or when attention arrives".to_owned(),
@@ -2556,6 +2707,7 @@ fn snooze_picker(state: &AppState, session: SessionId) -> Vec<Action> {
         ("3600", "For 1 hour"),
         ("10800", "For 3 hours"),
         ("tomorrow", "Tomorrow morning"),
+        ("custom", "Custom duration or time"),
         ("indefinite", "Indefinitely"),
     ];
     let items = options
@@ -4048,9 +4200,30 @@ fn on_picked(state: &mut AppState, purpose: Purpose, value: String) -> Vec<Actio
             .ok()
             .map(|session| engine(EngineCommand::UnarchiveSession { session }))
             .unwrap_or_default(),
+        Purpose::SnoozeSession(session) if value == "custom" => {
+            vec![Action::OpenPicker(picker::Spec {
+                title: "Snooze until — e.g. 90m, 2h, 1h30m, 9pm, tomorrow 8am, 2026-12-10 18:00"
+                    .into(),
+                kind: picker::Kind::Input {
+                    initial: String::new(),
+                },
+                purpose: Purpose::SnoozeCustomInput(session),
+            })]
+        }
         Purpose::SnoozeSession(session) => snooze_deadline(&value, state.model.now)
             .map(|until| finish_snooze(state, session, until))
             .unwrap_or_default(),
+        Purpose::SnoozeCustomInput(session) => match parse_custom_snooze(&value, state.model.now) {
+            Some(until) => finish_snooze(state, session, until),
+            None if value.trim().is_empty() => Vec::new(),
+            None => vec![notice(
+                NoticeLevel::Warning,
+                format!(
+                    "Could not parse a snooze time from {:?}; try 90m, 2h, 9pm, or tomorrow 8am.",
+                    value.trim()
+                ),
+            )],
+        },
         Purpose::WakeSession => value
             .parse::<SessionId>()
             .ok()
@@ -4710,6 +4883,7 @@ pub fn view(state: &AppState, frame: &mut Frame) {
 mod tests {
     use super::*;
     use crate::testing::{booted, press, render, type_text, with_prefs};
+    use chrono::Timelike;
     use hl_core::{AgentQuestion, RequestId};
 
     #[test]
@@ -5740,6 +5914,94 @@ mod tests {
             }),
         );
         assert!(effects.contains(&Effect::SavePrefs));
+        assert!(!sidebar::is_snoozed(&state.sidebar, session));
+    }
+
+    #[test]
+    fn custom_snooze_parses_durations_times_and_dates() {
+        let now = crate::testing::now();
+        assert_eq!(
+            parse_custom_snooze("90m", now),
+            Some(Some(now + chrono::Duration::minutes(90)))
+        );
+        assert_eq!(
+            parse_custom_snooze("1h30m", now),
+            Some(Some(now + chrono::Duration::minutes(90)))
+        );
+        assert_eq!(
+            parse_custom_snooze("2 hours", now),
+            Some(Some(now + chrono::Duration::hours(2)))
+        );
+        assert_eq!(
+            parse_custom_snooze("1 day", now),
+            Some(Some(now + chrono::Duration::days(1)))
+        );
+        assert_eq!(parse_custom_snooze("indefinitely", now), Some(None));
+        assert_eq!(parse_custom_snooze("garbage", now), None);
+        assert_eq!(parse_custom_snooze("90", now), None);
+        assert_eq!(parse_custom_snooze("", now), None);
+
+        let Some(Some(evening)) = parse_custom_snooze("9pm", now) else {
+            panic!("9pm parses");
+        };
+        assert!(evening > now);
+        let local = evening.with_timezone(&Local);
+        assert_eq!(local.time().hour(), 21);
+        assert_eq!(local.time().minute(), 0);
+
+        let Some(Some(clock)) = parse_custom_snooze("21:30", now) else {
+            panic!("21:30 parses");
+        };
+        assert!(clock > now);
+        assert_eq!(clock.with_timezone(&Local).time().minute(), 30);
+
+        let Some(Some(tomorrow)) = parse_custom_snooze("tomorrow 8am", now) else {
+            panic!("tomorrow 8am parses");
+        };
+        let tomorrow_local = tomorrow.with_timezone(&Local);
+        assert_eq!(tomorrow_local.time().hour(), 8);
+        assert!(tomorrow > now);
+
+        let Some(Some(date)) = parse_custom_snooze("2099-12-10 18:00", now) else {
+            panic!("iso date parses");
+        };
+        let date_local = date.with_timezone(&Local);
+        assert_eq!(date_local.date_naive().to_string(), "2099-12-10");
+        assert_eq!(date_local.time().hour(), 18);
+    }
+
+    #[test]
+    fn custom_snooze_input_flows_to_a_deadline() {
+        let mut state = booted(100, 30);
+        let session = state.model.active.unwrap();
+        type_text(&mut state, "/snooze");
+        press(&mut state, "enter");
+        press(&mut state, "down");
+        press(&mut state, "down");
+        press(&mut state, "down");
+        press(&mut state, "enter");
+        assert!(render(&state).contains("Snooze until"));
+
+        type_text(&mut state, "90m");
+        let effects = press(&mut state, "enter");
+        assert!(effects.contains(&Effect::SavePrefs));
+        assert!(sidebar::is_snoozed(&state.sidebar, session));
+        let until = sidebar::snoozed_sessions(&state.sidebar)
+            .into_iter()
+            .find(|(id, _)| *id == session)
+            .and_then(|(_, until)| until);
+        assert_eq!(until, Some(state.model.now + chrono::Duration::minutes(90)));
+
+        let mut state = booted(100, 30);
+        type_text(&mut state, "/snooze");
+        press(&mut state, "enter");
+        press(&mut state, "down");
+        press(&mut state, "down");
+        press(&mut state, "down");
+        press(&mut state, "enter");
+        type_text(&mut state, "garbage");
+        press(&mut state, "enter");
+        assert!(render(&state).contains("Could not parse a snooze time"));
         assert!(!sidebar::is_snoozed(&state.sidebar, session));
     }
 
