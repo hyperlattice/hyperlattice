@@ -50,6 +50,42 @@ pub fn disk_spelling_path(path: &Path) -> Cow<'_, Path> {
     fn comparison_key(text: &str) -> String {
         text.nfc().flat_map(char::to_lowercase).collect()
     }
+    fn same_shape(left: &Path, right: &Path) -> bool {
+        let mut left_parts = left.components();
+        let mut right_parts = right.components();
+        loop {
+            match (left_parts.next(), right_parts.next()) {
+                (None, None) => return true,
+                (
+                    Some(std::path::Component::Normal(left)),
+                    Some(std::path::Component::Normal(right)),
+                ) => {
+                    let (Some(left_text), Some(right_text)) = (left.to_str(), right.to_str())
+                    else {
+                        return false;
+                    };
+                    if comparison_key(left_text) != comparison_key(right_text) {
+                        return false;
+                    }
+                }
+                (Some(std::path::Component::RootDir), Some(std::path::Component::RootDir)) => {}
+                _ => return false,
+            }
+        }
+    }
+
+    // Native realpath corrects case/Unicode spelling on macOS. Accept it only
+    // when it has the input's shape; a symlinked input falls back to the
+    // component reconstruction below so symlink identity is not collapsed.
+    if let Ok(canonical) = path.canonicalize()
+        && same_shape(path, &canonical)
+    {
+        return if canonical == path {
+            Cow::Borrowed(path)
+        } else {
+            Cow::Owned(canonical)
+        };
+    }
 
     let mut current = PathBuf::from("/");
     for component in path.components() {
