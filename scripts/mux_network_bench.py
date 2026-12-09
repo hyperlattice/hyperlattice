@@ -76,7 +76,7 @@ def cli(binary, home, *args, env=None, timeout=10):
     return result.stdout
 
 def ensure_writer():
-    path=Path(f'/tmp/hlmux-bench-writer-v3-{os.getuid()}')
+    path=Path(f'/tmp/hlmux-bench-writer-v4-{os.getuid()}')
     if path.exists(): return str(path)
     source_path=Path(str(path)+'.c')
     source=r'''
@@ -106,6 +106,27 @@ int main(int argc, char **argv) {
             for (; pos < amount; pos++) chunk[pos] = alphabet[(visible + (long long)pos - (written == 0 ? 5 : 0)) % 62];
         } else if (mode == 1) {
             for (size_t i = 0; i < amount; i++) chunk[i] = alphabet[(written + (long long)i) % 62];
+        } else if (mode == 3) {
+            size_t pos = 0;
+            while (pos < amount) {
+                char line[256];
+                unsigned long long sequence = (unsigned long long)(written + (long long)pos) / 97;
+                unsigned long long id = sequence * 1103515245ULL + 12345ULL;
+                int len = snprintf(
+                    line,
+                    sizeof(line),
+                    "2026-12-09T07:%02llu:%02lluZ INFO worker-%02llu request completed id=%08llx duration=%llums status=%s path=/api/v1/jobs/%05llu\n",
+                    (sequence / 60) % 60,
+                    sequence % 60,
+                    sequence % 32,
+                    id & 0xffffffffULL,
+                    8 + (sequence % 97),
+                    sequence % 11 == 0 ? "retry" : "ok",
+                    sequence % 100000
+                );
+                if (len <= 0) return 1;
+                for (size_t i = 0; i < (size_t)len && pos < amount; i++) chunk[pos++] = line[i];
+            }
         } else {
             memset(chunk, 'x', amount);
         }
@@ -126,7 +147,7 @@ int main(int argc, char **argv) {
     if result.returncode: raise RuntimeError('writer compile failed')
     return str(path)
 
-def writer_mode(workload): return {'uniform':'0','mixed':'1','styled':'2'}[workload]
+def writer_mode(workload): return {'uniform':'0','mixed':'1','styled':'2','logs':'3'}[workload]
 
 class Proxy:
     def __init__(self, upstream_host, upstream_port, rate_bytes):
@@ -296,7 +317,7 @@ def main():
     parser.add_argument('--cols',type=int,default=100)
     parser.add_argument('--bytes-per-pane',type=int,default=32768)
     parser.add_argument('--rate-bytes',type=int,default=65536)
-    parser.add_argument('--workload',choices=['uniform','mixed','styled'],default='mixed')
+    parser.add_argument('--workload',choices=['uniform','mixed','styled','logs'],default='mixed')
     parser.add_argument('--json-out')
     args=parser.parse_args()
     def one(binary): return one_iteration(binary,args.workload,args.rows,args.cols,args.bytes_per_pane,args.rate_bytes)
