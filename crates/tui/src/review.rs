@@ -48,16 +48,31 @@ pub fn format_review_comments(comments: &[ReviewComment]) -> String {
         };
         out.push_str(&format!("\n- `{location}`\n  Comment: {}\n", item.comment));
         if !item.snippet.is_empty() {
-            out.push_str("  ```diff\n");
+            let fence = markdown_fence(&item.snippet);
+            out.push_str(&format!("  {fence}diff\n"));
             for line in item.snippet.lines() {
                 out.push_str("  ");
                 out.push_str(line);
                 out.push('\n');
             }
-            out.push_str("  ```\n");
+            out.push_str(&format!("  {fence}\n"));
         }
     }
     out.trim_end().to_owned()
+}
+
+fn markdown_fence(snippet: &str) -> String {
+    let mut longest = 0usize;
+    let mut current = 0usize;
+    for ch in snippet.chars() {
+        if ch == '`' {
+            current += 1;
+            longest = longest.max(current);
+        } else {
+            current = 0;
+        }
+    }
+    "`".repeat(longest.max(2) + 1)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -256,14 +271,14 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                                 *selection_anchor = None;
                                 if !comment_text.is_empty()
                                     && let Some(path) = current_path
-                                {
-                                    let comment = build_review_comment(
+                                    && let Some(comment) = build_review_comment(
                                         path,
                                         text,
                                         start_idx,
                                         end_idx,
                                         comment_text,
-                                    );
+                                    )
+                                {
                                     open.added_comments += 1;
                                     return vec![Action::Composer(
                                         crate::composer::Msg::AddReviewComment(comment),
@@ -403,6 +418,17 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             return dispatch(id);
         }
         Msg::Mouse(mouse) => {
+            if let Some(open) = &state.open
+                && matches!(
+                    open.page,
+                    Page::Patch {
+                        comment_draft: Some(_),
+                        ..
+                    }
+                )
+            {
+                return Vec::new();
+            }
             if mouse.kind == MouseEventKind::Down(MouseButton::Left)
                 && let Some(open) = &mut state.open
                 && let Page::Patch {
@@ -460,8 +486,8 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                         Page::Patch { search, .. } => search.take(),
                         Page::Files => None,
                     };
-                    let mut row = 0;
                     let mut cursor = first_selectable_line(&text);
+                    let mut row = initial_patch_row(&text, cursor, body_height);
                     let search = preserved_search.map(|mut s| {
                         s.matches = find_patch_matches(&text, &s.query);
                         s.current = s.current.min(s.matches.len().saturating_sub(1));
@@ -572,11 +598,13 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                             }
                             None => (clamped, clamped),
                         };
-                        *comment_draft = Some(CommentDraft {
-                            start_idx,
-                            end_idx,
-                            text: String::new(),
-                        });
+                        if resolve_line_range(text, start_idx, end_idx).is_some() {
+                            *comment_draft = Some(CommentDraft {
+                                start_idx,
+                                end_idx,
+                                text: String::new(),
+                            });
+                        }
                     }
                 }
                 return Vec::new();
@@ -692,9 +720,11 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                             open.ignore_whitespace,
                         );
                         let cursor = first_selectable_line(&text);
+                        let row =
+                            initial_patch_row(&text, cursor, review_body(cx.layout.area).height);
                         open.page = Page::Patch {
                             text,
-                            row: 0,
+                            row,
                             col: 0,
                             cursor,
                             selection_anchor: None,
@@ -798,6 +828,9 @@ fn scroll(open: &mut Review, id: &str, page_height: u16, session_count: usize) {
             comment_draft,
             ..
         } => {
+            if comment_draft.is_some() {
+                return;
+            }
             let header_rows = u16::from(search.is_some()) + u16::from(comment_draft.is_some());
             let viewport = page_height.saturating_sub(header_rows).max(1);
             let line_count = text.lines().count();
@@ -808,9 +841,12 @@ fn scroll(open: &mut Review, id: &str, page_height: u16, session_count: usize) {
                 let viewport_usize = usize::from(viewport);
                 let limit = line_count.saturating_sub(viewport_usize);
                 if *cursor < usize::from(*row) {
-                    *row = (*cursor).min(limit) as u16;
+                    *row = (*cursor).min(limit).min(usize::from(u16::MAX)) as u16;
                 } else if *cursor >= usize::from(*row) + viewport_usize {
-                    *row = cursor.saturating_sub(viewport_usize - 1).min(limit) as u16;
+                    *row = cursor
+                        .saturating_sub(viewport_usize - 1)
+                        .min(limit)
+                        .min(usize::from(u16::MAX)) as u16;
                 }
             }
             *col = match id {
@@ -956,9 +992,9 @@ pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
                 let mut patch_area = body;
                 if let Some(draft) = comment_draft
                     && patch_area.height > 1
+                    && let Some((start_line, end_line)) =
+                        resolve_line_range(text, draft.start_idx, draft.end_idx)
                 {
-                    let (start_line, end_line) =
-                        resolve_line_range(text, draft.start_idx, draft.end_idx);
                     let range_label = if start_line == end_line {
                         format!("L{start_line}")
                     } else {
@@ -1419,15 +1455,51 @@ fn current_file_path(open: &Review, cx: &UpdateCx) -> Option<PathBuf> {
 fn first_selectable_line(text: &str) -> usize {
     let mut in_hunk = false;
     for (index, line) in text.lines().enumerate() {
-        if line.starts_with("@@ ") {
+        if parse_hunk_header(line).is_some() {
             in_hunk = true;
+            continue;
+        }
+        if is_patch_section_boundary(line) {
+            in_hunk = false;
             continue;
         }
         if in_hunk && matches!(line.as_bytes().first(), Some(b'+' | b'-')) {
             return index;
         }
     }
-    0
+    parse_patch_line_numbers(text)
+        .iter()
+        .position(Option::is_some)
+        .unwrap_or(0)
+}
+
+fn initial_patch_row(text: &str, cursor: usize, body_height: u16) -> u16 {
+    let viewport = usize::from(body_height.max(1));
+    if cursor < viewport {
+        return 0;
+    }
+    let limit = text.lines().count().saturating_sub(viewport);
+    cursor
+        .saturating_sub(viewport / 2)
+        .min(limit)
+        .min(usize::from(u16::MAX)) as u16
+}
+
+fn is_patch_section_boundary(line: &str) -> bool {
+    line.starts_with("diff --git ")
+        || line.starts_with("--- ")
+        || line.starts_with("+++ ")
+        || line.starts_with("Binary files ")
+        || matches!(
+            line,
+            "Staged" | "Unstaged" | "Untracked" | "Patch truncated."
+        )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PatchLine {
+    New(u32),
+    Old(u32),
 }
 
 fn parse_hunk_header(line: &str) -> Option<(u32, u32)> {
@@ -1439,7 +1511,7 @@ fn parse_hunk_header(line: &str) -> Option<(u32, u32)> {
     Some((old_start, new_start))
 }
 
-fn parse_patch_line_numbers(text: &str) -> Vec<Option<u32>> {
+fn parse_patch_line_numbers(text: &str) -> Vec<Option<PatchLine>> {
     let mut in_hunk = false;
     let mut old_line = 0u32;
     let mut new_line = 0u32;
@@ -1452,7 +1524,7 @@ fn parse_patch_line_numbers(text: &str) -> Vec<Option<u32>> {
             numbers.push(None);
             continue;
         }
-        if line.starts_with("diff --git ") || line.starts_with("--- ") || line.starts_with("+++ ") {
+        if is_patch_section_boundary(line) {
             in_hunk = false;
             numbers.push(None);
             continue;
@@ -1463,15 +1535,15 @@ fn parse_patch_line_numbers(text: &str) -> Vec<Option<u32>> {
         }
         match line.as_bytes().first() {
             Some(b'+') => {
-                numbers.push(Some(new_line));
+                numbers.push(Some(PatchLine::New(new_line)));
                 new_line = new_line.saturating_add(1);
             }
             Some(b'-') => {
-                numbers.push(Some(old_line));
+                numbers.push(Some(PatchLine::Old(old_line)));
                 old_line = old_line.saturating_add(1);
             }
             Some(b' ') => {
-                numbers.push(Some(new_line));
+                numbers.push(Some(PatchLine::New(new_line)));
                 old_line = old_line.saturating_add(1);
                 new_line = new_line.saturating_add(1);
             }
@@ -1481,24 +1553,28 @@ fn parse_patch_line_numbers(text: &str) -> Vec<Option<u32>> {
     numbers
 }
 
-fn resolve_line_range(text: &str, start_idx: usize, end_idx: usize) -> (u32, u32) {
+fn resolve_line_range(text: &str, start_idx: usize, end_idx: usize) -> Option<(u32, u32)> {
     let numbers = parse_patch_line_numbers(text);
-    let mut found = numbers
-        .get(start_idx..=end_idx)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .copied();
-    if let Some(first) = found.next() {
-        let (mut min_line, mut max_line) = (first, first);
-        for n in found {
-            min_line = min_line.min(n);
-            max_line = max_line.max(n);
+    let slice = numbers.get(start_idx..=end_idx)?;
+    let mut new_range: Option<(u32, u32)> = None;
+    let mut old_range: Option<(u32, u32)> = None;
+    for entry in slice.iter().flatten().copied() {
+        match entry {
+            PatchLine::New(n) => {
+                new_range = Some(match new_range {
+                    Some((min, max)) => (min.min(n), max.max(n)),
+                    None => (n, n),
+                });
+            }
+            PatchLine::Old(n) => {
+                old_range = Some(match old_range {
+                    Some((min, max)) => (min.min(n), max.max(n)),
+                    None => (n, n),
+                });
+            }
         }
-        (min_line, max_line)
-    } else {
-        ((start_idx as u32) + 1, (end_idx as u32) + 1)
     }
+    new_range.or(old_range)
 }
 
 fn build_review_comment(
@@ -1507,8 +1583,8 @@ fn build_review_comment(
     start_idx: usize,
     end_idx: usize,
     comment: String,
-) -> ReviewComment {
-    let (start_line, end_line) = resolve_line_range(text, start_idx, end_idx);
+) -> Option<ReviewComment> {
+    let (start_line, end_line) = resolve_line_range(text, start_idx, end_idx)?;
     let lines: Vec<&str> = text.lines().collect();
     let snippet_end = end_idx.min(start_idx.saturating_add(19));
     let mut snippet = lines
@@ -1518,13 +1594,13 @@ fn build_review_comment(
     if end_idx > snippet_end {
         snippet.push_str("\n...");
     }
-    ReviewComment {
+    Some(ReviewComment {
         path,
         start_line,
         end_line,
         snippet,
         comment,
-    }
+    })
 }
 
 fn jump_to_match(
@@ -1934,10 +2010,16 @@ mod tests {
             .iter()
             .position(|l| *l == "+let retry_budget = 3;")
             .expect("retry line");
-        assert_eq!(numbers[timeout_old], Some(11));
-        assert_eq!(numbers[retry_new], Some(12));
-        assert_eq!(resolve_line_range(&patch, timeout_old, retry_new), (11, 12));
-        assert_eq!(resolve_line_range(&patch, retry_new, retry_new), (12, 12));
+        assert_eq!(numbers[timeout_old], Some(PatchLine::Old(11)));
+        assert_eq!(numbers[retry_new], Some(PatchLine::New(12)));
+        assert_eq!(
+            resolve_line_range(&patch, timeout_old, retry_new),
+            Some((11, 12))
+        );
+        assert_eq!(
+            resolve_line_range(&patch, retry_new, retry_new),
+            Some((12, 12))
+        );
     }
 
     #[test]
@@ -2311,5 +2393,199 @@ mod tests {
                 PathBuf::from("dist/bundle.js"),
             ]
         );
+    }
+
+    #[test]
+    fn builtin_slash_commands_work_with_review_comment_chips_without_consuming_them() {
+        let (mut app, request) = open_review();
+        load_files(&mut app, request.id);
+        let patch_req = review_request(press(&mut app, "enter")).expect("open patch");
+        update(
+            &mut app,
+            Action::Review(Msg::Loaded(
+                patch_req.id,
+                Ok(Reply::Patch(realistic_patch())),
+            )),
+        );
+        press(&mut app, "c");
+        type_text(&mut app, "Check timeout");
+        press(&mut app, "enter");
+        press(&mut app, "esc");
+        press(&mut app, "esc");
+        assert!(render(&app).contains("[main.rs:11 ×]"));
+
+        // Typing '/' with review comment chips present must open the slash menu.
+        press(&mut app, "/");
+        type_text(&mut app, "diff");
+        let slash_screen = render(&app);
+        assert!(
+            slash_screen.contains("Git changes: review the active workspace"),
+            "slash menu should open when review comment chips exist:\n{slash_screen}"
+        );
+        let effects = press(&mut app, "enter");
+
+        // '/diff' should reopen review (Query::Status), not submit a prompt.
+        let reopened = review_request(effects).expect("/diff should reopen review");
+        assert!(matches!(reopened.query, Query::Status));
+
+        // Closing review again shows the existing review comment chip was preserved.
+        press(&mut app, "esc");
+        let screen = render(&app);
+        assert!(
+            screen.contains("[main.rs:11 ×]"),
+            "existing chip must be preserved after /diff:\n{screen}"
+        );
+    }
+
+    #[test]
+    fn inline_comment_ignores_binary_placeholder_and_metadata_header_lines() {
+        let (mut app, request) = open_review();
+        load_files(&mut app, request.id);
+
+        // 1. Binary diff patch: pressing 'c' must not open a comment draft.
+        let patch_req = review_request(press(&mut app, "enter")).expect("open patch");
+        update(
+            &mut app,
+            Action::Review(Msg::Loaded(
+                patch_req.id,
+                Ok(Reply::Patch(
+                    "Unstaged\n\nBinary files a/icon.png and b/icon.png differ\n".into(),
+                )),
+            )),
+        );
+        press(&mut app, "c");
+        assert!(!render(&app).contains("Comment ("));
+
+        // 2. Whitespace-only placeholder: pressing 'c' must not open a comment draft.
+        press(&mut app, "esc");
+        let patch_req = review_request(press(&mut app, "enter")).expect("open patch");
+        update(
+            &mut app,
+            Action::Review(Msg::Loaded(
+                patch_req.id,
+                Ok(Reply::Patch(
+                    "No non-whitespace changes for this file. Press w to show whitespace changes."
+                        .into(),
+                )),
+            )),
+        );
+        press(&mut app, "c");
+        assert!(!render(&app).contains("Comment ("));
+
+        // 3. Patch metadata header line (moving cursor up to 'Unstaged' / 'diff --git'):
+        press(&mut app, "esc");
+        let patch_req = review_request(press(&mut app, "enter")).expect("open patch");
+        update(
+            &mut app,
+            Action::Review(Msg::Loaded(
+                patch_req.id,
+                Ok(Reply::Patch(realistic_patch())),
+            )),
+        );
+        for _ in 0..10 {
+            press(&mut app, "up");
+        }
+        press(&mut app, "c");
+        assert!(!render(&app).contains("Comment ("));
+    }
+
+    #[test]
+    fn format_review_comments_uses_dynamic_markdown_fence_for_backticks() {
+        let comments = vec![
+            ReviewComment {
+                path: PathBuf::from("README.md"),
+                start_line: 10,
+                end_line: 12,
+                snippet: "+```rust\n+fn demo() {}\n+```".into(),
+                comment: "Fix example".into(),
+            },
+            ReviewComment {
+                path: PathBuf::from("src/lib.rs"),
+                start_line: 4,
+                end_line: 4,
+                snippet: "+let x = 1;".into(),
+                comment: "Rename x".into(),
+            },
+        ];
+        let rendered = format_review_comments(&comments);
+        assert!(rendered.contains("  ````diff\n"), "{rendered}");
+        assert!(rendered.contains("  ````\n"), "{rendered}");
+        assert!(
+            rendered.contains("  ```diff\n  +let x = 1;\n  ```"),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn resolve_line_range_keeps_shifted_old_and_new_line_numbers_coherent() {
+        let patch = "Unstaged\n\n\
+                     diff --git a/src/app.rs b/src/app.rs\n\
+                     --- a/src/app.rs\n\
+                     +++ b/src/app.rs\n\
+                     @@ -10,3 +40,4 @@\n\
+                     -let old_a = 1;\n\
+                     -let old_b = 2;\n\
+                     +let new_a = 10;\n\
+                     +let new_b = 20;\n \
+                     let keep = true;\n";
+        let lines: Vec<&str> = patch.lines().collect();
+        let header_idx = lines
+            .iter()
+            .position(|l| l.starts_with("diff --git"))
+            .unwrap();
+        let old_a = lines.iter().position(|l| *l == "-let old_a = 1;").unwrap();
+        let old_b = lines.iter().position(|l| *l == "-let old_b = 2;").unwrap();
+        let new_b = lines.iter().position(|l| *l == "+let new_b = 20;").unwrap();
+
+        // Metadata header has no line range.
+        assert_eq!(resolve_line_range(patch, header_idx, header_idx), None);
+        // Deletion-only selection uses old-file line numbers.
+        assert_eq!(resolve_line_range(patch, old_a, old_b), Some((10, 11)));
+        // Mixed deletion + addition selection uses coherent new-file line numbers, not 10..=41.
+        assert_eq!(resolve_line_range(patch, old_a, new_b), Some((40, 41)));
+    }
+
+    #[test]
+    fn mouse_click_and_wheel_do_not_move_cursor_while_comment_draft_is_open() {
+        let (mut app, request) = open_review();
+        load_files(&mut app, request.id);
+        let patch_req = review_request(press(&mut app, "enter")).expect("open patch");
+        update(
+            &mut app,
+            Action::Review(Msg::Loaded(
+                patch_req.id,
+                Ok(Reply::Patch(realistic_patch())),
+            )),
+        );
+        press(&mut app, "c");
+        assert!(render(&app).contains("Comment (L11):"));
+
+        // Mouse click and wheel scroll while drafting must not alter the draft or cursor.
+        let body = review_body(app.layout.area);
+        update(
+            &mut app,
+            Action::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: body.x + 2,
+                row: body.y + 5,
+                modifiers: KeyModifiers::NONE,
+            }),
+        );
+        update(
+            &mut app,
+            Action::Mouse(MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column: body.x + 2,
+                row: body.y + 5,
+                modifiers: KeyModifiers::NONE,
+            }),
+        );
+        assert!(render(&app).contains("Comment (L11):"));
+
+        type_text(&mut app, "Keep line 11");
+        press(&mut app, "enter");
+        press(&mut app, "esc");
+        press(&mut app, "esc");
+        assert!(render(&app).contains("[main.rs:11 ×]"));
     }
 }
