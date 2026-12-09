@@ -202,6 +202,7 @@ hyperlattice mux --server tcp://host.example:7411 --token <token> attach build
 | `/recall <text>` | Search other chats, choose a match, and insert bounded relevant context into the current prompt |
 | `Alt+G` or `/diff` | Review Git changes in the active session's workspace |
 | `F6` and `Shift+F6` | Move focus between the chats list, the main chat and each split pane |
+| `F2` in the chats list | Rename the focused chat |
 | `Esc` in the chats list or history | Go back to the prompt |
 | `?` on an empty prompt | Show every shortcut |
 | Mouse | Click a pane to focus it, click a chat to open it, click the usage meter, or scroll. Drag across the conversation to select text and copy it. A selected equation or diagram copies as its LaTeX or Mermaid source |
