@@ -44,6 +44,9 @@ async fn wait_workers(
     if labels.is_empty() {
         bail!("no workers to wait for");
     }
+    for label in &labels {
+        store.worker(label)?;
+    }
     let started = Instant::now();
     loop {
         let mut workers = Vec::with_capacity(labels.len());

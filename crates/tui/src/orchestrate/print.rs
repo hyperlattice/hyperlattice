@@ -129,7 +129,7 @@ fn print_worker_output(worker: &WorkerRecord, tail: usize, json: bool) -> Result
     }
     Ok(())
 }
-fn print_diff(worker: &WorkerRecord) -> Result<()> {
+pub(crate) fn worker_diff_text(worker: &WorkerRecord) -> Result<String> {
     let output = std::process::Command::new("git")
         .args(["diff", "--"])
         .current_dir(&worker.cwd)
@@ -141,7 +141,11 @@ fn print_diff(worker: &WorkerRecord) -> Result<()> {
             String::from_utf8_lossy(&output.stderr)
         );
     }
-    print!("{}", String::from_utf8_lossy(&output.stdout));
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn print_diff(worker: &WorkerRecord) -> Result<()> {
+    print!("{}", worker_diff_text(worker)?);
     Ok(())
 }
 
@@ -179,7 +183,14 @@ pub(super) fn read_worker(
     let mut store = open_store(context, selector.run.as_deref())?;
     let worker = store.refresh_worker(&label)?;
     if diff {
-        print_diff(&worker)?;
+        if json {
+            print_json_line(&serde_json::json!({
+                "worker": worker,
+                "diff": worker_diff_text(&worker)?,
+            }))?;
+        } else {
+            print_diff(&worker)?;
+        }
     } else {
         print_worker_output(&worker, tail, json)?;
     }

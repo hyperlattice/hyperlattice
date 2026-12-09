@@ -58,6 +58,9 @@ impl OrchestratorStore {
         if self.read_launch_reservation(worker.id)?.is_some() {
             return Err(invalid(format!("worker {label:?} is already launching")));
         }
+        if worker.status == WorkerStatus::Cancelled {
+            return Err(invalid(format!("worker {label:?} is cancelled")));
+        }
         if matches!(
             worker.status,
             WorkerStatus::Running
