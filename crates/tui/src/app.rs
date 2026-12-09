@@ -4914,6 +4914,45 @@ mod tests {
     }
 
     #[test]
+    fn stashes_survive_a_preference_round_trip_with_attachments() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        let path = PathBuf::from("/tmp/notes.txt");
+        let image = Attachment::Image {
+            mime: "image/png".into(),
+            data: b"image bytes".to_vec(),
+        };
+        update(
+            &mut state,
+            Action::Composer(composer::Msg::Attach(Attachment::File(path.clone()))),
+        );
+        update(
+            &mut state,
+            Action::Composer(composer::Msg::Attach(image.clone())),
+        );
+        type_text(&mut state, "persistent draft");
+        assert!(press(&mut state, "ctrl+s").contains(&Effect::SavePrefs));
+
+        let prefs = state.prefs();
+        assert_eq!(prefs.stashed_prompts.len(), 1);
+        let mut restarted = booted(100, 30);
+        press(&mut restarted, "alt+4");
+        composer::apply_prefs(&mut restarted.composer, &prefs);
+        assert!(press(&mut restarted, "ctrl+s").contains(&Effect::SavePrefs));
+        assert!(render(&restarted).contains("persistent draft"));
+        assert!(render(&restarted).contains("[2 attached]"));
+        assert_eq!(
+            press(&mut restarted, "enter"),
+            vec![Effect::Engine(EngineCommand::Prompt {
+                session,
+                text: "persistent draft".into(),
+                attachments: vec![Attachment::File(path), image],
+            })]
+        );
+    }
+
+    #[test]
     fn stashing_a_recalled_prompt_preserves_the_underlying_draft() {
         let mut state = booted(100, 30);
         press(&mut state, "alt+4");

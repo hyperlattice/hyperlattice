@@ -28,6 +28,33 @@ pub struct Template {
     pub text: String,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredPromptAttachment {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_mime: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_data: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredPromptStash {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<AccountId>,
+    pub text: String,
+    #[serde(default)]
+    pub attachments: Vec<StoredPromptAttachment>,
+    #[serde(default = "default_true")]
+    pub expand_shortcuts: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Prefs {
@@ -51,6 +78,7 @@ pub struct Prefs {
     pub save_prompt_history: bool,
     pub palette_recent: Vec<CommandUse>,
     pub templates: Vec<Template>,
+    pub stashed_prompts: Vec<StoredPromptStash>,
     pub session_tags: BTreeMap<SessionId, Vec<String>>,
     pub session_notes: BTreeMap<SessionId, String>,
 }
@@ -78,6 +106,7 @@ impl Default for Prefs {
             save_prompt_history: true,
             palette_recent: Vec::new(),
             templates: Vec::new(),
+            stashed_prompts: Vec::new(),
             session_tags: BTreeMap::new(),
             session_notes: BTreeMap::new(),
         }
@@ -171,6 +200,23 @@ mod tests {
                     text: "Plan first, then implement.".into(),
                 },
             ],
+            stashed_prompts: vec![StoredPromptStash {
+                account: Some(AccountId::from_u128(3)),
+                text: "finish later".into(),
+                attachments: vec![
+                    StoredPromptAttachment {
+                        file: Some(PathBuf::from("/tmp/notes.txt")),
+                        ..StoredPromptAttachment::default()
+                    },
+                    StoredPromptAttachment {
+                        image_mime: Some("image/png".into()),
+                        image_data: Some("aGVsbG8=".into()),
+                        ..StoredPromptAttachment::default()
+                    },
+                ],
+                expand_shortcuts: false,
+                original: Some("underlying draft".into()),
+            }],
             session_tags: BTreeMap::from([(
                 SessionId::from_u128(11),
                 vec!["bug".into(), "urgent".into()],

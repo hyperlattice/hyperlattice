@@ -4,10 +4,11 @@ use crate::keymap::Keymap;
 use crate::layout::Layout;
 use crate::model::Model;
 use crate::picker::{Item, Kind, Purpose, SettingKind, Spec};
-use crate::prefs::{Prefs, Preset, Template};
+use crate::prefs::{Prefs, Preset, StoredPromptAttachment, StoredPromptStash, Template};
 use crate::prompt_history;
 use crate::theme::Role;
 use crate::{paths, ui};
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use chrono::{DateTime, Duration, Utc};
 use hl_core::{
     AccountId, Attachment, EngineCommand, Notice, NoticeLevel, SessionId, SessionSetting,
@@ -239,6 +240,67 @@ pub fn commands() -> Vec<CommandSpec> {
     .collect()
 }
 
+fn persist_attachment(attachment: &Attachment) -> StoredPromptAttachment {
+    match attachment {
+        Attachment::File(path) => StoredPromptAttachment {
+            file: Some(path.clone()),
+            ..StoredPromptAttachment::default()
+        },
+        Attachment::Image { mime, data } => StoredPromptAttachment {
+            image_mime: Some(mime.clone()),
+            image_data: Some(BASE64.encode(data)),
+            ..StoredPromptAttachment::default()
+        },
+    }
+}
+
+fn restore_attachment(stored: &StoredPromptAttachment) -> Option<Attachment> {
+    if let Some(path) = &stored.file {
+        return Some(Attachment::File(path.clone()));
+    }
+    let mime = stored.image_mime.clone()?;
+    let data = BASE64.decode(stored.image_data.as_ref()?).ok()?;
+    Some(Attachment::Image { mime, data })
+}
+
+fn persist_stash(account: Option<AccountId>, stashed: &StashedPrompt) -> StoredPromptStash {
+    StoredPromptStash {
+        account,
+        text: stashed.prompt.text.clone(),
+        attachments: stashed
+            .prompt
+            .attachments
+            .iter()
+            .map(persist_attachment)
+            .collect(),
+        expand_shortcuts: stashed.prompt.expand_shortcuts,
+        original: stashed
+            .original
+            .as_ref()
+            .map(|original| original.lines().join("\n")),
+    }
+}
+
+fn restore_stashed_record(stored: &StoredPromptStash) -> StashedPrompt {
+    let original = stored.original.as_ref().map(|text| {
+        let mut input = TextArea::default();
+        input.insert_str(text);
+        input
+    });
+    StashedPrompt {
+        prompt: Prompt {
+            text: stored.text.clone(),
+            attachments: stored
+                .attachments
+                .iter()
+                .filter_map(restore_attachment)
+                .collect(),
+            expand_shortcuts: stored.expand_shortcuts,
+        },
+        original,
+    }
+}
+
 pub fn apply_prefs(state: &mut State, prefs: &Prefs) {
     state.vim_enabled = prefs.vim_mode;
     state.vim_mode = VimMode::Insert;
@@ -250,6 +312,14 @@ pub fn apply_prefs(state: &mut State, prefs: &Prefs) {
         state.saved_prompts.clear();
     }
     state.templates = prefs.templates.clone();
+    state.stashes.clear();
+    for stored in &prefs.stashed_prompts {
+        let stash = state.stashes.entry(stored.account).or_default();
+        stash.push_back(restore_stashed_record(stored));
+        while stash.len() > 100 {
+            stash.pop_back();
+        }
+    }
 }
 
 pub fn write_prefs(state: &State, prefs: &mut Prefs) {
@@ -259,6 +329,16 @@ pub fn write_prefs(state: &State, prefs: &mut Prefs) {
     prefs.presets = state.presets.clone();
     prefs.save_prompt_history = state.save_prompts;
     prefs.templates = state.templates.clone();
+    let mut stashes: Vec<_> = state.stashes.iter().collect();
+    stashes.sort_by_key(|(account, _)| **account);
+    prefs.stashed_prompts = stashes
+        .into_iter()
+        .flat_map(|(account, prompts)| {
+            prompts
+                .iter()
+                .map(move |prompt| persist_stash(*account, prompt))
+        })
+        .collect();
 }
 
 pub fn is_vim_insert(state: &State) -> bool {
@@ -484,7 +564,10 @@ fn restore_stash(state: &mut State, stashed: StashedPrompt) -> Vec<Action> {
     if let Some(original) = stashed.original {
         state.history = Some((0, original));
     }
-    vec![Action::Focus(Focus::Composer)]
+    vec![
+        Action::Focus(Focus::Composer),
+        Action::Effect(Effect::SavePrefs),
+    ]
 }
 
 fn stash_or_restore(state: &mut State, cx: &UpdateCx) -> Vec<Action> {
@@ -502,10 +585,13 @@ fn stash_or_restore(state: &mut State, cx: &UpdateCx) -> Vec<Action> {
         while stash.len() > 100 {
             stash.pop_back();
         }
-        return vec![Action::Notify(Notice {
-            level: NoticeLevel::Success,
-            text: "Stashed draft. Press Ctrl+S in an empty composer to restore it.".into(),
-        })];
+        return vec![
+            Action::Effect(Effect::SavePrefs),
+            Action::Notify(Notice {
+                level: NoticeLevel::Success,
+                text: "Stashed draft. Press Ctrl+S in an empty composer to restore it.".into(),
+            }),
+        ];
     }
     let len = state.stashes.get(&account).map_or(0, VecDeque::len);
     if len == 0 {
@@ -1429,9 +1515,11 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             _ => {}
         },
         Msg::SessionChanged => {
+            let mut migrated_stashes = false;
             if let Some(account) = stash_account(cx)
                 && let Some(pending) = state.stashes.remove(&None)
             {
+                migrated_stashes = true;
                 let stash = state.stashes.entry(Some(account)).or_default();
                 for prompt in pending {
                     stash.push_back(prompt);
@@ -1468,6 +1556,9 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             state.slash = None;
             state.modal = None;
             state.mention_request = None;
+            if migrated_stashes {
+                return vec![Action::Effect(Effect::SavePrefs)];
+            }
         }
         Msg::SessionRemoved(session) => {
             state.queues.remove(&session);
