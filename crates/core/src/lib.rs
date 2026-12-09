@@ -8,6 +8,7 @@ pub mod orchestration_codec;
 pub mod orchestration_context_codec;
 pub mod orchestration_entry_codec;
 pub mod orchestration_update_codec;
+pub mod paths;
 pub mod protocol;
 pub mod session;
 pub mod usage;
