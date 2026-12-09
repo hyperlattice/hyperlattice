@@ -4923,6 +4923,23 @@ mod tests {
     }
 
     #[test]
+    fn typed_send_next_sends_its_prompt_and_advances() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        type_text(&mut state, "/send-next typed prompt");
+
+        let effects = press(&mut state, "enter");
+
+        assert!(effects.contains(&Effect::Engine(EngineCommand::Prompt {
+            session,
+            text: "typed prompt".into(),
+            attachments: Vec::new(),
+        })));
+        assert_ne!(state.model.active, Some(session));
+    }
+
+    #[test]
     fn inline_clipboard_paste_bypasses_large_paste_attachment_conversion() {
         let mut state = booted(100, 30);
         press(&mut state, "alt+4");

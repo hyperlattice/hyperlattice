@@ -549,18 +549,11 @@ fn stash_or_restore(state: &mut State, cx: &UpdateCx) -> Vec<Action> {
     })]
 }
 
-fn submit_current_input_and_next(state: &mut State, cx: &UpdateCx) -> Vec<Action> {
-    if is_empty(state) {
-        return vec![Action::Notify(Notice {
-            level: NoticeLevel::Info,
-            text: "Type a prompt before sending and moving to the next chat.".into(),
-        })];
-    }
+fn advance_after_submit(cx: &UpdateCx, had_prompt: bool, mut actions: Vec<Action>) -> Vec<Action> {
     let queued_or_steered = cx
         .active
         .is_some_and(|session| cx.model.turn_running(session))
-        && !is_empty(state);
-    let mut actions = submit_current_input(state, cx);
+        && had_prompt;
     let submitted = actions.iter().any(|action| {
         matches!(
             action,
@@ -571,6 +564,22 @@ fn submit_current_input_and_next(state: &mut State, cx: &UpdateCx) -> Vec<Action
         actions.push(Action::Command(Command::new("session.next")));
     }
     actions
+}
+
+fn submit_current_input_and_next(state: &mut State, cx: &UpdateCx) -> Vec<Action> {
+    if is_empty(state) {
+        return vec![Action::Notify(Notice {
+            level: NoticeLevel::Info,
+            text: "Type a prompt before sending and moving to the next chat.".into(),
+        })];
+    }
+    let actions = submit_current_input(state, cx);
+    advance_after_submit(cx, true, actions)
+}
+
+fn submit_arg_and_next(state: &mut State, cx: &UpdateCx, text: String) -> Vec<Action> {
+    let actions = send_with_shortcuts(state, cx, text, !state.suppress_input_shortcuts);
+    advance_after_submit(cx, true, actions)
 }
 
 fn history(state: &mut State, cx: &UpdateCx, older: bool) {
@@ -760,7 +769,12 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 return vec![Action::Effect(Effect::ReadClipboardInline)];
             }
             "composer.stash" => return stash_or_restore(state, cx),
-            "composer.sendNext" => return submit_current_input_and_next(state, cx),
+            "composer.sendNext" => {
+                if let Some(text) = command.arg.filter(|value| !value.trim().is_empty()) {
+                    return submit_arg_and_next(state, cx, text);
+                }
+                return submit_current_input_and_next(state, cx);
+            }
             "composer.account" => {
                 return vec![Action::Command(Command {
                     id: "accounts.switch".into(),
