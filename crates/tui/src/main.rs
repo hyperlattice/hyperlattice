@@ -907,7 +907,7 @@ async fn run_cli(args: Args) -> Result<()> {
                     })
                 })
                 .collect();
-            sessions.sort_by_key(|session| std::cmp::Reverse(session.updated_at));
+            sessions.sort_by_key(|session| (std::cmp::Reverse(session.updated_at), session.id));
             if let Some(since) = since {
                 sessions.retain(|session| session.updated_at >= since);
             }
@@ -2049,7 +2049,7 @@ async fn run_cli(args: Args) -> Result<()> {
                 .cloned()
                 .collect();
             let mut selected = selected;
-            selected.sort_by_key(|session| std::cmp::Reverse(session.updated_at));
+            selected.sort_by_key(|session| (std::cmp::Reverse(session.updated_at), session.id));
             if let Some(since) = since {
                 selected.retain(|session| session.updated_at >= since);
             }
