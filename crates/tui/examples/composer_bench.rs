@@ -82,8 +82,14 @@ fn main() {
     for _ in 0..frames {
         terminal.draw(|frame| app::view(&state, frame)).unwrap();
     }
-    println!(
-        "composer_bytes={size} frames={frames} paste_ms={paste_ms:.4} avg_ms={:.4} equivalent={equivalent}",
-        start.elapsed().as_secs_f64() * 1000.0 / frames as f64
-    );
+    let render_ms = start.elapsed().as_secs_f64() * 1000.0 / frames as f64;
+    if verify {
+        println!(
+            "composer_bytes={size} frames={frames} paste_ms={paste_ms:.4} avg_ms={render_ms:.4} equivalent={equivalent}"
+        );
+    } else {
+        println!(
+            "composer_bytes={size} frames={frames} paste_ms={paste_ms:.4} avg_ms={render_ms:.4}"
+        );
+    }
 }
