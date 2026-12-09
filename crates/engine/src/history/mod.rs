@@ -1763,7 +1763,16 @@ fn title_from(text: &str) -> Option<String> {
 
 fn clip(text: &str, limit: usize) -> String {
     match text.char_indices().nth(limit) {
-        Some((end, _)) => format!("{}…", &text[..end]),
+        Some((mut end, _)) => {
+            while text[end..]
+                .chars()
+                .next()
+                .is_some_and(unicode_normalization::char::is_combining_mark)
+            {
+                end += text[end..].chars().next().unwrap().len_utf8();
+            }
+            format!("{}…", &text[..end])
+        }
         None => text.to_owned(),
     }
 }
@@ -2112,6 +2121,11 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn clipped_text_keeps_decomposed_accents_with_their_letter() {
+        assert_eq!(clip("abce\u{301}xyz", 4), "abce\u{301}…");
+    }
 
     #[cfg(target_os = "macos")]
     #[test]

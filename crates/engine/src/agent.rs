@@ -379,6 +379,13 @@ fn tail_start(text: &str, limit: usize) -> usize {
     while !text.is_char_boundary(start) {
         start += 1;
     }
+    while text[start..]
+        .chars()
+        .next()
+        .is_some_and(unicode_normalization::char::is_combining_mark)
+    {
+        start += text[start..].chars().next().unwrap().len_utf8();
+    }
     start
 }
 
@@ -540,6 +547,7 @@ mod tests {
         assert!(push_tail(&mut output, "🙂🙂🙂", 4));
         assert_eq!(output, "🙂");
         assert!(output.len() <= 4);
+        assert_eq!(tail_start("xxe\u{301}tail", 6), 5);
     }
 
     #[tokio::test]
