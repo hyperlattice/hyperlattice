@@ -3319,14 +3319,20 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
             Some(_) => Some(vec![notice(NoticeLevel::Info, "That chat is not snoozed.")]),
             None => Some(open_wake_picker(state)),
         },
-        "session.snoozeGroup" => group_key_arg(&command).map(|group| {
-            if group_members(state, group).is_empty() {
-                vec![notice(NoticeLevel::Info, "That group has no chats.")]
-            } else {
-                open_snooze_group_picker(group)
+        "session.snoozeGroup" => Some(match group_key_arg(&command) {
+            Some(group) => {
+                if group_members(state, group).is_empty() {
+                    vec![notice(NoticeLevel::Info, "That group has no chats.")]
+                } else {
+                    open_snooze_group_picker(group)
+                }
             }
+            None => open_group_target_picker(state, false),
         }),
-        "session.wakeGroup" => group_key_arg(&command).map(|group| wake_group(state, group)),
+        "session.wakeGroup" => Some(match group_key_arg(&command) {
+            Some(group) => wake_group(state, group),
+            None => open_group_target_picker(state, true),
+        }),
         "session.archive" => target_session(state, &command)
             .map(|session| vec![engine(EngineCommand::ArchiveSession { session })]),
         "session.unarchive" => match &command.arg {
@@ -3962,6 +3968,16 @@ fn on_picked(state: &mut AppState, purpose: Purpose, value: String) -> Vec<Actio
         Purpose::GroupInput(session) => apply_group_input(state, session, &value),
         Purpose::SnoozeSession(session) => apply_snooze_choice(state, session, &value),
         Purpose::SnoozeGroup(group) => apply_snooze_group_choice(state, group, &value),
+        Purpose::SnoozeGroupTarget => value
+            .parse::<u64>()
+            .ok()
+            .map(open_snooze_group_picker)
+            .unwrap_or_default(),
+        Purpose::WakeGroupTarget => value
+            .parse::<u64>()
+            .ok()
+            .map(|group| wake_group(state, group))
+            .unwrap_or_default(),
         Purpose::WakeSnoozedSession => value
             .parse::<SessionId>()
             .ok()
@@ -4373,6 +4389,57 @@ fn open_snooze_group_picker(group: u64) -> Vec<Action> {
     })]
 }
 
+fn open_group_target_picker(state: &AppState, wake: bool) -> Vec<Action> {
+    let mut groups: std::collections::BTreeMap<u64, (String, usize)> =
+        std::collections::BTreeMap::new();
+    for meta in state.model.sessions().filter(|meta| !meta.archived) {
+        let Some(name) = state.model.session_group(meta.id) else {
+            continue;
+        };
+        if wake && !state.model.is_snoozed(meta.id) {
+            continue;
+        }
+        if !wake && state.model.is_snoozed(meta.id) {
+            continue;
+        }
+        let key = crate::model::session_group_key(name);
+        let entry = groups.entry(key).or_insert_with(|| (name.to_owned(), 0));
+        entry.1 += 1;
+    }
+    if groups.is_empty() {
+        return vec![notice(
+            NoticeLevel::Info,
+            if wake {
+                "No groups have snoozed chats."
+            } else {
+                "No groups have chats to snooze."
+            },
+        )];
+    }
+    let items = groups
+        .into_iter()
+        .map(|(key, (name, count))| {
+            picker::Item::new(key.to_string(), name).detail(format!(
+                "{count} {}",
+                if count == 1 { "chat" } else { "chats" }
+            ))
+        })
+        .collect();
+    vec![Action::OpenPicker(picker::Spec {
+        title: if wake {
+            "Wake which group?".into()
+        } else {
+            "Snooze which group?".into()
+        },
+        kind: picker::Kind::List(items),
+        purpose: if wake {
+            Purpose::WakeGroupTarget
+        } else {
+            Purpose::SnoozeGroupTarget
+        },
+    })]
+}
+
 fn apply_snooze_group_choice(state: &mut AppState, group: u64, value: &str) -> Vec<Action> {
     let until = if value == "indefinite" {
         None
@@ -4450,6 +4517,18 @@ fn snooze_deadline(
     now.checked_add_signed(chrono::Duration::seconds(seconds))
 }
 
+fn visible_successor(state: &AppState, session: SessionId) -> Option<SessionId> {
+    let order = crate::sidebar::sessions_in_order(&state.sidebar, &state.model);
+    let position = order.iter().position(|id| *id == session)?;
+    order
+        .iter()
+        .cycle()
+        .skip(position + 1)
+        .take(order.len().saturating_sub(1))
+        .copied()
+        .find(|id| *id != session)
+}
+
 fn ensure_active_visible(state: &mut AppState) -> Vec<Action> {
     let Some(active) = state.model.active else {
         return Vec::new();
@@ -4481,6 +4560,11 @@ fn set_snooze(
             "Answer or clear this chat's attention request before snoozing it.",
         )];
     }
+    let successor = if state.model.active == Some(session) {
+        visible_successor(state, session)
+    } else {
+        None
+    };
     if !state.model.snooze_session(session, until) {
         return Vec::new();
     }
@@ -4492,7 +4576,12 @@ fn set_snooze(
         Action::Effect(Effect::SavePrefs),
         notice(NoticeLevel::Success, message),
     ];
-    actions.extend(ensure_active_visible(state));
+    if state.model.active == Some(session) {
+        match successor.filter(|next| !state.model.is_snoozed(*next)) {
+            Some(next) => actions.extend(select_session(state, next)),
+            None => actions.extend(ensure_active_visible(state)),
+        }
+    }
     actions
 }
 
@@ -7399,6 +7488,69 @@ mod tests {
         let effects = press(&mut state, "enter");
         assert!(effects.is_empty());
         assert!(!state.model.is_snoozed(active));
+    }
+
+    #[test]
+    fn snoozing_the_open_chat_moves_to_the_next_chat_in_order() {
+        let mut state = booted(140, 34);
+        press(&mut state, "ctrl+b");
+        let order = crate::sidebar::sessions_in_order(&state.sidebar, &state.model);
+        assert!(order.len() > 3);
+        // Pick a session in the middle of the order so first-vs-next differ.
+        let target = order[1];
+        let expected_next = order[2];
+        update(
+            &mut state,
+            Action::Command(Command::with_arg("session.select", target.to_string())),
+        );
+        assert_eq!(state.model.active, Some(target));
+        type_text(&mut state, "/snooze 1h");
+        press(&mut state, "enter");
+        assert_eq!(
+            state.model.active,
+            Some(expected_next),
+            "focus must move to the next chat in the sidebar order, not the top"
+        );
+    }
+
+    #[test]
+    fn wake_group_offers_a_picker_when_the_heading_is_hidden() {
+        let mut state = booted(140, 34);
+        press(&mut state, "ctrl+b");
+        let ids: Vec<_> = state
+            .model
+            .sessions()
+            .filter(|meta| state.model.attention(meta.id).is_none())
+            .map(|meta| meta.id)
+            .take(2)
+            .collect();
+        for id in &ids {
+            state.model.set_session_group(*id, "zeta");
+        }
+        let key = crate::model::session_group_key("zeta");
+        update(
+            &mut state,
+            Action::Command(Command::with_arg(
+                "session.snoozeGroup",
+                format!("group:{key}"),
+            )),
+        );
+        press(&mut state, "enter");
+        assert!(ids.iter().all(|id| state.model.is_snoozed(*id)));
+
+        // The heading is gone, but the no-argument palette command offers the group.
+        let effects = update(
+            &mut state,
+            Action::Command(Command::new("session.wakeGroup")),
+        );
+        assert!(effects.is_empty());
+        assert!(
+            render(&state).contains("Wake which group?"),
+            "{}",
+            render(&state)
+        );
+        press(&mut state, "enter");
+        assert!(ids.iter().all(|id| !state.model.is_snoozed(*id)));
     }
 
     #[test]
