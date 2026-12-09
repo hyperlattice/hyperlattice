@@ -33,6 +33,7 @@ pub fn with_prefs(width: u16, height: u16, prefs: Prefs) -> AppState {
         now: now(),
         actions,
         requested_session: None,
+        live_workspace_guard: false,
     })
 }
 

@@ -270,6 +270,7 @@ pub struct UpdateCx<'a> {
     pub themes: &'a [String],
     pub focus: Focus,
     pub active: Option<SessionId>,
+    pub live_workspace_guard: bool,
 }
 
 pub struct ViewCx<'a> {
@@ -308,6 +309,7 @@ pub struct AppOptions {
     pub now: DateTime<Utc>,
     pub actions: ActionSender,
     pub requested_session: Option<String>,
+    pub live_workspace_guard: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -378,6 +380,8 @@ pub struct AppState {
     pr_watch_sessions: HashMap<SessionId, u64>,
     pr_watch_generations: HashMap<SessionId, u64>,
     pending_pr_watch_prompts: HashMap<SessionId, VecDeque<String>>,
+
+    pub(crate) live_workspace_guard: bool,
 }
 
 macro_rules! cx {
@@ -394,6 +398,7 @@ macro_rules! cx {
             themes: &$state.themes,
             focus: $state.focus,
             active: $state.model.active,
+            live_workspace_guard: $state.live_workspace_guard,
         }
     };
 }
@@ -471,6 +476,7 @@ impl AppState {
             pr_watch_sessions: HashMap::new(),
             pr_watch_generations: HashMap::new(),
             pending_pr_watch_prompts: HashMap::new(),
+            live_workspace_guard: options.live_workspace_guard,
         };
         state.relayout();
         state
@@ -8055,6 +8061,7 @@ mod tests {
             now: base_now + Duration::minutes(10),
             actions: actions.clone(),
             requested_session: None,
+            live_workspace_guard: false,
         });
         update(
             &mut restarted,
@@ -8097,6 +8104,7 @@ mod tests {
             now: base_now + Duration::hours(2),
             actions,
             requested_session: None,
+            live_workspace_guard: false,
         });
         update(
             &mut later_restart,

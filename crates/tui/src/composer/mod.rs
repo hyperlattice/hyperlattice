@@ -400,6 +400,23 @@ fn enqueue(state: &mut State, cx: &UpdateCx, text: String) -> Vec<Action> {
     enqueue_with_shortcuts(state, cx, text, true)
 }
 
+fn missing_workspace_action(cx: &UpdateCx, session: SessionId) -> Option<Action> {
+    if !cx.live_workspace_guard {
+        return None;
+    }
+    let meta = cx.model.session(session)?;
+    if meta.cwd.is_dir() {
+        return None;
+    }
+    Some(Action::Notify(Notice {
+        level: NoticeLevel::Warning,
+        text: format!(
+            "Workspace folder {} no longer exists. Use /cd or /move-project to choose a new folder before continuing.",
+            meta.cwd.display()
+        ),
+    }))
+}
+
 fn enqueue_with_shortcuts(
     state: &mut State,
     cx: &UpdateCx,
@@ -411,6 +428,11 @@ fn enqueue_with_shortcuts(
     };
     if text.is_empty() && !has_chips(state) {
         return Vec::new();
+    }
+    if !cx.model.turn_running(session)
+        && let Some(action) = missing_workspace_action(cx, session)
+    {
+        return vec![action];
     }
     let prompt = Prompt {
         text,
@@ -454,6 +476,9 @@ fn send_with_shortcuts(
             return steer(state, cx, text);
         }
         return enqueue_with_shortcuts(state, cx, text, expand_shortcuts);
+    }
+    if let Some(action) = missing_workspace_action(cx, session) {
+        return vec![action];
     }
     let prompt = Prompt {
         text,
@@ -6177,6 +6202,62 @@ mod tests {
                 _ => None,
             })
             .expect("the composer sent its text")
+    }
+
+    #[test]
+    fn missing_workspace_prompt_stays_in_composer_until_recovered() {
+        let mut state = booted(100, 30);
+        state.live_workspace_guard = true;
+        let session = state.model.active.unwrap();
+        let parent = tempfile::tempdir().unwrap();
+        let missing = parent.path().join("deleted-workspace");
+        for meta in state.model.sessions_mut() {
+            if meta.id == session {
+                meta.cwd = missing.clone();
+            }
+        }
+
+        type_text(&mut state, "continue after recovery");
+        let effects = press(&mut state, "enter");
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Engine(EngineCommand::Prompt { .. })))
+        );
+        assert!(render(&state).contains("no longer exists"));
+        assert_eq!(
+            state.composer.input.lines().join("\n"),
+            "continue after recovery"
+        );
+
+        for meta in state.model.sessions_mut() {
+            if meta.id == session {
+                meta.cwd = parent.path().to_owned();
+            }
+        }
+        assert_eq!(send(&mut state), "continue after recovery");
+    }
+
+    #[test]
+    fn missing_workspace_still_allows_workspace_recovery_commands() {
+        let mut state = booted(100, 30);
+        state.live_workspace_guard = true;
+        let session = state.model.active.unwrap();
+        let missing = std::path::PathBuf::from("/definitely/missing/hyperlattice-workspace");
+        for meta in state.model.sessions_mut() {
+            if meta.id == session {
+                meta.cwd = missing.clone();
+            }
+        }
+
+        type_text(&mut state, "/cd /tmp");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::Engine(EngineCommand::ChangeDirectory {
+                session,
+                cwd: std::path::PathBuf::from("/tmp"),
+            })]
+        );
     }
 
     #[test]

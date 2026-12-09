@@ -149,6 +149,7 @@ pub async fn run(
         now: Utc::now(),
         actions: actions.clone(),
         requested_session,
+        live_workspace_guard: live_usage,
     });
     for text in keymap_warnings.into_iter().chain(theme_warnings) {
         let _ = actions.send(Action::Notify(Notice {
