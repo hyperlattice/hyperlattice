@@ -2651,7 +2651,11 @@ fn snippet_at(text: &str, query: &str) -> Option<String> {
     let mut original_starts = Vec::new();
     for (original_start, ch) in text.char_indices() {
         original_starts.push((folded.len(), original_start));
-        hl_core::fold_search_character(ch, &mut |folded_char| folded.push(folded_char));
+        if ch.is_ascii() {
+            folded.push(ch.to_ascii_lowercase());
+        } else {
+            hl_core::fold_search_character(ch, &mut |folded_char| folded.push(folded_char));
+        }
     }
     let at = folded.find(&query)?;
     let bytes = folded.as_bytes();
