@@ -128,14 +128,18 @@ int main(int argc, char **argv) {
                 if (write_all("\x1b[H", 3)) return 1;
                 written += 3;
                 int repaint_rows = 50;
+                size_t repaint_width = 119;
                 struct winsize ws;
-                if (ioctl(1, TIOCGWINSZ, &ws) == 0 && ws.ws_row > 2) repaint_rows = ws.ws_row - 2;
+                if (ioctl(1, TIOCGWINSZ, &ws) == 0) {
+                    if (ws.ws_row > 2) repaint_rows = ws.ws_row - 2;
+                    if (ws.ws_col > 1 && ws.ws_col < 120) repaint_width = ws.ws_col - 1;
+                }
                 for (int row = 0; row < repaint_rows && written < total; row++) {
                     char line[128];
                     int len = snprintf(line, sizeof(line), "FRAME%06llu ROW%02d ", sequence, row);
                     if (len <= 0) return 1;
                     size_t pos = (size_t)len;
-                    while (pos < 119) line[pos] = alphabet[(sequence + (unsigned long long)row + pos) % 62], pos++;
+                    while (pos < repaint_width) line[pos] = alphabet[(sequence + (unsigned long long)row + pos) % 62], pos++;
                     line[pos++] = '\n';
                     size_t amount = pos;
                     if (total - written < (long long)amount) amount = (size_t)(total - written);
