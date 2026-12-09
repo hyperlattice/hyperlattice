@@ -1,4 +1,5 @@
 use crate::model::{Event, PaneId};
+use crate::render::decode_snapshot_lz4;
 use crate::server::{connect_stream, read_server_file, start_detached};
 use crate::wire::{self, Frame, Request, RequestEnvelope, Response, ResponseEnvelope};
 use bytes::Bytes;
@@ -54,6 +55,7 @@ impl MuxClient {
                     token: token.to_owned(),
                     protocol: crate::model::PROTOCOL_VERSION,
                     client: "hyperlattice-cli".into(),
+                    capabilities: vec![wire::CAPABILITY_SNAPSHOT_LZ4.into()],
                 },
             )?,
         )
@@ -97,6 +99,11 @@ impl MuxClient {
                     }
                     wire::FRAME_SNAPSHOT => {
                         read_snapshots.send_replace(Some(frame.payload));
+                    }
+                    wire::FRAME_SNAPSHOT_LZ4 => {
+                        if let Some(payload) = decode_snapshot_lz4(&frame.payload) {
+                            read_snapshots.send_replace(Some(payload));
+                        }
                     }
                     _ => {}
                 }

@@ -26,6 +26,20 @@ pub struct Snapshot {
     pub panes: Vec<SnapshotPane>,
 }
 
+pub fn compress_encoded_snapshot(encoded: &[u8]) -> Bytes {
+    Bytes::from(lz4_flex::block::compress_prepend_size(encoded))
+}
+
+pub fn decode_snapshot_lz4(encoded: &[u8]) -> Option<Bytes> {
+    let (size, _) = lz4_flex::block::uncompressed_size(encoded).ok()?;
+    if size > crate::wire::MAX_FRAME {
+        return None;
+    }
+    lz4_flex::block::decompress_size_prepended(encoded)
+        .ok()
+        .map(Bytes::from)
+}
+
 pub fn encode_snapshot(snapshot: &Snapshot) -> Bytes {
     let mut out = BytesMut::new();
     out.extend_from_slice(SNAPSHOT_MAGIC);
@@ -615,6 +629,37 @@ mod tests {
             .map(|index| alphabet[index % alphabet.len()] as char)
             .collect();
         assert_eq!(lines.last(), Some(&expected.as_str()));
+    }
+
+    #[test]
+    fn compressed_snapshot_roundtrip() {
+        let pane = SnapshotPane {
+            id: PaneId::new(),
+            rect: Rect {
+                x: 0,
+                y: 0,
+                cols: 80,
+                rows: 24,
+            },
+            focused: true,
+            status: PaneStatus::Running,
+            cursor_row: 0,
+            cursor_col: 0,
+            cursor_visible: true,
+            input_locked: false,
+            rows: vec![Bytes::from_static(b"terminal output")],
+        };
+        let snapshot = Snapshot {
+            revision: 3,
+            cols: 80,
+            rows: 24,
+            session_label: "session".into(),
+            window_label: "window".into(),
+            panes: vec![pane],
+        };
+        let encoded = encode_snapshot(&snapshot);
+        let compressed = compress_encoded_snapshot(&encoded);
+        assert_eq!(decode_snapshot_lz4(&compressed), Some(encoded));
     }
 
     #[test]

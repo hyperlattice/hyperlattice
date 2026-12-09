@@ -4,7 +4,8 @@ use crate::model::{
     WindowLayoutPreset, even_layout, layout_rects,
 };
 use crate::render::{
-    Snapshot, SnapshotPane, capture_html, capture_text, capture_vt, encode_snapshot, pane_rows,
+    Snapshot, SnapshotPane, capture_html, capture_text, capture_vt, compress_encoded_snapshot,
+    encode_snapshot, pane_rows,
 };
 use crate::wire::{
     self, AttachAccept, ClipboardContents, CreatedPane, CreatedSession, Frame, MAX_CLIPBOARD_BYTES,
@@ -1197,7 +1198,10 @@ impl ServerState {
         let inner = self.inner.read().unwrap();
         ServerStatus {
             version: env!("CARGO_PKG_VERSION").into(),
-            capabilities: vec!["pane_scrollback".into()],
+            capabilities: vec![
+                "pane_scrollback".into(),
+                wire::CAPABILITY_SNAPSHOT_LZ4.into(),
+            ],
             pid: std::process::id(),
             endpoint: self.endpoint.clone(),
             sessions: inner.sessions.len(),
@@ -1248,6 +1252,10 @@ async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result
     if hello.protocol != crate::model::PROTOCOL_VERSION {
         bail!("unsupported mux protocol {}", hello.protocol);
     }
+    let snapshot_lz4 = hello
+        .capabilities
+        .iter()
+        .any(|capability| capability == wire::CAPABILITY_SNAPSHOT_LZ4);
     let client_id = uuid::Uuid::new_v4().to_string();
     state.event_for(
         "client_connected",
@@ -1281,13 +1289,15 @@ async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result
                 let state = Arc::clone(&state);
                 let outgoing = outgoing.clone();
                 tokio::spawn(async move {
-                    let response = match handle_request(state, envelope.op, outgoing.clone()).await
-                    {
-                        Ok(response) => ResponseEnvelope::ok(envelope.request_id, response),
-                        Err(error) => {
-                            ResponseEnvelope::error(envelope.request_id, error.to_string())
-                        }
-                    };
+                    let response =
+                        match handle_request(state, envelope.op, outgoing.clone(), snapshot_lz4)
+                            .await
+                        {
+                            Ok(response) => ResponseEnvelope::ok(envelope.request_id, response),
+                            Err(error) => {
+                                ResponseEnvelope::error(envelope.request_id, error.to_string())
+                            }
+                        };
                     if let Ok(frame) = Frame::json(wire::FRAME_RESPONSE, &response) {
                         let _ = outgoing.send(frame).await;
                     }
@@ -1335,6 +1345,7 @@ async fn handle_request(
     state: Arc<ServerState>,
     op: Request,
     outgoing: mpsc::Sender<Frame>,
+    snapshot_lz4: bool,
 ) -> Result<Response> {
     match op {
         Request::Ping => Ok(Response::Pong),
@@ -1502,6 +1513,7 @@ async fn handle_request(
                 Arc::clone(&state),
                 accepted.session.clone(),
                 outgoing,
+                snapshot_lz4,
             ));
             Ok(Response::Attach(accepted))
         }
@@ -3948,6 +3960,7 @@ pub async fn render_attached(
     state: Arc<ServerState>,
     session_id: SessionId,
     outgoing: mpsc::Sender<Frame>,
+    snapshot_lz4: bool,
 ) {
     let mut interval = tokio::time::interval(std::time::Duration::from_millis(16));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -3960,9 +3973,25 @@ pub async fn render_attached(
         match build_snapshot(&state, &session_id, last) {
             Some((version, Some(snapshot))) => {
                 last = Some(version);
-                let frame = Frame {
-                    kind: wire::FRAME_SNAPSHOT,
-                    payload: encode_snapshot(&snapshot),
+                let payload = encode_snapshot(&snapshot);
+                let frame = if snapshot_lz4 {
+                    let compressed = compress_encoded_snapshot(&payload);
+                    if compressed.len() < payload.len() {
+                        Frame {
+                            kind: wire::FRAME_SNAPSHOT_LZ4,
+                            payload: compressed,
+                        }
+                    } else {
+                        Frame {
+                            kind: wire::FRAME_SNAPSHOT,
+                            payload,
+                        }
+                    }
+                } else {
+                    Frame {
+                        kind: wire::FRAME_SNAPSHOT,
+                        payload,
+                    }
                 };
                 if outgoing.try_send(frame).is_err() {
                     tokio::time::sleep(std::time::Duration::from_millis(16)).await;

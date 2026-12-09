@@ -14,6 +14,9 @@ pub const FRAME_INPUT: u8 = 5;
 pub const FRAME_SNAPSHOT: u8 = 7;
 pub const FRAME_EVENT: u8 = 8;
 pub const FRAME_DETACH: u8 = 9;
+pub const FRAME_SNAPSHOT_LZ4: u8 = 10;
+
+pub const CAPABILITY_SNAPSHOT_LZ4: &str = "snapshot-lz4";
 
 pub const MAX_FRAME: usize = 96 * 1024 * 1024;
 pub const MAX_CLIPBOARD_BYTES: usize = 8 * 1024 * 1024;
@@ -41,6 +44,8 @@ pub struct Hello {
     pub token: String,
     pub protocol: u16,
     pub client: String,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
