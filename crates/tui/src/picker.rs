@@ -119,6 +119,12 @@ pub enum Purpose {
         session: SessionId,
     },
     CopyChoice,
+    QuoteSelect {
+        candidates: Vec<crate::transcript::QuoteCitation>,
+    },
+    QuoteComment(crate::transcript::QuoteCitation),
+    JumpCitation,
+    RemoveCitation,
     ClipboardHistory,
     RebindKey {
         command: String,

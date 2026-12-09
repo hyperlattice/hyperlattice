@@ -7,6 +7,7 @@ use crate::picker::{Item, Kind, Purpose, SettingKind, Spec};
 use crate::prefs::{Prefs, Preset, Template};
 use crate::prompt_history;
 use crate::theme::Role;
+use crate::transcript::{QuoteCitation, format_prompt_with_citations};
 use crate::{paths, ui};
 use chrono::{DateTime, Duration, Utc};
 use hl_core::{
@@ -43,6 +44,7 @@ enum Modal {
 pub struct State {
     input: TextArea<'static>,
     attachments: Vec<Attachment>,
+    citations: Vec<QuoteCitation>,
     queues: HashMap<SessionId, VecDeque<Prompt>>,
     drafts: HashMap<SessionId, Draft>,
     session: Option<SessionId>,
@@ -97,6 +99,7 @@ struct RenderedInput {
 struct Draft {
     input: TextArea<'static>,
     attachments: Vec<Attachment>,
+    citations: Vec<QuoteCitation>,
     history: Option<(usize, TextArea<'static>)>,
     suppress_input_shortcuts: bool,
 }
@@ -105,6 +108,7 @@ struct Draft {
 struct Prompt {
     text: String,
     attachments: Vec<Attachment>,
+    citations: Vec<QuoteCitation>,
     expand_shortcuts: bool,
 }
 
@@ -127,6 +131,9 @@ pub enum Msg {
     TurnCancelled(SessionId),
     PromptHistoryLoaded(Vec<String>),
     Attach(Attachment),
+    AttachCitation(QuoteCitation),
+    RemoveCitation(usize),
+    ClearCitations,
     Picked {
         tag: String,
         value: String,
@@ -136,6 +143,18 @@ pub enum Msg {
 pub fn commands() -> Vec<CommandSpec> {
     [
         ("composer.clear", "Composer: clear the input"),
+        (
+            "composer.citations",
+            "Composer: jump to an attached quote citation",
+        ),
+        (
+            "composer.removeCitation",
+            "Composer: remove an attached quote citation",
+        ),
+        (
+            "composer.clearCitations",
+            "Composer: remove all attached quote citations",
+        ),
         ("composer.paste", "Composer: paste from the clipboard"),
         ("composer.account", "Composer: switch active account"),
         ("composer.model", "Composer: choose a model"),
@@ -246,7 +265,11 @@ pub fn captures_input(state: &State) -> bool {
 }
 
 pub fn is_empty(state: &State) -> bool {
-    state.input.is_empty() && state.attachments.is_empty()
+    state.input.is_empty() && state.attachments.is_empty() && state.citations.is_empty()
+}
+
+pub fn citations(state: &State) -> &[QuoteCitation] {
+    &state.citations
 }
 
 pub(crate) fn draft_text(state: &State) -> Option<String> {
@@ -255,7 +278,8 @@ pub(crate) fn draft_text(state: &State) -> Option<String> {
 }
 
 pub fn height(state: &State) -> u16 {
-    let lines = state.input.lines().len() + usize::from(!state.attachments.is_empty());
+    let lines = state.input.lines().len()
+        + usize::from(!state.attachments.is_empty() || !state.citations.is_empty());
     u16::try_from(lines).unwrap_or(u16::MAX)
 }
 
@@ -275,14 +299,17 @@ pub fn queued(state: &State, session: SessionId) -> usize {
 }
 
 fn submit(session: SessionId, prompt: Prompt) -> Action {
+    let text = format_prompt_with_citations(&prompt.citations, &prompt.text);
     Action::SubmitPrompt {
         session,
-        text: prompt.text,
+        text,
         attachments: prompt.attachments,
     }
 }
 
 fn start_chat(state: &mut State, text: String) -> Vec<Action> {
+    let citations = std::mem::take(&mut state.citations);
+    let text = format_prompt_with_citations(&citations, &text);
     if text.trim().is_empty() {
         return Vec::new();
     }
@@ -303,12 +330,13 @@ fn enqueue_with_shortcuts(
     let Some(session) = cx.active else {
         return start_chat(state, text);
     };
-    if text.is_empty() && state.attachments.is_empty() {
+    if text.is_empty() && state.attachments.is_empty() && state.citations.is_empty() {
         return Vec::new();
     }
     let prompt = Prompt {
         text,
         attachments: std::mem::take(&mut state.attachments),
+        citations: std::mem::take(&mut state.citations),
         expand_shortcuts,
     };
     reset_input(state);
@@ -329,7 +357,7 @@ fn send_with_shortcuts(
     let Some(session) = cx.active else {
         return start_chat(state, text);
     };
-    if text.is_empty() && state.attachments.is_empty() {
+    if text.is_empty() && state.attachments.is_empty() && state.citations.is_empty() {
         return Vec::new();
     }
     if cx.model.turn_running(session) {
@@ -346,6 +374,7 @@ fn send_with_shortcuts(
     let prompt = Prompt {
         text,
         attachments: std::mem::take(&mut state.attachments),
+        citations: std::mem::take(&mut state.citations),
         expand_shortcuts,
     };
     reset_input(state);
@@ -413,10 +442,12 @@ fn steer(state: &mut State, cx: &UpdateCx, text: String) -> Vec<Action> {
     let Some(session) = cx.active else {
         return Vec::new();
     };
-    if text.is_empty() && state.attachments.is_empty() {
+    if text.is_empty() && state.attachments.is_empty() && state.citations.is_empty() {
         return Vec::new();
     }
     let attachments = std::mem::take(&mut state.attachments);
+    let citations = std::mem::take(&mut state.citations);
+    let text = format_prompt_with_citations(&citations, &text);
     reset_input(state);
     if cx.model.turn_running(session) {
         vec![Action::SteerTurn {
@@ -560,6 +591,7 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 if !is_empty(state) {
                     reset_input(state);
                     state.attachments.clear();
+                    state.citations.clear();
                     state.last_ctrl_c = None;
                 } else {
                     let now = cx.model.now;
@@ -573,6 +605,65 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     return vec![Action::Notify(Notice {
                         level: NoticeLevel::Info,
                         text: "Press Ctrl+C again to exit (or Ctrl+D).".into(),
+                    })];
+                }
+            }
+            "composer.citations" => {
+                if state.citations.is_empty() {
+                    return vec![Action::Notify(Notice {
+                        level: NoticeLevel::Info,
+                        text: "No quote citations attached.".into(),
+                    })];
+                }
+                let items: Vec<Item> = state
+                    .citations
+                    .iter()
+                    .enumerate()
+                    .map(|(index, citation)| {
+                        Item::new(index.to_string(), citation.picker_label())
+                            .detail(citation.picker_detail())
+                    })
+                    .collect();
+                return vec![Action::OpenPicker(Spec {
+                    title: "Jump to quote citation".into(),
+                    kind: Kind::List(items),
+                    purpose: Purpose::JumpCitation,
+                })];
+            }
+            "composer.removeCitation" => {
+                if state.citations.is_empty() {
+                    return vec![Action::Notify(Notice {
+                        level: NoticeLevel::Info,
+                        text: "No quote citations attached.".into(),
+                    })];
+                }
+                let mut items: Vec<Item> = state
+                    .citations
+                    .iter()
+                    .enumerate()
+                    .map(|(index, citation)| {
+                        Item::new(index.to_string(), citation.picker_label())
+                            .detail(citation.picker_detail())
+                    })
+                    .collect();
+                if state.citations.len() > 1 {
+                    items.push(
+                        Item::new("all", "Remove all quote citations")
+                            .detail(format!("{} attached", state.citations.len())),
+                    );
+                }
+                return vec![Action::OpenPicker(Spec {
+                    title: "Remove quote citation".into(),
+                    kind: Kind::List(items),
+                    purpose: Purpose::RemoveCitation,
+                })];
+            }
+            "composer.clearCitations" => {
+                if !state.citations.is_empty() {
+                    state.citations.clear();
+                    return vec![Action::Notify(Notice {
+                        level: NoticeLevel::Info,
+                        text: "Cleared quote citations.".into(),
                     })];
                 }
             }
@@ -1011,7 +1102,7 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     .arg
                     .filter(|v| !v.trim().is_empty())
                     .unwrap_or_else(|| state.input.lines().join("\n").trim().to_owned());
-                if text.is_empty() && state.attachments.is_empty() {
+                if text.is_empty() && state.attachments.is_empty() && state.citations.is_empty() {
                     return vec![Action::Notify(Notice {
                         level: NoticeLevel::Info,
                         text: "Type a message after /steer to steer the running turn.".into(),
@@ -1030,6 +1121,7 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     let prompt = Prompt {
                         text,
                         attachments: Vec::new(),
+                        citations: Vec::new(),
                         expand_shortcuts: true,
                     };
                     if cx.model.turn_running(session) {
@@ -1042,7 +1134,7 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     .arg
                     .filter(|v| !v.trim().is_empty())
                     .unwrap_or_else(|| state.input.lines().join("\n").trim().to_owned());
-                if text.is_empty() && state.attachments.is_empty() {
+                if text.is_empty() && state.attachments.is_empty() && state.citations.is_empty() {
                     return vec![Action::Notify(Notice {
                         level: NoticeLevel::Info,
                         text: "Type a message after /queue to queue a follow-up.".into(),
@@ -1076,6 +1168,7 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                         Prompt {
                             text,
                             attachments: Vec::new(),
+                            citations: Vec::new(),
                             expand_shortcuts: true,
                         },
                     )];
@@ -1093,6 +1186,7 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     state.input = TextArea::default();
                     state.input.insert_str(&prompt.text);
                     state.attachments = prompt.attachments;
+                    state.citations = prompt.citations;
                     state.suppress_input_shortcuts = !prompt.expand_shortcuts;
                     return vec![Action::Focus(Focus::Composer)];
                 }
@@ -1163,11 +1257,15 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                             Prompt {
                                 text,
                                 attachments: Vec::new(),
+                                citations: Vec::new(),
                                 expand_shortcuts: project.is_none(),
                             },
                         )];
                     }
-                    if text.trim().is_empty() && state.attachments.is_empty() {
+                    if text.trim().is_empty()
+                        && state.attachments.is_empty()
+                        && state.citations.is_empty()
+                    {
                         return Vec::new();
                     }
                     return send_with_shortcuts(state, cx, text, project.is_none());
@@ -1185,6 +1283,7 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 let draft = Draft {
                     input: std::mem::take(&mut state.input),
                     attachments: std::mem::take(&mut state.attachments),
+                    citations: std::mem::take(&mut state.citations),
                     history: state.history.take(),
                     suppress_input_shortcuts: state.suppress_input_shortcuts,
                 };
@@ -1192,6 +1291,7 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 if let Some(session) = state.session
                     && (!draft.input.is_empty()
                         || !draft.attachments.is_empty()
+                        || !draft.citations.is_empty()
                         || draft.history.is_some())
                 {
                     state.drafts.insert(session, draft);
@@ -1202,6 +1302,7 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 {
                     state.input = draft.input;
                     state.attachments = draft.attachments;
+                    state.citations = draft.citations;
                     state.history = draft.history;
                     state.suppress_input_shortcuts = draft.suppress_input_shortcuts;
                 }
@@ -1216,6 +1317,7 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             if state.session == Some(session) {
                 reset_input(state);
                 state.attachments.clear();
+                state.citations.clear();
                 state.session = None;
             }
         }
@@ -1261,6 +1363,9 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     return choose_slash(state, entries, index);
                 }
                 state.slash = None;
+            }
+            if let Some(action) = click_citation_chip(state, cx.layout, mouse.column, mouse.row) {
+                return vec![action];
             }
             let Some(area) = [cx.layout.controls, cx.layout.footer]
                 .into_iter()
@@ -1378,6 +1483,17 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             }
             state.attachments.push(attachment);
         }
+        Msg::AttachCitation(citation) => {
+            state.citations.push(citation);
+        }
+        Msg::RemoveCitation(index) => {
+            if index < state.citations.len() {
+                state.citations.remove(index);
+            }
+        }
+        Msg::ClearCitations => {
+            state.citations.clear();
+        }
         Msg::Paste(text) => {
             state
                 .input
@@ -1409,11 +1525,13 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 let suppress_shortcuts = queue.iter().any(|prompt| !prompt.expand_shortcuts);
                 let mut texts = Vec::new();
                 let mut attachments = Vec::new();
+                let mut citations = Vec::new();
                 while let Some(prompt) = queue.pop_front() {
                     if !prompt.text.is_empty() {
                         texts.push(prompt.text);
                     }
                     attachments.extend(prompt.attachments);
+                    citations.extend(prompt.citations);
                 }
                 if cx.active == Some(session) {
                     let existing = state.input.lines().join("\n");
@@ -1423,6 +1541,7 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     state.input = TextArea::default();
                     state.input.insert_str(texts.join("\n\n"));
                     state.attachments.extend(attachments);
+                    state.citations.extend(citations);
                     state.suppress_input_shortcuts = suppress_shortcuts;
                     return vec![
                         Action::Focus(Focus::Composer),
@@ -1435,6 +1554,7 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 let draft = state.drafts.entry(session).or_insert_with(|| Draft {
                     input: TextArea::default(),
                     attachments: Vec::new(),
+                    citations: Vec::new(),
                     history: None,
                     suppress_input_shortcuts: false,
                 });
@@ -1463,6 +1583,10 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 draft.attachments = attachments
                     .into_iter()
                     .chain(std::mem::take(&mut draft.attachments))
+                    .collect();
+                draft.citations = citations
+                    .into_iter()
+                    .chain(std::mem::take(&mut draft.citations))
                     .collect();
                 draft.suppress_input_shortcuts |= suppress_shortcuts;
                 return vec![Action::Notify(Notice {
@@ -1680,7 +1804,9 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     state.input.undo();
                 }
                 KeyCode::Backspace if state.input.is_empty() => {
-                    state.attachments.pop();
+                    if state.citations.pop().is_none() {
+                        state.attachments.pop();
+                    }
                 }
                 KeyCode::Char(c)
                     if !key.modifiers.intersects(
@@ -1868,6 +1994,7 @@ fn insert_template(state: &mut State, index: usize, background: Option<SessionId
         let draft = state.drafts.entry(session).or_insert_with(|| Draft {
             input: TextArea::default(),
             attachments: Vec::new(),
+            citations: Vec::new(),
             history: None,
             suppress_input_shortcuts: false,
         });
@@ -2002,6 +2129,7 @@ fn dispatch_prompt(
     }
     if prompt.expand_shortcuts
         && prompt.attachments.is_empty()
+        && prompt.citations.is_empty()
         && let Some(rest) = text.strip_prefix('!')
     {
         let (local_only, command) = match rest.strip_prefix('!') {
@@ -2021,6 +2149,7 @@ fn dispatch_prompt(
     }
     if prompt.expand_shortcuts
         && prompt.attachments.is_empty()
+        && prompt.citations.is_empty()
         && let Some(command) = resolve_slash_command(text, cx, Some(session), Some(session))
     {
         let _ = state;
@@ -2198,6 +2327,7 @@ fn apply_preset(
         let prompt = Prompt {
             text: prompt,
             attachments: Vec::new(),
+            citations: Vec::new(),
             expand_shortcuts: true,
         };
         let text = prompt.text.trim();
@@ -2661,14 +2791,16 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
     }
     if cx.layout.composer_framed {
         let editor = cx.layout.input.intersection(inner);
-        if !state.attachments.is_empty() && editor.bottom() < inner.bottom() {
-            let count = state.attachments.len();
-            buf.set_stringn(
+        if (!state.attachments.is_empty() || !state.citations.is_empty())
+            && editor.bottom() < inner.bottom()
+        {
+            render_chip_row(
+                state,
                 editor.x,
                 editor.bottom(),
-                format!("[{count} attached]"),
-                usize::from(editor.width),
+                editor.width,
                 cx.theme.fg(Role::Accent),
+                buf,
             );
         }
         render_input(state, cx, editor, buf);
@@ -2692,18 +2824,112 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
         return;
     }
     let mut editor = Rect::new(inner.x + 2, inner.y, inner.width - 2, inner.height);
-    if !state.attachments.is_empty() && editor.height > 1 {
+    if (!state.attachments.is_empty() || !state.citations.is_empty()) && editor.height > 1 {
         editor.height -= 1;
-        let count = state.attachments.len();
-        buf.set_stringn(
+        render_chip_row(
+            state,
             editor.x,
             editor.bottom(),
-            format!("[{count} attached]"),
-            usize::from(editor.width),
-            cx.theme.fg(Role::TextMuted),
+            editor.width,
+            cx.theme.fg(Role::Accent),
+            buf,
         );
     }
     render_input(state, cx, editor, buf);
+}
+
+fn chip_row_metrics(state: &State, layout: &Layout) -> Option<(u16, u16, u16)> {
+    if state.attachments.is_empty() && state.citations.is_empty() {
+        return None;
+    }
+    if layout.composer_framed {
+        let inner = Block::default()
+            .borders(Borders::ALL)
+            .inner(layout.composer);
+        let editor = layout.input.intersection(inner);
+        if editor.bottom() < inner.bottom() {
+            return Some((editor.x, editor.bottom(), editor.width));
+        }
+        return None;
+    }
+    let inner = Block::default()
+        .borders(Borders::TOP)
+        .inner(layout.composer);
+    if inner.width > 2 && inner.height > 1 {
+        return Some((
+            inner.x + 2,
+            inner.bottom().saturating_sub(1),
+            inner.width - 2,
+        ));
+    }
+    None
+}
+
+fn citation_chip_spans(state: &State, start_x: u16, width: u16) -> Vec<(usize, u16, u16, String)> {
+    let mut cursor = start_x;
+    let end = start_x.saturating_add(width);
+    if !state.attachments.is_empty() {
+        let label = format!("[{} attached]", state.attachments.len());
+        let w = u16::try_from(label.width()).unwrap_or(width);
+        cursor = cursor.saturating_add(w).saturating_add(1);
+    }
+    let mut out = Vec::new();
+    for (index, citation) in state.citations.iter().enumerate() {
+        if cursor >= end {
+            break;
+        }
+        let label = citation.chip_label();
+        let avail = end.saturating_sub(cursor);
+        let w = u16::try_from(label.width()).unwrap_or(avail).min(avail);
+        if w == 0 {
+            break;
+        }
+        out.push((index, cursor, w, label));
+        cursor = cursor.saturating_add(w).saturating_add(1);
+    }
+    out
+}
+
+fn render_chip_row(state: &State, x: u16, y: u16, width: u16, style: Style, buf: &mut Buffer) {
+    let end = x.saturating_add(width);
+    if !state.attachments.is_empty() {
+        let label = format!("[{} attached]", state.attachments.len());
+        buf.set_stringn(x, y, &label, usize::from(width), style);
+    }
+    let chips = citation_chip_spans(state, x, width);
+    let shown = chips.len();
+    for (_, chip_x, chip_w, label) in chips {
+        buf.set_stringn(chip_x, y, &label, usize::from(chip_w), style);
+    }
+    if shown < state.citations.len() {
+        let overflow = format!(" +{}", state.citations.len() - shown);
+        let ow = u16::try_from(overflow.width()).unwrap_or(0);
+        if ow > 0 && end >= x.saturating_add(ow) {
+            buf.set_stringn(end - ow, y, &overflow, usize::from(ow), style);
+        }
+    }
+}
+
+fn click_citation_chip(state: &mut State, layout: &Layout, col: u16, row: u16) -> Option<Action> {
+    let (x, chip_y, width) = chip_row_metrics(state, layout)?;
+    if row != chip_y {
+        return None;
+    }
+    for (index, chip_x, chip_w, _) in citation_chip_spans(state, x, width) {
+        if (chip_x..chip_x.saturating_add(chip_w)).contains(&col) {
+            if col >= chip_x.saturating_add(chip_w.saturating_sub(2)) {
+                state.citations.remove(index);
+                return Some(Action::Notify(Notice {
+                    level: NoticeLevel::Info,
+                    text: "Removed quote citation.".into(),
+                }));
+            }
+            if let Some(citation) = state.citations.get(index) {
+                return Some(Action::JumpToTranscriptItem(citation.item_index()));
+            }
+        }
+    }
+    None
 }
 
 fn render_input(state: &State, cx: &ViewCx, editor: Rect, buf: &mut Buffer) {
@@ -2737,7 +2963,7 @@ fn render_input(state: &State, cx: &ViewCx, editor: Rect, buf: &mut Buffer) {
     });
     input.set_cursor_line_style(input.style());
     input.set_selection_style(cx.theme.pair(Role::SelectionFg, Role::SelectionBg));
-    if state.attachments.is_empty() {
+    if state.attachments.is_empty() && state.citations.is_empty() {
         input.set_placeholder_text(placeholder(cx.model, cx.active, editor.width));
         input.set_placeholder_style(cx.theme.fg(Role::ComposerPlaceholder));
     } else {
@@ -5825,5 +6051,135 @@ mod tests {
         assert_eq!(send(&mut state), "Foreground draft");
         update(&mut state, Action::SelectSession(other));
         assert!(render(&state).contains("│ Plan before coding"));
+    }
+
+    #[test]
+    fn quote_citations_attach_jump_remove_and_round_trip_assistant_and_plan() {
+        let mut state = booted(100, 30);
+        let session = state.model.active.unwrap();
+        let plan_id = hl_core::RequestId::new("plan-retry");
+        {
+            let transcript = state.model.transcripts.entry(session).or_default();
+            transcript.apply(&hl_core::AgentEvent::TextDelta(
+                "Keep the retry budget bounded.\nLog every fallback.".into(),
+            ));
+            transcript.apply(&hl_core::AgentEvent::PlanProposal(hl_core::PlanProposal {
+                id: plan_id.clone(),
+                title: "Retry hardening".into(),
+                summary: "Bound retries and emit telemetry.".into(),
+                steps: vec![hl_core::PlanItem {
+                    content: "Cap exponential backoff at 30s".into(),
+                    status: hl_core::PlanStatus::Pending,
+                }],
+            }));
+        }
+
+        // 1. Quote an assistant line with an optional comment via alt+q.
+        press(&mut state, "alt+q");
+        assert!(render(&state).contains("Quote from transcript or plan"));
+        type_text(&mut state, "retry budget");
+        press(&mut state, "enter");
+        assert!(render(&state).contains("Quote note (optional"));
+        type_text(&mut state, "Make this configurable");
+        press(&mut state, "enter");
+
+        assert_eq!(super::citations(&state.composer).len(), 1);
+        assert_eq!(
+            super::citations(&state.composer)[0].quote,
+            "Keep the retry budget bounded."
+        );
+        assert_eq!(
+            super::citations(&state.composer)[0].comment.as_deref(),
+            Some("Make this configurable")
+        );
+        assert!(render(&state).contains("Keep the retry budget"));
+
+        // 2. Quote a proposed plan step with no comment.
+        press(&mut state, "alt+q");
+        type_text(&mut state, "exponential backoff");
+        press(&mut state, "enter");
+        press(&mut state, "enter");
+
+        assert_eq!(super::citations(&state.composer).len(), 2);
+        assert!(matches!(
+            &super::citations(&state.composer)[1].source,
+            crate::transcript::QuoteSource::Plan { request_id, title, .. }
+                if *request_id == plan_id.to_string() && title == "Retry hardening"
+        ));
+
+        // 3. Jump to a citation chip via composer.citations picker.
+        update(
+            &mut state,
+            Action::Command(Command::new("composer.citations")),
+        );
+        assert!(render(&state).contains("Jump to quote citation"));
+        press(&mut state, "enter");
+        assert_eq!(state.focus, Focus::Transcript);
+
+        // 4. Add a third quote, then remove it via Backspace on empty composer.
+        press(&mut state, "alt+q");
+        type_text(&mut state, "Log every fallback");
+        press(&mut state, "enter");
+        press(&mut state, "enter");
+        assert_eq!(super::citations(&state.composer).len(), 3);
+        assert_eq!(state.focus, Focus::Composer);
+        press(&mut state, "backspace");
+        assert_eq!(super::citations(&state.composer).len(), 2);
+
+        // 5. Send prompt and verify structured quote context round-trips for both assistant & plan.
+        type_text(&mut state, "Apply both changes.");
+        let outgoing = send(&mut state);
+        assert!(outgoing.contains("[Quoted context]"));
+        assert!(outgoing.contains("- source: assistant_message (item #"));
+        assert!(outgoing.contains("Keep the retry budget bounded."));
+        assert!(outgoing.contains("comment: Make this configurable"));
+        assert!(outgoing.contains(&format!("- source: plan (id: {plan_id}, item #")));
+        assert!(outgoing.contains("title: \"Retry hardening\""));
+        assert!(outgoing.contains("Cap exponential backoff at 30s"));
+        assert!(outgoing.ends_with("[/Quoted context]\n\nApply both changes."));
+        assert!(super::citations(&state.composer).is_empty());
+    }
+
+    #[test]
+    fn quote_citations_persist_in_session_drafts_and_support_picker_removal() {
+        let mut state = booted(100, 30);
+        let first = state.model.active.unwrap();
+        let other = state
+            .model
+            .sessions
+            .iter()
+            .find(|meta| meta.id != first)
+            .unwrap()
+            .id;
+        state
+            .model
+            .transcripts
+            .entry(first)
+            .or_default()
+            .apply(&hl_core::AgentEvent::TextDelta(
+                "Cache invalidation uses versioned keys.".into(),
+            ));
+
+        press(&mut state, "alt+q");
+        type_text(&mut state, "versioned keys");
+        press(&mut state, "enter");
+        press(&mut state, "enter");
+        assert_eq!(super::citations(&state.composer).len(), 1);
+
+        // Switch away and back; citation chip persists in session draft.
+        update(&mut state, Action::SelectSession(other));
+        assert!(super::citations(&state.composer).is_empty());
+        update(&mut state, Action::SelectSession(first));
+        assert_eq!(super::citations(&state.composer).len(), 1);
+
+        // Remove via composer.removeCitation picker.
+        update(
+            &mut state,
+            Action::Command(Command::new("composer.removeCitation")),
+        );
+        assert!(render(&state).contains("Remove quote citation"));
+        press(&mut state, "enter");
+        assert!(super::citations(&state.composer).is_empty());
+        assert!(super::is_empty(&state.composer));
     }
 }
