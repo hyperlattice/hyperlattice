@@ -15,7 +15,7 @@ use hl_core::{
     Account, AccountId, AgentEvent, Attachment, EngineCommand, EngineEvent, HistorySearchHit,
     LoginMethod, NativeLaunch, Notice, NoticeLevel, PermissionKind, PlanDecision, ProjectId,
     ProviderId, RequestId, RevertScope, ReviewTarget, SessionGoal, SessionId, SessionMeta,
-    SessionSetting, SessionStatus, StopReason,
+    SessionSetting, SessionStatus, StopReason, fold_search_text, fold_search_text_mapped,
 };
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
@@ -2394,8 +2394,19 @@ fn excerpt_around(text: &str, query: &str, max: usize) -> String {
     if text.len() <= max {
         return text.to_owned();
     }
-    let needle = query.to_lowercase();
-    let position = text.to_lowercase().find(&needle).unwrap_or(0);
+    let needle = fold_search_text(query);
+    let position = if text.is_ascii() {
+        text.to_ascii_lowercase().find(&needle)
+    } else {
+        let (folded, map) = fold_search_text_mapped(text);
+        folded.find(&needle).and_then(|at| {
+            map.iter()
+                .rev()
+                .find(|(folded_at, _, _)| *folded_at <= at)
+                .map(|(_, original_start, _)| *original_start)
+        })
+    }
+    .unwrap_or(0);
     let mut start = position.saturating_sub(max / 3);
     while start > 0 && !text.is_char_boundary(start) {
         start -= 1;
@@ -5752,6 +5763,13 @@ mod tests {
         assert!(excerpt.contains("needle answer"), "{excerpt}");
         assert!(excerpt.starts_with('…'), "{excerpt}");
         assert!(excerpt.ends_with('…'), "{excerpt}");
+    }
+
+    #[test]
+    fn excerpt_around_folds_latin_accents() {
+        let text = format!("{}Café answer{}", "x".repeat(1_000), "y".repeat(1_000));
+        let excerpt = excerpt_around(&text, "cafe answer", 200);
+        assert!(excerpt.contains("Café answer"), "{excerpt}");
     }
 
     #[test]

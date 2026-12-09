@@ -975,7 +975,10 @@ async fn run_cli(args: Args) -> Result<()> {
                                 let title_match = sessions
                                     .iter()
                                     .find(|meta| meta.id == session)
-                                    .is_some_and(|meta| meta.title.to_lowercase().contains(&query));
+                                    .is_some_and(|meta| {
+                                        hl_core::fold_search_text(&meta.title)
+                                            .contains(&hl_core::fold_search_text(&query))
+                                    });
                                 let snippet = transcript_snippet(&events, &query);
                                 search_hits.insert(session, (title_match, snippet));
                             }
