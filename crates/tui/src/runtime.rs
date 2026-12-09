@@ -726,7 +726,10 @@ async fn event_loop(
                         let _ = actions.send(Action::Clipboard(clip));
                         None
                     }
-                    Err(error) => Some(error),
+                    Err(error) => {
+                        let _ = actions.send(Action::Composer(composer::Msg::PasteInlineCancelled));
+                        Some(error)
+                    }
                 },
                 Effect::LoadTheme(name) => {
                     let (theme, warnings) = Theme::load(&paths.config, Some(&name));
