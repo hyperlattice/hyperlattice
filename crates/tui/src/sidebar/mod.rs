@@ -451,6 +451,14 @@ pub fn commands() -> Vec<CommandSpec> {
             "Sidebar: filter chats by custom group",
         ),
         ("sidebar.pinGroup", "Sidebar: pin or unpin a custom group"),
+        (
+            "sidebar.snoozeGroup",
+            "Sidebar: snooze every chat in a custom group",
+        ),
+        (
+            "sidebar.wakeGroup",
+            "Sidebar: wake every snoozed chat in a custom group",
+        ),
     ]
     .into_iter()
     .map(|(id, title)| CommandSpec::new(id, title))
@@ -730,7 +738,11 @@ fn menu_items(row: Row) -> &'static [(&'static str, &'static str)] {
             ("Remove", "project.remove"),
         ],
         Row::Group(0) => &[],
-        Row::Group(_) => &[("Pin or unpin group", "sidebar.pinGroup")],
+        Row::Group(_) => &[
+            ("Pin or unpin group", "sidebar.pinGroup"),
+            ("Snooze group", "sidebar.snoozeGroup"),
+            ("Wake group", "sidebar.wakeGroup"),
+        ],
         Row::More(_) | Row::MoreGroup(_) => &[],
     }
 }
@@ -961,6 +973,33 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     state.shape_revision += 1;
                 }
                 return set_filter(state, "");
+            }
+            "sidebar.snoozeGroup" | "sidebar.wakeGroup" => {
+                let group = command
+                    .arg
+                    .as_deref()
+                    .and_then(|arg| arg.strip_prefix("group:")?.parse::<u64>().ok())
+                    .or_else(|| {
+                        state.by_group.then(|| match rows.get(selected)? {
+                            Row::Group(group) | Row::MoreGroup(group) => Some(*group),
+                            _ => None,
+                        })?
+                    });
+                if let Some(group) = group.filter(|group| *group != 0) {
+                    let command = if command.id == "sidebar.snoozeGroup" {
+                        "session.snoozeGroup"
+                    } else {
+                        "session.wakeGroup"
+                    };
+                    return vec![Action::Command(Command::with_arg(
+                        command,
+                        format!("group:{group}"),
+                    ))];
+                }
+                return vec![Action::Notify(Notice {
+                    level: NoticeLevel::Info,
+                    text: "Select a custom group heading first.".into(),
+                })];
             }
             "sidebar.pinGroup" => {
                 let group = command

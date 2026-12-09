@@ -503,6 +503,9 @@ impl Model {
                 }
                 if self.active != Some(session) {
                     self.unread.insert(session);
+                    if !self.turn_running(session) {
+                        self.wake_session(session);
+                    }
                 }
                 if needs_input || error || turn_ended {
                     self.wake_session(session);
@@ -964,7 +967,10 @@ impl Model {
     pub fn attention_count(&self) -> usize {
         let counts = |session| {
             self.session(session).is_some_and(|meta| {
-                !meta.archived && Some(session) != self.active && self.attention(session).is_some()
+                !meta.archived
+                    && !self.is_snoozed(session)
+                    && Some(session) != self.active
+                    && self.attention(session).is_some()
             })
         };
         let mut count = self
@@ -993,6 +999,7 @@ impl Model {
         let mut inbox: Vec<_> = self
             .sessions()
             .filter(|session| !session.archived)
+            .filter(|session| !self.is_snoozed(session.id))
             .filter(|session| Some(session.id) != self.active)
             .filter_map(|session| self.attention(session.id).map(|need| (need, session)))
             .collect();
