@@ -258,6 +258,9 @@ fn matches(state: &State, registry: &Registry, model: &Model) -> MatchList {
                 sessions.into_iter().map(move |session| {
                     let tags = model.session_tags(session.id);
                     let mut meta = Vec::new();
+                    if let Some(group) = model.session_group(session.id) {
+                        meta.push(format!("▣{group}"));
+                    }
                     if !tags.is_empty() {
                         meta.push(crate::model::format_tags(tags));
                     }

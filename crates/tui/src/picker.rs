@@ -88,10 +88,13 @@ pub enum Purpose {
     Compare,
     RenameSession(SessionId),
     TagSession(SessionId),
+    GroupSession(SessionId),
+    GroupInput(SessionId),
     SessionNote(SessionId),
     AddTagInput(SessionId),
     UntagSession(SessionId),
     FilterTag,
+    FilterGroup,
     DeleteSession(SessionId),
     FinishWorktree(SessionId),
     RewindTurn {
