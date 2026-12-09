@@ -4,12 +4,61 @@ use crate::layout::review_body;
 use crate::theme::Role;
 use crate::ui;
 use ratatui::buffer::Buffer;
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
+use ratatui::crossterm::event::{
+    KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Widget};
 use similar::ChangeTag;
 use std::path::{Component, Path, PathBuf};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReviewComment {
+    pub path: PathBuf,
+    pub start_line: u32,
+    pub end_line: u32,
+    pub snippet: String,
+    pub comment: String,
+}
+
+impl ReviewComment {
+    pub fn chip_label(&self) -> String {
+        let name = self
+            .path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| display_path(&self.path));
+        if self.start_line == self.end_line {
+            format!("[{name}:{} ×]", self.start_line)
+        } else {
+            format!("[{name}:{}-{} ×]", self.start_line, self.end_line)
+        }
+    }
+}
+
+pub fn format_review_comments(comments: &[ReviewComment]) -> String {
+    let mut out = String::from("Review comments:\n");
+    for item in comments {
+        let path = display_path(&item.path);
+        let location = if item.start_line == item.end_line {
+            format!("{path}:{}", item.start_line)
+        } else {
+            format!("{path}:{}-{}", item.start_line, item.end_line)
+        };
+        out.push_str(&format!("\n- `{location}`\n  Comment: {}\n", item.comment));
+        if !item.snippet.is_empty() {
+            out.push_str("  ```diff\n");
+            for line in item.snippet.lines() {
+                out.push_str("  ");
+                out.push_str(line);
+                out.push('\n');
+            }
+            out.push_str("  ```\n");
+        }
+    }
+    out.trim_end().to_owned()
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Change {
@@ -71,6 +120,7 @@ struct Review {
     selected: usize,
     page: Page,
     ignore_whitespace: bool,
+    added_comments: usize,
     pending: bool,
     error: Option<String>,
 }
@@ -82,13 +132,22 @@ struct PatchSearch {
     matches: Vec<usize>,
 }
 
+struct CommentDraft {
+    start_idx: usize,
+    end_idx: usize,
+    text: String,
+}
+
 enum Page {
     Files,
     Patch {
         text: String,
         row: u16,
         col: u16,
+        cursor: usize,
+        selection_anchor: Option<usize>,
         search: Option<PatchSearch>,
+        comment_draft: Option<CommentDraft>,
     },
 }
 
@@ -104,6 +163,11 @@ pub fn commands() -> Vec<CommandSpec> {
         (
             "review.toggleWhitespace",
             "Git changes: toggle whitespace changes",
+        ),
+        ("review.comment", "Git changes: add inline review comment"),
+        (
+            "review.toggleSelect",
+            "Git changes: toggle line range selection",
         ),
         ("review.find", "Git changes: find in patch"),
         ("review.findNext", "Git changes: next patch match"),
@@ -159,90 +223,156 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 selected: 0,
                 page: Page::Files,
                 ignore_whitespace: false,
+                added_comments: 0,
                 pending: false,
                 error: None,
             });
             return dispatch("review.refresh");
         }
         Msg::Key(key) => {
-            if let Some(open) = &mut state.open
-                && let Page::Patch {
-                    text, row, search, ..
+            if let Some(open) = &mut state.open {
+                let current_path = current_file_path(open, cx);
+                if let Page::Patch {
+                    text,
+                    row,
+                    cursor,
+                    selection_anchor,
+                    search,
+                    comment_draft,
+                    ..
                 } = &mut open.page
-            {
-                let body_height = review_body(cx.layout.area).height;
-                if let Some(active) = search.as_mut()
-                    && active.editing
                 {
-                    match key.code {
-                        KeyCode::Esc => {
-                            *search = None;
-                        }
-                        KeyCode::Char('g') if key.modifiers == KeyModifiers::CONTROL => {
-                            if !active.matches.is_empty() {
-                                active.current = (active.current + 1) % active.matches.len();
-                                jump_to_match(text, row, active, body_height);
+                    let body_height = review_body(cx.layout.area).height;
+                    if let Some(draft) = comment_draft.as_mut() {
+                        match key.code {
+                            KeyCode::Esc => {
+                                *comment_draft = None;
                             }
-                        }
-                        KeyCode::Char('g')
-                            if key.modifiers == (KeyModifiers::CONTROL | KeyModifiers::SHIFT) =>
-                        {
-                            if !active.matches.is_empty() {
-                                active.current = (active.current + active.matches.len() - 1)
-                                    % active.matches.len();
-                                jump_to_match(text, row, active, body_height);
+                            KeyCode::Enter => {
+                                let comment_text = draft.text.trim().to_owned();
+                                let start_idx = draft.start_idx;
+                                let end_idx = draft.end_idx;
+                                *comment_draft = None;
+                                *selection_anchor = None;
+                                if !comment_text.is_empty()
+                                    && let Some(path) = current_path
+                                {
+                                    let comment = build_review_comment(
+                                        path,
+                                        text,
+                                        start_idx,
+                                        end_idx,
+                                        comment_text,
+                                    );
+                                    open.added_comments += 1;
+                                    return vec![Action::Composer(
+                                        crate::composer::Msg::AddReviewComment(comment),
+                                    )];
+                                }
                             }
-                        }
-                        KeyCode::Enter if key.modifiers == KeyModifiers::SHIFT => {
-                            if !active.matches.is_empty() {
-                                active.current = (active.current + active.matches.len() - 1)
-                                    % active.matches.len();
-                                jump_to_match(text, row, active, body_height);
+                            KeyCode::Backspace => {
+                                draft.text.pop();
                             }
+                            KeyCode::Char(c)
+                                if !key
+                                    .modifiers
+                                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                            {
+                                draft.text.push(c);
+                            }
+                            _ => {}
                         }
-                        KeyCode::Enter => {
-                            active.editing = false;
-                            jump_to_match(text, row, active, body_height);
-                        }
-                        KeyCode::Backspace => {
-                            active.query.pop();
-                            active.matches = find_patch_matches(text, &active.query);
-                            active.current = 0;
-                            jump_to_match(text, row, active, body_height);
-                        }
-                        KeyCode::Char(c)
-                            if !key
-                                .modifiers
-                                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-                        {
-                            active.query.push(c);
-                            active.matches = find_patch_matches(text, &active.query);
-                            active.current = 0;
-                            jump_to_match(text, row, active, body_height);
-                        }
-                        _ => {}
-                    }
-                    return Vec::new();
-                }
-                if search.is_some() {
-                    if key.code == KeyCode::Esc {
-                        *search = None;
                         return Vec::new();
                     }
-                    let is_next = (matches!(key.code, KeyCode::Char('n') | KeyCode::Enter)
-                        && key.modifiers.is_empty())
-                        || (key.code == KeyCode::Char('g')
-                            && key.modifiers == KeyModifiers::CONTROL);
-                    let is_prev = key.code == KeyCode::Char('N')
-                        || (key.code == KeyCode::Char('n') && key.modifiers == KeyModifiers::SHIFT)
-                        || (key.code == KeyCode::Enter && key.modifiers == KeyModifiers::SHIFT)
-                        || (matches!(key.code, KeyCode::Char('g') | KeyCode::Char('G'))
-                            && key.modifiers == (KeyModifiers::CONTROL | KeyModifiers::SHIFT));
-                    if is_next {
-                        return dispatch("review.findNext");
+                    if let Some(active) = search.as_mut()
+                        && active.editing
+                    {
+                        match key.code {
+                            KeyCode::Esc => {
+                                *search = None;
+                            }
+                            KeyCode::Char('g') if key.modifiers == KeyModifiers::CONTROL => {
+                                if !active.matches.is_empty() {
+                                    active.current = (active.current + 1) % active.matches.len();
+                                    jump_to_match(text, row, cursor, active, body_height);
+                                }
+                            }
+                            KeyCode::Char('g' | 'G')
+                                if key.modifiers
+                                    == (KeyModifiers::CONTROL | KeyModifiers::SHIFT) =>
+                            {
+                                if !active.matches.is_empty() {
+                                    active.current = (active.current + active.matches.len() - 1)
+                                        % active.matches.len();
+                                    jump_to_match(text, row, cursor, active, body_height);
+                                }
+                            }
+                            KeyCode::Enter if key.modifiers == KeyModifiers::SHIFT => {
+                                if !active.matches.is_empty() {
+                                    active.current = (active.current + active.matches.len() - 1)
+                                        % active.matches.len();
+                                    jump_to_match(text, row, cursor, active, body_height);
+                                }
+                            }
+                            KeyCode::Enter => {
+                                if active.query.is_empty() {
+                                    *search = None;
+                                } else {
+                                    active.editing = false;
+                                    jump_to_match(text, row, cursor, active, body_height);
+                                }
+                            }
+                            KeyCode::Backspace => {
+                                active.query.pop();
+                                active.matches = find_patch_matches(text, &active.query);
+                                active.current = 0;
+                                jump_to_match(text, row, cursor, active, body_height);
+                            }
+                            KeyCode::Char(c)
+                                if !key
+                                    .modifiers
+                                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                            {
+                                active.query.push(c);
+                                active.matches = find_patch_matches(text, &active.query);
+                                active.current = 0;
+                                jump_to_match(text, row, cursor, active, body_height);
+                            }
+                            _ => {}
+                        }
+                        return Vec::new();
                     }
-                    if is_prev {
-                        return dispatch("review.findPrev");
+                    if search.is_some() {
+                        if key.code == KeyCode::Esc {
+                            *search = None;
+                            return Vec::new();
+                        }
+                        let is_next = (matches!(key.code, KeyCode::Char('n') | KeyCode::Enter)
+                            && key.modifiers.is_empty())
+                            || (key.code == KeyCode::Char('g')
+                                && key.modifiers == KeyModifiers::CONTROL);
+                        let is_prev = key.code == KeyCode::Char('N')
+                            || (key.code == KeyCode::Char('n')
+                                && key.modifiers == KeyModifiers::SHIFT)
+                            || (key.code == KeyCode::Enter && key.modifiers == KeyModifiers::SHIFT)
+                            || (matches!(key.code, KeyCode::Char('g') | KeyCode::Char('G'))
+                                && key.modifiers == (KeyModifiers::CONTROL | KeyModifiers::SHIFT));
+                        if is_next {
+                            return dispatch("review.findNext");
+                        }
+                        if is_prev {
+                            return dispatch("review.findPrev");
+                        }
+                    }
+                    if key.code == KeyCode::Esc && selection_anchor.is_some() {
+                        *selection_anchor = None;
+                        return Vec::new();
+                    }
+                    if key.code == KeyCode::Char('c') && key.modifiers.is_empty() {
+                        return dispatch("review.comment");
+                    }
+                    if key.code == KeyCode::Char('v') && key.modifiers.is_empty() {
+                        return dispatch("review.toggleSelect");
                     }
                 }
             }
@@ -273,6 +403,31 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             return dispatch(id);
         }
         Msg::Mouse(mouse) => {
+            if mouse.kind == MouseEventKind::Down(MouseButton::Left)
+                && let Some(open) = &mut state.open
+                && let Page::Patch {
+                    text,
+                    row,
+                    cursor,
+                    search,
+                    comment_draft,
+                    ..
+                } = &mut open.page
+            {
+                let mut patch_area = review_body(cx.layout.area);
+                let header_rows = u16::from(search.is_some()) + u16::from(comment_draft.is_some());
+                let used = header_rows.min(patch_area.height.saturating_sub(1));
+                patch_area.y += used;
+                patch_area.height -= used;
+                if ui::contains(patch_area, mouse.column, mouse.row) {
+                    let line_count = text.lines().count();
+                    if line_count > 0 {
+                        let clicked = usize::from(*row) + usize::from(mouse.row - patch_area.y);
+                        *cursor = clicked.min(line_count - 1);
+                    }
+                }
+                return Vec::new();
+            }
             let id = match mouse.kind {
                 MouseEventKind::ScrollUp => "review.up",
                 MouseEventKind::ScrollDown => "review.down",
@@ -306,17 +461,21 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                         Page::Files => None,
                     };
                     let mut row = 0;
+                    let mut cursor = first_selectable_line(&text);
                     let search = preserved_search.map(|mut s| {
                         s.matches = find_patch_matches(&text, &s.query);
                         s.current = s.current.min(s.matches.len().saturating_sub(1));
-                        jump_to_match(&text, &mut row, &mut s, body_height);
+                        jump_to_match(&text, &mut row, &mut cursor, &mut s, body_height);
                         s
                     });
                     open.page = Page::Patch {
                         text,
                         row,
                         col: 0,
+                        cursor,
+                        selection_anchor: None,
                         search,
+                        comment_draft: None,
                     };
                 }
                 Err(error) => open.error = Some(error),
@@ -340,15 +499,15 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 }
             }
             "review.toggleWhitespace" => {
+                if open.source == Source::Git && open.pending {
+                    return Vec::new();
+                }
                 open.ignore_whitespace = !open.ignore_whitespace;
                 if !matches!(open.page, Page::Patch { .. }) {
                     return Vec::new();
                 }
                 match open.source {
                     Source::Git => {
-                        if open.pending {
-                            return Vec::new();
-                        }
                         let Some(file) = open.files.get(open.selected) else {
                             return Vec::new();
                         };
@@ -374,21 +533,68 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                             Page::Files => None,
                         };
                         let mut row = 0;
+                        let mut cursor = first_selectable_line(&text);
                         let search = preserved_search.map(|mut s| {
                             s.matches = find_patch_matches(&text, &s.query);
                             s.current = s.current.min(s.matches.len().saturating_sub(1));
-                            jump_to_match(&text, &mut row, &mut s, body_height);
+                            jump_to_match(&text, &mut row, &mut cursor, &mut s, body_height);
                             s
                         });
                         open.page = Page::Patch {
                             text,
                             row,
                             col: 0,
+                            cursor,
+                            selection_anchor: None,
                             search,
+                            comment_draft: None,
                         };
                         return Vec::new();
                     }
                 }
+            }
+            "review.comment" => {
+                if let Page::Patch {
+                    text,
+                    cursor,
+                    selection_anchor,
+                    comment_draft,
+                    ..
+                } = &mut open.page
+                {
+                    let line_count = text.lines().count();
+                    if line_count > 0 {
+                        let clamped = (*cursor).min(line_count - 1);
+                        let (start_idx, end_idx) = match *selection_anchor {
+                            Some(anchor) => {
+                                let anchor = anchor.min(line_count - 1);
+                                (anchor.min(clamped), anchor.max(clamped))
+                            }
+                            None => (clamped, clamped),
+                        };
+                        *comment_draft = Some(CommentDraft {
+                            start_idx,
+                            end_idx,
+                            text: String::new(),
+                        });
+                    }
+                }
+                return Vec::new();
+            }
+            "review.toggleSelect" => {
+                if let Page::Patch {
+                    cursor,
+                    selection_anchor,
+                    ..
+                } = &mut open.page
+                {
+                    if selection_anchor.is_some() {
+                        *selection_anchor = None;
+                    } else {
+                        *selection_anchor = Some(*cursor);
+                    }
+                }
+                return Vec::new();
             }
             "review.find" => {
                 if let Page::Patch { search, .. } = &mut open.page {
@@ -409,13 +615,20 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 if let Page::Patch {
                     text,
                     row,
+                    cursor,
                     search: Some(search),
                     ..
                 } = &mut open.page
                     && !search.matches.is_empty()
                 {
                     search.current = (search.current + 1) % search.matches.len();
-                    jump_to_match(text, row, search, review_body(cx.layout.area).height);
+                    jump_to_match(
+                        text,
+                        row,
+                        cursor,
+                        search,
+                        review_body(cx.layout.area).height,
+                    );
                 }
                 return Vec::new();
             }
@@ -423,6 +636,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 if let Page::Patch {
                     text,
                     row,
+                    cursor,
                     search: Some(search),
                     ..
                 } = &mut open.page
@@ -430,7 +644,13 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 {
                     search.current =
                         (search.current + search.matches.len() - 1) % search.matches.len();
-                    jump_to_match(text, row, search, review_body(cx.layout.area).height);
+                    jump_to_match(
+                        text,
+                        row,
+                        cursor,
+                        search,
+                        review_body(cx.layout.area).height,
+                    );
                 }
                 return Vec::new();
             }
@@ -471,11 +691,15 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                             &diff.path,
                             open.ignore_whitespace,
                         );
+                        let cursor = first_selectable_line(&text);
                         open.page = Page::Patch {
                             text,
                             row: 0,
                             col: 0,
+                            cursor,
+                            selection_anchor: None,
                             search: None,
+                            comment_draft: None,
                         };
                         return Vec::new();
                     }
@@ -569,15 +793,26 @@ fn scroll(open: &mut Review, id: &str, page_height: u16, session_count: usize) {
             text,
             row,
             col,
+            cursor,
             search,
+            comment_draft,
+            ..
         } => {
-            let viewport = if search.is_some() && page_height > 1 {
-                page_height - 1
-            } else {
-                page_height
-            };
-            let limit = text.lines().count().saturating_sub(usize::from(viewport));
-            *row = (usize::from(*row).saturating_add_signed(delta).min(limit)) as u16;
+            let header_rows = u16::from(search.is_some()) + u16::from(comment_draft.is_some());
+            let viewport = page_height.saturating_sub(header_rows).max(1);
+            let line_count = text.lines().count();
+            if line_count > 0 && delta != 0 {
+                *cursor = cursor
+                    .saturating_add_signed(delta)
+                    .min(line_count.saturating_sub(1));
+                let viewport_usize = usize::from(viewport);
+                let limit = line_count.saturating_sub(viewport_usize);
+                if *cursor < usize::from(*row) {
+                    *row = (*cursor).min(limit) as u16;
+                } else if *cursor >= usize::from(*row) + viewport_usize {
+                    *row = cursor.saturating_sub(viewport_usize - 1).min(limit) as u16;
+                }
+            }
             *col = match id {
                 "review.left" => col.saturating_sub(8),
                 "review.right" => col.saturating_add(8),
@@ -593,19 +828,29 @@ pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
     };
     let session_diffs = sorted_session_diffs(cx.model.active_transcript());
     let ws_suffix = if open.ignore_whitespace { " · -w" } else { "" };
+    let comment_suffix = match open.added_comments {
+        0 => String::new(),
+        1 => " · 1 comment".to_owned(),
+        n => format!(" · {n} comments"),
+    };
     let title = match (&open.source, &open.page) {
-        (Source::Git, Page::Files) => format!("Git changes [Working tree]{ws_suffix}"),
+        (Source::Git, Page::Files) => {
+            format!("Git changes [Working tree]{ws_suffix}{comment_suffix}")
+        }
         (Source::Session, Page::Files) => {
-            format!("Session diffs ({} files){ws_suffix}", session_diffs.len())
+            format!(
+                "Session diffs ({} files){ws_suffix}{comment_suffix}",
+                session_diffs.len()
+            )
         }
         (Source::Git, Page::Patch { .. }) => format!(
-            "Git changes · {}{ws_suffix}",
+            "Git changes · {}{ws_suffix}{comment_suffix}",
             open.files
                 .get(open.selected)
                 .map_or_else(String::new, |f| display_path(&f.path))
         ),
         (Source::Session, Page::Patch { .. }) => format!(
-            "Session diff · {}{ws_suffix}",
+            "Session diff · {}{ws_suffix}{comment_suffix}",
             session_diffs
                 .get(open.selected)
                 .map_or_else(String::new, |d| display_path(&d.path))
@@ -703,9 +948,40 @@ pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
                 text,
                 row,
                 col,
+                cursor,
+                selection_anchor,
                 search,
+                comment_draft,
             } => {
                 let mut patch_area = body;
+                if let Some(draft) = comment_draft
+                    && patch_area.height > 1
+                {
+                    let (start_line, end_line) =
+                        resolve_line_range(text, draft.start_idx, draft.end_idx);
+                    let range_label = if start_line == end_line {
+                        format!("L{start_line}")
+                    } else {
+                        format!("L{start_line}-{end_line}")
+                    };
+                    let bar = format!(
+                        " Comment ({range_label}): {}_   Enter add chip · Esc cancel",
+                        draft.text
+                    );
+                    buf.set_style(
+                        Rect::new(patch_area.x, patch_area.y, patch_area.width, 1),
+                        cx.theme.pair(Role::Text, Role::HeaderBg),
+                    );
+                    buf.set_stringn(
+                        patch_area.x,
+                        patch_area.y,
+                        bar,
+                        usize::from(patch_area.width),
+                        cx.theme.pair(Role::Accent, Role::HeaderBg),
+                    );
+                    patch_area.y += 1;
+                    patch_area.height -= 1;
+                }
                 if let Some(search) = search
                     && patch_area.height > 1
                 {
@@ -746,6 +1022,11 @@ pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
                 let active_line = search
                     .as_ref()
                     .and_then(|s| s.matches.get(s.current).copied());
+                let selected_range = if let Some(draft) = comment_draft {
+                    Some((draft.start_idx, draft.end_idx))
+                } else {
+                    selection_anchor.map(|anchor| (anchor.min(*cursor), anchor.max(*cursor)))
+                };
                 let query = search
                     .as_ref()
                     .map(|s| s.query.as_str())
@@ -764,8 +1045,11 @@ pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
                             _ => Role::Text,
                         };
                         let is_active = active_line == Some(line_index);
+                        let is_selected = selected_range
+                            .is_some_and(|(s, e)| (s..=e).contains(&line_index))
+                            || line_index == *cursor;
                         let mut base_style = cx.theme.fg(role);
-                        if is_active {
+                        if is_active || is_selected {
                             base_style = base_style.patch(cx.theme.bg(Role::SelectionBg));
                         }
                         if let Some(query) = query {
@@ -777,16 +1061,19 @@ pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
                                     cx.theme.pair(Role::TextInverse, Role::Warning)
                                 };
                                 let mut spans = Vec::with_capacity(ranges.len() * 2 + 1);
-                                let mut cursor = 0;
+                                let mut cursor_byte = 0;
                                 for (start, end) in ranges {
-                                    if start > cursor {
-                                        spans.push(Span::styled(&line[cursor..start], base_style));
+                                    if start > cursor_byte {
+                                        spans.push(Span::styled(
+                                            &line[cursor_byte..start],
+                                            base_style,
+                                        ));
                                     }
                                     spans.push(Span::styled(&line[start..end], match_style));
-                                    cursor = end;
+                                    cursor_byte = end;
                                 }
-                                if cursor < line.len() {
-                                    spans.push(Span::styled(&line[cursor..], base_style));
+                                if cursor_byte < line.len() {
+                                    spans.push(Span::styled(&line[cursor_byte..], base_style));
                                 }
                                 return Line::from(spans).style(base_style);
                             }
@@ -805,11 +1092,23 @@ pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
             "Enter diff · s stage · u unstage · d discard · c commit · P push · p PR · e edit · Tab session diffs · Esc close"
         }
         (Source::Session, Page::Files) => "Enter diff · e edit · Tab Git changes · Esc close",
-        (_, Page::Patch { search, .. }) => {
-            if search.is_some() {
-                "Arrows scroll · n/N next/prev · / find · w whitespace · r refresh · Esc clear search"
+        (
+            _,
+            Page::Patch {
+                search,
+                selection_anchor,
+                comment_draft,
+                ..
+            },
+        ) => {
+            if comment_draft.is_some() {
+                "Type comment · Enter add to composer · Esc cancel"
+            } else if selection_anchor.is_some() {
+                "Arrows extend range · c comment range · v/Esc cancel range"
+            } else if search.is_some() {
+                "Arrows move · c comment · v select · n/N match · w whitespace · Esc clear search"
             } else {
-                "Arrows scroll · / find · w whitespace · r refresh · Esc files"
+                "Arrows move · c comment · v select · / find · w whitespace · r refresh · Esc files"
             }
         }
     };
@@ -1108,13 +1407,140 @@ fn match_ranges(line: &str, query: &str) -> Vec<(usize, usize)> {
     ranges
 }
 
-fn jump_to_match(text: &str, row: &mut u16, search: &mut PatchSearch, body_height: u16) {
+fn current_file_path(open: &Review, cx: &UpdateCx) -> Option<PathBuf> {
+    match open.source {
+        Source::Git => open.files.get(open.selected).map(|f| f.path.clone()),
+        Source::Session => sorted_session_diffs(cx.model.active_transcript())
+            .get(open.selected)
+            .map(|d| d.path.clone()),
+    }
+}
+
+fn first_selectable_line(text: &str) -> usize {
+    let mut in_hunk = false;
+    for (index, line) in text.lines().enumerate() {
+        if line.starts_with("@@ ") {
+            in_hunk = true;
+            continue;
+        }
+        if in_hunk && matches!(line.as_bytes().first(), Some(b'+' | b'-')) {
+            return index;
+        }
+    }
+    0
+}
+
+fn parse_hunk_header(line: &str) -> Option<(u32, u32)> {
+    let rest = line.strip_prefix("@@ -")?;
+    let (old_part, rest) = rest.split_once(" +")?;
+    let (new_part, _) = rest.split_once(" @@")?;
+    let old_start = old_part.split(',').next()?.parse::<u32>().ok()?;
+    let new_start = new_part.split(',').next()?.parse::<u32>().ok()?;
+    Some((old_start, new_start))
+}
+
+fn parse_patch_line_numbers(text: &str) -> Vec<Option<u32>> {
+    let mut in_hunk = false;
+    let mut old_line = 0u32;
+    let mut new_line = 0u32;
+    let mut numbers = Vec::new();
+    for line in text.lines() {
+        if let Some((old_start, new_start)) = parse_hunk_header(line) {
+            in_hunk = true;
+            old_line = old_start;
+            new_line = new_start;
+            numbers.push(None);
+            continue;
+        }
+        if line.starts_with("diff --git ") || line.starts_with("--- ") || line.starts_with("+++ ") {
+            in_hunk = false;
+            numbers.push(None);
+            continue;
+        }
+        if !in_hunk {
+            numbers.push(None);
+            continue;
+        }
+        match line.as_bytes().first() {
+            Some(b'+') => {
+                numbers.push(Some(new_line));
+                new_line = new_line.saturating_add(1);
+            }
+            Some(b'-') => {
+                numbers.push(Some(old_line));
+                old_line = old_line.saturating_add(1);
+            }
+            Some(b' ') => {
+                numbers.push(Some(new_line));
+                old_line = old_line.saturating_add(1);
+                new_line = new_line.saturating_add(1);
+            }
+            _ => numbers.push(None),
+        }
+    }
+    numbers
+}
+
+fn resolve_line_range(text: &str, start_idx: usize, end_idx: usize) -> (u32, u32) {
+    let numbers = parse_patch_line_numbers(text);
+    let mut found = numbers
+        .get(start_idx..=end_idx)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .copied();
+    if let Some(first) = found.next() {
+        let (mut min_line, mut max_line) = (first, first);
+        for n in found {
+            min_line = min_line.min(n);
+            max_line = max_line.max(n);
+        }
+        (min_line, max_line)
+    } else {
+        ((start_idx as u32) + 1, (end_idx as u32) + 1)
+    }
+}
+
+fn build_review_comment(
+    path: PathBuf,
+    text: &str,
+    start_idx: usize,
+    end_idx: usize,
+    comment: String,
+) -> ReviewComment {
+    let (start_line, end_line) = resolve_line_range(text, start_idx, end_idx);
+    let lines: Vec<&str> = text.lines().collect();
+    let snippet_end = end_idx.min(start_idx.saturating_add(19));
+    let mut snippet = lines
+        .get(start_idx..=snippet_end)
+        .map(|slice| slice.join("\n"))
+        .unwrap_or_default();
+    if end_idx > snippet_end {
+        snippet.push_str("\n...");
+    }
+    ReviewComment {
+        path,
+        start_line,
+        end_line,
+        snippet,
+        comment,
+    }
+}
+
+fn jump_to_match(
+    text: &str,
+    row: &mut u16,
+    cursor: &mut usize,
+    search: &mut PatchSearch,
+    body_height: u16,
+) {
     if search.matches.is_empty() {
         search.current = 0;
         return;
     }
     search.current %= search.matches.len();
     let target = search.matches[search.current];
+    *cursor = target;
     let viewport = if body_height > 1 {
         body_height - 1
     } else {
@@ -1122,7 +1548,10 @@ fn jump_to_match(text: &str, row: &mut u16, search: &mut PatchSearch, body_heigh
     };
     let limit = text.lines().count().saturating_sub(usize::from(viewport));
     if target < usize::from(*row) || target >= usize::from(*row) + usize::from(viewport) {
-        *row = target.saturating_sub(usize::from(viewport) / 2).min(limit) as u16;
+        *row = target
+            .saturating_sub(usize::from(viewport) / 2)
+            .min(limit)
+            .min(usize::from(u16::MAX)) as u16;
     }
 }
 
@@ -1200,8 +1629,8 @@ mod tests {
              index 1234567..89abcdef 100644\n\
              --- a/crates/tui/src/review.rs\n\
              +++ b/crates/tui/src/review.rs\n\
-             @@ -10,6 +10,9 @@ pub struct Review {\n\
-              use std::path::PathBuf;\n\
+             @@ -10,6 +10,9 @@ pub struct Review {\n \
+             use std::path::PathBuf;\n\
              -let timeout = 5;\n\
              +let timeout = 30;\n\
              +let retry_budget = 3;\n",
@@ -1493,6 +1922,215 @@ mod tests {
     }
 
     #[test]
+    fn parse_patch_line_numbers_tracks_hunk_headers_and_ranges() {
+        let patch = realistic_patch();
+        let numbers = parse_patch_line_numbers(&patch);
+        let lines: Vec<&str> = patch.lines().collect();
+        let timeout_old = lines
+            .iter()
+            .position(|l| *l == "-let timeout = 5;")
+            .expect("old timeout line");
+        let retry_new = lines
+            .iter()
+            .position(|l| *l == "+let retry_budget = 3;")
+            .expect("retry line");
+        assert_eq!(numbers[timeout_old], Some(11));
+        assert_eq!(numbers[retry_new], Some(12));
+        assert_eq!(resolve_line_range(&patch, timeout_old, retry_new), (11, 12));
+        assert_eq!(resolve_line_range(&patch, retry_new, retry_new), (12, 12));
+    }
+
+    #[test]
+    fn inline_review_comments_become_composer_chips_and_submit_with_prompt() {
+        let (mut app, request) = open_review();
+        load_files(&mut app, request.id);
+
+        // Open first file patch, select a 3-line range starting at the first changed line, and comment.
+        let patch_req = review_request(press(&mut app, "enter")).expect("open first patch");
+        update(
+            &mut app,
+            Action::Review(Msg::Loaded(
+                patch_req.id,
+                Ok(Reply::Patch(realistic_patch())),
+            )),
+        );
+        press(&mut app, "v");
+        press(&mut app, "down");
+        press(&mut app, "down");
+        press(&mut app, "c");
+        assert!(render(&app).contains("Comment (L11-12):"));
+        let effects = type_text(&mut app, "Check timeout and retry budget");
+        assert!(
+            review_request(effects).is_none(),
+            "typing an inline comment must not trigger Git actions"
+        );
+        press(&mut app, "enter");
+        assert!(render(&app).contains("· 1 comment"));
+
+        // Batch a second comment on another file.
+        press(&mut app, "esc");
+        press(&mut app, "down");
+        let second_req = review_request(press(&mut app, "enter")).expect("open second patch");
+        update(
+            &mut app,
+            Action::Review(Msg::Loaded(
+                second_req.id,
+                Ok(Reply::Patch(
+                    "Unstaged\n\n\
+                     diff --git a/crates/tui/src/review.rs b/crates/tui/src/review.rs\n\
+                     --- a/crates/tui/src/review.rs\n\
+                     +++ b/crates/tui/src/review.rs\n\
+                     @@ -41,2 +41,3 @@\n \
+                     fn helper() {}\n\
+                     +pub fn extra() {}\n"
+                        .into(),
+                )),
+            )),
+        );
+        press(&mut app, "c");
+        type_text(&mut app, "Keep helper private");
+        press(&mut app, "enter");
+        assert!(render(&app).contains("· 2 comments"));
+
+        // Close review overlay and verify both chips appear in the composer.
+        press(&mut app, "esc");
+        press(&mut app, "esc");
+        let screen = render(&app);
+        assert!(screen.contains("[main.rs:11-12 ×]"), "{screen}");
+        assert!(screen.contains("[review.rs:42 ×]"), "{screen}");
+
+        // Submit a prompt with the batched review comment chips.
+        type_text(&mut app, "Please address these");
+        let effects = press(&mut app, "enter");
+        let prompt_text = effects
+            .into_iter()
+            .find_map(|effect| match effect {
+                Effect::Engine(hl_core::EngineCommand::Prompt { text, .. }) => Some(text),
+                _ => None,
+            })
+            .expect("submitting composer sends prompt to engine");
+        assert!(
+            prompt_text.contains("Please address these"),
+            "{prompt_text}"
+        );
+        assert!(prompt_text.contains("Review comments:"), "{prompt_text}");
+        assert!(prompt_text.contains("`src/main.rs:11-12`"), "{prompt_text}");
+        assert!(
+            prompt_text.contains("Comment: Check timeout and retry budget"),
+            "{prompt_text}"
+        );
+        assert!(prompt_text.contains("-let timeout = 5;"), "{prompt_text}");
+        assert!(
+            prompt_text.contains("+let retry_budget = 3;"),
+            "{prompt_text}"
+        );
+        assert!(
+            prompt_text.contains("`crates/tui/src/review.rs:42`"),
+            "{prompt_text}"
+        );
+        assert!(
+            prompt_text.contains("Comment: Keep helper private"),
+            "{prompt_text}"
+        );
+
+        let after = render(&app);
+        assert!(!after.contains("[main.rs:11-12 ×]"), "{after}");
+        assert!(!after.contains("[review.rs:42 ×]"), "{after}");
+    }
+
+    #[test]
+    fn review_comment_chips_can_be_removed_by_click_and_backspace() {
+        let (mut app, request) = open_review();
+        load_files(&mut app, request.id);
+
+        let patch_req = review_request(press(&mut app, "enter")).expect("open patch");
+        update(
+            &mut app,
+            Action::Review(Msg::Loaded(
+                patch_req.id,
+                Ok(Reply::Patch(realistic_patch())),
+            )),
+        );
+        press(&mut app, "c");
+        type_text(&mut app, "First note");
+        press(&mut app, "enter");
+
+        press(&mut app, "down");
+        press(&mut app, "c");
+        type_text(&mut app, "Second note");
+        press(&mut app, "enter");
+
+        // Close review overlay.
+        press(&mut app, "esc");
+        press(&mut app, "esc");
+        let screen = render(&app);
+        assert!(screen.contains("[main.rs:11 ×]"), "{screen}");
+
+        // Find the first chip's screen coordinates and click it to remove.
+        let (col, row) = screen
+            .lines()
+            .enumerate()
+            .find_map(|(y, line)| {
+                line.find("[main.rs:11 ×]")
+                    .map(|byte_idx| (line[..byte_idx].chars().count() as u16 + 1, y as u16))
+            })
+            .expect("first chip rendered on screen");
+        update(
+            &mut app,
+            Action::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: col,
+                row,
+                modifiers: KeyModifiers::NONE,
+            }),
+        );
+        let after_click = render(&app);
+        assert_eq!(
+            after_click.matches("[main.rs:11 ×]").count(),
+            1,
+            "{after_click}"
+        );
+
+        // Press Backspace on empty composer to remove the remaining chip.
+        press(&mut app, "backspace");
+        let after_bs = render(&app);
+        assert!(!after_bs.contains("[main.rs:11 ×]"), "{after_bs}");
+    }
+
+    #[test]
+    fn submitting_review_comment_chips_without_typed_text_sends_formatted_comments() {
+        let (mut app, request) = open_review();
+        load_files(&mut app, request.id);
+        let patch_req = review_request(press(&mut app, "enter")).expect("open patch");
+        update(
+            &mut app,
+            Action::Review(Msg::Loaded(
+                patch_req.id,
+                Ok(Reply::Patch(realistic_patch())),
+            )),
+        );
+        press(&mut app, "c");
+        type_text(&mut app, "Use a constant here");
+        press(&mut app, "enter");
+
+        press(&mut app, "esc");
+        press(&mut app, "esc");
+        let effects = press(&mut app, "enter");
+        let prompt_text = effects
+            .into_iter()
+            .find_map(|effect| match effect {
+                Effect::Engine(hl_core::EngineCommand::Prompt { text, .. }) => Some(text),
+                _ => None,
+            })
+            .expect("chips alone can be submitted");
+        assert!(prompt_text.starts_with("Review comments:"), "{prompt_text}");
+        assert!(
+            prompt_text.contains("Comment: Use a constant here"),
+            "{prompt_text}"
+        );
+    }
+
+    #[test]
     fn stage_unstage_and_discard_target_the_selected_file() {
         let (mut app, request) = open_review();
         let files = load_files(&mut app, request.id);
@@ -1515,5 +2153,163 @@ mod tests {
                 )),
             );
         }
+    }
+
+    #[test]
+    fn search_navigation_supports_ctrl_g_ctrl_shift_g_shift_enter_and_empty_enter_closes() {
+        let (mut app, request) = open_review();
+        load_files(&mut app, request.id);
+        let patch_request =
+            review_request(press(&mut app, "enter")).expect("Enter requests the patch");
+        update(
+            &mut app,
+            Action::Review(Msg::Loaded(
+                patch_request.id,
+                Ok(Reply::Patch(realistic_patch())),
+            )),
+        );
+
+        // Pressing Enter on an empty search query closes the Find bar.
+        press(&mut app, "/");
+        assert!(render(&app).contains("Find:"));
+        press(&mut app, "enter");
+        assert!(!render(&app).contains("Find:"));
+
+        // While editing: Ctrl+G advances, Ctrl+Shift+G (lowercase and uppercase G) and Shift+Enter go back.
+        press(&mut app, "/");
+        type_text(&mut app, "timeout");
+        assert!(render(&app).contains("(1/5)"));
+
+        update(
+            &mut app,
+            Action::Key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL)),
+        );
+        assert!(render(&app).contains("(2/5)"));
+
+        update(
+            &mut app,
+            Action::Key(KeyEvent::new(
+                KeyCode::Char('G'),
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+            )),
+        );
+        assert!(render(&app).contains("(1/5)"));
+
+        update(
+            &mut app,
+            Action::Key(KeyEvent::new(
+                KeyCode::Char('g'),
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+            )),
+        );
+        assert!(render(&app).contains("(5/5)"));
+
+        update(
+            &mut app,
+            Action::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT)),
+        );
+        assert!(render(&app).contains("(4/5)"));
+
+        // Confirm search, then test non-editing Ctrl+G, Ctrl+Shift+G, and Shift+Enter.
+        press(&mut app, "enter");
+        update(
+            &mut app,
+            Action::Key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL)),
+        );
+        assert!(render(&app).contains("(5/5)"));
+
+        update(
+            &mut app,
+            Action::Key(KeyEvent::new(
+                KeyCode::Char('G'),
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+            )),
+        );
+        assert!(render(&app).contains("(4/5)"));
+
+        update(
+            &mut app,
+            Action::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT)),
+        );
+        assert!(render(&app).contains("(3/5)"));
+    }
+
+    #[test]
+    fn toggle_whitespace_ignored_while_pending_and_preserves_active_search() {
+        let (mut app, request) = open_review();
+        load_files(&mut app, request.id);
+        let patch_request =
+            review_request(press(&mut app, "enter")).expect("Enter requests the patch");
+        update(
+            &mut app,
+            Action::Review(Msg::Loaded(
+                patch_request.id,
+                Ok(Reply::Patch(realistic_patch())),
+            )),
+        );
+
+        press(&mut app, "/");
+        type_text(&mut app, "timeout");
+        press(&mut app, "enter");
+        assert!(render(&app).contains("(1/5)"));
+
+        let ws_request =
+            review_request(press(&mut app, "w")).expect("w requests a whitespace-ignored patch");
+        assert!(matches!(
+            ws_request.query,
+            Query::Patch {
+                ignore_whitespace: true,
+                ..
+            }
+        ));
+        assert!(render(&app).contains("· -w"));
+
+        // Pressing w again while the Git request is still pending must not desync the -w indicator.
+        assert!(review_request(press(&mut app, "w")).is_none());
+        assert!(render(&app).contains("· -w"));
+
+        update(
+            &mut app,
+            Action::Review(Msg::Loaded(
+                ws_request.id,
+                Ok(Reply::Patch(
+                    "Unstaged\n\n@@ -1,2 +1,2 @@\n-let timeout = 5;\n+let x = 1;\n".into(),
+                )),
+            )),
+        );
+        let screen = render(&app);
+        assert!(screen.contains("· -w"), "{screen}");
+        assert!(screen.contains("Find: timeout"), "{screen}");
+        assert!(screen.contains("(1/1)"), "{screen}");
+    }
+
+    #[test]
+    fn sorted_session_diffs_places_generated_artifacts_after_hand_written_files() {
+        let mut transcript = crate::transcript::Transcript::default();
+        for path in [
+            "Cargo.lock",
+            "src/lib.rs",
+            "dist/bundle.js",
+            "crates/tui/src/review.rs",
+        ] {
+            transcript.apply(&hl_core::AgentEvent::Diff(hl_core::FileDiff {
+                path: PathBuf::from(path),
+                old_text: Some("a\n".into()),
+                new_text: "b\n".into(),
+            }));
+        }
+        let paths: Vec<_> = sorted_session_diffs(Some(&transcript))
+            .into_iter()
+            .map(|diff| diff.path.clone())
+            .collect();
+        assert_eq!(
+            paths,
+            vec![
+                PathBuf::from("src/lib.rs"),
+                PathBuf::from("crates/tui/src/review.rs"),
+                PathBuf::from("Cargo.lock"),
+                PathBuf::from("dist/bundle.js"),
+            ]
+        );
     }
 }

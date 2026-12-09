@@ -1304,6 +1304,24 @@ fn capped_git_error(output: &CappedOutput) -> String {
 
 fn git_patch(cwd: &Path, file: &review::Change, ignore_whitespace: bool) -> Result<String, String> {
     let untracked = file.status == *b"??";
+    let sections = git_patch_sections(cwd, file, ignore_whitespace)?;
+    Ok(if sections.is_empty() {
+        if ignore_whitespace && !untracked && !git_patch_sections(cwd, file, false)?.is_empty() {
+            "No non-whitespace changes for this file. Press w to show whitespace changes.".into()
+        } else {
+            "Git has no textual changes for this file. Press Esc and refresh the list.".into()
+        }
+    } else {
+        sections.join("\n")
+    })
+}
+
+fn git_patch_sections(
+    cwd: &Path,
+    file: &review::Change,
+    ignore_whitespace: bool,
+) -> Result<Vec<String>, String> {
+    let untracked = file.status == *b"??";
     let mut sections = Vec::new();
     for (index, status) in file.status.into_iter().enumerate() {
         if status == b' ' || (untracked && index == 1) {
@@ -1368,15 +1386,7 @@ fn git_patch(cwd: &Path, file: &review::Change, ignore_whitespace: bool) -> Resu
             sections.push(text);
         }
     }
-    Ok(if sections.is_empty() {
-        if ignore_whitespace {
-            "No non-whitespace changes for this file. Press w to show whitespace changes.".into()
-        } else {
-            "Git has no textual changes for this file. Press Esc and refresh the list.".into()
-        }
-    } else {
-        sections.join("\n")
-    })
+    Ok(sections)
 }
 
 fn git_project_files(cwd: &Path, limit: usize) -> Option<Vec<String>> {
@@ -3081,6 +3091,68 @@ mod tests {
         let mixed = git_patch(&root, &change, true).unwrap();
         assert!(mixed.contains("+    let y = 2;"), "{mixed}");
         assert!(!mixed.contains("-    let x = 1;"), "{mixed}");
+    }
+
+    #[test]
+    fn git_patch_ignore_whitespace_handles_staged_untracked_and_empty_diffs() {
+        let (_dir, root) = repo();
+        std::fs::write(root.join("lib.rs"), "fn main() {\n    let x = 1;\n}\n").unwrap();
+        git_ok(&root, &["add", "lib.rs"]);
+        git_ok(&root, &["commit", "-m", "initial"]);
+
+        // Clean tracked file with ignore_whitespace=true should report no textual changes,
+        // not "No non-whitespace changes".
+        let clean = review::Change {
+            status: *b" M",
+            path: PathBuf::from("lib.rs"),
+            previous: None,
+        };
+        let clean_patch = git_patch(&root, &clean, true).unwrap();
+        assert!(
+            clean_patch.contains("Git has no textual changes"),
+            "{clean_patch}"
+        );
+
+        // Staged whitespace-only change should report "No non-whitespace changes".
+        std::fs::write(root.join("lib.rs"), "fn main() {\n        let x = 1;\n}\n").unwrap();
+        git_ok(&root, &["add", "lib.rs"]);
+        let staged = review::Change {
+            status: *b"M ",
+            path: PathBuf::from("lib.rs"),
+            previous: None,
+        };
+        let staged_with_ws = git_patch(&root, &staged, false).unwrap();
+        assert!(staged_with_ws.contains("Staged"), "{staged_with_ws}");
+        let staged_without_ws = git_patch(&root, &staged, true).unwrap();
+        assert!(
+            staged_without_ws.contains("No non-whitespace changes"),
+            "{staged_without_ws}"
+        );
+
+        // Untracked non-empty file is still displayed when ignore_whitespace=true.
+        std::fs::write(root.join("new.rs"), "pub fn hello() {}\n").unwrap();
+        let untracked = review::Change {
+            status: *b"??",
+            path: PathBuf::from("new.rs"),
+            previous: None,
+        };
+        let untracked_patch = git_patch(&root, &untracked, true).unwrap();
+        assert!(untracked_patch.contains("Untracked"), "{untracked_patch}");
+        assert!(
+            untracked_patch.contains("+pub fn hello() {}"),
+            "{untracked_patch}"
+        );
+
+        // Empty untracked file still produces the untracked new-file header.
+        std::fs::write(root.join("empty.rs"), "").unwrap();
+        let empty_untracked = review::Change {
+            status: *b"??",
+            path: PathBuf::from("empty.rs"),
+            previous: None,
+        };
+        let empty_patch = git_patch(&root, &empty_untracked, true).unwrap();
+        assert!(empty_patch.contains("Untracked"), "{empty_patch}");
+        assert!(empty_patch.contains("new file mode"), "{empty_patch}");
     }
 
     #[test]
