@@ -1366,14 +1366,22 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
         }
         Msg::Mouse(_) | Msg::Picked { .. } => {}
         Msg::Attach(attachment) => {
-            let image_supported = cx
+            let capabilities = cx
                 .active_session()
-                .and_then(|session| cx.model.capabilities.get(&session.account))
-                .is_some_and(|caps| caps.images);
-            if matches!(attachment, Attachment::Image { .. }) && !image_supported {
+                .and_then(|session| cx.model.capabilities.get(&session.account));
+            let (supported, kind) = match &attachment {
+                Attachment::Image { .. } => {
+                    (capabilities.is_some_and(|caps| caps.images), "images")
+                }
+                Attachment::File(_) => (
+                    capabilities.is_some_and(|caps| caps.mentions),
+                    "file attachments",
+                ),
+            };
+            if !supported {
                 return vec![Action::Notify(Notice {
                     level: NoticeLevel::Warning,
-                    text: "This session does not accept images.".into(),
+                    text: format!("This session does not accept {kind}."),
                 })];
             }
             state.attachments.push(attachment);
@@ -3880,6 +3888,21 @@ mod tests {
             Action::Composer(Msg::Attach(Attachment::File(path.clone()))),
         );
         assert_eq!(state.composer.attachments, vec![Attachment::File(path)]);
+    }
+
+    #[test]
+    fn file_attachments_require_file_attachment_support() {
+        let mut state = booted(100, 30);
+        let session = state.model.active_session().unwrap();
+        let account = session.account;
+        let path = session.cwd.join("src/main.rs");
+        state.model.capabilities.get_mut(&account).unwrap().mentions = false;
+        update(
+            &mut state,
+            Action::Composer(Msg::Attach(Attachment::File(path.clone()))),
+        );
+        assert!(state.composer.attachments.is_empty());
+        assert!(render(&state).contains("does not accept file attachments"));
     }
 
     #[test]
