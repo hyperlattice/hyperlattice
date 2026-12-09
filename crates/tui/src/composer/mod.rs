@@ -45,7 +45,7 @@ pub struct State {
     input: TextArea<'static>,
     attachments: Vec<Attachment>,
     queues: HashMap<SessionId, VecDeque<Prompt>>,
-    stashes: HashMap<Option<AccountId>, VecDeque<Prompt>>,
+    stashes: HashMap<Option<AccountId>, VecDeque<StashedPrompt>>,
     drafts: HashMap<SessionId, Draft>,
     session: Option<SessionId>,
     slash: Option<usize>,
@@ -108,6 +108,12 @@ struct Prompt {
     text: String,
     attachments: Vec<Attachment>,
     expand_shortcuts: bool,
+}
+
+#[derive(Clone, Debug)]
+struct StashedPrompt {
+    prompt: Prompt,
+    original: Option<TextArea<'static>>,
 }
 
 #[derive(Clone, Debug)]
@@ -466,17 +472,21 @@ fn stash_account(cx: &UpdateCx) -> Option<AccountId> {
     cx.active_session().map(|session| session.account)
 }
 
-fn restore_stash(state: &mut State, prompt: Prompt) -> Vec<Action> {
+fn restore_stash(state: &mut State, stashed: StashedPrompt) -> Vec<Action> {
     reset_input(state);
-    state.input.insert_str(prompt.text);
-    state.attachments = prompt.attachments;
-    state.suppress_input_shortcuts = !prompt.expand_shortcuts;
+    state.input.insert_str(stashed.prompt.text);
+    state.attachments = stashed.prompt.attachments;
+    state.suppress_input_shortcuts = !stashed.prompt.expand_shortcuts;
+    if let Some(original) = stashed.original {
+        state.history = Some((0, original));
+    }
     vec![Action::Focus(Focus::Composer)]
 }
 
 fn stash_or_restore(state: &mut State, cx: &UpdateCx) -> Vec<Action> {
     let account = stash_account(cx);
     if !is_empty(state) {
+        let original = state.history.take().map(|(_, original)| original);
         let prompt = Prompt {
             text: state.input.lines().join("\n"),
             attachments: std::mem::take(&mut state.attachments),
@@ -484,7 +494,7 @@ fn stash_or_restore(state: &mut State, cx: &UpdateCx) -> Vec<Action> {
         };
         reset_input(state);
         let stash = state.stashes.entry(account).or_default();
-        stash.push_front(prompt);
+        stash.push_front(StashedPrompt { prompt, original });
         while stash.len() > 100 {
             stash.pop_back();
         }
@@ -513,15 +523,16 @@ fn stash_or_restore(state: &mut State, cx: &UpdateCx) -> Vec<Action> {
     let items: Vec<Item> = stash
         .iter()
         .enumerate()
-        .map(|(index, prompt)| {
-            let label = prompt
+        .map(|(index, stashed)| {
+            let label = stashed
+                .prompt
                 .text
                 .lines()
                 .find(|line| !line.trim().is_empty())
                 .map(str::trim)
                 .filter(|line| !line.is_empty())
                 .unwrap_or("[attachments only]");
-            let attachments = prompt.attachments.len();
+            let attachments = stashed.prompt.attachments.len();
             let item = Item::new(
                 index.to_string(),
                 label.chars().take(80).collect::<String>(),

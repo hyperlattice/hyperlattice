@@ -4906,6 +4906,30 @@ mod tests {
     }
 
     #[test]
+    fn stashing_a_recalled_prompt_preserves_the_underlying_draft() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        type_text(&mut state, "original draft");
+        press(&mut state, "up");
+        let recalled = composer::draft_text(&state.composer).expect("recalled prompt");
+        assert_ne!(recalled, "original draft");
+
+        press(&mut state, "ctrl+s");
+        assert!(composer::is_empty(&state.composer));
+        press(&mut state, "ctrl+s");
+        assert_eq!(
+            composer::draft_text(&state.composer).as_deref(),
+            Some(recalled.as_str())
+        );
+
+        press(&mut state, "down");
+        assert_eq!(
+            composer::draft_text(&state.composer).as_deref(),
+            Some("original draft")
+        );
+    }
+
+    #[test]
     fn ctrl_enter_submits_and_advances_to_the_next_chat() {
         let mut state = booted(100, 30);
         press(&mut state, "alt+4");
