@@ -5,6 +5,7 @@ mod codex_app;
 pub mod fake;
 pub mod history;
 pub mod live;
+pub mod paths;
 pub mod process;
 pub mod spend;
 

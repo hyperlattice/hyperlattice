@@ -21,8 +21,6 @@ use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::thread;
-#[cfg(target_os = "macos")]
-use unicode_normalization::UnicodeNormalization;
 
 const PER_STORE: usize = 200;
 const MAX_EVENTS: usize = 1200;
@@ -111,20 +109,18 @@ pub fn project_id(cwd: &Path) -> ProjectId {
 }
 
 fn normalize(path: &Path) -> String {
-    let text = path.to_string_lossy();
+    #[cfg(target_os = "macos")]
+    let text = {
+        let comparison = crate::paths::unicode_comparison_path(path);
+        comparison.as_ref().to_string_lossy().into_owned()
+    };
+    #[cfg(not(target_os = "macos"))]
+    let text = path.to_string_lossy().into_owned();
     let text = text.trim_end_matches(['/', '\\']);
-    let text = if cfg!(windows) {
+    if cfg!(windows) {
         text.replace('/', "\\").to_lowercase()
     } else {
         text.to_owned()
-    };
-    #[cfg(target_os = "macos")]
-    {
-        text.nfc().collect()
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        text
     }
 }
 
@@ -2127,9 +2123,15 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn macos_project_identity_uses_one_unicode_form() {
-        let nfc = Path::new("/tmp/hyperlattice-\u{00e9}");
-        let nfd = Path::new("/tmp/hyperlattice-e\u{0301}");
-        assert_eq!(project_id(nfc), project_id(nfd));
+        let temp = tempfile::tempdir().unwrap();
+        let nfc = temp.path().join("hyperlattice-\u{00e9}");
+        let nfd = temp.path().join("hyperlattice-e\u{0301}");
+        std::fs::create_dir(&nfc).unwrap();
+        assert_eq!(project_id(&nfc), project_id(&nfd));
+
+        let missing_nfc = temp.path().join("missing-\u{00e9}");
+        let missing_nfd = temp.path().join("missing-e\u{0301}");
+        assert_ne!(project_id(&missing_nfc), project_id(&missing_nfd));
     }
 
     #[test]

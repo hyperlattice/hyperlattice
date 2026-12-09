@@ -14,25 +14,37 @@ use unicode_normalization::UnicodeNormalization;
 const GENERATED_DIRS: &[&str] = &[".git", ".hg", ".svn", "target", "node_modules"];
 const EVENT_QUEUE_LIMIT: usize = 1024;
 
-#[cfg(target_os = "macos")]
-fn comparison_path(path: &Path) -> Cow<'_, Path> {
-    let Some(text) = path.to_str() else {
-        return Cow::Borrowed(path);
-    };
-    if text.is_ascii() {
-        return Cow::Borrowed(path);
-    }
-    let normalized = text.nfc().collect::<String>();
-    if normalized == text {
-        Cow::Borrowed(path)
-    } else {
-        Cow::Owned(PathBuf::from(normalized))
-    }
+struct IgnorePatterns {
+    exact: GlobSet,
+    comparison: GlobSet,
 }
 
-#[cfg(not(target_os = "macos"))]
+fn build_ignore(ignores: &[String]) -> Result<Option<Arc<IgnorePatterns>>> {
+    if ignores.is_empty() {
+        return Ok(None);
+    }
+    let mut exact = GlobSetBuilder::new();
+    let mut comparison = GlobSetBuilder::new();
+    for pattern in ignores {
+        exact.add(Glob::new(pattern)?);
+        #[cfg(target_os = "macos")]
+        let comparison_pattern = pattern.nfc().collect::<String>();
+        #[cfg(not(target_os = "macos"))]
+        let comparison_pattern = pattern.clone();
+        comparison.add(Glob::new(&comparison_pattern)?);
+    }
+    Ok(Some(Arc::new(IgnorePatterns {
+        exact: exact.build()?,
+        comparison: comparison.build()?,
+    })))
+}
+
 fn comparison_path(path: &Path) -> Cow<'_, Path> {
-    Cow::Borrowed(path)
+    hl_engine::paths::unicode_comparison_path(path)
+}
+
+fn same_comparison_path(left: &Path, right: &Path) -> bool {
+    comparison_path(left).as_ref() == comparison_path(right).as_ref()
 }
 
 fn watched_root_create(event: &notify::Event, root: &Path) -> bool {
@@ -41,14 +53,14 @@ fn watched_root_create(event: &notify::Event, root: &Path) -> bool {
         && event
             .paths
             .iter()
-            .all(|path| comparison_path(path).as_ref() == root)
+            .all(|path| same_comparison_path(path, root))
 }
 
 pub struct FsWatcher {
     root: PathBuf,
     target_file: Option<PathBuf>,
     include_generated: bool,
-    ignore: Option<Arc<GlobSet>>,
+    ignore: Option<Arc<IgnorePatterns>>,
     events: mpsc::Receiver<notify::Result<notify::Event>>,
     overflow: Arc<AtomicBool>,
     _watcher: notify::RecommendedWatcher,
@@ -66,11 +78,39 @@ fn generated_path(path: &Path, root: &Path, include_generated: bool) -> bool {
         .any(|component| GENERATED_DIRS.contains(&component.as_os_str().to_string_lossy().as_ref()))
 }
 
-fn ignored_path(path: &Path, root: &Path, ignore: Option<&GlobSet>) -> bool {
+fn ignored_path(
+    path: &Path,
+    root: &Path,
+    ignore: Option<&IgnorePatterns>,
+    comparison_form: bool,
+) -> bool {
     ignore.is_some_and(|ignore| {
         let relative = path.strip_prefix(root).unwrap_or(path);
-        ignore.is_match(relative)
+        let patterns = if comparison_form {
+            &ignore.comparison
+        } else {
+            &ignore.exact
+        };
+        patterns.is_match(relative)
     })
+}
+
+fn allowed_event_path(
+    path: &Path,
+    root: &Path,
+    include_generated: bool,
+    ignore: Option<&IgnorePatterns>,
+) -> bool {
+    let comparison = comparison_path(path);
+    let equivalent = hl_engine::paths::unicode_forms_are_equivalent(path);
+    let ignore_path = if equivalent {
+        comparison.as_ref()
+    } else {
+        path
+    };
+    !generated_path(path, root, include_generated)
+        && !generated_path(comparison.as_ref(), root, include_generated)
+        && !ignored_path(ignore_path, root, ignore, equivalent)
 }
 
 fn relevant_event(
@@ -78,7 +118,7 @@ fn relevant_event(
     root: &Path,
     target_file: Option<&Path>,
     include_generated: bool,
-    ignore: Option<&GlobSet>,
+    ignore: Option<&IgnorePatterns>,
 ) -> bool {
     if matches!(event.kind, EventKind::Access(_) | EventKind::Other)
         || watched_root_create(event, root)
@@ -87,15 +127,14 @@ fn relevant_event(
     }
     if let Some(target) = target_file {
         return event.paths.iter().any(|path| {
-            let path = comparison_path(path);
-            path.as_ref() == target && !ignored_path(path.as_ref(), root, ignore)
+            same_comparison_path(path, target)
+                && allowed_event_path(path, root, include_generated, ignore)
         });
     }
-    event.paths.iter().any(|path| {
-        let path = comparison_path(path);
-        !generated_path(path.as_ref(), root, include_generated)
-            && !ignored_path(path.as_ref(), root, ignore)
-    })
+    event
+        .paths
+        .iter()
+        .any(|path| allowed_event_path(path, root, include_generated, ignore))
 }
 
 fn collect_relevant(
@@ -103,7 +142,7 @@ fn collect_relevant(
     root: &Path,
     target_file: Option<&Path>,
     include_generated: bool,
-    ignore: Option<&GlobSet>,
+    ignore: Option<&IgnorePatterns>,
     changed: &mut BTreeSet<PathBuf>,
 ) -> bool {
     if !relevant_event(event, root, target_file, include_generated, ignore) {
@@ -113,28 +152,25 @@ fn collect_relevant(
         if event
             .paths
             .iter()
-            .any(|path| comparison_path(path).as_ref() == target)
+            .any(|path| same_comparison_path(path, target))
         {
             changed.insert(target.to_path_buf());
         }
     } else {
-        changed.extend(event.paths.iter().filter_map(|path| {
-            let path = comparison_path(path);
-            if !generated_path(path.as_ref(), root, include_generated)
-                && !ignored_path(path.as_ref(), root, ignore)
-            {
-                Some(path.into_owned())
-            } else {
-                None
-            }
-        }));
+        changed.extend(
+            event
+                .paths
+                .iter()
+                .filter(|path| allowed_event_path(path, root, include_generated, ignore))
+                .map(|path| comparison_path(path).into_owned()),
+        );
     }
     true
 }
 
 impl FsWatcher {
     pub fn watch(path: &Path, include_generated: bool, ignores: &[String]) -> Result<Self> {
-        let requested = comparison_path(&path.canonicalize()?).into_owned();
+        let requested = path.canonicalize()?;
         let (root, target_file, mode) = if requested.is_dir() {
             (requested, None, RecursiveMode::Recursive)
         } else {
@@ -144,15 +180,7 @@ impl FsWatcher {
                 .to_path_buf();
             (parent, Some(requested), RecursiveMode::NonRecursive)
         };
-        let mut globs = GlobSetBuilder::new();
-        for pattern in ignores {
-            globs.add(Glob::new(pattern)?);
-        }
-        let ignore = if ignores.is_empty() {
-            None
-        } else {
-            Some(Arc::new(globs.build()?))
-        };
+        let ignore = build_ignore(ignores)?;
         let (events_tx, events) = mpsc::channel(EVENT_QUEUE_LIMIT);
         let overflow = Arc::new(AtomicBool::new(false));
         let callback_overflow = overflow.clone();
@@ -351,6 +379,35 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(changed, vec![nfc.canonicalize().unwrap()]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn unicode_ignore_literals_match_equivalent_file_forms() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first-\u{00e9}.log");
+        let second = dir.path().join("second-e\u{0301}.log");
+        let source = dir.path().join("source.txt");
+        std::fs::write(&first, "one").unwrap();
+        std::fs::write(&second, "one").unwrap();
+        std::fs::write(&source, "one").unwrap();
+        let ignores = vec![
+            "first-e\u{0301}.log".to_string(),
+            "second-\u{00e9}.log".to_string(),
+        ];
+        let mut watcher = FsWatcher::watch(dir.path(), false, &ignores).unwrap();
+        let wait =
+            tokio::spawn(async move { watcher.wait_for_change(Duration::from_millis(20)).await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        std::fs::write(&first, "ignored").unwrap();
+        std::fs::write(&second, "ignored").unwrap();
+        std::fs::write(&source, "two").unwrap();
+        let changed = tokio::time::timeout(Duration::from_secs(2), wait)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(changed, vec![source.canonicalize().unwrap()]);
     }
 
     #[tokio::test]

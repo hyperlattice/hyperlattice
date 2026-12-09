@@ -1767,16 +1767,20 @@ fn terminal_input_is_raw(master: &Arc<Mutex<Option<Box<dyn MasterPty + Send>>>>)
 }
 
 #[cfg(unix)]
-fn wait_for_raw_input(
+fn terminal_input_master_open(master: &Arc<Mutex<Option<Box<dyn MasterPty + Send>>>>) -> bool {
+    master.lock().unwrap().is_some()
+}
+
+#[cfg(unix)]
+fn wait_for_raw_input_until(
     master: &Arc<Mutex<Option<Box<dyn MasterPty + Send>>>>,
-    timeout: std::time::Duration,
+    deadline: std::time::Instant,
 ) -> bool {
-    let deadline = std::time::Instant::now() + timeout;
     loop {
         if terminal_input_is_raw(master) {
             return true;
         }
-        if std::time::Instant::now() >= deadline {
+        if !terminal_input_master_open(master) || std::time::Instant::now() >= deadline {
             return false;
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
@@ -1826,6 +1830,8 @@ fn spawn_process(
     let input_master = Arc::clone(&master);
     #[cfg(unix)]
     let gate_shell_input = interactive_shell_spawn(&command_spec);
+    #[cfg(unix)]
+    let shell_startup_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
     let (input, input_rx) = std::sync::mpsc::sync_channel::<bytes::Bytes>(64);
     std::thread::spawn(move || {
         #[cfg(unix)]
@@ -1836,7 +1842,7 @@ fn spawn_process(
                 if terminal_input_is_raw(&input_master) {
                     shell_starting = false;
                 } else if exceeds_canonical_line(&bytes) {
-                    let _ = wait_for_raw_input(&input_master, std::time::Duration::from_secs(60));
+                    let _ = wait_for_raw_input_until(&input_master, shell_startup_deadline);
                     shell_starting = false;
                 }
             }
