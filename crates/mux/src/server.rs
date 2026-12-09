@@ -1800,31 +1800,63 @@ fn startup_millis(start: std::time::Instant) -> u64 {
     start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
 }
 
+const INPUT_QUEUE_CAPACITY: usize = 64;
+
+#[cfg(unix)]
+enum ShellInputWait {
+    Write,
+    Cancelled(bytes::Bytes),
+}
+
+#[cfg(unix)]
+fn input_contains_cancel(bytes: &[u8]) -> bool {
+    bytes.iter().any(|byte| matches!(byte, 0x03 | 0x04))
+}
+
 /// Wait for a line editor when one is expected. Shells without a line editor
 /// use output followed by three quiet seconds as a bounded fallback. A silent
 /// canonical shell is indistinguishable from a still-starting shell, so
 /// correctness requires continuing to hold an overlong line in that case.
 #[cfg(unix)]
-fn wait_for_shell_input_ready(
-    master: &Arc<Mutex<Option<Box<dyn MasterPty + Send>>>>,
-    output_activity_ms: &AtomicU64,
-    output_open: &AtomicBool,
-    process_exited: &AtomicBool,
+struct ShellInputWaitContext<'a> {
+    master: &'a Arc<Mutex<Option<Box<dyn MasterPty + Send>>>>,
+    output_activity_ms: &'a AtomicU64,
+    output_open: &'a AtomicBool,
+    process_exited: &'a AtomicBool,
     wait_for_line_editor: bool,
     startup_clock: std::time::Instant,
-) -> bool {
+    input_rx: &'a std::sync::mpsc::Receiver<bytes::Bytes>,
+}
+
+#[cfg(unix)]
+fn wait_for_shell_input_ready(
+    context: ShellInputWaitContext<'_>,
+    pending_input: &mut std::collections::VecDeque<bytes::Bytes>,
+) -> ShellInputWait {
     loop {
-        if terminal_input_is_raw(master) {
-            return true;
+        if terminal_input_is_raw(context.master) {
+            return ShellInputWait::Write;
         }
-        let last_output = output_activity_ms.load(Ordering::Relaxed);
-        let quiet_ms = startup_millis(startup_clock).saturating_sub(last_output);
-        if process_exited.load(Ordering::Relaxed)
-            || !output_open.load(Ordering::Relaxed)
-            || !terminal_input_master_open(master)
-            || (!wait_for_line_editor && last_output != u64::MAX && quiet_ms >= 3_000)
+        // Lookahead is capped so cancellation handling cannot bypass the input
+        // channel's bounded-memory backpressure.
+        while pending_input.len() < INPUT_QUEUE_CAPACITY {
+            let Ok(next) = context.input_rx.try_recv() else {
+                break;
+            };
+            if input_contains_cancel(&next) {
+                pending_input.clear();
+                return ShellInputWait::Cancelled(next);
+            }
+            pending_input.push_back(next);
+        }
+        let last_output = context.output_activity_ms.load(Ordering::Relaxed);
+        let quiet_ms = startup_millis(context.startup_clock).saturating_sub(last_output);
+        if context.process_exited.load(Ordering::Relaxed)
+            || !context.output_open.load(Ordering::Relaxed)
+            || !terminal_input_master_open(context.master)
+            || (!context.wait_for_line_editor && last_output != u64::MAX && quiet_ms >= 3_000)
         {
-            return false;
+            return ShellInputWait::Write;
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
@@ -1889,25 +1921,56 @@ fn spawn_process(
     let input_output_open = Arc::clone(&output_open);
     #[cfg(unix)]
     let input_process_exited = Arc::clone(&process_exited);
-    let (input, input_rx) = std::sync::mpsc::sync_channel::<bytes::Bytes>(64);
+    let (input, input_rx) = std::sync::mpsc::sync_channel::<bytes::Bytes>(INPUT_QUEUE_CAPACITY);
     std::thread::spawn(move || {
         #[cfg(unix)]
         let mut shell_starting = gate_shell_input;
-        for bytes in input_rx {
+        #[cfg(unix)]
+        let mut pending_input = std::collections::VecDeque::new();
+        loop {
+            #[cfg(unix)]
+            let bytes = if let Some(bytes) = pending_input.pop_front() {
+                bytes
+            } else {
+                match input_rx.recv() {
+                    Ok(bytes) => bytes,
+                    Err(_) => break,
+                }
+            };
+            #[cfg(not(unix))]
+            let bytes = match input_rx.recv() {
+                Ok(bytes) => bytes,
+                Err(_) => break,
+            };
             #[cfg(unix)]
             if shell_starting {
                 if terminal_input_is_raw(&input_master) {
                     shell_starting = false;
                 } else if exceeds_canonical_line(&bytes) {
-                    let _ = wait_for_shell_input_ready(
-                        &input_master,
-                        &input_output_activity_ms,
-                        &input_output_open,
-                        &input_process_exited,
-                        wait_for_line_editor,
-                        startup_clock,
-                    );
-                    shell_starting = false;
+                    match wait_for_shell_input_ready(
+                        ShellInputWaitContext {
+                            master: &input_master,
+                            output_activity_ms: &input_output_activity_ms,
+                            output_open: &input_output_open,
+                            process_exited: &input_process_exited,
+                            wait_for_line_editor,
+                            startup_clock,
+                            input_rx: &input_rx,
+                        },
+                        &mut pending_input,
+                    ) {
+                        ShellInputWait::Write => shell_starting = false,
+                        ShellInputWait::Cancelled(cancel) => {
+                            if writer
+                                .write_all(&cancel)
+                                .and_then(|()| writer.flush())
+                                .is_err()
+                            {
+                                break;
+                            }
+                            continue;
+                        }
+                    }
                 }
             }
             if writer
