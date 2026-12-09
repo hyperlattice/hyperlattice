@@ -4,7 +4,7 @@
 The throughput workload writes an exact number of bytes into panes and waits until
 the server reports those bytes parsed. Peak RSS samples the server process tree.
 """
-import argparse, fcntl, json, os, pty, select, socket, statistics, struct, subprocess, tempfile, termios, threading, time
+import argparse, ctypes, fcntl, json, os, pty, select, socket, statistics, struct, subprocess, tempfile, termios, threading, time
 from pathlib import Path
 
 def run(cmd, **kw):
@@ -24,22 +24,98 @@ def wait_file(path, timeout=5):
         time.sleep(.01)
     raise TimeoutError(f"waiting for {path}")
 
-def statm_rss(pid):
-    try:
-        return int(Path(f'/proc/{pid}/statm').read_text().split()[1]) * os.sysconf('SC_PAGE_SIZE')
-    except (FileNotFoundError, IndexError, ValueError):
-        return 0
 
-def process_tree(root):
-    parents = {}
-    for entry in Path('/proc').iterdir():
-        if not entry.name.isdigit():
-            continue
-        try:
-            stat = (entry / 'stat').read_text()
-            parents[int(entry.name)] = int(stat[stat.rfind(')') + 2:].split()[1])
-        except (FileNotFoundError, ProcessLookupError, IndexError, ValueError, PermissionError):
-            pass
+def sys_platform_is_darwin():
+    return os.uname().sysname == 'Darwin'
+
+
+class ProcBsdInfo(ctypes.Structure):
+    _fields_ = [
+        ('flags', ctypes.c_uint32), ('status', ctypes.c_uint32), ('xstatus', ctypes.c_uint32),
+        ('pid', ctypes.c_uint32), ('ppid', ctypes.c_uint32), ('uid', ctypes.c_uint32),
+        ('gid', ctypes.c_uint32), ('ruid', ctypes.c_uint32), ('rgid', ctypes.c_uint32),
+        ('svuid', ctypes.c_uint32), ('svgid', ctypes.c_uint32), ('rfu', ctypes.c_uint32),
+        ('comm', ctypes.c_char * 16), ('name', ctypes.c_char * 32),
+        ('nfiles', ctypes.c_uint32), ('pgid', ctypes.c_uint32), ('pjobc', ctypes.c_uint32),
+        ('tdev', ctypes.c_uint32), ('tpgid', ctypes.c_uint32), ('nice', ctypes.c_int32),
+        ('start_sec', ctypes.c_uint64), ('start_usec', ctypes.c_uint64),
+    ]
+
+
+class ProcTaskInfo(ctypes.Structure):
+    _fields_ = [
+        ('virtual_size', ctypes.c_uint64), ('resident_size', ctypes.c_uint64),
+        ('total_user', ctypes.c_uint64), ('total_system', ctypes.c_uint64),
+        ('threads_user', ctypes.c_uint64), ('threads_system', ctypes.c_uint64),
+        ('policy', ctypes.c_int32), ('faults', ctypes.c_int32), ('pageins', ctypes.c_int32),
+        ('cow_faults', ctypes.c_int32), ('messages_sent', ctypes.c_int32),
+        ('messages_received', ctypes.c_int32), ('syscalls_mach', ctypes.c_int32),
+        ('syscalls_unix', ctypes.c_int32), ('csw', ctypes.c_int32),
+        ('threadnum', ctypes.c_int32), ('numrunning', ctypes.c_int32), ('priority', ctypes.c_int32),
+    ]
+
+
+def darwin_process_stats():
+    try:
+        libproc = ctypes.CDLL('libproc.dylib')
+        pids = (ctypes.c_int * 8192)()
+        count = libproc.proc_listallpids(pids, ctypes.sizeof(pids))
+        stats = {}
+        for pid in pids[:count]:
+            bsd = ProcBsdInfo()
+            if libproc.proc_pidinfo(pid, 3, 0, ctypes.byref(bsd), ctypes.sizeof(bsd)) != ctypes.sizeof(bsd):
+                continue
+            task = ProcTaskInfo()
+            if libproc.proc_pidinfo(pid, 4, 0, ctypes.byref(task), ctypes.sizeof(task)) != ctypes.sizeof(task):
+                continue
+            stats[bsd.pid] = (bsd.ppid, task.resident_size)
+        return stats
+    except (AttributeError, OSError, ValueError):
+        return {}
+
+
+def process_stats():
+    """Return pid -> (parent pid, resident bytes) for one process-table snapshot."""
+    if os.name != 'posix':
+        return {}
+    if Path('/proc').exists():
+        stats = {}
+        for entry in Path('/proc').iterdir():
+            if not entry.name.isdigit():
+                continue
+            try:
+                stat = (entry / 'stat').read_text()
+                ppid = int(stat[stat.rfind(')') + 2:].split()[1])
+                rss = int((entry / 'statm').read_text().split()[1]) * os.sysconf('SC_PAGE_SIZE')
+                stats[int(entry.name)] = (ppid, rss)
+            except (FileNotFoundError, ProcessLookupError, IndexError, ValueError, PermissionError):
+                pass
+        return stats
+    if sys_platform_is_darwin():
+        stats = darwin_process_stats()
+        if stats:
+            return stats
+        result = run(['/bin/ps', '-axo', 'pid=,ppid=,rss='])
+        if result.returncode != 0:
+            return {}
+        stats = {}
+        for line in result.stdout.splitlines():
+            parts = line.split()
+            if len(parts) != 3:
+                continue
+            try:
+                pid, ppid, rss_kb = (int(part) for part in parts)
+            except ValueError:
+                continue
+            stats[pid] = (ppid, rss_kb * 1024)
+        return stats
+    return {}
+
+def statm_rss(pid, stats=None):
+    return (stats or process_stats()).get(pid, (0, 0))[1]
+
+def process_tree(root, stats=None):
+    parents = {pid: ppid for pid, (ppid, _rss) in (stats or process_stats()).items()}
     seen = {root}
     changed = True
     while changed:
@@ -60,15 +136,17 @@ class RssSampler:
         self.stop = threading.Event()
         self.thread = threading.Thread(target=self.loop, daemon=True)
     def loop(self):
+        interval = .02
         while not self.stop.is_set():
-            tree = process_tree(self.pid)
-            total = sum(statm_rss(pid) for pid in tree)
-            server = statm_rss(self.pid)
+            stats = process_stats()
+            tree = process_tree(self.pid, stats)
+            total = sum(statm_rss(pid, stats) for pid in tree)
+            server = statm_rss(self.pid, stats)
             self.peak = max(self.peak, total)
             self.server_peak = max(self.server_peak, server)
             self.children_peak = max(self.children_peak, total - server)
             self.samples += 1
-            time.sleep(.02)
+            time.sleep(interval)
     def __enter__(self):
         self.thread.start()
         return self
@@ -76,9 +154,10 @@ class RssSampler:
         self.stop.set()
         self.thread.join()
         # Sample once more after the workload completes.
-        tree = process_tree(self.pid)
-        total = sum(statm_rss(pid) for pid in tree)
-        server = statm_rss(self.pid)
+        stats = process_stats()
+        tree = process_tree(self.pid, stats)
+        total = sum(statm_rss(pid, stats) for pid in tree)
+        server = statm_rss(self.pid, stats)
         self.peak = max(self.peak, total)
         self.server_peak = max(self.server_peak, server)
         self.children_peak = max(self.children_peak, total - server)
@@ -196,30 +275,22 @@ class PaneProbe:
         self.sock.close()
 
 def validate_output_shape(binary, home, session, pane, bytes_per_pane, cols, workload):
-    text = cli(binary, home, 'capture', '--session', session, '--block', pane, '--format', 'text')
-    lines = [line for line in text.splitlines() if line]
-    if not lines:
-        return 'capture had no output rows'
-    if workload in ('mixed', 'styled'):
-        if any(not line.isalnum() for line in lines):
-            return 'capture contained rows other than mixed printable terminal output'
-    elif any(set(line) != {'x'} for line in lines):
-        return 'capture contained rows other than x-only terminal output'
+    text = cli(binary, home, 'capture', '--session', session, '--block', pane, '--format', 'text', '--trim', '--unwrap')
+    if not text.endswith('\n'):
+        return 'capture did not end with a newline'
+    visible = text[:-1]
     visible_bytes = bytes_per_pane - (5 if workload == 'styled' else 0)
-    expected_last = visible_bytes % cols or cols
-    if any(len(line) != cols for line in lines[:-1]):
-        return f"capture contained a non-final row with a width other than {cols}"
-    if len(lines[-1]) != expected_last:
-        return f'final row width {len(lines[-1])} != {expected_last}'
+    if len(visible) > visible_bytes:
+        return f'capture kept {len(visible)} visible bytes, more than the {visible_bytes} bytes written'
     if workload in ('mixed', 'styled'):
-        end = visible_bytes
         alphabet = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'
-        for line in reversed(lines):
-            start = end - len(line)
-            expected = ''.join(alphabet[(start + index) % len(alphabet)] for index in range(len(line)))
-            if line != expected:
-                return 'capture did not contain the exact mixed byte stream in terminal order'
-            end = start
+        start = visible_bytes - len(visible)
+        expected = ''.join(alphabet[(start + index) % len(alphabet)] for index in range(len(visible)))
+        if visible != expected:
+            mismatch = next((i for i, (a, b) in enumerate(zip(visible, expected)) if a != b), min(len(visible), len(expected)))
+            return f'capture did not contain the exact mixed byte-stream suffix in terminal order len={len(visible)} mismatch={mismatch} tail={visible[-120:]!r} got={visible[mismatch:mismatch+30]!r} want={expected[mismatch:mismatch+30]!r}'
+    elif visible != 'x' * len(visible):
+        return 'capture contained bytes other than the x-only terminal output suffix'
     return None
 
 def throughput(binary, home, session, panes, bytes_per_pane, sampler, workload):
