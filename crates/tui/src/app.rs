@@ -26,6 +26,24 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 pub type ActionSender = tokio::sync::mpsc::UnboundedSender<Action>;
+fn quote_citation_matches_text(text: &str, quote: &str) -> bool {
+    let quote = quote.trim();
+    if quote.is_empty() {
+        return false;
+    }
+    if text.contains(quote) {
+        return true;
+    }
+    let mut lines = quote
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .peekable();
+    if lines.peek().is_none() {
+        return false;
+    }
+    lines.all(|line| text.contains(line))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Focus {
@@ -85,8 +103,7 @@ pub enum Action {
     },
     InsertComposerText(String),
     JumpToTranscriptItem {
-        session: SessionId,
-        item_index: usize,
+        citation: transcript::QuoteCitation,
     },
     ShellCompleted {
         session: SessionId,
@@ -1128,24 +1145,27 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
         Action::InsertComposerText(text) => {
             vec![Action::Composer(composer::Msg::InsertText(text))]
         }
-        Action::JumpToTranscriptItem {
-            session,
-            item_index,
-        } => {
+        Action::JumpToTranscriptItem { citation } => {
+            let item_index = citation.item_index();
             let valid = state
                 .model
                 .transcripts
-                .get(&session)
+                .get(&citation.session)
                 .and_then(|transcript| transcript.items.get(item_index))
-                .is_some_and(|item| {
-                    matches!(
-                        item,
-                        transcript::Item::Assistant(_) | transcript::Item::PlanProposal(_)
-                    )
+                .is_some_and(|item| match (&citation.source, item) {
+                    (
+                        transcript::QuoteSource::Assistant { .. },
+                        transcript::Item::Assistant(text),
+                    ) => quote_citation_matches_text(text, &citation.quote),
+                    (
+                        transcript::QuoteSource::Plan { request_id, .. },
+                        transcript::Item::PlanProposal(plan),
+                    ) => plan.proposal.id.to_string() == *request_id,
+                    _ => false,
                 });
             if valid {
                 vec![
-                    Action::SelectSession(session),
+                    Action::SelectSession(citation.session),
                     Action::Focus(Focus::Transcript),
                     Action::Transcript(transcript::Msg::JumpToItem(item_index)),
                 ]
@@ -4304,8 +4324,7 @@ fn on_picked(state: &mut AppState, purpose: Purpose, value: String) -> Vec<Actio
                 return Vec::new();
             };
             vec![Action::JumpToTranscriptItem {
-                session: citation.session,
-                item_index: citation.item_index(),
+                citation: citation.clone(),
             }]
         }
         Purpose::RemoveCitation => {

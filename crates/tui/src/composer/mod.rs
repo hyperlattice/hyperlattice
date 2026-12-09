@@ -3184,8 +3184,7 @@ fn click_chip(state: &mut State, row: Rect, col: u16) -> Option<Action> {
                 .citations
                 .get(index)
                 .map(|citation| Action::JumpToTranscriptItem {
-                    session: citation.session,
-                    item_index: citation.item_index(),
+                    citation: citation.clone(),
                 })
         }
     }
@@ -6560,6 +6559,40 @@ mod tests {
         assert!(outgoing.contains("Cap exponential backoff at 30s"));
         assert!(outgoing.ends_with("[/Quoted context]\n\nApply both changes."));
         assert!(super::citations(&state.composer).is_empty());
+    }
+
+    #[test]
+    fn stale_quote_citation_jumps_are_rejected_instead_of_highlighting_the_wrong_item() {
+        let mut state = booted(100, 30);
+        let session = state.model.active.unwrap();
+        {
+            let transcript = state.model.transcripts.entry(session).or_default();
+            transcript.items.clear();
+            transcript.apply(&hl_core::AgentEvent::TextDelta(
+                "Original assistant answer.".into(),
+            ));
+        }
+        let citation = crate::transcript::QuoteCitation {
+            session,
+            source: crate::transcript::QuoteSource::Assistant { item_index: 0 },
+            quote: "Original assistant answer.".into(),
+            comment: None,
+        };
+        state.model.transcripts.get_mut(&session).unwrap().items[0] =
+            crate::transcript::Item::Assistant("Replacement answer.".into());
+        update(
+            &mut state,
+            Action::JumpToTranscriptItem {
+                citation: citation.clone(),
+            },
+        );
+        assert_ne!(state.focus, Focus::Transcript);
+        assert!(render(&state).contains("quote citation no longer exists"));
+
+        state.model.transcripts.get_mut(&session).unwrap().items[0] =
+            crate::transcript::Item::Assistant("Original assistant answer.".into());
+        update(&mut state, Action::JumpToTranscriptItem { citation });
+        assert_eq!(state.focus, Focus::Transcript);
     }
 
     #[test]
