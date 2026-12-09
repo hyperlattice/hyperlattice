@@ -592,6 +592,32 @@ mod tests {
     }
 
     #[test]
+    fn capture_text_does_not_reuse_stale_bytes_after_scrollback_recycles_rows() {
+        let mut parser = vt100::Parser::new(24, 80, 2_000);
+        let alphabet = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+        let total = 1_048_576;
+        let mut written = 0;
+        while written < total {
+            let end = (written + 8_192).min(total);
+            let chunk: Vec<u8> = (written..end)
+                .map(|index| alphabet[index % alphabet.len()])
+                .collect();
+            parser.process(&chunk);
+            written = end;
+        }
+
+        let capture = capture_text(parser.screen(), true, false);
+        let lines: Vec<&str> = capture.lines().filter(|line| !line.is_empty()).collect();
+        let expected_last = total % 80;
+        assert_eq!(lines.last().map(|line| line.len()), Some(expected_last));
+        let final_start = total - expected_last;
+        let expected: String = (final_start..total)
+            .map(|index| alphabet[index % alphabet.len()] as char)
+            .collect();
+        assert_eq!(lines.last(), Some(&expected.as_str()));
+    }
+
+    #[test]
     fn snapshot_roundtrip() {
         let pane = SnapshotPane {
             id: PaneId::new(),
