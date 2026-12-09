@@ -1238,7 +1238,12 @@ impl Row {
         match &self.storage {
             RowStorage::Fresh(_) => {}
             RowStorage::Plain(bytes) => {
-                let mut end = bytes.len().min(width);
+                let logical_len = if self.dirty {
+                    usize::from(self.fresh_len).min(bytes.len())
+                } else {
+                    bytes.len()
+                };
+                let mut end = logical_len.min(width);
                 while end > 0 && bytes[end - 1] == 0 {
                     end -= 1;
                 }
@@ -1323,7 +1328,14 @@ impl Row {
 
     pub fn write_contents(&self, contents: &mut String, start: u16, width: u16, wrapping: bool) {
         let plain_bytes = match &self.storage {
-            RowStorage::Plain(bytes) => Some(bytes.as_slice()),
+            RowStorage::Plain(bytes) => {
+                let len = if self.dirty {
+                    usize::from(self.fresh_len).min(bytes.len())
+                } else {
+                    bytes.len()
+                };
+                Some(&bytes[..len])
+            }
             RowStorage::StyledPlain { bytes, .. } if !self.dirty => Some(&bytes[..]),
             _ => None,
         };
@@ -1697,5 +1709,22 @@ mod tests {
         let attrs = crate::attrs::Attrs::default();
         assert_eq!(cache_style_lookup(&mut cache, attrs, None), None);
         assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn recycled_plain_rows_do_not_write_stale_contents() {
+        let attrs = crate::attrs::Attrs::default();
+        let mut row = Row::new(10);
+        assert_eq!(row.write_ascii_run(0, b"abcdefghij", attrs), 10);
+        row.clear(attrs);
+        assert_eq!(row.write_ascii_run(0, b"xy", attrs), 2);
+
+        let mut contents = String::new();
+        row.write_contents(&mut contents, 0, 10, false);
+        assert_eq!(contents, "xy");
+
+        let mut inline = Vec::new();
+        row.write_inline_contents(&mut inline, 10);
+        assert_eq!(inline, b"xy");
     }
 }
