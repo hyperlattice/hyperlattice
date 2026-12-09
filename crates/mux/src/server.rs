@@ -240,6 +240,29 @@ impl Session {
         }
     }
 
+    fn index_pane_membership(&mut self, pane: PaneId, window_index: usize) {
+        self.pane_window_index
+            .entry(pane)
+            .and_modify(|existing| {
+                if window_index < *existing {
+                    *existing = window_index;
+                }
+            })
+            .or_insert(window_index);
+    }
+
+    fn refresh_pane_membership(&mut self, pane: &PaneId) {
+        let window_index = self
+            .windows
+            .iter()
+            .position(|window| window.layout.contains(pane));
+        if let Some(window_index) = window_index {
+            self.pane_window_index.insert(pane.clone(), window_index);
+        } else {
+            self.pane_window_index.remove(pane);
+        }
+    }
+
     fn reindex_window_label(&mut self, index: usize, old: Option<String>, new: Option<String>) {
         if old == new {
             return;
@@ -2320,7 +2343,8 @@ fn swap_panes(state: &Arc<ServerState>, first_target: &str, second_target: &str)
                 }
             }
             if dirty {
-                session.rebuild_window_target_index();
+                session.refresh_pane_membership(&first.id);
+                session.refresh_pane_membership(&second.id);
                 session.revision += 1;
             }
         }
@@ -2445,7 +2469,10 @@ fn create_pane(
             .sessions
             .get_mut(&session_id)
             .ok_or_else(|| eyre!("session not found"))?;
+        let mut windows_changed = false;
+        let mut split_window_index = None;
         let window_id = if new_window || session.windows.is_empty() {
+            windows_changed = true;
             let window_id = WindowId::new();
             session.windows.push(Window {
                 id: window_id.clone(),
@@ -2487,9 +2514,14 @@ fn create_pane(
                 window.focus_pane(&pane_id);
                 session.active_window = window_index;
             }
+            split_window_index = Some(window_index);
             window.id.clone()
         };
-        session.rebuild_window_target_index();
+        if windows_changed {
+            session.rebuild_window_target_index();
+        } else if let Some(window_index) = split_window_index {
+            session.index_pane_membership(pane_id.clone(), window_index);
+        }
         session.revision += 1;
         let revision = session.revision;
         inner.index_pane(&pane);
@@ -2671,7 +2703,11 @@ fn remove_pane_from_session(session: &mut Session, pane_id: &PaneId) -> Result<W
             window.zoomed = None;
         }
     }
-    session.rebuild_window_target_index();
+    if was_root {
+        session.rebuild_window_target_index();
+    } else {
+        session.refresh_pane_membership(pane_id);
+    }
     session.revision += 1;
     Ok(window_id)
 }
@@ -2684,6 +2720,7 @@ fn insert_pane_into_session(
     ratio: u8,
     focus: bool,
 ) -> Result<WindowId> {
+    let mut windows_changed = false;
     let window_index = if let Some(target_window) = target_window {
         session
             .windows
@@ -2691,6 +2728,7 @@ fn insert_pane_into_session(
             .position(|window| window.id == *target_window)
             .ok_or_else(|| eyre!("target window not found"))?
     } else {
+        windows_changed = true;
         session.windows.push(Window {
             id: WindowId::new(),
             label: None,
@@ -2710,11 +2748,15 @@ fn insert_pane_into_session(
         bail!("target window does not have a split anchor");
     }
     if focus {
-        window.focused = pane_id;
+        window.focused = pane_id.clone();
         session.active_window = window_index;
     }
     let window_id = window.id.clone();
-    session.rebuild_window_target_index();
+    if windows_changed {
+        session.rebuild_window_target_index();
+    } else {
+        session.index_pane_membership(pane_id, window_index);
+    }
     session.revision += 1;
     Ok(window_id)
 }
@@ -3079,7 +3121,11 @@ fn close_pane_by_id(state: &Arc<ServerState>, pane_id: &PaneId, explicit: bool) 
                     session.active_window = session.windows.len().saturating_sub(1);
                 }
             }
-            session.rebuild_window_target_index();
+            if window_closed {
+                session.rebuild_window_target_index();
+            } else {
+                session.refresh_pane_membership(pane_id);
+            }
             session.revision += 1;
             close_session = session.windows.is_empty();
             if close_session {
