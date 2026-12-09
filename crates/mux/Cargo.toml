@@ -17,7 +17,6 @@ crossterm.workspace = true
 eyre.workspace = true
 futures-util.workspace = true
 hashbrown.workspace = true
-nix = { version = "0.28", features = ["term"] }
 portable-pty.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -27,3 +26,6 @@ vt100.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.28", features = ["term"] }
