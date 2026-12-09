@@ -1772,7 +1772,7 @@ fn spawn_process(
     let state_for_read = Arc::clone(state);
     std::thread::spawn(move || {
         let dirty = read_dirty;
-        let mut bytes = vec![0_u8; 4 * 1024];
+        let mut bytes = vec![0_u8; 64 * 1024];
         loop {
             let count = match reader.read(&mut bytes) {
                 Ok(0) | Err(_) => break,
