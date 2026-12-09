@@ -802,14 +802,14 @@ struct Tombstone {
 type PaneTargetIndex = hashbrown::HashMap<String, Vec<PaneId>>;
 type SessionTargetIndex = hashbrown::HashMap<String, Vec<SessionId>>;
 type WindowTargetIndex = hashbrown::HashMap<String, Vec<usize>>;
-type TombstoneTargetIndex = hashbrown::HashMap<String, Vec<String>>;
+type TombstoneTargetIndex = hashbrown::HashMap<String, Vec<Arc<str>>>;
 
 struct Inner {
     sessions: HashMap<SessionId, Session>,
     session_target_index: SessionTargetIndex,
     panes: HashMap<PaneId, Arc<PaneHandle>>,
     pane_target_index: PaneTargetIndex,
-    tombstones: HashMap<String, Tombstone>,
+    tombstones: HashMap<Arc<str>, Tombstone>,
     tombstone_target_index: TombstoneTargetIndex,
     next_tombstone: u64,
 }
@@ -960,13 +960,14 @@ impl Inner {
         (short, prefix)
     }
 
-    fn unindex_tombstone(&mut self, id: &str) {
+    fn unindex_tombstone(&mut self, id: &Arc<str>) {
         let (short, prefix) = Self::tombstone_keys(id);
-        Self::remove_indexed(&mut self.tombstone_target_index, &short, &id.to_owned());
-        Self::remove_indexed(&mut self.tombstone_target_index, &prefix, &id.to_owned());
+        Self::remove_indexed(&mut self.tombstone_target_index, &short, id);
+        Self::remove_indexed(&mut self.tombstone_target_index, &prefix, id);
     }
 
     fn insert_tombstone(&mut self, id: String, kind: String, status: Option<i32>) {
+        let id: Arc<str> = id.into();
         let sequence = self.next_tombstone;
         self.next_tombstone = self.next_tombstone.wrapping_add(1);
         let is_new = !self.tombstones.contains_key(&id);
@@ -3967,14 +3968,24 @@ fn target_state(
                 }
                 seen.push(id.clone());
                 if let Some(tombstone) = inner.tombstones.get(id) {
-                    return Some((tombstone.kind.clone(), tombstone.status, true, id.clone()));
+                    return Some((
+                        tombstone.kind.clone(),
+                        tombstone.status,
+                        true,
+                        id.to_string(),
+                    ));
                 }
             }
         }
     } else {
         for (id, tombstone) in &inner.tombstones {
             if matches_id(id, target) {
-                return Some((tombstone.kind.clone(), tombstone.status, true, id.clone()));
+                return Some((
+                    tombstone.kind.clone(),
+                    tombstone.status,
+                    true,
+                    id.to_string(),
+                ));
             }
         }
     }

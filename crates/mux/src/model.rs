@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 use uuid::Uuid;
 
 pub const PROTOCOL_VERSION: u16 = 1;
@@ -7,19 +8,19 @@ pub const DEFAULT_COLS: u16 = 80;
 pub const DEFAULT_SCROLLBACK: usize = 2_000;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct SessionId(String);
+pub struct SessionId(Arc<str>);
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct WindowId(String);
+pub struct WindowId(Arc<str>);
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct PaneId(String);
+pub struct PaneId(Arc<str>);
 
 macro_rules! id_type {
     ($ty:ty, $prefix:literal) => {
         impl $ty {
             pub fn new() -> Self {
-                Self(format!("{}:{}", $prefix, Uuid::new_v4()))
+                Self(format!("{}:{}", $prefix, Uuid::new_v4()).into())
             }
 
             pub fn as_str(&self) -> &str {
@@ -52,7 +53,7 @@ macro_rules! id_type {
             type Err = std::convert::Infallible;
 
             fn from_str(value: &str) -> Result<Self, Self::Err> {
-                Ok(Self(value.to_owned()))
+                Ok(Self(value.into()))
             }
         }
 
