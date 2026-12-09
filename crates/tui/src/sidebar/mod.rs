@@ -954,7 +954,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     .as_deref()
                     .and_then(|arg| arg.strip_prefix("group:")?.parse::<u64>().ok())
                     .or_else(|| {
-                        state.by_group.then(|| match rows.get(selected)? {
+                        (state.open && state.by_group).then(|| match rows.get(selected)? {
                             Row::Group(group) | Row::MoreGroup(group) => Some(*group),
                             _ => None,
                         })?
@@ -2138,6 +2138,24 @@ mod tests {
         );
         assert_eq!(effects, vec![Effect::SavePrefs]);
         assert!(state.prefs().pinned_groups.contains(&key));
+
+        // With the sidebar closed, the hidden cursor no longer drives the palette command.
+        press(&mut state, "ctrl+b");
+        assert!(!state.sidebar.open);
+        let unpinned = update(
+            &mut state,
+            Action::Command(Command::with_arg(
+                "sidebar.pinGroup",
+                format!("group:{key}"),
+            )),
+        );
+        assert_eq!(unpinned, vec![Effect::SavePrefs]);
+        let effects = update(
+            &mut state,
+            Action::Command(Command::new("sidebar.pinGroup")),
+        );
+        assert!(effects.is_empty(), "a hidden cursor must not toggle pins");
+        assert!(!state.prefs().pinned_groups.contains(&key));
     }
 
     #[test]
