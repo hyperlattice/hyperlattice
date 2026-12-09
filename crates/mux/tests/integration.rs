@@ -338,6 +338,79 @@ async fn pane_cwd_tracks_shell_directory_changes() {
 }
 
 #[tokio::test]
+async fn pane_cwd_tracks_foreground_process_directory_changes() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("foreground-cwd".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let pane = created.pane_ids[0].to_string();
+    client
+        .request(Request::Input {
+            pane: pane.clone(),
+            session: Some(session.clone()),
+            data_base64: base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                b"/bin/bash --noprofile --norc\n",
+            ),
+        })
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let nested_dir = _temp.path().join("nested cwd");
+    std::fs::create_dir(&nested_dir).unwrap();
+    let command = format!(
+        "cd {}\n",
+        bash_ansi_c_quote(&nested_dir.display().to_string())
+    );
+    client
+        .request(Request::Input {
+            pane: pane.clone(),
+            session: Some(session.clone()),
+            data_base64: base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                command.as_bytes(),
+            ),
+        })
+        .await
+        .unwrap();
+    let expected = std::fs::canonicalize(&nested_dir)
+        .unwrap_or_else(|_| nested_dir.clone())
+        .display()
+        .to_string();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let Response::PaneCwd(cwd) = client
+            .request(Request::PaneCwd {
+                pane: Some(pane.clone()),
+                session: Some(session.clone()),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        if cwd.live && cwd.cwd == expected {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "pane cwd did not become {expected:?}: {cwd:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+#[tokio::test]
 async fn focus_last_pane_toggles_between_panes() {
     let (_temp, client) = server_client().await;
     let Response::CreatedSession(created) = client

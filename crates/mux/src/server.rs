@@ -2900,16 +2900,35 @@ async fn pane_cwd(
 ) -> Result<PaneCwdResult> {
     let pane = resolve_pane(state, target.as_deref(), session.as_deref())?;
     let running = matches!(pane.core.lock().unwrap().status, PaneStatus::Running);
-    if running
-        && let Some(pid) = pane.pid
-        && let Some(cwd) = process_cwd(pid).await
-    {
-        return Ok(PaneCwdResult {
-            pane: pane.id.clone(),
-            cwd,
-            pid: Some(pid),
-            live: true,
-        });
+    if running && let Some(shell_pid) = pane.pid {
+        #[cfg(unix)]
+        let foreground_pid = pane
+            .master
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|master| master.process_group_leader())
+            .and_then(|pid| u32::try_from(pid).ok());
+        #[cfg(not(unix))]
+        let foreground_pid: Option<u32> = None;
+
+        let mut candidates = Vec::with_capacity(2);
+        if let Some(pid) = foreground_pid {
+            candidates.push(pid);
+        }
+        if !candidates.contains(&shell_pid) {
+            candidates.push(shell_pid);
+        }
+        for pid in candidates {
+            if let Some(cwd) = process_cwd(pid).await {
+                return Ok(PaneCwdResult {
+                    pane: pane.id.clone(),
+                    cwd,
+                    pid: Some(pid),
+                    live: true,
+                });
+            }
+        }
     }
     if let Some(cwd) = pane.cwd.clone() {
         return Ok(PaneCwdResult {
