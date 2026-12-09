@@ -188,7 +188,7 @@ impl SearchIndex {
 
     pub fn search(&self, query: &str, limit: usize) -> Vec<SearchHit> {
         let query = query.trim();
-        if query.is_empty() || limit == 0 {
+        if query.is_empty() || limit == 0 || fold_search_text(query).is_empty() {
             return Vec::new();
         }
         let matcher = Matcher::new(query);
@@ -925,6 +925,7 @@ mod tests {
         ] {
             assert_eq!(index.search(query, 10).len(), 1, "query {query:?}");
         }
+        assert!(index.search("\u{301}", 10).is_empty());
         let hits = index.search("cafe", 10);
         assert!(hits[0].title_match);
         assert_eq!(

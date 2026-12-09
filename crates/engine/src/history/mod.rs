@@ -896,6 +896,9 @@ pub fn count_matches_cached(
     truncate_turn: Option<usize>,
 ) -> Result<usize, String> {
     let folded_query = fold_search_text(query);
+    if folded_query.is_empty() {
+        return Ok(0);
+    }
     let needle = folded_query.clone().into_bytes();
     let direct_count = |events: Vec<AgentEvent>| {
         truncate_turn
@@ -2422,7 +2425,13 @@ mod tests {
         let source = Source::Codex(transcript);
         let events = load(&source).unwrap();
         assert!(!events.is_empty());
-        for query in ["PARSER", "résumé parser", "resume parser", "missing token"] {
+        for query in [
+            "PARSER",
+            "résumé parser",
+            "resume parser",
+            "\u{301}",
+            "missing token",
+        ] {
             assert_eq!(
                 count_matches_cached(&source, dir.path(), query, None).unwrap(),
                 events

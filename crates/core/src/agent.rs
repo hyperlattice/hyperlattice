@@ -362,7 +362,7 @@ pub fn fold_search_string(mut text: String) -> String {
 }
 
 pub fn event_matches_folded_search(event: &AgentEvent, folded_query: &str) -> bool {
-    fold_search_string(event_search_text(event)).contains(folded_query)
+    !folded_query.is_empty() && fold_search_string(event_search_text(event)).contains(folded_query)
 }
 
 pub fn event_matches_search(event: &AgentEvent, query: &str) -> bool {

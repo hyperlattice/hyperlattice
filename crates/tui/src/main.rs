@@ -914,13 +914,20 @@ async fn run_cli(args: Args) -> Result<()> {
             let search_arg_empty = search
                 .as_deref()
                 .is_some_and(|query| query.trim().is_empty());
+            let search_arg_nonblank = search
+                .as_deref()
+                .is_some_and(|query| !query.trim().is_empty());
             let search = search
                 .as_deref()
                 .map(str::trim)
                 .filter(|query| !query.is_empty())
-                .map(hl_core::fold_search_text);
+                .map(hl_core::fold_search_text)
+                .filter(|query| !query.is_empty());
             if search.is_none() && search_arg_empty {
                 bail!("--search cannot be empty");
+            }
+            if search.is_none() && search_arg_nonblank {
+                bail!("--search has no searchable text");
             }
             if snippets && search.is_none() {
                 bail!("--snippets requires --search");
