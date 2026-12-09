@@ -860,6 +860,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "unicode-width",
  "uuid",
  "vt100",
  "zstd",
