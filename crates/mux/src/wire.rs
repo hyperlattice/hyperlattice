@@ -28,6 +28,7 @@ pub const CAPABILITY_CAPTURE_ZSTD: &str = "capture-zstd";
 
 pub const MAX_FRAME: usize = 96 * 1024 * 1024;
 pub const MAX_CLIPBOARD_BYTES: usize = 8 * 1024 * 1024;
+pub const ZSTD_WINDOW_LOG: u32 = 14;
 
 pub fn decode_zstd_frame_with(
     decompressor: &mut zstd::bulk::Decompressor<'_>,
