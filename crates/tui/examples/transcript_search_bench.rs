@@ -11,12 +11,15 @@ fn main() {
         .nth(2)
         .and_then(|value| value.parse().ok())
         .unwrap_or(20usize);
+    let unicode = std::env::args().nth(3).as_deref() == Some("unicode");
     let mut state = booted(120, 40);
     let session = state.model.active.expect("fixture has an active session");
     let transcript = state.model.transcripts.entry(session).or_default();
     for index in 0..turns {
         transcript.apply(&AgentEvent::UserMessage(format!("question {index}")));
-        let answer = if index % 100 == 0 {
+        let answer = if unicode && index % 10 == 0 {
+            format!("Café Straße ło answer {index}")
+        } else if index % 100 == 0 {
             format!("needle answer {index}")
         } else {
             format!("ordinary answer {index}")
@@ -27,7 +30,8 @@ fn main() {
     let _ = render(&state);
     press(&mut state, "ctrl+f");
     let start = Instant::now();
-    type_text(&mut state, "needle");
+    let query = if unicode { "cafe" } else { "needle" };
+    type_text(&mut state, query);
     let typing = start.elapsed();
     press(&mut state, "enter");
     let start = Instant::now();
@@ -37,7 +41,7 @@ fn main() {
     }
     let navigation = start.elapsed();
     println!(
-        "turns={turns} query_chars=6 typing_ms={:.3} nav_frames={iterations} nav_avg_ms={:.3}",
+        "turns={turns} query={query:?} typing_ms={:.3} nav_frames={iterations} nav_avg_ms={:.3}",
         typing.as_secs_f64() * 1000.0,
         navigation.as_secs_f64() * 1000.0 / iterations as f64
     );
