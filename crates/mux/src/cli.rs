@@ -1844,7 +1844,7 @@ mod tests {
                     argv: vec![
                         "/bin/bash".into(),
                         "-c".into(),
-                        "stty -echo 2>/dev/null; exec /bin/bash".into(),
+                        "stty -echo 2>/dev/null; exec env PS1='bash-test$ ' /bin/bash".into(),
                     ],
                     cwd: None,
                     keep_open: false,
@@ -1885,7 +1885,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             let text = capture_text(&client, &session).await;
-            if text.contains("bash-") {
+            if text.contains("bash-test$") {
                 break;
             }
             assert!(Instant::now() < deadline, "shell prompt missing: {text}");
