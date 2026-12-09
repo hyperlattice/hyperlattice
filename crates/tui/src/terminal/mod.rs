@@ -684,7 +684,7 @@ fn header_buttons(area: Rect, chat_shown: bool) -> Vec<(Rect, &'static str, &'st
 }
 
 fn search_normalized(text: &str) -> String {
-    text.to_lowercase().replace('ς', "σ")
+    hl_core::fold_search_text(text)
 }
 
 fn search_scrollback_before(
@@ -2432,6 +2432,23 @@ mod tests {
             .map(|parser| parser.screen().scrollback())
             .unwrap_or(0);
         assert!(second > first, "first {first}, repeated {second}");
+    }
+
+    #[test]
+    fn scrollback_search_matches_decomposed_accentless_and_stroke_spellings() {
+        let mut parser = vt100::Parser::new_with_callbacks(3, 40, 20, Replies::default());
+        parser.process("Cafe\u{301} review for Kestrel ło nè Straße don’t\r\n".as_bytes());
+        for query in [
+            "cafe",
+            "café",
+            "cafe\u{301}",
+            "kestrel lo",
+            "lo ne",
+            "strasse",
+            "don't",
+        ] {
+            assert!(search_scrollback(&mut parser, query), "query {query:?}");
+        }
     }
 
     #[test]
