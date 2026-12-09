@@ -3179,6 +3179,7 @@ const SLASH_NAMES: &[(&str, &str)] = &[
     ("permissions", "composer.permission"),
     ("pin", "sidebar.pin"),
     ("filter", "sidebar.filter"),
+    ("recent-filters", "sidebar.filterHistory"),
     ("clear-filter", "sidebar.clearFilter"),
     ("context", "inspector.context"),
     ("mcp", "inspector.mcp"),
