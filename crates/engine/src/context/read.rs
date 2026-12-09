@@ -225,7 +225,7 @@ impl ContextStore {
         Ok(sequence.unwrap_or(0) as u64)
     }
 
-    pub(super) fn handoff_previews(
+    pub fn handoff_previews(
         &self,
         scope: ContextScope,
         limit: usize,
