@@ -929,7 +929,7 @@ impl Live {
                     .filter(|b| !b.trim().is_empty())
                     .unwrap_or_else(|| format!("hl-{}", Utc::now().format("%m%d-%H%M%S")));
                 let wt_dir = root.join(".worktrees").join(branch.replace('/', "-"));
-                let created = std::process::Command::new("git")
+                let created = crate::process::git_command()
                     .current_dir(&root)
                     .args(["worktree", "add", "-b", &branch])
                     .arg(&wt_dir)
