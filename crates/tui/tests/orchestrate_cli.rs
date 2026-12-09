@@ -497,3 +497,109 @@ fn clean_exit_pty_workers_release_mux_transport_resources() {
     );
     let _ = hyperlattice(home, &["mux", "server", "stop"]);
 }
+
+fn init_git_repo(path: &std::path::Path) {
+    std::fs::create_dir_all(path).unwrap();
+    for args in [
+        vec!["init", "-q"],
+        vec!["config", "user.email", "test@example.com"],
+        vec!["config", "user.name", "Test"],
+    ] {
+        let output = Command::new("git")
+            .current_dir(path)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    std::fs::write(path.join("tracked.txt"), "base\n").unwrap();
+    for args in [
+        vec!["add", "tracked.txt"],
+        vec!["commit", "-q", "-m", "base"],
+    ] {
+        let output = Command::new("git")
+            .current_dir(path)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
+fn wait_rejects_unknown_worker_labels() {
+    let temporary = tempfile::tempdir().unwrap();
+    let home = temporary.path();
+    assert_success(&hyperlattice(home, &["orchestrate", "init"]));
+    let wait = hyperlattice(
+        home,
+        &["orchestrate", "wait", "missing-worker", "--timeout", "20ms"],
+    );
+    assert!(!wait.status.success());
+    assert!(
+        String::from_utf8_lossy(&wait.stderr).contains("no worker matches"),
+        "{}",
+        String::from_utf8_lossy(&wait.stderr)
+    );
+}
+
+#[test]
+fn cancelled_structured_worker_rejects_new_prompts() {
+    let temporary = tempfile::tempdir().unwrap();
+    let home = temporary.path();
+    assert_success(&hyperlattice(home, &["orchestrate", "init"]));
+    assert_success(&hyperlattice(
+        home,
+        &["orchestrate", "spawn", "cancelled-worker"],
+    ));
+    assert_success(&hyperlattice(
+        home,
+        &["orchestrate", "cancel", "cancelled-worker"],
+    ));
+    let send = hyperlattice(
+        home,
+        &["orchestrate", "send", "cancelled-worker", "restart"],
+    );
+    assert!(!send.status.success());
+    assert!(
+        String::from_utf8_lossy(&send.stderr).contains("cancelled"),
+        "{}",
+        String::from_utf8_lossy(&send.stderr)
+    );
+}
+
+#[test]
+fn read_diff_json_is_machine_readable() {
+    let temporary = tempfile::tempdir().unwrap();
+    let home = temporary.path().join("home");
+    let repo = temporary.path().join("repo");
+    std::fs::create_dir(&home).unwrap();
+    init_git_repo(&repo);
+    assert_success(&hyperlattice(&home, &["orchestrate", "init"]));
+    assert_success(&hyperlattice(
+        &home,
+        &[
+            "orchestrate",
+            "spawn",
+            "diff-worker",
+            "--cwd",
+            repo.to_str().unwrap(),
+        ],
+    ));
+    let read = hyperlattice(
+        &home,
+        &["orchestrate", "read", "diff-worker", "--diff", "--json"],
+    );
+    assert_success(&read);
+    let value: serde_json::Value = serde_json::from_slice(&read.stdout).unwrap();
+    assert_eq!(value["worker"]["label"], "diff-worker");
+    assert!(value["diff"].is_string(), "{value}");
+}
