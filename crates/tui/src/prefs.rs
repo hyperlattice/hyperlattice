@@ -29,6 +29,7 @@ pub struct SnoozeAttention {
     pub unread: bool,
     pub waiting: bool,
     pub failed: bool,
+    pub transcript_loaded: bool,
     pub transcript_items: usize,
     pub errors: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -182,6 +183,7 @@ mod tests {
                             unread: true,
                             waiting: true,
                             failed: false,
+                            transcript_loaded: true,
                             transcript_items: 7,
                             errors: 1,
                             permission: Some("permission-1".into()),

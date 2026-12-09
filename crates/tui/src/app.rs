@@ -5708,6 +5708,42 @@ mod tests {
     }
 
     #[test]
+    fn hydrating_history_that_predates_snooze_does_not_wake_without_a_loaded_baseline() {
+        let mut state = booted(100, 30);
+        let session = SessionId::from_u128(0xC10);
+        assert!(!state.model.transcripts.contains_key(&session));
+        update(
+            &mut state,
+            Action::Command(Command::with_arg("session.snooze", session.to_string())),
+        );
+        press(&mut state, "enter");
+        assert!(sidebar::is_snoozed(&state.sidebar, session));
+
+        let effects = update(
+            &mut state,
+            Action::Engine(EngineEvent::History {
+                session,
+                events: vec![
+                    AgentEvent::UserMessage("old prompt".into()),
+                    AgentEvent::TextDelta("old output".into()),
+                ],
+            }),
+        );
+        assert!(!effects.contains(&Effect::SavePrefs));
+        assert!(sidebar::is_snoozed(&state.sidebar, session));
+
+        let effects = update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::TextDelta("new output".into()),
+            }),
+        );
+        assert!(effects.contains(&Effect::SavePrefs));
+        assert!(!sidebar::is_snoozed(&state.sidebar, session));
+    }
+
+    #[test]
     fn invalid_wake_arguments_show_a_usage_warning() {
         let mut state = booted(100, 30);
         type_text(&mut state, "/wake nope");

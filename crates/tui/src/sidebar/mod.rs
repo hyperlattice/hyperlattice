@@ -280,15 +280,19 @@ fn uncached_rows(state: &State, model: &Model) -> Vec<Row> {
             && !state.snoozed.is_empty()
             && !state.expanded.contains(&project.id)
         {
-            let mut limited: Vec<_> = sessions
+            let mut has_more = false;
+            for (visible, session) in sessions
                 .into_iter()
                 .filter(|session| !state.snoozed.contains_key(&session.id))
-                .take(INITIAL_SESSIONS + 1)
-                .collect();
-            let show_more = limited.len() > INITIAL_SESSIONS;
-            limited.truncate(INITIAL_SESSIONS);
-            rows.extend(limited.into_iter().map(|session| Row::Session(session.id)));
-            if show_more {
+                .enumerate()
+            {
+                if visible == INITIAL_SESSIONS {
+                    has_more = true;
+                    break;
+                }
+                rows.push(Row::Session(session.id));
+            }
+            if has_more {
                 rows.push(Row::More(project.id));
             }
             continue;
@@ -350,6 +354,7 @@ fn attention_snapshot(model: &Model, session: SessionId) -> SnoozeAttention {
         waiting: model.attention_pending.contains(&session)
             || model.status_of(session) == SessionStatus::WaitingPermission,
         failed: model.status_of(session) == SessionStatus::Failed,
+        transcript_loaded: transcript.is_some(),
         transcript_items: transcript.map_or(0, |transcript| transcript.items.len()),
         errors: transcript.map_or(0, |transcript| {
             transcript
@@ -371,14 +376,16 @@ fn attention_snapshot(model: &Model, session: SessionId) -> SnoozeAttention {
 }
 
 fn new_attention_evidence(before: &SnoozeAttention, current: &SnoozeAttention) -> bool {
-    current.transcript_items > before.transcript_items
-        || current.errors > before.errors
+    let transcript_evidence = before.transcript_loaded
+        && (current.transcript_items > before.transcript_items
+            || current.errors > before.errors
+            || (current.permission != before.permission && current.permission.is_some())
+            || (current.question != before.question && current.question.is_some())
+            || (current.plan != before.plan && current.plan.is_some()));
+    transcript_evidence
         || (!before.unread && current.unread)
         || (!before.waiting && current.waiting)
         || (!before.failed && current.failed)
-        || (current.permission != before.permission && current.permission.is_some())
-        || (current.question != before.question && current.question.is_some())
-        || (current.plan != before.plan && current.plan.is_some())
 }
 
 pub fn snooze(
