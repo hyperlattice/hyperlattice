@@ -1484,7 +1484,7 @@ async fn handle_request(
                 format,
                 trim,
                 unwrap,
-                lz4: capture_zstd,
+                zstd: capture_zstd,
             },
         )
         .map(Response::Capture),
@@ -3172,7 +3172,7 @@ struct CaptureOptions {
     format: CaptureFormat,
     trim: bool,
     unwrap: bool,
-    lz4: bool,
+    zstd: bool,
 }
 
 fn capture(
@@ -3186,7 +3186,7 @@ fn capture(
         format,
         trim,
         unwrap,
-        lz4: capture_zstd,
+        zstd: capture_zstd,
     } = options;
     let pane = resolve_pane_with_window(
         state,
