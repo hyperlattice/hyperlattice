@@ -109,6 +109,131 @@ pub struct PlanProposalItem {
     pub decision: Option<PlanDecision>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum QuoteSource {
+    Assistant {
+        item_index: usize,
+    },
+    Plan {
+        item_index: usize,
+        request_id: String,
+        title: String,
+    },
+}
+
+impl QuoteSource {
+    pub fn item_index(&self) -> usize {
+        match self {
+            Self::Assistant { item_index } | Self::Plan { item_index, .. } => *item_index,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuoteCitation {
+    pub source: QuoteSource,
+    pub quote: String,
+    pub comment: Option<String>,
+}
+
+impl QuoteCitation {
+    pub fn item_index(&self) -> usize {
+        self.source.item_index()
+    }
+
+    pub fn preview(&self, max_chars: usize) -> String {
+        let single_line = self.quote.split_whitespace().collect::<Vec<_>>().join(" ");
+        let mut chars = single_line.chars();
+        let taken: String = chars.by_ref().take(max_chars).collect();
+        if chars.next().is_some() {
+            format!("{taken}…")
+        } else {
+            taken
+        }
+    }
+
+    pub fn chip_label(&self) -> String {
+        let prefix = match &self.source {
+            QuoteSource::Assistant { .. } => "❝",
+            QuoteSource::Plan { .. } => "❝ plan:",
+        };
+        let preview = self.preview(24);
+        match &self.comment {
+            Some(comment) if !comment.trim().is_empty() => {
+                format!("[{prefix} \"{preview}\" +note ×]")
+            }
+            _ => format!("[{prefix} \"{preview}\" ×]"),
+        }
+    }
+
+    pub fn picker_label(&self) -> String {
+        let kind = match &self.source {
+            QuoteSource::Assistant { item_index } => format!("Assistant #{}", item_index + 1),
+            QuoteSource::Plan { title, .. } => format!("Plan: {title}"),
+        };
+        format!("{kind} — {}", self.preview(42))
+    }
+
+    pub fn picker_detail(&self) -> String {
+        match &self.comment {
+            Some(comment) if !comment.trim().is_empty() => format!("Note: {}", comment.trim()),
+            _ => self.preview(60),
+        }
+    }
+}
+
+pub fn format_prompt_with_citations(citations: &[QuoteCitation], prompt: &str) -> String {
+    if citations.is_empty() {
+        return prompt.to_owned();
+    }
+    let mut out = String::from("[Quoted context]\n");
+    for citation in citations {
+        match &citation.source {
+            QuoteSource::Assistant { item_index } => {
+                out.push_str(&format!(
+                    "- source: assistant_message (item #{})\n",
+                    item_index + 1
+                ));
+            }
+            QuoteSource::Plan {
+                item_index,
+                request_id,
+                title,
+            } => {
+                out.push_str(&format!(
+                    "- source: plan (id: {request_id}, item #{}, title: {title:?})\n",
+                    item_index + 1
+                ));
+            }
+        }
+        if citation.quote.contains('\n') {
+            out.push_str("  quote: |\n");
+            for line in citation.quote.lines() {
+                out.push_str("    ");
+                out.push_str(line);
+                out.push('\n');
+            }
+        } else {
+            out.push_str(&format!("  quote: {:?}\n", citation.quote));
+        }
+        if let Some(comment) = citation
+            .comment
+            .as_deref()
+            .map(str::trim)
+            .filter(|comment| !comment.is_empty())
+        {
+            out.push_str(&format!("  comment: {comment}\n"));
+        }
+    }
+    out.push_str("[/Quoted context]");
+    let trimmed = prompt.trim();
+    if !trimmed.is_empty() {
+        out.push_str("\n\n");
+        out.push_str(prompt);
+    }
+    out
+}
+
 fn review_export_text(result: &ReviewResult) -> String {
     let mut out = String::new();
     if !result.overall_correctness.is_empty() {
@@ -1190,6 +1315,7 @@ pub struct State {
     cleared_from: usize,
     search: Option<SearchState>,
     selection: Option<Selection>,
+    highlighted_item: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1256,6 +1382,83 @@ pub fn is_selecting(state: &State) -> bool {
     state.selection.is_some_and(|selection| selection.dragging)
 }
 
+pub fn quote_candidates(transcript: &Transcript) -> Vec<QuoteCitation> {
+    const MAX_CANDIDATES: usize = 60;
+    let mut candidates = Vec::new();
+    for (item_index, item) in transcript.items.iter().enumerate().rev() {
+        if candidates.len() >= MAX_CANDIDATES {
+            break;
+        }
+        match item {
+            Item::PlanProposal(plan) => {
+                let source = QuoteSource::Plan {
+                    item_index,
+                    request_id: plan.proposal.id.to_string(),
+                    title: plan.proposal.title.clone(),
+                };
+                let summary = plan.proposal.summary.trim();
+                if !summary.is_empty() {
+                    candidates.push(QuoteCitation {
+                        source: source.clone(),
+                        quote: summary.to_owned(),
+                        comment: None,
+                    });
+                }
+                for step in &plan.proposal.steps {
+                    if candidates.len() >= MAX_CANDIDATES {
+                        break;
+                    }
+                    let step_text = step.content.trim();
+                    if !step_text.is_empty() {
+                        candidates.push(QuoteCitation {
+                            source: source.clone(),
+                            quote: step_text.to_owned(),
+                            comment: None,
+                        });
+                    }
+                }
+                if summary.is_empty() && plan.proposal.steps.is_empty() {
+                    let title = plan.proposal.title.trim();
+                    if !title.is_empty() {
+                        candidates.push(QuoteCitation {
+                            source,
+                            quote: title.to_owned(),
+                            comment: None,
+                        });
+                    }
+                }
+            }
+            Item::Assistant(text) => {
+                let source = QuoteSource::Assistant { item_index };
+                let lines: Vec<&str> = text
+                    .lines()
+                    .map(str::trim)
+                    .filter(|line| !line.is_empty() && !line.starts_with("```"))
+                    .collect();
+                for line in &lines {
+                    if candidates.len() >= MAX_CANDIDATES {
+                        break;
+                    }
+                    candidates.push(QuoteCitation {
+                        source: source.clone(),
+                        quote: (*line).to_owned(),
+                        comment: None,
+                    });
+                }
+                if lines.len() > 1 && candidates.len() < MAX_CANDIDATES {
+                    candidates.push(QuoteCitation {
+                        source,
+                        quote: text.trim().to_owned(),
+                        comment: None,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    candidates
+}
+
 impl Default for State {
     fn default() -> Self {
         Self {
@@ -1275,6 +1478,7 @@ impl Default for State {
             cleared_from: 0,
             search: None,
             selection: None,
+            highlighted_item: None,
         }
     }
 }
@@ -1302,6 +1506,7 @@ pub enum Msg {
     Mouse(MouseEvent),
     SessionChanged,
     Follow,
+    JumpToItem(usize),
 }
 
 pub fn commands() -> Vec<CommandSpec> {
@@ -1358,6 +1563,10 @@ pub fn commands() -> Vec<CommandSpec> {
         (
             "transcript.copyLast",
             "Transcript: copy the last assistant response",
+        ),
+        (
+            "transcript.quote",
+            "Transcript: quote assistant text or plan into composer",
         ),
         ("transcript.nextRow", "Transcript: select the next work row"),
         (
@@ -1716,13 +1925,36 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             state.search = None;
             state.search_matches_cache.borrow_mut().take();
             state.selection = None;
+            state.highlighted_item = None;
         }
         Msg::Follow => {
             state.top = None;
             state.selected = None;
+            state.highlighted_item = None;
+        }
+        Msg::JumpToItem(item_index) => {
+            if item_index < state.cleared_from {
+                state.cleared_from = 0;
+            }
+            state.selected = None;
+            state.selection = None;
+            state.highlighted_item = Some(item_index);
+            let area = body(cx.layout.transcript, cx.focus, state.raw_output);
+            let rows = all_rows(state, cx.model, cx.active, cx.keymap, cx.theme, area.width);
+            if let Some(row_index) = rows
+                .iter()
+                .position(|row| row.item_index == Some(item_index))
+            {
+                let target = row_index.saturating_sub(usize::from(area.height) / 3);
+                let max = rows.len().saturating_sub(usize::from(area.height));
+                state.top = Some(target.min(max));
+            }
         }
         Msg::Key(key) => {
-            state.selection = None;
+            if !(key.code == KeyCode::Char('q') && key.modifiers == KeyModifiers::NONE) {
+                state.selection = None;
+            }
+            state.highlighted_item = None;
             if let Some(search) = &mut state.search
                 && search.editing
             {
@@ -1838,6 +2070,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 KeyCode::Tab => command("transcript.nextRow"),
                 KeyCode::BackTab => command("transcript.prevRow"),
                 KeyCode::Char('/') => command("transcript.search"),
+                KeyCode::Char('q') => command("transcript.quote"),
                 KeyCode::Enter | KeyCode::Char(' ') => command("transcript.toggle"),
                 KeyCode::Esc => vec![Action::Focus(Focus::Composer)],
                 KeyCode::Char('?') => command("help.open"),
@@ -2079,6 +2312,71 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                         text: "Copied last assistant response.".into(),
                     }),
                 ];
+            }
+            if command.id == "transcript.quote" {
+                let target = command.target.or(cx.active);
+                let Some(transcript) = target.and_then(|id| cx.model.transcripts.get(&id)) else {
+                    return vec![Action::Notify(Notice {
+                        level: NoticeLevel::Info,
+                        text: "No active transcript to quote from.".into(),
+                    })];
+                };
+                if let Some(selection) = state.selection {
+                    let area = body(cx.layout.transcript, cx.focus, state.raw_output);
+                    let rows =
+                        all_rows(state, cx.model, cx.active, cx.keymap, cx.theme, area.width);
+                    let quote = selected_text(&rows, selection).trim().to_owned();
+                    if !quote.is_empty() {
+                        let start_row = selection.span().0.0;
+                        let item_index = rows
+                            .get(start_row)
+                            .and_then(|row| row.item_index)
+                            .unwrap_or_else(|| transcript.items.len().saturating_sub(1));
+                        let source = match transcript.items.get(item_index) {
+                            Some(Item::PlanProposal(plan)) => QuoteSource::Plan {
+                                item_index,
+                                request_id: plan.proposal.id.to_string(),
+                                title: plan.proposal.title.clone(),
+                            },
+                            _ => QuoteSource::Assistant { item_index },
+                        };
+                        state.selection = None;
+                        return vec![Action::OpenPicker(picker::Spec {
+                            title: "Quote note (optional, Enter to attach)".into(),
+                            kind: picker::Kind::Input {
+                                initial: String::new(),
+                            },
+                            purpose: Purpose::QuoteComment(QuoteCitation {
+                                source,
+                                quote,
+                                comment: None,
+                            }),
+                        })];
+                    }
+                }
+                let candidates = quote_candidates(transcript);
+                if candidates.is_empty() {
+                    return vec![Action::Notify(Notice {
+                        level: NoticeLevel::Info,
+                        text: "No assistant response or plan to quote yet.".into(),
+                    })];
+                }
+                let items: Vec<picker::Item> = candidates
+                    .iter()
+                    .enumerate()
+                    .map(|(index, citation)| {
+                        picker::Item::new(index.to_string(), citation.picker_label())
+                            .detail(citation.picker_detail())
+                    })
+                    .collect();
+                return vec![Action::OpenPicker(picker::Spec {
+                    title: "Quote from transcript or plan".into(),
+                    kind: picker::Kind::Search {
+                        items: items.into(),
+                        initial: String::new(),
+                    },
+                    purpose: Purpose::QuoteSelect { candidates },
+                })];
             }
             let area = body(cx.layout.transcript, cx.focus, state.raw_output);
             let rows = all_rows(state, cx.model, cx.active, cx.keymap, cx.theme, area.width);
@@ -2359,7 +2657,8 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
             break;
         };
         let highlighted = active_match == Some(row_index)
-            || (cx.focus == Focus::Transcript && row.fold.is_some() && row.fold == state.selected);
+            || (cx.focus == Focus::Transcript && row.fold.is_some() && row.fold == state.selected)
+            || (state.highlighted_item.is_some() && row.item_index == state.highlighted_item);
         let selected = state
             .selection
             .and_then(|selection| selection.columns(row, row_index));
@@ -3086,5 +3385,88 @@ mod tests {
                 .iter()
                 .any(|event| matches!(event, AgentEvent::ReviewResult(result) if result.findings[0].title == "Preserve queued input"))
         );
+    }
+
+    #[test]
+    fn quote_candidates_extract_assistant_lines_and_plan_proposals() {
+        let mut transcript = Transcript::default();
+        transcript.apply(&AgentEvent::UserMessage("Plan the migration".into()));
+        transcript.apply(&AgentEvent::TextDelta(
+            "First keep the existing parser.\nThen add a migration step.".into(),
+        ));
+        let plan_id = hl_core::RequestId::new("plan-1");
+        transcript.apply(&AgentEvent::PlanProposal(PlanProposal {
+            id: plan_id.clone(),
+            title: "Schema migration".into(),
+            summary: "Roll out the new table safely.".into(),
+            steps: vec![
+                PlanItem {
+                    content: "Add backfill job".into(),
+                    status: hl_core::PlanStatus::Pending,
+                },
+                PlanItem {
+                    content: "Switch reads to v2".into(),
+                    status: hl_core::PlanStatus::Pending,
+                },
+            ],
+        }));
+
+        let candidates = quote_candidates(&transcript);
+        assert!(candidates.iter().any(|c| {
+            matches!(
+                &c.source,
+                QuoteSource::Plan {
+                    item_index: 2,
+                    request_id,
+                    title,
+                } if *request_id == plan_id.to_string() && title == "Schema migration"
+            ) && c.quote == "Roll out the new table safely."
+        }));
+        assert!(candidates.iter().any(|c| {
+            matches!(&c.source, QuoteSource::Plan { item_index: 2, .. })
+                && c.quote == "Switch reads to v2"
+        }));
+        assert!(candidates.iter().any(|c| {
+            matches!(&c.source, QuoteSource::Assistant { item_index: 1 })
+                && c.quote == "First keep the existing parser."
+        }));
+        assert!(candidates.iter().any(|c| {
+            matches!(&c.source, QuoteSource::Assistant { item_index: 1 })
+                && c.quote == "First keep the existing parser.\nThen add a migration step."
+        }));
+    }
+
+    #[test]
+    fn format_prompt_with_citations_round_trips_assistant_and_plan_context() {
+        assert_eq!(format_prompt_with_citations(&[], "plain"), "plain");
+
+        let citations = vec![
+            QuoteCitation {
+                source: QuoteSource::Assistant { item_index: 1 },
+                quote: "First keep the existing parser.".into(),
+                comment: Some("Keep backward compatibility".into()),
+            },
+            QuoteCitation {
+                source: QuoteSource::Plan {
+                    item_index: 2,
+                    request_id: "plan-42".into(),
+                    title: "Schema migration".into(),
+                },
+                quote: "Add backfill job\nVerify row counts".into(),
+                comment: None,
+            },
+        ];
+
+        let formatted = format_prompt_with_citations(&citations, "Please adjust step 1.");
+        assert!(formatted.contains("[Quoted context]"));
+        assert!(formatted.contains("- source: assistant_message (item #2)"));
+        assert!(formatted.contains("  quote: \"First keep the existing parser.\""));
+        assert!(formatted.contains("  comment: Keep backward compatibility"));
+        assert!(
+            formatted
+                .contains("- source: plan (id: plan-42, item #3, title: \"Schema migration\")")
+        );
+        assert!(formatted.contains("  quote: |\n    Add backfill job\n    Verify row counts\n"));
+        assert!(formatted.ends_with("[/Quoted context]\n\nPlease adjust step 1."));
     }
 }
