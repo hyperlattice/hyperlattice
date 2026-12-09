@@ -223,6 +223,22 @@ def main():
         output['summary']['baseline']['peak_rss_bytes']['median']
         / output['summary']['candidate']['peak_rss_bytes']['median']
     )
+    output['paired_improvement_ratio'] = {}
+    for op in ('focus', 'rename', 'wait', 'peak_rss_bytes'):
+        values = []
+        for baseline, candidate in zip(results['baseline'], results['candidate']):
+            if op == 'peak_rss_bytes':
+                baseline_value = baseline[op]
+                candidate_value = candidate[op]
+            else:
+                baseline_value = baseline[op]['microseconds_per_operation']
+                candidate_value = candidate[op]['microseconds_per_operation']
+            values.append(baseline_value / candidate_value)
+        output['paired_improvement_ratio'][op] = {
+            'median': statistics.median(values),
+            'min': min(values),
+            'max': max(values),
+        }
     output['response_shapes_match'] = output['summary']['baseline']['response_shapes'] == output['summary']['candidate']['response_shapes']
     text = json.dumps(output, indent=2)
     if args.json_out:
