@@ -1188,6 +1188,7 @@ impl Client {
                     id,
                     tool_call: item,
                     title,
+                    detail: command.map(str::to_owned),
                     options,
                 });
             }
@@ -2007,6 +2008,7 @@ mod tests {
         let AgentEvent::PermissionRequest {
             id,
             tool_call,
+            detail,
             options,
             ..
         } = watch.agent().await
@@ -2014,6 +2016,7 @@ mod tests {
             panic!("expected an approval request");
         };
         assert_eq!(tool_call, Some(ToolCallId::new("c1")));
+        assert_eq!(detail.as_deref(), Some("echo hi > hello.txt"));
         let ids: Vec<&str> = options.iter().map(|option| option.id.as_str()).collect();
         assert_eq!(ids, ["accept", "acceptForSession", "decline"]);
         handle
