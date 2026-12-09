@@ -175,7 +175,9 @@ pub async fn run(
     if save_prompt_history {
         load_prompt_history(paths.prompt_history(), actions.clone());
     }
+    let stopped = engine.stopped;
     tokio::spawn(pump_engine(engine.events, actions.clone()));
+    let finish_hooks = FinishHooks::default();
     tokio::spawn(pump_ticks(actions.clone()));
 
     let (input, input_control) = mpsc::unbounded_channel();
@@ -187,14 +189,21 @@ pub async fn run(
             actions: &actions,
             engine: &engine.commands,
             input: &input,
+            finish_hooks: &finish_hooks,
         },
         &paths,
         color_depth,
     );
-    tokio::select! {
+    let result = tokio::select! {
         result = app => result,
         result = pump_input(actions.clone(), input_control) => Ok(result?),
+    };
+    let _ = engine.commands.send(EngineCommand::Shutdown);
+    finish_hooks.stop().await;
+    if let Some(stopped) = stopped {
+        let _ = timeout(hl_engine::SHUTDOWN_WAIT, stopped).await;
     }
+    result
 }
 
 fn load_prompt_history(path: PathBuf, actions: ActionSender) {
@@ -232,6 +241,27 @@ struct Channels<'a> {
     actions: &'a ActionSender,
     engine: &'a mpsc::UnboundedSender<EngineCommand>,
     input: &'a mpsc::UnboundedSender<InputControl>,
+    finish_hooks: &'a FinishHooks,
+}
+
+/// Finish hooks still running, so quitting can stop them before exit.
+#[derive(Default)]
+struct FinishHooks {
+    cancel: Arc<AtomicBool>,
+    running: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
+}
+
+impl FinishHooks {
+    async fn stop(&self) {
+        self.cancel.store(true, Ordering::SeqCst);
+        let running = std::mem::take(&mut *self.running.lock().unwrap_or_else(|e| e.into_inner()));
+        let _ = timeout(hl_engine::SHUTDOWN_WAIT, async {
+            for handle in running {
+                let _ = handle.await;
+            }
+        })
+        .await;
+    }
 }
 
 fn tick_needs_redraw(state: &AppState, now: chrono::DateTime<Utc>) -> bool {
@@ -286,6 +316,7 @@ async fn event_loop(
         actions,
         engine,
         input,
+        finish_hooks,
     } = channels;
     let mut shells = HashMap::<shell::PaneId, ShellProcess>::new();
     let mut pr_watches = PrWatchHandles::default();
@@ -573,9 +604,19 @@ async fn event_loop(
                 Effect::Git(git_action) => {
                     let actions = actions.clone();
                     let data = paths.data.clone();
-                    tokio::task::spawn_blocking(move || {
-                        run_git_action(git_action, &actions, &data);
+                    let finishing = matches!(git_action, GitAction::FinishWorktree { .. });
+                    let cancel = Arc::clone(&finish_hooks.cancel);
+                    let handle = tokio::task::spawn_blocking(move || {
+                        run_git_action(git_action, &actions, &data, &cancel);
                     });
+                    if finishing {
+                        let mut running = finish_hooks
+                            .running
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        running.retain(|handle| !handle.is_finished());
+                        running.push(handle);
+                    }
                     None
                 }
                 Effect::CopyText(text) => {
@@ -2094,7 +2135,7 @@ async fn edit_in_external_editor(
     }
 }
 
-fn run_git_action(git_action: GitAction, actions: &ActionSender, data: &Path) {
+fn run_git_action(git_action: GitAction, actions: &ActionSender, data: &Path, cancel: &AtomicBool) {
     let notify = |level, text: String| {
         let _ = actions.send(Action::Notify(Notice { level, text }));
     };
@@ -2290,7 +2331,7 @@ fn run_git_action(git_action: GitAction, actions: &ActionSender, data: &Path) {
                     &hook,
                     hl_engine::worktree::HookEvent::Finish,
                     &context,
-                    &AtomicBool::new(false),
+                    cancel,
                 ) {
                     notify(NoticeLevel::Error, format!("{err}. The worktree was kept."));
                     return;
@@ -2353,7 +2394,7 @@ fn run_git_action(git_action: GitAction, actions: &ActionSender, data: &Path) {
                     let _ = actions.send(Action::WorktreeHooksReviewed {
                         root,
                         fingerprint,
-                        hooks: config.hook_lines(),
+                        hooks: config.hook_reviews(),
                     });
                 }
             },
@@ -3532,6 +3573,7 @@ mod tests {
             },
             &actions,
             data.path(),
+            &AtomicBool::new(false),
         );
         assert!(!wt.exists());
         let branches = git_command(&root)
@@ -3566,6 +3608,7 @@ mod tests {
             },
             &actions,
             data.path(),
+            &AtomicBool::new(false),
         );
         assert!(wt.exists());
         let mut finished = false;
@@ -3595,6 +3638,7 @@ mod tests {
             },
             &actions,
             data.path(),
+            &AtomicBool::new(false),
         );
         assert!(wt.exists());
         let mut finished = false;
@@ -3626,6 +3670,7 @@ mod tests {
             },
             &actions,
             data.path(),
+            &AtomicBool::new(false),
         );
         assert!(wt.exists());
         let branches = git_command(&root)
@@ -3671,6 +3716,7 @@ mod tests {
             },
             &actions,
             data.path(),
+            &AtomicBool::new(false),
         );
         assert!(!root.join("pwned").exists());
         assert!(!wt.exists());
@@ -3695,6 +3741,7 @@ mod tests {
             GitAction::ReviewWorktreeHooks { root: root.clone() },
             &actions,
             data.path(),
+            &AtomicBool::new(false),
         );
         let Ok(Action::WorktreeHooksReviewed {
             fingerprint, hooks, ..
@@ -3702,7 +3749,13 @@ mod tests {
         else {
             panic!("expected a review");
         };
-        assert_eq!(hooks, ["run_on_create (timeout 300s): make setup"]);
+        assert_eq!(
+            hooks,
+            [(
+                "run_on_create (timeout 300s, 10 characters)".to_owned(),
+                "make setup".to_owned()
+            )]
+        );
         std::fs::write(&config, "[worktree]\nrun_on_create = \"make evil\"\n").unwrap();
         run_git_action(
             GitAction::TrustWorktreeHooks {
@@ -3711,6 +3764,7 @@ mod tests {
             },
             &actions,
             data.path(),
+            &AtomicBool::new(false),
         );
         let loaded = hl_engine::worktree::load(&root).unwrap();
         assert!(!hl_engine::worktree::is_trusted(
@@ -3726,9 +3780,58 @@ mod tests {
             },
             &actions,
             data.path(),
+            &AtomicBool::new(false),
         );
         let loaded = hl_engine::worktree::load(&root).unwrap();
         assert!(hl_engine::worktree::is_trusted(data.path(), &root, &loaded));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn quitting_cancels_running_finish_hooks_and_keeps_the_worktree() {
+        let (_dir, root) = repo();
+        std::fs::write(
+            root.join(".hyperlattice.toml"),
+            "[worktree]\nrun_on_finish = \"sleep 30\"\n",
+        )
+        .unwrap();
+        let wt = root.join(".worktrees").join("quit");
+        git_ok(
+            &root,
+            &["worktree", "add", "-b", "quit", wt.to_str().unwrap()],
+        );
+        let (actions, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let data = tempfile::tempdir().unwrap();
+        trust_worktree_hooks(data.path(), &root);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let setter = Arc::clone(&cancel);
+        let flip = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            setter.store(true, Ordering::SeqCst);
+        });
+        let started = Instant::now();
+        run_git_action(
+            GitAction::FinishWorktree {
+                session: SessionId::random(),
+                cwd: wt.clone(),
+                root: root.clone(),
+                branch: "quit".into(),
+            },
+            &actions,
+            data.path(),
+            &cancel,
+        );
+        flip.join().unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        assert!(wt.exists());
+        let mut cancelled = false;
+        while let Ok(action) = rx.try_recv() {
+            if let Action::Notify(notice) = action {
+                cancelled |=
+                    notice.level == NoticeLevel::Error && notice.text.contains("cancelled");
+            }
+        }
+        assert!(cancelled);
     }
 
     #[cfg(unix)]
@@ -3762,6 +3865,7 @@ mod tests {
             },
             &actions,
             data.path(),
+            &AtomicBool::new(false),
         );
         assert!(!wt.exists());
         assert_eq!(
@@ -3807,6 +3911,7 @@ mod tests {
             },
             &actions,
             data.path(),
+            &AtomicBool::new(false),
         );
         assert!(wt.exists());
         let mut finished = false;
@@ -3856,6 +3961,7 @@ mod tests {
             },
             &actions,
             data.path(),
+            &AtomicBool::new(false),
         );
         assert!(started.elapsed() < std::time::Duration::from_secs(10));
         assert!(wt.exists());

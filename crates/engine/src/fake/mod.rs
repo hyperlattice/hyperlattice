@@ -41,6 +41,7 @@ pub fn spawn(options: FakeOptions) -> EngineHandle {
     EngineHandle {
         commands: command_tx,
         events: event_rx,
+        stopped: None,
     }
 }
 

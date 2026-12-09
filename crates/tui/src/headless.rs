@@ -368,14 +368,14 @@ async fn execute(
             let now = Instant::now();
             if now >= deadline {
                 let _ = engine.commands.send(EngineCommand::CancelTurn { session });
-                let _ = engine.commands.send(EngineCommand::Shutdown);
+                engine.shutdown().await;
                 bail!("headless run timed out");
             }
             match timeout(deadline - now, engine.events.recv()).await {
                 Ok(next) => next,
                 Err(_) => {
                     let _ = engine.commands.send(EngineCommand::CancelTurn { session });
-                    let _ = engine.commands.send(EngineCommand::Shutdown);
+                    engine.shutdown().await;
                     bail!("headless run timed out");
                 }
             }
@@ -383,7 +383,7 @@ async fn execute(
             engine.events.recv().await
         };
         let Some(event) = next else {
-            let _ = engine.commands.send(EngineCommand::Shutdown);
+            engine.shutdown().await;
             bail!("engine stopped during the run");
         };
         match event {
@@ -480,7 +480,7 @@ async fn execute(
             _ => {}
         }
     }
-    let _ = engine.commands.send(EngineCommand::Shutdown);
+    engine.shutdown().await;
     if !options.json && !ends_with_newline {
         println!();
     }
