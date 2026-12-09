@@ -1,7 +1,11 @@
 use crate::process::git_command;
+#[cfg(target_os = "macos")]
 use sha2::{Digest as _, Sha256};
+#[cfg(target_os = "macos")]
 use std::ffi::OsString;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(target_os = "macos")]
+use std::path::PathBuf;
 
 pub fn create(root: &Path, branch: &str, target: &Path) -> Result<(), String> {
     let resolved;
@@ -51,6 +55,7 @@ fn command_error(output: &std::process::Output) -> String {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn git_stdout(root: &Path, args: &[&str]) -> Option<String> {
     let output = git_command().current_dir(root).args(args).output().ok()?;
     output
