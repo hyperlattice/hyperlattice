@@ -2196,6 +2196,29 @@ fn run_git_action(git_action: GitAction, actions: &ActionSender) {
                     return;
                 }
             }
+            let finish_hook = match hl_engine::worktree::load(&root) {
+                Ok(config) => config.run_on_finish,
+                Err(err) => {
+                    notify(NoticeLevel::Error, format!("{err}; the worktree was kept."));
+                    return;
+                }
+            };
+            if let Some(hook) = finish_hook {
+                let context = hl_engine::worktree::HookContext {
+                    project_root: root.clone(),
+                    worktree_root: cwd.clone(),
+                    branch: branch.clone(),
+                    session,
+                };
+                if let Err(err) = hl_engine::worktree::run_hook(
+                    &hook,
+                    hl_engine::worktree::HookEvent::Finish,
+                    &context,
+                ) {
+                    notify(NoticeLevel::Error, format!("{err}. The worktree was kept."));
+                    return;
+                }
+            }
             let removed = git_command(&root)
                 .args(["worktree", "remove"])
                 .arg(&cwd)
@@ -3259,6 +3282,135 @@ mod tests {
             finished |= matches!(action, Action::WorktreeFinished { .. });
         }
         assert!(!finished);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn finish_worktree_runs_the_finish_hook_before_cleanup() {
+        let (_dir, root) = repo();
+        let log = root.join("finish.log");
+        std::fs::write(
+            root.join(".hyperlattice.toml"),
+            format!(
+                "[worktree]\nrun_on_finish = \"test -d \\\"$HYPERLATTICE_WORKTREE_ROOT\\\" && echo \\\"$HYPERLATTICE_WORKTREE_EVENT $HYPERLATTICE_BRANCH $HYPERLATTICE_SESSION_ID $PWD\\\" > {}\"\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        let wt = root.join(".worktrees").join("hooked");
+        git_ok(
+            &root,
+            &["worktree", "add", "-b", "hooked", wt.to_str().unwrap()],
+        );
+        let session = SessionId::random();
+        let (actions, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        run_git_action(
+            GitAction::FinishWorktree {
+                session,
+                cwd: wt.clone(),
+                root: root.clone(),
+                branch: "hooked".into(),
+            },
+            &actions,
+        );
+        assert!(!wt.exists());
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap(),
+            format!(
+                "finish hooked {session} {}\n",
+                std::fs::canonicalize(&root)
+                    .unwrap()
+                    .join(".worktrees/hooked")
+                    .display()
+            )
+        );
+        let mut finished = false;
+        while let Ok(action) = rx.try_recv() {
+            finished |= matches!(action, Action::WorktreeFinished { session: id } if id == session);
+        }
+        assert!(finished);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failing_finish_hooks_keep_the_worktree_and_report_an_error() {
+        let (_dir, root) = repo();
+        std::fs::write(
+            root.join(".hyperlattice.toml"),
+            "[worktree]\nrun_on_finish = { command = \"echo still running >&2; exit 4\", timeout_secs = 5 }\n",
+        )
+        .unwrap();
+        let wt = root.join(".worktrees").join("kept");
+        git_ok(
+            &root,
+            &["worktree", "add", "-b", "kept", wt.to_str().unwrap()],
+        );
+        let (actions, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        run_git_action(
+            GitAction::FinishWorktree {
+                session: SessionId::random(),
+                cwd: wt.clone(),
+                root: root.clone(),
+                branch: "kept".into(),
+            },
+            &actions,
+        );
+        assert!(wt.exists());
+        let mut finished = false;
+        let mut errors = Vec::new();
+        while let Ok(action) = rx.try_recv() {
+            match action {
+                Action::WorktreeFinished { .. } => finished = true,
+                Action::Notify(notice) if notice.level == NoticeLevel::Error => {
+                    errors.push(notice.text);
+                }
+                _ => {}
+            }
+        }
+        assert!(!finished);
+        assert!(
+            errors
+                .iter()
+                .any(|text| text.contains("exit code 4") && text.contains("still running")),
+            "{errors:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn finish_hooks_time_out_and_keep_the_worktree() {
+        let (_dir, root) = repo();
+        std::fs::write(
+            root.join(".hyperlattice.toml"),
+            "[worktree]\nrun_on_finish = { command = \"sleep 30\", timeout_secs = 1 }\n",
+        )
+        .unwrap();
+        let wt = root.join(".worktrees").join("slow");
+        git_ok(
+            &root,
+            &["worktree", "add", "-b", "slow", wt.to_str().unwrap()],
+        );
+        let (actions, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let started = std::time::Instant::now();
+        run_git_action(
+            GitAction::FinishWorktree {
+                session: SessionId::random(),
+                cwd: wt.clone(),
+                root: root.clone(),
+                branch: "slow".into(),
+            },
+            &actions,
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        assert!(wt.exists());
+        let mut timed_out = false;
+        while let Ok(action) = rx.try_recv() {
+            if let Action::Notify(notice) = action {
+                timed_out |=
+                    notice.level == NoticeLevel::Error && notice.text.contains("timed out");
+            }
+        }
+        assert!(timed_out);
     }
 
     #[cfg(unix)]

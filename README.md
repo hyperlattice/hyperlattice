@@ -112,6 +112,18 @@ cat prompt.md | hyperlattice exec -
 
 The command prints only the assistant's text, uses the current folder as the project, and defaults to the agent's automatic workspace permission mode. Use `-` as the prompt to read it from standard input, or `--output-last-message answer.md` to save the final reply. Use `--account`, `--cwd`, `--model`, `--effort`, `--permission read-only`, or `--permission full-access` to override the run. Add `--worktree` to run in a new Git worktree, optionally with `--branch <name>`. Add `--json` to print only newline-delimited JSON on standard output: a `turn_started` line with session metadata, one `agent` line per agent event, and a final `result` line with `success`, `response`, `session`, `error` and token/cost `usage` when the agent reports it. Pass that session id back with `--session <uuid>` to continue the same chat instead of creating a new one; repeat `--session` to run the same prompt sequentially across several existing chats, with one JSON result per target; add `--jobs <n>` with `--json` to run up to `n` targets concurrently. Use `--last` to continue the most recent chat, or use `--fork <uuid>` to branch a copy of an existing chat. Repeat `--image <path>` or `--file <path>` to attach inputs to the prompt. The exit code is nonzero when the run fails.
 
+A repository can configure worktree behavior in a `[worktree]` section of `.hyperlattice.toml` at the project root:
+
+```toml
+[worktree]
+default_worktree = true          # new chats start in a fresh Git worktree
+timeout_secs = 300               # default limit for each hook
+run_on_create = "npm ci"         # runs in the new worktree before the agent starts
+run_on_finish = { command = "docker compose down", timeout_secs = 60 }
+```
+
+`run_on_create` runs after `git worktree add`; prompts sent while it runs are queued until it ends. `run_on_finish` runs in the worktree after the clean-and-merged checks pass and before `git worktree remove`; if it fails or times out, the worktree is kept. Hooks run through `/bin/sh -c` (`cmd /C` on Windows) with `HYPERLATTICE_PROJECT_ROOT`, `HYPERLATTICE_WORKTREE_ROOT`, `HYPERLATTICE_BRANCH`, `HYPERLATTICE_SESSION_ID`, and `HYPERLATTICE_WORKTREE_EVENT` (`create` or `finish`) set. A hook that exits nonzero or times out is reported as an error notice that includes the end of its output. When `default_worktree` is set but a worktree cannot be created, the chat starts in the project folder with a warning.
+
 Recurring prompt automations build on `exec` and run in a background scheduler:
 
 ```sh
