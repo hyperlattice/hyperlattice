@@ -219,7 +219,7 @@ def main():
             'warm_total_speedup': direct_median / warm_median,
             'warm_ready_speedup': direct_ready_median / warm_ready_median,
         })
-        accounting = 'each cold sample starts after deleting the private cache; warm samples explicitly reuse it; total_ms includes creation, first git status, and cleanup; cache_wait_ms is completed before the next sample but excluded from total_ms because cache warming is asynchronous in normal use'
+        accounting = 'each cold sample starts after deleting the private cache; warm samples explicitly reuse it; total_ms includes creation, first git status, and cleanup; cache_wait_ms is completed before the next sample and excluded from total_ms because cache warming is asynchronous in normal use; total_with_wait_ms includes it'
     else:
         moving_median = total(moving_head)['median']
         moving_wait_median = metric(moving_head, 'total_with_wait_ms')['median']
@@ -231,7 +231,7 @@ def main():
             'moving_head_total_with_wait_speedup': direct_median / moving_wait_median,
             'moving_head_ready_speedup': direct_ready_median / moving_ready_median,
         })
-        accounting = 'the cache is primed at the prior commit, then each measured cached operation happens after one new commit; direct and cached operations at the same HEAD include creation, first git status, and cleanup; cache_wait_ms is completed before the next commit but excluded from total_ms because cache warming is asynchronous in normal use'
+        accounting = 'the cache is primed at the prior commit, then each measured cached operation happens after one new commit; direct and cached operations at the same HEAD include creation, first git status, and cleanup; cache_wait_ms is completed before the next commit and excluded from total_ms because cache warming is asynchronous in normal use; total_with_wait_ms includes it'
     result = {
         'fixture': {'repo': str(root), 'files': args.files, 'file_bytes': args.file_bytes, 'scenario': args.scenario, 'moving_changes': args.moving_changes},
         'binary': str(binary),
