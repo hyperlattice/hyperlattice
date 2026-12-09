@@ -180,6 +180,9 @@ impl ContextStore {
         after_sequence: u64,
         limit: usize,
     ) -> Result<Vec<ContextUpdate>> {
+        if after_sequence > i64::MAX as u64 {
+            return Ok(Vec::new());
+        }
         let mut statement = self.connection.prepare_cached(
             "SELECT id, kind, key, worker, updated_at
              FROM context_events

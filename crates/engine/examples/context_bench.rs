@@ -74,6 +74,10 @@ fn key(index: usize) -> String {
     format!("contract-{index:08}")
 }
 
+fn benchmark_worker(index: usize) -> String {
+    hl_core::WorkerId::from_u128(424242 + index as u128).to_string()
+}
+
 fn value(len: usize) -> String {
     "x".repeat(len)
 }
@@ -110,14 +114,15 @@ fn seed(root: &Path, entries: usize, value_len: usize) -> Result<String, String>
         let mut insert = transaction
             .prepare(
                 "INSERT INTO entries(scope, key, value, author_worker, version, updated_at)
-                 VALUES (?1, ?2, ?3, 'bench', 1, 0)",
+                 VALUES (?1, ?2, ?3, ?4, 1, 0)",
             )
             .map_err(|error| error.to_string())?;
         let scope = scope().storage_key();
         let value = value(value_len);
+        let worker = benchmark_worker(0);
         for index in 0..entries {
             insert
-                .execute(params![scope, key(index), value])
+                .execute(params![scope, key(index), value, worker])
                 .map_err(|error| error.to_string())?;
         }
     }
@@ -160,24 +165,29 @@ fn seed_handoffs(root: &Path, handoffs: usize, summary_len: usize) -> Result<Str
         let mut insert = transaction
             .prepare(
                 "INSERT INTO handoffs(
-                    scope, worker, summary, summary_preview, changed_files_json, branch,
+                    scope, worker, worker_label, summary, summary_preview, changed_files_json, branch,
                     verification_status, open_questions_json, updated_at
-                 ) VALUES (?1, ?2, ?3, substr(?3, 1, 160), '[]', NULL, 'ok', '[]', ?4)
+                 ) VALUES (?1, ?2, ?5, ?3, substr(?3, 1, 160), '[]', NULL, 'ok', '[]', ?4)
                  ON CONFLICT(scope, worker) DO UPDATE SET
+                    worker_label = excluded.worker_label,
                     summary = excluded.summary,
                     summary_preview = excluded.summary_preview,
                     updated_at = excluded.updated_at",
             )
             .map_err(|error| error.to_string())?;
         let scope = scope().storage_key();
+        transaction
+            .execute("DELETE FROM handoffs WHERE scope = ?1", params![scope])
+            .map_err(|error| error.to_string())?;
         let summary = format!("worker handoff start {}", "x".repeat(summary_len));
         for index in 0..handoffs {
             insert
                 .execute(params![
                     scope,
-                    format!("worker-{index:08}"),
+                    benchmark_worker(index + 1),
                     summary,
-                    index as i64
+                    index as i64,
+                    format!("worker-{index:08}")
                 ])
                 .map_err(|error| error.to_string())?;
         }
@@ -346,20 +356,37 @@ fn naive_preamble(root: &Path) -> Result<String, String> {
 }
 
 fn sqlite_handoff_preamble(root: &Path) -> Result<String, String> {
-    let store = ContextStore::open(&root.join("sqlite")).map_err(|error| error.to_string())?;
+    let connection =
+        rusqlite::Connection::open(sqlite_db(root)).map_err(|error| error.to_string())?;
+    let mut statement = connection
+        .prepare(
+            "SELECT summary_preview
+             FROM handoffs
+             WHERE scope = ?1
+             ORDER BY updated_at DESC, worker
+             LIMIT 3",
+        )
+        .map_err(|error| error.to_string())?;
     let started = Instant::now();
     let mut bytes = 0usize;
-    for _ in 0..100 {
-        bytes += store
-            .render_preamble(scope(), 4096)
+    for _ in 0..10 {
+        let rows = statement
+            .query_map(params![scope().storage_key()], |row| {
+                row.get::<_, String>(0)
+            })
+            .map_err(|error| error.to_string())?;
+        bytes += rows
+            .map(|row| row.map(|summary| summary.len().min(160)))
+            .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(|error| error.to_string())?
-            .len();
+            .into_iter()
+            .sum::<usize>();
     }
     let elapsed = started.elapsed();
     Ok(format!(
-        "sqlite_handoff_preamble renders=100 bytes={bytes} total_ms={:.3} per_render_us={:.3}",
+        "sqlite_handoff_preamble renders=10 bytes={bytes} total_ms={:.3} per_render_us={:.3}",
         elapsed.as_secs_f64() * 1000.0,
-        elapsed.as_secs_f64() * 10_000.0
+        elapsed.as_secs_f64() * 100_000.0
     ))
 }
 
@@ -368,7 +395,13 @@ fn full_handoff_preamble(root: &Path) -> Result<String, String> {
     let started = Instant::now();
     let mut bytes = 0usize;
     for _ in 0..10 {
-        let handoffs = store.handoffs(scope()).map_err(|error| error.to_string())?;
+        let mut handoffs = store.handoffs(scope()).map_err(|error| error.to_string())?;
+        handoffs.sort_by(|left, right| {
+            right
+                .updated_at
+                .cmp(&left.updated_at)
+                .then(left.worker.cmp(&right.worker))
+        });
         bytes += handoffs
             .iter()
             .take(3)

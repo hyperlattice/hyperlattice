@@ -108,7 +108,11 @@ pub(super) fn list(store: &mut ContextStore, scope: ContextScopeArgs, json: bool
                 result.and_then(|()| {
                     let stdout = std::io::stdout();
                     let mut out = stdout.lock();
-                    serde_json::to_writer(&mut out, &entry).map_err(std::io::Error::other)?;
+                    out.write_all(
+                        json_terminal_safe(&entry)
+                            .map_err(std::io::Error::other)?
+                            .as_bytes(),
+                    )?;
                     out.write_all(b"\n")?;
                     out.flush()
                 })

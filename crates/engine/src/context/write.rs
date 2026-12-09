@@ -100,7 +100,7 @@ impl ContextStore {
         migrate_context_schema(&mut connection)?;
         connection.execute_batch(
             "CREATE INDEX IF NOT EXISTS handoffs_scope_preamble
-                ON handoffs(scope, updated_at DESC, worker, verification_status, summary_preview);",
+                ON handoffs(scope, updated_at DESC, worker, worker_label, verification_status, summary_preview);",
         )?;
         Ok(Self { connection })
     }
@@ -214,6 +214,9 @@ impl ContextStore {
         author_worker: Option<&WorkerId>,
     ) -> Result<ContextEntry> {
         validate_key(key)?;
+        if author_worker.is_some_and(|worker| worker.0.is_nil()) {
+            return Err(invalid("entry author worker cannot be the nil UUID"));
+        }
         let scope_key = scope.storage_key();
         let author = author_worker.map(ToString::to_string);
         let now = now_ms();
@@ -256,6 +259,9 @@ impl ContextStore {
         entries: impl IntoIterator<Item = (String, String)>,
         author_worker: Option<&WorkerId>,
     ) -> Result<usize> {
+        if author_worker.is_some_and(|worker| worker.0.is_nil()) {
+            return Err(invalid("entry author worker cannot be the nil UUID"));
+        }
         let scope_key = scope.storage_key();
         let author = author_worker.map(ToString::to_string);
         let now = now_ms();
