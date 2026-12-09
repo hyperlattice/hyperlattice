@@ -4,7 +4,7 @@
 The throughput workload writes an exact number of bytes into panes and waits until
 the server reports those bytes parsed. Peak RSS samples the server process tree.
 """
-import argparse, fcntl, json, os, pty, select, socket, statistics, struct, subprocess, tempfile, termios, threading, time
+import argparse, fcntl, hashlib, json, os, pty, select, socket, statistics, struct, subprocess, tempfile, termios, threading, time
 from pathlib import Path
 
 def run(cmd, **kw):
@@ -24,31 +24,31 @@ def wait_file(path, timeout=5):
         time.sleep(.01)
     raise TimeoutError(f"waiting for {path}")
 
-def statm_rss(pid):
-    try:
-        return int(Path(f'/proc/{pid}/statm').read_text().split()[1]) * os.sysconf('SC_PAGE_SIZE')
-    except (FileNotFoundError, IndexError, ValueError):
-        return 0
+def process_rows():
+    result = run(['ps', '-axo', 'pid=,ppid=,rss='])
+    if result.returncode != 0:
+        return {}
+    rows = {}
+    for line in result.stdout.splitlines():
+        parts = line.split()
+        if len(parts) >= 3:
+            try:
+                rows[int(parts[0])] = (int(parts[1]), int(parts[2]) * 1024)
+            except ValueError:
+                pass
+    return rows
 
 def process_tree(root):
-    parents = {}
-    for entry in Path('/proc').iterdir():
-        if not entry.name.isdigit():
-            continue
-        try:
-            stat = (entry / 'stat').read_text()
-            parents[int(entry.name)] = int(stat[stat.rfind(')') + 2:].split()[1])
-        except (FileNotFoundError, ProcessLookupError, IndexError, ValueError, PermissionError):
-            pass
+    rows = process_rows()
     seen = {root}
     changed = True
     while changed:
         changed = False
-        for pid, ppid in parents.items():
+        for pid, (ppid, _rss) in rows.items():
             if ppid in seen and pid not in seen:
                 seen.add(pid)
                 changed = True
-    return seen
+    return seen, rows
 
 class RssSampler:
     def __init__(self, pid):
@@ -61,9 +61,9 @@ class RssSampler:
         self.thread = threading.Thread(target=self.loop, daemon=True)
     def loop(self):
         while not self.stop.is_set():
-            tree = process_tree(self.pid)
-            total = sum(statm_rss(pid) for pid in tree)
-            server = statm_rss(self.pid)
+            tree, rows = process_tree(self.pid)
+            total = sum(rows.get(pid, (0, 0))[1] for pid in tree)
+            server = rows.get(self.pid, (0, 0))[1]
             self.peak = max(self.peak, total)
             self.server_peak = max(self.server_peak, server)
             self.children_peak = max(self.children_peak, total - server)
@@ -76,9 +76,9 @@ class RssSampler:
         self.stop.set()
         self.thread.join()
         # Sample once more after the workload completes.
-        tree = process_tree(self.pid)
-        total = sum(statm_rss(pid) for pid in tree)
-        server = statm_rss(self.pid)
+        tree, rows = process_tree(self.pid)
+        total = sum(rows.get(pid, (0, 0))[1] for pid in tree)
+        server = rows.get(self.pid, (0, 0))[1]
         self.peak = max(self.peak, total)
         self.server_peak = max(self.server_peak, server)
         self.children_peak = max(self.children_peak, total - server)
@@ -195,34 +195,40 @@ class PaneProbe:
     def close(self):
         self.sock.close()
 
-def validate_output_shape(binary, home, session, pane, bytes_per_pane, cols, workload):
-    text = cli(binary, home, 'capture', '--session', session, '--block', pane, '--format', 'text')
-    lines = [line for line in text.splitlines() if line]
-    if not lines:
+def expected_visible_bytes(count, workload):
+    if workload == 'uniform':
+        return b'x' * count
+    alphabet = b'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'
+    return bytes(alphabet[index % len(alphabet)] for index in range(count))
+
+
+def validate_output_shape(binary, home, session, pane, bytes_per_pane, cols, workload, full_stream=True):
+    # Unwrapping joins soft-wrapped terminal rows, letting us validate the
+    # actual byte sequence rather than only row widths. Intermediate rows are
+    # full for these printable workloads, so trailing whitespace exists only as
+    # padding after the final row.
+    text = cli(binary, home, 'capture', '--session', session, '--block', pane, '--format', 'text', '--unwrap')
+    captured = ''.join(line.rstrip() for line in text.splitlines() if line.rstrip())
+    if not captured:
         return 'capture had no output rows'
-    if workload in ('mixed', 'styled'):
-        if any(not line.isalnum() for line in lines):
-            return 'capture contained rows other than mixed printable terminal output'
-    elif any(set(line) != {'x'} for line in lines):
-        return 'capture contained rows other than x-only terminal output'
-    visible_bytes = bytes_per_pane - (5 if workload == 'styled' else 0)
-    expected_last = visible_bytes % cols or cols
-    if any(len(line) != cols for line in lines[:-1]):
-        return f"capture contained a non-final row with a width other than {cols}"
-    if len(lines[-1]) != expected_last:
-        return f'final row width {len(lines[-1])} != {expected_last}'
-    if workload in ('mixed', 'styled'):
-        end = visible_bytes
-        alphabet = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'
-        for line in reversed(lines):
-            start = end - len(line)
-            expected = ''.join(alphabet[(start + index) % len(alphabet)] for index in range(len(line)))
-            if line != expected:
-                return 'capture did not contain the exact mixed byte stream in terminal order'
-            end = start
+    visible = bytes_per_pane - (5 if workload == 'styled' else 0)
+    expected = expected_visible_bytes(visible, workload).decode('ascii')
+    def mismatch_detail(kind, actual, wanted):
+        common = next((index for index, pair in enumerate(zip(actual, wanted)) if pair[0] != pair[1]), min(len(actual), len(wanted)))
+        return (
+            f'{kind}: captured_len={len(actual)} expected_len={len(wanted)} first_diff={common} '
+            f'captured_at={actual[max(0, common - 8):common + 16]!r} expected_at={wanted[max(0, common - 8):common + 16]!r}'
+        )
+    if full_stream:
+        if captured != expected:
+            return mismatch_detail('unwrapped capture differed from the complete expected stream', captured, expected)
+    else:
+        tail_length = min(len(captured), visible)
+        if captured[-tail_length:] != expected[-tail_length:]:
+            return mismatch_detail('unwrapped capture differed from the expected retained stream tail', captured[-tail_length:], expected[-tail_length:])
     return None
 
-def throughput(binary, home, session, panes, bytes_per_pane, sampler, workload):
+def throughput(binary, home, session, panes, bytes_per_pane, sampler, workload, scrollback):
     chunk = 8192
     writes = bytes_per_pane // chunk
     if writes * chunk != bytes_per_pane:
@@ -257,15 +263,24 @@ def throughput(binary, home, session, panes, bytes_per_pane, sampler, workload):
     if remaining:
         raise RuntimeError(f'throughput timed out waiting for {len(remaining)} panes')
     errors = 0
+    validation_errors = []
     exact = 0
     completed = 0
     for pane in targets:
         info = inspect_pane(binary, home, pane)
         completed += info.get('output_bytes', 0)
         exact += info.get('output_bytes') == expected
-        shape_error = validate_output_shape(binary, home, session, pane, bytes_per_pane, int(info.get("cols", 80)), workload)
+        cols = int(info.get("cols", 80))
+        visible = bytes_per_pane - (5 if workload == 'styled' else 0)
+        # Once output exceeds configured scrollback, the beginning of the
+        # stream has necessarily been evicted. The retained suffix is still
+        # deterministic, so validate that exact suffix rather than weakening
+        # stress validation to shape-only checks.
+        full_stream = (visible + cols - 1) // cols <= scrollback
+        shape_error = validate_output_shape(binary, home, session, pane, bytes_per_pane, cols, workload, full_stream)
         if shape_error:
             errors += 1
+            validation_errors.append({'pane': pane, 'error': shape_error})
     for pane in targets:
         run([binary, '--home', home, 'mux', 'pane', 'close', pane, '--session', session], timeout=5)
     return {
@@ -277,6 +292,7 @@ def throughput(binary, home, session, panes, bytes_per_pane, sampler, workload):
         'exact_panes': exact,
         'pane_count': panes,
         'errors': errors,
+        'validation_errors': validation_errors,
     }
 
 def attach_latency(binary, home, session):
@@ -338,14 +354,18 @@ def one_iteration(binary, panes, bytes_per_pane, scrollback, workload):
             pane = cli(binary, home, 'run', '--session', session, '--shell-none=none', '--', writer, '0', release, writer_mode(workload)).strip().splitlines()[-1]
             create_latency = time.perf_counter() - create_start
             run([binary, '--home', home, 'mux', 'pane', 'close', pane, '--session', session], timeout=5)
-            attach = attach_latency(binary, home, session)
             with RssSampler(server.pid) as sampler:
-                output = throughput(binary, home, session, panes, bytes_per_pane, sampler, workload)
+                output = throughput(binary, home, session, panes, bytes_per_pane, sampler, workload, scrollback)
+            # Validation runs before attach on purpose: resizing reflows long
+            # soft-wrapped output, so exact stream validation must use the
+            # original terminal width. Attach latency is measured afterwards
+            # with no client attached during the throughput measurement.
+            attach = attach_latency(binary, home, session)
             run([binary, '--home', home, 'mux', 'kill', session], timeout=5)
             return {
                 'pane_create_ms': create_latency * 1000,
                 'attach_ms': attach * 1000,
-                'peak_rss_bytes': sampler.peak,
+                'server_tree_peak_rss_bytes': sampler.peak,
                 'server_peak_rss_bytes': sampler.server_peak,
                 'children_peak_rss_bytes': sampler.children_peak,
                 'rss_samples': sampler.samples,
@@ -359,8 +379,16 @@ def one_iteration(binary, panes, bytes_per_pane, scrollback, workload):
                 server.kill()
                 server.wait()
 
+def file_sha256(path):
+    digest = hashlib.sha256()
+    with open(path, 'rb') as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b''):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def summarize(rows):
-    keys = ['pane_create_ms', 'attach_ms', 'mib_per_second', 'peak_rss_bytes', 'server_peak_rss_bytes', 'children_peak_rss_bytes']
+    keys = ['pane_create_ms', 'attach_ms', 'mib_per_second', 'server_tree_peak_rss_bytes', 'server_peak_rss_bytes', 'children_peak_rss_bytes']
     out = {}
     for key in keys:
         values = [row[key] for row in rows]
@@ -379,14 +407,14 @@ def main():
     parser.add_argument('--candidate')
     parser.add_argument('--runs', type=int, default=5)
     parser.add_argument('--panes', type=int, default=4)
-    parser.add_argument('--bytes-per-pane', type=int, default=8 * 1024 * 1024)
+    parser.add_argument('--bytes-per-pane', type=int, default=1025 * 8192)  # divisible by 80 columns so exact captures have no partial final row
     parser.add_argument('--scrollback', type=int, default=2000)
     parser.add_argument('--workload', choices=['uniform', 'mixed', 'styled'], default='uniform')
     parser.add_argument('--json-out')
     args = parser.parse_args()
     if args.binary:
         rows = [one_iteration(args.binary, args.panes, args.bytes_per_pane, args.scrollback, args.workload) for _ in range(args.runs)]
-        result = {'binary': os.path.abspath(args.binary), 'workload': args.workload, 'rows': rows, 'summary': summarize(rows)}
+        result = {'binary': {'path': os.path.abspath(args.binary), 'sha256': file_sha256(args.binary)}, 'workload': args.workload, 'rows': rows, 'summary': summarize(rows)}
     else:
         results = {'baseline': [], 'candidate': []}
         for index in range(args.runs):
@@ -396,19 +424,22 @@ def main():
                 results[side].append(one_iteration(binary, args.panes, args.bytes_per_pane, args.scrollback, args.workload))
         result = {
             'workload': args.workload,
-            'baseline': {'binary': os.path.abspath(args.baseline), 'rows': results['baseline'], 'summary': summarize(results['baseline'])},
-            'candidate': {'binary': os.path.abspath(args.candidate), 'rows': results['candidate'], 'summary': summarize(results['candidate'])},
+            'baseline': {'binary': {'path': os.path.abspath(args.baseline), 'sha256': file_sha256(args.baseline)}, 'rows': results['baseline'], 'summary': summarize(results['baseline'])},
+            'candidate': {'binary': {'path': os.path.abspath(args.candidate), 'sha256': file_sha256(args.candidate)}, 'rows': results['candidate'], 'summary': summarize(results['candidate'])},
         }
         ratios = {}
-        for key, higher_better in [('pane_create_ms', False), ('attach_ms', False), ('mib_per_second', True), ('peak_rss_bytes', False)]:
+        for key, higher_better in [('pane_create_ms', False), ('attach_ms', False), ('mib_per_second', True), ('server_tree_peak_rss_bytes', False)]:
             base = result['baseline']['summary'][key]['median']
             cand = result['candidate']['summary'][key]['median']
             ratios[key] = (cand / base) if higher_better else (base / cand)
         result['improvement_ratio'] = ratios
     result['machine'] = {
+        'platform': __import__('platform').platform(),
+        'python': __import__('platform').python_version(),
         'cores': os.cpu_count(),
-        'loadavg': list(os.getloadavg()),
+        'loadavg_end': list(os.getloadavg()),
     }
+    result['rss_scope'] = 'server_tree_peak_rss_bytes is the sampled peak RSS of the mux server plus its pane child processes; short-lived CLI client processes are excluded'
     text = json.dumps(result, indent=2)
     if args.json_out:
         Path(args.json_out).write_text(text + '\n')
