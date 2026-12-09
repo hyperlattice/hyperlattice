@@ -4947,6 +4947,55 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_enter_queues_a_follow_up_and_advances_while_a_turn_is_running() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        let account = state.model.active_session().unwrap().account;
+        state.model.capabilities.get_mut(&account).unwrap().steer = false;
+        type_text(&mut state, "start the turn");
+        press(&mut state, "enter");
+        type_text(&mut state, "queued follow-up");
+
+        press(&mut state, "ctrl+enter");
+
+        assert_eq!(composer::queued(&state.composer, session), 1);
+        assert_ne!(state.model.active, Some(session));
+    }
+
+    #[test]
+    fn ctrl_enter_on_a_slash_command_does_not_advance() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        type_text(&mut state, "start the turn");
+        press(&mut state, "enter");
+        type_text(&mut state, "/permissions");
+
+        press(&mut state, "ctrl+enter");
+
+        assert_eq!(composer::queued(&state.composer, session), 0);
+        assert_eq!(state.model.active, Some(session));
+    }
+
+    #[test]
+    fn ctrl_enter_starting_a_chat_advances_to_the_next_chat() {
+        let mut state = booted(100, 30);
+        state.model.active = None;
+        type_text(&mut state, "start in the background");
+
+        let effects = press(&mut state, "ctrl+enter");
+
+        assert!(
+            effects.iter().any(|effect| matches!(
+                effect,
+                Effect::Engine(EngineCommand::CreateSession { .. })
+            ))
+        );
+        assert!(state.model.active.is_some());
+    }
+
+    #[test]
     fn queued_stash_and_send_next_do_not_touch_another_chats_draft() {
         for queued_command in ["/queue /stash", "/queue /send-next"] {
             let mut state = booted(100, 30);

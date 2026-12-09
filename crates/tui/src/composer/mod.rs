@@ -560,21 +560,29 @@ fn stash_or_restore(state: &mut State, cx: &UpdateCx) -> Vec<Action> {
     })]
 }
 
-fn advance_after_submit(cx: &UpdateCx, had_prompt: bool, mut actions: Vec<Action>) -> Vec<Action> {
-    let queued_or_steered = cx
+fn advance_after_submit(
+    state: &State,
+    cx: &UpdateCx,
+    queued_before: usize,
+    mut actions: Vec<Action>,
+) -> Vec<Action> {
+    let queued_prompt = cx
         .active
-        .is_some_and(|session| cx.model.turn_running(session))
-        && had_prompt;
+        .is_some_and(|session| queued(state, session) > queued_before);
     let submitted = actions.iter().any(|action| {
         matches!(
             action,
-            Action::SubmitPrompt { .. } | Action::SteerTurn { .. }
+            Action::StartPrompt { .. } | Action::SubmitPrompt { .. } | Action::SteerTurn { .. }
         )
     });
-    if submitted || queued_or_steered {
+    if submitted || queued_prompt {
         actions.push(Action::Command(Command::new("session.next")));
     }
     actions
+}
+
+fn queued_active(state: &State, cx: &UpdateCx) -> usize {
+    cx.active.map_or(0, |session| queued(state, session))
 }
 
 fn submit_current_input_and_next(state: &mut State, cx: &UpdateCx) -> Vec<Action> {
@@ -584,13 +592,15 @@ fn submit_current_input_and_next(state: &mut State, cx: &UpdateCx) -> Vec<Action
             text: "Type a prompt before sending and moving to the next chat.".into(),
         })];
     }
+    let queued_before = queued_active(state, cx);
     let actions = submit_current_input(state, cx);
-    advance_after_submit(cx, true, actions)
+    advance_after_submit(state, cx, queued_before, actions)
 }
 
 fn submit_arg_and_next(state: &mut State, cx: &UpdateCx, text: String) -> Vec<Action> {
+    let queued_before = queued_active(state, cx);
     let actions = send_with_shortcuts(state, cx, text, !state.suppress_input_shortcuts);
-    advance_after_submit(cx, true, actions)
+    advance_after_submit(state, cx, queued_before, actions)
 }
 
 fn history(state: &mut State, cx: &UpdateCx, older: bool) {
