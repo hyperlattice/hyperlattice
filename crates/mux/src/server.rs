@@ -1772,15 +1772,27 @@ fn terminal_input_master_open(master: &Arc<Mutex<Option<Box<dyn MasterPty + Send
 }
 
 #[cfg(unix)]
-fn wait_for_raw_input_until(
+fn startup_millis(start: std::time::Instant) -> u64 {
+    start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
+}
+
+/// Wait for a line editor when possible. If the shell never enters raw mode,
+/// output followed by three quiet seconds is the fallback readiness signal: a
+/// silent canonical shell is indistinguishable from a still-starting shell, so
+/// correctness requires continuing to hold an overlong line in that case.
+#[cfg(unix)]
+fn wait_for_shell_input_ready(
     master: &Arc<Mutex<Option<Box<dyn MasterPty + Send>>>>,
-    deadline: std::time::Instant,
+    output_activity_ms: &AtomicU64,
+    startup_clock: std::time::Instant,
 ) -> bool {
     loop {
         if terminal_input_is_raw(master) {
             return true;
         }
-        if !terminal_input_master_open(master) || std::time::Instant::now() >= deadline {
+        let last_output = output_activity_ms.load(Ordering::Relaxed);
+        let quiet_ms = startup_millis(startup_clock).saturating_sub(last_output);
+        if !terminal_input_master_open(master) || (last_output != u64::MAX && quiet_ms >= 3_000) {
             return false;
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
@@ -1831,7 +1843,11 @@ fn spawn_process(
     #[cfg(unix)]
     let gate_shell_input = interactive_shell_spawn(&command_spec);
     #[cfg(unix)]
-    let shell_startup_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let startup_clock = std::time::Instant::now();
+    #[cfg(unix)]
+    let output_activity_ms = Arc::new(AtomicU64::new(u64::MAX));
+    #[cfg(unix)]
+    let input_output_activity_ms = Arc::clone(&output_activity_ms);
     let (input, input_rx) = std::sync::mpsc::sync_channel::<bytes::Bytes>(64);
     std::thread::spawn(move || {
         #[cfg(unix)]
@@ -1842,7 +1858,11 @@ fn spawn_process(
                 if terminal_input_is_raw(&input_master) {
                     shell_starting = false;
                 } else if exceeds_canonical_line(&bytes) {
-                    let _ = wait_for_raw_input_until(&input_master, shell_startup_deadline);
+                    let _ = wait_for_shell_input_ready(
+                        &input_master,
+                        &input_output_activity_ms,
+                        startup_clock,
+                    );
                     shell_starting = false;
                 }
             }
@@ -1882,6 +1902,8 @@ fn spawn_process(
         input_locked: AtomicBool::new(false),
         dirty: Arc::new(AtomicU64::new(1)),
     });
+    #[cfg(unix)]
+    let read_output_activity_ms = Arc::clone(&output_activity_ms);
     let read_core = Arc::clone(&handle.core);
     let read_input = input.clone();
     let read_dirty = Arc::clone(&handle.dirty);
@@ -1896,6 +1918,8 @@ fn spawn_process(
                 Ok(0) | Err(_) => break,
                 Ok(count) => count,
             };
+            #[cfg(unix)]
+            read_output_activity_ms.store(startup_millis(startup_clock), Ordering::Relaxed);
             let (replies, title, resize, clipboard_copy) = {
                 let mut core = read_core.lock().unwrap();
                 core.parser.process(&bytes[..count]);
