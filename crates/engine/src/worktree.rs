@@ -307,11 +307,14 @@ fn spawn_cache_task(name: &str, task: impl FnOnce() + Send + 'static) -> bool {
     let spawn = std::thread::Builder::new()
         .name(name.into())
         .spawn(move || {
-            task();
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(task));
             if let Ok(mut tasks) = cache_tasks().0.lock() {
                 tasks.active -= 1;
             }
             cache_tasks().1.notify_all();
+            if let Err(payload) = result {
+                std::panic::resume_unwind(payload);
+            }
         });
     if spawn.is_err()
         && let Ok(mut tasks) = cache_tasks().0.lock()
