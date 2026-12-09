@@ -2306,12 +2306,68 @@ async fn compressed_attach_snapshots_decode() {
             .await
             .unwrap()
             .unwrap();
-        let encoded = snapshots.borrow().clone().unwrap();
-        let snapshot = hl_mux::render::decode_snapshot(&encoded).unwrap();
+        let snapshot = snapshots.borrow().clone().unwrap();
         let found = snapshot.panes.iter().any(|pane| {
             pane.rows
                 .iter()
                 .any(|row| String::from_utf8_lossy(row).contains("compressed-snapshot-ok"))
+        });
+        if found {
+            break;
+        }
+        assert!(Instant::now() < deadline, "snapshot missing shell output");
+    }
+    client.detach().await.unwrap();
+}
+
+#[tokio::test]
+async fn delta_attach_snapshots_track_new_output() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("delta-attach".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let Response::Attach(_) = client
+        .request(Request::Attach {
+            session: created.session_id.to_string(),
+            rows: 24,
+            cols: 80,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+
+    let mut snapshots = client.snapshots();
+    tokio::time::timeout(Duration::from_secs(2), snapshots.changed())
+        .await
+        .unwrap()
+        .unwrap();
+    let pane = created.pane_ids[0].clone();
+    client
+        .input(&pane, b"echo delta-snapshot-ok\n")
+        .await
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        tokio::time::timeout(Duration::from_millis(500), snapshots.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        let snapshot = snapshots.borrow().clone().unwrap();
+        let found = snapshot.panes.iter().any(|pane| {
+            pane.rows
+                .iter()
+                .any(|row| String::from_utf8_lossy(row).contains("delta-snapshot-ok"))
         });
         if found {
             break;

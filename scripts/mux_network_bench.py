@@ -76,7 +76,7 @@ def cli(binary, home, *args, env=None, timeout=10):
     return result.stdout
 
 def ensure_writer():
-    path=Path(f'/tmp/hlmux-bench-writer-v4-{os.getuid()}')
+    path=Path(f'/tmp/hlmux-bench-writer-v6-{os.getuid()}')
     if path.exists(): return str(path)
     source_path=Path(str(path)+'.c')
     source=r'''
@@ -84,6 +84,33 @@ def ensure_writer():
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+
+static int write_all(const char *data, size_t len) {
+    size_t offset = 0;
+    while (offset < len) {
+        ssize_t rc = write(1, data + offset, len - offset);
+        if (rc <= 0) return 1;
+        offset += (size_t)rc;
+    }
+    return 0;
+}
+
+static int log_line(char *line, size_t size, unsigned long long sequence) {
+    unsigned long long id = sequence * 1103515245ULL + 12345ULL;
+    return snprintf(
+        line,
+        size,
+        "2026-12-09T07:%02llu:%02lluZ INFO worker-%02llu request completed id=%08llx duration=%llums status=%s path=/api/v1/jobs/%05llu\n",
+        (sequence / 60) % 60,
+        sequence % 60,
+        sequence % 32,
+        id & 0xffffffffULL,
+        8 + (sequence % 97),
+        sequence % 11 == 0 ? "retry" : "ok",
+        sequence % 100000
+    );
+}
+
 int main(int argc, char **argv) {
     if (argc != 4) return 2;
     long long total = atoll(argv[1]);
@@ -93,6 +120,24 @@ int main(int argc, char **argv) {
     while (access(release, F_OK) != 0) usleep(1000);
     char chunk[8192];
     long long written = 0;
+    if (mode == 4) {
+        unsigned long long sequence = 0;
+        while (written < total) {
+            char line[256];
+            int len = log_line(line, sizeof(line), sequence++);
+            if (len <= 0) return 1;
+            size_t amount = (size_t)len;
+            if (total - written < (long long)amount) amount = (size_t)(total - written);
+            if (write_all(line, amount)) return 1;
+            written += (long long)amount;
+            usleep(10000);
+        }
+        if (write_all("\nMUXDELTAEND\n", 13)) return 1;
+        for (;;) {
+            if (write_all(" \b", 2)) return 1;
+            usleep(100000);
+        }
+    }
     while (written < total) {
         size_t amount = sizeof(chunk);
         if (total - written < (long long)amount) amount = (size_t)(total - written);
@@ -111,43 +156,27 @@ int main(int argc, char **argv) {
             while (pos < amount) {
                 char line[256];
                 unsigned long long sequence = (unsigned long long)(written + (long long)pos) / 97;
-                unsigned long long id = sequence * 1103515245ULL + 12345ULL;
-                int len = snprintf(
-                    line,
-                    sizeof(line),
-                    "2026-12-09T07:%02llu:%02lluZ INFO worker-%02llu request completed id=%08llx duration=%llums status=%s path=/api/v1/jobs/%05llu\n",
-                    (sequence / 60) % 60,
-                    sequence % 60,
-                    sequence % 32,
-                    id & 0xffffffffULL,
-                    8 + (sequence % 97),
-                    sequence % 11 == 0 ? "retry" : "ok",
-                    sequence % 100000
-                );
+                int len = log_line(line, sizeof(line), sequence);
                 if (len <= 0) return 1;
                 for (size_t i = 0; i < (size_t)len && pos < amount; i++) chunk[pos++] = line[i];
             }
         } else {
             memset(chunk, 'x', amount);
         }
-        size_t offset = 0;
-        while (offset < amount) {
-            ssize_t rc = write(1, chunk + offset, amount - offset);
-            if (rc <= 0) return 1;
-            offset += (size_t)rc;
-            written += rc;
-        }
+        if (write_all(chunk, amount)) return 1;
+        written += (long long)amount;
     }
     sleep(120);
     return 0;
 }
 '''
+
     source_path.write_text(source)
     result=subprocess.run(['cc','-O2','-o',str(path),str(source_path)],capture_output=True)
     if result.returncode: raise RuntimeError('writer compile failed')
     return str(path)
 
-def writer_mode(workload): return {'uniform':'0','mixed':'1','styled':'2','logs':'3'}[workload]
+def writer_mode(workload): return {'uniform':'0','mixed':'1','styled':'2','logs':'3','paced-logs':'4'}[workload]
 
 class Proxy:
     def __init__(self, upstream_host, upstream_port, rate_bytes):
@@ -317,7 +346,7 @@ def main():
     parser.add_argument('--cols',type=int,default=100)
     parser.add_argument('--bytes-per-pane',type=int,default=32768)
     parser.add_argument('--rate-bytes',type=int,default=65536)
-    parser.add_argument('--workload',choices=['uniform','mixed','styled','logs'],default='mixed')
+    parser.add_argument('--workload',choices=['uniform','mixed','styled','logs','paced-logs'],default='mixed')
     parser.add_argument('--json-out')
     args=parser.parse_args()
     def one(binary): return one_iteration(binary,args.workload,args.rows,args.cols,args.bytes_per_pane,args.rate_bytes)

@@ -15,8 +15,11 @@ pub const FRAME_SNAPSHOT: u8 = 7;
 pub const FRAME_EVENT: u8 = 8;
 pub const FRAME_DETACH: u8 = 9;
 pub const FRAME_SNAPSHOT_LZ4: u8 = 10;
+pub const FRAME_SNAPSHOT_DELTA: u8 = 11;
+pub const FRAME_SNAPSHOT_DELTA_LZ4: u8 = 12;
 
 pub const CAPABILITY_SNAPSHOT_LZ4: &str = "snapshot-lz4";
+pub const CAPABILITY_SNAPSHOT_DELTA: &str = "snapshot-delta";
 
 pub const MAX_FRAME: usize = 96 * 1024 * 1024;
 pub const MAX_CLIPBOARD_BYTES: usize = 8 * 1024 * 1024;

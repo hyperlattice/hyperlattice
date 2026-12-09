@@ -5,7 +5,7 @@ use crate::model::{
 };
 use crate::render::{
     Snapshot, SnapshotPane, capture_html, capture_text, capture_vt, compress_encoded_snapshot,
-    encode_snapshot, pane_rows,
+    encode_snapshot, encode_snapshot_delta, pane_rows,
 };
 use crate::wire::{
     self, AttachAccept, ClipboardContents, CreatedPane, CreatedSession, Frame, MAX_CLIPBOARD_BYTES,
@@ -1201,6 +1201,7 @@ impl ServerState {
             capabilities: vec![
                 "pane_scrollback".into(),
                 wire::CAPABILITY_SNAPSHOT_LZ4.into(),
+                wire::CAPABILITY_SNAPSHOT_DELTA.into(),
             ],
             pid: std::process::id(),
             endpoint: self.endpoint.clone(),
@@ -1256,6 +1257,10 @@ async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result
         .capabilities
         .iter()
         .any(|capability| capability == wire::CAPABILITY_SNAPSHOT_LZ4);
+    let snapshot_delta = hello
+        .capabilities
+        .iter()
+        .any(|capability| capability == wire::CAPABILITY_SNAPSHOT_DELTA);
     let client_id = uuid::Uuid::new_v4().to_string();
     state.event_for(
         "client_connected",
@@ -1289,15 +1294,20 @@ async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result
                 let state = Arc::clone(&state);
                 let outgoing = outgoing.clone();
                 tokio::spawn(async move {
-                    let response =
-                        match handle_request(state, envelope.op, outgoing.clone(), snapshot_lz4)
-                            .await
-                        {
-                            Ok(response) => ResponseEnvelope::ok(envelope.request_id, response),
-                            Err(error) => {
-                                ResponseEnvelope::error(envelope.request_id, error.to_string())
-                            }
-                        };
+                    let response = match handle_request(
+                        state,
+                        envelope.op,
+                        outgoing.clone(),
+                        snapshot_lz4,
+                        snapshot_delta,
+                    )
+                    .await
+                    {
+                        Ok(response) => ResponseEnvelope::ok(envelope.request_id, response),
+                        Err(error) => {
+                            ResponseEnvelope::error(envelope.request_id, error.to_string())
+                        }
+                    };
                     if let Ok(frame) = Frame::json(wire::FRAME_RESPONSE, &response) {
                         let _ = outgoing.send(frame).await;
                     }
@@ -1346,6 +1356,7 @@ async fn handle_request(
     op: Request,
     outgoing: mpsc::Sender<Frame>,
     snapshot_lz4: bool,
+    snapshot_delta: bool,
 ) -> Result<Response> {
     match op {
         Request::Ping => Ok(Response::Pong),
@@ -1514,6 +1525,7 @@ async fn handle_request(
                 accepted.session.clone(),
                 outgoing,
                 snapshot_lz4,
+                snapshot_delta,
             ));
             Ok(Response::Attach(accepted))
         }
@@ -3961,10 +3973,12 @@ pub async fn render_attached(
     session_id: SessionId,
     outgoing: mpsc::Sender<Frame>,
     snapshot_lz4: bool,
+    snapshot_delta: bool,
 ) {
     let mut interval = tokio::time::interval(std::time::Duration::from_millis(16));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last = None;
+    let mut sent_snapshot: Option<Snapshot> = None;
     loop {
         if outgoing.is_closed() {
             break;
@@ -3972,28 +3986,49 @@ pub async fn render_attached(
         interval.tick().await;
         match build_snapshot(&state, &session_id, last) {
             Some((version, Some(snapshot))) => {
-                last = Some(version);
-                let payload = encode_snapshot(&snapshot);
+                let delta_payload = if snapshot_delta {
+                    sent_snapshot
+                        .as_ref()
+                        .and_then(|previous| encode_snapshot_delta(previous, &snapshot))
+                } else {
+                    None
+                };
+                let (raw_kind, lz4_kind, payload) = if let Some(payload) = delta_payload {
+                    (
+                        wire::FRAME_SNAPSHOT_DELTA,
+                        wire::FRAME_SNAPSHOT_DELTA_LZ4,
+                        payload,
+                    )
+                } else {
+                    (
+                        wire::FRAME_SNAPSHOT,
+                        wire::FRAME_SNAPSHOT_LZ4,
+                        encode_snapshot(&snapshot),
+                    )
+                };
                 let frame = if snapshot_lz4 {
                     let compressed = compress_encoded_snapshot(&payload);
                     if compressed.len() < payload.len() {
                         Frame {
-                            kind: wire::FRAME_SNAPSHOT_LZ4,
+                            kind: lz4_kind,
                             payload: compressed,
                         }
                     } else {
                         Frame {
-                            kind: wire::FRAME_SNAPSHOT,
+                            kind: raw_kind,
                             payload,
                         }
                     }
                 } else {
                     Frame {
-                        kind: wire::FRAME_SNAPSHOT,
+                        kind: raw_kind,
                         payload,
                     }
                 };
-                if outgoing.try_send(frame).is_err() {
+                if outgoing.try_send(frame).is_ok() {
+                    last = Some(version);
+                    sent_snapshot = Some(snapshot);
+                } else {
                     tokio::time::sleep(std::time::Duration::from_millis(16)).await;
                 }
             }

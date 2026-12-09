@@ -1,5 +1,5 @@
 use crate::model::{Event, PaneId};
-use crate::render::decode_snapshot_lz4;
+use crate::render::{Snapshot, apply_snapshot_delta, decode_snapshot, decode_snapshot_lz4};
 use crate::server::{connect_stream, read_server_file, start_detached};
 use crate::wire::{self, Frame, Request, RequestEnvelope, Response, ResponseEnvelope};
 use bytes::Bytes;
@@ -28,7 +28,7 @@ pub struct MuxClient {
     pending: PendingRequests,
     next: AtomicU64,
     events: broadcast::Sender<Event>,
-    snapshots: watch::Sender<Option<Bytes>>,
+    snapshots: watch::Sender<Option<Snapshot>>,
     _read_task: tokio::task::JoinHandle<()>,
 }
 
@@ -55,7 +55,10 @@ impl MuxClient {
                     token: token.to_owned(),
                     protocol: crate::model::PROTOCOL_VERSION,
                     client: "hyperlattice-cli".into(),
-                    capabilities: vec![wire::CAPABILITY_SNAPSHOT_LZ4.into()],
+                    capabilities: vec![
+                        wire::CAPABILITY_SNAPSHOT_LZ4.into(),
+                        wire::CAPABILITY_SNAPSHOT_DELTA.into(),
+                    ],
                 },
             )?,
         )
@@ -73,6 +76,7 @@ impl MuxClient {
         let read_events = events.clone();
         let read_snapshots = snapshots.clone();
         let read_task = tokio::spawn(async move {
+            let mut current_snapshot = None;
             loop {
                 let frame = match wire::read_frame(&mut reader).await {
                     Ok(Some(frame)) => frame,
@@ -98,11 +102,36 @@ impl MuxClient {
                         }
                     }
                     wire::FRAME_SNAPSHOT => {
-                        read_snapshots.send_replace(Some(frame.payload));
+                        if let Some(snapshot) = decode_snapshot(&frame.payload) {
+                            current_snapshot = Some(snapshot.clone());
+                            read_snapshots.send_replace(Some(snapshot));
+                        }
                     }
                     wire::FRAME_SNAPSHOT_LZ4 => {
-                        if let Some(payload) = decode_snapshot_lz4(&frame.payload) {
-                            read_snapshots.send_replace(Some(payload));
+                        if let Some(payload) = decode_snapshot_lz4(&frame.payload)
+                            && let Some(snapshot) = decode_snapshot(&payload)
+                        {
+                            current_snapshot = Some(snapshot.clone());
+                            read_snapshots.send_replace(Some(snapshot));
+                        }
+                    }
+                    wire::FRAME_SNAPSHOT_DELTA => {
+                        if let Some(next) = current_snapshot
+                            .as_ref()
+                            .and_then(|previous| apply_snapshot_delta(previous, &frame.payload))
+                        {
+                            current_snapshot = Some(next.clone());
+                            read_snapshots.send_replace(Some(next));
+                        }
+                    }
+                    wire::FRAME_SNAPSHOT_DELTA_LZ4 => {
+                        if let Some(delta) = decode_snapshot_lz4(&frame.payload)
+                            && let Some(next) = current_snapshot
+                                .as_ref()
+                                .and_then(|previous| apply_snapshot_delta(previous, &delta))
+                        {
+                            current_snapshot = Some(next.clone());
+                            read_snapshots.send_replace(Some(next));
                         }
                     }
                     _ => {}
@@ -174,7 +203,7 @@ impl MuxClient {
         self.events.subscribe()
     }
 
-    pub fn snapshots(&self) -> watch::Receiver<Option<Bytes>> {
+    pub fn snapshots(&self) -> watch::Receiver<Option<Snapshot>> {
         self.snapshots.subscribe()
     }
 }
