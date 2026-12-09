@@ -23,6 +23,19 @@ pub struct CommandUse {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StashedImage {
+    pub mime: String,
+    pub data_base64: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptStashEntry {
+    pub text: String,
+    pub files: Vec<PathBuf>,
+    pub images: Vec<StashedImage>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Template {
     pub name: String,
     pub text: String,
@@ -51,6 +64,7 @@ pub struct Prefs {
     pub save_prompt_history: bool,
     pub palette_recent: Vec<CommandUse>,
     pub templates: Vec<Template>,
+    pub prompt_stash: Vec<PromptStashEntry>,
     pub session_tags: BTreeMap<SessionId, Vec<String>>,
     pub session_notes: BTreeMap<SessionId, String>,
 }
@@ -78,6 +92,7 @@ impl Default for Prefs {
             save_prompt_history: true,
             palette_recent: Vec::new(),
             templates: Vec::new(),
+            prompt_stash: Vec::new(),
             session_tags: BTreeMap::new(),
             session_notes: BTreeMap::new(),
         }
@@ -171,6 +186,14 @@ mod tests {
                     text: "Plan first, then implement.".into(),
                 },
             ],
+            prompt_stash: vec![PromptStashEntry {
+                text: "finish the migration".into(),
+                files: vec![PathBuf::from("/tmp/schema.sql")],
+                images: vec![StashedImage {
+                    mime: "image/png".into(),
+                    data_base64: "AQID".into(),
+                }],
+            }],
             session_tags: BTreeMap::from([(
                 SessionId::from_u128(11),
                 vec!["bug".into(), "urgent".into()],
