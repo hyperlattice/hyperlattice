@@ -117,7 +117,7 @@ fn main() {
             capabilities: state.model.capabilities.clone().into_iter().collect(),
             workspace: state.model.workspace,
         }));
-    for query in ["cafe", "café", "Cafe\u{0301}"] {
+    for query in ["cafe", "cafeteria", "café", "Cafe\u{0301}"] {
         state.palette = Default::default();
         press(&mut state, "ctrl+p");
         type_text(&mut state, query);
