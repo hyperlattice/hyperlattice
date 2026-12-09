@@ -1200,7 +1200,7 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     }
                     return send_with_shortcuts(state, cx, text, project.is_none());
                 }
-                if is_empty(state) {
+                if state.input.is_empty() && state.attachments.is_empty() {
                     state.input.insert_char('/');
                     state.slash = Some(0);
                     return vec![Action::Focus(Focus::Composer)];
@@ -1745,7 +1745,7 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     if c == '?' && is_empty(state) {
                         return vec![Action::Command(Command::new("help.open"))];
                     }
-                    if c == '/' && is_empty(state) {
+                    if c == '/' && state.input.is_empty() && state.attachments.is_empty() {
                         state.slash = Some(0);
                     }
                     let cursor = state.input.cursor();
@@ -1823,7 +1823,7 @@ fn submit_input(state: &mut State, cx: &UpdateCx, input: &str) -> Vec<Action> {
         .flatten()
         .any(|entry| entry.name.eq_ignore_ascii_case(slash_name));
     if !state.suppress_input_shortcuts
-        && (!has_chips(state) || (project_slash && !builtin_slash_name(slash_name)))
+        && (state.attachments.is_empty() || (project_slash && !builtin_slash_name(slash_name)))
         && let Some(command) = resolve_slash_command(text, cx, cx.active, None)
     {
         if command.id == "session.bugCatcher" && cx.active.is_none() {
@@ -2652,7 +2652,7 @@ fn handle_vim_normal(state: &mut State, key: KeyEvent, cx: &UpdateCx) -> Vec<Act
         KeyCode::Char('?') if is_empty(state) => {
             return vec![Action::Command(Command::new("help.open"))];
         }
-        KeyCode::Char('/') if is_empty(state) => {
+        KeyCode::Char('/') if state.input.is_empty() && state.attachments.is_empty() => {
             state.vim_mode = VimMode::Insert;
             state.input.insert_char('/');
             state.slash = Some(0);
