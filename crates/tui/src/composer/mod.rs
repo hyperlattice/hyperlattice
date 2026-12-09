@@ -3115,6 +3115,8 @@ const SLASH_NAMES: &[(&str, &str)] = &[
     ("fork", "session.fork"),
     ("clone", "session.clone"),
     ("side", "session.side"),
+    ("parent", "session.parent"),
+    ("children", "session.children"),
     ("compare", "session.compare"),
     ("rewind", "session.rewind"),
     ("compact", "session.compact"),
