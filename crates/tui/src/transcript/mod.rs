@@ -1615,30 +1615,19 @@ fn row_text(row: &render::Row) -> Cow<'_, str> {
     }
 }
 
+#[cfg(test)]
 fn contains_case_insensitive(haystack: &str, needle: &str) -> bool {
-    if !haystack.is_ascii() || !needle.is_ascii() {
-        return haystack.to_lowercase().contains(needle);
-    }
-    let haystack = haystack.as_bytes();
-    let needle = needle.as_bytes();
-    let Some((&first, rest)) = needle.split_first() else {
+    if needle.is_empty() {
         return true;
-    };
-    let first = first.to_ascii_lowercase();
-    let first_upper = first.to_ascii_uppercase();
-    let mut offset = 0;
-    while offset + needle.len() <= haystack.len() {
-        let end = haystack.len() - needle.len() + 1;
-        let Some(position) = memchr::memchr2(first, first_upper, &haystack[offset..end]) else {
-            return false;
-        };
-        let start = offset + position;
-        if haystack[start + 1..start + needle.len()].eq_ignore_ascii_case(rest) {
-            return true;
-        }
-        offset = start + 1;
     }
-    false
+    if haystack.is_ascii() && needle.is_ascii() {
+        return hl_core::contains_ascii_case_insensitive(haystack, needle);
+    }
+    let folded_needle = hl_core::fold_search_text(needle);
+    if folded_needle.is_empty() {
+        return false;
+    }
+    hl_core::contains_search_folded(haystack, &folded_needle)
 }
 
 fn search_matches(
@@ -1646,7 +1635,7 @@ fn search_matches(
     rows: &Rows,
     query: &str,
 ) -> Arc<Vec<usize>> {
-    let needle = query.trim().to_lowercase();
+    let needle = hl_core::fold_search_text(query.trim());
     if needle.is_empty() {
         cache.borrow_mut().take();
         return Arc::new(Vec::new());
@@ -1670,7 +1659,11 @@ fn search_matches(
     {
         return Arc::clone(matches);
     }
-    let matches_row = |row: &render::Row| contains_case_insensitive(&row_text(row), &needle);
+    let finder = memchr::memmem::Finder::new(needle.as_bytes());
+    let mut scratch = String::new();
+    let mut matches_row = |row: &render::Row| {
+        hl_core::contains_search_folded_with_scratch(&row_text(row), &needle, &finder, &mut scratch)
+    };
     let matches = Arc::new(
         if let Some((query, previous)) = previous
             && needle.starts_with(&query)
@@ -1678,7 +1671,7 @@ fn search_matches(
             previous
                 .iter()
                 .copied()
-                .filter(|&index| rows.get(index).is_some_and(matches_row))
+                .filter(|&index| rows.get(index).is_some_and(&mut matches_row))
                 .collect()
         } else {
             rows.iter()
@@ -2901,7 +2894,42 @@ mod tests {
     #[test]
     fn case_insensitive_search_preserves_unicode_fallback() {
         assert!(contains_case_insensitive("RÉSUMÉ details", "sumé"));
+        assert!(contains_case_insensitive("RÉSUMÉ details", "resume"));
+        assert!(contains_case_insensitive("Café au lait", "cafe"));
+        assert!(contains_case_insensitive("Cafe\u{0301} au lait", "café"));
+        assert!(contains_case_insensitive("Café au lait", "cafe\u{0301}"));
         assert!(contains_case_insensitive("Straße details", "straße"));
+        assert!(!contains_case_insensitive("Café", "\u{0301}"));
+    }
+
+    #[test]
+    fn transcript_search_matches_accented_and_decomposed_text() {
+        let mut state = booted(120, 40);
+        let session = state.model.active.unwrap();
+        let event = |event| Action::Engine(EngineEvent::Agent { session, event });
+        dispatch(
+            &mut state,
+            event(AgentEvent::UserMessage("Meet at the Café".into())),
+        );
+        dispatch(
+            &mut state,
+            event(AgentEvent::UserMessage(
+                "Updated re\u{0301}sume\u{0301}".into(),
+            )),
+        );
+        press(&mut state, "ctrl+f");
+        type_text(&mut state, "cafe");
+        assert!(render(&state).contains("(1/1)"));
+
+        press(&mut state, "esc");
+        press(&mut state, "ctrl+f");
+        type_text(&mut state, "resume");
+        assert!(render(&state).contains("(1/1)"));
+
+        press(&mut state, "esc");
+        press(&mut state, "ctrl+f");
+        type_text(&mut state, "café");
+        assert!(render(&state).contains("(1/1)"));
     }
 
     #[test]

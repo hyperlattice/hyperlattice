@@ -299,9 +299,14 @@ fn content_search_text(out: &mut String, content: &[ToolContent]) {
 }
 
 pub fn event_matches_search(event: &AgentEvent, query: &str) -> bool {
-    event_search_text(event)
-        .to_lowercase()
-        .contains(&query.to_lowercase())
+    if query.is_empty() {
+        return true;
+    }
+    let folded_query = crate::search::fold_search_text(query);
+    if folded_query.is_empty() {
+        return false;
+    }
+    crate::search::contains_search_folded(&event_search_text(event), &folded_query)
 }
 
 pub fn event_search_text(event: &AgentEvent) -> String {

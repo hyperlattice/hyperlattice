@@ -41,6 +41,7 @@ enum Revision {
 struct Text {
     original: String,
     folded: String,
+    non_ascii: bool,
 }
 
 impl Text {
@@ -51,10 +52,16 @@ impl Text {
         }
         self.original.push_str(text);
         self.original.push('\n');
-        let start = self.folded.len();
-        self.folded.push_str(text);
-        self.folded.push('\n');
-        self.folded[start..].make_ascii_lowercase();
+        if text.is_ascii() {
+            let start = self.folded.len();
+            self.folded.push_str(text);
+            self.folded.push('\n');
+            self.folded[start..].make_ascii_lowercase();
+        } else {
+            self.non_ascii = true;
+            hl_core::push_search_folded(&mut self.folded, text);
+            self.folded.push('\n');
+        }
     }
 
     fn extend(&mut self, other: Text) {
@@ -63,6 +70,30 @@ impl Text {
         } else {
             self.original.push_str(&other.original);
             self.folded.push_str(&other.folded);
+            self.non_ascii |= other.non_ascii;
+        }
+    }
+
+    fn snippet(&self, at: usize, len: usize) -> String {
+        if !self.non_ascii {
+            return snippet(&self.original, at, len);
+        }
+        let folded_bytes = self.folded.as_bytes();
+        let start_line = memchr::memchr_iter(b'\n', &folded_bytes[..at]).count();
+        let extra_lines = memchr::memchr_iter(b'\n', &folded_bytes[at..at + len]).count();
+        let end_line = start_line + extra_lines;
+        let folded_line_start =
+            memchr::memrchr(b'\n', &folded_bytes[..at]).map_or(0, |index| index + 1);
+        let (orig_line_start, orig_line_end) =
+            line_byte_range(&self.original, start_line, end_line);
+        let orig_slice = &self.original[orig_line_start..orig_line_end];
+        let rel_at = at - folded_line_start;
+        if let Some((orig_start, orig_end)) =
+            hl_core::map_folded_span(orig_slice, rel_at, rel_at + len)
+        {
+            snippet(orig_slice, orig_start, orig_end - orig_start)
+        } else {
+            snippet(&self.folded, at, len)
         }
     }
 
@@ -171,7 +202,9 @@ impl SearchIndex {
         if query.is_empty() || limit == 0 {
             return Vec::new();
         }
-        let matcher = Matcher::new(query);
+        let Some(matcher) = Matcher::new(query) else {
+            return Vec::new();
+        };
         let total: usize = self
             .docs
             .values()
@@ -206,7 +239,7 @@ pub fn search_uncached(found: &[Found], query: &str, limit: usize) -> Vec<Search
 }
 
 fn retitle(mut doc: Doc, found: &Found) -> Doc {
-    doc.title_folded = found.title.to_ascii_lowercase();
+    doc.title_folded = hl_core::fold_search_text(&found.title);
     doc.title = found.title.clone();
     doc.updated_at = found.updated_at;
     doc
@@ -243,7 +276,7 @@ fn empty_doc(found: &Found, revision: Revision) -> Doc {
         session: found.session_id(),
         source: found.source.clone(),
         title: found.title.clone(),
-        title_folded: found.title.to_ascii_lowercase(),
+        title_folded: hl_core::fold_search_text(&found.title),
         updated_at: found.updated_at,
         revision,
         committed: Text::default(),
@@ -446,44 +479,28 @@ fn push_content(out: &mut Text, content: &[ToolContent]) {
     }
 }
 
-enum Matcher {
-    Ascii(Box<memchr::memmem::Finder<'static>>),
-    Unicode(String),
+struct Matcher {
+    finder: Box<memchr::memmem::Finder<'static>>,
 }
 
 impl Matcher {
-    fn new(query: &str) -> Self {
-        if query.is_ascii() {
-            Self::Ascii(Box::new(
-                memchr::memmem::Finder::new(query.to_ascii_lowercase().as_bytes()).into_owned(),
-            ))
-        } else {
-            Self::Unicode(query.to_lowercase())
+    fn new(query: &str) -> Option<Self> {
+        let folded = hl_core::fold_search_text(query);
+        if folded.is_empty() {
+            return None;
         }
+        Some(Self {
+            finder: Box::new(memchr::memmem::Finder::new(folded.as_bytes()).into_owned()),
+        })
     }
 
     fn hit(&self, doc: &Doc) -> Option<SearchHit> {
-        let (title_match, snippet) = match self {
-            Self::Ascii(finder) => {
-                let title_match = finder.find(doc.title_folded.as_bytes()).is_some();
-                let snippet = [&doc.committed, &doc.pending].into_iter().find_map(|text| {
-                    finder
-                        .find(text.folded.as_bytes())
-                        .map(|at| snippet(&text.original, at, finder.needle().len()))
-                });
-                (title_match, snippet)
-            }
-            Self::Unicode(query) => {
-                let title_match = doc.title.to_lowercase().contains(query.as_str());
-                let snippet = [&doc.committed, &doc.pending].into_iter().find_map(|text| {
-                    let lowered = text.original.to_lowercase();
-                    lowered
-                        .find(query.as_str())
-                        .map(|at| snippet(&lowered, at, query.len()))
-                });
-                (title_match, snippet)
-            }
-        };
+        let title_match = self.finder.find(doc.title_folded.as_bytes()).is_some();
+        let snippet = [&doc.committed, &doc.pending].into_iter().find_map(|text| {
+            self.finder
+                .find(text.folded.as_bytes())
+                .map(|at| text.snippet(at, self.finder.needle().len()))
+        });
         (title_match || snippet.is_some()).then(|| SearchHit {
             session: doc.session,
             title: doc.title.clone(),
@@ -494,6 +511,20 @@ impl Matcher {
     }
 }
 
+fn line_byte_range(text: &str, start_line: usize, end_line: usize) -> (usize, usize) {
+    let bytes = text.as_bytes();
+    let mut newlines = memchr::memchr_iter(b'\n', bytes);
+    let start = if start_line == 0 {
+        0
+    } else {
+        newlines
+            .nth(start_line - 1)
+            .map_or(text.len(), |index| index + 1)
+    };
+    let end = newlines.nth(end_line - start_line).unwrap_or(text.len());
+    (start, end)
+}
+
 fn snippet(text: &str, at: usize, len: usize) -> String {
     let line_start = memchr::memrchr(b'\n', &text.as_bytes()[..at]).map_or(0, |index| index + 1);
     let line_end = memchr::memchr(b'\n', &text.as_bytes()[at + len..])
@@ -502,9 +533,26 @@ fn snippet(text: &str, at: usize, len: usize) -> String {
     while !text.is_char_boundary(start) {
         start -= 1;
     }
+    while start > line_start
+        && text[start..]
+            .chars()
+            .next()
+            .is_some_and(hl_core::is_combining_mark)
+    {
+        start -= 1;
+        while !text.is_char_boundary(start) {
+            start -= 1;
+        }
+    }
     let mut end = (at + len + SNIPPET_CONTEXT).min(line_end);
     while !text.is_char_boundary(end) {
         end += 1;
+    }
+    while end < line_end
+        && let Some(ch) = text[end..].chars().next()
+        && hl_core::is_combining_mark(ch)
+    {
+        end += ch.len_utf8();
     }
     let body: String = text[start..end]
         .chars()
@@ -864,7 +912,80 @@ mod tests {
         assert_eq!(hits.len(), 2);
         assert!(hits[0].title_match);
         assert_eq!(hits[0].title, "ÜBERPRÜFE café title");
-        assert_eq!(hits[1].snippet.as_deref(), Some("überprüfe den café"));
+        assert_eq!(hits[1].snippet.as_deref(), Some("Überprüfe den Café"));
         assert_eq!(index.search("CAFÉ", 1).len(), 1);
+    }
+
+    #[test]
+    fn accent_insensitive_queries_match_composed_and_decomposed_unicode() {
+        let dir = tempfile::tempdir().unwrap();
+        let composed = dir.path().join("composed.jsonl");
+        let decomposed = dir.path().join("decomposed.jsonl");
+        let resume = dir.path().join("resume.jsonl");
+        std::fs::write(&composed, codex_line("user", "Meet at the Café downtown")).unwrap();
+        std::fs::write(
+            &decomposed,
+            codex_line("user", "Meet at the Cafe\u{0301} uptown"),
+        )
+        .unwrap();
+        std::fs::write(&resume, codex_line("assistant", "Updated my résumé draft")).unwrap();
+        let list = vec![
+            found(Source::Codex(composed), "c", "Café Notes"),
+            found(Source::Codex(decomposed), "d", "Uptown"),
+            found(Source::Codex(resume), "r", "Re\u{0301}sume\u{0301} review"),
+        ];
+        let mut index = SearchIndex::new();
+        index.refresh(&list);
+
+        for query in ["cafe", "café", "CAFÉ", "cafe\u{0301}"] {
+            let hits = index.search(query, 10);
+            assert_eq!(hits.len(), 2, "query {query:?}");
+            assert!(hits[0].title_match);
+            assert_eq!(hits[0].title, "Café Notes");
+            assert_eq!(
+                hits[0].snippet.as_deref(),
+                Some("Meet at the Café downtown")
+            );
+            assert_eq!(
+                hits[1].snippet.as_deref(),
+                Some("Meet at the Cafe\u{0301} uptown")
+            );
+        }
+
+        for query in ["resume", "résumé", "RÉSUMÉ", "re\u{0301}sume\u{0301}"] {
+            let hits = index.search(query, 10);
+            assert_eq!(hits.len(), 1, "query {query:?}");
+            assert!(hits[0].title_match);
+            assert_eq!(hits[0].snippet.as_deref(), Some("Updated my résumé draft"));
+        }
+
+        assert!(index.search("\u{0301}", 10).is_empty());
+        assert_matches_uncached(
+            &index,
+            &list,
+            &["cafe", "café", "resume", "re\u{0301}sume\u{0301}"],
+        );
+    }
+
+    #[test]
+    fn non_ascii_snippets_keep_exact_line_and_combining_marks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("multiline.jsonl");
+        let pad = "a".repeat(60);
+        let text = format!("First line Café\\n{pad} Cafe\u{0301} {pad}");
+        std::fs::write(&path, codex_line("user", &text)).unwrap();
+        let list = vec![found(Source::Codex(path), "m", "Multi")];
+        let mut index = SearchIndex::new();
+        index.refresh(&list);
+
+        let hits = index.search("cafe", 10);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].snippet.as_deref(), Some("First line Café"));
+
+        let second_line_hits = index.search("aaaa cafe", 10);
+        assert_eq!(second_line_hits.len(), 1);
+        let snippet = second_line_hits[0].snippet.as_deref().unwrap();
+        assert!(snippet.contains("Cafe\u{0301}"), "snippet was {snippet:?}");
+        assert!(snippet.starts_with('…') && snippet.ends_with('…'));
     }
 }
