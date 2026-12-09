@@ -12,6 +12,7 @@ use hyperlattice::automation::{self, AutomationCommand};
 use hyperlattice::clipboard::{self, ClipboardEntry};
 use hyperlattice::headless::{self, Permission as ExecPermission};
 use hyperlattice::paths::{Launch, Paths, launch_dir};
+use hyperlattice::pr_watch;
 use hyperlattice::settings_transfer;
 use hyperlattice::setup;
 use hyperlattice::{export, runtime, watch};
@@ -307,6 +308,60 @@ enum CliCommand {
         timeout: Option<u64>,
         #[arg(long, help = "Print newline-delimited JSON events")]
         json: bool,
+    },
+    #[command(about = "Watch a GitHub pull request and wake the agent on meaningful state changes")]
+    PrWatch {
+        #[arg(help = "Optional PR number, URL, or branch (defaults to current branch's PR)")]
+        pr: Option<String>,
+        #[arg(
+            long,
+            default_value = "60s",
+            value_name = "DURATION",
+            help = "Poll interval such as 30s or 2m"
+        )]
+        every: String,
+        #[arg(long, help = "Run a single poll cycle and exit")]
+        once: bool,
+        #[arg(
+            long,
+            help = "Optional instruction prefix included in agent wakeup prompts"
+        )]
+        prompt: Option<String>,
+        #[arg(
+            long,
+            default_value_t = pr_watch::DEFAULT_MAX_COMMENT_WAKEUPS,
+            help = "Maximum consecutive comment-only wakeups before suppressing"
+        )]
+        max_comment_wakeups: u32,
+        #[arg(
+            long,
+            default_value_t = pr_watch::DEFAULT_MAX_ERRORS,
+            help = "Maximum consecutive gh read errors before stopping"
+        )]
+        max_errors: u32,
+        #[arg(long, help = "Working directory for gh and agent runs")]
+        cwd: Option<PathBuf>,
+        #[arg(long, help = "Continue an existing session for every triggered wakeup")]
+        session: Option<String>,
+        #[arg(long)]
+        account: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        effort: Option<String>,
+        #[arg(long, value_enum, default_value_t = ExecPermission::Auto)]
+        permission: ExecPermission,
+        #[arg(long, help = "Maximum runtime for each agent turn in seconds")]
+        timeout: Option<u64>,
+        #[arg(long, help = "Print newline-delimited JSON events")]
+        json: bool,
+        #[arg(
+            long,
+            help = "Report detected PR changes without running an agent turn"
+        )]
+        no_agent: bool,
+        #[arg(long, help = "Clear saved PR watch state for this PR before polling")]
+        reset: bool,
     },
     #[command(about = "Archive an imported session")]
     Archive {
@@ -2408,6 +2463,176 @@ async fn run_cli(args: Args) -> Result<()> {
                         eprintln!("watched prompt failed: {error}; continuing to watch");
                     }
                 }
+            }
+        }
+        Some(CliCommand::PrWatch {
+            pr,
+            every,
+            once,
+            prompt,
+            max_comment_wakeups,
+            max_errors,
+            cwd,
+            session,
+            account,
+            model,
+            effort,
+            permission,
+            timeout,
+            json,
+            no_agent,
+            reset,
+        }) => {
+            let interval = pr_watch::parse_poll_interval(&every)?;
+            let session = session
+                .map(|value| {
+                    value
+                        .parse::<SessionId>()
+                        .map_err(|_| eyre!("invalid session id {value}"))
+                })
+                .transpose()?;
+            let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
+            let cwd = cwd.unwrap_or(std::env::current_dir()?).canonicalize()?;
+            if !cwd.is_dir() {
+                bail!("{} is not a folder", cwd.display());
+            }
+            let store_path = pr_watch::PrWatchStore::path(&paths.data);
+            let config = pr_watch::WatchConfig {
+                max_comment_wakeups,
+                max_errors: max_errors.max(1),
+            };
+            let mut consecutive_errors = 0u32;
+            let mut reset_pending = reset;
+            loop {
+                match pr_watch::fetch_pr_snapshot(&cwd, pr.as_deref()).await {
+                    Ok(snapshot) => {
+                        consecutive_errors = 0;
+                        let mut store = pr_watch::PrWatchStore::load(&store_path)?;
+                        if reset_pending {
+                            store.watches.remove(&snapshot.url);
+                            reset_pending = false;
+                        }
+                        let state = store.watches.entry(snapshot.url.clone()).or_default();
+                        let decision =
+                            pr_watch::evaluate_poll(state, &snapshot, &config, Utc::now());
+                        store.save(&store_path)?;
+
+                        if json {
+                            let status = if decision.stop.is_some() {
+                                "stopped"
+                            } else if decision.should_wake {
+                                "wakeup"
+                            } else if decision.initialized_now {
+                                "watching"
+                            } else if decision.notice.is_some() {
+                                "suppressed"
+                            } else {
+                                "unchanged"
+                            };
+                            println!(
+                                "{}",
+                                serde_json::json!({
+                                    "type": "pr_watch",
+                                    "status": status,
+                                    "pr_number": snapshot.number,
+                                    "pr_url": snapshot.url,
+                                    "head_sha": snapshot.head_sha,
+                                    "events": decision.events,
+                                    "should_wake": decision.should_wake,
+                                    "stop_reason": decision.stop,
+                                    "message": decision.notice,
+                                })
+                            );
+                        } else if let Some(notice) = &decision.notice {
+                            eprintln!("{notice}");
+                        }
+
+                        if decision.should_wake && !no_agent {
+                            let wakeup_prompt = pr_watch::format_wakeup_prompt(
+                                &snapshot,
+                                &decision.events,
+                                prompt.as_deref(),
+                            );
+                            let engine = match args.engine {
+                                EngineKind::Live => live::spawn(LiveOptions {
+                                    data: paths.data.clone(),
+                                    adopt: adopt_defaults,
+                                    workspace: Some(cwd.clone()),
+                                    scan_history: session.is_some(),
+                                    startup_usage: false,
+                                    startup_spend: false,
+                                }),
+                                EngineKind::Fake => fake::spawn(FakeOptions {
+                                    fixture_root: Some(cwd.clone()),
+                                    ..FakeOptions::default()
+                                }),
+                            };
+                            let result = headless::run(
+                                engine,
+                                headless::ExecOptions {
+                                    cwd: cwd.clone(),
+                                    prompt: wakeup_prompt,
+                                    attachments: Vec::new(),
+                                    session,
+                                    last: false,
+                                    fork: None,
+                                    worktree: false,
+                                    branch: None,
+                                    account: account.clone(),
+                                    model: model.clone(),
+                                    effort: effort.clone(),
+                                    permission,
+                                    timeout_seconds: timeout,
+                                    output_last_message: None,
+                                    json,
+                                    prefs_path: paths.prefs(),
+                                },
+                            )
+                            .await;
+                            match result {
+                                Ok(code) if code != 0 => {
+                                    eprintln!("PR watch wakeup exited with status {code}");
+                                }
+                                Ok(_) => {}
+                                Err(error) => {
+                                    eprintln!("PR watch wakeup failed: {error}");
+                                }
+                            }
+                        }
+
+                        if decision.stop.is_some() || once {
+                            return Ok(());
+                        }
+                    }
+                    Err(error) => {
+                        let decision = pr_watch::record_read_error(
+                            &mut consecutive_errors,
+                            &error.to_string(),
+                            &config,
+                        );
+                        if json {
+                            println!(
+                                "{}",
+                                serde_json::json!({
+                                    "type": "pr_watch",
+                                    "status": if decision.stop { "stopped" } else { "error" },
+                                    "consecutive_errors": decision.consecutive_errors,
+                                    "stop_reason": decision.stop.then_some(pr_watch::StopReason::RepeatedErrors),
+                                    "message": decision.notice,
+                                })
+                            );
+                        } else {
+                            eprintln!("{}", decision.notice);
+                        }
+                        if decision.stop {
+                            bail!("{}", decision.notice);
+                        }
+                        if once {
+                            return Err(error);
+                        }
+                    }
+                }
+                tokio::time::sleep(interval).await;
             }
         }
         Some(CliCommand::Exec {

@@ -21,7 +21,7 @@ use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -127,6 +127,17 @@ pub enum Action {
         cwd: PathBuf,
         events: Vec<AgentEvent>,
     },
+    PrWatchWakeup {
+        session: SessionId,
+        prompt: String,
+        notice: Option<String>,
+        stopped: bool,
+    },
+    PrWatchStatus {
+        session: SessionId,
+        notice: Notice,
+        stopped: bool,
+    },
     Effect(Effect),
 }
 
@@ -155,6 +166,15 @@ pub enum GitAction {
     CreatePr {
         cwd: PathBuf,
         title: String,
+    },
+    StartPrWatch {
+        session: SessionId,
+        cwd: PathBuf,
+        pr: Option<String>,
+        interval_secs: u64,
+    },
+    StopPrWatch {
+        session: SessionId,
     },
     FinishWorktree {
         session: SessionId,
@@ -334,6 +354,8 @@ pub struct AppState {
     recall_hits: HashMap<SessionId, HistorySearchHit>,
     recall_query: Option<String>,
     last_global_search: Option<String>,
+    pr_watch_sessions: HashSet<SessionId>,
+    pending_pr_watch_prompts: HashMap<SessionId, VecDeque<String>>,
 }
 
 macro_rules! cx {
@@ -422,6 +444,8 @@ impl AppState {
             recall_hits: HashMap::new(),
             recall_query: None,
             last_global_search: None,
+            pr_watch_sessions: HashSet::new(),
+            pending_pr_watch_prompts: HashMap::new(),
         };
         state.relayout();
         state
@@ -715,6 +739,8 @@ pub fn commands() -> Vec<CommandSpec> {
         ("git.pull", "Git: pull current branch (fast-forward only)"),
         ("git.push", "Git: push current branch"),
         ("git.pr", "Git: create a pull request"),
+        ("git.prWatch", "Git: watch current branch pull request"),
+        ("git.prWatchStop", "Git: stop watching pull request"),
         ("project.add", "Project: add a directory"),
         ("project.select", "Project: switch"),
         ("project.remove", "Project: remove"),
@@ -1199,6 +1225,53 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
             }));
             Vec::new()
         }
+        Action::PrWatchWakeup {
+            session,
+            prompt,
+            notice: notice_text,
+            stopped,
+        } => {
+            if stopped {
+                state.pr_watch_sessions.remove(&session);
+            }
+            let mut follow_ups = Vec::new();
+            if let Some(text) = notice_text {
+                follow_ups.push(notice(NoticeLevel::Info, text));
+            }
+            if state.model.session(session).is_none() {
+                state.pr_watch_sessions.remove(&session);
+                state.pending_pr_watch_prompts.remove(&session);
+                return follow_ups;
+            }
+            if state.model.status_of(session) == SessionStatus::Running {
+                state
+                    .pending_pr_watch_prompts
+                    .entry(session)
+                    .or_default()
+                    .push_back(prompt);
+                follow_ups.push(notice(
+                    NoticeLevel::Info,
+                    "Queued PR watch update until the current turn finishes.",
+                ));
+            } else {
+                follow_ups.push(Action::SubmitPrompt {
+                    session,
+                    text: prompt,
+                    attachments: Vec::new(),
+                });
+            }
+            follow_ups
+        }
+        Action::PrWatchStatus {
+            session,
+            notice: msg,
+            stopped,
+        } => {
+            if stopped {
+                state.pr_watch_sessions.remove(&session);
+            }
+            vec![Action::Notify(msg)]
+        }
         Action::Effect(Effect::RunInTerminal { cwd, command }) => {
             vec![Action::Terminal(terminal::Msg::Run { cwd, command })]
         }
@@ -1511,6 +1584,12 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
         }
         EngineEvent::SessionRemoved(session) => {
             state.context_alerts.remove(session);
+            if state.pr_watch_sessions.remove(session) {
+                follow_ups.push(Action::Effect(Effect::Git(GitAction::StopPrWatch {
+                    session: *session,
+                })));
+            }
+            state.pending_pr_watch_prompts.remove(session);
             if !state.model.session_tags(*session).is_empty()
                 || state.model.session_note(*session).is_some()
             {
@@ -1565,6 +1644,17 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
                         follow_ups.push(Action::Composer(composer::Msg::TurnCancelled(*session)));
                     } else {
                         follow_ups.push(Action::Composer(composer::Msg::TurnEnded(*session)));
+                        if let Some(prompt) = state
+                            .pending_pr_watch_prompts
+                            .get_mut(session)
+                            .and_then(VecDeque::pop_front)
+                        {
+                            follow_ups.push(Action::SubmitPrompt {
+                                session: *session,
+                                text: prompt,
+                                attachments: Vec::new(),
+                            });
+                        }
                     }
                     if !touches_active {
                         let attention = match reason {
@@ -1879,6 +1969,42 @@ fn target_session(state: &AppState, command: &Command) -> Option<SessionId> {
 
 fn command_session(state: &AppState, command: &Command) -> Option<SessionId> {
     command.target.or(state.model.active)
+}
+
+fn parse_pr_watch_arg(arg: &str) -> (Option<String>, u64) {
+    let default_secs = crate::pr_watch::DEFAULT_POLL_INTERVAL_SECS;
+    let tokens = arg.split_whitespace().collect::<Vec<_>>();
+    match tokens.as_slice() {
+        [] => (None, default_secs),
+        [single] => {
+            if let Some(secs) = parse_interval_token(single) {
+                (None, secs)
+            } else {
+                (Some((*single).to_owned()), default_secs)
+            }
+        }
+        [first, second, ..] => {
+            if let Some(secs) = parse_interval_token(second) {
+                (Some((*first).to_owned()), secs)
+            } else if let Some(secs) = parse_interval_token(first) {
+                (Some((*second).to_owned()), secs)
+            } else {
+                (Some((*first).to_owned()), default_secs)
+            }
+        }
+    }
+}
+
+fn parse_interval_token(token: &str) -> Option<u64> {
+    let (number, scale) = if let Some(value) = token.strip_suffix('s') {
+        (value, 1u64)
+    } else if let Some(value) = token.strip_suffix('m') {
+        (value, 60u64)
+    } else {
+        (token.strip_suffix('h')?, 3_600u64)
+    };
+    let parsed = number.parse::<u64>().ok()?;
+    (parsed > 0).then(|| parsed.saturating_mul(scale))
 }
 
 fn command_session_meta<'a>(
@@ -3100,6 +3226,46 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                 },
             })]
         }),
+        "git.prWatch" => {
+            let target = command_session_meta(state, &command)
+                .map(|meta| (meta.id, meta.cwd.clone()));
+            target.map(|(session, cwd)| {
+                let raw_arg = command.arg.as_deref().map(str::trim).unwrap_or("");
+                if raw_arg.eq_ignore_ascii_case("stop") {
+                    state.pr_watch_sessions.remove(&session);
+                    state.pending_pr_watch_prompts.remove(&session);
+                    return vec![Action::Effect(Effect::Git(GitAction::StopPrWatch {
+                        session,
+                    }))];
+                }
+                if raw_arg.eq_ignore_ascii_case("status") {
+                    let text = if state.pr_watch_sessions.contains(&session) {
+                        "PR watch is active for this session."
+                    } else {
+                        "PR watch is not active for this session."
+                    };
+                    return vec![notice(NoticeLevel::Info, text)];
+                }
+                let (pr, interval_secs) = parse_pr_watch_arg(raw_arg);
+                state.pr_watch_sessions.insert(session);
+                vec![Action::Effect(Effect::Git(GitAction::StartPrWatch {
+                    session,
+                    cwd,
+                    pr,
+                    interval_secs,
+                }))]
+            })
+        }
+        "git.prWatchStop" => {
+            let session = command_session_meta(state, &command).map(|meta| meta.id);
+            session.map(|session| {
+                state.pr_watch_sessions.remove(&session);
+                state.pending_pr_watch_prompts.remove(&session);
+                vec![Action::Effect(Effect::Git(GitAction::StopPrWatch {
+                    session,
+                }))]
+            })
+        }
         "session.next" => step_session(1).map(|action| vec![action]),
         "session.nextAttention" => Some(match next_attention(state) {
             Some(session) => vec![Action::SelectSession(session)],
@@ -6872,5 +7038,77 @@ mod tests {
         let effects = press(&mut state, "enter");
         assert_eq!(effects, vec![Effect::SavePrefs]);
         assert_eq!(state.model.session_tags(active), &["dev"]);
+    }
+
+    #[test]
+    fn pr_watch_slash_commands_dispatch_and_queue_wakeups_while_running() {
+        let mut state = booted(120, 30);
+        let session = state.model.active.unwrap();
+        let cwd = state.model.session(session).unwrap().cwd.clone();
+
+        type_text(&mut state, "/pr-watch 30s");
+        let effects = press(&mut state, "enter");
+        assert_eq!(
+            effects,
+            vec![Effect::Git(GitAction::StartPrWatch {
+                session,
+                cwd: cwd.clone(),
+                pr: None,
+                interval_secs: 30,
+            })]
+        );
+
+        let effects = update(
+            &mut state,
+            Action::PrWatchWakeup {
+                session,
+                prompt: "PR #1 failed CI".into(),
+                notice: None,
+                stopped: false,
+            },
+        );
+        assert!(effects.contains(&Effect::Engine(EngineCommand::Prompt {
+            session,
+            text: "PR #1 failed CI".into(),
+            attachments: Vec::new(),
+        })));
+        assert_eq!(state.model.status_of(session), SessionStatus::Running);
+
+        let queued_effects = update(
+            &mut state,
+            Action::PrWatchWakeup {
+                session,
+                prompt: "PR #1 has new review comment".into(),
+                notice: None,
+                stopped: false,
+            },
+        );
+        assert!(
+            !queued_effects
+                .iter()
+                .any(|e| matches!(e, Effect::Engine(EngineCommand::Prompt { .. })))
+        );
+
+        let resumed_effects = update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::TurnEnded(StopReason::EndTurn),
+            }),
+        );
+        assert!(
+            resumed_effects.contains(&Effect::Engine(EngineCommand::Prompt {
+                session,
+                text: "PR #1 has new review comment".into(),
+                attachments: Vec::new(),
+            }))
+        );
+
+        type_text(&mut state, "/pr-watch-stop");
+        let stop_effects = press(&mut state, "enter");
+        assert_eq!(
+            stop_effects,
+            vec![Effect::Git(GitAction::StopPrWatch { session })]
+        );
     }
 }
