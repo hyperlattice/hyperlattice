@@ -2,6 +2,7 @@ use crate::model::{
     CaptureFormat, CommandSpec, Event, LayoutPreset, PaneId, PaneInfo, SessionId, SessionInfo,
     SessionInspection, SplitDirection, WindowId, WindowInfo, WindowLayoutPreset,
 };
+use base64::Engine as _;
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -20,6 +21,7 @@ pub const FRAME_SNAPSHOT_DELTA_LZ4: u8 = 12;
 
 pub const CAPABILITY_SNAPSHOT_LZ4: &str = "snapshot-lz4";
 pub const CAPABILITY_SNAPSHOT_DELTA: &str = "snapshot-delta";
+pub const CAPABILITY_CAPTURE_LZ4: &str = "capture-lz4";
 
 pub const MAX_FRAME: usize = 96 * 1024 * 1024;
 pub const MAX_CLIPBOARD_BYTES: usize = 8 * 1024 * 1024;
@@ -296,7 +298,28 @@ pub struct CreatedPane {
 pub struct CaptureResult {
     pub pane: PaneId,
     pub bytes_base64: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encoding: Option<String>,
     pub status: crate::model::PaneStatus,
+}
+
+impl CaptureResult {
+    pub fn decode_bytes(&self) -> Option<Vec<u8>> {
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(&self.bytes_base64)
+            .ok()?;
+        match self.encoding.as_deref() {
+            None | Some("identity") => Some(bytes),
+            Some("lz4") => {
+                let (size, _) = lz4_flex::block::uncompressed_size(&bytes).ok()?;
+                if size > MAX_FRAME {
+                    return None;
+                }
+                lz4_flex::block::decompress_size_prepended(&bytes).ok()
+            }
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

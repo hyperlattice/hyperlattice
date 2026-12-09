@@ -836,7 +836,9 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand, connection: ConnectionA
             else {
                 bail!("unexpected mux response");
             };
-            let bytes = base64::engine::general_purpose::STANDARD.decode(capture.bytes_base64)?;
+            let bytes = capture
+                .decode_bytes()
+                .ok_or_else(|| eyre!("invalid capture encoding"))?;
             std::io::stdout().write_all(&bytes)?;
             std::io::stdout().flush()?;
         }
@@ -1879,9 +1881,7 @@ mod tests {
             else {
                 panic!("unexpected response");
             };
-            let text = base64::engine::general_purpose::STANDARD
-                .decode(&capture.bytes_base64)
-                .unwrap();
+            let text = capture.decode_bytes().unwrap();
             let text = String::from_utf8_lossy(&text);
             if text.contains("large-direct-ok") {
                 break;
