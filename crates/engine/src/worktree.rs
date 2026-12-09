@@ -76,6 +76,7 @@ fn prepare_cache(root: &Path) -> Option<CheckoutCache> {
     let files = bucket.join("files");
     let index = bucket.join("index");
     if files.is_dir() && index.is_file() {
+        prune_caches(&parent, &key);
         return Some(CheckoutCache { files, index });
     }
 
@@ -120,12 +121,48 @@ fn prepare_cache(root: &Path) -> Option<CheckoutCache> {
             return None;
         }
     }
+    prune_caches(&parent, &key);
     Some(CheckoutCache { files, index })
 }
 
 #[cfg(target_os = "macos")]
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+#[cfg(target_os = "macos")]
+fn prune_caches(parent: &Path, current: &str) {
+    const KEEP: usize = 3;
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return;
+    };
+    let mut caches: Vec<_> = entries
+        .filter_map(std::result::Result::ok)
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .filter(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            !name.starts_with(".tmp-") && !name.starts_with(".trash-")
+        })
+        .collect();
+    caches.sort_by_key(|entry| {
+        entry
+            .metadata()
+            .and_then(|metadata| metadata.modified())
+            .ok()
+    });
+    let remove_count = caches.len().saturating_sub(KEEP);
+    for entry in caches.into_iter().take(remove_count) {
+        if entry.file_name().to_string_lossy() == current {
+            continue;
+        }
+        let mut trash = entry.file_name();
+        trash.push(format!(".trash-{}", std::process::id()));
+        let trash = parent.join(trash);
+        if std::fs::rename(entry.path(), &trash).is_ok() {
+            let _ = std::fs::remove_dir_all(trash);
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -334,7 +371,10 @@ mod index {
             }
             let mut name_start = offset + ENTRY_FIXED_BYTES;
             if flags & FLAG_EXTENDED != 0 {
-                if version < 3 || u16_at(&bytes, name_start) & EXTENDED_SKIP_WORKTREE != 0 {
+                if version < 3
+                    || name_start + 2 > bytes.len() - SHA1_BYTES
+                    || u16_at(&bytes, name_start) & EXTENDED_SKIP_WORKTREE != 0
+                {
                     return None;
                 }
                 name_start += 2;
