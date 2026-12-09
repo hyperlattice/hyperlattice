@@ -123,7 +123,7 @@ pub enum Msg {
     Key(KeyEvent),
     Mouse(MouseEvent),
     Paste(String),
-    PasteInline(String),
+    PasteInlineCancelled,
     LargePaste {
         path: PathBuf,
         bytes: usize,
@@ -1638,11 +1638,8 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 .insert_str(text.replace("\r\n", "\n").replace('\r', "\n"));
             state.slash = None;
         }
-        Msg::PasteInline(text) => {
-            state
-                .input
-                .insert_str(text.replace("\r\n", "\n").replace('\r', "\n"));
-            state.slash = None;
+        Msg::PasteInlineCancelled => {
+            state.paste_inline_once = false;
         }
         Msg::LargePaste { path, bytes } => {
             let name = path
@@ -4068,7 +4065,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
 
 #[cfg(test)]
 mod tests {
-    use super::Msg;
+    use super::{Msg, paste_inline_once};
     use crate::app::{Action, Effect, Focus, update};
     use crate::clipboard::Clip;
     use crate::commands::Command;
@@ -4579,6 +4576,22 @@ mod tests {
             "first\nsecond\nthird"
         );
         assert!(state.composer.attachments.is_empty());
+    }
+
+    #[test]
+    fn paste_inline_cancel_clears_the_one_shot_inline_request() {
+        let mut state = booted(100, 30);
+        update(&mut state, Action::Focus(Focus::Composer));
+        assert_eq!(
+            update(
+                &mut state,
+                Action::Command(crate::commands::Command::new("composer.pasteInline")),
+            ),
+            vec![Effect::ReadClipboard]
+        );
+        assert!(paste_inline_once(&state.composer));
+        update(&mut state, Action::Composer(Msg::PasteInlineCancelled));
+        assert!(!paste_inline_once(&state.composer));
     }
 
     #[test]
