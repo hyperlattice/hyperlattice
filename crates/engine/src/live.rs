@@ -113,8 +113,16 @@ pub fn spawn(options: LiveOptions) -> EngineHandle {
 fn spawn_with(options: LiveOptions, connector: Connector) -> EngineHandle {
     let (commands, inbox) = mpsc::unbounded_channel();
     let (outbox, events) = mpsc::unbounded_channel();
-    tokio::spawn(run(options, connector, inbox, outbox));
-    EngineHandle { commands, events }
+    let (stopped_tx, stopped) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        run(options, connector, inbox, outbox).await;
+        drop(stopped_tx);
+    });
+    EngineHandle {
+        commands,
+        events,
+        stopped: Some(stopped),
+    }
 }
 
 #[derive(Default)]
@@ -212,6 +220,7 @@ struct Live {
     reverting: HashMap<SessionId, PendingRevert>,
     superseded: HashMap<(AccountId, String), SessionId>,
     preparing: HashMap<SessionId, Preparing>,
+    running_hooks: Vec<(Arc<AtomicBool>, tokio::sync::oneshot::Receiver<()>)>,
     agent_notices: mpsc::UnboundedSender<SessionNotice>,
     connector: Connector,
     ledger: std::sync::Arc<std::sync::Mutex<spend::Ledger>>,
@@ -520,6 +529,7 @@ async fn run(
         reverting: HashMap::new(),
         superseded: HashMap::new(),
         preparing: HashMap::new(),
+        running_hooks: Vec::new(),
         agent_notices,
         connector,
         ledger: std::sync::Arc::new(std::sync::Mutex::new(spend::Ledger::load(
@@ -594,6 +604,7 @@ async fn run(
             command = commands.recv() => match command {
                 Some(EngineCommand::Shutdown) | None => {
                     live.close_all_agents();
+                    live.stop_hooks().await;
                     break;
                 }
                 Some(command) => live.handle(command),
@@ -883,6 +894,7 @@ impl Live {
                     .map(|entry| entry.meta.id)
                     .collect();
                 for session in removed {
+                    self.cancel_preparing(session);
                     self.close_agent(session);
                     self.sessions.remove(&session);
                     self.emit(EngineEvent::SessionRemoved(session));
@@ -1193,6 +1205,9 @@ impl Live {
                 scope,
             } => self.revert_session(session, turn, visible_turns, scope),
             EngineCommand::ClearSession { session } => {
+                if let Some(preparing) = self.preparing.get_mut(&session) {
+                    preparing.queued.clear();
+                }
                 *self.history_generation.entry(session).or_insert(0) += 1;
                 self.close_agent(session);
                 self.steered.remove(&session);
@@ -1233,9 +1248,7 @@ impl Live {
             EngineCommand::ArchiveSession { session } => self.set_archived(session, true),
             EngineCommand::UnarchiveSession { session } => self.set_archived(session, false),
             EngineCommand::DeleteSession { session } => {
-                if let Some(preparing) = self.preparing.remove(&session) {
-                    preparing.cancel.store(true, Ordering::SeqCst);
-                }
+                self.cancel_preparing(session);
                 self.close_agent(session);
                 self.reverting.remove(&session);
                 if let Some(entry) = self.sessions.remove(&session) {
@@ -1370,10 +1383,6 @@ impl Live {
                 if let Some(preparing) = self.preparing.get_mut(&session) {
                     let dropped = std::mem::take(&mut preparing.queued);
                     if !dropped.is_empty() {
-                        self.emit(EngineEvent::SessionStatus {
-                            session,
-                            status: SessionStatus::Idle,
-                        });
                         self.notice(
                             NoticeLevel::Info,
                             "Cancelled the queued prompt; worktree setup is still running.",
@@ -2031,8 +2040,16 @@ impl Live {
                 session: id,
             };
             let hook = hook.clone();
+            let (done, finished) = tokio::sync::oneshot::channel::<()>();
+            self.running_hooks.retain_mut(|(_, finished)| {
+                finished
+                    .try_recv()
+                    .is_err_and(|error| error == tokio::sync::oneshot::error::TryRecvError::Empty)
+            });
+            self.running_hooks.push((Arc::clone(&cancel), finished));
             self.tasks.spawn(async move {
                 let result = tokio::task::spawn_blocking(move || {
+                    let _done = done;
                     worktree::run_hook(&hook, worktree::HookEvent::Create, &context, &cancel)
                 })
                 .await
@@ -2045,6 +2062,10 @@ impl Live {
             self.notice(NoticeLevel::Warning, warning);
         }
         if hook.is_some() {
+            self.emit(EngineEvent::SessionStatus {
+                session: id,
+                status: SessionStatus::Running,
+            });
             self.notice(
                 NoticeLevel::Info,
                 format!("Running worktree setup for {branch}…"),
@@ -2062,18 +2083,58 @@ impl Live {
         if !self.sessions.contains_key(&session) {
             return;
         }
-        match result {
-            Ok(()) => self.notice(NoticeLevel::Success, "Worktree setup finished."),
-            Err(error) => self.notice(
-                NoticeLevel::Error,
-                format!("{error}. The session continues in the unprepared worktree."),
-            ),
-        }
-        if preparing.queued.is_empty() {
+        let queued = match result {
+            Ok(()) => {
+                self.notice(NoticeLevel::Success, "Worktree setup finished.");
+                preparing.queued
+            }
+            Err(error) => {
+                let dropped = if preparing.queued.is_empty() {
+                    ""
+                } else {
+                    " The queued prompt was not sent."
+                };
+                self.notice(
+                    NoticeLevel::Error,
+                    format!("{error}. The session continues in the unprepared worktree.{dropped}"),
+                );
+                if !dropped.is_empty() {
+                    self.emit(EngineEvent::SessionStatus {
+                        session,
+                        status: SessionStatus::Failed,
+                    });
+                    self.start_agent(session, true);
+                    return;
+                }
+                Vec::new()
+            }
+        };
+        if queued.is_empty() {
+            self.emit(EngineEvent::SessionStatus {
+                session,
+                status: SessionStatus::Idle,
+            });
             self.start_agent(session, true);
         }
-        for control in preparing.queued {
+        for control in queued {
             self.deliver(session, control);
+        }
+    }
+
+    /// Cancels every running setup hook and waits until each has killed and
+    /// reaped its process tree.
+    async fn stop_hooks(&mut self) {
+        for (cancel, _) in &self.running_hooks {
+            cancel.store(true, Ordering::SeqCst);
+        }
+        for (_, finished) in self.running_hooks.drain(..) {
+            let _ = tokio::time::timeout(crate::SHUTDOWN_WAIT, finished).await;
+        }
+    }
+
+    fn cancel_preparing(&mut self, session: SessionId) {
+        if let Some(preparing) = self.preparing.remove(&session) {
+            preparing.cancel.store(true, Ordering::SeqCst);
         }
     }
 
@@ -3354,6 +3415,7 @@ mod tests {
             reverting: HashMap::new(),
             superseded: HashMap::new(),
             preparing: HashMap::new(),
+            running_hooks: Vec::new(),
             data: data.path().to_owned(),
             agent_notices,
             connector,
@@ -5313,17 +5375,29 @@ command = "isolated-command"
         assert_eq!(live.preparing[&session].queued.len(), 1);
         live.handle(EngineCommand::CancelTurn { session });
         assert!(live.preparing[&session].queued.is_empty());
-        let mut idle = false;
+        let mut cancelled = false;
         while let Ok(event) = events.try_recv() {
-            idle |= matches!(
-                event,
-                EngineEvent::SessionStatus {
-                    session: id,
-                    status: SessionStatus::Idle,
-                } if id == session
+            assert!(
+                !matches!(
+                    event,
+                    EngineEvent::SessionStatus {
+                        status: SessionStatus::Idle,
+                        ..
+                    }
+                ),
+                "the session stays busy while setup runs"
             );
+            cancelled |=
+                matches!(&event, EngineEvent::Notice(notice) if notice.text.contains("Cancelled"));
         }
-        assert!(idle);
+        assert!(cancelled);
+        live.handle(EngineCommand::Prompt {
+            session,
+            text: "before clear".into(),
+            attachments: Vec::new(),
+        });
+        live.handle(EngineCommand::ClearSession { session });
+        assert!(live.preparing[&session].queued.is_empty());
         live.handle(EngineCommand::OpenInCli { session });
         live.handle(EngineCommand::CloneSession { session });
         let mut refused = 0;
@@ -5388,5 +5462,113 @@ command = "isolated-command"
                 "{event:?}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn setup_marks_the_session_busy_until_it_ends() {
+        let workspace = git_repo("[worktree]\nrun_on_create = \"sleep 0.2\"\n");
+        let (mut engine, project, _spawned, data) = start_in(workspace.path()).await;
+        trust_hooks(data.path(), workspace.path());
+        engine
+            .commands
+            .send(EngineCommand::CreateWorktreeSession {
+                account: AccountSlot::CodexMain.id(),
+                project,
+                branch: Some("busy".into()),
+            })
+            .unwrap();
+        let mut statuses = Vec::new();
+        let started = std::time::Instant::now();
+        while statuses.len() < 2 && started.elapsed() < Duration::from_secs(10) {
+            if let Ok(Some(EngineEvent::SessionStatus { status, .. })) =
+                tokio::time::timeout(Duration::from_secs(1), engine.events.recv()).await
+            {
+                statuses.push(status);
+            }
+        }
+        assert_eq!(statuses, [SessionStatus::Running, SessionStatus::Idle]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failed_setup_drops_queued_prompts_and_fails_the_turn() {
+        let (_data, _workspace, mut live, mut events, session) =
+            preparing_live("echo broken >&2; exit 3");
+        live.handle(EngineCommand::Prompt {
+            session,
+            text: "hello".into(),
+            attachments: Vec::new(),
+        });
+        while events.try_recv().is_ok() {}
+        let (id, result) = next_prepared(&mut live, Duration::from_secs(10)).await;
+        assert!(result.is_err());
+        live.complete(Job::WorktreePrepared(id, result));
+        let (mut failed, mut reported) = (false, false);
+        while let Ok(event) = events.try_recv() {
+            match event {
+                EngineEvent::SessionStatus {
+                    status: SessionStatus::Failed,
+                    ..
+                } => failed = true,
+                EngineEvent::Notice(notice) if notice.level == NoticeLevel::Error => {
+                    reported = notice.text.contains("broken") && notice.text.contains("not sent");
+                }
+                _ => {}
+            }
+        }
+        assert!(failed && reported);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn removing_the_project_stops_its_setup_hooks() {
+        let (_data, _workspace, mut live, _events, session) = preparing_live("sleep 30");
+        let project = live.sessions[&session].meta.project;
+        live.handle(EngineCommand::RemoveProject { project });
+        assert!(!live.preparing.contains_key(&session));
+        let (_, result) = next_prepared(&mut live, Duration::from_secs(5)).await;
+        assert!(result.unwrap_err().contains("cancelled"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shutdown_kills_setup_hooks_before_returning() {
+        let workspace = git_repo(
+            "[worktree]\nrun_on_create = \"echo $$ > shell.pid; (sleep 1; touch escaped) & echo $! > child.pid; sleep 30\"\n",
+        );
+        let (mut engine, project, _spawned, data) = start_in(workspace.path()).await;
+        trust_hooks(data.path(), workspace.path());
+        engine
+            .commands
+            .send(EngineCommand::CreateWorktreeSession {
+                account: AccountSlot::CodexMain.id(),
+                project,
+                branch: Some("shutdown".into()),
+            })
+            .unwrap();
+        let mut notices = Vec::new();
+        let meta = created_session(&mut engine, &mut notices).await;
+        let child_pid = meta.cwd.join("child.pid");
+        let started = std::time::Instant::now();
+        while !child_pid.exists() && started.elapsed() < Duration::from_secs(5) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let started = std::time::Instant::now();
+        engine.shutdown().await;
+        assert!(started.elapsed() < Duration::from_secs(5));
+        for file in ["shell.pid", "child.pid"] {
+            let pid = std::fs::read_to_string(meta.cwd.join(file)).unwrap();
+            let stat = std::fs::read_to_string(format!("/proc/{}/stat", pid.trim()));
+            assert!(
+                stat.map_or(true, |stat| stat.contains(") Z ")),
+                "{file} process is still running when shutdown returns"
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert!(
+            !meta.cwd.join("escaped").exists(),
+            "a hook process outlived shutdown"
+        );
     }
 }
