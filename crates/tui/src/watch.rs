@@ -66,32 +66,42 @@ pub struct FsWatcher {
     _watcher: notify::RecommendedWatcher,
 }
 
-fn generated_path(path: &Path, root: &Path, include_generated: bool) -> bool {
-    if include_generated {
-        return false;
-    }
-    let Ok(relative) = path.strip_prefix(root) else {
-        return false;
-    };
+fn raw_relative<'a>(path: &'a Path, root: &Path) -> &'a Path {
+    path.strip_prefix(root).unwrap_or(path)
+}
+
+fn comparison_relative(path: &Path, root: &Path) -> PathBuf {
+    let path = comparison_path(path);
+    let root = comparison_path(root);
+    path.strip_prefix(root.as_ref())
+        .unwrap_or(path.as_ref())
+        .to_path_buf()
+}
+
+fn generated_relative_path(relative: &Path) -> bool {
     relative
         .components()
         .any(|component| GENERATED_DIRS.contains(&component.as_os_str().to_string_lossy().as_ref()))
 }
 
-fn ignored_path(
-    path: &Path,
-    root: &Path,
-    ignore: Option<&IgnorePatterns>,
-    comparison_form: bool,
-) -> bool {
+fn generated_path(path: &Path, root: &Path, include_generated: bool) -> bool {
+    if include_generated {
+        return false;
+    }
+    if generated_relative_path(raw_relative(path, root)) {
+        return true;
+    }
+    hl_engine::paths::unicode_forms_are_equivalent(path)
+        && generated_relative_path(&comparison_relative(path, root))
+}
+
+fn ignored_path(path: &Path, root: &Path, ignore: Option<&IgnorePatterns>) -> bool {
     ignore.is_some_and(|ignore| {
-        let relative = path.strip_prefix(root).unwrap_or(path);
-        let patterns = if comparison_form {
-            &ignore.comparison
-        } else {
-            &ignore.exact
-        };
-        patterns.is_match(relative)
+        if ignore.exact.is_match(raw_relative(path, root)) {
+            return true;
+        }
+        hl_engine::paths::unicode_forms_are_equivalent(path)
+            && ignore.comparison.is_match(comparison_relative(path, root))
     })
 }
 
@@ -101,16 +111,7 @@ fn allowed_event_path(
     include_generated: bool,
     ignore: Option<&IgnorePatterns>,
 ) -> bool {
-    let comparison = comparison_path(path);
-    let equivalent = hl_engine::paths::unicode_forms_are_equivalent(path);
-    let ignore_path = if equivalent {
-        comparison.as_ref()
-    } else {
-        path
-    };
-    !generated_path(path, root, include_generated)
-        && !generated_path(comparison.as_ref(), root, include_generated)
-        && !ignored_path(ignore_path, root, ignore, equivalent)
+    !generated_path(path, root, include_generated) && !ignored_path(path, root, ignore)
 }
 
 fn relevant_event(
@@ -318,7 +319,7 @@ pub fn prompt_with_paths(template: &str, paths: &[PathBuf]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{FsWatcher, prompt_with_paths};
+    use super::{FsWatcher, prompt_with_paths, same_comparison_path};
     use std::path::PathBuf;
     use std::time::Duration;
 
@@ -408,6 +409,41 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(changed, vec![source.canonicalize().unwrap()]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn unicode_watch_root_preserves_relative_ignore_and_generated_matching() {
+        let temp = tempfile::tempdir().unwrap();
+        let root_nfc = temp.path().join("root-\u{00e9}");
+        let root_nfd = temp.path().join("root-e\u{0301}");
+        std::fs::create_dir(&root_nfc).unwrap();
+        let ignored = root_nfd.join("ignored-\u{00e9}.log");
+        let generated_dir = root_nfd.join("target");
+        let generated = generated_dir.join("generated.txt");
+        let source = root_nfd.join("source.txt");
+        std::fs::write(&ignored, "one").unwrap();
+        std::fs::create_dir(&generated_dir).unwrap();
+        std::fs::write(&generated, "one").unwrap();
+        std::fs::write(&source, "one").unwrap();
+        let ignores = vec!["ignored-e\u{0301}.log".to_string()];
+        let mut watcher = FsWatcher::watch(&root_nfd, false, &ignores).unwrap();
+        let wait =
+            tokio::spawn(async move { watcher.wait_for_change(Duration::from_millis(20)).await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        std::fs::write(&ignored, "ignored").unwrap();
+        std::fs::write(&generated, "ignored").unwrap();
+        std::fs::write(&source, "two").unwrap();
+        let changed = tokio::time::timeout(Duration::from_secs(2), wait)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(changed.len(), 1, "{changed:?}");
+        assert!(same_comparison_path(
+            &changed[0],
+            &source.canonicalize().unwrap()
+        ));
     }
 
     #[tokio::test]
