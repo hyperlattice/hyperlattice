@@ -61,7 +61,40 @@ pub struct Prefs {
     pub templates: Vec<Template>,
     pub session_tags: BTreeMap<SessionId, Vec<String>>,
     pub session_notes: BTreeMap<SessionId, String>,
+    #[serde(default, deserialize_with = "deserialize_snoozed_sessions")]
     pub snoozed_sessions: BTreeMap<SessionId, SessionSnooze>,
+}
+
+fn deserialize_snoozed_sessions<'de, D>(
+    deserializer: D,
+) -> Result<BTreeMap<SessionId, SessionSnooze>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Entry {
+        Valid(SessionSnooze),
+        Invalid(serde::de::IgnoredAny),
+    }
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Raw {
+        Table(BTreeMap<String, Entry>),
+        Other(serde::de::IgnoredAny),
+    }
+
+    match Raw::deserialize(deserializer)? {
+        Raw::Table(entries) => Ok(entries
+            .into_iter()
+            .filter_map(|(key, value)| match (key.parse::<SessionId>(), value) {
+                (Ok(session), Entry::Valid(snooze)) => Some((session, snooze)),
+                _ => None,
+            })
+            .collect()),
+        Raw::Other(_) => Ok(BTreeMap::new()),
+    }
 }
 
 impl Default for Prefs {
@@ -235,5 +268,56 @@ mod tests {
         std::fs::write(&path, "sidebar_open = [").unwrap();
         assert_eq!(Prefs::load(&path), Prefs::default());
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn malformed_snooze_entries_are_dropped_without_losing_valid_prefs() {
+        let valid_timed = SessionId::random();
+        let valid_forever = SessionId::random();
+        let bad_kind = SessionId::random();
+        let bad_until = SessionId::random();
+        let until = Utc::now() + chrono::Duration::hours(2);
+        let text = format!(
+            r#"
+theme = "solarized"
+vim_mode = true
+
+[snoozed_sessions."{valid_timed}"]
+kind = "until"
+until = "{until_rfc}"
+
+[snoozed_sessions."{valid_forever}"]
+kind = "indefinite"
+
+[snoozed_sessions."{bad_kind}"]
+kind = "unknown_future_kind"
+
+[snoozed_sessions."{bad_until}"]
+kind = "until"
+until = "not-a-timestamp"
+
+[snoozed_sessions."not-a-session-id"]
+kind = "indefinite"
+"#,
+            until_rfc = until.to_rfc3339(),
+        );
+        let path = std::env::temp_dir().join(format!("hl-prefs-{}.toml", SessionId::random()));
+        std::fs::write(&path, text).unwrap();
+        let loaded = Prefs::load(&path);
+        std::fs::remove_file(&path).unwrap();
+
+        assert_eq!(loaded.theme.as_deref(), Some("solarized"));
+        assert!(loaded.vim_mode);
+        assert_eq!(loaded.snoozed_sessions.len(), 2);
+        assert_eq!(
+            loaded.snoozed_sessions.get(&valid_timed),
+            Some(&SessionSnooze::Until { until })
+        );
+        assert_eq!(
+            loaded.snoozed_sessions.get(&valid_forever),
+            Some(&SessionSnooze::Indefinite)
+        );
+        assert!(!loaded.snoozed_sessions.contains_key(&bad_kind));
+        assert!(!loaded.snoozed_sessions.contains_key(&bad_until));
     }
 }

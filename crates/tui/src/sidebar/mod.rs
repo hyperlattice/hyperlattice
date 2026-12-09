@@ -1145,16 +1145,21 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
                 let Some(session) = cx.model.session(session) else {
                     continue;
                 };
-                let (mark, role) = if cx.model.is_snoozed(session.id) {
-                    ('z', Role::TextFaint)
-                } else {
-                    match cx.model.mark(session.id) {
-                        StatusMark::Idle => (' ', Role::StatusIdle),
-                        StatusMark::Running => ('●', Role::StatusRunning),
-                        StatusMark::Waiting => ('?', Role::StatusWaiting),
-                        StatusMark::Failed => ('!', Role::StatusFailed),
-                        StatusMark::Unread => ('●', Role::StatusUnread),
-                    }
+                if cx.model.is_snoozed(session.id) {
+                    buf.set_stringn(
+                        area.x + 1,
+                        y,
+                        "z",
+                        1,
+                        style.fg(theme.color(Role::TextFaint)),
+                    );
+                }
+                let (mark, role) = match cx.model.mark(session.id) {
+                    StatusMark::Idle => (' ', Role::StatusIdle),
+                    StatusMark::Running => ('●', Role::StatusRunning),
+                    StatusMark::Waiting => ('?', Role::StatusWaiting),
+                    StatusMark::Failed => ('!', Role::StatusFailed),
+                    StatusMark::Unread => ('●', Role::StatusUnread),
                 };
                 buf.set_stringn(
                     area.x + 2,
