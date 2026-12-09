@@ -175,9 +175,18 @@ def main():
     errors = [row for row in rows if 'error' in row]
     unclean = [row for row in rows if row.get('clean') is not True]
 
-    def total(rowset):
-        values = [row['total_ms'] for row in rowset if 'total_ms' in row]
+    for row in rows:
+        if 'create_ms' in row and 'status_ms' in row:
+            row['ready_ms'] = row['create_ms'] + row['status_ms']
+        if 'total_ms' in row:
+            row['total_with_wait_ms'] = row['total_ms'] + row.get('cache_wait_ms', 0.0)
+
+    def metric(rowset, key):
+        values = [row[key] for row in rowset if key in row]
         return summarize(values) if values else None
+
+    def total(rowset):
+        return metric(rowset, 'total_ms')
 
     components = {}
     for label, mode, state in [
@@ -188,7 +197,7 @@ def main():
     ]:
         components[label] = {
             key: component_summary(rows, mode, state, key)
-            for key in ['create_ms', 'status_ms', 'cleanup_ms', 'total_ms', 'cache_wait_ms']
+            for key in ['create_ms', 'status_ms', 'ready_ms', 'cleanup_ms', 'total_ms', 'cache_wait_ms', 'total_with_wait_ms']
         }
 
     summary = {
@@ -198,21 +207,29 @@ def main():
         'unclean_worktrees': len(unclean),
     }
     direct_median = total(direct)['median']
+    direct_ready_median = metric(direct, 'ready_ms')['median']
     if args.scenario == 'same-head':
         cold_median = total(cold)['median']
         warm_median = total(warm)['median']
+        warm_ready_median = metric(warm, 'ready_ms')['median']
         summary.update({
             'cached_cold_total_ms': total(cold),
             'cached_warm_total_ms': total(warm),
             'cold_total_speedup': direct_median / cold_median,
             'warm_total_speedup': direct_median / warm_median,
+            'warm_ready_speedup': direct_ready_median / warm_ready_median,
         })
         accounting = 'each cold sample starts after deleting the private cache; warm samples explicitly reuse it; total_ms includes creation, first git status, and cleanup; cache_wait_ms is completed before the next sample but excluded from total_ms because cache warming is asynchronous in normal use'
     else:
         moving_median = total(moving_head)['median']
+        moving_wait_median = metric(moving_head, 'total_with_wait_ms')['median']
+        moving_ready_median = metric(moving_head, 'ready_ms')['median']
         summary.update({
             'cached_moving_head_total_ms': total(moving_head),
+            'cached_moving_head_total_with_wait_ms': metric(moving_head, 'total_with_wait_ms'),
             'moving_head_total_speedup': direct_median / moving_median,
+            'moving_head_total_with_wait_speedup': direct_median / moving_wait_median,
+            'moving_head_ready_speedup': direct_ready_median / moving_ready_median,
         })
         accounting = 'the cache is primed at the prior commit, then each measured cached operation happens after one new commit; direct and cached operations at the same HEAD include creation, first git status, and cleanup; cache_wait_ms is completed before the next commit but excluded from total_ms because cache warming is asynchronous in normal use'
     result = {
