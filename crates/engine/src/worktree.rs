@@ -227,6 +227,11 @@ fn uses_filter_for_tree(root: &Path, context: &CacheContext) -> Option<bool> {
 
 #[cfg(target_os = "macos")]
 fn build_cache(root: &Path, context: &CacheContext) -> Option<()> {
+    static BUILD_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    let _build_guard = BUILD_LOCK
+        .get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .ok()?;
     let files = context.bucket.join("files");
     let index = context.bucket.join("index");
     if files.is_dir() && index.is_file() {
