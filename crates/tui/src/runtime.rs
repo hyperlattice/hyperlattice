@@ -97,7 +97,7 @@ fn write_prompt_stash_blobs(
             .map(|metadata| metadata.len() == bytes.len() as u64)
             .unwrap_or(false)
             && std::fs::read(&path)
-                .map(|existing| prompt_stash_blob_digest_matches(relative, &existing))
+                .map(|existing| existing.as_slice() == bytes.as_slice())
                 .unwrap_or(false);
         if existing_matches {
             persisted.push(relative.clone());
