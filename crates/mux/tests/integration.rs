@@ -2388,7 +2388,7 @@ async fn compressed_capture_decodes_large_repetitive_output() {
         let bytes = capture.decode_bytes().unwrap();
         let text = String::from_utf8_lossy(&bytes);
         if text.matches('x').count() > 7_000 {
-            assert_eq!(capture.encoding.as_deref(), Some("lz4"));
+            assert_eq!(capture.encoding.as_deref(), Some("zstd"));
             break;
         }
         assert!(

@@ -58,7 +58,7 @@ impl MuxClient {
                     capabilities: vec![
                         wire::CAPABILITY_SNAPSHOT_LZ4.into(),
                         wire::CAPABILITY_SNAPSHOT_DELTA.into(),
-                        wire::CAPABILITY_CAPTURE_LZ4.into(),
+                        wire::CAPABILITY_CAPTURE_ZSTD.into(),
                     ],
                 },
             )?,

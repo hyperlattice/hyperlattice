@@ -1202,7 +1202,7 @@ impl ServerState {
                 "pane_scrollback".into(),
                 wire::CAPABILITY_SNAPSHOT_LZ4.into(),
                 wire::CAPABILITY_SNAPSHOT_DELTA.into(),
-                wire::CAPABILITY_CAPTURE_LZ4.into(),
+                wire::CAPABILITY_CAPTURE_ZSTD.into(),
             ],
             pid: std::process::id(),
             endpoint: self.endpoint.clone(),
@@ -1262,10 +1262,10 @@ async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result
         .capabilities
         .iter()
         .any(|capability| capability == wire::CAPABILITY_SNAPSHOT_DELTA);
-    let capture_lz4 = hello
+    let capture_zstd = hello
         .capabilities
         .iter()
-        .any(|capability| capability == wire::CAPABILITY_CAPTURE_LZ4);
+        .any(|capability| capability == wire::CAPABILITY_CAPTURE_ZSTD);
     let client_id = uuid::Uuid::new_v4().to_string();
     state.event_for(
         "client_connected",
@@ -1305,7 +1305,7 @@ async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result
                         outgoing.clone(),
                         snapshot_lz4,
                         snapshot_delta,
-                        capture_lz4,
+                        capture_zstd,
                     )
                     .await
                     {
@@ -1363,7 +1363,7 @@ async fn handle_request(
     outgoing: mpsc::Sender<Frame>,
     snapshot_lz4: bool,
     snapshot_delta: bool,
-    capture_lz4: bool,
+    capture_zstd: bool,
 ) -> Result<Response> {
     match op {
         Request::Ping => Ok(Response::Pong),
@@ -1491,7 +1491,7 @@ async fn handle_request(
                 format,
                 trim,
                 unwrap,
-                lz4: capture_lz4,
+                zstd: capture_zstd,
             },
         )
         .map(Response::Capture),
@@ -3180,7 +3180,7 @@ struct CaptureOptions {
     format: CaptureFormat,
     trim: bool,
     unwrap: bool,
-    lz4: bool,
+    zstd: bool,
 }
 
 fn capture(
@@ -3194,7 +3194,7 @@ fn capture(
         format,
         trim,
         unwrap,
-        lz4: capture_lz4,
+        zstd: capture_zstd,
     } = options;
     let pane = resolve_pane_with_window(
         state,
@@ -3210,12 +3210,12 @@ fn capture(
     };
     let mut encoding = None;
     let mut payload = bytes;
-    if capture_lz4 {
-        let compressed = lz4_flex::block::compress_prepend_size(&payload);
-        if compressed.len() < payload.len() {
-            encoding = Some("lz4".into());
-            payload = compressed;
-        }
+    if capture_zstd
+        && let Ok(compressed) = zstd::bulk::compress(&payload, 1)
+        && compressed.len() < payload.len()
+    {
+        encoding = Some("zstd".into());
+        payload = compressed;
     }
     Ok(wire::CaptureResult {
         pane: pane.id.clone(),
