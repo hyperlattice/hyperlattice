@@ -2,7 +2,12 @@ use std::path::Path;
 
 pub fn identity_text(path: &Path) -> String {
     let text = path.to_string_lossy();
-    let text = text.trim_end_matches(['/', '\\']);
+    let trimmed = text.trim_end_matches(['/', '\\']);
+    let text = if path.file_name().is_some() {
+        trimmed
+    } else {
+        text.as_ref()
+    };
     if cfg!(windows) {
         text.replace('/', "\\").to_lowercase()
     } else if cfg!(target_os = "macos") {
@@ -24,6 +29,12 @@ mod tests {
     #[test]
     fn repeated_separators_do_not_change_identity() {
         assert_eq!(identity_text(Path::new("/tmp/project/")), "/tmp/project");
+    }
+
+    #[test]
+    fn filesystem_root_keeps_its_identity() {
+        assert_eq!(identity_text(Path::new("/")), "/");
+        assert!(!equivalent(Path::new("/"), Path::new("")));
     }
 
     #[cfg(target_os = "macos")]
