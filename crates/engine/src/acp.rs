@@ -1190,19 +1190,27 @@ impl AcpClient {
                 }
             }
             "available_commands_update" => {
+                let mut seen = std::collections::HashSet::new();
                 let commands: Vec<SlashCommand> = update
                     .get("availableCommands")
                     .and_then(Value::as_array)
                     .into_iter()
                     .flatten()
                     .filter_map(|item| {
-                        let name = item.get("name").and_then(Value::as_str)?.to_owned();
+                        let raw_name = item.get("name").and_then(Value::as_str)?;
+                        let name = raw_name.strip_prefix('$').unwrap_or(raw_name);
+                        if name.is_empty() || !seen.insert(name.to_lowercase()) {
+                            return None;
+                        }
                         let description = item
                             .get("description")
                             .and_then(Value::as_str)
                             .unwrap_or_default()
                             .to_owned();
-                        Some(SlashCommand { name, description })
+                        Some(SlashCommand {
+                            name: name.to_owned(),
+                            description,
+                        })
                     })
                     .collect();
                 let _ = self.notices.send(SessionNotice::Capabilities {
@@ -1873,7 +1881,15 @@ mod tests {
                     "update": {
                         "sessionUpdate": "available_commands_update",
                         "availableCommands": [
-                            { "name": "review", "description": "Review changes" }
+                            { "name": "review", "description": "Review changes" },
+                            { "name": "$workspace-skill", "description": "Run the workspace skill" },
+                            { "name": "$WORKSPACE-SKILL", "description": "Duplicate" },
+                            { "name": "$", "description": "empty" },
+                            {
+                                "name": "full-send",
+                                "description": "Ship it",
+                                "_meta": { "cognition.ai/category": "Skills" }
+                            }
                         ]
                     }
                 }
@@ -2113,21 +2129,21 @@ mod tests {
         assert!(saw_turn_end);
 
         let mut bound = None;
-        let mut saw_cmd = false;
+        let mut command_names = Vec::new();
         while let Ok(notice) = notices_rx.try_recv() {
             match notice {
                 SessionNotice::Bound { native_id, .. } => bound = Some(native_id),
                 SessionNotice::Capabilities {
                     slash_commands: Some(commands),
                     ..
-                } if commands.iter().any(|cmd| cmd.name == "review") => {
-                    saw_cmd = true;
+                } => {
+                    command_names = commands.into_iter().map(|command| command.name).collect();
                 }
                 _ => {}
             }
         }
         assert_eq!(bound.as_deref(), Some("devin-sess-1"));
-        assert!(saw_cmd);
+        assert_eq!(command_names, ["review", "workspace-skill", "full-send"]);
     }
 
     #[tokio::test]
