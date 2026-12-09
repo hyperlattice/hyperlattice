@@ -1981,29 +1981,37 @@ fn run_combined_pane_thread<R>(
     let mut child_done = false;
     let mut read_done = false;
     while !(child_done && read_done) {
-        let mut fds = Vec::with_capacity(2);
-        let read_index = if read_done {
-            None
-        } else {
-            fds.push(PollFd::from_borrowed_fd(reader.as_fd(), PollFlags::IN));
-            Some(fds.len() - 1)
+        if read_done {
+            let status = child.wait();
+            complete_pane_exit(status, &core, &dirty, &handle, &state, &pane, keep_open);
+            child_done = true;
+            continue;
+        }
+        if child_done {
+            match reader.read(&mut bytes) {
+                Ok(0) | Err(_) => read_done = true,
+                Ok(count) => {
+                    process_pane_output(&core, &handle, &state, &pane, &dirty, &bytes[..count])
+                }
+            }
+            continue;
+        }
+
+        let readiness = {
+            let mut fds = [
+                PollFd::from_borrowed_fd(reader.as_fd(), PollFlags::IN),
+                PollFd::new(&pidfd, PollFlags::IN),
+            ];
+            match poll(&mut fds, None) {
+                Ok(_) => Some((!fds[0].revents().is_empty(), !fds[1].revents().is_empty())),
+                Err(rustix::io::Errno::INTR) => None,
+                Err(_) => Some((false, true)),
+            }
         };
-        let child_index = if child_done {
-            None
-        } else {
-            fds.push(PollFd::new(&pidfd, PollFlags::IN));
-            Some(fds.len() - 1)
+        let Some((read_ready, child_ready)) = readiness else {
+            continue;
         };
-        let (read_ready, child_ready) = match poll(&mut fds, None) {
-            Ok(_) => (
-                read_index.is_some_and(|index| !fds[index].revents().is_empty()),
-                child_index.is_some_and(|index| !fds[index].revents().is_empty()),
-            ),
-            Err(rustix::io::Errno::INTR) => continue,
-            Err(_) => (false, true),
-        };
-        drop(fds);
-        if read_ready && !read_done {
+        if read_ready {
             match reader.read(&mut bytes) {
                 Ok(0) | Err(_) => read_done = true,
                 Ok(count) => {
@@ -2011,7 +2019,7 @@ fn run_combined_pane_thread<R>(
                 }
             }
         }
-        if child_ready && !child_done {
+        if child_ready {
             let status = child.wait();
             complete_pane_exit(status, &core, &dirty, &handle, &state, &pane, keep_open);
             child_done = true;
