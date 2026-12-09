@@ -768,10 +768,12 @@ fn hex(bytes: &[u8]) -> String {
 
 #[cfg(target_os = "macos")]
 fn interrupted_owner(name: &str) -> Option<u32> {
-    if name.starts_with(".tmp-") || name.starts_with(".attributes-") {
+    if name.starts_with(".tmp-") {
         let mut parts = name.rsplit('-');
         parts.next()?;
         parts.next()?.parse().ok()
+    } else if let Some(rest) = name.strip_prefix(".attributes-") {
+        rest.split('-').next()?.parse().ok()
     } else if name.starts_with(".trash-") {
         name.rsplit('-').next()?.parse().ok()
     } else {
@@ -1426,7 +1428,8 @@ mod tests {
         let cache = root.join(".git/hl-checkout-cache-v2");
         let stale_build = cache.join(".tmp-stale-99999999-0");
         let stale_trash = cache.join(".trash-stale-99999999");
-        let stale_attributes = cache.join(".attributes-99999999-stale");
+        let stale_attributes = cache
+            .join(".attributes-99999999-d0b3ccdc19e8a0169d8542fa89ba593266c2c229-0123456789abcdef");
         std::fs::create_dir_all(&stale_build).unwrap();
         std::fs::create_dir_all(&stale_trash).unwrap();
         std::fs::write(stale_build.join("leftover"), []).unwrap();
