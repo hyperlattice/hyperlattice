@@ -220,7 +220,7 @@ pub fn worker_id_for(run: OrchestrationRunId, label: &str) -> WorkerId {
     WorkerId(Uuid::from_bytes(bytes))
 }
 
-fn validate_label(label: &str) -> Result<()> {
+pub fn validate_label(label: &str) -> Result<()> {
     if label.trim().is_empty() {
         return Err(invalid("worker label cannot be empty"));
     }
