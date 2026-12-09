@@ -753,8 +753,9 @@ impl Live {
                 .then_some(existing_id)
             })
             .unwrap_or_else(|| found.session_id());
-        let new_project = !self.projects.contains_key(&history::project_id(&found.cwd));
+        let project_count = self.projects.len();
         let project = self.project_for(&found.cwd);
+        let new_project = self.projects.len() != project_count;
         let previous = self.sessions.get(&id).map(|entry| &entry.meta);
         let changed = previous
             .is_none_or(|meta| meta.updated_at != found.updated_at || meta.title != found.title);
