@@ -109,7 +109,7 @@ def main():
     parser.add_argument('--cols',type=int,default=100)
     parser.add_argument('--bytes-per-pane',type=int,default=4096)
     parser.add_argument('--rate-bytes',type=int,default=65536)
-    parser.add_argument('--writer-mode',choices=['4','5','6'],default='4')
+    parser.add_argument('--writer-mode',choices=['4','5','6','7'],default='4')
     parser.add_argument('--json-out')
     args=parser.parse_args()
     results={'baseline':[],'candidate':[]}
@@ -127,7 +127,7 @@ def main():
         for key in ('first_frame_ms','stream_marker_ms','server_to_client_bytes','peak_rss_bytes')
     }
     result['equivalent_outputs']=all(row['capture_has_marker'] for row in results['baseline']+results['candidate']) and len({row['capture_sha256'] for row in results['baseline']+results['candidate']})==1
-    result['config']={'runs':args.runs,'rows':args.rows,'cols':args.cols,'bytes_per_pane':args.bytes_per_pane,'rate_bytes':args.rate_bytes,'workload':'paced-logs' if args.writer_mode == '4' else ('fast-logs' if args.writer_mode == '5' else 'burst-logs')}
+    result['config']={'runs':args.runs,'rows':args.rows,'cols':args.cols,'bytes_per_pane':args.bytes_per_pane,'rate_bytes':args.rate_bytes,'workload':{'4':'paced-logs','5':'fast-logs','6':'burst-logs','7':'repaint'}[args.writer_mode]}
     text=json.dumps(result,indent=2)
     if args.json_out: Path(args.json_out).write_text(text+'\n')
     print(text)
