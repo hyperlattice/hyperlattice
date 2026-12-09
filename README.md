@@ -199,6 +199,7 @@ hyperlattice mux --server tcp://host.example:7411 --token <token> attach build
 | `Ctrl+Alt+D` | Split with a shell |
 | `/terminal` | Open a regular shell terminal tab |
 | `/research <topic>` | Ask for a research brief using LaTeX and diagrams where useful |
+| `/search-all <text>` | Search all chats; unquoted words can be apart, and double quotes require words together |
 | `/recall <text>` | Search other chats, choose a match, and insert bounded relevant context into the current prompt |
 | `Alt+G` or `/diff` | Review Git changes in the active session's workspace |
 | `F6` and `Shift+F6` | Move focus between the chats list, the main chat and each split pane |

@@ -5613,30 +5613,33 @@ mod tests {
             .title
             .clone();
 
-        type_text(&mut state, "/search-all needle");
+        type_text(&mut state, "/search-all missing \"osprey files\"");
         let effects = press(&mut state, "enter");
         assert!(
             effects.iter().any(|effect| matches!(
                 effect,
                 Effect::Engine(EngineCommand::SearchHistory { query, limit: 200 })
-                    if query == "needle"
+                    if query == "missing \"osprey files\""
             )),
             "{effects:?}"
         );
         assert!(!render(&state).contains("Chats matching"));
 
-        let hit = history_hit(&state, target, "a needle in another chat");
+        let hit = history_hit(&state, target, "the missing osprey files in another chat");
         update(
             &mut state,
             Action::Engine(EngineEvent::HistorySearch {
-                query: "needle".into(),
+                query: "missing \"osprey files\"".into(),
                 hits: vec![hit],
             }),
         );
         let screen = render(&state);
         assert!(screen.contains("Chats matching"), "{screen}");
         assert!(screen.contains(&title), "{screen}");
-        assert!(screen.contains("a needle in another chat"), "{screen}");
+        assert!(
+            screen.contains("the missing osprey files in another chat"),
+            "{screen}"
+        );
 
         press(&mut state, "enter");
         assert_eq!(state.model.active, Some(target));
