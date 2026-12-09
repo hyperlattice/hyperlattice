@@ -16,6 +16,8 @@ use rayon::prelude::*;
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::sync::Arc;
+use unicode_normalization::char::is_combining_mark;
+use unicode_normalization::{UnicodeNormalization, is_nfc};
 
 #[derive(Clone, Debug, Default)]
 pub struct State {
@@ -187,9 +189,37 @@ fn position_ascii_case_insensitive(text: &str, query: &str) -> Option<usize> {
     None
 }
 
+fn ascii_folded_text(text: &str) -> Cow<'_, str> {
+    if text.is_ascii() {
+        return Cow::Borrowed(text);
+    }
+    Cow::Owned(
+        text.nfkd()
+            .filter(|character| !is_combining_mark(*character))
+            .flat_map(char::to_lowercase)
+            .collect(),
+    )
+}
+
+fn nfc_text(text: &str) -> Cow<'_, str> {
+    if text.is_ascii() || is_nfc(text) {
+        Cow::Borrowed(text)
+    } else {
+        Cow::Owned(text.nfc().collect())
+    }
+}
+
 fn direct_rank(entry: &Entry, query: &str) -> Option<u32> {
     let positioned = |text: &str, base: u32| {
-        position_ascii_case_insensitive(text, query).map(|position| base - position.min(999) as u32)
+        position_ascii_case_insensitive(text, query)
+            .or_else(|| {
+                if text.is_ascii() {
+                    return None;
+                }
+                let folded = ascii_folded_text(text);
+                position_ascii_case_insensitive(folded.as_ref(), query)
+            })
+            .map(|position| base - position.min(999) as u32)
     };
     positioned(&entry.label, 5_000)
         .or_else(|| {
@@ -327,7 +357,12 @@ fn matches(state: &State, registry: &Registry, model: &Model) -> MatchList {
         return matches;
     }
 
-    let pattern = Pattern::parse(&state.query, CaseMatching::Ignore, Normalization::Smart);
+    let normalized_query = nfc_text(&state.query);
+    let pattern = Pattern::parse(
+        normalized_query.as_ref(),
+        CaseMatching::Ignore,
+        Normalization::Smart,
+    );
     let plain_fuzzy = state.query.is_ascii()
         && !state
             .query
@@ -367,7 +402,10 @@ fn matches(state: &State, registry: &Registry, model: &Model) -> MatchList {
     if keys.is_empty() && matches.is_empty() {
         fuzzy = true;
         let score = |entry: &Arc<Entry>, matcher: &mut Matcher, chars: &mut Vec<char>| {
-            let mut score = |text: &str| pattern.score(Utf32Str::new(text, chars), matcher);
+            let mut score = |text: &str| {
+                let text = nfc_text(text);
+                pattern.score(Utf32Str::new(text.as_ref(), chars), matcher)
+            };
             let rank = score(&entry.label)
                 .or_else(|| score(&entry.command.id))
                 .or_else(|| entry.search.as_deref().and_then(score))?;
@@ -839,6 +877,49 @@ mod tests {
             .map(|entry| (entry.label.clone(), entry.command.clone()))
             .collect();
         assert_eq!(typed, fresh);
+    }
+
+    #[test]
+    fn decomposed_unicode_titles_match_composed_and_decomposed_queries() {
+        let mut state = booted(100, 30);
+        let session = state.model.sessions().next().unwrap().id;
+        let mut renamed = state.model.session(session).unwrap().clone();
+        renamed.title = "Cafe\u{0301}teria".into();
+        state
+            .model
+            .apply(hl_core::EngineEvent::SessionUpserted(renamed));
+        let ascii_session = state
+            .model
+            .sessions()
+            .find(|item| item.id != session)
+            .unwrap()
+            .id;
+        let mut ascii_renamed = state.model.session(ascii_session).unwrap().clone();
+        ascii_renamed.title = "cafe notes".into();
+        state
+            .model
+            .apply(hl_core::EngineEvent::SessionUpserted(ascii_renamed));
+        let registry = Registry::builtin();
+        for query in ["café", "Cafe\u{0301}", "cafe"] {
+            let matches = matches(
+                &State {
+                    query: query.into(),
+                    ..State::default()
+                },
+                &registry,
+                &state.model,
+            );
+            assert!(!matches.is_empty(), "query {query:?} did not match");
+            if query == "cafe" {
+                assert!(
+                    matches
+                        .entries
+                        .iter()
+                        .any(|entry| entry.label == "Cafe\u{0301}teria"),
+                    "accent-folded direct match omitted the decomposed title"
+                );
+            }
+        }
     }
 
     #[test]
