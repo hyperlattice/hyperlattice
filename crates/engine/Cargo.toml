@@ -27,8 +27,8 @@ sonic-rs.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
 toml.workspace = true
+unicode-normalization.workspace = true
 uuid.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 nix = { version = "0.28", features = ["fs"] }
-unicode-normalization.workspace = true
