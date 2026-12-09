@@ -199,6 +199,7 @@ struct Session {
     label: Option<String>,
     windows: Vec<Window>,
     window_target_index: WindowTargetIndex,
+    window_label_index: WindowLabelIndex,
     pane_window_index: hashbrown::HashMap<PaneId, usize>,
     active_window: usize,
     revision: u64,
@@ -220,15 +221,17 @@ impl Session {
         for key in entries {
             Inner::insert_indexed(&mut self.window_target_index, key, &index);
         }
-        if let Some(label) = &window.label
-            && let Some(key) = target_key(label)
-        {
-            Inner::insert_indexed(&mut self.window_target_index, key, &index);
+        if let Some(label) = &window.label {
+            if let Some(key) = target_key(label) {
+                Inner::insert_indexed(&mut self.window_target_index, key, &index);
+            }
+            Inner::insert_indexed(&mut self.window_label_index, label_key(label), &index);
         }
     }
 
     fn rebuild_window_target_index(&mut self) {
         self.window_target_index.clear();
+        self.window_label_index.clear();
         self.pane_window_index.clear();
         for index in 0..self.windows.len() {
             self.index_window(index);
@@ -267,15 +270,17 @@ impl Session {
         if old == new {
             return;
         }
-        if let Some(old) = old
-            && let Some(key) = target_key(&old)
-        {
-            Inner::remove_indexed(&mut self.window_target_index, &key, &index);
+        if let Some(old) = old {
+            if let Some(key) = target_key(&old) {
+                Inner::remove_indexed(&mut self.window_target_index, &key, &index);
+            }
+            Inner::remove_indexed(&mut self.window_label_index, &label_key(&old), &index);
         }
-        if let Some(new) = new
-            && let Some(key) = target_key(&new)
-        {
-            Inner::insert_indexed(&mut self.window_target_index, key, &index);
+        if let Some(new) = new {
+            if let Some(key) = target_key(&new) {
+                Inner::insert_indexed(&mut self.window_target_index, key, &index);
+            }
+            Inner::insert_indexed(&mut self.window_label_index, label_key(&new), &index);
         }
     }
 }
@@ -824,6 +829,16 @@ type PaneTargetIndex = hashbrown::HashMap<TargetKey, Vec<PaneId>>;
 type SessionTargetIndex = hashbrown::HashMap<TargetKey, Vec<SessionId>>;
 type WindowTargetIndex = hashbrown::HashMap<TargetKey, Vec<usize>>;
 type TombstoneTargetIndex = hashbrown::HashMap<TargetKey, Vec<Arc<str>>>;
+type PaneLabelIndex = hashbrown::HashMap<u64, Vec<PaneId>>;
+type SessionLabelIndex = hashbrown::HashMap<u64, Vec<SessionId>>;
+type WindowLabelIndex = hashbrown::HashMap<u64, Vec<usize>>;
+
+fn label_key(value: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    value.hash(&mut hasher);
+    hasher.finish()
+}
 
 fn target_key(value: &str) -> Option<TargetKey> {
     value.as_bytes().try_into().ok()
@@ -849,25 +864,27 @@ fn required_filtered_prefix_key(value: &str) -> TargetKey {
 struct Inner {
     sessions: HashMap<SessionId, Session>,
     session_target_index: SessionTargetIndex,
+    session_label_index: SessionLabelIndex,
     panes: HashMap<PaneId, Arc<PaneHandle>>,
     pane_target_index: PaneTargetIndex,
+    pane_label_index: PaneLabelIndex,
     tombstones: HashMap<Arc<str>, Tombstone>,
     tombstone_target_index: TombstoneTargetIndex,
     next_tombstone: u64,
 }
 
 impl Inner {
-    fn insert_indexed<T: Clone + PartialEq>(
-        index: &mut hashbrown::HashMap<TargetKey, Vec<T>>,
-        key: TargetKey,
+    fn insert_indexed<K: Eq + std::hash::Hash, T: Clone + PartialEq>(
+        index: &mut hashbrown::HashMap<K, Vec<T>>,
+        key: K,
         id: &T,
     ) {
         index.entry(key).or_default().push(id.clone());
     }
 
-    fn remove_indexed<T: PartialEq>(
-        index: &mut hashbrown::HashMap<TargetKey, Vec<T>>,
-        key: &TargetKey,
+    fn remove_indexed<K: Eq + std::hash::Hash, T: PartialEq>(
+        index: &mut hashbrown::HashMap<K, Vec<T>>,
+        key: &K,
         id: &T,
     ) {
         if let Some(entries) = index.get_mut(key) {
@@ -895,10 +912,11 @@ impl Inner {
             Self::pane_prefix_key(&pane.id),
             &pane.id,
         );
-        if let Some(label) = pane.label.read().unwrap().clone()
-            && let Some(key) = target_key(&label)
-        {
-            Self::insert_indexed(&mut self.pane_target_index, key, &pane.id);
+        if let Some(label) = pane.label.read().unwrap().clone() {
+            if let Some(key) = target_key(&label) {
+                Self::insert_indexed(&mut self.pane_target_index, key, &pane.id);
+            }
+            Self::insert_indexed(&mut self.pane_label_index, label_key(&label), &pane.id);
         }
     }
 
@@ -910,10 +928,11 @@ impl Inner {
         );
         let prefix = Self::pane_prefix_key(&pane.id);
         Self::remove_indexed(&mut self.pane_target_index, &prefix, &pane.id);
-        if let Some(label) = pane.label.read().unwrap().clone()
-            && let Some(key) = target_key(&label)
-        {
-            Self::remove_indexed(&mut self.pane_target_index, &key, &pane.id);
+        if let Some(label) = pane.label.read().unwrap().clone() {
+            if let Some(key) = target_key(&label) {
+                Self::remove_indexed(&mut self.pane_target_index, &key, &pane.id);
+            }
+            Self::remove_indexed(&mut self.pane_label_index, &label_key(&label), &pane.id);
         }
     }
 
@@ -921,15 +940,17 @@ impl Inner {
         if old == new {
             return;
         }
-        if let Some(old) = old
-            && let Some(key) = target_key(&old)
-        {
-            Self::remove_indexed(&mut self.pane_target_index, &key, &pane.id);
+        if let Some(old) = old {
+            if let Some(key) = target_key(&old) {
+                Self::remove_indexed(&mut self.pane_target_index, &key, &pane.id);
+            }
+            Self::remove_indexed(&mut self.pane_label_index, &label_key(&old), &pane.id);
         }
-        if let Some(new) = new
-            && let Some(key) = target_key(&new)
-        {
-            Self::insert_indexed(&mut self.pane_target_index, key, &pane.id);
+        if let Some(new) = new {
+            if let Some(key) = target_key(&new) {
+                Self::insert_indexed(&mut self.pane_target_index, key, &pane.id);
+            }
+            Self::insert_indexed(&mut self.pane_label_index, label_key(&new), &pane.id);
         }
     }
 
@@ -948,10 +969,11 @@ impl Inner {
             Self::session_prefix_key(&session.id),
             &session.id,
         );
-        if let Some(label) = &session.label
-            && let Some(key) = target_key(label)
-        {
-            Self::insert_indexed(&mut self.session_target_index, key, &session.id);
+        if let Some(label) = &session.label {
+            if let Some(key) = target_key(label) {
+                Self::insert_indexed(&mut self.session_target_index, key, &session.id);
+            }
+            Self::insert_indexed(&mut self.session_label_index, label_key(label), &session.id);
         }
     }
 
@@ -963,10 +985,15 @@ impl Inner {
         );
         let prefix = Self::session_prefix_key(&session.id);
         Self::remove_indexed(&mut self.session_target_index, &prefix, &session.id);
-        if let Some(label) = &session.label
-            && let Some(key) = target_key(label)
-        {
-            Self::remove_indexed(&mut self.session_target_index, &key, &session.id);
+        if let Some(label) = &session.label {
+            if let Some(key) = target_key(label) {
+                Self::remove_indexed(&mut self.session_target_index, &key, &session.id);
+            }
+            Self::remove_indexed(
+                &mut self.session_label_index,
+                &label_key(label),
+                &session.id,
+            );
         }
     }
 
@@ -979,15 +1006,17 @@ impl Inner {
         if old == new {
             return;
         }
-        if let Some(old) = old
-            && let Some(key) = target_key(&old)
-        {
-            Self::remove_indexed(&mut self.session_target_index, &key, session);
+        if let Some(old) = old {
+            if let Some(key) = target_key(&old) {
+                Self::remove_indexed(&mut self.session_target_index, &key, session);
+            }
+            Self::remove_indexed(&mut self.session_label_index, &label_key(&old), session);
         }
-        if let Some(new) = new
-            && let Some(key) = target_key(&new)
-        {
-            Self::insert_indexed(&mut self.session_target_index, key, session);
+        if let Some(new) = new {
+            if let Some(key) = target_key(&new) {
+                Self::insert_indexed(&mut self.session_target_index, key, session);
+            }
+            Self::insert_indexed(&mut self.session_label_index, label_key(&new), session);
         }
     }
 
@@ -1105,8 +1134,10 @@ impl ServerState {
             inner: RwLock::new(Inner {
                 sessions: HashMap::new(),
                 session_target_index: SessionTargetIndex::default(),
+                session_label_index: SessionLabelIndex::default(),
                 panes: HashMap::new(),
                 pane_target_index: PaneTargetIndex::default(),
+                pane_label_index: PaneLabelIndex::default(),
                 tombstones: HashMap::new(),
                 tombstone_target_index: TombstoneTargetIndex::default(),
                 next_tombstone: 0,
@@ -2026,6 +2057,7 @@ fn new_session(
         label,
         windows: vec![window],
         window_target_index: WindowTargetIndex::default(),
+        window_label_index: WindowLabelIndex::default(),
         pane_window_index: hashbrown::HashMap::default(),
         active_window: 0,
         revision: 1,
@@ -2099,6 +2131,15 @@ fn matches_id(id: &str, target: &str) -> bool {
             .is_some_and(|(_, suffix)| starts_with_ignoring_hyphens(suffix, target))
 }
 
+fn generated_id_match_possible(target: &str) -> bool {
+    target.is_empty()
+        || target.contains(':')
+        || (target.len() <= 36
+            && target
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() || byte == b'-'))
+}
+
 fn indexed_session_matches(inner: &Inner, target: &str) -> Option<Vec<SessionId>> {
     if target.len() != 6 {
         return None;
@@ -2118,6 +2159,30 @@ fn indexed_session_matches(inner: &Inner, target: &str) -> Option<Vec<SessionId>
     )
 }
 
+fn non6_session_matches(inner: &Inner, target: &str) -> Vec<SessionId> {
+    let mut ids = Vec::new();
+    if let Some(label_matches) = inner.session_label_index.get(&label_key(target)) {
+        for id in label_matches {
+            if inner
+                .sessions
+                .get(id)
+                .is_some_and(|session| session.label.as_deref() == Some(target))
+                && !ids.contains(id)
+            {
+                ids.push(id.clone());
+            }
+        }
+    }
+    if generated_id_match_possible(target) {
+        for session in inner.sessions.values() {
+            if matches_id(session.id.as_str(), target) && !ids.contains(&session.id) {
+                ids.push(session.id.clone());
+            }
+        }
+    }
+    ids
+}
+
 fn resolve_session(state: &Arc<ServerState>, target: Option<&str>) -> Result<SessionId> {
     let inner = state.inner.read().unwrap();
     if let Some(target) = target {
@@ -2127,16 +2192,7 @@ fn resolve_session(state: &Arc<ServerState>, target: Option<&str>) -> Result<Ses
         let matches: Vec<_> = if let Some(indexed) = indexed_session_matches(&inner, target) {
             indexed
         } else {
-            inner
-                .sessions
-                .values()
-                .filter(|session| {
-                    session.id.as_str() == target
-                        || session.label.as_deref() == Some(target)
-                        || matches_id(session.id.as_str(), target)
-                })
-                .map(|session| session.id.clone())
-                .collect()
+            non6_session_matches(&inner, target)
         };
         return match matches.len() {
             0 => Err(eyre!("session not found: {target}")),
@@ -2166,6 +2222,30 @@ fn indexed_window_matches(session: &Session, target: &str) -> Option<Vec<usize>>
     Some(matches)
 }
 
+fn non6_window_matches(session: &Session, target: &str) -> Vec<usize> {
+    let mut matches = Vec::new();
+    if let Some(label_matches) = session.window_label_index.get(&label_key(target)) {
+        for index in label_matches {
+            if session
+                .windows
+                .get(*index)
+                .is_some_and(|window| window.label.as_deref() == Some(target))
+                && !matches.contains(index)
+            {
+                matches.push(*index);
+            }
+        }
+    }
+    if generated_id_match_possible(target) {
+        for (index, window) in session.windows.iter().enumerate() {
+            if matches_id(window.id.as_str(), target) && !matches.contains(&index) {
+                matches.push(index);
+            }
+        }
+    }
+    matches
+}
+
 fn resolve_window_in(session: &Session, target: Option<&str>) -> Result<usize> {
     if session.windows.is_empty() {
         bail!("session has no windows");
@@ -2181,17 +2261,7 @@ fn resolve_window_in(session: &Session, target: Option<&str>) -> Result<usize> {
     let matches: Vec<usize> = if let Some(indexed) = indexed_window_matches(session, target) {
         indexed
     } else {
-        session
-            .windows
-            .iter()
-            .enumerate()
-            .filter(|(_, window)| {
-                window.id.as_str() == target
-                    || window.label.as_deref() == Some(target)
-                    || matches_id(window.id.as_str(), target)
-            })
-            .map(|(index, _)| index)
-            .collect()
+        non6_window_matches(session, target)
     };
     match matches.len() {
         0 => Err(eyre!("window not found: {target}")),
@@ -2217,6 +2287,30 @@ fn indexed_pane_matches(inner: &Inner, target: &str) -> Option<Vec<Arc<PaneHandl
             .filter_map(|id| inner.panes.get(&id).cloned())
             .collect(),
     )
+}
+
+fn non6_pane_matches(inner: &Inner, target: &str) -> Vec<Arc<PaneHandle>> {
+    let mut matches: Vec<Arc<PaneHandle>> = Vec::new();
+    if let Some(label_matches) = inner.pane_label_index.get(&label_key(target)) {
+        for id in label_matches {
+            if let Some(pane) = inner.panes.get(id)
+                && pane.label.read().unwrap().as_deref() == Some(target)
+                && !matches.iter().any(|existing| existing.id == *id)
+            {
+                matches.push(pane.clone());
+            }
+        }
+    }
+    if generated_id_match_possible(target) {
+        for pane in inner.panes.values() {
+            if matches_id(pane.id.as_str(), target)
+                && !matches.iter().any(|existing| existing.id == pane.id)
+            {
+                matches.push(pane.clone());
+            }
+        }
+    }
+    matches
 }
 
 fn resolve_pane(
@@ -2258,30 +2352,16 @@ fn resolve_pane(
     }
     let matches: Vec<_> = if let Some(indexed) = indexed_pane_matches(&inner, target) {
         indexed
-            .into_iter()
-            .filter(|pane| {
-                session_filter
-                    .as_ref()
-                    .is_none_or(|session| pane.session_id() == *session)
-            })
-            .collect()
     } else {
-        inner
-            .panes
-            .values()
-            .filter(|pane| {
-                if let Some(session) = session_filter.as_ref()
-                    && pane.session_id() != *session
-                {
-                    return false;
-                }
-                pane.id.as_str() == target
-                    || pane.label.read().unwrap().as_deref() == Some(target)
-                    || matches_id(pane.id.as_str(), target)
-            })
-            .cloned()
-            .collect()
-    };
+        non6_pane_matches(&inner, target)
+    }
+    .into_iter()
+    .filter(|pane| {
+        session_filter
+            .as_ref()
+            .is_none_or(|session| pane.session_id() == *session)
+    })
+    .collect();
     match matches.len() {
         0 => Err(eyre!("pane not found: {target}")),
         1 => Ok(matches[0].clone()),
@@ -3749,31 +3829,26 @@ fn rename_target(
             }
         } else {
             if kind_filter.is_none_or(|kind| kind == "pane") {
-                for pane in inner.panes.values() {
+                for pane in non6_pane_matches(&inner, target) {
                     if session_filter
                         .as_ref()
                         .is_some_and(|session| pane.session_id() != *session)
                     {
                         continue;
                     }
-                    if pane.id.as_str() == target
-                        || pane.label.read().unwrap().as_deref() == Some(target)
-                        || matches_id(pane.id.as_str(), target)
-                    {
-                        let window = inner.sessions.get(&pane.session_id()).and_then(|session| {
-                            session
-                                .pane_window_index
-                                .get(&pane.id)
-                                .map(|index| session.windows[*index].id.clone())
-                        });
-                        matches.push(RenameMatch {
-                            kind: "pane",
-                            session: pane.session_id(),
-                            window,
-                            pane: Some(pane.id.clone()),
-                            target: pane.id.as_str().to_owned(),
-                        });
-                    }
+                    let window = inner.sessions.get(&pane.session_id()).and_then(|session| {
+                        session
+                            .pane_window_index
+                            .get(&pane.id)
+                            .map(|index| session.windows[*index].id.clone())
+                    });
+                    matches.push(RenameMatch {
+                        kind: "pane",
+                        session: pane.session_id(),
+                        window,
+                        pane: Some(pane.id.clone()),
+                        target: pane.id.as_str().to_owned(),
+                    });
                 }
             }
             if kind_filter.is_none_or(|kind| kind == "window") {
@@ -3784,42 +3859,33 @@ fn rename_target(
                     {
                         continue;
                     }
-                    for window in &session.windows {
-                        if window.id.as_str() == target
-                            || window.label.as_deref() == Some(target)
-                            || matches_id(window.id.as_str(), target)
-                        {
-                            matches.push(RenameMatch {
-                                kind: "window",
-                                session: session.id.clone(),
-                                window: Some(window.id.clone()),
-                                pane: None,
-                                target: window.id.as_str().to_owned(),
-                            });
-                        }
+                    for index in non6_window_matches(session, target) {
+                        let window = &session.windows[index];
+                        matches.push(RenameMatch {
+                            kind: "window",
+                            session: session.id.clone(),
+                            window: Some(window.id.clone()),
+                            pane: None,
+                            target: window.id.as_str().to_owned(),
+                        });
                     }
                 }
             }
             if kind_filter.is_none_or(|kind| kind == "session") {
-                for session in inner.sessions.values() {
+                for id in non6_session_matches(&inner, target) {
                     if session_filter
                         .as_ref()
-                        .is_some_and(|selected| session.id != *selected)
+                        .is_some_and(|selected| id != *selected)
                     {
                         continue;
                     }
-                    if session.id.as_str() == target
-                        || session.label.as_deref() == Some(target)
-                        || matches_id(session.id.as_str(), target)
-                    {
-                        matches.push(RenameMatch {
-                            kind: "session",
-                            session: session.id.clone(),
-                            window: None,
-                            pane: None,
-                            target: session.id.as_str().to_owned(),
-                        });
-                    }
+                    matches.push(RenameMatch {
+                        kind: "session",
+                        session: id.clone(),
+                        window: None,
+                        pane: None,
+                        target: id.as_str().to_owned(),
+                    });
                 }
             }
         }
@@ -4622,8 +4688,10 @@ mod tests {
         let mut inner = Inner {
             sessions: HashMap::new(),
             session_target_index: SessionTargetIndex::default(),
+            session_label_index: SessionLabelIndex::default(),
             panes: HashMap::new(),
             pane_target_index: PaneTargetIndex::default(),
+            pane_label_index: PaneLabelIndex::default(),
             tombstones: HashMap::new(),
             tombstone_target_index: TombstoneTargetIndex::default(),
             next_tombstone: 0,

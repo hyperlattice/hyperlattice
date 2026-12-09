@@ -1518,6 +1518,241 @@ async fn indexed_window_targets_resolve_and_follow_renames() {
 }
 
 #[tokio::test]
+async fn non6_label_targets_resolve_and_follow_renames() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("session-label-seven".into()),
+            window_label: Some("window-label-seven".into()),
+            spawn: SpawnRequest {
+                label: Some("pane-label-seven".into()),
+                ..shell_spawn()
+            },
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session_id = created.session_id.clone();
+    let session = session_id.to_string();
+    let pane = created.pane_ids[0].clone();
+
+    let Response::Session(inspected_session) = client
+        .request(Request::InspectSession {
+            target: "session-label-seven".into(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert_eq!(inspected_session.session.id, session_id);
+
+    client
+        .request(Request::SetWindowLayout {
+            target: Some("window-label-seven".into()),
+            session: Some(session.clone()),
+            layout: hl_mux::model::WindowLayoutPreset::Rows,
+            main_ratio: 60,
+        })
+        .await
+        .unwrap();
+
+    let Response::Pane(inspected_pane) = client
+        .request(Request::InspectPane {
+            target: "pane-label-seven".into(),
+            session: Some(session.clone()),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert_eq!(inspected_pane.id, pane);
+
+    client
+        .request(Request::Rename {
+            target: "pane-label-seven".into(),
+            session: Some(session.clone()),
+            kind: Some("pane".into()),
+            label: Some("pane-renamed-seven".into()),
+        })
+        .await
+        .unwrap();
+    assert!(
+        client
+            .request(Request::InspectPane {
+                target: "pane-label-seven".into(),
+                session: Some(session.clone()),
+            })
+            .await
+            .is_err()
+    );
+    let Response::Pane(renamed_pane) = client
+        .request(Request::InspectPane {
+            target: "pane-renamed-seven".into(),
+            session: Some(session.clone()),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert_eq!(renamed_pane.id, pane);
+
+    client
+        .request(Request::Rename {
+            target: "window-label-seven".into(),
+            session: Some(session.clone()),
+            kind: Some("window".into()),
+            label: Some("window-renamed-seven".into()),
+        })
+        .await
+        .unwrap();
+    client
+        .request(Request::SetWindowLayout {
+            target: Some("window-renamed-seven".into()),
+            session: Some(session.clone()),
+            layout: hl_mux::model::WindowLayoutPreset::Rows,
+            main_ratio: 60,
+        })
+        .await
+        .unwrap();
+
+    client
+        .request(Request::Rename {
+            target: "session-label-seven".into(),
+            session: None,
+            kind: Some("session".into()),
+            label: Some("session-renamed-seven".into()),
+        })
+        .await
+        .unwrap();
+    let Response::Session(renamed_session) = client
+        .request(Request::InspectSession {
+            target: "session-renamed-seven".into(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert_eq!(renamed_session.session.id, session_id);
+}
+
+#[tokio::test]
+async fn non6_cross_kind_label_matches_require_a_kind_filter() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("shared-label-seven".into()),
+            window_label: Some("shared-label-seven".into()),
+            spawn: SpawnRequest {
+                label: Some("shared-label-seven".into()),
+                ..shell_spawn()
+            },
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    assert!(
+        client
+            .request(Request::Rename {
+                target: "shared-label-seven".into(),
+                session: Some(session.clone()),
+                kind: None,
+                label: Some("renamed-label-seven".into()),
+            })
+            .await
+            .is_err()
+    );
+    client
+        .request(Request::Rename {
+            target: "shared-label-seven".into(),
+            session: Some(session.clone()),
+            kind: Some("pane".into()),
+            label: Some("renamed-label-seven".into()),
+        })
+        .await
+        .unwrap();
+    let Response::Pane(pane) = client
+        .request(Request::InspectPane {
+            target: "renamed-label-seven".into(),
+            session: Some(session),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert_eq!(pane.id, created.pane_ids[0]);
+}
+
+#[tokio::test]
+async fn non6_label_and_id_matches_remain_ambiguous() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: None,
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let first = created.pane_ids[0].clone();
+    let Response::CreatedPane(split) = client
+        .request(Request::CreatePane {
+            session: Some(session.clone()),
+            window: None,
+            anchor: None,
+            direction: Some(hl_mux::model::SplitDirection::Right),
+            ratio: 50,
+            new_window: false,
+            focus: false,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let second = split.pane_ids[0].clone();
+    let prefix7 = first
+        .suffix()
+        .chars()
+        .filter(|ch| *ch != '-')
+        .take(7)
+        .collect::<String>();
+    assert_eq!(prefix7.len(), 7);
+    client
+        .request(Request::Rename {
+            target: second.to_string(),
+            session: Some(session.clone()),
+            kind: Some("pane".into()),
+            label: Some(prefix7.clone()),
+        })
+        .await
+        .unwrap();
+    assert!(
+        client
+            .request(Request::InspectPane {
+                target: prefix7,
+                session: Some(session),
+            })
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
 async fn rename_updates_session_window_and_pane_labels() {
     let (_temp, client) = server_client().await;
     let Response::CreatedSession(created) = client
