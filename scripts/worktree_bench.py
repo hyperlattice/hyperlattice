@@ -1,7 +1,12 @@
 #!/usr/bin/env python3
-"""Benchmark git worktree creation strategies on a deterministic fixture."""
+"""Benchmark git worktree creation strategies on a deterministic fixture.
 
-import argparse, hashlib, json, os, platform, shutil, statistics, subprocess, time
+The measured operation includes creation, first `git status --short`, and worktree
+cleanup. Cold-cache samples are created by deleting the fixture's private cache
+before each one-shot cached run; warm samples reuse that cache explicitly.
+"""
+
+import argparse, json, os, platform, shutil, statistics, subprocess, time
 from pathlib import Path
 
 
@@ -40,8 +45,17 @@ def fixture(root, files, file_bytes):
     marker.write_text(json.dumps(wanted))
 
 
+def cache_path(root):
+    return root / '.git' / 'hl-checkout-cache-v2'
+
+
+def clear_cache(root):
+    shutil.rmtree(cache_path(root), ignore_errors=True)
+
+
 def parse_time(stderr):
     peak = 0
+    elapsed = 0.0
     for line in stderr.splitlines():
         parts = line.split()
         if len(parts) >= 2 and parts[1] == 'real':
@@ -51,7 +65,7 @@ def parse_time(stderr):
     return elapsed, peak
 
 
-def measure(binary, root, mode, count):
+def measure(binary, root, mode, count, repeat, cache_state):
     command = ['/usr/bin/time', '-l', str(binary), str(root), str(count), mode]
     started = time.perf_counter()
     proc = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -63,12 +77,33 @@ def measure(binary, root, mode, count):
     for line in proc.stdout.decode().splitlines():
         row = json.loads(line)
         row['mode'] = mode
+        row['repeat'] = repeat
+        row['cache_state'] = cache_state
         rows.append(row)
-    return rows, {'wall_s': wall, 'time_elapsed_s': elapsed, 'peak_rss_bytes': peak}
+    if len(rows) != count:
+        raise RuntimeError(f'{mode} benchmark emitted {len(rows)} rows, expected {count}')
+    process = {
+        'mode': mode,
+        'cache_state': cache_state,
+        'repeat': repeat,
+        'wall_s': wall,
+        'time_elapsed_s': elapsed,
+        'max_tree_rss_bytes': peak,
+    }
+    return rows, process
 
 
 def summarize(values):
     return {'median': statistics.median(values), 'min': min(values), 'max': max(values), 'count': len(values)}
+
+
+def component_summary(rows, mode, cache_state, key):
+    values = [
+        row[key]
+        for row in rows
+        if row['mode'] == mode and row['cache_state'] == cache_state and key in row
+    ]
+    return summarize(values) if values else None
 
 
 def main():
@@ -77,8 +112,8 @@ def main():
     parser.add_argument('--repo', default='/tmp/hyperlattice-worktree-bench-repo')
     parser.add_argument('--files', type=int, default=3000)
     parser.add_argument('--file-bytes', type=int, default=2400)
-    parser.add_argument('--operations', type=int, default=5, help='operations per benchmark process')
-    parser.add_argument('--repeats', type=int, default=3, help='process repetitions per mode')
+    parser.add_argument('--operations', type=int, default=5, help='direct and warm cached operations per repeat')
+    parser.add_argument('--repeats', type=int, default=3, help='repeats; also the number of cold-cache samples')
     parser.add_argument('--json-out')
     args = parser.parse_args()
 
@@ -87,39 +122,54 @@ def main():
     binary = Path(args.bench_binary).resolve()
     rows = []
     processes = []
-    first_cached = True
-    for repeat in range(args.repeats):
-        modes = ['direct', 'cached'] if repeat % 2 == 0 else ['cached', 'direct']
-        for mode in modes:
-            measured, process = measure(binary, root, mode, args.operations)
-            process['mode'] = mode
-            process['repeat'] = repeat
-            processes.append(process)
-            for row in measured:
-                row['repeat'] = repeat
-                if mode == 'cached' and first_cached and row['iteration'] == 0:
-                    row['cache_state'] = 'cold'
-                else:
-                    row['cache_state'] = 'warm' if mode == 'cached' else 'uncached'
-                rows.append(row)
-            if mode == 'cached':
-                first_cached = False
+    clear_cache(root)
 
-    direct = [row['elapsed_ms'] for row in rows if row['mode'] == 'direct' and 'elapsed_ms' in row]
-    cached_cold = [row['elapsed_ms'] for row in rows if row.get('cache_state') == 'cold' and 'elapsed_ms' in row]
-    cached_warm = [row['elapsed_ms'] for row in rows if row.get('cache_state') == 'warm' and 'elapsed_ms' in row]
+    for repeat in range(args.repeats):
+        phases = ['direct', 'cold', 'warm'] if repeat % 2 == 0 else ['cold', 'warm', 'direct']
+        for phase in phases:
+            if phase == 'direct':
+                measured, process = measure(binary, root, 'direct', args.operations, repeat, 'uncached')
+            elif phase == 'cold':
+                clear_cache(root)
+                measured, process = measure(binary, root, 'cached', 1, repeat, 'cold')
+                if not cache_path(root).is_dir():
+                    raise RuntimeError('cached run did not create a checkout cache; fixture is unsupported')
+            else:
+                measured, process = measure(binary, root, 'cached', args.operations, repeat, 'warm')
+            rows.extend(measured)
+            processes.append(process)
+
+    direct = [row for row in rows if row['mode'] == 'direct']
+    cold = [row for row in rows if row['cache_state'] == 'cold']
+    warm = [row for row in rows if row['cache_state'] == 'warm']
     errors = [row for row in rows if 'error' in row]
     unclean = [row for row in rows if row.get('clean') is not True]
+
+    def total(rowset):
+        return summarize([row['total_ms'] for row in rowset if 'total_ms' in row])
+
+    components = {}
+    for label, mode, state in [('direct', 'direct', 'uncached'), ('cached_cold', 'cached', 'cold'), ('cached_warm', 'cached', 'warm')]:
+        components[label] = {
+            key: component_summary(rows, mode, state, key)
+            for key in ['create_ms', 'status_ms', 'cleanup_ms', 'total_ms']
+        }
+
+    direct_median = total(direct)['median']
+    cold_median = total(cold)['median']
+    warm_median = total(warm)['median']
     result = {
         'fixture': {'repo': str(root), 'files': args.files, 'file_bytes': args.file_bytes},
         'binary': str(binary),
         'rows': rows,
         'processes': processes,
         'summary': {
-            'direct_ms': summarize(direct),
-            'cached_cold_ms': summarize(cached_cold) if cached_cold else None,
-            'cached_warm_ms': summarize(cached_warm),
-            'warm_speedup': statistics.median(direct) / statistics.median(cached_warm),
+            'direct_total_ms': total(direct),
+            'cached_cold_total_ms': total(cold),
+            'cached_warm_total_ms': total(warm),
+            'components': components,
+            'cold_total_speedup': direct_median / cold_median,
+            'warm_total_speedup': direct_median / warm_median,
             'errors': len(errors),
             'unclean_worktrees': len(unclean),
         },
@@ -129,7 +179,8 @@ def main():
             'cores': os.cpu_count(),
             'loadavg_end': list(os.getloadavg()) if hasattr(os, 'getloadavg') else None,
         },
-        'rss_scope': 'process peak RSS is /usr/bin/time maximum resident set size for each benchmark driver process tree; per-operation peaks are not isolated',
+        'rss_scope': 'max_tree_rss_bytes is the largest resident-set value reported by /usr/bin/time for each benchmark process tree; it is dominated by git child processes and is not isolated Hyperlattice memory',
+        'cache_accounting': 'each cold sample starts after deleting the private cache; warm samples explicitly reuse it; total_ms includes creation, first git status, and cleanup',
     }
     text = json.dumps(result, indent=2)
     if args.json_out:

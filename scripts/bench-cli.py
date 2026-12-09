@@ -274,6 +274,11 @@ def clear_derived(home):
 
 
 def output_hash(data):
+    # Session rows are a set: historical versions did not define ordering for equal
+    # timestamps, so compare canonical row contents rather than incidental row order.
+    lines = data.splitlines(keepends=True)
+    if lines and all(line.lstrip().startswith(b"{") for line in lines):
+        data = b"".join(sorted(lines))
     return hashlib.sha256(data).hexdigest()
 
 
