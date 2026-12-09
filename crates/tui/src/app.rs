@@ -40,6 +40,7 @@ pub enum Action {
     Key(KeyEvent),
     Mouse(MouseEvent),
     Paste(String),
+    PasteInline(String),
     Resize(u16, u16),
     Tick(DateTime<Utc>),
     Engine(EngineEvent),
@@ -884,7 +885,7 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
     match action {
         Action::Key(key) => on_key(state, key),
         Action::Mouse(mouse) => on_mouse(state, mouse),
-        Action::Paste(text) => on_paste(state, text),
+        Action::Paste(text) | Action::PasteInline(text) => on_paste(state, text),
         Action::Resize(width, height) => {
             state.size = (width, height);
             Vec::new()

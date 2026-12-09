@@ -319,17 +319,16 @@ pub fn prepare_large_paste(
                     "Could not attach the large paste, so it was inserted inline: {error}"
                 ),
             }));
-            if inline_action {
-                Action::Clipboard(clipboard::Clip::Text(text))
-            } else {
-                Action::Paste(text)
-            }
+            Action::PasteInline(text)
         }
     }
 }
 
 fn input_driven(action: &Action) -> bool {
-    matches!(action, Action::Key(_) | Action::Mouse(_) | Action::Paste(_))
+    matches!(
+        action,
+        Action::Key(_) | Action::Mouse(_) | Action::Paste(_) | Action::PasteInline(_)
+    )
 }
 
 fn needs_redraw(state: &AppState, action: &Action) -> bool {
@@ -2844,6 +2843,34 @@ mod tests {
         );
         assert!(matches!(action, Action::Paste(pasted) if pasted == text));
         assert!(!paths.data.join("pasted-text").exists());
+    }
+
+    #[test]
+    fn a_failed_large_paste_write_falls_back_inline_without_retrying_the_write() {
+        let state = testing::booted(80, 24);
+        let dir = tempfile::tempdir().unwrap();
+        let blocker = dir.path().join("data");
+        std::fs::write(&blocker, "not a directory").unwrap();
+        let paths = Paths {
+            config: dir.path().join("config"),
+            data: blocker,
+        };
+        let (actions, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let text = "x".repeat(32 * 1024);
+        let action = prepare_large_paste(&state, Action::Paste(text.clone()), &paths, &actions);
+        assert!(matches!(action, Action::PasteInline(ref pasted) if *pasted == text));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Action::Notify(Notice {
+                level: NoticeLevel::Warning,
+                ..
+            }))
+        ));
+        assert!(rx.try_recv().is_err());
+
+        let reprocessed = prepare_large_paste(&state, action, &paths, &actions);
+        assert!(matches!(reprocessed, Action::PasteInline(pasted) if pasted == text));
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]
