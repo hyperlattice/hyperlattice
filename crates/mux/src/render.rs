@@ -1017,6 +1017,17 @@ mod tests {
     }
 
     #[test]
+    fn shrinking_terminal_rows_archives_top_rows() {
+        let mut parser = vt100::Parser::new(3, 20, 10);
+        parser.process(b"one\r\ntwo\r\nthree");
+        parser.screen_mut().set_size(2, 20);
+        assert_eq!(
+            capture_text(parser.screen(), false, false),
+            "one\ntwo\nthree\n"
+        );
+    }
+
+    #[test]
     fn one_row_terminal_scrolling_does_not_panic() {
         let mut parser = vt100::Parser::new(1, 3, 10);
         parser.process(b"abcdef");
