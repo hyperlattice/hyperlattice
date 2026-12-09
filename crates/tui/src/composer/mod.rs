@@ -247,7 +247,7 @@ pub fn commands() -> Vec<CommandSpec> {
             "Composer: edit the last queued prompt",
         ),
         ("composer.slash", "Composer: open slash commands"),
-        ("composer.mention", "Composer: mention a project file"),
+        ("composer.mention", "Composer: mention a file or project"),
     ]
     .into_iter()
     .map(|(id, title)| CommandSpec::new(id, title))
@@ -1436,14 +1436,25 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 state.mention_request = None;
                 return Vec::new();
             };
+            let active_project = cx.model.session(session).map(|session| session.project);
+            let mut items = paths
+                .into_iter()
+                .map(|path| Item::new(path.clone(), path))
+                .collect::<Vec<_>>();
+            items.extend(
+                cx.model
+                    .projects()
+                    .filter(|project| Some(project.id) != active_project)
+                    .map(|project| {
+                        let root = project.root.display().to_string();
+                        Item::new(root.clone(), format!("{}/", project.name))
+                            .detail(format!("project folder — {root}"))
+                    }),
+            );
             return vec![Action::OpenPicker(Spec {
-                title: "Mention a project file".into(),
+                title: "Mention a file or project".into(),
                 kind: Kind::Search {
-                    items: paths
-                        .into_iter()
-                        .map(|path| Item::new(path.clone(), path))
-                        .collect::<Vec<_>>()
-                        .into(),
+                    items: items.into(),
                     initial,
                 },
                 purpose: Purpose::Module {
@@ -1496,9 +1507,19 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 && let Some(session) = cx.active_session().filter(|session| session.id == id)
                 && let Some(query) = mention_query(state, row, start) =>
         {
-            state
-                .attachments
-                .push(Attachment::File(session.cwd.join(PathBuf::from(&value))));
+            let mention_path = PathBuf::from(&value);
+            let attachment_path = if mention_path.is_absolute() {
+                mention_path
+            } else {
+                session.cwd.join(mention_path)
+            };
+            let value = cx
+                .model
+                .projects()
+                .find(|project| project.root == attachment_path)
+                .map(|project| format!("{}/", project.name))
+                .unwrap_or(value);
+            state.attachments.push(Attachment::File(attachment_path));
             state
                 .input
                 .move_cursor(CursorMove::Jump(row as u16, (start + 1) as u16));
@@ -5487,6 +5508,38 @@ mod tests {
                 text: "See @src/auth.rs".into(),
                 attachments: vec![Attachment::File(session.cwd.join("src/auth.rs")), image],
             })],
+        );
+    }
+
+    #[test]
+    fn a_project_mention_attaches_the_other_project_folder() {
+        let mut state = booted(100, 30);
+        let session = state.model.active_session().unwrap().clone();
+        let project = state
+            .model
+            .projects()
+            .find(|project| project.id != session.project)
+            .unwrap()
+            .clone();
+
+        type_text(&mut state, "See @");
+        type_text(&mut state, &project.name);
+        update(
+            &mut state,
+            Action::Composer(Msg::Files {
+                session: session.id,
+                paths: vec!["src/auth.rs".into()],
+            }),
+        );
+        press(&mut state, "enter");
+
+        assert_eq!(
+            state.composer.input.lines()[0],
+            format!("See @{}/ ", project.name)
+        );
+        assert_eq!(
+            state.composer.attachments,
+            vec![Attachment::File(project.root.clone())]
         );
     }
 
