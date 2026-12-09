@@ -15,7 +15,7 @@ pub(crate) use pty::{
     cancel_pty_worker, capture_pty_text, connect_mux, pty_shell_command, refresh_worker_any,
     refresh_workers_selected, send_pty, spawn_pty, validate_mux_endpoint,
 };
-pub(crate) use spawn::{build_structured_driver, spawn_structured};
+pub(crate) use spawn::{build_structured_driver, remove_created_worktree, spawn_structured};
 pub(crate) use wait::{parse_duration, wait_workers};
 
 #[derive(Clone, Copy, Debug, ValueEnum)]

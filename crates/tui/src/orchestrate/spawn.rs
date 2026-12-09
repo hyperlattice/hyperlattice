@@ -193,7 +193,11 @@ fn invalid_launch(message: &str) -> orchestrator::OrchestratorError {
     orchestrator::OrchestratorError::Invalid(message.into())
 }
 
-fn remove_created_worktree(repo: &std::path::Path, path: &std::path::Path, branch: &str) {
+pub(crate) fn remove_created_worktree(
+    repo: &std::path::Path,
+    path: &std::path::Path,
+    branch: &str,
+) {
     let _ = std::process::Command::new("git")
         .current_dir(repo)
         .args(["worktree", "remove", "--force"])

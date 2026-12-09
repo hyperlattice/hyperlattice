@@ -629,3 +629,124 @@ fn mcp_wait_notifications_are_ignored_and_eof_exits() {
         .unwrap();
     assert!(stop.status.success() || String::from_utf8_lossy(&stop.stderr).contains("not running"));
 }
+
+fn init_git_repo(path: &std::path::Path) {
+    std::fs::create_dir_all(path).unwrap();
+    for args in [
+        vec!["init", "-q"],
+        vec!["config", "user.email", "test@example.com"],
+        vec!["config", "user.name", "Test"],
+    ] {
+        let output = Command::new("git")
+            .current_dir(path)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    std::fs::write(path.join("tracked.txt"), "base\n").unwrap();
+    for args in [
+        vec!["add", "tracked.txt"],
+        vec!["commit", "-q", "-m", "base"],
+    ] {
+        let output = Command::new("git")
+            .current_dir(path)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn mcp_duplicate_worktree_spawn_does_not_create_git_side_effects() {
+    let temporary = tempfile::tempdir().unwrap();
+    let home = temporary.path().join("home");
+    let repo = temporary.path().join("repo");
+    std::fs::create_dir(&home).unwrap();
+    init_git_repo(&repo);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_hyperlattice"))
+        .arg("--engine")
+        .arg("fake")
+        .arg("--home")
+        .arg(&home)
+        .arg("mcp-server")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    write_request(&mut child, &tool(1, "orchestrate_init", json!({})));
+    write_request(
+        &mut child,
+        &tool(
+            2,
+            "orchestrate_spawn",
+            json!({
+                "label": "duplicate-mcp-worker",
+                "driver": "pty",
+                "cmd": "echo first",
+                "cwd": repo,
+            }),
+        ),
+    );
+    write_request(
+        &mut child,
+        &tool(
+            3,
+            "orchestrate_spawn",
+            json!({
+                "label": "duplicate-mcp-worker",
+                "driver": "pty",
+                "cmd": "echo duplicate",
+                "worktree": true,
+                "branch": "mcp-leaked-branch",
+                "cwd": repo,
+            }),
+        ),
+    );
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let first = read_response(&mut stdout).unwrap();
+    let second = read_response(&mut stdout).unwrap();
+    let third = read_response(&mut stdout).unwrap();
+    assert_eq!(first["id"], 1);
+    assert_eq!(second["id"], 2);
+    assert_eq!(third["id"], 3);
+    assert_eq!(third["result"]["isError"], true);
+    assert!(
+        third["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("already exists"),
+        "{third}"
+    );
+    assert!(!repo.join(".worktrees/mcp-leaked-branch").exists());
+    let branches = Command::new("git")
+        .current_dir(&repo)
+        .args(["branch", "--list", "mcp-leaked-branch"])
+        .output()
+        .unwrap();
+    assert!(
+        branches.stdout.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&branches.stdout)
+    );
+    drop(child.stdin.take());
+    assert!(child.wait().unwrap().success());
+    let _ = Command::new(env!("CARGO_BIN_EXE_hyperlattice"))
+        .arg("--engine")
+        .arg("fake")
+        .arg("--home")
+        .arg(&home)
+        .args(["mux", "server", "stop"])
+        .output();
+}

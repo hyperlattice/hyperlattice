@@ -485,6 +485,11 @@ async fn tool_spawn(
     let owns = strings_arg(args, "owns")?;
     let selector = pinned_run.clone();
     let store = state.store(selector.as_deref())?;
+    orchestrator::validate_label(&label)?;
+    if store.find_worker(&label)?.is_some() {
+        bail!("worker label {label:?} already exists");
+    }
+    let mut created_worktree = None;
     if worktree {
         let fallback = format!(
             "hl-{}",
@@ -496,6 +501,7 @@ async fn tool_spawn(
             .unwrap_or(fallback);
         if matches!(driver, WorkerDriver::PtyMux { .. }) {
             let worktree_path = cwd.join(".worktrees").join(branch_name.replace('/', "-"));
+            let repo = cwd.clone();
             let output = std::process::Command::new("git")
                 .current_dir(&cwd)
                 .args(["worktree", "add", "-b", &branch_name])
@@ -507,18 +513,27 @@ async fn tool_spawn(
                     String::from_utf8_lossy(&output.stderr).trim()
                 );
             }
-            cwd = worktree_path;
+            cwd = worktree_path.clone();
+            created_worktree = Some((repo, worktree_path, branch_name.clone()));
         }
         branch = Some(branch_name);
     }
-    let worker = store.add_worker(
+    let worker = match store.add_worker(
         WorkerLabel::new(&label),
         driver,
         owns,
         cwd,
         worktree,
         branch,
-    )?;
+    ) {
+        Ok(worker) => worker,
+        Err(error) => {
+            if let Some((repo, path, branch)) = created_worktree {
+                orchestrate::remove_created_worktree(&repo, &path, &branch);
+            }
+            return Err(error.into());
+        }
+    };
     let worker = match &worker.driver {
         WorkerDriver::Structured { .. } if prompt.is_some() => {
             spawn_structured(context, store, &label, prompt.as_deref())?
