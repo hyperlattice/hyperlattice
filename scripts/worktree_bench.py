@@ -117,6 +117,7 @@ def main():
     parser.add_argument('--operations', type=int, default=5, help='direct and warm cached operations per repeat')
     parser.add_argument('--repeats', type=int, default=3, help='repeats; also the number of cold-cache samples')
     parser.add_argument('--scenario', choices=['same-head', 'moving-head'], default='same-head')
+    parser.add_argument('--moving-changes', type=int, default=1, help='files modified in each moving-head commit')
     parser.add_argument('--json-out')
     args = parser.parse_args()
 
@@ -144,7 +145,7 @@ def main():
                 processes.append(process)
     else:
         base_commit = git(root, ['rev-parse', 'HEAD']).stdout.decode().strip()
-        moving = root / 'moving-benchmark-file.txt'
+        moving = [root / f'moving-benchmark-file-{index}.txt' for index in range(args.moving_changes)]
         try:
             # Prime the cache at the starting commit, as one completed worktree creation
             # would in normal use. Each measured cached run then starts one commit later.
@@ -152,8 +153,9 @@ def main():
             process['primed'] = True
             processes.append(process)
             for repeat in range(args.repeats):
-                moving.write_text(f'moving benchmark commit {repeat}\n')
-                git(root, ['add', '--', moving.name])
+                for path in moving:
+                    path.write_text(f'moving benchmark commit {repeat}\n')
+                git(root, ['add', '--', *[path.name for path in moving]])
                 git(root, ['-c', 'user.email=bench@example.com', '-c', 'user.name=bench', 'commit', '-qm', f'moving {repeat}'])
                 phases = ['direct', 'moving'] if repeat % 2 == 0 else ['moving', 'direct']
                 for phase in phases:
@@ -186,7 +188,7 @@ def main():
     ]:
         components[label] = {
             key: component_summary(rows, mode, state, key)
-            for key in ['create_ms', 'status_ms', 'cleanup_ms', 'total_ms']
+            for key in ['create_ms', 'status_ms', 'cleanup_ms', 'total_ms', 'cache_wait_ms']
         }
 
     summary = {
@@ -205,16 +207,16 @@ def main():
             'cold_total_speedup': direct_median / cold_median,
             'warm_total_speedup': direct_median / warm_median,
         })
-        accounting = 'each cold sample starts after deleting the private cache; warm samples explicitly reuse it; total_ms includes creation, first git status, and cleanup'
+        accounting = 'each cold sample starts after deleting the private cache; warm samples explicitly reuse it; total_ms includes creation, first git status, and cleanup; cache_wait_ms is completed before the next sample but excluded from total_ms because cache warming is asynchronous in normal use'
     else:
         moving_median = total(moving_head)['median']
         summary.update({
             'cached_moving_head_total_ms': total(moving_head),
             'moving_head_total_speedup': direct_median / moving_median,
         })
-        accounting = 'the cache is primed at the prior commit, then each measured cached operation happens after one new commit; direct and cached operations at the same HEAD include creation, first git status, and cleanup'
+        accounting = 'the cache is primed at the prior commit, then each measured cached operation happens after one new commit; direct and cached operations at the same HEAD include creation, first git status, and cleanup; cache_wait_ms is completed before the next commit but excluded from total_ms because cache warming is asynchronous in normal use'
     result = {
-        'fixture': {'repo': str(root), 'files': args.files, 'file_bytes': args.file_bytes, 'scenario': args.scenario},
+        'fixture': {'repo': str(root), 'files': args.files, 'file_bytes': args.file_bytes, 'scenario': args.scenario, 'moving_changes': args.moving_changes},
         'binary': str(binary),
         'rows': rows,
         'processes': processes,
@@ -225,7 +227,7 @@ def main():
             'cores': os.cpu_count(),
             'loadavg_end': list(os.getloadavg()) if hasattr(os, 'getloadavg') else None,
         },
-        'rss_scope': 'max_tree_rss_bytes is the largest resident-set value reported by /usr/bin/time for each benchmark process tree; it is dominated by git child processes and is not isolated Hyperlattice memory',
+        'rss_scope': 'max_tree_rss_bytes is the largest resident-set value reported by /usr/bin/time for each benchmark process tree; it is dominated by git child processes and cache-build threads in the benchmark process, and is not isolated Hyperlattice memory',
         'cache_accounting': accounting,
     }
     text = json.dumps(result, indent=2)
