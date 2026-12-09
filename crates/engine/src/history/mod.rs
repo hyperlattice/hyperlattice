@@ -882,12 +882,18 @@ fn count_and_write_search_cache(
     matches
 }
 
+#[cold]
+#[inline(never)]
+fn fold_nonascii_search_text(text: &str) -> String {
+    fold_search_text(text)
+}
+
 fn lowercase_search_text(mut text: String) -> String {
     if text.is_ascii() {
         text.make_ascii_lowercase();
         text
     } else {
-        fold_search_text(&text)
+        fold_nonascii_search_text(&text)
     }
 }
 
