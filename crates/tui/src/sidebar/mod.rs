@@ -121,6 +121,28 @@ struct Menu {
     selected: usize,
 }
 
+pub(crate) fn set_pinned(state: &mut State, session: SessionId, pinned: bool) {
+    let changed = if pinned {
+        state.pinned.insert(session)
+    } else {
+        state.pinned.remove(&session)
+    };
+    if changed {
+        state.shape_revision += 1;
+    }
+}
+
+pub(crate) fn set_group_pinned(state: &mut State, group: u64, pinned: bool) {
+    let changed = if pinned {
+        state.pinned_groups.insert(group)
+    } else {
+        state.pinned_groups.remove(&group)
+    };
+    if changed {
+        state.shape_revision += 1;
+    }
+}
+
 fn pinned_first<'a>(
     state: &State,
     sessions: impl IntoIterator<Item = &'a hl_core::SessionMeta>,
@@ -1033,8 +1055,15 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                         Action::Effect(Effect::SavePrefs),
                         Action::Notify(Notice {
                             level: NoticeLevel::Success,
-                            text: format!("{state_word} group {name}."),
+                            text: format!("{state_word} group {name}. Ctrl+Z undoes this."),
                         }),
+                        crate::app::Action::RecordUndo {
+                            label: format!("{} of group {name}", state_word.to_lowercase()),
+                            ops: vec![crate::app::UndoOp::SetGroupPinned {
+                                group,
+                                pinned: !pinned,
+                            }],
+                        },
                     ];
                 }
                 return vec![Action::Notify(Notice {
@@ -1049,6 +1078,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     .and_then(|arg| arg.parse().ok())
                     .or(cx.model.active);
                 if let Some(session) = session.filter(|&id| cx.model.session(id).is_some()) {
+                    let was_pinned = state.pinned.contains(&session);
                     if !state.pinned.remove(&session) {
                         state.pinned.insert(session);
                     }
@@ -1061,7 +1091,27 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                                 .session(session)
                                 .map(|meta| Row::Project(meta.project))
                         };
-                    return vec![Action::Effect(Effect::SavePrefs)];
+                    return vec![
+                        Action::Effect(Effect::SavePrefs),
+                        Action::Notify(hl_core::Notice {
+                            level: hl_core::NoticeLevel::Success,
+                            text: format!(
+                                "{} chat. Ctrl+Z undoes this.",
+                                if was_pinned { "Unpinned" } else { "Pinned" }
+                            ),
+                        }),
+                        crate::app::Action::RecordUndo {
+                            label: if was_pinned {
+                                "unpin".into()
+                            } else {
+                                "pin".into()
+                            },
+                            ops: vec![crate::app::UndoOp::SetPinned {
+                                session,
+                                pinned: was_pinned,
+                            }],
+                        },
+                    ];
                 }
             }
             "sidebar.expand" | "sidebar.more" => {

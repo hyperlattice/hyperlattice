@@ -58,6 +58,10 @@ pub enum Action {
     Notices(notices::Msg),
     Help(help::Msg),
     Tree(tree::Msg),
+    RecordUndo {
+        label: String,
+        ops: Vec<UndoOp>,
+    },
     Focus(Focus),
     Retarget(Option<terminal::PaneId>),
     SelectSession(SessionId),
@@ -303,6 +307,14 @@ pub enum UndoOp {
     SetGroup {
         session: SessionId,
         group: Option<String>,
+    },
+    SetPinned {
+        session: SessionId,
+        pinned: bool,
+    },
+    SetGroupPinned {
+        group: u64,
+        pinned: bool,
     },
 }
 
@@ -1268,6 +1280,10 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
         }
         Action::Effect(Effect::RunInTerminal { cwd, command }) => {
             vec![Action::Terminal(terminal::Msg::Run { cwd, command })]
+        }
+        Action::RecordUndo { label, ops } => {
+            push_undo(state, label, ops);
+            Vec::new()
         }
         Action::Effect(effect) => {
             if matches!(effect, Effect::SavePrefs) {
@@ -4812,6 +4828,12 @@ fn apply_undo(state: &mut AppState) -> Vec<Action> {
                     .model
                     .set_session_group(session, group.as_deref().unwrap_or(""));
             }
+            UndoOp::SetPinned { session, pinned } => {
+                crate::sidebar::set_pinned(&mut state.sidebar, session, pinned);
+            }
+            UndoOp::SetGroupPinned { group, pinned } => {
+                crate::sidebar::set_group_pinned(&mut state.sidebar, group, pinned);
+            }
         }
     }
     actions.extend(ensure_active_visible(state));
@@ -7792,6 +7814,24 @@ mod tests {
         assert!(
             ids.iter().all(|id| !state.model.is_snoozed(*id)),
             "undo must wake every member snoozed by the group action"
+        );
+    }
+
+    #[test]
+    fn undo_restores_a_pin_toggle() {
+        let mut state = booted(140, 34);
+        press(&mut state, "ctrl+b");
+        let active = state.model.active.expect("boot opens a chat");
+        assert!(!state.prefs().pinned_sessions.contains(&active));
+        update(
+            &mut state,
+            Action::Command(Command::with_arg("sidebar.pin", active.to_string())),
+        );
+        assert!(state.prefs().pinned_sessions.contains(&active));
+        update(&mut state, Action::Command(Command::new("session.undo")));
+        assert!(
+            !state.prefs().pinned_sessions.contains(&active),
+            "undo must restore the pre-pin state"
         );
     }
 
