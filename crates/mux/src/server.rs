@@ -207,28 +207,23 @@ struct Session {
 }
 
 impl Session {
-    fn window_prefix_key(window: &WindowId) -> String {
-        window
-            .suffix()
-            .chars()
-            .filter(|ch| *ch != '-')
-            .take(6)
-            .collect()
+    fn window_prefix_key(window: &WindowId) -> TargetKey {
+        required_filtered_prefix_key(window.suffix())
     }
 
     fn index_window(&mut self, index: usize) {
         let window = &self.windows[index];
         let entries = [
-            window.id.short().to_owned(),
+            required_target_key(window.id.short()),
             Self::window_prefix_key(&window.id),
         ];
         for key in entries {
             Inner::insert_indexed(&mut self.window_target_index, key, &index);
         }
         if let Some(label) = &window.label
-            && label.len() == 6
+            && let Some(key) = target_key(label)
         {
-            Inner::insert_indexed(&mut self.window_target_index, label.clone(), &index);
+            Inner::insert_indexed(&mut self.window_target_index, key, &index);
         }
     }
 
@@ -249,13 +244,15 @@ impl Session {
         if old == new {
             return;
         }
-        if let Some(old) = old {
-            Inner::remove_indexed(&mut self.window_target_index, &old, &index);
+        if let Some(old) = old
+            && let Some(key) = target_key(&old)
+        {
+            Inner::remove_indexed(&mut self.window_target_index, &key, &index);
         }
         if let Some(new) = new
-            && new.len() == 6
+            && let Some(key) = target_key(&new)
         {
-            Inner::insert_indexed(&mut self.window_target_index, new, &index);
+            Inner::insert_indexed(&mut self.window_target_index, key, &index);
         }
     }
 }
@@ -799,10 +796,32 @@ struct Tombstone {
     sequence: u64,
 }
 
-type PaneTargetIndex = hashbrown::HashMap<String, Vec<PaneId>>;
-type SessionTargetIndex = hashbrown::HashMap<String, Vec<SessionId>>;
-type WindowTargetIndex = hashbrown::HashMap<String, Vec<usize>>;
-type TombstoneTargetIndex = hashbrown::HashMap<String, Vec<Arc<str>>>;
+type TargetKey = [u8; 6];
+type PaneTargetIndex = hashbrown::HashMap<TargetKey, Vec<PaneId>>;
+type SessionTargetIndex = hashbrown::HashMap<TargetKey, Vec<SessionId>>;
+type WindowTargetIndex = hashbrown::HashMap<TargetKey, Vec<usize>>;
+type TombstoneTargetIndex = hashbrown::HashMap<TargetKey, Vec<Arc<str>>>;
+
+fn target_key(value: &str) -> Option<TargetKey> {
+    value.as_bytes().try_into().ok()
+}
+
+fn required_target_key(value: &str) -> TargetKey {
+    target_key(value).expect("mux identifiers always produce six-byte target keys")
+}
+
+fn filtered_prefix_key(value: &str) -> Option<TargetKey> {
+    let mut key = [0; 6];
+    let mut filtered = value.bytes().filter(|byte| *byte != b'-');
+    for byte in &mut key {
+        *byte = filtered.next()?;
+    }
+    Some(key)
+}
+
+fn required_filtered_prefix_key(value: &str) -> TargetKey {
+    filtered_prefix_key(value).expect("mux identifier suffixes have six non-hyphen bytes")
+}
 
 struct Inner {
     sessions: HashMap<SessionId, Session>,
@@ -816,16 +835,16 @@ struct Inner {
 
 impl Inner {
     fn insert_indexed<T: Clone + PartialEq>(
-        index: &mut hashbrown::HashMap<String, Vec<T>>,
-        key: String,
+        index: &mut hashbrown::HashMap<TargetKey, Vec<T>>,
+        key: TargetKey,
         id: &T,
     ) {
         index.entry(key).or_default().push(id.clone());
     }
 
     fn remove_indexed<T: PartialEq>(
-        index: &mut hashbrown::HashMap<String, Vec<T>>,
-        key: &str,
+        index: &mut hashbrown::HashMap<TargetKey, Vec<T>>,
+        key: &TargetKey,
         id: &T,
     ) {
         if let Some(entries) = index.get_mut(key) {
@@ -838,18 +857,14 @@ impl Inner {
         }
     }
 
-    fn pane_prefix_key(pane: &PaneId) -> String {
-        pane.suffix()
-            .chars()
-            .filter(|ch| *ch != '-')
-            .take(6)
-            .collect()
+    fn pane_prefix_key(pane: &PaneId) -> TargetKey {
+        required_filtered_prefix_key(pane.suffix())
     }
 
     fn index_pane(&mut self, pane: &PaneHandle) {
         Self::insert_indexed(
             &mut self.pane_target_index,
-            pane.id.short().to_owned(),
+            required_target_key(pane.id.short()),
             &pane.id,
         );
         Self::insert_indexed(
@@ -858,18 +873,24 @@ impl Inner {
             &pane.id,
         );
         if let Some(label) = pane.label.read().unwrap().clone()
-            && label.len() == 6
+            && let Some(key) = target_key(&label)
         {
-            Self::insert_indexed(&mut self.pane_target_index, label, &pane.id);
+            Self::insert_indexed(&mut self.pane_target_index, key, &pane.id);
         }
     }
 
     fn unindex_pane(&mut self, pane: &PaneHandle) {
-        Self::remove_indexed(&mut self.pane_target_index, pane.id.short(), &pane.id);
+        Self::remove_indexed(
+            &mut self.pane_target_index,
+            &required_target_key(pane.id.short()),
+            &pane.id,
+        );
         let prefix = Self::pane_prefix_key(&pane.id);
         Self::remove_indexed(&mut self.pane_target_index, &prefix, &pane.id);
-        if let Some(label) = pane.label.read().unwrap().clone() {
-            Self::remove_indexed(&mut self.pane_target_index, &label, &pane.id);
+        if let Some(label) = pane.label.read().unwrap().clone()
+            && let Some(key) = target_key(&label)
+        {
+            Self::remove_indexed(&mut self.pane_target_index, &key, &pane.id);
         }
     }
 
@@ -877,29 +898,26 @@ impl Inner {
         if old == new {
             return;
         }
-        if let Some(old) = old {
-            Self::remove_indexed(&mut self.pane_target_index, &old, &pane.id);
+        if let Some(old) = old
+            && let Some(key) = target_key(&old)
+        {
+            Self::remove_indexed(&mut self.pane_target_index, &key, &pane.id);
         }
         if let Some(new) = new
-            && new.len() == 6
+            && let Some(key) = target_key(&new)
         {
-            Self::insert_indexed(&mut self.pane_target_index, new, &pane.id);
+            Self::insert_indexed(&mut self.pane_target_index, key, &pane.id);
         }
     }
 
-    fn session_prefix_key(session: &SessionId) -> String {
-        session
-            .suffix()
-            .chars()
-            .filter(|ch| *ch != '-')
-            .take(6)
-            .collect()
+    fn session_prefix_key(session: &SessionId) -> TargetKey {
+        required_filtered_prefix_key(session.suffix())
     }
 
     fn index_session(&mut self, session: &Session) {
         Self::insert_indexed(
             &mut self.session_target_index,
-            session.id.short().to_owned(),
+            required_target_key(session.id.short()),
             &session.id,
         );
         Self::insert_indexed(
@@ -908,22 +926,24 @@ impl Inner {
             &session.id,
         );
         if let Some(label) = &session.label
-            && label.len() == 6
+            && let Some(key) = target_key(label)
         {
-            Self::insert_indexed(&mut self.session_target_index, label.clone(), &session.id);
+            Self::insert_indexed(&mut self.session_target_index, key, &session.id);
         }
     }
 
     fn unindex_session(&mut self, session: &Session) {
         Self::remove_indexed(
             &mut self.session_target_index,
-            session.id.short(),
+            &required_target_key(session.id.short()),
             &session.id,
         );
         let prefix = Self::session_prefix_key(&session.id);
         Self::remove_indexed(&mut self.session_target_index, &prefix, &session.id);
-        if let Some(label) = &session.label {
-            Self::remove_indexed(&mut self.session_target_index, label, &session.id);
+        if let Some(label) = &session.label
+            && let Some(key) = target_key(label)
+        {
+            Self::remove_indexed(&mut self.session_target_index, &key, &session.id);
         }
     }
 
@@ -936,13 +956,15 @@ impl Inner {
         if old == new {
             return;
         }
-        if let Some(old) = old {
-            Self::remove_indexed(&mut self.session_target_index, &old, session);
+        if let Some(old) = old
+            && let Some(key) = target_key(&old)
+        {
+            Self::remove_indexed(&mut self.session_target_index, &key, session);
         }
         if let Some(new) = new
-            && new.len() == 6
+            && let Some(key) = target_key(&new)
         {
-            Self::insert_indexed(&mut self.session_target_index, new, session);
+            Self::insert_indexed(&mut self.session_target_index, key, session);
         }
     }
 
@@ -952,18 +974,17 @@ impl Inner {
         Some(session)
     }
 
-    fn tombstone_keys(id: &str) -> (String, String) {
-        let start = id.len().saturating_sub(6);
-        let short = id[start..].to_owned();
+    fn tombstone_keys(id: &str) -> Option<(TargetKey, TargetKey)> {
+        let short = target_key(id.get(id.len().saturating_sub(6)..)?)?;
         let suffix = id.split_once(':').map_or(id, |(_, suffix)| suffix);
-        let prefix = suffix.chars().filter(|ch| *ch != '-').take(6).collect();
-        (short, prefix)
+        Some((short, filtered_prefix_key(suffix)?))
     }
 
     fn unindex_tombstone(&mut self, id: &Arc<str>) {
-        let (short, prefix) = Self::tombstone_keys(id);
-        Self::remove_indexed(&mut self.tombstone_target_index, &short, id);
-        Self::remove_indexed(&mut self.tombstone_target_index, &prefix, id);
+        if let Some((short, prefix)) = Self::tombstone_keys(id) {
+            Self::remove_indexed(&mut self.tombstone_target_index, &short, id);
+            Self::remove_indexed(&mut self.tombstone_target_index, &prefix, id);
+        }
     }
 
     fn insert_tombstone(&mut self, id: String, kind: String, status: Option<i32>) {
@@ -979,8 +1000,7 @@ impl Inner {
                 sequence,
             },
         );
-        if is_new {
-            let (short, prefix) = Self::tombstone_keys(&id);
+        if is_new && let Some((short, prefix)) = Self::tombstone_keys(&id) {
             Self::insert_indexed(&mut self.tombstone_target_index, short, &id);
             Self::insert_indexed(&mut self.tombstone_target_index, prefix, &id);
         }
@@ -2061,7 +2081,7 @@ fn indexed_session_matches(inner: &Inner, target: &str) -> Option<Vec<SessionId>
         return None;
     }
     let mut ids = Vec::new();
-    if let Some(matches) = inner.session_target_index.get(target) {
+    if let Some(matches) = target_key(target).and_then(|key| inner.session_target_index.get(&key)) {
         for id in matches {
             if !ids.contains(id) {
                 ids.push(id.clone());
@@ -2112,7 +2132,8 @@ fn indexed_window_matches(session: &Session, target: &str) -> Option<Vec<usize>>
         return None;
     }
     let mut matches = Vec::new();
-    if let Some(indexed) = session.window_target_index.get(target) {
+    if let Some(indexed) = target_key(target).and_then(|key| session.window_target_index.get(&key))
+    {
         for index in indexed {
             if *index < session.windows.len() && !matches.contains(index) {
                 matches.push(*index);
@@ -2161,7 +2182,7 @@ fn indexed_pane_matches(inner: &Inner, target: &str) -> Option<Vec<Arc<PaneHandl
         return None;
     }
     let mut ids = Vec::new();
-    if let Some(matches) = inner.pane_target_index.get(target) {
+    if let Some(matches) = target_key(target).and_then(|key| inner.pane_target_index.get(&key)) {
         for id in matches {
             if !ids.contains(id) {
                 ids.push(id.clone());
@@ -3339,7 +3360,7 @@ fn focus(state: &Arc<ServerState>, session_target: Option<String>, target: &str)
     if target.len() == 6 {
         let window_matches = indexed_window_matches(session, target).unwrap_or_default();
         let mut pane_matches: Vec<PaneId> = Vec::new();
-        if let Some(ids) = pane_target_index.get(target) {
+        if let Some(ids) = target_key(target).and_then(|key| pane_target_index.get(&key)) {
             for id in ids {
                 if pane_matches.contains(id) {
                     continue;
@@ -3961,7 +3982,8 @@ fn target_state(
     }
     if target.len() == 6 {
         let mut seen = Vec::new();
-        if let Some(ids) = inner.tombstone_target_index.get(target) {
+        if let Some(ids) = target_key(target).and_then(|key| inner.tombstone_target_index.get(&key))
+        {
             for id in ids {
                 if seen.contains(id) {
                     continue;
@@ -4560,13 +4582,16 @@ mod tests {
             tombstone_target_index: TombstoneTargetIndex::default(),
             next_tombstone: 0,
         };
-        for index in 0..1_280 {
-            inner.insert_tombstone(format!("pane:{index}"), "pane".into(), Some(0));
+        let ids: Vec<String> = (0..1_280)
+            .map(|_| PaneId::new().as_str().to_owned())
+            .collect();
+        for id in &ids {
+            inner.insert_tombstone(id.clone(), "pane".into(), Some(0));
         }
         assert_eq!(inner.tombstones.len(), 1024);
-        assert!(!inner.tombstones.contains_key("pane:255"));
-        assert!(inner.tombstones.contains_key("pane:256"));
-        assert!(inner.tombstones.contains_key("pane:1279"));
+        assert!(!inner.tombstones.contains_key(ids[255].as_str()));
+        assert!(inner.tombstones.contains_key(ids[256].as_str()));
+        assert!(inner.tombstones.contains_key(ids[1279].as_str()));
         let indexed_ids: std::collections::HashSet<_> =
             inner.tombstone_target_index.values().flatten().collect();
         for id in inner.tombstones.keys() {
