@@ -137,6 +137,7 @@ pub fn commands() -> Vec<CommandSpec> {
     [
         ("composer.clear", "Composer: clear the input"),
         ("composer.paste", "Composer: paste from the clipboard"),
+        ("composer.attach", "Composer: attach a file or folder"),
         ("composer.account", "Composer: switch active account"),
         ("composer.model", "Composer: choose a model"),
         (
@@ -577,6 +578,51 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 }
             }
             "composer.paste" => return vec![Action::Effect(Effect::ReadClipboard)],
+            "composer.attach" => {
+                let Some(raw) = command.arg.filter(|value| !value.trim().is_empty()) else {
+                    return vec![Action::Notify(Notice {
+                        level: NoticeLevel::Info,
+                        text: "Type a file or folder path after /attach.".into(),
+                    })];
+                };
+                let Some(session) = command
+                    .target
+                    .or(cx.active)
+                    .and_then(|session| cx.model.session(session))
+                else {
+                    return vec![Action::Notify(Notice {
+                        level: NoticeLevel::Info,
+                        text: "Open a chat before attaching a file or folder.".into(),
+                    })];
+                };
+                let paths = match shell_words::split(raw.trim()) {
+                    Ok(paths) if !paths.is_empty() => paths,
+                    _ => {
+                        return vec![Action::Notify(Notice {
+                            level: NoticeLevel::Warning,
+                            text: "Could not parse that file or folder path.".into(),
+                        })];
+                    }
+                };
+                let count = paths.len();
+                for raw in &paths {
+                    let path = std::path::PathBuf::from(raw);
+                    let path = if path.is_absolute() {
+                        path
+                    } else {
+                        session.cwd.join(path)
+                    };
+                    state.attachments.push(Attachment::File(path));
+                }
+                return vec![Action::Notify(Notice {
+                    level: NoticeLevel::Success,
+                    text: if count == 1 {
+                        format!("Attached {}.", paths[0])
+                    } else {
+                        format!("Attached {count} paths.")
+                    },
+                })];
+            }
             "composer.account" => {
                 return vec![Action::Command(Command {
                     id: "accounts.switch".into(),
@@ -3176,6 +3222,7 @@ const SLASH_NAMES: &[(&str, &str)] = &[
     ("queue", "composer.queue"),
     ("research", "composer.research"),
     ("mention", "composer.mention"),
+    ("attach", "composer.attach"),
     ("permissions", "composer.permission"),
     ("pin", "sidebar.pin"),
     ("filter", "sidebar.filter"),
@@ -3864,6 +3911,30 @@ mod tests {
                 session,
                 text: "!echo repository-controlled".into(),
                 attachments: Vec::new(),
+            })]
+        );
+    }
+
+    #[test]
+    fn attach_adds_a_file_or_folder_to_the_next_prompt() {
+        let mut state = booted(100, 30);
+        let session = state.model.active_session().unwrap().clone();
+        type_text(
+            &mut state,
+            "/attach \"fixtures/example folder\" src/main.rs",
+        );
+        press(&mut state, "enter");
+        assert!(render(&state).contains("[2 attached]"));
+        type_text(&mut state, "inspect this folder");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::Engine(EngineCommand::Prompt {
+                session: session.id,
+                text: "inspect this folder".into(),
+                attachments: vec![
+                    Attachment::File(session.cwd.join("fixtures/example folder")),
+                    Attachment::File(session.cwd.join("src/main.rs")),
+                ],
             })]
         );
     }
