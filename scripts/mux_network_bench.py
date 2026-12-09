@@ -126,7 +126,10 @@ int main(int argc, char **argv) {
             if (mode == 7) {
                 if (write_all("\x1b[H", 3)) return 1;
                 written += 3;
-                for (int row = 0; row < 50 && written < total; row++) {
+                int repaint_rows = 50;
+                struct winsize ws;
+                if (ioctl(1, TIOCGWINSZ, &ws) == 0 && ws.ws_row > 2) repaint_rows = ws.ws_row - 2;
+                for (int row = 0; row < repaint_rows && written < total; row++) {
                     char line[128];
                     int len = snprintf(line, sizeof(line), "FRAME%06llu ROW%02d ", sequence, row);
                     if (len <= 0) return 1;
