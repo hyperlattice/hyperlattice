@@ -43,7 +43,7 @@ enum Revision {
 struct Text {
     original: String,
     folded: String,
-    ascii: bool,
+    non_ascii: bool,
 }
 
 impl Text {
@@ -52,7 +52,7 @@ impl Text {
         if text.is_empty() {
             return;
         }
-        self.ascii &= text.is_ascii();
+        self.non_ascii |= !text.is_ascii();
         self.original.push_str(text);
         self.original.push('\n');
         let start = self.folded.len();
@@ -65,7 +65,7 @@ impl Text {
         if self.original.is_empty() {
             *self = other;
         } else {
-            self.ascii &= other.ascii;
+            self.non_ascii |= other.non_ascii;
             self.original.push_str(&other.original);
             self.folded.push_str(&other.folded);
         }
@@ -481,7 +481,7 @@ impl Matcher {
                     if let Some(at) = finder.find(text.folded.as_bytes()) {
                         return Some(snippet(&text.original, at, finder.needle().len()));
                     }
-                    if text.ascii {
+                    if !text.non_ascii {
                         return None;
                     }
                     folded_search_range(&text.original, query)
