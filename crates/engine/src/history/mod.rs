@@ -702,7 +702,7 @@ fn load_cached_inner(
     Ok(events)
 }
 
-const SEARCH_CACHE_MAGIC: &[u8; 8] = b"HLSRCH03";
+const SEARCH_CACHE_MAGIC: &[u8; 8] = b"HLSRCH04";
 const SEARCH_FILTER_BYTES: usize = 8192;
 const SEARCH_CACHE_HEADER: usize = 8 + 8 + 8 + 4 + 8 + SEARCH_FILTER_BYTES;
 
@@ -887,7 +887,7 @@ fn lowercase_search_text(mut text: String) -> String {
         text.make_ascii_lowercase();
         text
     } else {
-        text.to_lowercase()
+        hl_core::fold_search_text(&text)
     }
 }
 
@@ -897,7 +897,11 @@ pub fn count_matches_cached(
     query: &str,
     truncate_turn: Option<usize>,
 ) -> Result<usize, String> {
-    let needle = query.to_lowercase().into_bytes();
+    let folded_query = hl_core::fold_search_text(query);
+    if !query.is_empty() && folded_query.is_empty() {
+        return Ok(0);
+    }
+    let needle = folded_query.into_bytes();
     let direct_count = |events: Vec<AgentEvent>| {
         truncate_turn
             .map(|turn| truncate(&events, turn))

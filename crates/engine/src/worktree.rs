@@ -1,0 +1,432 @@
+//! Repository-configured Git worktree defaults and lifecycle hooks.
+//!
+//! Projects opt in with a `[worktree]` section in `.hyperlattice.toml` at the
+//! project root:
+//!
+//! ```toml
+//! [worktree]
+//! default_worktree = true
+//! timeout_secs = 600
+//! run_on_create = "npm ci"
+//! run_on_finish = { command = "docker compose down", timeout_secs = 60 }
+//! ```
+
+use hl_core::SessionId;
+use serde::Deserialize;
+use std::io::{self, Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::process::{ExitStatus, Stdio};
+use std::time::{Duration, Instant};
+
+pub const CONFIG_FILE: &str = ".hyperlattice.toml";
+pub const DEFAULT_HOOK_TIMEOUT: Duration = Duration::from_secs(300);
+const MAX_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
+const OUTPUT_TAIL_BYTES: u64 = 2048;
+
+pub const ENV_PROJECT_ROOT: &str = "HYPERLATTICE_PROJECT_ROOT";
+pub const ENV_WORKTREE_ROOT: &str = "HYPERLATTICE_WORKTREE_ROOT";
+pub const ENV_BRANCH: &str = "HYPERLATTICE_BRANCH";
+pub const ENV_SESSION_ID: &str = "HYPERLATTICE_SESSION_ID";
+pub const ENV_EVENT: &str = "HYPERLATTICE_WORKTREE_EVENT";
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WorktreeConfig {
+    pub default_worktree: bool,
+    pub run_on_create: Option<Hook>,
+    pub run_on_finish: Option<Hook>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Hook {
+    pub command: String,
+    pub timeout: Duration,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HookEvent {
+    Create,
+    Finish,
+}
+
+impl HookEvent {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Create => "create",
+            Self::Finish => "finish",
+        }
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::Create => "run_on_create",
+            Self::Finish => "run_on_finish",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct HookContext {
+    pub project_root: PathBuf,
+    pub worktree_root: PathBuf,
+    pub branch: String,
+    pub session: SessionId,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawConfig {
+    #[serde(default)]
+    default_worktree: bool,
+    timeout_secs: Option<u64>,
+    run_on_create: Option<RawHook>,
+    run_on_finish: Option<RawHook>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawHook {
+    Command(String),
+    Table(RawHookTable),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawHookTable {
+    command: String,
+    timeout_secs: Option<u64>,
+}
+
+/// Reads the `[worktree]` section of the project's `.hyperlattice.toml`.
+/// A missing file or section yields the default configuration.
+pub fn load(project_root: &Path) -> Result<WorktreeConfig, String> {
+    let path = project_root.join(CONFIG_FILE);
+    let text = match read_limited(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(WorktreeConfig::default());
+        }
+        Err(error) => return Err(format!("Could not read {CONFIG_FILE}: {error}")),
+    };
+    parse(&text)
+}
+
+pub fn parse(text: &str) -> Result<WorktreeConfig, String> {
+    let table = text
+        .parse::<toml::Table>()
+        .map_err(|error| format!("Could not parse {CONFIG_FILE}: {}", error.message()))?;
+    let Some(section) = table.get("worktree") else {
+        return Ok(WorktreeConfig::default());
+    };
+    let raw: RawConfig = section
+        .clone()
+        .try_into()
+        .map_err(|error: toml::de::Error| invalid(error.message()))?;
+    let default_timeout = match raw.timeout_secs {
+        Some(secs) => positive_timeout(secs, "timeout_secs")?,
+        None => DEFAULT_HOOK_TIMEOUT,
+    };
+    Ok(WorktreeConfig {
+        default_worktree: raw.default_worktree,
+        run_on_create: raw
+            .run_on_create
+            .map(|hook| hook_from_raw(hook, HookEvent::Create, default_timeout))
+            .transpose()?,
+        run_on_finish: raw
+            .run_on_finish
+            .map(|hook| hook_from_raw(hook, HookEvent::Finish, default_timeout))
+            .transpose()?,
+    })
+}
+
+fn invalid(detail: impl std::fmt::Display) -> String {
+    format!("Invalid [worktree] section in {CONFIG_FILE}: {detail}")
+}
+
+fn positive_timeout(secs: u64, key: &str) -> Result<Duration, String> {
+    if secs == 0 {
+        return Err(invalid(format!("{key} must be greater than zero")));
+    }
+    Ok(Duration::from_secs(secs))
+}
+
+fn hook_from_raw(raw: RawHook, event: HookEvent, default: Duration) -> Result<Hook, String> {
+    let (command, timeout) = match raw {
+        RawHook::Command(command) => (command, default),
+        RawHook::Table(table) => {
+            let timeout = match table.timeout_secs {
+                Some(secs) => positive_timeout(secs, &format!("{}.timeout_secs", event.key()))?,
+                None => default,
+            };
+            (table.command, timeout)
+        }
+    };
+    if command.trim().is_empty() {
+        return Err(invalid(format!("{} must not be empty", event.key())));
+    }
+    Ok(Hook { command, timeout })
+}
+
+fn read_limited(path: &Path) -> io::Result<String> {
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?
+        .take(MAX_CONFIG_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_CONFIG_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "file exceeds the size limit",
+        ));
+    }
+    String::from_utf8(bytes).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
+/// Runs a lifecycle hook through the platform shell inside the worktree,
+/// killing it once its timeout elapses. Errors describe the failure and
+/// include the tail of the command's combined output.
+pub fn run_hook(hook: &Hook, event: HookEvent, context: &HookContext) -> Result<(), String> {
+    let label = format!("Worktree {} hook", event.key());
+    let mut log = tempfile::tempfile()
+        .map_err(|error| format!("{label} could not capture output: {error}"))?;
+    let (stdout, stderr) = log
+        .try_clone()
+        .and_then(|out| Ok((out, log.try_clone()?)))
+        .map_err(|error| format!("{label} could not capture output: {error}"))?;
+    let mut command = shell(&hook.command);
+    let cwd = if context.worktree_root.is_dir() {
+        &context.worktree_root
+    } else {
+        &context.project_root
+    };
+    command
+        .current_dir(cwd)
+        .env(ENV_PROJECT_ROOT, &context.project_root)
+        .env(ENV_WORKTREE_ROOT, &context.worktree_root)
+        .env(ENV_BRANCH, &context.branch)
+        .env(ENV_SESSION_ID, context.session.to_string())
+        .env(ENV_EVENT, event.as_str())
+        .stdin(Stdio::null())
+        .stdout(stdout)
+        .stderr(stderr);
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("{label} could not start: {error}"))?;
+    drop(command);
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) if started.elapsed() >= hook.timeout => {
+                kill_tree(&mut child);
+                let _ = child.wait();
+                break Err(format!(
+                    "{label} timed out after {}s",
+                    hook.timeout.as_secs_f64().ceil() as u64
+                ));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Err(error) => {
+                kill_tree(&mut child);
+                let _ = child.wait();
+                break Err(format!("{label} could not be awaited: {error}"));
+            }
+        }
+    };
+    let tail = output_tail(&mut log);
+    let failure = match status {
+        Ok(status) if status.success() => return Ok(()),
+        Ok(status) => format!("{label} failed ({})", describe(status)),
+        Err(failure) => failure,
+    };
+    Err(if tail.is_empty() {
+        failure
+    } else {
+        format!("{failure}: {tail}")
+    })
+}
+
+fn shell(script: &str) -> std::process::Command {
+    if cfg!(windows) {
+        let mut command = crate::process::blocking_command("cmd");
+        command.args(["/C", script]);
+        command
+    } else {
+        let mut command = crate::process::blocking_command("/bin/sh");
+        command.args(["-c", script]);
+        command
+    }
+}
+
+fn kill_tree(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    if let Some(pid) = i32::try_from(child.id())
+        .ok()
+        .and_then(rustix::process::Pid::from_raw)
+    {
+        let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+    }
+    let _ = child.kill();
+}
+
+fn describe(status: ExitStatus) -> String {
+    if let Some(code) = status.code() {
+        return format!("exit code {code}");
+    }
+    #[cfg(unix)]
+    if let Some(signal) = std::os::unix::process::ExitStatusExt::signal(&status) {
+        return format!("signal {signal}");
+    }
+    "abnormal exit".into()
+}
+
+fn output_tail(log: &mut std::fs::File) -> String {
+    let Ok(len) = log.seek(SeekFrom::End(0)) else {
+        return String::new();
+    };
+    let start = len.saturating_sub(OUTPUT_TAIL_BYTES);
+    if log.seek(SeekFrom::Start(start)).is_err() {
+        return String::new();
+    }
+    let mut bytes = Vec::new();
+    if log.read_to_end(&mut bytes).is_err() {
+        return String::new();
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    let text = text.trim();
+    if start > 0 {
+        format!("…{text}")
+    } else {
+        text.to_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn context(dir: &Path) -> HookContext {
+        HookContext {
+            project_root: dir.to_owned(),
+            worktree_root: dir.to_owned(),
+            branch: "feature/x".into(),
+            session: SessionId::random(),
+        }
+    }
+
+    fn hook(command: &str, timeout: Duration) -> Hook {
+        Hook {
+            command: command.into(),
+            timeout,
+        }
+    }
+
+    #[test]
+    fn missing_file_or_section_is_the_default() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(load(dir.path()).unwrap(), WorktreeConfig::default());
+        std::fs::write(
+            dir.path().join(CONFIG_FILE),
+            "[scripts]\nfmt = \"cargo fmt\"\n",
+        )
+        .unwrap();
+        assert_eq!(load(dir.path()).unwrap(), WorktreeConfig::default());
+    }
+
+    #[test]
+    fn parses_string_and_table_hooks_with_timeouts() {
+        let config = parse(
+            "[worktree]\ndefault_worktree = true\ntimeout_secs = 42\nrun_on_create = \"make setup\"\n\
+             run_on_finish = { command = \"make teardown\", timeout_secs = 7 }\n",
+        )
+        .unwrap();
+        assert_eq!(
+            config,
+            WorktreeConfig {
+                default_worktree: true,
+                run_on_create: Some(hook("make setup", Duration::from_secs(42))),
+                run_on_finish: Some(hook("make teardown", Duration::from_secs(7))),
+            }
+        );
+        let config = parse("[worktree]\nrun_on_create = \"true\"\n").unwrap();
+        assert!(!config.default_worktree);
+        assert_eq!(config.run_on_create.unwrap().timeout, DEFAULT_HOOK_TIMEOUT);
+    }
+
+    #[test]
+    fn rejects_invalid_worktree_sections() {
+        for text in [
+            "[worktree]\ndefault_worktree = \"yes\"\n",
+            "[worktree]\nrun_on_create = \"  \"\n",
+            "[worktree]\ntimeout_secs = 0\n",
+            "[worktree]\nrun_on_finish = { command = \"x\", timeout_secs = 0 }\n",
+            "[worktree]\nrun_on_create = { cmd = \"x\" }\n",
+            "[worktree]\nunknown = true\n",
+            "[worktree\n",
+        ] {
+            assert!(parse(text).is_err(), "{text:?} should be rejected");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hooks_receive_the_lifecycle_environment() {
+        let dir = tempfile::tempdir().unwrap();
+        let context = context(dir.path());
+        run_hook(
+            &hook(
+                "printf '%s|%s|%s|%s|%s|%s' \"$HYPERLATTICE_PROJECT_ROOT\" \"$HYPERLATTICE_WORKTREE_ROOT\" \
+                 \"$HYPERLATTICE_BRANCH\" \"$HYPERLATTICE_SESSION_ID\" \"$HYPERLATTICE_WORKTREE_EVENT\" \"$PWD\" > env.txt",
+                Duration::from_secs(10),
+            ),
+            HookEvent::Create,
+            &context,
+        )
+        .unwrap();
+        let root = dir.path().display().to_string();
+        let pwd = std::fs::canonicalize(dir.path()).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("env.txt")).unwrap(),
+            format!(
+                "{root}|{root}|feature/x|{}|create|{}",
+                context.session,
+                pwd.display()
+            )
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failing_hooks_report_status_and_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let error = run_hook(
+            &hook("echo broken setup >&2; exit 3", Duration::from_secs(10)),
+            HookEvent::Finish,
+            &context(dir.path()),
+        )
+        .unwrap_err();
+        assert!(error.contains("run_on_finish"), "{error}");
+        assert!(error.contains("exit code 3"), "{error}");
+        assert!(error.contains("broken setup"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hooks_are_killed_with_their_children_after_the_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let started = Instant::now();
+        let error = run_hook(
+            &hook(
+                "(sleep 1; touch late.txt) & sleep 5",
+                Duration::from_millis(200),
+            ),
+            HookEvent::Create,
+            &context(dir.path()),
+        )
+        .unwrap_err();
+        assert!(error.contains("timed out"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(3));
+        std::thread::sleep(Duration::from_millis(1500));
+        assert!(!dir.path().join("late.txt").exists());
+    }
+}

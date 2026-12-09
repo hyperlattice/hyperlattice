@@ -1153,7 +1153,10 @@ fn git_review(request: &review::Request) -> Result<review::Reply, String> {
             }
             Ok(review::Reply::Status { root, files })
         }
-        review::Query::Patch(file) => git_patch(&request.cwd, file).map(review::Reply::Patch),
+        review::Query::Patch {
+            file,
+            ignore_whitespace,
+        } => git_patch(&request.cwd, file, *ignore_whitespace).map(review::Reply::Patch),
         review::Query::Stage(path) => {
             let output = git_command(&request.cwd)
                 .args(["add", "--"])
@@ -1298,7 +1301,7 @@ fn capped_git_error(output: &CappedOutput) -> String {
         )
 }
 
-fn git_patch(cwd: &Path, file: &review::Change) -> Result<String, String> {
+fn git_patch(cwd: &Path, file: &review::Change, ignore_whitespace: bool) -> Result<String, String> {
     let untracked = file.status == *b"??";
     let mut sections = Vec::new();
     for (index, status) in file.status.into_iter().enumerate() {
@@ -1306,6 +1309,9 @@ fn git_patch(cwd: &Path, file: &review::Change) -> Result<String, String> {
             continue;
         }
         let mut args = Vec::<OsString>::new();
+        if ignore_whitespace && !untracked {
+            args.push("-w".into());
+        }
         if untracked {
             args.push("--no-index".into());
         } else if index == 0 {
@@ -1362,7 +1368,11 @@ fn git_patch(cwd: &Path, file: &review::Change) -> Result<String, String> {
         }
     }
     Ok(if sections.is_empty() {
-        "Git has no textual changes for this file. Press Esc and refresh the list.".into()
+        if ignore_whitespace {
+            "No non-whitespace changes for this file. Press w to show whitespace changes.".into()
+        } else {
+            "Git has no textual changes for this file. Press Esc and refresh the list.".into()
+        }
     } else {
         sections.join("\n")
     })
@@ -2196,6 +2206,29 @@ fn run_git_action(git_action: GitAction, actions: &ActionSender) {
                     return;
                 }
             }
+            let finish_hook = match hl_engine::worktree::load(&root) {
+                Ok(config) => config.run_on_finish,
+                Err(err) => {
+                    notify(NoticeLevel::Error, format!("{err}; the worktree was kept."));
+                    return;
+                }
+            };
+            if let Some(hook) = finish_hook {
+                let context = hl_engine::worktree::HookContext {
+                    project_root: root.clone(),
+                    worktree_root: cwd.clone(),
+                    branch: branch.clone(),
+                    session,
+                };
+                if let Err(err) = hl_engine::worktree::run_hook(
+                    &hook,
+                    hl_engine::worktree::HookEvent::Finish,
+                    &context,
+                ) {
+                    notify(NoticeLevel::Error, format!("{err}. The worktree was kept."));
+                    return;
+                }
+            }
             let removed = git_command(&root)
                 .args(["worktree", "remove"])
                 .arg(&cwd)
@@ -2949,9 +2982,43 @@ mod tests {
                 path: PathBuf::from("big.txt"),
                 previous: None,
             },
+            false,
         )
         .unwrap();
         assert!(patch.contains("Patch truncated."), "{patch}");
+    }
+
+    #[test]
+    fn git_patch_ignore_whitespace_hides_whitespace_only_changes() {
+        let (_dir, root) = repo();
+        std::fs::write(root.join("lib.rs"), "fn main() {\n    let x = 1;\n}\n").unwrap();
+        git_ok(&root, &["add", "lib.rs"]);
+        git_ok(&root, &["commit", "-m", "initial"]);
+
+        std::fs::write(root.join("lib.rs"), "fn main() {\n        let x = 1;\n}\n").unwrap();
+        let change = review::Change {
+            status: *b" M",
+            path: PathBuf::from("lib.rs"),
+            previous: None,
+        };
+        let with_ws = git_patch(&root, &change, false).unwrap();
+        assert!(with_ws.contains("-    let x = 1;"), "{with_ws}");
+        assert!(with_ws.contains("+        let x = 1;"), "{with_ws}");
+
+        let without_ws = git_patch(&root, &change, true).unwrap();
+        assert!(
+            without_ws.contains("No non-whitespace changes"),
+            "{without_ws}"
+        );
+
+        std::fs::write(
+            root.join("lib.rs"),
+            "fn main() {\n        let x = 1;\n    let y = 2;\n}\n",
+        )
+        .unwrap();
+        let mixed = git_patch(&root, &change, true).unwrap();
+        assert!(mixed.contains("+    let y = 2;"), "{mixed}");
+        assert!(!mixed.contains("-    let x = 1;"), "{mixed}");
     }
 
     #[test]
@@ -3259,6 +3326,135 @@ mod tests {
             finished |= matches!(action, Action::WorktreeFinished { .. });
         }
         assert!(!finished);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn finish_worktree_runs_the_finish_hook_before_cleanup() {
+        let (_dir, root) = repo();
+        let log = root.join("finish.log");
+        std::fs::write(
+            root.join(".hyperlattice.toml"),
+            format!(
+                "[worktree]\nrun_on_finish = \"test -d \\\"$HYPERLATTICE_WORKTREE_ROOT\\\" && echo \\\"$HYPERLATTICE_WORKTREE_EVENT $HYPERLATTICE_BRANCH $HYPERLATTICE_SESSION_ID $PWD\\\" > {}\"\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        let wt = root.join(".worktrees").join("hooked");
+        git_ok(
+            &root,
+            &["worktree", "add", "-b", "hooked", wt.to_str().unwrap()],
+        );
+        let session = SessionId::random();
+        let (actions, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        run_git_action(
+            GitAction::FinishWorktree {
+                session,
+                cwd: wt.clone(),
+                root: root.clone(),
+                branch: "hooked".into(),
+            },
+            &actions,
+        );
+        assert!(!wt.exists());
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap(),
+            format!(
+                "finish hooked {session} {}\n",
+                std::fs::canonicalize(&root)
+                    .unwrap()
+                    .join(".worktrees/hooked")
+                    .display()
+            )
+        );
+        let mut finished = false;
+        while let Ok(action) = rx.try_recv() {
+            finished |= matches!(action, Action::WorktreeFinished { session: id } if id == session);
+        }
+        assert!(finished);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failing_finish_hooks_keep_the_worktree_and_report_an_error() {
+        let (_dir, root) = repo();
+        std::fs::write(
+            root.join(".hyperlattice.toml"),
+            "[worktree]\nrun_on_finish = { command = \"echo still running >&2; exit 4\", timeout_secs = 5 }\n",
+        )
+        .unwrap();
+        let wt = root.join(".worktrees").join("kept");
+        git_ok(
+            &root,
+            &["worktree", "add", "-b", "kept", wt.to_str().unwrap()],
+        );
+        let (actions, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        run_git_action(
+            GitAction::FinishWorktree {
+                session: SessionId::random(),
+                cwd: wt.clone(),
+                root: root.clone(),
+                branch: "kept".into(),
+            },
+            &actions,
+        );
+        assert!(wt.exists());
+        let mut finished = false;
+        let mut errors = Vec::new();
+        while let Ok(action) = rx.try_recv() {
+            match action {
+                Action::WorktreeFinished { .. } => finished = true,
+                Action::Notify(notice) if notice.level == NoticeLevel::Error => {
+                    errors.push(notice.text);
+                }
+                _ => {}
+            }
+        }
+        assert!(!finished);
+        assert!(
+            errors
+                .iter()
+                .any(|text| text.contains("exit code 4") && text.contains("still running")),
+            "{errors:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn finish_hooks_time_out_and_keep_the_worktree() {
+        let (_dir, root) = repo();
+        std::fs::write(
+            root.join(".hyperlattice.toml"),
+            "[worktree]\nrun_on_finish = { command = \"sleep 30\", timeout_secs = 1 }\n",
+        )
+        .unwrap();
+        let wt = root.join(".worktrees").join("slow");
+        git_ok(
+            &root,
+            &["worktree", "add", "-b", "slow", wt.to_str().unwrap()],
+        );
+        let (actions, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let started = std::time::Instant::now();
+        run_git_action(
+            GitAction::FinishWorktree {
+                session: SessionId::random(),
+                cwd: wt.clone(),
+                root: root.clone(),
+                branch: "slow".into(),
+            },
+            &actions,
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        assert!(wt.exists());
+        let mut timed_out = false;
+        while let Ok(action) = rx.try_recv() {
+            if let Action::Notify(notice) = action {
+                timed_out |=
+                    notice.level == NoticeLevel::Error && notice.text.contains("timed out");
+            }
+        }
+        assert!(timed_out);
     }
 
     #[cfg(unix)]

@@ -184,20 +184,35 @@ fn push_event_text(out: &mut String, event: &AgentEvent) {
     }
 }
 
-fn search_snippet(text: &str, query: &str) -> Option<String> {
-    let lowered = text.to_lowercase();
-    let at = lowered.find(query)?;
-    let end = (at + query.len()).min(lowered.len());
+fn search_snippet(text: &str, folded_query: &str) -> Option<String> {
+    let (at, end) = hl_core::find_search_span(text, folded_query)?;
     let mut start = at.saturating_sub(48);
-    while !lowered.is_char_boundary(start) {
+    while !text.is_char_boundary(start) {
         start -= 1;
     }
-    let mut stop = (end + 48).min(lowered.len());
-    while stop < lowered.len() && !lowered.is_char_boundary(stop) {
+    while start > 0
+        && text[start..]
+            .chars()
+            .next()
+            .is_some_and(hl_core::is_combining_mark)
+    {
+        start -= 1;
+        while !text.is_char_boundary(start) {
+            start -= 1;
+        }
+    }
+    let mut stop = (end + 48).min(text.len());
+    while stop < text.len() && !text.is_char_boundary(stop) {
         stop += 1;
     }
+    while stop < text.len()
+        && let Some(ch) = text[stop..].chars().next()
+        && hl_core::is_combining_mark(ch)
+    {
+        stop += ch.len_utf8();
+    }
     Some(
-        lowered[start..stop]
+        text[start..stop]
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" "),
@@ -210,11 +225,14 @@ fn search_fake_histories(
     query: &str,
     limit: usize,
 ) -> Vec<HistorySearchHit> {
-    let folded = query.to_lowercase();
+    let folded = hl_core::fold_search_text(query.trim());
+    if folded.is_empty() || limit == 0 {
+        return Vec::new();
+    }
     let mut hits: Vec<_> = sessions
         .iter()
         .filter_map(|session| {
-            let title_match = session.title.to_lowercase().contains(&folded);
+            let title_match = hl_core::contains_search_folded(&session.title, &folded);
             let mut text = String::new();
             for event in histories.get(&session.id).into_iter().flatten() {
                 push_event_text(&mut text, event);

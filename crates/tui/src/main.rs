@@ -918,7 +918,7 @@ async fn run_cli(args: Args) -> Result<()> {
                 .as_deref()
                 .map(str::trim)
                 .filter(|query| !query.is_empty())
-                .map(str::to_lowercase);
+                .map(str::to_owned);
             if search.is_none() && search_arg_empty {
                 bail!("--search cannot be empty");
             }
@@ -972,10 +972,16 @@ async fn run_cli(args: Args) -> Result<()> {
                         match timeout(Duration::from_secs(30), engine.events.recv()).await {
                             Ok(Some(EngineEvent::History { session, events })) => {
                                 pending.remove(&session);
-                                let title_match = sessions
-                                    .iter()
-                                    .find(|meta| meta.id == session)
-                                    .is_some_and(|meta| meta.title.to_lowercase().contains(&query));
+                                let folded_query = hl_core::fold_search_text(&query);
+                                let title_match = !folded_query.is_empty()
+                                    && sessions.iter().find(|meta| meta.id == session).is_some_and(
+                                        |meta| {
+                                            hl_core::contains_search_folded(
+                                                &meta.title,
+                                                &folded_query,
+                                            )
+                                        },
+                                    );
                                 let snippet = transcript_snippet(&events, &query);
                                 search_hits.insert(session, (title_match, snippet));
                             }
@@ -2637,41 +2643,37 @@ fn transcript_snippet(events: &[hl_core::AgentEvent], query: &str) -> Option<Str
 }
 
 fn snippet_at(text: &str, query: &str) -> Option<String> {
-    let query = query.to_lowercase();
-    let mut folded = String::new();
-    let mut original_starts = Vec::new();
-    let mut chars = text.char_indices().peekable();
-    while let Some((original_start, ch)) = chars.next() {
-        original_starts.push((folded.len(), original_start));
-        if ch == 'Σ' && !chars.peek().is_some_and(|(_, next)| next.is_alphabetic()) {
-            folded.push('ς');
-        } else {
-            folded.extend(ch.to_lowercase());
-        }
-    }
-    let at = folded.find(&query)?;
-    let bytes = folded.as_bytes();
+    let folded_query = hl_core::fold_search_text(query);
+    let (at, end) = hl_core::find_search_span(text, &folded_query)?;
+    let bytes = text.as_bytes();
     let line_start = memchr::memrchr(b'\n', &bytes[..at]).map_or(0, |index| index + 1);
-    let end = at + query.len();
-    let line_end = memchr::memchr(b'\n', &bytes[end..]).map_or(folded.len(), |index| end + index);
+    let line_end = memchr::memchr(b'\n', &bytes[end..]).map_or(text.len(), |index| end + index);
     let mut start = at.saturating_sub(48).max(line_start);
-    while !folded.is_char_boundary(start) {
+    while !text.is_char_boundary(start) {
         start -= 1;
     }
+    while start > line_start
+        && text[start..]
+            .chars()
+            .next()
+            .is_some_and(hl_core::is_combining_mark)
+    {
+        start -= 1;
+        while !text.is_char_boundary(start) {
+            start -= 1;
+        }
+    }
     let mut stop = (end + 48).min(line_end);
-    while !folded.is_char_boundary(stop) {
+    while !text.is_char_boundary(stop) {
         stop += 1;
     }
-    let original_start = original_starts
-        .iter()
-        .rev()
-        .find(|(folded_start, _)| *folded_start <= start)
-        .map_or(0, |(_, original_start)| *original_start);
-    let original_end = original_starts
-        .iter()
-        .find(|(folded_start, _)| *folded_start >= stop)
-        .map_or(text.len(), |(_, original_start)| *original_start);
-    let body: String = text[original_start..original_end]
+    while stop < line_end
+        && let Some(ch) = text[stop..].chars().next()
+        && hl_core::is_combining_mark(ch)
+    {
+        stop += ch.len_utf8();
+    }
+    let body: String = text[start..stop]
         .chars()
         .map(|ch| {
             if ch.is_whitespace() {
@@ -2694,7 +2696,7 @@ fn snippet_at(text: &str, query: &str) -> Option<String> {
 
 fn session_search_cache_key(query: &str, sessions: &[&SessionMeta], engine: EngineKind) -> String {
     let mut hash = Sha256::new();
-    hash.update(b"hyperlattice-session-search-v2\0");
+    hash.update(b"hyperlattice-session-search-v3\0");
     hash.update(match engine {
         EngineKind::Live => b"live\0".as_slice(),
         EngineKind::Fake => b"fake\0".as_slice(),
@@ -3671,6 +3673,8 @@ mod tests {
     fn transcript_search_normalizes_unicode_case_on_both_sides() {
         let event = hl_core::AgentEvent::UserMessage("une école publique".into());
         assert!(hl_core::event_matches_search(&event, "ÉCOLE"));
+        assert!(hl_core::event_matches_search(&event, "ecole"));
+        assert!(hl_core::event_matches_search(&event, "e\u{0301}cole"));
     }
 
     #[test]
@@ -3700,6 +3704,18 @@ mod tests {
         assert_eq!(
             snippet_at("aller au CAFÉ maintenant", "café").as_deref(),
             Some("aller au CAFÉ maintenant")
+        );
+        assert_eq!(
+            snippet_at("aller au CAFÉ maintenant", "cafe").as_deref(),
+            Some("aller au CAFÉ maintenant")
+        );
+        assert_eq!(
+            snippet_at("aller au Cafe\u{0301} maintenant", "café").as_deref(),
+            Some("aller au Cafe\u{0301} maintenant")
+        );
+        assert_eq!(
+            snippet_at("mon résumé complet", "resume").as_deref(),
+            Some("mon résumé complet")
         );
         assert_eq!(
             snippet_at("status ΟΣ complete", "ος").as_deref(),

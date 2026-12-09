@@ -9,6 +9,7 @@ pub mod orchestration_context_codec;
 pub mod orchestration_entry_codec;
 pub mod orchestration_update_codec;
 pub mod protocol;
+pub mod search;
 pub mod session;
 pub mod usage;
 
@@ -65,6 +66,11 @@ pub use orchestration_update_codec::{
 pub use protocol::{
     Attachment, EngineCommand, EngineEvent, HistorySearchHit, NativeLaunch, Notice, NoticeLevel,
     PromptCommand, SessionSetting, Snapshot,
+};
+pub use search::{
+    contains_ascii_case_insensitive, contains_search_folded, contains_search_folded_with_scratch,
+    find_ascii_case_insensitive, find_search_span, fold_search_text, is_combining_mark,
+    map_folded_span, push_search_folded,
 };
 pub use session::{Project, SessionConfig, SessionMeta, SessionStatus};
 pub use usage::{TokenSpend, UsageState, UsageWindow};
