@@ -347,6 +347,7 @@ const DEFAULTS: &[(&str, &str, Option<&str>, Option<&str>)] = &[
     ),
     ("ctrl+q", "app.quit", None, None),
     ("ctrl+b", "sidebar.toggle", None, None),
+    ("ctrl+z", "session.undo", None, Some("!terminalFocus")),
     ("ctrl+shift+b", "chat.toggle", None, None),
     ("shift+f10", "sidebar.context", None, Some("sidebarFocus")),
     ("ctrl+n", "session.new", None, Some("!terminalFocus")),

@@ -288,6 +288,31 @@ struct PendingRecallLoad {
     snippet: Option<String>,
 }
 
+#[derive(Clone, Debug)]
+pub enum UndoOp {
+    RestoreSnooze {
+        session: SessionId,
+        state: Option<Option<chrono::DateTime<chrono::Utc>>>,
+    },
+    Archive {
+        session: SessionId,
+    },
+    Unarchive {
+        session: SessionId,
+    },
+    SetGroup {
+        session: SessionId,
+        group: Option<String>,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub struct UndoEntry {
+    pub expires: chrono::DateTime<chrono::Utc>,
+    pub label: String,
+    pub ops: Vec<UndoOp>,
+}
+
 pub struct AppState {
     pub model: Model,
     pub theme: Theme,
@@ -329,6 +354,7 @@ pub struct AppState {
     auto_verify: Vec<PathBuf>,
     resume_picker_cache: RefCell<Option<ResumePickerCache>>,
     pending_global_search: Option<PendingGlobalSearch>,
+    undo_stack: Vec<UndoEntry>,
     pending_recall_search: Option<PendingGlobalSearch>,
     pending_recall_load: Option<PendingRecallLoad>,
     recall_hits: HashMap<SessionId, HistorySearchHit>,
@@ -398,6 +424,7 @@ impl AppState {
             settings,
             review: review::State::default(),
             notices: notices::State::default(),
+            undo_stack: Vec::new(),
             help: help::State::default(),
             tree: tree::State::default(),
             target: None,
@@ -712,6 +739,10 @@ pub fn commands() -> Vec<CommandSpec> {
         ("session.name", "Session: view or set session display name"),
         ("session.snooze", "Session: snooze or wake"),
         ("session.wake", "Session: wake a snoozed chat"),
+        (
+            "session.undo",
+            "Session: undo the last snooze, wake, or archive",
+        ),
         (
             "session.snoozeGroup",
             "Session: snooze every chat in a custom group",
@@ -3308,6 +3339,7 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                 }
             }),
         },
+        "session.undo" => Some(apply_undo(state)),
         "session.wake" => match command
             .arg
             .as_deref()
@@ -3333,15 +3365,32 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
             Some(group) => wake_group(state, group),
             None => open_group_target_picker(state, true),
         }),
-        "session.archive" => target_session(state, &command)
-            .map(|session| vec![engine(EngineCommand::ArchiveSession { session })]),
+        "session.archive" => target_session(state, &command).map(|session| {
+            push_undo(state, "archive", vec![UndoOp::Unarchive { session }]);
+            vec![
+                engine(EngineCommand::ArchiveSession { session }),
+                notice(
+                    NoticeLevel::Success,
+                    format!("Archiving chat.{}", undo_hint()),
+                ),
+            ]
+        }),
         "session.unarchive" => match &command.arg {
             Some(arg) => arg.parse::<SessionId>().ok().and_then(|session| {
-                state
+                let archived = state
                     .model
                     .session(session)
-                    .filter(|meta| meta.archived)
-                    .map(|_| vec![engine(EngineCommand::UnarchiveSession { session })])
+                    .is_some_and(|meta| meta.archived);
+                archived.then(|| {
+                    push_undo(state, "unarchive", vec![UndoOp::Archive { session }]);
+                    vec![
+                        engine(EngineCommand::UnarchiveSession { session }),
+                        notice(
+                            NoticeLevel::Success,
+                            format!("Restoring chat.{}", undo_hint()),
+                        ),
+                    ]
+                })
             }),
             None => {
                 let archived: Vec<_> = state
@@ -3931,7 +3980,15 @@ fn on_picked(state: &mut AppState, purpose: Purpose, value: String) -> Vec<Actio
         Purpose::UnarchiveSession => value
             .parse::<SessionId>()
             .ok()
-            .map(|session| engine(EngineCommand::UnarchiveSession { session }))
+            .map(|session| {
+                push_undo(state, "unarchive", vec![UndoOp::Archive { session }]);
+                let mut actions = engine(EngineCommand::UnarchiveSession { session });
+                actions.push(notice(
+                    NoticeLevel::Success,
+                    format!("Restoring chat.{}", undo_hint()),
+                ));
+                actions
+            })
             .unwrap_or_default(),
         Purpose::RenameSession(session) if !value.is_empty() => {
             engine(EngineCommand::RenameSession {
@@ -4291,7 +4348,16 @@ fn apply_group_input(state: &mut AppState, session: SessionId, raw: &str) -> Vec
         )];
     }
     let before = state.model.session_group(session).map(str::to_owned);
+    let undo_before = before.clone();
     if state.model.set_session_group(session, input) {
+        push_undo(
+            state,
+            "group change",
+            vec![UndoOp::SetGroup {
+                session,
+                group: undo_before,
+            }],
+        );
         let message = if let Some(group) = state.model.session_group(session) {
             crate::sidebar::canonicalize_group_filter(&mut state.sidebar, group);
             let renamed = before.as_deref().is_some_and(|previous| {
@@ -4467,11 +4533,19 @@ fn apply_snooze_group_choice(state: &mut AppState, group: u64, value: &str) -> V
     });
     let mut snoozed = 0usize;
     let mut skipped = 0usize;
+    let mut undo_ops = Vec::new();
     for session in group_members(state, group) {
         if state.model.attention(session).is_some() {
             skipped += 1;
-        } else if state.model.snooze_session(session, until) {
-            snoozed += 1;
+        } else {
+            let previous = state.model.snooze_state(session);
+            if state.model.snooze_session(session, until) {
+                snoozed += 1;
+                undo_ops.push(UndoOp::RestoreSnooze {
+                    session,
+                    state: previous,
+                });
+            }
         }
     }
     if snoozed == 0 {
@@ -4484,9 +4558,11 @@ fn apply_snooze_group_choice(state: &mut AppState, group: u64, value: &str) -> V
             },
         )];
     }
+    push_undo(state, format!("snooze of group {name}"), undo_ops);
     let mut text = format!(
-        "Snoozed {snoozed} {} in {name}.",
-        if snoozed == 1 { "chat" } else { "chats" }
+        "Snoozed {snoozed} {} in {name}.{}",
+        if snoozed == 1 { "chat" } else { "chats" },
+        undo_hint()
     );
     if skipped > 0 {
         text.push_str(&format!(" Skipped {skipped} needing attention."));
@@ -4511,9 +4587,15 @@ fn apply_snooze_group_choice(state: &mut AppState, group: u64, value: &str) -> V
 fn wake_group(state: &mut AppState, group: u64) -> Vec<Action> {
     let name = group_name(state, group);
     let mut woke = 0usize;
+    let mut undo_ops = Vec::new();
     for session in group_members(state, group) {
+        let previous = state.model.snooze_state(session);
         if state.model.wake_session(session) {
             woke += 1;
+            undo_ops.push(UndoOp::RestoreSnooze {
+                session,
+                state: previous,
+            });
         }
     }
     if woke == 0 {
@@ -4522,13 +4604,15 @@ fn wake_group(state: &mut AppState, group: u64) -> Vec<Action> {
             format!("No snoozed chats in {name}."),
         )];
     }
+    push_undo(state, format!("wake of group {name}"), undo_ops);
     vec![
         Action::Effect(Effect::SavePrefs),
         notice(
             NoticeLevel::Success,
             format!(
-                "Woke {woke} {} in {name}.",
-                if woke == 1 { "chat" } else { "chats" }
+                "Woke {woke} {} in {name}.{}",
+                if woke == 1 { "chat" } else { "chats" },
+                undo_hint()
             ),
         ),
     ]
@@ -4589,12 +4673,27 @@ fn set_snooze(
     } else {
         None
     };
+    let previous = state.model.snooze_state(session);
     if !state.model.snooze_session(session, until) {
         return Vec::new();
     }
+    push_undo(
+        state,
+        "snooze",
+        vec![UndoOp::RestoreSnooze {
+            session,
+            state: previous,
+        }],
+    );
     let message = until.map_or_else(
-        || "Snoozed chat indefinitely.".to_owned(),
-        |until| format!("Snoozed chat for {}.", ui::until(state.model.now, until)),
+        || format!("Snoozed chat indefinitely.{}", undo_hint()),
+        |until| {
+            format!(
+                "Snoozed chat for {}.{}",
+                ui::until(state.model.now, until),
+                undo_hint()
+            )
+        },
     );
     let mut actions = vec![
         Action::Effect(Effect::SavePrefs),
@@ -4658,13 +4757,91 @@ fn apply_snooze_choice(state: &mut AppState, session: SessionId, value: &str) ->
     set_snooze(state, session, Some(until))
 }
 
+fn push_undo(state: &mut AppState, label: impl Into<String>, ops: Vec<UndoOp>) {
+    if ops.is_empty() {
+        return;
+    }
+    state.undo_stack.push(UndoEntry {
+        expires: state.model.now + chrono::Duration::seconds(8),
+        label: label.into(),
+        ops,
+    });
+    if state.undo_stack.len() > 20 {
+        state.undo_stack.remove(0);
+    }
+}
+
+fn apply_undo(state: &mut AppState) -> Vec<Action> {
+    let now = state.model.now;
+    state.undo_stack.retain(|entry| entry.expires > now);
+    let Some(entry) = state.undo_stack.pop() else {
+        return vec![notice(NoticeLevel::Info, "Nothing to undo.")];
+    };
+    let mut actions = vec![Action::Effect(Effect::SavePrefs)];
+    for op in &entry.ops {
+        match *op {
+            UndoOp::RestoreSnooze {
+                session,
+                state: previous,
+            } => match previous {
+                None => {
+                    state.model.wake_session(session);
+                }
+                Some(None) => {
+                    state.model.snooze_session(session, None);
+                }
+                Some(Some(until)) if until > state.model.now => {
+                    state.model.snooze_session(session, Some(until));
+                }
+                Some(Some(_)) => {
+                    state.model.wake_session(session);
+                }
+            },
+            UndoOp::Archive { session } => {
+                actions.push(Action::Effect(Effect::Engine(
+                    EngineCommand::ArchiveSession { session },
+                )));
+            }
+            UndoOp::Unarchive { session } => {
+                actions.push(Action::Effect(Effect::Engine(
+                    EngineCommand::UnarchiveSession { session },
+                )));
+            }
+            UndoOp::SetGroup { session, ref group } => {
+                state
+                    .model
+                    .set_session_group(session, group.as_deref().unwrap_or(""));
+            }
+        }
+    }
+    actions.extend(ensure_active_visible(state));
+    actions.push(notice(
+        NoticeLevel::Success,
+        format!("Undid: {}.", entry.label),
+    ));
+    actions
+}
+
+fn undo_hint() -> &'static str {
+    " Ctrl+Z undoes this."
+}
+
 fn wake_snoozed_session(state: &mut AppState, session: SessionId) -> Vec<Action> {
+    let previous = state.model.snooze_state(session);
     if !state.model.wake_session(session) {
         return vec![notice(NoticeLevel::Info, "That chat is not snoozed.")];
     }
+    push_undo(
+        state,
+        "wake",
+        vec![UndoOp::RestoreSnooze {
+            session,
+            state: previous,
+        }],
+    );
     vec![
         Action::Effect(Effect::SavePrefs),
-        notice(NoticeLevel::Success, "Woke chat."),
+        notice(NoticeLevel::Success, format!("Woke chat.{}", undo_hint())),
     ]
 }
 
@@ -7535,6 +7712,99 @@ mod tests {
             Some(expected_next),
             "focus must move to the next chat in the sidebar order, not the top"
         );
+    }
+
+    #[test]
+    fn undo_restores_a_snoozed_chat_and_reapplies_a_wake() {
+        let mut state = booted(140, 34);
+        press(&mut state, "ctrl+b");
+        let active = state.model.active.expect("boot opens a chat");
+        type_text(&mut state, "/snooze 1h");
+        press(&mut state, "enter");
+        assert!(state.model.is_snoozed(active));
+
+        update(&mut state, Action::Command(Command::new("session.undo")));
+        assert!(!state.model.is_snoozed(active), "undo must wake the chat");
+
+        // Undoing a wake re-applies the snooze.
+        update(
+            &mut state,
+            Action::Command(Command::with_arg("session.select", active.to_string())),
+        );
+        type_text(&mut state, "/snooze 2h");
+        press(&mut state, "enter");
+        assert!(state.model.is_snoozed(active));
+        update(
+            &mut state,
+            Action::Command(Command::with_arg("session.wake", active.to_string())),
+        );
+        assert!(!state.model.is_snoozed(active));
+        update(&mut state, Action::Command(Command::new("session.undo")));
+        assert!(
+            state.model.is_snoozed(active),
+            "undo must re-snooze the chat"
+        );
+    }
+
+    #[test]
+    fn undo_expires_after_the_notice_window() {
+        let mut state = booted(140, 34);
+        press(&mut state, "ctrl+b");
+        let active = state.model.active.expect("boot opens a chat");
+        type_text(&mut state, "/snooze 1h");
+        press(&mut state, "enter");
+        assert!(state.model.is_snoozed(active));
+
+        state.model.now += chrono::Duration::seconds(9);
+        update(&mut state, Action::Command(Command::new("session.undo")));
+        assert!(
+            state.model.is_snoozed(active),
+            "an expired undo entry must not fire"
+        );
+    }
+
+    #[test]
+    fn undo_restores_every_member_of_a_snoozed_group() {
+        let mut state = booted(140, 34);
+        press(&mut state, "ctrl+b");
+        let ids: Vec<_> = state
+            .model
+            .sessions()
+            .filter(|meta| state.model.attention(meta.id).is_none())
+            .map(|meta| meta.id)
+            .take(2)
+            .collect();
+        for id in &ids {
+            state.model.set_session_group(*id, "zeta");
+        }
+        let key = crate::model::session_group_key("zeta");
+        update(
+            &mut state,
+            Action::Command(Command::with_arg(
+                "session.snoozeGroup",
+                format!("group:{key}"),
+            )),
+        );
+        press(&mut state, "enter");
+        assert!(ids.iter().all(|id| state.model.is_snoozed(*id)));
+
+        update(&mut state, Action::Command(Command::new("session.undo")));
+        assert!(
+            ids.iter().all(|id| !state.model.is_snoozed(*id)),
+            "undo must wake every member snoozed by the group action"
+        );
+    }
+
+    #[test]
+    fn ctrl_z_triggers_undo_outside_terminal_focus() {
+        let mut state = booted(140, 34);
+        press(&mut state, "ctrl+b");
+        let active = state.model.active.expect("boot opens a chat");
+        type_text(&mut state, "/snooze 1h");
+        press(&mut state, "enter");
+        assert!(state.model.is_snoozed(active));
+        press(&mut state, "ctrl+z");
+        assert!(!state.model.is_snoozed(active));
     }
 
     #[test]
