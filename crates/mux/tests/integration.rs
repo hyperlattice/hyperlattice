@@ -2539,6 +2539,108 @@ async fn keep_open_pane_exit_does_not_finish_window_wait() {
 }
 
 #[tokio::test]
+async fn batched_close_leaves_window_targets_and_membership_consistent() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: None,
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let mut root_panes = vec![created.pane_ids[0].clone()];
+    let mut window_ids = vec![created.window_id.clone()];
+    for _ in 0..2 {
+        let Response::CreatedPane(split) = client
+            .request(Request::CreatePane {
+                session: Some(session.clone()),
+                window: None,
+                anchor: None,
+                direction: None,
+                ratio: 50,
+                new_window: true,
+                focus: false,
+                spawn: shell_spawn(),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        root_panes.push(split.pane_ids[0].clone());
+        window_ids.push(split.window_id.clone());
+    }
+
+    client
+        .request(Request::ClosePanes {
+            targets: root_panes[..2].iter().map(ToString::to_string).collect(),
+            session: Some(session.clone()),
+        })
+        .await
+        .unwrap();
+    let Response::Session(after_roots) = client
+        .request(Request::InspectSession {
+            target: session.clone(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert_eq!(after_roots.windows.len(), 1);
+    assert_eq!(after_roots.windows[0].id, window_ids[2]);
+    assert_eq!(after_roots.windows[0].panes, vec![root_panes[2].clone()]);
+
+    let mut split_panes = Vec::new();
+    for _ in 0..2 {
+        let Response::CreatedPane(split) = client
+            .request(Request::CreatePane {
+                session: Some(session.clone()),
+                window: Some("1".into()),
+                anchor: None,
+                direction: Some(hl_mux::model::SplitDirection::Right),
+                ratio: 50,
+                new_window: false,
+                focus: false,
+                spawn: shell_spawn(),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        split_panes.push(split.pane_ids[0].clone());
+    }
+    client
+        .request(Request::ClosePanes {
+            targets: split_panes.iter().map(ToString::to_string).collect(),
+            session: Some(session.clone()),
+        })
+        .await
+        .unwrap();
+    let Response::Session(after_splits) = client
+        .request(Request::InspectSession {
+            target: session.clone(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert_eq!(after_splits.windows.len(), 1);
+    assert_eq!(after_splits.windows[0].panes, vec![root_panes[2].clone()]);
+    assert_eq!(
+        after_splits.windows[0].focused_pane,
+        Some(root_panes[2].clone())
+    );
+}
+
+#[tokio::test]
 async fn closing_last_pane_emits_window_closed() {
     let (_temp, client) = server_client().await;
     let Response::CreatedSession(created) = client

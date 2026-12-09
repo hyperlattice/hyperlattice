@@ -15,7 +15,7 @@ use base64::Engine as _;
 use eyre::{Context as _, Result, bail, eyre};
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read as _, Write as _};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -2666,9 +2666,7 @@ fn close_panes(
             resolve_pane(state, Some(target), session.as_deref()).map(|pane| pane.id.clone())
         })
         .collect::<Result<_>>()?;
-    for pane in panes {
-        close_pane_by_id(state, &pane, true);
-    }
+    close_panes_by_id(state, &panes, true);
     Ok(())
 }
 
@@ -3077,106 +3075,142 @@ fn set_window_layout(
     Ok(())
 }
 
+struct ClosedPane {
+    handle: Arc<PaneHandle>,
+    pane_id: PaneId,
+    session_id: SessionId,
+    window_id: Option<WindowId>,
+    window_closed: bool,
+    exit_status: Option<i32>,
+}
+
 fn close_pane_by_id(state: &Arc<ServerState>, pane_id: &PaneId, explicit: bool) {
-    let handle = {
-        let inner = state.inner.read().unwrap();
-        inner.panes.get(pane_id).cloned()
-    };
-    let Some(handle) = handle else { return };
-    let mut exit_status = None;
-    let (session_id, window_id, window_closed) = {
+    close_panes_by_id(state, std::slice::from_ref(pane_id), explicit);
+}
+
+fn close_panes_by_id(state: &Arc<ServerState>, pane_ids: &[PaneId], explicit: bool) {
+    let mut closed = Vec::new();
+    let mut affected_sessions = HashSet::new();
+    {
         let mut inner = state.inner.write().unwrap();
-        let session_id = handle.session_id();
-        let mut window_id = None;
-        let mut close_session = false;
-        let mut window_closed = false;
-        if let Some(session) = inner.sessions.get_mut(&session_id) {
-            let mut remove_window = None;
-            for (window_index, window) in session.windows.iter_mut().enumerate() {
-                if window.layout.contains(pane_id) {
-                    window_id = Some(window.id.clone());
-                    let was_root = matches!(&window.layout, Layout::Pane(id) if id == pane_id);
-                    if was_root {
-                        remove_window = Some(window_index);
-                    } else {
-                        window.layout.remove(pane_id);
-                        if window.focused == *pane_id {
-                            window.focused = window.layout.first_pane().unwrap();
-                        }
-                        if window.previous_focused.as_ref() == Some(pane_id) {
-                            window.previous_focused = None;
-                        }
-                        if window.zoomed.as_ref() == Some(pane_id) {
-                            window.zoomed = None;
-                        }
-                    }
-                    break;
-                }
-            }
-            if let Some(index) = remove_window {
-                let window = session.windows.remove(index);
-                window_id = Some(window.id.clone());
-                window_closed = true;
-                if session.active_window >= session.windows.len() {
-                    session.active_window = session.windows.len().saturating_sub(1);
-                }
-            }
-            if window_closed {
-                session.rebuild_window_target_index();
-            } else {
-                session.refresh_pane_membership(pane_id);
-            }
-            session.revision += 1;
-            close_session = session.windows.is_empty();
-            if close_session {
-                inner.remove_session(&session_id);
-            }
-        }
-        let removed = inner.panes.remove(pane_id);
-        if let Some(removed) = removed {
-            inner.unindex_pane(&removed);
-            let status = removed.core.lock().unwrap().status.clone();
-            let code = match status {
-                PaneStatus::Exited(code) => Some(code),
-                _ => None,
+        for pane_id in pane_ids {
+            let Some(handle) = inner.panes.get(pane_id).cloned() else {
+                continue;
             };
-            exit_status = code;
-            inner.insert_tombstone(pane_id.as_str().to_owned(), "pane".into(), code);
+            let session_id = handle.session_id();
+            let mut window_id = None;
+            let mut close_session = false;
+            let mut window_closed = false;
+            if let Some(session) = inner.sessions.get_mut(&session_id) {
+                let mut remove_window = None;
+                for (window_index, window) in session.windows.iter_mut().enumerate() {
+                    if window.layout.contains(pane_id) {
+                        window_id = Some(window.id.clone());
+                        let was_root =
+                            matches!(&window.layout, Layout::Pane(id) if id == pane_id);
+                        if was_root {
+                            remove_window = Some(window_index);
+                        } else {
+                            window.layout.remove(pane_id);
+                            if window.focused == *pane_id {
+                                window.focused = window.layout.first_pane().unwrap();
+                            }
+                            if window.previous_focused.as_ref() == Some(pane_id) {
+                                window.previous_focused = None;
+                            }
+                            if window.zoomed.as_ref() == Some(pane_id) {
+                                window.zoomed = None;
+                            }
+                        }
+                        break;
+                    }
+                }
+                if let Some(index) = remove_window {
+                    let window = session.windows.remove(index);
+                    window_id = Some(window.id.clone());
+                    window_closed = true;
+                    if session.active_window >= session.windows.len() {
+                        session.active_window = session.windows.len().saturating_sub(1);
+                    }
+                }
+                if window_closed {
+                    affected_sessions.insert(session_id.clone());
+                } else {
+                    session.refresh_pane_membership(pane_id);
+                }
+                session.revision += 1;
+                close_session = session.windows.is_empty();
+                if close_session {
+                    inner.remove_session(&session_id);
+                }
+            }
+            let mut exit_status = None;
+            let removed = inner.panes.remove(pane_id);
+            if let Some(removed) = removed {
+                inner.unindex_pane(&removed);
+                let status = removed.core.lock().unwrap().status.clone();
+                let code = match status {
+                    PaneStatus::Exited(code) => Some(code),
+                    _ => None,
+                };
+                exit_status = code;
+                inner.insert_tombstone(pane_id.as_str().to_owned(), "pane".into(), code);
+            }
+            if close_session {
+                state.event_for(
+                    "session_destroyed",
+                    Some(&session_id),
+                    None,
+                    None,
+                    serde_json::json!({"exit_status": exit_status}),
+                );
+            }
+            closed.push(ClosedPane {
+                handle,
+                pane_id: pane_id.clone(),
+                session_id,
+                window_id,
+                window_closed,
+                exit_status,
+            });
         }
-        if close_session {
+        for session_id in affected_sessions {
+            if let Some(session) = inner.sessions.get_mut(&session_id) {
+                session.rebuild_window_target_index();
+            }
+        }
+    }
+
+    let mut resized = HashSet::new();
+    for pane in &closed {
+        if let Some(window_id) = pane.window_id.as_ref()
+            && resized.insert((pane.session_id.clone(), window_id.clone()))
+        {
+            resize_window_panes(state, &pane.session_id, window_id);
+        }
+    }
+    for pane in closed {
+        pane.handle.close();
+        state.event_for(
+            if explicit {
+                "pane_closed"
+            } else {
+                "pane_exited"
+            },
+            Some(&pane.session_id),
+            pane.window_id.as_ref(),
+            Some(&pane.pane_id),
+            serde_json::json!({"exit_status": pane.exit_status}),
+        );
+        if pane.window_closed {
             state.event_for(
-                "session_destroyed",
-                Some(&session_id),
+                "window_closed",
+                Some(&pane.session_id),
+                pane.window_id.as_ref(),
                 None,
-                None,
-                serde_json::json!({"exit_status": exit_status}),
+                serde_json::json!({"exit_status": pane.exit_status}),
             );
         }
-        (session_id, window_id, window_closed)
-    };
-    if let Some(window_id) = window_id.as_ref() {
-        resize_window_panes(state, &session_id, window_id);
-    }
-    handle.close();
-    state.event_for(
-        if explicit {
-            "pane_closed"
-        } else {
-            "pane_exited"
-        },
-        Some(&session_id),
-        window_id.as_ref(),
-        Some(pane_id),
-        serde_json::json!({"exit_status": exit_status}),
-    );
-    if window_closed {
-        state.event_for(
-            "window_closed",
-            Some(&session_id),
-            window_id.as_ref(),
-            None,
-            serde_json::json!({"exit_status": exit_status}),
-        );
     }
 }
 
