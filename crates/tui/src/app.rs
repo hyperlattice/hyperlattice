@@ -4,13 +4,13 @@ use crate::keymap::{Binding, KeyCombo, Keymap, When, WhenContext};
 use crate::layout::{self, Layout, LayoutInput};
 use crate::model::{Attention, Model};
 use crate::picker::{self, Purpose, ReviewInputKind, SettingKind};
-use crate::prefs::Prefs;
+use crate::prefs::{Prefs, SessionSnooze};
 use crate::theme::{Role, Theme};
 use crate::{
     composer, dialog, header, help, inspector, notices, palette, paths, review, settings, sidebar,
     terminal, transcript, tree, ui,
 };
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 use hl_core::{
     Account, AccountId, AgentEvent, Attachment, EngineCommand, EngineEvent, HistorySearchHit,
     LoginMethod, NativeLaunch, Notice, NoticeLevel, PermissionKind, PlanDecision, ProjectId,
@@ -387,6 +387,7 @@ impl AppState {
         let mut model = Model::new(options.now);
         model.apply_tag_prefs(&options.prefs);
         model.apply_note_prefs(&options.prefs);
+        model.apply_snooze_prefs(&options.prefs);
         let chat_open = options.prefs.chat_open;
         let mut state = Self {
             model,
@@ -459,6 +460,7 @@ impl AppState {
         palette::write_prefs(&self.palette, &mut prefs);
         self.model.write_tag_prefs(&mut prefs);
         self.model.write_note_prefs(&mut prefs);
+        self.model.write_snooze_prefs(&mut prefs);
         prefs
     }
 
@@ -705,6 +707,11 @@ pub fn commands() -> Vec<CommandSpec> {
             "Session: next chat needing attention",
         ),
         ("session.inbox", "Session: inbox of chats needing attention"),
+        (
+            "session.snooze",
+            "Session: snooze or unsnooze chat from attention inbox",
+        ),
+        ("session.unsnooze", "Session: unsnooze a snoozed chat"),
         ("session.resume", "Session: resume"),
         ("session.search", "Session: search all chats"),
         (
@@ -894,6 +901,9 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
         }
         Action::Tick(now) => {
             state.model.now = now;
+            if !state.model.expire_snoozes().is_empty() {
+                effects.push(Effect::SavePrefs);
+            }
             notices::update(&mut state.notices, notices::Msg::Tick, &cx!(state))
         }
         Action::Engine(event) => on_engine(state, event),
@@ -952,6 +962,9 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
             attachments,
         } => {
             let orchestrated = terminal::orchestrated_sessions(&state.terminal, session);
+            if state.model.set_snooze(session, None) {
+                effects.push(Effect::SavePrefs);
+            }
             state
                 .last_prompts
                 .insert(session, (text.clone(), attachments.clone()));
@@ -1195,6 +1208,7 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
             palette::apply_prefs(&mut state.palette, &prefs);
             state.model.apply_tag_prefs(&prefs);
             state.model.apply_note_prefs(&prefs);
+            state.model.apply_snooze_prefs(&prefs);
             state.chat_open = prefs.chat_open;
             state.auto_verify = prefs.auto_verify;
             vec![notice(
@@ -1549,6 +1563,7 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
             state.context_alerts.remove(session);
             if !state.model.session_tags(*session).is_empty()
                 || state.model.session_note(*session).is_some()
+                || state.model.snoozed.contains_key(session)
             {
                 follow_ups.push(Action::Effect(Effect::SavePrefs));
             }
@@ -1556,7 +1571,8 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
         }
         EngineEvent::SessionReplaced { old, .. }
             if !state.model.session_tags(*old).is_empty()
-                || state.model.session_note(*old).is_some() =>
+                || state.model.session_note(*old).is_some()
+                || state.model.snoozed.contains_key(old) =>
         {
             follow_ups.push(Action::Effect(Effect::SavePrefs));
         }
@@ -1589,12 +1605,14 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
             session,
             status: SessionStatus::WaitingPermission,
         } if active != Some(*session)
+            && !state.model.is_snoozed(*session)
             && state.model.status_of(*session) != SessionStatus::WaitingPermission =>
         {
             follow_ups.push(Action::Effect(Effect::Alert));
         }
         EngineEvent::Agent { session, event } => {
             touches_active = active == Some(*session);
+            let snoozed = state.model.is_snoozed(*session);
             match event {
                 AgentEvent::TurnEnded(reason) => {
                     if *reason == StopReason::Cancelled {
@@ -1602,7 +1620,7 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
                     } else {
                         follow_ups.push(Action::Composer(composer::Msg::TurnEnded(*session)));
                     }
-                    if !touches_active {
+                    if !touches_active && !snoozed {
                         let attention = match reason {
                             StopReason::EndTurn => Some((
                                 NoticeLevel::Success,
@@ -1625,7 +1643,7 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
                     }
                 }
                 AgentEvent::QuestionRequest { .. } | AgentEvent::PlanProposal(_)
-                    if !touches_active =>
+                    if !touches_active && !snoozed =>
                 {
                     follow_ups.push(Action::Effect(Effect::Alert));
                 }
@@ -1647,7 +1665,7 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
                         proposal: proposal.clone(),
                     }));
                 }
-                AgentEvent::Error(_) if !touches_active => {
+                AgentEvent::Error(_) if !touches_active && !snoozed => {
                     follow_ups.push(Action::Effect(Effect::Alert));
                     follow_ups.push(notice(
                         NoticeLevel::Error,
@@ -1930,6 +1948,7 @@ fn next_attention(state: &AppState) -> Option<SessionId> {
         .sessions_in_sidebar_order()
         .into_iter()
         .filter(|session| Some(*session) != state.model.active)
+        .filter(|session| !state.model.is_snoozed(*session))
         .filter_map(|session| state.model.attention(session).map(|need| (need, session)))
         .min_by_key(|(need, _)| *need)
         .map(|(_, session)| session)
@@ -3149,7 +3168,15 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
         }),
         "session.inbox" => Some(match inbox_items(state) {
             items if items.is_empty() => {
-                vec![notice(NoticeLevel::Info, "No chats need attention.")]
+                let snoozed = state.model.snoozed_sessions().len();
+                let text = if snoozed == 0 {
+                    "No chats need attention.".into()
+                } else if snoozed == 1 {
+                    "No chats need attention (1 snoozed — use /unsnooze).".into()
+                } else {
+                    format!("No chats need attention ({snoozed} snoozed — use /unsnooze).")
+                };
+                vec![notice(NoticeLevel::Info, text)]
             }
             items => vec![Action::OpenPicker(picker::Spec {
                 title: format!("Inbox: {} need attention", items.len()),
@@ -3159,6 +3186,30 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                 },
                 purpose: Purpose::ResumeSession,
             })],
+        }),
+        "session.snooze" => Some(match &command.arg {
+            Some(arg) if arg.parse::<SessionId>().is_err() && !arg.trim().is_empty() => {
+                match snooze_target_session(state, &command) {
+                    Some(session) => apply_snooze_input(state, session, arg),
+                    None => vec![notice(NoticeLevel::Info, "No active chat to snooze.")],
+                }
+            }
+            _ => match snooze_target_session(state, &command) {
+                Some(session) => open_snooze_picker(state, session),
+                None => vec![notice(NoticeLevel::Info, "No active chat to snooze.")],
+            },
+        }),
+        "session.unsnooze" => Some(match &command.arg {
+            Some(arg) if arg.parse::<SessionId>().is_ok() => {
+                let session = arg.parse::<SessionId>().unwrap();
+                apply_snooze_input(state, session, "off")
+            }
+            _ => match snooze_target_session(state, &command)
+                .filter(|&session| state.model.is_snoozed(session))
+            {
+                Some(session) => apply_snooze_input(state, session, "off"),
+                None => open_unsnooze_picker(state),
+            },
         }),
         "session.prev" => step_session(-1).map(|action| vec![action]),
         "session.search" => match command.arg.as_deref().map(str::trim) {
@@ -3883,6 +3934,44 @@ fn on_picked(state: &mut AppState, purpose: Purpose, value: String) -> Vec<Actio
                 title: value,
             })
         }
+        Purpose::SnoozeSession(session) => apply_snooze_input(state, session, &value),
+        Purpose::UnsnoozeSession => {
+            if value == "all" {
+                let sessions: Vec<_> = state
+                    .model
+                    .snoozed_sessions()
+                    .into_iter()
+                    .map(|(_, session)| session.id)
+                    .collect();
+                let mut count = 0usize;
+                for session in sessions {
+                    if state.model.set_snooze(session, None) {
+                        count += 1;
+                    }
+                }
+                if count > 0 {
+                    vec![
+                        Action::Effect(Effect::SavePrefs),
+                        notice(
+                            NoticeLevel::Success,
+                            format!(
+                                "Unsnoozed {} {}.",
+                                count,
+                                if count == 1 { "chat" } else { "chats" }
+                            ),
+                        ),
+                    ]
+                } else {
+                    vec![notice(NoticeLevel::Info, "No snoozed chats.")]
+                }
+            } else {
+                value
+                    .parse::<SessionId>()
+                    .ok()
+                    .map(|session| apply_snooze_input(state, session, "off"))
+                    .unwrap_or_default()
+            }
+        }
         Purpose::ComparePrompt => {
             vec![Action::Command(Command::with_arg("session.compare", value))]
         }
@@ -4112,6 +4201,204 @@ fn on_picked(state: &mut AppState, purpose: Purpose, value: String) -> Vec<Actio
         | Purpose::AddAccountValue { .. }
         | Purpose::RemoveAccount(_) => Vec::new(),
     }
+}
+
+fn snooze_target_session(state: &AppState, command: &Command) -> Option<SessionId> {
+    if let Some(arg) = command.arg.as_deref()
+        && let Ok(session) = arg.parse::<SessionId>()
+    {
+        return state.model.session(session).map(|meta| meta.id);
+    }
+    let session = command
+        .target
+        .or_else(|| {
+            (state.focus == Focus::Sidebar)
+                .then(|| sidebar::selected_session(&state.sidebar, &state.model))
+                .flatten()
+        })
+        .or(state.model.active)?;
+    state.model.session(session).map(|meta| meta.id)
+}
+
+fn parse_snooze_duration(raw: &str) -> Option<Duration> {
+    let text = raw.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let mut total_secs: i64 = 0;
+    let mut chars = text.chars().peekable();
+    let mut any_part = false;
+    while chars.peek().is_some() {
+        let mut digits = String::new();
+        while let Some(&c) = chars.peek() {
+            if c.is_ascii_digit() {
+                digits.push(c);
+                chars.next();
+            } else {
+                break;
+            }
+        }
+        if digits.is_empty() {
+            return None;
+        }
+        let unit = chars.next()?.to_ascii_lowercase();
+        let multiplier: i64 = match unit {
+            's' => 1,
+            'm' => 60,
+            'h' => 3_600,
+            'd' => 86_400,
+            _ => return None,
+        };
+        let amount = digits.parse::<i64>().ok()?;
+        let part = amount.checked_mul(multiplier)?;
+        total_secs = total_secs.checked_add(part)?;
+        any_part = true;
+    }
+    const MAX_SNOOZE_SECS: i64 = 365 * 86_400;
+    if !any_part || total_secs <= 0 || total_secs > MAX_SNOOZE_SECS {
+        return None;
+    }
+    Some(Duration::seconds(total_secs))
+}
+
+fn parse_snooze_arg(raw: &str, now: DateTime<Utc>) -> Result<Option<SessionSnooze>, &'static str> {
+    let trimmed = raw.trim();
+    match trimmed.to_ascii_lowercase().as_str() {
+        "off" | "clear" | "none" | "0" | "unsnooze" => Ok(None),
+        "indefinite" | "forever" | "until-unsnoozed" => Ok(Some(SessionSnooze::Indefinite)),
+        _ => parse_snooze_duration(trimmed)
+            .map(|duration| {
+                Some(SessionSnooze::Until {
+                    until: now + duration,
+                })
+            })
+            .ok_or("Use a duration like 15m, 1h, 1d, forever, or off."),
+    }
+}
+
+fn format_snooze(snooze: SessionSnooze, now: DateTime<Utc>) -> String {
+    match snooze {
+        SessionSnooze::Indefinite => "until unsnoozed".into(),
+        SessionSnooze::Until { until } => {
+            let secs = (until - now).num_seconds().max(0);
+            if secs < 60 {
+                "for <1m".into()
+            } else if secs < 3_600 {
+                format!("for {}m", secs / 60)
+            } else if secs < 86_400 {
+                let hours = secs / 3_600;
+                let mins = (secs % 3_600) / 60;
+                if mins == 0 {
+                    format!("for {hours}h")
+                } else {
+                    format!("for {hours}h {mins}m")
+                }
+            } else {
+                let days = secs / 86_400;
+                let hours = (secs % 86_400) / 3_600;
+                if hours == 0 {
+                    format!("for {days}d")
+                } else {
+                    format!("for {days}d {hours}h")
+                }
+            }
+        }
+    }
+}
+
+fn apply_snooze_input(state: &mut AppState, session: SessionId, raw: &str) -> Vec<Action> {
+    let Some(title) = state.model.session(session).map(|meta| meta.title.clone()) else {
+        return Vec::new();
+    };
+    let parsed = match parse_snooze_arg(raw, state.model.now) {
+        Ok(snooze) => snooze,
+        Err(message) => return vec![notice(NoticeLevel::Warning, message)],
+    };
+    let changed = state.model.set_snooze(session, parsed);
+    let mut actions = Vec::new();
+    if changed {
+        actions.push(Action::Effect(Effect::SavePrefs));
+    }
+    let text = match parsed {
+        Some(snooze) => format!(
+            "Snoozed {title} {}.",
+            format_snooze(snooze, state.model.now)
+        ),
+        None if changed => format!("Unsnoozed {title}."),
+        None => format!("{title} is not snoozed."),
+    };
+    actions.push(notice(
+        if changed {
+            NoticeLevel::Success
+        } else {
+            NoticeLevel::Info
+        },
+        text,
+    ));
+    actions
+}
+
+fn open_snooze_picker(state: &AppState, session: SessionId) -> Vec<Action> {
+    let title = state
+        .model
+        .session(session)
+        .map(|meta| meta.title.as_str())
+        .unwrap_or("chat");
+    let mut items = Vec::new();
+    if let Some(current) = state.model.snooze_of(session) {
+        items.push(picker::Item::new("off", "Unsnooze now").detail(format!(
+            "currently snoozed {}",
+            format_snooze(current, state.model.now)
+        )));
+    }
+    items.extend([
+        picker::Item::new("15m", "15 minutes"),
+        picker::Item::new("1h", "1 hour"),
+        picker::Item::new("4h", "4 hours"),
+        picker::Item::new("1d", "24 hours"),
+        picker::Item::new("forever", "Until unsnoozed").detail("indefinite"),
+    ]);
+    vec![Action::OpenPicker(picker::Spec {
+        title: format!("Snooze {title}"),
+        kind: picker::Kind::List(items),
+        purpose: Purpose::SnoozeSession(session),
+    })]
+}
+
+fn open_unsnooze_picker(state: &AppState) -> Vec<Action> {
+    let snoozed = state.model.snoozed_sessions();
+    if snoozed.is_empty() {
+        return vec![notice(NoticeLevel::Info, "No snoozed chats.")];
+    }
+    let mut items = Vec::new();
+    if snoozed.len() > 1 {
+        items.push(
+            picker::Item::new("all", format!("Unsnooze all ({})", snoozed.len()))
+                .detail("clear every snooze"),
+        );
+    }
+    for (snooze, session) in snoozed {
+        let mut detail = vec![format!(
+            "snoozed {}",
+            format_snooze(snooze, state.model.now)
+        )];
+        if let Some(project) = state.model.project(session.project) {
+            detail.push(project.name.clone());
+        }
+        items.push(
+            picker::Item::new(session.id.to_string(), session.title.clone())
+                .detail(detail.join(" · "))
+                .search(&session.title),
+        );
+    }
+    vec![Action::OpenPicker(picker::Spec {
+        title: "Unsnooze a chat".into(),
+        kind: picker::Kind::Search {
+            items: items.into_iter().collect(),
+            initial: String::new(),
+        },
+        purpose: Purpose::UnsnoozeSession,
+    })]
 }
 
 fn open_tag_picker(state: &AppState, session: SessionId) -> Vec<Action> {
@@ -6923,5 +7210,255 @@ mod tests {
         let effects = press(&mut state, "enter");
         assert_eq!(effects, vec![Effect::SavePrefs]);
         assert_eq!(state.model.session_tags(active), &["dev"]);
+    }
+
+    #[test]
+    fn snooze_timed_and_indefinite_hides_from_inbox_next_attention_alerts_and_expires_on_tick() {
+        let mut state = booted(120, 30);
+        let sessions = state.model.sessions_in_sidebar_order();
+        for &session in &sessions {
+            state.model.status.insert(session, SessionStatus::Idle);
+        }
+        state.model.unread.clear();
+        state.model.attention_pending.clear();
+
+        let active = state.model.active.unwrap();
+        let others: Vec<_> = sessions
+            .into_iter()
+            .filter(|&session| session != active)
+            .collect();
+        let waiting = others[0];
+        let unread = others[1];
+        state
+            .model
+            .status
+            .insert(waiting, SessionStatus::WaitingPermission);
+        state.model.unread.insert(unread);
+        assert_eq!(state.model.attention_count(), 2);
+
+        // Open sidebar and snooze `waiting` for 30m via slash command on the session.
+        update(&mut state, Action::SelectSession(waiting));
+        type_text(&mut state, "/snooze 30m");
+        let effects = press(&mut state, "enter");
+        assert!(effects.contains(&Effect::SavePrefs));
+        assert!(state.model.is_snoozed(waiting));
+
+        // Switch back to `active`: `waiting` is snoozed so header attention count is 1
+        // and Alt+N skips `waiting` and jumps to `unread`.
+        update(&mut state, Action::SelectSession(active));
+        assert_eq!(state.model.attention_count(), 1);
+        assert_eq!(state.model.attention_inbox().len(), 1);
+        assert_eq!(state.model.attention_inbox()[0].1.id, unread);
+
+        // Background TurnEnded on a snoozed session does not ring Effect::Alert.
+        let bg_effects = update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session: waiting,
+                event: AgentEvent::TurnEnded(StopReason::EndTurn),
+            }),
+        );
+        assert!(!bg_effects.contains(&Effect::Alert));
+
+        // Sidebar renders 'z' status mark for snoozed session.
+        if !sidebar::is_open(&state.sidebar) {
+            update(&mut state, Action::Command(Command::new("sidebar.toggle")));
+        }
+        let waiting_title = state.model.session(waiting).unwrap().title.clone();
+        let screen = render(&state);
+        assert!(
+            screen
+                .lines()
+                .any(|line| line.contains(&waiting_title) && line.contains(" z ")),
+            "{screen}"
+        );
+
+        // Alt+N jumps to `unread` (skipping snoozed `waiting`).
+        press(&mut state, "alt+n");
+        assert_eq!(state.model.active, Some(unread));
+        assert_eq!(state.model.attention_count(), 0);
+
+        // Tick past 30m: snooze expires, SavePrefs fires, and `waiting` returns to attention.
+        let after_expiry = state.model.now + Duration::minutes(31);
+        let tick_effects = update(&mut state, Action::Tick(after_expiry));
+        assert!(tick_effects.contains(&Effect::SavePrefs));
+        assert!(!state.model.is_snoozed(waiting));
+        assert_eq!(state.model.attention_count(), 1);
+        press(&mut state, "alt+n");
+        assert_eq!(state.model.active, Some(waiting));
+    }
+
+    #[test]
+    fn snooze_persists_across_restart_and_unsnooze_restores_attention() {
+        let mut state = booted(120, 30);
+        let base_now = state.model.now;
+        state.model.transcripts.clear();
+        let sessions = state.model.sessions_in_sidebar_order();
+        let active = state.model.active.unwrap();
+        let others: Vec<_> = sessions
+            .into_iter()
+            .filter(|&session| session != active)
+            .collect();
+        let timed_session = others[0];
+        let forever_session = others[1];
+
+        // Snooze timed_session for 1h via Alt+Z picker (item 0 = 15m, item 1 = 1h).
+        update(&mut state, Action::SelectSession(timed_session));
+        press(&mut state, "alt+z");
+        assert!(picker::captures_input(&state.picker));
+        press(&mut state, "down");
+        let effects = press(&mut state, "enter");
+        assert!(effects.contains(&Effect::SavePrefs));
+        assert!(matches!(
+            state.model.snooze_of(timed_session),
+            Some(SessionSnooze::Until { .. })
+        ));
+
+        // Snooze forever_session indefinitely via /snooze forever.
+        update(&mut state, Action::SelectSession(forever_session));
+        type_text(&mut state, "/snooze forever");
+        let effects = press(&mut state, "enter");
+        assert!(effects.contains(&Effect::SavePrefs));
+        assert_eq!(
+            state.model.snooze_of(forever_session),
+            Some(SessionSnooze::Indefinite)
+        );
+        update(&mut state, Action::SelectSession(active));
+
+        // Persist prefs to disk and reload in a fresh AppState (simulated restart).
+        let path = std::env::temp_dir().join(format!("hl-snooze-{}.toml", SessionId::random()));
+        state.prefs().save(&path).unwrap();
+        let loaded_prefs = Prefs::load(&path);
+        std::fs::remove_file(&path).unwrap();
+
+        let snapshot = hl_core::Snapshot {
+            accounts: state.model.accounts.clone(),
+            projects: state.model.projects().cloned().collect(),
+            sessions: state.model.sessions().cloned().collect(),
+            usage: Vec::new(),
+            capabilities: Vec::new(),
+            workspace: state.model.workspace,
+        };
+        let (actions, _) = tokio::sync::mpsc::unbounded_channel();
+        let mut restarted = AppState::new(AppOptions {
+            theme: state.theme.clone(),
+            themes: state.themes.clone(),
+            keymap: state.keymap.clone(),
+            prefs: loaded_prefs.clone(),
+            size: (120, 30),
+            now: base_now + Duration::minutes(10),
+            actions: actions.clone(),
+            requested_session: None,
+        });
+        update(
+            &mut restarted,
+            Action::Engine(EngineEvent::Snapshot(snapshot.clone())),
+        );
+        for &session in &restarted.model.sessions_in_sidebar_order() {
+            restarted.model.status.insert(session, SessionStatus::Idle);
+        }
+        restarted.model.unread.clear();
+        restarted.model.attention_pending.clear();
+        restarted.model.unread.insert(timed_session);
+        restarted.model.unread.insert(forever_session);
+
+        assert!(restarted.model.is_snoozed(timed_session));
+        assert!(restarted.model.is_snoozed(forever_session));
+        assert_eq!(restarted.model.attention_count(), 0);
+
+        // /inbox informs user that 2 chats are snoozed.
+        type_text(&mut restarted, "/inbox");
+        press(&mut restarted, "enter");
+        assert!(render(&restarted).contains("2 snoozed"));
+
+        // /unsnooze opens picker; choosing "Unsnooze all (2)" clears both and restores attention.
+        type_text(&mut restarted, "/unsnooze");
+        press(&mut restarted, "enter");
+        assert!(picker::captures_input(&restarted.picker));
+        let effects = press(&mut restarted, "enter");
+        assert!(effects.contains(&Effect::SavePrefs));
+        assert!(!restarted.model.is_snoozed(timed_session));
+        assert!(!restarted.model.is_snoozed(forever_session));
+        assert_eq!(restarted.model.attention_count(), 2);
+
+        // Restarting after timed expiry drops timed_session snooze but retains forever_session.
+        let mut later_restart = AppState::new(AppOptions {
+            theme: state.theme.clone(),
+            themes: state.themes.clone(),
+            keymap: state.keymap.clone(),
+            prefs: loaded_prefs,
+            size: (120, 30),
+            now: base_now + Duration::hours(2),
+            actions,
+            requested_session: None,
+        });
+        update(
+            &mut later_restart,
+            Action::Engine(EngineEvent::Snapshot(snapshot)),
+        );
+        assert!(!later_restart.model.is_snoozed(timed_session));
+        assert!(later_restart.model.is_snoozed(forever_session));
+    }
+
+    #[test]
+    fn ctrl_enter_sends_prompt_and_jumps_to_next_non_snoozed_attention_chat() {
+        let mut state = booted(120, 30);
+        let sessions = state.model.sessions_in_sidebar_order();
+        for &session in &sessions {
+            state.model.status.insert(session, SessionStatus::Idle);
+        }
+        state.model.unread.clear();
+        state.model.attention_pending.clear();
+        state.model.transcripts.clear();
+
+        let first = state.model.active.unwrap();
+        let others: Vec<_> = sessions
+            .into_iter()
+            .filter(|&session| session != first)
+            .collect();
+        let snoozed_waiting = others[0];
+        let next_unread = others[1];
+        state
+            .model
+            .status
+            .insert(snoozed_waiting, SessionStatus::WaitingPermission);
+        state
+            .model
+            .set_snooze(snoozed_waiting, Some(SessionSnooze::Indefinite));
+        state.model.unread.insert(next_unread);
+
+        // Empty composer Ctrl+Enter does not submit or switch away.
+        let empty_effects = press(&mut state, "ctrl+enter");
+        assert!(empty_effects.is_empty());
+        assert_eq!(state.model.active, Some(first));
+
+        // Snooze `first` to confirm submitting a prompt clears its snooze too.
+        state
+            .model
+            .set_snooze(first, Some(SessionSnooze::Indefinite));
+
+        // Type prompt and press Ctrl+Enter: submits prompt on `first` and jumps to `next_unread`.
+        type_text(&mut state, "Ship the triage fix");
+        let effects = press(&mut state, "ctrl+enter");
+        assert!(effects.contains(&Effect::Engine(EngineCommand::Prompt {
+            session: first,
+            text: "Ship the triage fix".into(),
+            attachments: Vec::new(),
+        })));
+        assert!(effects.contains(&Effect::SavePrefs));
+        assert!(!state.model.is_snoozed(first));
+        assert_eq!(state.model.status_of(first), SessionStatus::Running);
+        assert_eq!(state.model.active, Some(next_unread));
+
+        // Now no other non-snoozed attention chats remain: Ctrl+Enter sends and stays on `next_unread`.
+        type_text(&mut state, "Follow up");
+        let effects = press(&mut state, "ctrl+enter");
+        assert!(effects.contains(&Effect::Engine(EngineCommand::Prompt {
+            session: next_unread,
+            text: "Follow up".into(),
+            attachments: Vec::new(),
+        })));
+        assert_eq!(state.model.active, Some(next_unread));
+        assert!(render(&state).contains("No chats need attention."));
     }
 }
