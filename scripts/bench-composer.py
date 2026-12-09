@@ -50,6 +50,11 @@ def run(binary: str, size: int, frames: int, verify: bool = False) -> dict:
         "maxrss_kb": maxrss,
         "paste_ms": paste_ms,
         "render_ms": render_ms,
+        "work_ms": (
+            paste_ms + render_ms * frames
+            if paste_ms is not None and render_ms is not None
+            else None
+        ),
         "equivalent": equivalent,
     }
 
@@ -59,6 +64,7 @@ def summarize(rows: list[dict]) -> dict:
     rss = [row["maxrss_kb"] for row in rows]
     paste = [row["paste_ms"] for row in rows if row["paste_ms"] is not None]
     render = [row["render_ms"] for row in rows if row["render_ms"] is not None]
+    work = [row["work_ms"] for row in rows if row["work_ms"] is not None]
     return {
         "runs": len(rows),
         "median_elapsed_s": statistics.median(elapsed),
@@ -71,6 +77,8 @@ def summarize(rows: list[dict]) -> dict:
         "paste_spread_ms": max(paste) - min(paste) if paste else None,
         "median_render_ms": statistics.median(render) if render else None,
         "render_spread_ms": max(render) - min(render) if render else None,
+        "median_work_ms": statistics.median(work) if work else None,
+        "work_spread_ms": max(work) - min(work) if work else None,
         "raw": rows,
     }
 
@@ -112,7 +120,13 @@ def main() -> None:
             "candidate": summarize(rows["candidate"]),
             "candidate_output_equivalent": verification["equivalent"] if verification else None,
         }
-        for metric in ("median_elapsed_s", "peak_rss_kb", "median_paste_ms", "median_render_ms"):
+        for metric in (
+            "median_elapsed_s",
+            "peak_rss_kb",
+            "median_paste_ms",
+            "median_render_ms",
+            "median_work_ms",
+        ):
             base = entry["baseline"][metric]
             candidate = entry["candidate"][metric]
             entry[metric + "_ratio"] = candidate / base if base else None
