@@ -29,6 +29,7 @@ pub mod setup;
 pub(crate) mod sidebar;
 pub mod terminal;
 pub mod testing;
+pub(crate) mod text;
 pub(crate) mod theme;
 pub(crate) mod transcript;
 pub(crate) mod tree;

@@ -374,6 +374,7 @@ impl AppState {
         palette::apply_prefs(&mut palette, &options.prefs);
         let mut model = Model::new(options.now);
         model.apply_tag_prefs(&options.prefs);
+        model.apply_group_prefs(&options.prefs);
         model.apply_note_prefs(&options.prefs);
         let chat_open = options.prefs.chat_open;
         let mut state = Self {
@@ -446,6 +447,7 @@ impl AppState {
         terminal::write_prefs(&self.terminal, &mut prefs);
         palette::write_prefs(&self.palette, &mut prefs);
         self.model.write_tag_prefs(&mut prefs);
+        self.model.write_group_prefs(&mut prefs);
         self.model.write_note_prefs(&mut prefs);
         prefs
     }
@@ -699,6 +701,10 @@ pub fn commands() -> Vec<CommandSpec> {
         ("session.select", "Session: switch"),
         ("session.rename", "Session: rename"),
         ("session.tag", "Session: add or remove tag"),
+        (
+            "session.group",
+            "Session: assign or clear a cross-project group",
+        ),
         ("session.note", "Session: view, set, or clear note"),
         ("session.untag", "Session: remove tag"),
         ("session.name", "Session: view or set session display name"),
@@ -1158,6 +1164,7 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
             terminal::apply_prefs(&mut state.terminal, &prefs);
             palette::apply_prefs(&mut state.palette, &prefs);
             state.model.apply_tag_prefs(&prefs);
+            state.model.apply_group_prefs(&prefs);
             state.model.apply_note_prefs(&prefs);
             state.chat_open = prefs.chat_open;
             state.auto_verify = prefs.auto_verify;
@@ -1512,6 +1519,7 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
         EngineEvent::SessionRemoved(session) => {
             state.context_alerts.remove(session);
             if !state.model.session_tags(*session).is_empty()
+                || state.model.session_group(*session).is_some()
                 || state.model.session_note(*session).is_some()
             {
                 follow_ups.push(Action::Effect(Effect::SavePrefs));
@@ -1520,6 +1528,7 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
         }
         EngineEvent::SessionReplaced { old, .. }
             if !state.model.session_tags(*old).is_empty()
+                || state.model.session_group(*old).is_some()
                 || state.model.session_note(*old).is_some() =>
         {
             follow_ups.push(Action::Effect(Effect::SavePrefs));
@@ -2164,13 +2173,17 @@ fn resume_picker_items(state: &AppState) -> Arc<[picker::Item]> {
                 .project(session.project)
                 .map(|project| project.name.as_str());
             let note = state.model.session_note(session.id);
-            let meta = match tags.is_empty() {
-                true => note.map(str::to_owned),
-                false => Some(match note {
-                    Some(note) => format!("{}  ·  {note}", crate::model::format_tags(tags)),
-                    None => crate::model::format_tags(tags),
-                }),
-            };
+            let mut meta = Vec::new();
+            if let Some(group) = state.model.session_group(session.id) {
+                meta.push(format!("▣{group}"));
+            }
+            if !tags.is_empty() {
+                meta.push(crate::model::format_tags(tags));
+            }
+            if let Some(note) = note {
+                meta.push(note.to_owned());
+            }
+            let meta = (!meta.is_empty()).then(|| meta.join("  ·  "));
             let detail = match (project, meta) {
                 (Some(name), Some(meta)) => format!("{name}  {meta}"),
                 (Some(name), None) => name.to_owned(),
@@ -3196,6 +3209,13 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
             }
             _ => target_session(state, &command).map(|session| open_tag_picker(state, session)),
         },
+        "session.group" => match &command.arg {
+            Some(arg) if arg.parse::<SessionId>().is_err() => {
+                command_session(state, &command)
+                    .map(|session| apply_group_input(state, session, arg))
+            }
+            _ => target_session(state, &command).map(|session| open_group_picker(state, session)),
+        },
         "session.untag" => match &command.arg {
             Some(arg) if arg.parse::<SessionId>().is_err() && !arg.trim().is_empty() => {
                 command_session(state, &command)
@@ -3850,6 +3870,24 @@ fn on_picked(state: &mut AppState, purpose: Purpose, value: String) -> Vec<Actio
             Vec::new()
         }
         Purpose::SessionNote(session) => apply_note_input(state, session, &value),
+        Purpose::GroupSession(session) => {
+            if value == "__new__" {
+                vec![Action::OpenPicker(picker::Spec {
+                    title: "Session group (empty clears)".into(),
+                    kind: picker::Kind::Input {
+                        initial: String::new(),
+                    },
+                    purpose: Purpose::GroupInput(session),
+                })]
+            } else if value == "__clear__" {
+                apply_group_input(state, session, "")
+            } else if let Some(group) = value.strip_prefix("set:") {
+                apply_group_input(state, session, group)
+            } else {
+                Vec::new()
+            }
+        }
+        Purpose::GroupInput(session) => apply_group_input(state, session, &value),
         Purpose::TagSession(session) => {
             if value == "__new__" {
                 vec![Action::OpenPicker(picker::Spec {
@@ -3894,6 +3932,10 @@ fn on_picked(state: &mut AppState, purpose: Purpose, value: String) -> Vec<Actio
         }
         Purpose::FilterTag => vec![Action::Command(Command::with_arg(
             "sidebar.filterTag",
+            value,
+        ))],
+        Purpose::FilterGroup => vec![Action::Command(Command::with_arg(
+            "sidebar.filterGroup",
             value,
         ))],
         Purpose::DeleteSession(session) if value == "delete" => {
@@ -4101,6 +4143,88 @@ fn open_tag_picker(state: &AppState, session: SessionId) -> Vec<Action> {
         },
         purpose: Purpose::TagSession(session),
     })]
+}
+
+fn open_group_picker(state: &AppState, session: SessionId) -> Vec<Action> {
+    let current = state.model.session_group(session);
+    let all = state.model.all_groups();
+    if current.is_none() && all.is_empty() {
+        return vec![Action::OpenPicker(picker::Spec {
+            title: "Session group (empty clears)".into(),
+            kind: picker::Kind::Input {
+                initial: String::new(),
+            },
+            purpose: Purpose::GroupInput(session),
+        })];
+    }
+    let mut items =
+        vec![picker::Item::new("__new__", "+ New group...").detail("type a group name")];
+    if current.is_some() {
+        items.push(picker::Item::new("__clear__", "Clear group").detail("leave this group"));
+    }
+    for (group, count) in all {
+        if current == Some(group.as_str()) {
+            items.push(picker::Item::new(format!("set:{group}"), &group).detail("current group"));
+            continue;
+        }
+        let noun = if count == 1 { "chat" } else { "chats" };
+        items.push(
+            picker::Item::new(format!("set:{group}"), &group).detail(format!("{count} {noun}")),
+        );
+    }
+    vec![Action::OpenPicker(picker::Spec {
+        title: "Assign session group".into(),
+        kind: picker::Kind::Search {
+            items: items.into_iter().collect(),
+            initial: String::new(),
+        },
+        purpose: Purpose::GroupSession(session),
+    })]
+}
+
+fn apply_group_input(state: &mut AppState, session: SessionId, raw: &str) -> Vec<Action> {
+    let trimmed = raw.trim();
+    let clearing = trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("clear")
+        || trimmed.eq_ignore_ascii_case("none")
+        || trimmed.eq_ignore_ascii_case("ungrouped");
+    let input = if clearing { "" } else { trimmed };
+    if !clearing && crate::model::normalize_group_name(input).is_none() {
+        return vec![notice(
+            NoticeLevel::Warning,
+            "Enter a group name up to 48 characters without control characters.",
+        )];
+    }
+    let before = state.model.session_group(session).map(str::to_owned);
+    if state.model.set_session_group(session, input) {
+        let message = if let Some(group) = state.model.session_group(session) {
+            crate::sidebar::canonicalize_group_filter(&mut state.sidebar, group);
+            let renamed = before.as_deref().is_some_and(|previous| {
+                crate::model::group_case(previous) == crate::model::group_case(group)
+                    && previous != group
+            });
+            if renamed {
+                notice(NoticeLevel::Success, format!("Renamed group to {group}."))
+            } else {
+                notice(
+                    NoticeLevel::Success,
+                    format!("Assigned session to group {group}."),
+                )
+            }
+        } else {
+            notice(NoticeLevel::Info, "Cleared the session group.")
+        };
+        vec![Action::Effect(Effect::SavePrefs), message]
+    } else if clearing {
+        vec![notice(NoticeLevel::Info, "No session group is assigned.")]
+    } else if let Some(group) = before {
+        vec![notice(
+            NoticeLevel::Info,
+            format!("Session is already in group {group}."),
+        )]
+    } else {
+        Vec::new()
+    }
 }
 
 fn apply_note_input(state: &mut AppState, session: SessionId, raw: &str) -> Vec<Action> {
@@ -6733,6 +6857,104 @@ mod tests {
         assert_eq!(effects, vec![Effect::SavePrefs]);
         assert!(state.model.session_tags(other).is_empty());
         assert!(!state.prefs().session_tags.contains_key(&other));
+    }
+
+    #[test]
+    fn session_groups_persist_render_filter_and_group_across_projects() {
+        let mut state = booted(140, 34);
+        let active = state.model.active.unwrap();
+        let other = state
+            .model
+            .sessions()
+            .find(|session| session.title == "pricing-table")
+            .unwrap()
+            .id;
+
+        type_text(&mut state, "/session-group Release validation");
+        let effects = press(&mut state, "enter");
+        assert_eq!(effects, vec![Effect::SavePrefs]);
+        assert_eq!(
+            state
+                .prefs()
+                .session_groups
+                .get(&active)
+                .map(String::as_str),
+            Some("Release validation")
+        );
+        let header = render(&state).lines().next().unwrap().to_owned();
+        assert!(header.contains("▣Release validation"), "{header}");
+
+        update(
+            &mut state,
+            Action::Command(
+                Command::with_arg("session.group", "release   validation").for_session(other),
+            ),
+        );
+        assert_eq!(
+            state.model.session_group(other),
+            Some("Release validation"),
+            "group matching folds case and repeated whitespace"
+        );
+
+        let saved_prefs = state.prefs();
+        let reloaded = crate::testing::booted_with_prefs(140, 34, saved_prefs);
+        assert_eq!(
+            reloaded.model.session_group(active),
+            Some("Release validation")
+        );
+        assert_eq!(
+            reloaded.model.session_group(other),
+            Some("Release validation")
+        );
+
+        press(&mut state, "ctrl+b");
+        update(&mut state, Action::Command(Command::new("sidebar.group")));
+        update(&mut state, Action::Command(Command::new("sidebar.group")));
+        let grouped = render(&state);
+        assert!(grouped.contains(" Groups"), "{grouped}");
+        assert_eq!(
+            grouped
+                .lines()
+                .filter(|line| line.trim_start().starts_with("▾ Release validation"))
+                .count(),
+            1,
+            "{grouped}"
+        );
+        assert!(grouped.contains("Ungrouped"), "{grouped}");
+        let group_line = grouped
+            .lines()
+            .position(|line| line.trim_start().starts_with("▾ Release validation"))
+            .unwrap();
+        let ungrouped_line = grouped
+            .lines()
+            .position(|line| line.trim_start().starts_with("▾ Ungrouped"))
+            .unwrap();
+        for title in ["Workspace", "pricing-table"] {
+            let at = grouped
+                .lines()
+                .enumerate()
+                .skip(group_line + 1)
+                .find_map(|(line_number, line)| line.contains(title).then_some(line_number))
+                .unwrap_or_else(|| panic!("{title} in {grouped}"));
+            assert!(
+                group_line < at && at < ungrouped_line,
+                "{title} was not grouped: {grouped}"
+            );
+        }
+
+        type_text(&mut state, "/filter-group release validation");
+        press(&mut state, "enter");
+        let filtered = render(&state);
+        assert!(filtered.contains("group:Release validation"), "{filtered}");
+        assert!(filtered.contains("Workspace"), "{filtered}");
+        assert!(filtered.contains("pricing-table"), "{filtered}");
+        assert!(!filtered.contains("deploy-preview"), "{filtered}");
+
+        type_text(&mut state, "/session-group clear");
+        let effects = press(&mut state, "enter");
+        assert_eq!(effects, vec![Effect::SavePrefs]);
+        assert!(state.model.session_group(active).is_none());
+        assert!(!state.prefs().session_groups.contains_key(&active));
     }
 
     #[test]

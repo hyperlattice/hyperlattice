@@ -1670,7 +1670,14 @@ fn search_matches(
     {
         return Arc::clone(matches);
     }
-    let matches_row = |row: &render::Row| contains_case_insensitive(&row_text(row), &needle);
+    let needle_needs_folding = !needle.is_ascii() || needle.contains(['\u{2018}', '\u{2019}']);
+    let folded_needle = crate::text::search_key(&needle);
+    let matches_row = |row: &render::Row| {
+        let text = row_text(row);
+        contains_case_insensitive(&text, &needle)
+            || (needle_needs_folding || !text.is_ascii())
+                && crate::text::search_key(&text).contains(&folded_needle)
+    };
     let matches = Arc::new(
         if let Some((query, previous)) = previous
             && needle.starts_with(&query)
@@ -2902,6 +2909,22 @@ mod tests {
     fn case_insensitive_search_preserves_unicode_fallback() {
         assert!(contains_case_insensitive("RÉSUMÉ details", "sumé"));
         assert!(contains_case_insensitive("Straße details", "straße"));
+    }
+
+    #[test]
+    fn transcript_search_matches_without_requiring_accents() {
+        let mut state = booted(120, 40);
+        let session = state.model.active.unwrap();
+        dispatch(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::UserMessage("pr\u{00e9}cision tailles".into()),
+            }),
+        );
+        press(&mut state, "ctrl+f");
+        type_text(&mut state, "precision");
+        assert!(render(&state).contains("(1/1)"), "{}", render(&state));
     }
 
     #[test]

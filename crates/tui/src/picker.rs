@@ -39,7 +39,7 @@ impl Item {
         Self {
             value: value.into(),
             search_label: None,
-            lower_label: lowercase_non_ascii(&label),
+            lower_label: crate::text::non_ascii_search_key(&label),
             label,
             detail: String::new(),
             lower_detail: None,
@@ -48,13 +48,13 @@ impl Item {
 
     pub fn detail(mut self, detail: impl Into<String>) -> Self {
         self.detail = detail.into();
-        self.lower_detail = lowercase_non_ascii(&self.detail);
+        self.lower_detail = crate::text::non_ascii_search_key(&self.detail);
         self
     }
 
     pub fn search(mut self, text: &str) -> Self {
         self.search_label = Some(text.into());
-        self.lower_label = lowercase_non_ascii(text);
+        self.lower_label = crate::text::non_ascii_search_key(text);
         self
     }
 
@@ -88,10 +88,13 @@ pub enum Purpose {
     Compare,
     RenameSession(SessionId),
     TagSession(SessionId),
+    GroupSession(SessionId),
+    GroupInput(SessionId),
     SessionNote(SessionId),
     AddTagInput(SessionId),
     UntagSession(SessionId),
     FilterTag,
+    FilterGroup,
     DeleteSession(SessionId),
     FinishWorktree(SessionId),
     RewindTurn {
@@ -190,10 +193,6 @@ pub struct State {
     open: Option<Open>,
 }
 
-fn lowercase_non_ascii(text: &str) -> Option<Box<str>> {
-    (!text.is_ascii()).then(|| text.to_lowercase().into_boxed_str())
-}
-
 fn ascii_contains_case_insensitive(text: &str, query: &str) -> bool {
     let text = text.as_bytes();
     let query = query.as_bytes();
@@ -257,7 +256,7 @@ impl Open {
     }
 
     fn refilter(&mut self, narrowed: bool) {
-        let query = self.input.to_lowercase();
+        let query = crate::text::search_key(&self.input);
         if narrowed && query.is_ascii() && !query.is_empty() {
             let items = match &self.spec.kind {
                 Kind::List(items) => items.as_slice(),
@@ -605,6 +604,42 @@ mod tests {
         );
         type_text(&mut state, "ΟΣΤ");
         assert!(render(&state).contains("ΟΣΤ"));
+    }
+
+    #[test]
+    fn search_matches_items_without_requiring_accents() {
+        let mut state = empty(80, 10);
+        update(
+            &mut state,
+            Action::OpenPicker(Spec {
+                title: "Choose".into(),
+                kind: Kind::Search {
+                    items: vec![Item::new("precision", "Précision")].into(),
+                    initial: String::new(),
+                },
+                purpose: Purpose::AddProject,
+            }),
+        );
+        type_text(&mut state, "precision");
+        assert!(render(&state).contains("Précision"));
+    }
+
+    #[test]
+    fn an_accented_search_matches_ascii_items() {
+        let mut state = empty(80, 10);
+        update(
+            &mut state,
+            Action::OpenPicker(Spec {
+                title: "Choose".into(),
+                kind: Kind::Search {
+                    items: vec![Item::new("resume", "resume")].into(),
+                    initial: String::new(),
+                },
+                purpose: Purpose::AddProject,
+            }),
+        );
+        type_text(&mut state, "résumé");
+        assert!(render(&state).contains("resume"));
     }
 
     #[test]

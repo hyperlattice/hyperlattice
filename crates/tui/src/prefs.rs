@@ -35,8 +35,11 @@ pub struct Prefs {
     pub chat_open: bool,
     pub side_chat_width: Option<u16>,
     pub collapsed_projects: Vec<ProjectId>,
+    pub collapsed_groups: Vec<u64>,
+    pub pinned_groups: Vec<u64>,
     pub pinned_sessions: Vec<SessionId>,
     pub sidebar_by_account: bool,
+    pub sidebar_by_group: bool,
     pub last_session: Option<SessionId>,
     pub theme: Option<String>,
     pub default_account: Option<AccountId>,
@@ -53,6 +56,7 @@ pub struct Prefs {
     pub templates: Vec<Template>,
     pub session_tags: BTreeMap<SessionId, Vec<String>>,
     pub session_notes: BTreeMap<SessionId, String>,
+    pub session_groups: BTreeMap<SessionId, String>,
 }
 
 impl Default for Prefs {
@@ -62,8 +66,11 @@ impl Default for Prefs {
             chat_open: true,
             side_chat_width: None,
             collapsed_projects: Vec::new(),
+            collapsed_groups: Vec::new(),
+            pinned_groups: Vec::new(),
             pinned_sessions: Vec::new(),
             sidebar_by_account: false,
+            sidebar_by_group: false,
             last_session: None,
             theme: None,
             default_account: None,
@@ -80,6 +87,7 @@ impl Default for Prefs {
             templates: Vec::new(),
             session_tags: BTreeMap::new(),
             session_notes: BTreeMap::new(),
+            session_groups: BTreeMap::new(),
         }
     }
 }
@@ -134,8 +142,11 @@ mod tests {
             chat_open: false,
             side_chat_width: Some(64),
             collapsed_projects: vec![ProjectId::from_u128(7)],
+            collapsed_groups: vec![41],
+            pinned_groups: vec![43],
             pinned_sessions: vec![SessionId::from_u128(11)],
             sidebar_by_account: true,
+            sidebar_by_group: false,
             last_session: Some(SessionId::from_u128(9)),
             theme: Some("light".into()),
             default_account: Some(AccountId::from_u128(3)),
@@ -178,6 +189,10 @@ mod tests {
             session_notes: BTreeMap::from([(
                 SessionId::from_u128(11),
                 "investigate billing regression".into(),
+            )]),
+            session_groups: BTreeMap::from([(
+                SessionId::from_u128(11),
+                "Release validation".into(),
             )]),
         };
         prefs.save(&path).unwrap();

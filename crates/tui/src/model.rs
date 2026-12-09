@@ -7,6 +7,7 @@ use hl_core::{
     PromptCommand, SessionConfig, SessionGoal, SessionId, SessionMeta, SessionStatus, TokenSpend,
     TokenUsage, UsageState,
 };
+use sha2::{Digest, Sha256};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
@@ -49,6 +50,31 @@ pub fn format_tags(tags: &[String]) -> String {
         .map(|tag| format!("#{tag}"))
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+const MAX_GROUP_LEN: usize = 48;
+
+pub fn normalize_group_name(raw: &str) -> Option<String> {
+    if raw.chars().any(char::is_control) {
+        return None;
+    }
+    let normalized = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.is_empty() || normalized.chars().count() > MAX_GROUP_LEN {
+        return None;
+    }
+    Some(normalized)
+}
+
+pub fn group_case(group: &str) -> String {
+    group.to_lowercase().replace('ς', "σ")
+}
+
+pub fn session_group_key(group: &str) -> u64 {
+    let mut hash = Sha256::new();
+    hash.update(b"hyperlattice-session-group-v1\0");
+    hash.update(group_case(group).as_bytes());
+    let digest = hash.finalize();
+    u64::from_be_bytes(digest[..8].try_into().unwrap_or_default())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -142,6 +168,7 @@ pub struct Model {
     pub configs: HashMap<SessionId, SessionConfig>,
     pub goals: HashMap<SessionId, SessionGoal>,
     pub tags: HashMap<SessionId, Vec<String>>,
+    pub groups: HashMap<SessionId, String>,
     pub notes: HashMap<SessionId, String>,
     pub transcripts: HashMap<SessionId, Transcript>,
     pub prompt_commands: HashMap<SessionId, Vec<PromptCommand>>,
@@ -217,6 +244,7 @@ impl Model {
             configs: HashMap::new(),
             goals: HashMap::new(),
             tags: HashMap::new(),
+            groups: HashMap::new(),
             notes: HashMap::new(),
             transcripts: HashMap::new(),
             prompt_commands: HashMap::new(),
@@ -312,6 +340,7 @@ impl Model {
             EngineEvent::SessionRemoved(session) => {
                 self.sessions.retain(|known| known.id != session);
                 self.tags.remove(&session);
+                self.groups.remove(&session);
                 self.notes.remove(&session);
                 self.session_order_revision += 1;
                 self.forget_missing_sessions();
@@ -347,6 +376,9 @@ impl Model {
                 upsert(&mut self.sessions, new, |s| s.id);
                 if let Some(tags) = self.tags.remove(&old) {
                     self.tags.entry(id).or_insert(tags);
+                }
+                if let Some(group) = self.groups.remove(&old) {
+                    self.groups.entry(id).or_insert(group);
                 }
                 if let Some(note) = self.notes.remove(&old) {
                     self.notes.entry(id).or_insert(note);
@@ -655,6 +687,103 @@ impl Model {
             }
         }
         self.session_order_revision += 1;
+    }
+
+    pub fn session_group(&self, session: SessionId) -> Option<&str> {
+        self.groups.get(&session).map(String::as_str)
+    }
+
+    pub fn has_group(&self, session: SessionId, group: &str) -> bool {
+        let wanted = group_case(group);
+        self.session_group(session)
+            .is_some_and(|existing| group_case(existing) == wanted)
+    }
+
+    pub fn all_groups(&self) -> Vec<(String, usize)> {
+        let mut counts: BTreeMap<String, (String, usize)> = BTreeMap::new();
+        for session in self.sessions().filter(|meta| !meta.archived) {
+            if let Some(group) = self.groups.get(&session.id) {
+                let entry = counts
+                    .entry(group_case(group))
+                    .or_insert_with(|| (group.clone(), 0));
+                entry.1 += 1;
+            }
+        }
+        counts.into_values().collect()
+    }
+
+    pub fn group_name(&self, key: u64) -> Option<&str> {
+        self.groups
+            .values()
+            .find(|group| session_group_key(group) == key)
+            .map(String::as_str)
+    }
+
+    pub fn set_session_group(&mut self, session: SessionId, group: &str) -> bool {
+        if group.trim().is_empty() {
+            let changed = self.groups.remove(&session).is_some();
+            if changed {
+                self.session_order_revision += 1;
+            }
+            return changed;
+        }
+        let Some(normalized) = normalize_group_name(group) else {
+            return false;
+        };
+        let folded = group_case(&normalized);
+        let mut canonical = self
+            .groups
+            .values()
+            .find(|existing| group_case(existing) == folded)
+            .cloned()
+            .unwrap_or_else(|| normalized.clone());
+        let mut changed = false;
+        let already_in_group = self
+            .session_group(session)
+            .is_some_and(|existing| group_case(existing) == folded);
+        if canonical != normalized && already_in_group {
+            for existing in self.groups.values_mut() {
+                if *existing == canonical {
+                    *existing = normalized.clone();
+                    changed = true;
+                }
+            }
+            canonical = normalized;
+        }
+        if self.session_group(session) == Some(canonical.as_str()) {
+            if changed {
+                self.session_order_revision += 1;
+            }
+            return changed;
+        }
+        self.groups.insert(session, canonical);
+        self.session_order_revision += 1;
+        true
+    }
+
+    pub fn apply_group_prefs(&mut self, prefs: &Prefs) {
+        self.groups.clear();
+        for (&session, group) in &prefs.session_groups {
+            if let Some(normalized) = normalize_group_name(group) {
+                let folded = group_case(&normalized);
+                let canonical = self
+                    .groups
+                    .values()
+                    .find(|existing| group_case(existing) == folded)
+                    .cloned()
+                    .unwrap_or(normalized);
+                self.groups.insert(session, canonical);
+            }
+        }
+        self.session_order_revision += 1;
+    }
+
+    pub fn write_group_prefs(&self, prefs: &mut Prefs) {
+        prefs.session_groups = self
+            .groups
+            .iter()
+            .map(|(&session, group)| (session, group.clone()))
+            .collect();
     }
 
     pub fn session_note(&self, session: SessionId) -> Option<&str> {
@@ -1338,6 +1467,68 @@ mod tests {
         assert_eq!(model.session_tags(replaced.id), &["urgent"]);
         model.apply(EngineEvent::SessionRemoved(replaced.id));
         assert!(model.session_tags(replaced.id).is_empty());
+    }
+
+    #[test]
+    fn session_groups_normalize_match_caselessly_migrate_and_round_trip() {
+        assert_eq!(
+            normalize_group_name("  Release   Validation  "),
+            Some("Release Validation".into())
+        );
+        assert_eq!(normalize_group_name("   "), None);
+        assert_eq!(normalize_group_name("bad\ngroup"), None);
+        assert_eq!(normalize_group_name(&"a".repeat(49)), None);
+        assert_eq!(
+            session_group_key("Release Validation"),
+            session_group_key("release validation")
+        );
+        assert_eq!(session_group_key("Οδυσσεύς"), session_group_key("οδυσσεύσ"));
+
+        let proj = project(1, "app");
+        let first = session(10, proj.id, 5, false);
+        let second = session(11, proj.id, 10, false);
+        let replaced = session(12, proj.id, 1, false);
+        let mut model = Model::new(Utc::now());
+        model.apply(EngineEvent::Snapshot(Snapshot {
+            accounts: Vec::new(),
+            projects: vec![proj],
+            sessions: vec![first.clone(), second.clone()],
+            usage: Vec::new(),
+            capabilities: Vec::new(),
+            workspace: None,
+        }));
+
+        assert!(model.set_session_group(first.id, "Release Validation"));
+        assert!(model.set_session_group(second.id, "release   validation"));
+        assert_eq!(model.session_group(second.id), Some("Release Validation"));
+        assert!(model.set_session_group(second.id, "RELEASE VALIDATION"));
+        assert!(model.has_group(first.id, "release validation"));
+        assert_eq!(
+            model.all_groups(),
+            vec![("RELEASE VALIDATION".to_owned(), 2)]
+        );
+        assert_eq!(
+            model.group_name(session_group_key("release validation")),
+            Some("RELEASE VALIDATION")
+        );
+
+        let mut prefs = Prefs::default();
+        model.write_group_prefs(&mut prefs);
+        let mut reloaded = Model::new(Utc::now());
+        reloaded.apply_group_prefs(&prefs);
+        assert_eq!(reloaded.session_group(first.id), Some("RELEASE VALIDATION"));
+
+        model.apply(EngineEvent::SessionReplaced {
+            old: first.id,
+            new: replaced.clone(),
+        });
+        assert!(model.session_group(first.id).is_none());
+        assert_eq!(model.session_group(replaced.id), Some("RELEASE VALIDATION"));
+
+        assert!(model.set_session_group(replaced.id, ""));
+        assert!(model.session_group(replaced.id).is_none());
+        model.apply(EngineEvent::SessionRemoved(second.id));
+        assert!(model.session_group(second.id).is_none());
     }
 
     #[test]

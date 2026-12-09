@@ -167,6 +167,15 @@ fn left_items(model: &Model, layout: &Layout, theme: &Theme, area: Rect, limit: 
         };
         add(label, Role::TextMuted, false, Some("git.branch"), GAP);
     }
+    if let Some(group) = model.session_group(session.id) {
+        add(
+            format!("▣{group}"),
+            Role::Accent,
+            false,
+            Some("session.group"),
+            GAP,
+        );
+    }
     let tags = model.session_tags(session.id);
     if !tags.is_empty() {
         add(
