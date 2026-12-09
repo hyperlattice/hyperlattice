@@ -53,6 +53,7 @@ fn main() {
                     id: RequestId::new(format!("request-{index}")),
                     tool_call: None,
                     title: "benchmark permission".into(),
+                    detail: None,
                     options: vec![PermissionOption {
                         id: "allow".into(),
                         label: "Allow".into(),

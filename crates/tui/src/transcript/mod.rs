@@ -91,6 +91,7 @@ pub struct PermissionPrompt {
     pub id: RequestId,
     pub tool_call: Option<ToolCallId>,
     pub title: String,
+    pub detail: Option<String>,
     pub options: Vec<PermissionOption>,
     pub answer: Option<String>,
 }
@@ -222,11 +223,13 @@ impl Transcript {
                 id,
                 tool_call,
                 title,
+                detail,
                 options,
             } => self.items.push(Item::Permission(PermissionPrompt {
                 id: id.clone(),
                 tool_call: tool_call.clone(),
                 title: title.clone(),
+                detail: detail.clone(),
                 options: options.clone(),
                 answer: None,
             })),
@@ -332,6 +335,7 @@ impl Transcript {
                 id,
                 tool_call,
                 title,
+                detail,
                 options,
             } => {
                 self.revision += 1;
@@ -339,6 +343,7 @@ impl Transcript {
                     id,
                     tool_call,
                     title,
+                    detail,
                     options,
                     answer: None,
                 }));
@@ -2538,6 +2543,7 @@ mod tests {
             .id
             .clone();
         assert!(render(&state).contains("[y] once [a] always [n] reject"));
+        assert!(render(&state).contains("cargo test --workspace"));
 
         press(&mut state, "alt+a");
         assert!(render(&state).contains("full-access"));

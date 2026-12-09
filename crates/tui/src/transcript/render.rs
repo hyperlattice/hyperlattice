@@ -622,6 +622,16 @@ pub(super) fn rows(
                         None => format!("  ? {}  [y] once [a] always [n] reject", prompt.title),
                     };
                     plain(&mut rows, &text, theme.fg(Role::StatusWaiting), width);
+                    if let Some(detail) = &prompt.detail {
+                        for line in detail.lines().filter(|line| !line.is_empty()) {
+                            plain(
+                                &mut rows,
+                                &format!("    {line}"),
+                                theme.fg(Role::TextMuted),
+                                width,
+                            );
+                        }
+                    }
                 }
                 Item::Question(prompt) => {
                     let text = match &prompt.answers {

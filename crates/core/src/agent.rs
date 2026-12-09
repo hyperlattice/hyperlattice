@@ -17,6 +17,8 @@ pub enum AgentEvent {
         id: RequestId,
         tool_call: Option<ToolCallId>,
         title: String,
+        #[serde(default)]
+        detail: Option<String>,
         options: Vec<PermissionOption>,
     },
     PermissionResolved {
