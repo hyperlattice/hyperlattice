@@ -87,6 +87,8 @@ pub enum Purpose {
     ComparePrompt,
     Compare,
     RenameSession(SessionId),
+    SnoozeSession(SessionId),
+    WakeSnoozedSession,
     TagSession(SessionId),
     GroupSession(SessionId),
     GroupInput(SessionId),

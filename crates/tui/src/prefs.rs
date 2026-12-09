@@ -57,6 +57,7 @@ pub struct Prefs {
     pub session_tags: BTreeMap<SessionId, Vec<String>>,
     pub session_notes: BTreeMap<SessionId, String>,
     pub session_groups: BTreeMap<SessionId, String>,
+    pub snoozed_sessions: BTreeMap<SessionId, String>,
 }
 
 impl Default for Prefs {
@@ -88,6 +89,7 @@ impl Default for Prefs {
             session_tags: BTreeMap::new(),
             session_notes: BTreeMap::new(),
             session_groups: BTreeMap::new(),
+            snoozed_sessions: BTreeMap::new(),
         }
     }
 }
@@ -194,6 +196,7 @@ mod tests {
                 SessionId::from_u128(11),
                 "Release validation".into(),
             )]),
+            snoozed_sessions: BTreeMap::from([(SessionId::from_u128(11), "indefinite".into())]),
         };
         prefs.save(&path).unwrap();
         assert_eq!(Prefs::load(&path), prefs);

@@ -142,7 +142,10 @@ fn sessions_by_custom_group<'a>(
     state: &State,
     model: &'a Model,
 ) -> Vec<(u64, String, Vec<&'a hl_core::SessionMeta>)> {
-    let mut sessions: Vec<_> = model.sessions().filter(|meta| !meta.archived).collect();
+    let mut sessions: Vec<_> = model
+        .sessions()
+        .filter(|meta| !meta.archived && !model.is_snoozed(meta.id))
+        .collect();
     sessions.sort_by_key(|session| std::cmp::Reverse(session.updated_at));
     let sessions = pinned_first(state, sessions);
     let mut grouped: BTreeMap<String, (String, Vec<&'a hl_core::SessionMeta>)> = BTreeMap::new();
@@ -237,7 +240,7 @@ fn sessions_in_order_filtered(
     if state.by_account {
         let mut sessions: Vec<_> = model
             .sessions()
-            .filter(|meta| !meta.archived && keep(meta.id))
+            .filter(|meta| !meta.archived && !model.is_snoozed(meta.id) && keep(meta.id))
             .collect();
         sessions.sort_by_key(|session| std::cmp::Reverse(session.updated_at));
         let sessions = pinned_first(state, sessions);
@@ -257,7 +260,9 @@ fn sessions_in_order_filtered(
                 .into_iter()
                 .flat_map(|project| pinned_first(state, model.sessions_of(project.id)))
                 .map(|session| session.id)
-                .filter(|session| keep(*session) && !grouped.contains(session)),
+                .filter(|session| {
+                    !model.is_snoozed(*session) && keep(*session) && !grouped.contains(session)
+                }),
         );
         return ordered;
     }
@@ -266,7 +271,7 @@ fn sessions_in_order_filtered(
         .into_iter()
         .flat_map(|project| pinned_first(state, model.sessions_of(project.id)))
         .map(|session| session.id)
-        .filter(|session| keep(*session))
+        .filter(|session| !model.is_snoozed(*session) && keep(*session))
         .collect()
 }
 
@@ -279,17 +284,18 @@ fn uncached_rows(state: &State, model: &Model) -> Vec<Row> {
     let text_filtering = !query.is_empty();
     let filtering = text_filtering || state.tag_filter.is_some() || state.group_filter.is_some();
     let matches = |session: &hl_core::SessionMeta| {
-        (!text_filtering
-            || filter_case(&session.title).contains(&query)
-            || model
-                .project(session.project)
-                .is_some_and(|project| filter_case(&project.name).contains(&query))
-            || model
-                .account(session.account)
-                .is_some_and(|account| filter_case(&account.display_name()).contains(&query))
-            || model
-                .session_group(session.id)
-                .is_some_and(|group| filter_case(group).contains(&query)))
+        !model.is_snoozed(session.id)
+            && (!text_filtering
+                || filter_case(&session.title).contains(&query)
+                || model
+                    .project(session.project)
+                    .is_some_and(|project| filter_case(&project.name).contains(&query))
+                || model
+                    .account(session.account)
+                    .is_some_and(|account| filter_case(&account.display_name()).contains(&query))
+                || model
+                    .session_group(session.id)
+                    .is_some_and(|group| filter_case(group).contains(&query)))
             && matches_filter(state, model, session.id)
     };
     let mut rows = Vec::new();
@@ -332,7 +338,10 @@ fn uncached_rows(state: &State, model: &Model) -> Vec<Row> {
         return rows;
     }
     if state.by_account {
-        let mut sessions: Vec<_> = model.sessions().filter(|meta| !meta.archived).collect();
+        let mut sessions: Vec<_> = model
+            .sessions()
+            .filter(|meta| !meta.archived && !model.is_snoozed(meta.id))
+            .collect();
         sessions.sort_by_key(|session| std::cmp::Reverse(session.updated_at));
         let sessions = pinned_first(state, sessions);
         for account in model.session_accounts() {
@@ -356,6 +365,10 @@ fn uncached_rows(state: &State, model: &Model) -> Vec<Row> {
             .sum(),
     );
     for (project, sessions) in groups {
+        let sessions: Vec<_> = sessions
+            .into_iter()
+            .filter(|session| !model.is_snoozed(session.id))
+            .collect();
         if filtering {
             let matching: Vec<_> = sessions
                 .into_iter()
@@ -700,6 +713,7 @@ fn menu_items(row: Row) -> &'static [(&'static str, &'static str)] {
         Row::Account(_) => &[],
         Row::Session(_) => &[
             ("Pin or unpin", "sidebar.pin"),
+            ("Snooze or wake", "session.snooze"),
             ("Rename", "session.rename"),
             ("Archive", "session.archive"),
             ("Delete", "session.delete"),
@@ -1991,7 +2005,7 @@ mod tests {
         update(&mut state, mouse(MouseButton::Left, 2));
         update(&mut state, mouse(MouseButton::Right, 3));
         assert!(render(&state).contains("Copy path"));
-        for _ in 0..4 {
+        for _ in 0..5 {
             press(&mut state, "down");
         }
         let path = state
@@ -2107,6 +2121,27 @@ mod tests {
         );
         assert_eq!(rows(&state.sidebar, &state.model)[0], Row::Group(alpha));
         assert!(!state.prefs().pinned_groups.contains(&zulu));
+    }
+
+    #[test]
+    fn the_session_context_menu_opens_snooze_choices() {
+        use ratatui::crossterm::event::MouseButton;
+        let mut state = booted(100, 30);
+        press(&mut state, "ctrl+b");
+        update(
+            &mut state,
+            Action::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Right),
+                column: 6,
+                row: 3,
+                modifiers: KeyModifiers::NONE,
+            }),
+        );
+        assert!(render(&state).contains("Snooze or wake"));
+        press(&mut state, "down");
+        press(&mut state, "enter");
+        assert!(render(&state).contains("In 1 hour"));
+        assert!(render(&state).contains("Indefinitely"));
     }
 
     #[test]
