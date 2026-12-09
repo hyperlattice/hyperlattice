@@ -3177,12 +3177,11 @@ fn resolve_pane_with_window(
 }
 
 fn compress_capture_zstd(payload: &[u8]) -> Option<Vec<u8>> {
-    let mut compressor = zstd::bulk::Compressor::new(1).ok()?;
+    let mut compressor = snapshot_zstd_compressor()?;
+    let mut compressed = Vec::with_capacity(payload.len().saturating_sub(1));
     compressor
-        .set_parameter(zstd::zstd_safe::CParameter::WindowLog(14))
+        .compress_to_buffer(payload, &mut compressed)
         .ok()?;
-    let mut compressed = compressor.compress(payload).ok()?;
-    compressed.shrink_to_fit();
     Some(compressed)
 }
 

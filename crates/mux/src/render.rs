@@ -43,7 +43,9 @@ pub fn decode_snapshot_lz4(encoded: &[u8]) -> Option<Bytes> {
 pub fn snapshot_zstd_compressor() -> Option<zstd::bulk::Compressor<'static>> {
     let mut compressor = zstd::bulk::Compressor::new(1).ok()?;
     compressor
-        .set_parameter(zstd::zstd_safe::CParameter::WindowLog(14))
+        .set_parameter(zstd::zstd_safe::CParameter::WindowLog(
+            crate::wire::ZSTD_WINDOW_LOG,
+        ))
         .ok()?;
     Some(compressor)
 }
@@ -52,8 +54,10 @@ pub fn compress_encoded_snapshot_zstd_with(
     compressor: &mut zstd::bulk::Compressor<'static>,
     encoded: &[u8],
 ) -> Option<Bytes> {
-    let mut compressed = compressor.compress(encoded).ok()?;
-    compressed.shrink_to_fit();
+    let mut compressed = Vec::with_capacity(encoded.len().saturating_sub(1));
+    compressor
+        .compress_to_buffer(encoded, &mut compressed)
+        .ok()?;
     Some(Bytes::from(compressed))
 }
 
@@ -693,8 +697,12 @@ mod tests {
         let encoded = encode_snapshot(&snapshot);
         let compressed = compress_encoded_snapshot(&encoded);
         assert_eq!(decode_snapshot_lz4(&compressed), Some(encoded.clone()));
-        let compressed = compress_encoded_snapshot_zstd(&encoded).unwrap();
-        assert_eq!(decode_snapshot_zstd(&compressed), Some(encoded));
+        let zstd_input = vec![b'x'; 32_768];
+        let compressed = compress_encoded_snapshot_zstd(&zstd_input).unwrap();
+        assert_eq!(
+            decode_snapshot_zstd(&compressed),
+            Some(Bytes::from(zstd_input))
+        );
     }
 
     #[test]
