@@ -109,13 +109,7 @@ pub fn project_id(cwd: &Path) -> ProjectId {
 }
 
 fn normalize(path: &Path) -> String {
-    let text = path.to_string_lossy();
-    let text = text.trim_end_matches(['/', '\\']);
-    if cfg!(windows) {
-        text.replace('/', "\\").to_lowercase()
-    } else {
-        text.to_owned()
-    }
+    hl_core::paths::identity_text(path)
 }
 
 fn hash(text: &str) -> u128 {
@@ -2545,6 +2539,12 @@ mod tests {
             assert_eq!(
                 project_id(Path::new("C:\\Code\\Api\\")),
                 project_id(Path::new("c:/code/api"))
+            );
+        }
+        if cfg!(target_os = "macos") {
+            assert_eq!(
+                project_id(Path::new("/tmp/e\u{301}")),
+                project_id(Path::new("/tmp/\u{e9}"))
             );
         }
     }

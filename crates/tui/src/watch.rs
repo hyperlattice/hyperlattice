@@ -51,13 +51,14 @@ fn relevant_event(
         return false;
     }
     if let Some(target) = target_file {
-        return event
-            .paths
-            .iter()
-            .any(|path| path == target && !ignored_path(path, root, ignore));
+        return event.paths.iter().any(|path| {
+            hl_core::paths::equivalent(path, target) && !ignored_path(path, root, ignore)
+        });
     }
     event.paths.iter().any(|path| {
-        !generated_path(path, root, include_generated) && !ignored_path(path, root, ignore)
+        !hl_core::paths::equivalent(path, root)
+            && !generated_path(path, root, include_generated)
+            && !ignored_path(path, root, ignore)
     })
 }
 
@@ -73,7 +74,11 @@ fn collect_relevant(
         return false;
     }
     if let Some(target) = target_file {
-        if event.paths.iter().any(|path| path == target) {
+        if event
+            .paths
+            .iter()
+            .any(|path| hl_core::paths::equivalent(path, target))
+        {
             changed.insert(target.to_path_buf());
         }
     } else {
@@ -82,7 +87,8 @@ fn collect_relevant(
                 .paths
                 .iter()
                 .filter(|path| {
-                    !generated_path(path, root, include_generated)
+                    !hl_core::paths::equivalent(path, root)
+                        && !generated_path(path, root, include_generated)
                         && !ignored_path(path, root, ignore)
                 })
                 .cloned(),
