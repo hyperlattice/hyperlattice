@@ -382,10 +382,15 @@ def main():
     args.work.mkdir(parents=True, exist_ok=True)
 
     homes = {}
-    for name in binaries:
-        home = args.work / f"{name}-home"
-        generate(home, args.sessions, args.turns, args.output_bytes)
-        homes[name] = home
+    baseline_home = args.work / "baseline-home"
+    generate(baseline_home, args.sessions, args.turns, args.output_bytes)
+    homes["baseline"] = baseline_home
+    candidate_home = args.work / "candidate-home"
+    shutil.rmtree(candidate_home, ignore_errors=True)
+    # Hard-link the immutable corpus so both binaries read the same inodes and
+    # page-cache contents while keeping separate writable home directories.
+    shutil.copytree(baseline_home, candidate_home, copy_function=os.link)
+    homes["candidate"] = candidate_home
     manifest = fixture_manifest(homes["baseline"])
     if fixture_manifest(homes["candidate"]) != manifest:
         raise RuntimeError("generated fixtures differ between benchmark homes")
