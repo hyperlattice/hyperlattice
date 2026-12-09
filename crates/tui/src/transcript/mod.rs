@@ -2404,7 +2404,7 @@ mod tests {
     use super::*;
     use crate::app::update as dispatch;
     use crate::testing::{booted, press, render, type_text};
-    use hl_core::{EngineEvent, ReviewFinding, ReviewResult};
+    use hl_core::{EngineEvent, PermissionKind, ReviewFinding, ReviewResult};
     use hl_engine::fake::{after_permission, turn_events};
     use std::path::PathBuf;
 
@@ -2517,6 +2517,41 @@ mod tests {
         let request = transcript.pending_permission().expect("pending").id.clone();
         transcript.answer_permission(&request, "allow-once");
         assert_eq!(transcript.pending_permission(), None);
+    }
+
+    #[test]
+    fn approval_details_preserve_blank_lines_and_escape_tabs() {
+        let mut state = booted(120, 30);
+        press(&mut state, "alt+1");
+        let session = state.model.active.unwrap();
+        dispatch(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::PermissionRequest {
+                    id: RequestId::new("multiline-permission"),
+                    tool_call: None,
+                    title: "Run a multiline command?".into(),
+                    detail: Some("printf 'name\tvalue'\n\ncat out.tsv".into()),
+                    options: vec![PermissionOption {
+                        id: "allow-once".into(),
+                        label: "Allow once".into(),
+                        kind: PermissionKind::AllowOnce,
+                    }],
+                },
+            }),
+        );
+        let screen = render(&state);
+        let lines: Vec<&str> = screen.lines().collect();
+        let command = lines
+            .iter()
+            .position(|line| line.contains("printf 'name\\tvalue'"))
+            .expect("escaped command line");
+        let after_blank = lines
+            .iter()
+            .position(|line| line.contains("cat out.tsv"))
+            .expect("line after the blank line");
+        assert_eq!(after_blank, command + 2, "{screen}");
     }
 
     #[test]
