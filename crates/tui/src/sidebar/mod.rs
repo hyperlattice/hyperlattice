@@ -23,7 +23,7 @@ use unicode_width::UnicodeWidthStr;
 const INITIAL_SESSIONS: usize = 10;
 const ARCHIVE_READ: &str = "archive-read";
 const FILTER_HISTORY_LIMIT: usize = 10;
-const CLEAR_FILTER_HISTORY: &str = "__clear-filter-history";
+const CLEAR_FILTER_HISTORY: &str = "";
 
 #[derive(Clone, Debug)]
 pub struct State {
