@@ -148,6 +148,10 @@ fn project_visible(state: &State, project: ProjectId) -> bool {
     !state.archived_projects.contains(&project)
 }
 
+pub(crate) fn project_archived(state: &State, project: ProjectId) -> bool {
+    state.archived_projects.contains(&project)
+}
+
 pub(crate) fn shape_revision(state: &State) -> u64 {
     state.shape_revision
 }
@@ -1847,6 +1851,44 @@ mod tests {
                 .prefs()
                 .pinned_projects
                 .contains(&state.model.session(website_session).unwrap().project)
+        );
+    }
+
+    #[test]
+    fn new_sessions_skip_an_archived_active_project() {
+        let mut state = booted(100, 30);
+        let visible_project = rows(&state.sidebar, &state.model)
+            .iter()
+            .filter_map(|row| match row {
+                Row::Project(project) => Some(*project),
+                _ => None,
+            })
+            .next()
+            .unwrap();
+        let (website_session, website_project) = state
+            .model
+            .sessions()
+            .find(|meta| {
+                state
+                    .model
+                    .project(meta.project)
+                    .is_some_and(|project| project.name == "website")
+            })
+            .map(|meta| (meta.id, meta.project))
+            .unwrap();
+        assert_ne!(visible_project, website_project);
+        update(&mut state, Action::SelectSession(website_session));
+        type_text(&mut state, "/archive-project");
+        press(&mut state, "enter");
+
+        let effects = update(&mut state, Action::Command(Command::new("session.start")));
+
+        assert!(
+            effects.contains(&Effect::Engine(hl_core::EngineCommand::CreateSession {
+                account: state.model.session(website_session).unwrap().account,
+                project: visible_project,
+            })),
+            "{effects:?}"
         );
     }
 
