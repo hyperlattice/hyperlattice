@@ -715,6 +715,7 @@ fn menu_items(row: Row) -> &'static [(&'static str, &'static str)] {
             ("Open in editor", "project.openInEditor"),
             ("Remove", "project.remove"),
         ],
+        Row::Group(0) => &[],
         Row::Group(_) => &[("Pin or unpin group", "sidebar.pinGroup")],
         Row::More(_) | Row::MoreGroup(_) => &[],
     }
@@ -952,24 +953,40 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     .arg
                     .as_deref()
                     .and_then(|arg| arg.strip_prefix("group:")?.parse::<u64>().ok())
-                    .or_else(|| match rows.get(selected)? {
-                        Row::Group(group) | Row::MoreGroup(group) => Some(*group),
-                        Row::Session(session) => {
-                            cx.model.session_group(*session).map(session_group_key)
-                        }
-                        _ => None,
+                    .or_else(|| {
+                        state.by_group.then(|| match rows.get(selected)? {
+                            Row::Group(group) | Row::MoreGroup(group) => Some(*group),
+                            _ => None,
+                        })?
                     });
                 if let Some(group) = group.filter(|group| *group != 0) {
-                    if !state.pinned_groups.remove(&group) {
+                    let pinned = !state.pinned_groups.remove(&group);
+                    if pinned {
                         state.pinned_groups.insert(group);
                     }
                     state.shape_revision += 1;
                     state.cursor = Some(Row::Group(group));
-                    return vec![Action::Effect(Effect::SavePrefs)];
+                    let name = cx
+                        .model
+                        .sessions()
+                        .find_map(|session| {
+                            cx.model
+                                .session_group(session.id)
+                                .filter(|name| session_group_key(name) == group)
+                        })
+                        .unwrap_or("custom group");
+                    let state_word = if pinned { "Pinned" } else { "Unpinned" };
+                    return vec![
+                        Action::Effect(Effect::SavePrefs),
+                        Action::Notify(Notice {
+                            level: NoticeLevel::Success,
+                            text: format!("{state_word} group {name}."),
+                        }),
+                    ];
                 }
                 return vec![Action::Notify(Notice {
                     level: NoticeLevel::Info,
-                    text: "Choose a custom group to pin.".into(),
+                    text: "Select a custom group heading to pin.".into(),
                 })];
             }
             "sidebar.pin" => {
@@ -1736,7 +1753,7 @@ pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
 
 #[cfg(test)]
 mod tests {
-    use super::{INITIAL_SESSIONS, Row, rows, sessions_in_order};
+    use super::{INITIAL_SESSIONS, Row, menu_items, rows, sessions_in_order};
     use crate::app::{Action, Effect, update};
     use crate::commands::Command;
     use crate::testing::{booted, press, render, type_text};
@@ -2090,6 +2107,37 @@ mod tests {
         );
         assert_eq!(rows(&state.sidebar, &state.model)[0], Row::Group(alpha));
         assert!(!state.prefs().pinned_groups.contains(&zulu));
+    }
+
+    #[test]
+    fn ungrouped_does_not_offer_group_pinning() {
+        assert!(menu_items(Row::Group(0)).is_empty());
+    }
+
+    #[test]
+    fn the_palette_pin_command_requires_a_visible_group_heading() {
+        let mut state = booted(100, 30);
+        press(&mut state, "ctrl+b");
+        let session = state.model.active.unwrap();
+        assert!(state.model.set_session_group(session, "Release"));
+
+        let effects = update(
+            &mut state,
+            Action::Command(Command::new("sidebar.pinGroup")),
+        );
+        assert!(effects.is_empty());
+        assert!(state.prefs().pinned_groups.is_empty());
+
+        update(&mut state, Action::Command(Command::new("sidebar.group")));
+        update(&mut state, Action::Command(Command::new("sidebar.group")));
+        let key = crate::model::session_group_key("Release");
+        state.sidebar.cursor = Some(Row::Group(key));
+        let effects = update(
+            &mut state,
+            Action::Command(Command::new("sidebar.pinGroup")),
+        );
+        assert_eq!(effects, vec![Effect::SavePrefs]);
+        assert!(state.prefs().pinned_groups.contains(&key));
     }
 
     #[test]
