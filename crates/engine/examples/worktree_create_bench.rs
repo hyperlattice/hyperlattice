@@ -1,0 +1,73 @@
+use hl_engine::{process::git_command, worktree};
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+fn run_git(cwd: &Path, args: &[&str]) -> bool {
+    git_command()
+        .current_dir(cwd)
+        .args(args)
+        .output()
+        .is_ok_and(|output| output.status.success())
+}
+
+fn cleanup(root: &Path, branch: &str, target: &Path) {
+    let target_text = target.to_string_lossy().into_owned();
+    let _ = run_git(root, &["worktree", "remove", "--force", &target_text]);
+    let _ = run_git(root, &["branch", "-D", branch]);
+}
+
+fn clean(target: &Path) -> bool {
+    git_command()
+        .current_dir(target)
+        .args(["status", "--short"])
+        .output()
+        .is_ok_and(|output| output.status.success() && output.stdout.is_empty())
+}
+
+fn main() {
+    let mut args = std::env::args().skip(1);
+    let root = PathBuf::from(
+        args.next()
+            .expect("usage: worktree_create_bench ROOT COUNT direct|cached"),
+    );
+    let count: usize = args.next().expect("count").parse().unwrap();
+    let cached = match args.next().as_deref() {
+        Some("direct") => false,
+        Some("cached") => true,
+        other => panic!("unknown mode {other:?}"),
+    };
+    for index in 0..count {
+        let branch = format!("wtbench-{}-{}", std::process::id(), index);
+        let target = root.join(".worktrees").join(&branch);
+        let started = Instant::now();
+        let created = if cached {
+            worktree::create(&root, &branch, &target)
+        } else {
+            let target_text = target.to_string_lossy().into_owned();
+            let output = git_command()
+                .current_dir(&root)
+                .args(["worktree", "add", "-b", &branch, &target_text])
+                .output();
+            match output {
+                Ok(output) if output.status.success() => Ok(()),
+                Ok(output) => Err(String::from_utf8_lossy(&output.stderr).trim().to_owned()),
+                Err(error) => Err(error.to_string()),
+            }
+        };
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        match created {
+            Ok(()) => {
+                println!(
+                    "{{\"iteration\":{index},\"elapsed_ms\":{elapsed_ms:.3},\"clean\":{}}}",
+                    clean(&target)
+                );
+            }
+            Err(error) => {
+                println!("{{\"iteration\":{index},\"error\":{error:?}}}");
+            }
+        }
+        if std::env::var_os("HL_WTBENCH_KEEP").is_none() {
+            cleanup(&root, &branch, &target);
+        }
+    }
+}

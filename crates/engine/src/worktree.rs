@@ -1,0 +1,553 @@
+use crate::process::git_command;
+use sha2::{Digest as _, Sha256};
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+
+struct CheckoutCache {
+    files: PathBuf,
+    index: PathBuf,
+}
+
+pub fn create(root: &Path, branch: &str, target: &Path) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(cache) = prepare_cache(root) {
+            return create_cached(root, branch, target, &cache);
+        }
+    }
+
+    let output = git_command()
+        .current_dir(root)
+        .args(["worktree", "add", "-b", branch])
+        .arg(target)
+        .output();
+    match output {
+        Ok(output) if output.status.success() => Ok(()),
+        Ok(output) => Err(command_error(&output)),
+        Err(error) => Err(format!("could not run git worktree: {error}")),
+    }
+}
+
+fn command_error(output: &std::process::Output) -> String {
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+    if stderr.is_empty() {
+        format!("git exited with {}", output.status)
+    } else {
+        stderr
+    }
+}
+
+fn git_stdout(root: &Path, args: &[&str]) -> Option<String> {
+    let output = git_command().current_dir(root).args(args).output().ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+#[cfg(target_os = "macos")]
+fn prepare_cache(root: &Path) -> Option<CheckoutCache> {
+    let commit = git_stdout(root, &["rev-parse", "HEAD^{commit}"])?;
+    if git_stdout(root, &["rev-parse", "--show-object-format"])? != "sha1" {
+        return None;
+    }
+    let common = git_stdout(
+        root,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )?;
+    let version = git_stdout(root, &["version"])?;
+    let config = git_stdout(root, &["config", "--show-origin", "--list"])?;
+    if config.lines().any(|line| {
+        line.to_lowercase()
+            .contains("extensions.worktreeconfig=true")
+    }) {
+        return None;
+    }
+
+    let mut hash = Sha256::new();
+    hash.update(commit.as_bytes());
+    hash.update([0]);
+    hash.update(version.as_bytes());
+    hash.update([0]);
+    hash.update(config.as_bytes());
+    let key = format!("{}-{}", commit, hex(&hash.finalize()[..8]));
+    let parent = PathBuf::from(common).join("hl-checkout-cache-v2");
+    let bucket = parent.join(&key);
+    let files = bucket.join("files");
+    let index = bucket.join("index");
+    if files.is_dir() && index.is_file() {
+        return Some(CheckoutCache { files, index });
+    }
+
+    std::fs::create_dir_all(&parent).ok()?;
+    let unique = format!("{}-{}", key, std::process::id());
+    let staging = parent.join(format!(".tmp-{unique}"));
+    let staging_files = staging.join("files");
+    let staging_index = staging.join("index");
+    let _ = std::fs::remove_dir_all(&staging);
+    std::fs::create_dir_all(&staging_files).ok()?;
+
+    let mut command = git_command();
+    command.current_dir(root);
+    for setting in [
+        "index.version=2",
+        "index.skipHash=false",
+        "core.splitIndex=false",
+        "core.untrackedCache=false",
+        "core.fsmonitor=false",
+        "core.sparseCheckout=false",
+        "core.hooksPath=/dev/null",
+        "checkout.workers=0",
+    ] {
+        command.arg("-c").arg(setting);
+    }
+    let populated = command
+        .args(["read-tree", "--reset", "-u", &commit])
+        .env("GIT_INDEX_FILE", &staging_index)
+        .env("GIT_WORK_TREE", &staging_files)
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|_| restat_index_file(&staging_index, &staging_index, &staging_files, false));
+
+    if populated.is_none() {
+        let _ = std::fs::remove_dir_all(&staging);
+        return None;
+    }
+    if std::fs::rename(&staging, &bucket).is_err() {
+        let _ = std::fs::remove_dir_all(&staging);
+        if !files.is_dir() || !index.is_file() {
+            return None;
+        }
+    }
+    Some(CheckoutCache { files, index })
+}
+
+#[cfg(target_os = "macos")]
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+#[cfg(target_os = "macos")]
+fn create_cached(
+    root: &Path,
+    branch: &str,
+    target: &Path,
+    cache: &CheckoutCache,
+) -> Result<(), String> {
+    let output = git_command()
+        .current_dir(root)
+        .args(["worktree", "add", "--no-checkout", "-b", branch])
+        .arg(target)
+        .output()
+        .map_err(|error| format!("could not run git worktree: {error}"))?;
+    if !output.status.success() {
+        return Err(command_error(&output));
+    }
+
+    if let Err(error) = clone_checkout(&cache.files, target) {
+        if reset_hard(target) {
+            return Ok(());
+        }
+        return Err(error);
+    }
+
+    let Some(index) = worktree_index(target) else {
+        return Err("could not locate the worktree index".into());
+    };
+    if restat_index_file(&cache.index, &index, target, true).is_some() {
+        return Ok(());
+    }
+    if reset_hard(target) {
+        Ok(())
+    } else {
+        Err("could not initialize the worktree index".into())
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn worktree_index(target: &Path) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(target.join(".git")).ok()?;
+    let gitdir = text.trim().strip_prefix("gitdir: ")?;
+    let path = PathBuf::from(gitdir);
+    let path = if path.is_absolute() {
+        path
+    } else {
+        target.join(path)
+    };
+    Some(path.join("index"))
+}
+
+#[cfg(target_os = "macos")]
+fn reset_hard(target: &Path) -> bool {
+    git_command()
+        .current_dir(target)
+        .args(["reset", "--hard"])
+        .output()
+        .is_ok_and(|output| output.status.success())
+}
+
+#[cfg(target_os = "macos")]
+fn clone_checkout(cache: &Path, target: &Path) -> Result<(), String> {
+    let parent = target
+        .parent()
+        .ok_or_else(|| "worktree target has no parent directory".to_owned())?;
+    let name = target
+        .file_name()
+        .ok_or_else(|| "worktree target has no directory name".to_owned())?;
+    let mut clone_name = OsString::from(".");
+    clone_name.push(name);
+    clone_name.push(format!(".hl-clone-{}", std::process::id()));
+    let clone = parent.join(&clone_name);
+    let _ = std::fs::remove_dir_all(&clone);
+
+    let clone_result = std::fs::File::open(cache)
+        .and_then(|source| {
+            std::fs::File::open(parent).map(|destination_parent| (source, destination_parent))
+        })
+        .and_then(|(source, destination_parent)| {
+            rustix::fs::fclonefileat(
+                &source,
+                &destination_parent,
+                &clone_name,
+                rustix::fs::CloneFlags::NOFOLLOW,
+            )
+            .map_err(std::io::Error::from)
+        });
+    if let Err(error) = clone_result {
+        let _ = std::fs::remove_dir_all(&clone);
+        return Err(format!("could not clone the cached checkout: {error}"));
+    }
+
+    let original_git = target.join(".git");
+    let cloned_git = clone.join(".git");
+    if let Err(error) = std::fs::rename(&original_git, &cloned_git) {
+        let _ = std::fs::remove_dir_all(&clone);
+        return Err(format!("could not move worktree git metadata: {error}"));
+    }
+    if let Err(error) = std::fs::remove_dir(target) {
+        let _ = std::fs::rename(&cloned_git, &original_git);
+        let _ = std::fs::remove_dir_all(&clone);
+        return Err(format!(
+            "could not clear the new worktree directory: {error}"
+        ));
+    }
+    if let Err(error) = std::fs::rename(&clone, target) {
+        let _ = std::fs::create_dir(target);
+        let _ = std::fs::rename(&cloned_git, &original_git);
+        let _ = std::fs::remove_dir_all(&clone);
+        return Err(format!(
+            "could not move the cloned checkout into place: {error}"
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+mod index {
+    use sha1::{Digest as _, Sha1};
+    use std::collections::HashSet;
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::fs::MetadataExt as _;
+    use std::path::{Path, PathBuf};
+
+    const ENTRY_FIXED_BYTES: usize = 62;
+    const SHA1_BYTES: usize = 20;
+    const MODE_TYPE_MASK: u32 = 0o170000;
+    const MODE_REGULAR: u32 = 0o100000;
+    const MODE_SYMLINK: u32 = 0o120000;
+    const MODE_DIRECTORY: u32 = 0o040000;
+    const MODE_GITLINK: u32 = 0o160000;
+    const FLAG_ASSUME_VALID: u16 = 0x8000;
+    const FLAG_EXTENDED: u16 = 0x4000;
+    const FLAG_STAGE: u16 = 0x3000;
+    const FLAG_NAME_LENGTH: u16 = 0x0fff;
+    const EXTENDED_SKIP_WORKTREE: u16 = 0x4000;
+
+    struct ParsedIndex {
+        bytes: Vec<u8>,
+        entries: Vec<(usize, Vec<u8>)>,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Kind {
+        File,
+        Executable,
+        Symlink,
+        Directory,
+        Other,
+    }
+
+    struct EntryStat {
+        ctime_seconds: u32,
+        ctime_nanoseconds: u32,
+        mtime_seconds: u32,
+        mtime_nanoseconds: u32,
+        dev: u32,
+        ino: u32,
+        uid: u32,
+        gid: u32,
+        size: u32,
+        kind: Kind,
+    }
+
+    fn u16_at(bytes: &[u8], offset: usize) -> u16 {
+        u16::from_be_bytes([bytes[offset], bytes[offset + 1]])
+    }
+
+    fn u32_at(bytes: &[u8], offset: usize) -> u32 {
+        u32::from_be_bytes([
+            bytes[offset],
+            bytes[offset + 1],
+            bytes[offset + 2],
+            bytes[offset + 3],
+        ])
+    }
+
+    fn write_u32(bytes: &mut [u8], offset: usize, value: u32) {
+        bytes[offset..offset + 4].copy_from_slice(&value.to_be_bytes());
+    }
+
+    fn parse(bytes: Vec<u8>) -> Option<ParsedIndex> {
+        if bytes.len() < 12 + SHA1_BYTES || bytes[..4] != *b"DIRC" {
+            return None;
+        }
+        let version = u32_at(&bytes, 4);
+        if version != 2 && version != 3 {
+            return None;
+        }
+        let checksum = Sha1::digest(&bytes[..bytes.len() - SHA1_BYTES]);
+        if checksum.as_slice() != &bytes[bytes.len() - SHA1_BYTES..] {
+            return None;
+        }
+        let count = u32_at(&bytes, 8) as usize;
+        let mut entries = Vec::with_capacity(count);
+        let mut offset = 12usize;
+        for _ in 0..count {
+            if offset + ENTRY_FIXED_BYTES > bytes.len() - SHA1_BYTES {
+                return None;
+            }
+            let flags = u16_at(&bytes, offset + 60);
+            if flags & (FLAG_ASSUME_VALID | FLAG_STAGE) != 0 {
+                return None;
+            }
+            let mut name_start = offset + ENTRY_FIXED_BYTES;
+            if flags & FLAG_EXTENDED != 0 {
+                if version < 3 || u16_at(&bytes, name_start) & EXTENDED_SKIP_WORKTREE != 0 {
+                    return None;
+                }
+                name_start += 2;
+            }
+            let name_length = usize::from(flags & FLAG_NAME_LENGTH);
+            let name_end = if name_length < usize::from(FLAG_NAME_LENGTH) {
+                let end = name_start.checked_add(name_length)?;
+                if bytes.get(end) != Some(&0) {
+                    return None;
+                }
+                end
+            } else {
+                bytes[name_start..]
+                    .iter()
+                    .position(|byte| *byte == 0)
+                    .map(|position| name_start + position)?
+            };
+            entries.push((offset, bytes[name_start..name_end].to_vec()));
+            offset += (name_end - offset + 8) & !7;
+        }
+        while offset < bytes.len() - SHA1_BYTES {
+            if offset + 8 > bytes.len() - SHA1_BYTES {
+                return None;
+            }
+            if matches!(
+                &bytes[offset..offset + 4],
+                b"link" | b"FSMN" | b"sdir" | b"UNTR"
+            ) {
+                return None;
+            }
+            let length = u32_at(&bytes, offset + 4) as usize;
+            offset = offset.checked_add(8)?.checked_add(length)?;
+        }
+        (offset == bytes.len() - SHA1_BYTES).then_some(ParsedIndex { bytes, entries })
+    }
+
+    fn index_kind(mode: u32) -> Kind {
+        match mode & MODE_TYPE_MASK {
+            MODE_REGULAR if mode & 0o111 != 0 => Kind::Executable,
+            MODE_REGULAR => Kind::File,
+            MODE_SYMLINK => Kind::Symlink,
+            MODE_GITLINK => Kind::Directory,
+            _ => Kind::Other,
+        }
+    }
+
+    fn stat(path: &Path) -> Option<EntryStat> {
+        let metadata = std::fs::symlink_metadata(path).ok()?;
+        let mode = metadata.mode();
+        let kind = match mode & MODE_TYPE_MASK {
+            MODE_REGULAR if mode & 0o111 != 0 => Kind::Executable,
+            MODE_REGULAR => Kind::File,
+            MODE_SYMLINK => Kind::Symlink,
+            MODE_DIRECTORY => Kind::Directory,
+            _ => Kind::Other,
+        };
+        Some(EntryStat {
+            ctime_seconds: metadata.ctime() as u32,
+            ctime_nanoseconds: metadata.ctime_nsec() as u32,
+            mtime_seconds: metadata.mtime() as u32,
+            mtime_nanoseconds: metadata.mtime_nsec() as u32,
+            dev: metadata.dev() as u32,
+            ino: metadata.ino() as u32,
+            uid: metadata.uid(),
+            gid: metadata.gid(),
+            size: metadata.size() as u32,
+            kind,
+        })
+    }
+
+    fn restat(parsed: ParsedIndex, root: &Path, verify: bool) -> Option<Vec<u8>> {
+        let mut bytes = parsed.bytes;
+        let mut files = HashSet::new();
+        for (entry_offset, entry_path) in parsed.entries {
+            let path = root.join(PathBuf::from(OsStr::from_bytes(&entry_path)));
+            let kind = index_kind(u32_at(&bytes, entry_offset + 24));
+            let Some(stat) = stat(&path) else {
+                if kind == Kind::Directory {
+                    continue;
+                }
+                return None;
+            };
+            if stat.kind != kind {
+                return None;
+            }
+            if kind != Kind::Directory && !files.insert((stat.dev, stat.ino)) {
+                return None;
+            }
+            if verify
+                && kind != Kind::Directory
+                && (u32_at(&bytes, entry_offset + 8) != stat.mtime_seconds
+                    || u32_at(&bytes, entry_offset + 12) != stat.mtime_nanoseconds
+                    || u32_at(&bytes, entry_offset + 36) != stat.size)
+            {
+                return None;
+            }
+            write_u32(&mut bytes, entry_offset, stat.ctime_seconds);
+            write_u32(&mut bytes, entry_offset + 4, stat.ctime_nanoseconds);
+            write_u32(&mut bytes, entry_offset + 8, stat.mtime_seconds);
+            write_u32(&mut bytes, entry_offset + 12, stat.mtime_nanoseconds);
+            write_u32(&mut bytes, entry_offset + 16, stat.dev);
+            write_u32(&mut bytes, entry_offset + 20, stat.ino);
+            write_u32(&mut bytes, entry_offset + 28, stat.uid);
+            write_u32(&mut bytes, entry_offset + 32, stat.gid);
+            write_u32(&mut bytes, entry_offset + 36, stat.size);
+        }
+        let checksum_offset = bytes.len() - SHA1_BYTES;
+        let checksum = Sha1::digest(&bytes[..checksum_offset]);
+        bytes[checksum_offset..].copy_from_slice(&checksum);
+        Some(bytes)
+    }
+
+    pub fn restat_file(source: &Path, target: &Path, root: &Path, verify: bool) -> Option<()> {
+        let parsed = parse(std::fs::read(source).ok()?)?;
+        let bytes = restat(parsed, root, verify)?;
+        let temporary = target.with_file_name(format!("index.tmp-{}", std::process::id()));
+        std::fs::write(&temporary, bytes).ok()?;
+        let result = std::fs::rename(&temporary, target);
+        if result.is_err() {
+            let _ = std::fs::remove_file(&temporary);
+        }
+        result.ok()
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn restat_index_file(source: &Path, target: &Path, root: &Path, verify: bool) -> Option<()> {
+    index::restat_file(source, target, root, verify)
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::create;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    fn git(root: &Path, args: &[&str]) {
+        let output = Command::new("git")
+            .current_dir(root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn init_repository(root: &Path) {
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("README.md"), "cached checkout\n").unwrap();
+        std::fs::write(root.join("src/café.txt"), "unicode contents\n").unwrap();
+        git(root, &["init", "-q"]);
+        git(root, &["add", "README.md", "src/café.txt"]);
+        git(
+            root,
+            &[
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "user.name=test",
+                "commit",
+                "-qm",
+                "initial",
+            ],
+        );
+    }
+
+    fn assert_clean_worktree(path: &Path, branch: &str) {
+        assert_eq!(
+            std::fs::read_to_string(path.join("src/café.txt")).unwrap(),
+            "unicode contents\n"
+        );
+        let output = Command::new("git")
+            .current_dir(path)
+            .args(["rev-parse", "--abbrev-ref", "HEAD"])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), branch);
+        let output = Command::new("git")
+            .current_dir(path)
+            .args(["status", "--short"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && output.stdout.is_empty(),
+            "status: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+
+    #[test]
+    fn macos_cached_worktrees_are_complete_and_clean() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        init_repository(&root);
+
+        let first = root.join(".worktrees/first");
+        create(&root, "cached-first", &first).unwrap();
+        assert_clean_worktree(&first, "cached-first");
+
+        let second = root.join(".worktrees/second");
+        create(&root, "cached-second", &second).unwrap();
+        assert_clean_worktree(&second, "cached-second");
+
+        let common = Command::new("git")
+            .current_dir(&root)
+            .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
+            .output()
+            .unwrap();
+        let common = String::from_utf8_lossy(&common.stdout).trim().to_owned();
+        assert!(PathBuf::from(common).join("hl-checkout-cache-v2").is_dir());
+    }
+}

@@ -929,13 +929,9 @@ impl Live {
                     .filter(|b| !b.trim().is_empty())
                     .unwrap_or_else(|| format!("hl-{}", Utc::now().format("%m%d-%H%M%S")));
                 let wt_dir = root.join(".worktrees").join(branch.replace('/', "-"));
-                let created = crate::process::git_command()
-                    .current_dir(&root)
-                    .args(["worktree", "add", "-b", &branch])
-                    .arg(&wt_dir)
-                    .output();
+                let created = crate::worktree::create(&root, &branch, &wt_dir);
                 match created {
-                    Ok(output) if output.status.success() => {
+                    Ok(()) => {
                         let meta = SessionMeta {
                             id: SessionId::random(),
                             account,
@@ -964,17 +960,10 @@ impl Live {
                         self.emit_prompt_commands(id);
                         self.start_agent(id, true);
                     }
-                    Ok(output) => {
-                        let err = String::from_utf8_lossy(&output.stderr);
-                        self.notice(
-                            NoticeLevel::Warning,
-                            format!("Could not create worktree: {}", err.trim()),
-                        );
-                    }
                     Err(err) => {
                         self.notice(
                             NoticeLevel::Warning,
-                            format!("Could not run git worktree: {err}"),
+                            format!("Could not create worktree: {err}"),
                         );
                     }
                 }
