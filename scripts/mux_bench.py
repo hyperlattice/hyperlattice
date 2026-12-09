@@ -70,10 +70,12 @@ class RssSampler:
         self.thread = threading.Thread(target=self.loop, daemon=True)
     def sample_once(self):
         tree = process_tree(self.pid)
-        total = sum(statm_rss(pid) for pid in tree)
-        server = statm_rss(self.pid)
-        hwm = sum(proc_vmhwm(pid) for pid in tree)
-        server_hwm = proc_vmhwm(self.pid)
+        rss_by_pid = {pid: statm_rss(pid) for pid in tree}
+        hwm_by_pid = {pid: proc_vmhwm(pid) for pid in tree}
+        total = sum(rss_by_pid.values())
+        server = rss_by_pid.get(self.pid, 0)
+        hwm = sum(hwm_by_pid.values())
+        server_hwm = hwm_by_pid.get(self.pid, 0)
         self.peak = max(self.peak, total)
         self.server_peak = max(self.server_peak, server)
         self.children_peak = max(self.children_peak, total - server)
@@ -417,8 +419,9 @@ def main():
     parser.add_argument('--json-out')
     args = parser.parse_args()
     if args.binary:
-        rows = [one_iteration(args.binary, args.panes, args.bytes_per_pane, args.scrollback, args.workload) for _ in range(args.runs)]
-        result = {'binary': os.path.abspath(args.binary), 'workload': args.workload, 'rows': rows, 'summary': summarize(rows), 'valid': validity(rows)}
+        rows = [one_iteration(args.binary, args.panes, args.bytes_per_pane, args.scrollback, args.workload) for _ in range(args.runs + args.warmup)]
+        rows = rows[args.warmup:]
+        result = {'binary': os.path.abspath(args.binary), 'workload': args.workload, 'warmup_iterations_discarded': args.warmup, 'rows': rows, 'summary': summarize(rows), 'valid': validity(rows)}
     else:
         results = {'baseline': [], 'candidate': []}
         for index in range(args.runs + args.warmup):
@@ -435,9 +438,12 @@ def main():
             'candidate': {'binary': os.path.abspath(args.candidate), 'rows': results['candidate'], 'summary': summarize(results['candidate']), 'valid': validity(results['candidate'])},
         }
         ratios = {}
-        for key, higher_better in [('pane_create_ms', False), ('attach_ms', False), ('mib_per_second', True), ('peak_rss_bytes', False), ('peak_hwm_bytes', False)]:
+        for key, higher_better in [('pane_create_ms', False), ('attach_ms', False), ('mib_per_second', True), ('server_peak_rss_bytes', False), ('server_peak_hwm_bytes', False), ('peak_rss_bytes', False), ('peak_hwm_bytes', False)]:
             base = result['baseline']['summary'][key]['median']
             cand = result['candidate']['summary'][key]['median']
+            if not base or not cand:
+                ratios[key] = None
+                continue
             ratios[key] = (cand / base) if higher_better else (base / cand)
         reasons = []
         for side in ('baseline', 'candidate'):
