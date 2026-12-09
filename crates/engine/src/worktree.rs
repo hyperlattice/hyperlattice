@@ -281,20 +281,39 @@ fn build_cache(root: &Path, context: &CacheContext) -> Option<()> {
 #[derive(Default)]
 struct CacheTasks {
     pending: std::collections::HashSet<String>,
-    handles: Vec<std::thread::JoinHandle<()>>,
+    active: usize,
 }
 
 #[cfg(target_os = "macos")]
-fn cache_tasks() -> &'static std::sync::Mutex<CacheTasks> {
-    static TASKS: std::sync::OnceLock<std::sync::Mutex<CacheTasks>> = std::sync::OnceLock::new();
-    TASKS.get_or_init(std::sync::Mutex::default)
+fn cache_tasks() -> &'static (std::sync::Mutex<CacheTasks>, std::sync::Condvar) {
+    static TASKS: std::sync::OnceLock<(std::sync::Mutex<CacheTasks>, std::sync::Condvar)> =
+        std::sync::OnceLock::new();
+    TASKS.get_or_init(|| (std::sync::Mutex::default(), std::sync::Condvar::new()))
 }
 
 #[cfg(target_os = "macos")]
-fn track_cleanup(task: std::thread::JoinHandle<()>) {
-    if let Ok(mut tasks) = cache_tasks().lock() {
-        tasks.handles.push(task);
+fn spawn_cache_task(name: &str, task: impl FnOnce() + Send + 'static) -> bool {
+    let (tasks, _) = cache_tasks();
+    if let Ok(mut tasks) = tasks.lock() {
+        tasks.active += 1;
+    } else {
+        return false;
     }
+    let spawn = std::thread::Builder::new()
+        .name(name.into())
+        .spawn(move || {
+            task();
+            if let Ok(mut tasks) = cache_tasks().0.lock() {
+                tasks.active -= 1;
+            }
+            cache_tasks().1.notify_all();
+        });
+    if spawn.is_err()
+        && let Ok(mut tasks) = cache_tasks().0.lock()
+    {
+        tasks.active -= 1;
+    }
+    spawn.is_ok()
 }
 
 #[cfg(target_os = "macos")]
@@ -302,46 +321,37 @@ fn schedule_cache_build(root: &Path, context: &CacheContext) {
     let key = format!("{}:{}", context.bucket.display(), context.key);
     let root = root.to_owned();
     let context = context.clone();
-    let spawn = {
-        let Ok(mut tasks) = cache_tasks().lock() else {
+    {
+        let Ok(mut tasks) = cache_tasks().0.lock() else {
             return;
         };
         if !tasks.pending.insert(key.clone()) {
             return;
         }
-        let pending_key = key.clone();
-        std::thread::Builder::new()
-            .name("hyperlattice-worktree-cache".into())
-            .spawn(move || {
-                let _ = build_cache(&root, &context);
-                if let Ok(mut tasks) = cache_tasks().lock() {
-                    tasks.pending.remove(&pending_key);
-                }
-            })
-    };
-    match spawn {
-        Ok(handle) => track_cleanup(handle),
-        Err(_) => {
-            if let Ok(mut tasks) = cache_tasks().lock() {
-                tasks.pending.remove(&key);
-            }
+    }
+    let pending_key = key.clone();
+    if !spawn_cache_task("hyperlattice-worktree-cache", move || {
+        let _ = build_cache(&root, &context);
+        if let Ok(mut tasks) = cache_tasks().0.lock() {
+            tasks.pending.remove(&pending_key);
         }
+    }) && let Ok(mut tasks) = cache_tasks().0.lock()
+    {
+        tasks.pending.remove(&key);
     }
 }
 
 #[cfg(target_os = "macos")]
 pub fn drain_cache_tasks() {
-    loop {
-        let handles: Vec<_> = cache_tasks()
-            .lock()
-            .map(|mut tasks| tasks.handles.drain(..).collect())
-            .unwrap_or_default();
-        if handles.is_empty() {
+    let (tasks, finished) = cache_tasks();
+    let Ok(mut tasks) = tasks.lock() else {
+        return;
+    };
+    while tasks.active > 0 {
+        let Ok(waited) = finished.wait(tasks) else {
             return;
-        }
-        for handle in handles {
-            let _ = handle.join();
-        }
+        };
+        tasks = waited;
     }
 }
 
@@ -711,14 +721,10 @@ fn prune_caches(parent: &Path, current: &str) {
             entry.file_name().to_string_lossy(),
             std::process::id()
         ));
-        if std::fs::rename(entry.path(), &trash).is_ok()
-            && let Ok(handle) = std::thread::Builder::new()
-                .name("hyperlattice-worktree-cache-cleanup".into())
-                .spawn(move || {
-                    let _ = std::fs::remove_dir_all(trash);
-                })
-        {
-            track_cleanup(handle);
+        if std::fs::rename(entry.path(), &trash).is_ok() {
+            spawn_cache_task("hyperlattice-worktree-cache-cleanup", move || {
+                let _ = std::fs::remove_dir_all(trash);
+            });
         }
     }
 }
@@ -757,14 +763,10 @@ fn discard_cache_entry(cache: &CacheEntry) {
         name.to_string_lossy(),
         std::process::id()
     ));
-    if std::fs::rename(&directory, &trash).is_ok()
-        && let Ok(handle) = std::thread::Builder::new()
-            .name("hyperlattice-worktree-cache-cleanup".into())
-            .spawn(move || {
-                let _ = std::fs::remove_dir_all(trash);
-            })
-    {
-        track_cleanup(handle);
+    if std::fs::rename(&directory, &trash).is_ok() {
+        spawn_cache_task("hyperlattice-worktree-cache-cleanup", move || {
+            let _ = std::fs::remove_dir_all(trash);
+        });
     }
 }
 
