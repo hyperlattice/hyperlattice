@@ -9,6 +9,7 @@ pub mod orchestration_context_codec;
 pub mod orchestration_entry_codec;
 pub mod orchestration_update_codec;
 pub mod protocol;
+pub mod search;
 pub mod session;
 pub mod usage;
 
@@ -66,5 +67,6 @@ pub use protocol::{
     Attachment, EngineCommand, EngineEvent, HistorySearchHit, NativeLaunch, Notice, NoticeLevel,
     PromptCommand, SessionSetting, Snapshot,
 };
+pub use search::{fold_search_text, fold_search_text_mapped, fold_search_text_owned};
 pub use session::{Project, SessionConfig, SessionMeta, SessionStatus};
 pub use usage::{TokenSpend, UsageState, UsageWindow};

@@ -1,4 +1,5 @@
 use crate::ids::{RequestId, ToolCallId};
+use crate::search::{fold_search_text, fold_search_text_owned};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -299,9 +300,7 @@ fn content_search_text(out: &mut String, content: &[ToolContent]) {
 }
 
 pub fn event_matches_search(event: &AgentEvent, query: &str) -> bool {
-    event_search_text(event)
-        .to_lowercase()
-        .contains(&query.to_lowercase())
+    fold_search_text_owned(event_search_text(event)).contains(&fold_search_text(query))
 }
 
 pub fn event_search_text(event: &AgentEvent) -> String {

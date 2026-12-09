@@ -2637,18 +2637,13 @@ fn transcript_snippet(events: &[hl_core::AgentEvent], query: &str) -> Option<Str
 }
 
 fn snippet_at(text: &str, query: &str) -> Option<String> {
-    let query = query.to_lowercase();
-    let mut folded = String::new();
-    let mut original_starts = Vec::new();
-    let mut chars = text.char_indices().peekable();
-    while let Some((original_start, ch)) = chars.next() {
-        original_starts.push((folded.len(), original_start));
-        if ch == 'Σ' && !chars.peek().is_some_and(|(_, next)| next.is_alphabetic()) {
-            folded.push('ς');
-        } else {
-            folded.extend(ch.to_lowercase());
-        }
-    }
+    let query = hl_core::fold_search_text(query);
+    let (folded, map) = if text.is_ascii() {
+        (text.to_ascii_lowercase(), None)
+    } else {
+        let (folded, map) = hl_core::fold_search_text_mapped(text);
+        (folded, Some(map))
+    };
     let at = folded.find(&query)?;
     let bytes = folded.as_bytes();
     let line_start = memchr::memrchr(b'\n', &bytes[..at]).map_or(0, |index| index + 1);
@@ -2662,15 +2657,20 @@ fn snippet_at(text: &str, query: &str) -> Option<String> {
     while !folded.is_char_boundary(stop) {
         stop += 1;
     }
-    let original_start = original_starts
-        .iter()
-        .rev()
-        .find(|(folded_start, _)| *folded_start <= start)
-        .map_or(0, |(_, original_start)| *original_start);
-    let original_end = original_starts
-        .iter()
-        .find(|(folded_start, _)| *folded_start >= stop)
-        .map_or(text.len(), |(_, original_start)| *original_start);
+    let (original_start, original_end) = if let Some(map) = map {
+        (
+            map.iter()
+                .rev()
+                .find(|(folded_start, _, _)| *folded_start <= start)
+                .map_or(0, |(_, original_start, _)| *original_start),
+            map.iter()
+                .rev()
+                .find(|(folded_start, _, _)| *folded_start < stop)
+                .map_or(text.len(), |(_, _, original_end)| *original_end),
+        )
+    } else {
+        (start, stop)
+    };
     let body: String = text[original_start..original_end]
         .chars()
         .map(|ch| {
@@ -2694,7 +2694,7 @@ fn snippet_at(text: &str, query: &str) -> Option<String> {
 
 fn session_search_cache_key(query: &str, sessions: &[&SessionMeta], engine: EngineKind) -> String {
     let mut hash = Sha256::new();
-    hash.update(b"hyperlattice-session-search-v2\0");
+    hash.update(b"hyperlattice-session-search-v3\0");
     hash.update(match engine {
         EngineKind::Live => b"live\0".as_slice(),
         EngineKind::Fake => b"fake\0".as_slice(),
@@ -3671,6 +3671,7 @@ mod tests {
     fn transcript_search_normalizes_unicode_case_on_both_sides() {
         let event = hl_core::AgentEvent::UserMessage("une école publique".into());
         assert!(hl_core::event_matches_search(&event, "ÉCOLE"));
+        assert!(hl_core::event_matches_search(&event, "ecole"));
     }
 
     #[test]
@@ -3699,6 +3700,10 @@ mod tests {
         );
         assert_eq!(
             snippet_at("aller au CAFÉ maintenant", "café").as_deref(),
+            Some("aller au CAFÉ maintenant")
+        );
+        assert_eq!(
+            snippet_at("aller au CAFÉ maintenant", "cafe").as_deref(),
             Some("aller au CAFÉ maintenant")
         );
         assert_eq!(

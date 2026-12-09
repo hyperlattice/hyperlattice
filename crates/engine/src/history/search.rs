@@ -1,6 +1,8 @@
 use super::{FileFingerprint, Found, MAX_HISTORY_LINE_BYTES, Source, claude, codex, cursor, devin};
 use chrono::{DateTime, Utc};
-use hl_core::{AgentEvent, HistorySearchHit, SessionId, ToolContent};
+use hl_core::{
+    AgentEvent, HistorySearchHit, SessionId, ToolContent, fold_search_text, fold_search_text_mapped,
+};
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hasher};
@@ -37,10 +39,21 @@ enum Revision {
     Missing,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Text {
     original: String,
     folded: String,
+    original_ascii: bool,
+}
+
+impl Default for Text {
+    fn default() -> Self {
+        Self {
+            original: String::new(),
+            folded: String::new(),
+            original_ascii: true,
+        }
+    }
 }
 
 impl Text {
@@ -49,18 +62,25 @@ impl Text {
         if text.is_empty() {
             return;
         }
+        self.original_ascii &= text.is_ascii();
         self.original.push_str(text);
         self.original.push('\n');
-        let start = self.folded.len();
-        self.folded.push_str(text);
-        self.folded.push('\n');
-        self.folded[start..].make_ascii_lowercase();
+        if text.is_ascii() {
+            let start = self.folded.len();
+            self.folded.push_str(text);
+            self.folded.push('\n');
+            self.folded[start..].make_ascii_lowercase();
+        } else {
+            self.folded.push_str(&fold_search_text(text));
+            self.folded.push('\n');
+        }
     }
 
     fn extend(&mut self, other: Text) {
         if self.original.is_empty() {
             *self = other;
         } else {
+            self.original_ascii &= other.original_ascii;
             self.original.push_str(&other.original);
             self.folded.push_str(&other.folded);
         }
@@ -206,7 +226,7 @@ pub fn search_uncached(found: &[Found], query: &str, limit: usize) -> Vec<Search
 }
 
 fn retitle(mut doc: Doc, found: &Found) -> Doc {
-    doc.title_folded = found.title.to_ascii_lowercase();
+    doc.title_folded = fold_search_text(&found.title);
     doc.title = found.title.clone();
     doc.updated_at = found.updated_at;
     doc
@@ -243,7 +263,7 @@ fn empty_doc(found: &Found, revision: Revision) -> Doc {
         session: found.session_id(),
         source: found.source.clone(),
         title: found.title.clone(),
-        title_folded: found.title.to_ascii_lowercase(),
+        title_folded: fold_search_text(&found.title),
         updated_at: found.updated_at,
         revision,
         committed: Text::default(),
@@ -446,45 +466,40 @@ fn push_content(out: &mut Text, content: &[ToolContent]) {
     }
 }
 
-enum Matcher {
-    Ascii(Box<memchr::memmem::Finder<'static>>),
-    Unicode(String),
+struct Matcher {
+    exact: String,
+    finder: memchr::memmem::Finder<'static>,
 }
 
 impl Matcher {
     fn new(query: &str) -> Self {
-        if query.is_ascii() {
-            Self::Ascii(Box::new(
-                memchr::memmem::Finder::new(query.to_ascii_lowercase().as_bytes()).into_owned(),
-            ))
-        } else {
-            Self::Unicode(query.to_lowercase())
+        Self {
+            exact: query.to_lowercase(),
+            finder: memchr::memmem::Finder::new(fold_search_text(query).as_bytes()).into_owned(),
         }
     }
 
     fn hit(&self, doc: &Doc) -> Option<SearchHit> {
-        let (title_match, snippet) = match self {
-            Self::Ascii(finder) => {
-                let title_match = finder.find(doc.title_folded.as_bytes()).is_some();
-                let snippet = [&doc.committed, &doc.pending].into_iter().find_map(|text| {
-                    finder
-                        .find(text.folded.as_bytes())
-                        .map(|at| snippet(&text.original, at, finder.needle().len()))
-                });
-                (title_match, snippet)
+        let title_match = self.finder.find(doc.title_folded.as_bytes()).is_some();
+        let mut body_match = false;
+        let mut snippet = None;
+        for text in [&doc.committed, &doc.pending] {
+            let Some(at) = self.finder.find(text.folded.as_bytes()) else {
+                continue;
+            };
+            body_match = true;
+            if text.original_ascii {
+                snippet = Some(snippet_at(&text.original, at, self.finder.needle().len()));
+            } else {
+                let lowered = text.original.to_lowercase();
+                snippet = lowered
+                    .find(self.exact.as_str())
+                    .map(|at| snippet_at(&lowered, at, self.exact.len()))
+                    .or_else(|| mapped_snippet(&text.original, at, self.finder.needle().len()));
             }
-            Self::Unicode(query) => {
-                let title_match = doc.title.to_lowercase().contains(query.as_str());
-                let snippet = [&doc.committed, &doc.pending].into_iter().find_map(|text| {
-                    let lowered = text.original.to_lowercase();
-                    lowered
-                        .find(query.as_str())
-                        .map(|at| snippet(&lowered, at, query.len()))
-                });
-                (title_match, snippet)
-            }
-        };
-        (title_match || snippet.is_some()).then(|| SearchHit {
+            break;
+        }
+        (title_match || body_match).then(|| SearchHit {
             session: doc.session,
             title: doc.title.clone(),
             updated_at: doc.updated_at,
@@ -494,7 +509,27 @@ impl Matcher {
     }
 }
 
-fn snippet(text: &str, at: usize, len: usize) -> String {
+fn mapped_snippet(text: &str, folded_at: usize, folded_len: usize) -> Option<String> {
+    let (_, map) = fold_search_text_mapped(text);
+    let original_start = map
+        .iter()
+        .rev()
+        .find(|(at, _, _)| *at <= folded_at)
+        .map(|(_, start, _)| *start)?;
+    let end = folded_at + folded_len;
+    let original_end = map
+        .iter()
+        .rev()
+        .find(|(at, _, _)| *at < end)
+        .map(|(_, _, end)| *end)?;
+    Some(snippet_at(
+        text,
+        original_start,
+        original_end.saturating_sub(original_start),
+    ))
+}
+
+fn snippet_at(text: &str, at: usize, len: usize) -> String {
     let line_start = memchr::memrchr(b'\n', &text.as_bytes()[..at]).map_or(0, |index| index + 1);
     let line_end = memchr::memchr(b'\n', &text.as_bytes()[at + len..])
         .map_or(text.len(), |index| at + len + index);
@@ -866,5 +901,12 @@ mod tests {
         assert_eq!(hits[0].title, "ÜBERPRÜFE café title");
         assert_eq!(hits[1].snippet.as_deref(), Some("überprüfe den café"));
         assert_eq!(index.search("CAFÉ", 1).len(), 1);
+        let hits = index.search("uberprufe", 10);
+        assert_eq!(hits.len(), 2);
+        assert!(hits.iter().any(|hit| hit.title == "ÜBERPRÜFE café title"));
+        assert!(
+            hits.iter()
+                .any(|hit| hit.snippet.as_deref() == Some("Überprüfe den Café"))
+        );
     }
 }
