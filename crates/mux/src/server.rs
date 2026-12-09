@@ -5,7 +5,7 @@ use crate::model::{
 };
 use crate::render::{
     Snapshot, SnapshotPane, capture_html, capture_text, capture_vt, compress_encoded_snapshot,
-    encode_snapshot, pane_rows,
+    compress_encoded_snapshot_zstd_with, encode_snapshot, pane_rows, snapshot_zstd_compressor,
 };
 use crate::wire::{
     self, AttachAccept, ClipboardContents, CreatedPane, CreatedSession, Frame, MAX_CLIPBOARD_BYTES,
@@ -1201,6 +1201,7 @@ impl ServerState {
             capabilities: vec![
                 "pane_scrollback".into(),
                 wire::CAPABILITY_SNAPSHOT_LZ4.into(),
+                wire::CAPABILITY_SNAPSHOT_ZSTD.into(),
                 wire::CAPABILITY_CAPTURE_ZSTD.into(),
             ],
             pid: std::process::id(),
@@ -1257,6 +1258,10 @@ async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result
         .capabilities
         .iter()
         .any(|capability| capability == wire::CAPABILITY_SNAPSHOT_LZ4);
+    let snapshot_zstd = hello
+        .capabilities
+        .iter()
+        .any(|capability| capability == wire::CAPABILITY_SNAPSHOT_ZSTD);
     let capture_zstd = hello
         .capabilities
         .iter()
@@ -1299,6 +1304,7 @@ async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result
                         envelope.op,
                         outgoing.clone(),
                         snapshot_lz4,
+                        snapshot_zstd,
                         capture_zstd,
                     )
                     .await
@@ -1356,6 +1362,7 @@ async fn handle_request(
     op: Request,
     outgoing: mpsc::Sender<Frame>,
     snapshot_lz4: bool,
+    snapshot_zstd: bool,
     capture_zstd: bool,
 ) -> Result<Response> {
     match op {
@@ -1537,6 +1544,7 @@ async fn handle_request(
                 accepted.session.clone(),
                 outgoing,
                 snapshot_lz4,
+                snapshot_zstd,
             ));
             Ok(Response::Attach(accepted))
         }
@@ -4005,10 +4013,16 @@ pub async fn render_attached(
     session_id: SessionId,
     outgoing: mpsc::Sender<Frame>,
     snapshot_lz4: bool,
+    snapshot_zstd: bool,
 ) {
     let mut interval = tokio::time::interval(std::time::Duration::from_millis(16));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last = None;
+    let mut zstd_compressor = if snapshot_zstd {
+        snapshot_zstd_compressor()
+    } else {
+        None
+    };
     loop {
         if outgoing.is_closed() {
             break;
@@ -4018,7 +4032,18 @@ pub async fn render_attached(
             Some((version, Some(snapshot))) => {
                 last = Some(version);
                 let payload = encode_snapshot(&snapshot);
-                let frame = if snapshot_lz4 {
+                let zstd_compressed = zstd_compressor
+                    .as_mut()
+                    .and_then(|compressor| {
+                        compress_encoded_snapshot_zstd_with(compressor, &payload)
+                    })
+                    .filter(|compressed| compressed.len() < payload.len());
+                let frame = if let Some(compressed) = zstd_compressed {
+                    Frame {
+                        kind: wire::FRAME_SNAPSHOT_ZSTD,
+                        payload: compressed,
+                    }
+                } else if snapshot_lz4 {
                     let compressed = compress_encoded_snapshot(&payload);
                     if compressed.len() < payload.len() {
                         Frame {

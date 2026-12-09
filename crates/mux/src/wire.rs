@@ -16,8 +16,10 @@ pub const FRAME_SNAPSHOT: u8 = 7;
 pub const FRAME_EVENT: u8 = 8;
 pub const FRAME_DETACH: u8 = 9;
 pub const FRAME_SNAPSHOT_LZ4: u8 = 10;
+pub const FRAME_SNAPSHOT_ZSTD: u8 = 13;
 
 pub const CAPABILITY_SNAPSHOT_LZ4: &str = "snapshot-lz4";
+pub const CAPABILITY_SNAPSHOT_ZSTD: &str = "snapshot-zstd";
 pub const CAPABILITY_CAPTURE_ZSTD: &str = "capture-zstd";
 
 pub const MAX_FRAME: usize = 96 * 1024 * 1024;
@@ -323,6 +325,7 @@ impl CaptureResult {
                 if decoded.len() > MAX_FRAME {
                     return None;
                 }
+                decoded.shrink_to_fit();
                 Some(decoded)
             }
             _ => None,
