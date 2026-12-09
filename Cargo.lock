@@ -856,6 +856,7 @@ dependencies = [
  "futures-util",
  "hashbrown",
  "portable-pty",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",

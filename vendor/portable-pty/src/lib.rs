@@ -84,6 +84,14 @@ impl Default for PtySize {
     }
 }
 
+/// A readable Unix pty handle that can also be polled or otherwise used as a
+/// borrowed file descriptor.
+#[cfg(unix)]
+pub trait ReadAsFd: std::io::Read + std::os::fd::AsFd + Send {}
+
+#[cfg(unix)]
+impl<T> ReadAsFd for T where T: std::io::Read + std::os::fd::AsFd + Send {}
+
 /// Represents the master/control end of the pty
 pub trait MasterPty: Downcast + Send {
     /// Inform the kernel and thus the child process that the window resized.
@@ -112,6 +120,12 @@ pub trait MasterPty: Downcast + Send {
     /// "know things" to query similar information for themselves.
     #[cfg(unix)]
     fn as_raw_fd(&self) -> Option<unix::RawFd>;
+
+    /// Obtain a readable handle that also exposes its file descriptor.
+    #[cfg(unix)]
+    fn try_clone_poll_reader(&self) -> Result<Box<dyn ReadAsFd>, Error> {
+        anyhow::bail!("master pty does not support pollable readers")
+    }
 
     #[cfg(unix)]
     fn tty_name(&self) -> Option<std::path::PathBuf>;

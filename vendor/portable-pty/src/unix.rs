@@ -1,6 +1,6 @@
 //! Working with pseudo-terminals
 
-use crate::{Child, CommandBuilder, MasterPty, PtyPair, PtySize, PtySystem, SlavePty};
+use crate::{Child, CommandBuilder, MasterPty, PtyPair, PtySize, PtySystem, ReadAsFd, SlavePty};
 use anyhow::{bail, Error};
 use filedescriptor::FileDescriptor;
 use libc::{self, winsize};
@@ -87,6 +87,12 @@ impl std::ops::Deref for PtyFd {
 impl std::ops::DerefMut for PtyFd {
     fn deref_mut(&mut self) -> &mut FileDescriptor {
         &mut self.0
+    }
+}
+
+impl std::os::fd::AsFd for PtyFd {
+    fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        self.0.as_fd()
     }
 }
 
@@ -367,6 +373,11 @@ impl MasterPty for UnixMasterPty {
     }
 
     fn try_clone_reader(&self) -> Result<Box<dyn Read + Send>, Error> {
+        let fd = PtyFd(self.fd.try_clone()?);
+        Ok(Box::new(fd))
+    }
+
+    fn try_clone_poll_reader(&self) -> Result<Box<dyn ReadAsFd>, Error> {
         let fd = PtyFd(self.fd.try_clone()?);
         Ok(Box::new(fd))
     }

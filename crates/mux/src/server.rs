@@ -16,7 +16,7 @@ use eyre::{Context as _, Result, bail, eyre};
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::io::{Read as _, Write as _};
+use std::io::Write as _;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -1792,6 +1792,202 @@ fn get_clipboard(state: &Arc<ServerState>, selection: Option<&str>) -> Result<Re
     }))
 }
 
+fn process_pane_output(
+    core: &Arc<Mutex<PaneCore>>,
+    handle: &Arc<PaneHandle>,
+    state: &Arc<ServerState>,
+    pane: &PaneId,
+    dirty: &Arc<AtomicU64>,
+    bytes: &[u8],
+) {
+    let (replies, title, resize, clipboard_copy) = {
+        let mut core = core.lock().unwrap();
+        core.parser.process(bytes);
+        core.output_bytes += bytes.len() as u64;
+        let callbacks = core.parser.callbacks_mut();
+        let mut replies = std::mem::take(&mut callbacks.reply_chunks);
+        if !callbacks.replies.is_empty() {
+            replies.push(bytes::Bytes::from(std::mem::take(&mut callbacks.replies)));
+        }
+        let title = callbacks.title.take();
+        let resize = callbacks.resize.take();
+        let clipboard_copy = callbacks.copied.take();
+        if let Some(title_update) = &title {
+            core.title = title_update
+                .as_ref()
+                .map(|title_bytes| String::from_utf8_lossy(title_bytes).into_owned());
+        }
+        (replies, title, resize, clipboard_copy)
+    };
+    for reply in replies {
+        if let Some(input) = handle.input_sender() {
+            let _ = input.send(reply);
+        }
+    }
+    if let Some((rows, cols)) = resize {
+        let mut core = core.lock().unwrap();
+        core.rows = rows;
+        core.cols = cols;
+        core.parser.screen_mut().set_size(rows, cols);
+    }
+    dirty.fetch_add(1, Ordering::Relaxed);
+    if let Some(title) = title {
+        let session_id = handle.session_id();
+        let window = window_for_pane(state, &session_id, pane);
+        state.event_for(
+            "pane_title_changed",
+            Some(&session_id),
+            window.as_ref(),
+            Some(pane),
+            serde_json::json!({"title": title.as_ref().map(|bytes| String::from_utf8_lossy(bytes).into_owned())}),
+        );
+    }
+    if let Some((selection, byte_len)) = clipboard_copy {
+        let session_id = handle.session_id();
+        let window = window_for_pane(state, &session_id, pane);
+        state.event_for(
+            "clipboard_changed",
+            Some(&session_id),
+            window.as_ref(),
+            Some(pane),
+            serde_json::json!({"selection": selection, "byte_len": byte_len}),
+        );
+    }
+}
+
+fn complete_pane_exit(
+    status: std::io::Result<portable_pty::ExitStatus>,
+    core: &Arc<Mutex<PaneCore>>,
+    dirty: &Arc<AtomicU64>,
+    handle: &Arc<PaneHandle>,
+    state: &Arc<ServerState>,
+    pane: &PaneId,
+    keep_open: bool,
+) {
+    let code = status.map(|status| status.exit_code() as i32).unwrap_or(1);
+    {
+        let mut core = core.lock().unwrap();
+        if matches!(core.status, PaneStatus::Running) {
+            core.status = PaneStatus::Exited(code);
+        }
+    }
+    dirty.fetch_add(1, Ordering::Relaxed);
+    let session = handle.session_id();
+    let window = window_for_pane(state, &session, pane);
+    state.event_for(
+        "pane_exited",
+        Some(&session),
+        window.as_ref(),
+        Some(pane),
+        serde_json::json!({"exit_status": code}),
+    );
+    if !keep_open {
+        close_pane_by_id(state, pane, false);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_split_pane_threads<R>(
+    mut child: Box<dyn portable_pty::Child + Send + Sync>,
+    mut reader: R,
+    core: Arc<Mutex<PaneCore>>,
+    dirty: Arc<AtomicU64>,
+    pane: PaneId,
+    handle: Arc<PaneHandle>,
+    state: Arc<ServerState>,
+    keep_open: bool,
+) where
+    R: std::io::Read + Send + 'static,
+{
+    {
+        let read_core = Arc::clone(&core);
+        let read_dirty = Arc::clone(&dirty);
+        let pane_for_read = pane.clone();
+        let handle_for_read = Arc::clone(&handle);
+        let state_for_read = Arc::clone(&state);
+        std::thread::spawn(move || {
+            let mut bytes = vec![0_u8; 4 * 1024];
+            loop {
+                let count = match reader.read(&mut bytes) {
+                    Ok(0) | Err(_) => break,
+                    Ok(count) => count,
+                };
+                process_pane_output(
+                    &read_core,
+                    &handle_for_read,
+                    &state_for_read,
+                    &pane_for_read,
+                    &read_dirty,
+                    &bytes[..count],
+                );
+            }
+        });
+    }
+    std::thread::spawn(move || {
+        let status = child.wait();
+        complete_pane_exit(status, &core, &dirty, &handle, &state, &pane, keep_open);
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+fn run_combined_pane_thread<R>(
+    mut child: Box<dyn portable_pty::Child + Send + Sync>,
+    mut reader: R,
+    pidfd: std::os::fd::OwnedFd,
+    core: Arc<Mutex<PaneCore>>,
+    dirty: Arc<AtomicU64>,
+    pane: PaneId,
+    handle: Arc<PaneHandle>,
+    state: Arc<ServerState>,
+    keep_open: bool,
+) where
+    R: portable_pty::ReadAsFd + 'static,
+{
+    use rustix::event::{PollFd, PollFlags, poll};
+
+    let mut bytes = vec![0_u8; 4 * 1024];
+    let mut child_done = false;
+    let mut read_done = false;
+    while !(child_done && read_done) {
+        let mut fds = Vec::with_capacity(2);
+        let read_index = if read_done {
+            None
+        } else {
+            fds.push(PollFd::from_borrowed_fd(reader.as_fd(), PollFlags::IN));
+            Some(fds.len() - 1)
+        };
+        let child_index = if child_done {
+            None
+        } else {
+            fds.push(PollFd::new(&pidfd, PollFlags::IN));
+            Some(fds.len() - 1)
+        };
+        let (read_ready, child_ready) = match poll(&mut fds, None) {
+            Ok(_) => (
+                read_index.is_some_and(|index| !fds[index].revents().is_empty()),
+                child_index.is_some_and(|index| !fds[index].revents().is_empty()),
+            ),
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(_) => (false, true),
+        };
+        drop(fds);
+        if read_ready && !read_done {
+            match reader.read(&mut bytes) {
+                Ok(0) | Err(_) => read_done = true,
+                Ok(count) => {
+                    process_pane_output(&core, &handle, &state, &pane, &dirty, &bytes[..count])
+                }
+            }
+        }
+        if child_ready && !child_done {
+            let status = child.wait();
+            complete_pane_exit(status, &core, &dirty, &handle, &state, &pane, keep_open);
+            child_done = true;
+        }
+    }
+}
+
 fn spawn_process(
     state: &Arc<ServerState>,
     session: &SessionId,
@@ -1808,7 +2004,13 @@ fn spawn_process(
             pixel_height: 0,
         })
         .map_err(|err| eyre!(err.to_string()))?;
-    let mut reader = pty
+    #[cfg(target_os = "linux")]
+    let reader = pty
+        .master
+        .try_clone_poll_reader()
+        .map_err(|err| eyre!(err.to_string()))?;
+    #[cfg(not(target_os = "linux"))]
+    let reader = pty
         .master
         .try_clone_reader()
         .map_err(|err| eyre!(err.to_string()))?;
@@ -1823,13 +2025,18 @@ fn spawn_process(
     if let Some(cwd) = &spawn.cwd {
         command.cwd(cwd);
     }
-    let mut child = pty
+    let child = pty
         .slave
         .spawn_command(command)
         .map_err(|err| eyre!(err.to_string()))?;
     drop(pty.slave);
     let pid = child.process_id();
     let killer = child.clone_killer();
+    #[cfg(target_os = "linux")]
+    let combined_pidfd = (|| {
+        let pid = rustix::process::Pid::from_raw(pid? as i32)?;
+        rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()).ok()
+    })();
     let handle = Arc::new(PaneHandle {
         id: id.clone(),
         session: RwLock::new(session.clone()),
@@ -1860,103 +2067,53 @@ fn spawn_process(
         input_locked: AtomicBool::new(false),
         dirty: Arc::new(AtomicU64::new(1)),
     });
-    let read_core = Arc::clone(&handle.core);
-    let read_dirty = Arc::clone(&handle.dirty);
-    let pane_for_read = id.clone();
-    let handle_for_read = Arc::clone(&handle);
-    let state_for_read = Arc::clone(state);
-    std::thread::spawn(move || {
-        let dirty = read_dirty;
-        let mut bytes = vec![0_u8; 4 * 1024];
-        loop {
-            let count = match reader.read(&mut bytes) {
-                Ok(0) | Err(_) => break,
-                Ok(count) => count,
-            };
-            let (replies, title, resize, clipboard_copy) = {
-                let mut core = read_core.lock().unwrap();
-                core.parser.process(&bytes[..count]);
-                core.output_bytes += count as u64;
-                let callbacks = core.parser.callbacks_mut();
-                let mut replies = std::mem::take(&mut callbacks.reply_chunks);
-                if !callbacks.replies.is_empty() {
-                    replies.push(bytes::Bytes::from(std::mem::take(&mut callbacks.replies)));
-                }
-                let title = callbacks.title.take();
-                let resize = callbacks.resize.take();
-                let clipboard_copy = callbacks.copied.take();
-                if let Some(title_update) = &title {
-                    core.title = title_update
-                        .as_ref()
-                        .map(|title_bytes| String::from_utf8_lossy(title_bytes).into_owned());
-                }
-                (replies, title, resize, clipboard_copy)
-            };
-            for reply in replies {
-                if let Some(input) = handle_for_read.input_sender() {
-                    let _ = input.send(reply);
-                }
-            }
-            if let Some((rows, cols)) = resize {
-                let mut core = read_core.lock().unwrap();
-                core.rows = rows;
-                core.cols = cols;
-                core.parser.screen_mut().set_size(rows, cols);
-            }
-            dirty.fetch_add(1, Ordering::Relaxed);
-            if let Some(title) = title {
-                let session_id = handle_for_read.session_id();
-                let window = window_for_pane(&state_for_read, &session_id, &pane_for_read);
-                state_for_read.event_for(
-                    "pane_title_changed",
-                    Some(&session_id),
-                    window.as_ref(),
-                    Some(&pane_for_read),
-                    serde_json::json!({"title": title.as_ref().map(|bytes| String::from_utf8_lossy(bytes).into_owned())}),
-                );
-            }
-            if let Some((selection, byte_len)) = clipboard_copy {
-                let session_id = handle_for_read.session_id();
-                let window = window_for_pane(&state_for_read, &session_id, &pane_for_read);
-                state_for_read.event_for(
-                    "clipboard_changed",
-                    Some(&session_id),
-                    window.as_ref(),
-                    Some(&pane_for_read),
-                    serde_json::json!({"selection": selection, "byte_len": byte_len}),
-                );
-            }
-        }
-    });
-    let exit_core = Arc::clone(&handle.core);
-    let exit_dirty = Arc::clone(&handle.dirty);
-    let exit_pane = id.clone();
-    let exit_handle = Arc::clone(&handle);
-    let exit_state = Arc::clone(state);
     let keep_open = spawn.keep_open;
-    std::thread::spawn(move || {
-        let status = child.wait();
-        let code = status.map(|status| status.exit_code() as i32).unwrap_or(1);
-        {
-            let mut core = exit_core.lock().unwrap();
-            if matches!(core.status, PaneStatus::Running) {
-                core.status = PaneStatus::Exited(code);
-            }
+    let core = Arc::clone(&handle.core);
+    let dirty = Arc::clone(&handle.dirty);
+    let pane = id.clone();
+    let handle_for_thread = Arc::clone(&handle);
+    let state_for_thread = Arc::clone(state);
+    #[cfg(target_os = "linux")]
+    match combined_pidfd {
+        Some(pidfd) => {
+            std::thread::spawn(move || {
+                run_combined_pane_thread(
+                    child,
+                    reader,
+                    pidfd,
+                    core,
+                    dirty,
+                    pane,
+                    handle_for_thread,
+                    state_for_thread,
+                    keep_open,
+                );
+            });
         }
-        exit_dirty.fetch_add(1, Ordering::Relaxed);
-        let exit_session = exit_handle.session_id();
-        let window = window_for_pane(&exit_state, &exit_session, &exit_pane);
-        exit_state.event_for(
-            "pane_exited",
-            Some(&exit_handle.session_id()),
-            window.as_ref(),
-            Some(&exit_pane),
-            serde_json::json!({"exit_status": code}),
-        );
-        if !keep_open {
-            close_pane_by_id(&exit_state, &exit_pane, false);
+        None => {
+            spawn_split_pane_threads(
+                child,
+                reader,
+                core,
+                dirty,
+                pane,
+                handle_for_thread,
+                state_for_thread,
+                keep_open,
+            );
         }
-    });
+    }
+    #[cfg(not(target_os = "linux"))]
+    spawn_split_pane_threads(
+        child,
+        reader,
+        core,
+        dirty,
+        pane,
+        handle_for_thread,
+        state_for_thread,
+        keep_open,
+    );
     Ok(handle)
 }
 
