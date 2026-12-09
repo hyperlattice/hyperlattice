@@ -57,7 +57,7 @@ impl MuxClient {
                     client: "hyperlattice-cli".into(),
                     capabilities: vec![
                         wire::CAPABILITY_SNAPSHOT_LZ4.into(),
-                        wire::CAPABILITY_CAPTURE_LZ4.into(),
+                        wire::CAPABILITY_CAPTURE_ZSTD.into(),
                     ],
                 },
             )?,

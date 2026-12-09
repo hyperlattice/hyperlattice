@@ -18,7 +18,7 @@ pub const FRAME_DETACH: u8 = 9;
 pub const FRAME_SNAPSHOT_LZ4: u8 = 10;
 
 pub const CAPABILITY_SNAPSHOT_LZ4: &str = "snapshot-lz4";
-pub const CAPABILITY_CAPTURE_LZ4: &str = "capture-lz4";
+pub const CAPABILITY_CAPTURE_ZSTD: &str = "capture-zstd";
 
 pub const MAX_FRAME: usize = 96 * 1024 * 1024;
 pub const MAX_CLIPBOARD_BYTES: usize = 8 * 1024 * 1024;
@@ -313,6 +313,17 @@ impl CaptureResult {
                     return None;
                 }
                 lz4_flex::block::decompress_size_prepended(&bytes).ok()
+            }
+            Some("zstd") => {
+                use std::io::Read as _;
+                let decoder = zstd::stream::read::Decoder::new(bytes.as_slice()).ok()?;
+                let mut limited = decoder.take((MAX_FRAME as u64).saturating_add(1));
+                let mut decoded = Vec::new();
+                limited.read_to_end(&mut decoded).ok()?;
+                if decoded.len() > MAX_FRAME {
+                    return None;
+                }
+                Some(decoded)
             }
             _ => None,
         }
