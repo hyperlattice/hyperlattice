@@ -2549,10 +2549,9 @@ fn create_pane(
             .sessions
             .get_mut(&session_id)
             .ok_or_else(|| eyre!("session not found"))?;
-        let mut windows_changed = false;
+        let mut created_window_index = None;
         let mut split_window_index = None;
         let window_id = if new_window || session.windows.is_empty() {
-            windows_changed = true;
             let window_id = WindowId::new();
             session.windows.push(Window {
                 id: window_id.clone(),
@@ -2562,9 +2561,11 @@ fn create_pane(
                 previous_focused: None,
                 zoomed: None,
             });
+            let window_index = session.windows.len() - 1;
             if focus {
-                session.active_window = session.windows.len() - 1;
+                session.active_window = window_index;
             }
+            created_window_index = Some(window_index);
             window_id
         } else {
             let window_index = if window_target.is_none() && anchor_target.is_some() {
@@ -2597,8 +2598,9 @@ fn create_pane(
             split_window_index = Some(window_index);
             window.id.clone()
         };
-        if windows_changed {
-            session.rebuild_window_target_index();
+        if let Some(window_index) = created_window_index {
+            session.index_window(window_index);
+            session.index_pane_membership(pane_id.clone(), window_index);
         } else if let Some(window_index) = split_window_index {
             session.index_pane_membership(pane_id.clone(), window_index);
         }
@@ -2831,10 +2833,9 @@ fn insert_pane_into_session(
     }
     let window_id = window.id.clone();
     if windows_changed {
-        session.rebuild_window_target_index();
-    } else {
-        session.index_pane_membership(pane_id, window_index);
+        session.index_window(window_index);
     }
+    session.index_pane_membership(pane_id, window_index);
     session.revision += 1;
     Ok(window_id)
 }
