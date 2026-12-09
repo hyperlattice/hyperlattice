@@ -456,6 +456,17 @@ pub fn apply_prefs(state: &mut State, prefs: &Prefs) {
     state.shape_revision += 1;
 }
 
+pub fn canonicalize_group_filter(state: &mut State, group: &str) {
+    if state
+        .group_filter
+        .as_deref()
+        .is_some_and(|filter| group_case(filter) == group_case(group) && filter != group)
+    {
+        state.group_filter = Some(group.to_owned());
+        state.shape_revision += 1;
+    }
+}
+
 pub fn write_prefs(state: &State, prefs: &mut Prefs) {
     prefs.sidebar_open = state.open;
     prefs.collapsed_projects = state.collapsed.iter().copied().collect();

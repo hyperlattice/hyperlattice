@@ -4198,23 +4198,25 @@ fn apply_group_input(state: &mut AppState, session: SessionId, raw: &str) -> Vec
     let before = state.model.session_group(session).map(str::to_owned);
     if state.model.set_session_group(session, input) {
         let message = if let Some(group) = state.model.session_group(session) {
-            notice(
-                NoticeLevel::Success,
-                format!("Assigned session to group {group}."),
-            )
+            crate::sidebar::canonicalize_group_filter(&mut state.sidebar, group);
+            let renamed = before.as_deref().is_some_and(|previous| {
+                crate::model::group_case(previous) == crate::model::group_case(group)
+                    && previous != group
+            });
+            if renamed {
+                notice(NoticeLevel::Success, format!("Renamed group to {group}."))
+            } else {
+                notice(
+                    NoticeLevel::Success,
+                    format!("Assigned session to group {group}."),
+                )
+            }
         } else {
             notice(NoticeLevel::Info, "Cleared the session group.")
         };
         vec![Action::Effect(Effect::SavePrefs), message]
     } else if clearing {
-        vec![notice(
-            NoticeLevel::Info,
-            if before.is_some() {
-                "The session group is already clear."
-            } else {
-                "No session group is assigned."
-            },
-        )]
+        vec![notice(NoticeLevel::Info, "No session group is assigned.")]
     } else if let Some(group) = before {
         vec![notice(
             NoticeLevel::Info,
