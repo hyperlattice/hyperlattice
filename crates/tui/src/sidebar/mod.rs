@@ -14,7 +14,7 @@ use ratatui::layout::{Margin, Rect};
 use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use unicode_width::UnicodeWidthStr;
 
@@ -28,6 +28,7 @@ pub struct State {
     collapsed: HashSet<ProjectId>,
     expanded: HashSet<ProjectId>,
     pinned: HashSet<SessionId>,
+    snoozed: HashMap<SessionId, Option<chrono::DateTime<chrono::Utc>>>,
     tag_filter: Option<String>,
     menu: Option<Menu>,
     usage_offset: usize,
@@ -47,6 +48,7 @@ impl Default for State {
             collapsed: HashSet::new(),
             expanded: HashSet::new(),
             pinned: HashSet::new(),
+            snoozed: HashMap::new(),
             tag_filter: None,
             menu: None,
             usage_offset: 0,
@@ -166,7 +168,10 @@ fn sessions_in_order_filtered(
     model: &Model,
     apply_filter: bool,
 ) -> Vec<hl_core::SessionId> {
-    let keep = |session: SessionId| !apply_filter || matches_filter(state, model, session);
+    let keep = |session: SessionId| {
+        !state.snoozed.contains_key(&session)
+            && (!apply_filter || matches_filter(state, model, session))
+    };
     if state.by_account {
         let mut sessions: Vec<_> = model
             .sessions()
@@ -212,14 +217,15 @@ fn uncached_rows(state: &State, model: &Model) -> Vec<Row> {
     let text_filtering = !query.is_empty();
     let filtering = text_filtering || state.tag_filter.is_some();
     let matches = |session: &hl_core::SessionMeta| {
-        (!text_filtering
-            || filter_case(&session.title).contains(&query)
-            || model
-                .project(session.project)
-                .is_some_and(|project| filter_case(&project.name).contains(&query))
-            || model
-                .account(session.account)
-                .is_some_and(|account| filter_case(&account.display_name()).contains(&query)))
+        !state.snoozed.contains_key(&session.id)
+            && (!text_filtering
+                || filter_case(&session.title).contains(&query)
+                || model
+                    .project(session.project)
+                    .is_some_and(|project| filter_case(&project.name).contains(&query))
+                || model
+                    .account(session.account)
+                    .is_some_and(|account| filter_case(&account.display_name()).contains(&query)))
             && matches_filter(state, model, session.id)
     };
     let mut rows = Vec::new();
@@ -310,6 +316,57 @@ fn rows(state: &State, model: &Model) -> Rc<Vec<Row>> {
     rows
 }
 
+pub fn snooze(state: &mut State, session: SessionId, until: Option<chrono::DateTime<chrono::Utc>>) {
+    state.snoozed.insert(session, until);
+    state.shape_revision += 1;
+}
+
+pub fn wake(state: &mut State, session: SessionId) -> bool {
+    let woke = state.snoozed.remove(&session).is_some();
+    if woke {
+        state.shape_revision += 1;
+    }
+    woke
+}
+
+#[cfg(test)]
+pub fn is_snoozed(state: &State, session: SessionId) -> bool {
+    state.snoozed.contains_key(&session)
+}
+
+pub fn snoozed_sessions(state: &State) -> Vec<(SessionId, Option<chrono::DateTime<chrono::Utc>>)> {
+    let mut sessions: Vec<_> = state
+        .snoozed
+        .iter()
+        .map(|(id, until)| (*id, *until))
+        .collect();
+    sessions.sort_unstable();
+    sessions
+}
+
+pub fn wake_due(state: &mut State, model: &Model) -> Vec<SessionId> {
+    let now = model.now;
+    let entries: Vec<_> = state
+        .snoozed
+        .iter()
+        .map(|(id, until)| (*id, *until))
+        .collect();
+    let mut woke = Vec::new();
+    for (session, until) in entries {
+        let should_wake = match model.session(session) {
+            None => true,
+            Some(meta) if meta.archived => true,
+            Some(_) => {
+                until.is_some_and(|until| until <= now) || model.attention(session).is_some()
+            }
+        };
+        if should_wake && wake(state, session) {
+            woke.push(session);
+        }
+    }
+    woke
+}
+
 pub fn commands() -> Vec<CommandSpec> {
     [
         ("sidebar.toggle", "Sidebar: show or hide"),
@@ -343,6 +400,11 @@ pub fn apply_prefs(state: &mut State, prefs: &Prefs) {
     state.open = prefs.sidebar_open;
     state.collapsed = prefs.collapsed_projects.iter().copied().collect();
     state.pinned = prefs.pinned_sessions.iter().copied().collect();
+    state.snoozed = prefs
+        .snoozed_sessions
+        .iter()
+        .map(|(session, snooze)| (*session, snooze.until))
+        .collect();
     state.by_account = prefs.sidebar_by_account;
     state.shape_revision += 1;
 }
@@ -353,6 +415,11 @@ pub fn write_prefs(state: &State, prefs: &mut Prefs) {
     prefs.collapsed_projects.sort_unstable();
     prefs.pinned_sessions = state.pinned.iter().copied().collect();
     prefs.pinned_sessions.sort_unstable();
+    prefs.snoozed_sessions = state
+        .snoozed
+        .iter()
+        .map(|(session, until)| (*session, crate::prefs::SnoozedSession { until: *until }))
+        .collect();
     prefs.sidebar_by_account = state.by_account;
 }
 
@@ -567,6 +634,7 @@ fn menu_items(row: Row) -> &'static [(&'static str, &'static str)] {
         Row::Session(_) => &[
             ("Pin or unpin", "sidebar.pin"),
             ("Rename", "session.rename"),
+            ("Snooze", "session.snooze"),
             ("Archive", "session.archive"),
             ("Delete", "session.delete"),
             ("Copy path", "session.copyPath"),
@@ -1597,7 +1665,7 @@ mod tests {
         update(&mut state, mouse(MouseButton::Left, 2));
         update(&mut state, mouse(MouseButton::Right, 3));
         assert!(render(&state).contains("Copy path"));
-        for _ in 0..4 {
+        for _ in 0..5 {
             press(&mut state, "down");
         }
         let path = state

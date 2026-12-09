@@ -1,3 +1,4 @@
+use chrono::{DateTime, Utc};
 use hl_core::{AccountId, ProjectId, SessionId};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -22,6 +23,13 @@ pub struct CommandUse {
     pub count: u32,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SnoozedSession {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<DateTime<Utc>>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Template {
     pub name: String,
@@ -36,6 +44,7 @@ pub struct Prefs {
     pub side_chat_width: Option<u16>,
     pub collapsed_projects: Vec<ProjectId>,
     pub pinned_sessions: Vec<SessionId>,
+    pub snoozed_sessions: BTreeMap<SessionId, SnoozedSession>,
     pub sidebar_by_account: bool,
     pub last_session: Option<SessionId>,
     pub theme: Option<String>,
@@ -63,6 +72,7 @@ impl Default for Prefs {
             side_chat_width: None,
             collapsed_projects: Vec::new(),
             pinned_sessions: Vec::new(),
+            snoozed_sessions: BTreeMap::new(),
             sidebar_by_account: false,
             last_session: None,
             theme: None,
@@ -135,6 +145,19 @@ mod tests {
             side_chat_width: Some(64),
             collapsed_projects: vec![ProjectId::from_u128(7)],
             pinned_sessions: vec![SessionId::from_u128(11)],
+            snoozed_sessions: BTreeMap::from([
+                (
+                    SessionId::from_u128(11),
+                    SnoozedSession {
+                        until: Some(
+                            DateTime::parse_from_rfc3339("2026-11-30T09:00:00Z")
+                                .unwrap()
+                                .with_timezone(&Utc),
+                        ),
+                    },
+                ),
+                (SessionId::from_u128(12), SnoozedSession::default()),
+            ]),
             sidebar_by_account: true,
             last_session: Some(SessionId::from_u128(9)),
             theme: Some("light".into()),

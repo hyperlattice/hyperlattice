@@ -84,6 +84,8 @@ pub enum Purpose {
     Recall,
     RecallResult,
     UnarchiveSession,
+    SnoozeSession(SessionId),
+    WakeSession,
     ComparePrompt,
     Compare,
     RenameSession(SessionId),

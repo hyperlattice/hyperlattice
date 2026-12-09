@@ -10,7 +10,7 @@ use crate::{
     composer, dialog, header, help, inspector, notices, palette, paths, review, settings, sidebar,
     terminal, transcript, tree, ui,
 };
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Local, TimeZone, Utc};
 use hl_core::{
     Account, AccountId, AgentEvent, Attachment, EngineCommand, EngineEvent, HistorySearchHit,
     LoginMethod, NativeLaunch, Notice, NoticeLevel, PermissionKind, PlanDecision, ProjectId,
@@ -702,6 +702,8 @@ pub fn commands() -> Vec<CommandSpec> {
         ("session.note", "Session: view, set, or clear note"),
         ("session.untag", "Session: remove tag"),
         ("session.name", "Session: view or set session display name"),
+        ("session.snooze", "Session: snooze"),
+        ("session.wake", "Session: wake a snoozed chat"),
         ("session.archive", "Session: archive"),
         ("session.unarchive", "Session: restore an archived chat"),
         ("session.delete", "Session: delete"),
@@ -878,7 +880,20 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
         }
         Action::Tick(now) => {
             state.model.now = now;
-            notices::update(&mut state.notices, notices::Msg::Tick, &cx!(state))
+            let woke = sidebar::wake_due(&mut state.sidebar, &state.model);
+            let mut actions = notices::update(&mut state.notices, notices::Msg::Tick, &cx!(state));
+            if !woke.is_empty() {
+                actions.push(Action::Effect(Effect::SavePrefs));
+                actions.push(notice(
+                    NoticeLevel::Info,
+                    if woke.len() == 1 {
+                        "A snoozed chat woke.".to_owned()
+                    } else {
+                        format!("{} snoozed chats woke.", woke.len())
+                    },
+                ));
+            }
+            actions
         }
         Action::Engine(event) => on_engine(state, event),
         Action::Command(command) => on_command(state, command),
@@ -2446,6 +2461,138 @@ fn finish_recall(
     ]
 }
 
+fn snooze_deadline(value: &str, now: DateTime<Utc>) -> Option<Option<DateTime<Utc>>> {
+    if value == "indefinite" {
+        return Some(None);
+    }
+    if value == "tomorrow" {
+        let date = now.with_timezone(&Local).date_naive().succ_opt()?;
+        let naive = date.and_hms_opt(9, 0, 0)?;
+        let local = Local.from_local_datetime(&naive).single()?;
+        return Some(Some(local.with_timezone(&Utc)));
+    }
+    let seconds = value.parse::<i64>().ok()?;
+    if seconds <= 0 {
+        return None;
+    }
+    Some(Some(now + chrono::Duration::seconds(seconds)))
+}
+
+fn deadline_detail(until: Option<DateTime<Utc>>) -> String {
+    until.map_or_else(
+        || "Wake manually or when attention arrives".to_owned(),
+        |until| format!("Until {}", until.format("%Y-%m-%d %H:%M UTC")),
+    )
+}
+
+fn snooze_picker(state: &AppState, session: SessionId) -> Vec<Action> {
+    if state
+        .model
+        .session(session)
+        .is_none_or(|meta| meta.archived)
+    {
+        return vec![notice(
+            NoticeLevel::Info,
+            "Choose an active chat before snoozing.",
+        )];
+    }
+    let now = state.model.now;
+    let options = [
+        ("3600", "For 1 hour"),
+        ("10800", "For 3 hours"),
+        ("tomorrow", "Tomorrow morning"),
+        ("indefinite", "Indefinitely"),
+    ];
+    let items = options
+        .iter()
+        .map(|(value, label)| {
+            let detail = snooze_deadline(value, now)
+                .map(deadline_detail)
+                .unwrap_or_default();
+            picker::Item::new(*value, *label).detail(detail)
+        })
+        .collect();
+    vec![Action::OpenPicker(picker::Spec {
+        title: "Snooze this chat".into(),
+        kind: picker::Kind::List(items),
+        purpose: Purpose::SnoozeSession(session),
+    })]
+}
+
+fn finish_snooze(
+    state: &mut AppState,
+    session: SessionId,
+    until: Option<DateTime<Utc>>,
+) -> Vec<Action> {
+    if state
+        .model
+        .session(session)
+        .is_none_or(|meta| meta.archived)
+    {
+        return vec![notice(
+            NoticeLevel::Info,
+            "That chat is no longer available.",
+        )];
+    }
+    sidebar::snooze(&mut state.sidebar, session, until);
+    let mut actions = vec![
+        Action::Effect(Effect::SavePrefs),
+        notice(
+            NoticeLevel::Success,
+            format!("Snoozed the chat. {}", deadline_detail(until)),
+        ),
+    ];
+    if state.model.active == Some(session)
+        && let Some(next) = sidebar::sessions_in_order(&state.sidebar, &state.model)
+            .first()
+            .copied()
+    {
+        actions.push(Action::SelectSession(next));
+    }
+    actions
+}
+
+fn wake_session(state: &mut AppState, session: SessionId) -> Vec<Action> {
+    if sidebar::wake(&mut state.sidebar, session) {
+        vec![
+            Action::Effect(Effect::SavePrefs),
+            notice(NoticeLevel::Success, "Woke the chat."),
+        ]
+    } else {
+        vec![notice(NoticeLevel::Info, "That chat is not snoozed.")]
+    }
+}
+
+fn wake_picker(state: &AppState) -> Vec<Action> {
+    let items: Vec<_> = sidebar::snoozed_sessions(&state.sidebar)
+        .into_iter()
+        .filter_map(|(session, until)| {
+            let meta = state.model.session(session)?;
+            let project = state
+                .model
+                .project(meta.project)
+                .map(|project| project.name.as_str())
+                .unwrap_or_default();
+            let detail = match deadline_detail(until) {
+                deadline if project.is_empty() => deadline,
+                deadline => format!("{project} · {deadline}"),
+            };
+            Some(picker::Item::new(session.to_string(), &meta.title).detail(detail))
+        })
+        .collect();
+    if items.is_empty() {
+        return vec![notice(NoticeLevel::Info, "No snoozed chats.")];
+    }
+    vec![Action::OpenPicker(picker::Spec {
+        title: "Wake a snoozed chat".into(),
+        kind: picker::Kind::Search {
+            items: items.into(),
+            initial: String::new(),
+        },
+        purpose: Purpose::WakeSession,
+    })]
+}
+
 fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
     let engine = |command: EngineCommand| Action::Effect(Effect::Engine(command));
     let sessions = || sidebar::sessions_in_order(&state.sidebar, &state.model);
@@ -3235,6 +3382,14 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                 })]
             }),
         },
+        "session.snooze" => target_session(state, &command).map(|session| snooze_picker(state, session)),
+        "session.wake" => match &command.arg {
+            Some(arg) => arg
+                .parse::<SessionId>()
+                .ok()
+                .map(|session| wake_session(state, session)),
+            None => Some(wake_picker(state)),
+        },
         "session.archive" => target_session(state, &command)
             .map(|session| vec![engine(EngineCommand::ArchiveSession { session })]),
         "session.unarchive" => match &command.arg {
@@ -3834,6 +3989,14 @@ fn on_picked(state: &mut AppState, purpose: Purpose, value: String) -> Vec<Actio
             .parse::<SessionId>()
             .ok()
             .map(|session| engine(EngineCommand::UnarchiveSession { session }))
+            .unwrap_or_default(),
+        Purpose::SnoozeSession(session) => snooze_deadline(&value, state.model.now)
+            .map(|until| finish_snooze(state, session, until))
+            .unwrap_or_default(),
+        Purpose::WakeSession => value
+            .parse::<SessionId>()
+            .ok()
+            .map(|session| wake_session(state, session))
             .unwrap_or_default(),
         Purpose::RenameSession(session) if !value.is_empty() => {
             engine(EngineCommand::RenameSession {
@@ -5321,6 +5484,94 @@ mod tests {
         assert_eq!(state.model.active, Some(background));
         assert!(state.layout.chat_shown);
         assert!(!state.model.unread.contains(&background));
+    }
+
+    #[test]
+    fn snooze_hides_a_chat_persists_it_and_selects_another_chat() {
+        let mut state = booted(100, 30);
+        let session = state.model.active.unwrap();
+        type_text(&mut state, "/snooze");
+        press(&mut state, "enter");
+        assert!(render(&state).contains("Snooze this chat"));
+
+        let effects = press(&mut state, "enter");
+        assert!(effects.contains(&Effect::SavePrefs));
+        assert!(sidebar::is_snoozed(&state.sidebar, session));
+        assert!(!sidebar::sessions_in_order(&state.sidebar, &state.model).contains(&session));
+        assert_ne!(state.model.active, Some(session));
+        assert!(state.prefs().snoozed_sessions.contains_key(&session));
+    }
+
+    #[test]
+    fn wake_restores_a_snoozed_chat_through_the_picker() {
+        let mut state = booted(100, 30);
+        let session = state.model.active.unwrap();
+        type_text(&mut state, "/snooze");
+        press(&mut state, "enter");
+        press(&mut state, "enter");
+        assert!(sidebar::is_snoozed(&state.sidebar, session));
+
+        type_text(&mut state, "/wake");
+        press(&mut state, "enter");
+        assert!(render(&state).contains("Wake a snoozed chat"));
+        let effects = press(&mut state, "enter");
+        assert!(effects.contains(&Effect::SavePrefs));
+        assert!(!sidebar::is_snoozed(&state.sidebar, session));
+        assert!(sidebar::sessions_in_order(&state.sidebar, &state.model).contains(&session));
+    }
+
+    #[test]
+    fn tomorrow_morning_snooze_uses_nine_am_the_next_day() {
+        let now = DateTime::parse_from_rfc3339("2026-11-29T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let until = snooze_deadline("tomorrow", now).unwrap().unwrap();
+        let local = until.with_timezone(&Local);
+        assert_eq!(local.format("%H:%M").to_string(), "09:00");
+        assert_eq!(
+            local.date_naive(),
+            now.with_timezone(&Local).date_naive().succ_opt().unwrap()
+        );
+    }
+
+    #[test]
+    fn attention_wakes_a_snoozed_chat_before_its_deadline() {
+        let mut state = booted(100, 30);
+        let background = sidebar::sessions_in_order(&state.sidebar, &state.model)[1];
+        update(
+            &mut state,
+            Action::Command(Command::with_arg("session.snooze", background.to_string())),
+        );
+        press(&mut state, "enter");
+        assert!(sidebar::is_snoozed(&state.sidebar, background));
+
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session: background,
+                event: AgentEvent::TextDelta("more".into()),
+            }),
+        );
+        let now = state.model.now;
+        let effects = update(&mut state, Action::Tick(now));
+        assert!(effects.contains(&Effect::SavePrefs));
+        assert!(!sidebar::is_snoozed(&state.sidebar, background));
+        assert!(sidebar::sessions_in_order(&state.sidebar, &state.model).contains(&background));
+    }
+
+    #[test]
+    fn a_snoozed_chat_wakes_at_its_deadline() {
+        let mut state = booted(100, 30);
+        let session = state.model.active.unwrap();
+        type_text(&mut state, "/snooze");
+        press(&mut state, "enter");
+        press(&mut state, "enter");
+        assert!(sidebar::is_snoozed(&state.sidebar, session));
+
+        let deadline_passed = state.model.now + chrono::Duration::hours(2);
+        let effects = update(&mut state, Action::Tick(deadline_passed));
+        assert!(effects.contains(&Effect::SavePrefs));
+        assert!(!sidebar::is_snoozed(&state.sidebar, session));
     }
 
     #[test]
