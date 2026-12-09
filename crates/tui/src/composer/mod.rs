@@ -3160,6 +3160,7 @@ const SLASH_NAMES: &[(&str, &str)] = &[
     ("pr", "git.pr"),
     ("worktree", "session.newWorktree"),
     ("finish-worktree", "session.finishWorktree"),
+    ("trust-hooks", "session.trustWorktreeHooks"),
     ("model", "composer.model"),
     ("scoped-models", "composer.scopedModels"),
     ("effort", "composer.effort"),

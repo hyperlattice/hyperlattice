@@ -104,6 +104,11 @@ pub enum Action {
     WorktreeFinished {
         session: SessionId,
     },
+    WorktreeHooksReviewed {
+        root: PathBuf,
+        fingerprint: String,
+        hooks: Vec<String>,
+    },
     OpenPicker(picker::Spec),
     Picked {
         purpose: Purpose,
@@ -161,6 +166,13 @@ pub enum GitAction {
         cwd: PathBuf,
         root: PathBuf,
         branch: String,
+    },
+    ReviewWorktreeHooks {
+        root: PathBuf,
+    },
+    TrustWorktreeHooks {
+        root: PathBuf,
+        fingerprint: String,
     },
 }
 
@@ -631,6 +643,10 @@ pub fn commands() -> Vec<CommandSpec> {
         (
             "session.finishWorktree",
             "Session: remove a clean merged worktree",
+        ),
+        (
+            "session.trustWorktreeHooks",
+            "Session: review and trust this project's worktree hooks",
         ),
         ("session.clear", "Session: clear conversation history"),
         ("session.fork", "Session: fork into a new branch session"),
@@ -1118,6 +1134,26 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
             vec![Action::Effect(Effect::Engine(
                 EngineCommand::DeleteSession { session },
             ))]
+        }
+        Action::WorktreeHooksReviewed {
+            root,
+            fingerprint,
+            hooks,
+        } => {
+            let mut items = vec![picker::Item::new("cancel", "Cancel")];
+            items.extend(hooks.into_iter().enumerate().map(|(index, hook)| {
+                picker::Item::new(format!("hook:{index}"), hook)
+                    .detail("Runs as a shell command in each worktree")
+            }));
+            items.push(
+                picker::Item::new("trust", "Trust these commands")
+                    .detail(format!("Allow them for {}", root.display())),
+            );
+            vec![Action::OpenPicker(picker::Spec {
+                title: format!("Trust worktree hooks in {}?", root.display()),
+                kind: picker::Kind::List(items),
+                purpose: Purpose::TrustWorktreeHooks { root, fingerprint },
+            })]
         }
         Action::OpenPicker(spec) => {
             picker::update(&mut state.picker, picker::Msg::Open(spec), &cx!(state))
@@ -2578,6 +2614,12 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                 Purpose::FinishWorktree(session),
             )])
         }),
+        "session.trustWorktreeHooks" => target_project(state, &command).and_then(|project| {
+            let root = state.model.project(project)?.root.clone();
+            Some(vec![Action::Effect(Effect::Git(
+                GitAction::ReviewWorktreeHooks { root },
+            ))])
+        }),
         "session.newWorktree" => target_project(state, &command).map(|project| {
             let preferred = settings::default_account(&state.settings);
             let mut accounts: Vec<_> = state.model.session_accounts().collect();
@@ -3924,6 +3966,15 @@ fn on_picked(state: &mut AppState, purpose: Purpose, value: String) -> Vec<Actio
                 cwd: meta.cwd.clone(),
                 root,
                 branch,
+            }))]
+        }
+        Purpose::TrustWorktreeHooks { root, fingerprint } => {
+            if value != "trust" {
+                return Vec::new();
+            }
+            vec![Action::Effect(Effect::Git(GitAction::TrustWorktreeHooks {
+                root,
+                fingerprint,
             }))]
         }
         Purpose::AddProject if !value.is_empty() => engine(EngineCommand::AddProject {

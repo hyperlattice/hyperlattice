@@ -34,3 +34,4 @@ pub(crate) mod transcript;
 pub(crate) mod tree;
 pub(crate) mod ui;
 pub mod watch;
+pub mod worktree_hooks;
