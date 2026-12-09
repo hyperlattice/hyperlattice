@@ -111,6 +111,11 @@ pub enum Action {
     },
     Notify(Notice),
     Clipboard(Clip),
+    ClipboardInline(Clip),
+    PasteStored {
+        session: Option<SessionId>,
+        path: PathBuf,
+    },
     ClipboardHistoryLoaded(Vec<ClipboardEntry>),
     ThemeLoaded {
         name: String,
@@ -171,6 +176,11 @@ pub enum Effect {
     Quit,
     CopyText(String),
     ReadClipboard,
+    ReadClipboardInline,
+    StorePaste {
+        session: Option<SessionId>,
+        text: String,
+    },
     LoadClipboardHistory,
     SavePrefs,
     LoadPromptHistory,
@@ -1130,6 +1140,22 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
         Action::Clipboard(Clip::Image(attachment)) => {
             vec![Action::Composer(composer::Msg::Attach(attachment))]
         }
+        Action::ClipboardInline(Clip::Text(text)) => {
+            vec![Action::Composer(composer::Msg::Paste(text))]
+        }
+        Action::ClipboardInline(Clip::Image(attachment)) => {
+            vec![Action::Composer(composer::Msg::Attach(attachment))]
+        }
+        Action::PasteStored { session, path } => vec![
+            Action::Composer(composer::Msg::AttachTo {
+                session,
+                attachment: Attachment::File(path),
+            }),
+            notice(
+                NoticeLevel::Success,
+                "Large paste saved as a text attachment.".to_owned(),
+            ),
+        ],
         Action::ClipboardHistoryLoaded(entries) => open_clipboard_history(entries),
         Action::ThemeLoaded { name, theme } => {
             state.theme = theme;
@@ -1430,6 +1456,11 @@ fn on_paste(state: &mut AppState, text: String) -> Vec<Action> {
         return Vec::new();
     } else if state.focus == Focus::Terminal {
         Action::Terminal(terminal::Msg::Paste(text))
+    } else if text.len() >= clipboard::LARGE_PASTE_BYTES {
+        Action::Effect(Effect::StorePaste {
+            session: state.model.active,
+            text,
+        })
     } else {
         Action::Composer(composer::Msg::Paste(text))
     }]
@@ -4801,6 +4832,119 @@ mod tests {
                 session,
                 text: "second".into(),
                 attachments: Vec::new(),
+            })]
+        );
+    }
+
+    #[test]
+    fn ctrl_s_stashes_and_restores_the_composer_draft() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        type_text(&mut state, "draft to finish later");
+        assert!(render(&state).contains("draft to finish later"));
+
+        press(&mut state, "ctrl+s");
+        assert!(!render(&state).contains("draft to finish later"));
+
+        press(&mut state, "ctrl+s");
+        assert!(render(&state).contains("draft to finish later"));
+    }
+
+    #[test]
+    fn stashes_keep_attachments_and_multiple_stashes_open_a_picker() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        let path = PathBuf::from("/tmp/notes.txt");
+        update(
+            &mut state,
+            Action::Composer(composer::Msg::Attach(Attachment::File(path.clone()))),
+        );
+        type_text(&mut state, "draft with attachment");
+        press(&mut state, "ctrl+s");
+
+        type_text(&mut state, "second stash");
+        press(&mut state, "ctrl+s");
+        press(&mut state, "ctrl+s");
+        assert!(render(&state).contains("Restore stashed draft"));
+
+        press(&mut state, "down");
+        press(&mut state, "enter");
+        assert!(render(&state).contains("draft with attachment"));
+        assert!(render(&state).contains("[1 attached]"));
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::Engine(EngineCommand::Prompt {
+                session,
+                text: "draft with attachment".into(),
+                attachments: vec![Attachment::File(path)],
+            })]
+        );
+    }
+
+    #[test]
+    fn ctrl_enter_submits_and_advances_to_the_next_chat() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        type_text(&mut state, "send then move on");
+
+        let effects = press(&mut state, "ctrl+enter");
+
+        assert!(effects.contains(&Effect::Engine(EngineCommand::Prompt {
+            session,
+            text: "send then move on".into(),
+            attachments: Vec::new(),
+        })));
+        assert_ne!(state.model.active, Some(session));
+    }
+
+    #[test]
+    fn inline_clipboard_paste_bypasses_large_paste_attachment_conversion() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let text = "large paste contents ".repeat(crate::clipboard::LARGE_PASTE_BYTES / 20);
+
+        let effects = update(&mut state, Action::ClipboardInline(Clip::Text(text)));
+
+        assert_eq!(effects, Vec::new());
+        assert!(!composer::is_empty(&state.composer));
+    }
+
+    #[test]
+    fn large_pastes_become_file_attachments_and_stay_out_of_the_editor() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        let text = "large paste contents ".repeat(crate::clipboard::LARGE_PASTE_BYTES / 20);
+
+        let effects = update(&mut state, Action::Paste(text.clone()));
+        assert_eq!(
+            effects,
+            vec![Effect::StorePaste {
+                session: Some(session),
+                text,
+            }]
+        );
+        assert!(composer::is_empty(&state.composer));
+
+        let path = PathBuf::from("/tmp/large-paste.txt");
+        update(
+            &mut state,
+            Action::PasteStored {
+                session: Some(session),
+                path: path.clone(),
+            },
+        );
+        assert!(render(&state).contains("[1 attached]"));
+
+        type_text(&mut state, "summarize this");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::Engine(EngineCommand::Prompt {
+                session,
+                text: "summarize this".into(),
+                attachments: vec![Attachment::File(path)],
             })]
         );
     }

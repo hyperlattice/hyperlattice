@@ -560,13 +560,39 @@ async fn event_loop(
                     });
                     None
                 }
-                Effect::ReadClipboard => match clipboard::read() {
-                    Ok(clip) => {
-                        let _ = actions.send(Action::Clipboard(clip));
-                        None
+                Effect::ReadClipboard | Effect::ReadClipboardInline => {
+                    let inline = matches!(effect, Effect::ReadClipboardInline);
+                    match clipboard::read() {
+                        Ok(clip) => {
+                            let action = if inline {
+                                Action::ClipboardInline(clip)
+                            } else {
+                                Action::Clipboard(clip)
+                            };
+                            let _ = actions.send(action);
+                            None
+                        }
+                        Err(error) => Some(error),
                     }
-                    Err(error) => Some(error),
-                },
+                }
+                Effect::StorePaste { session, text } => {
+                    let actions = actions.clone();
+                    let data = paths.data.clone();
+                    tokio::task::spawn_blocking(move || {
+                        match clipboard::store_paste(&data, &text) {
+                            Ok(path) => {
+                                let _ = actions.send(Action::PasteStored { session, path });
+                            }
+                            Err(error) => {
+                                let _ = actions.send(Action::Notify(Notice {
+                                    level: NoticeLevel::Error,
+                                    text: format!("Could not save large paste: {error}"),
+                                }));
+                            }
+                        }
+                    });
+                    None
+                }
                 Effect::LoadTheme(name) => {
                     let (theme, warnings) = Theme::load(&paths.config, Some(&name));
                     if theme.name.as_ref() == name {

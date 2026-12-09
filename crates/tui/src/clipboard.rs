@@ -11,6 +11,7 @@ const SSH: &str = "ssh";
 pub const HISTORY_LIMIT: usize = 200;
 pub const MAX_HISTORY_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_HISTORY_ENTRY_BYTES: usize = 1024 * 1024;
+pub const LARGE_PASTE_BYTES: usize = 32 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Clip {
@@ -27,6 +28,14 @@ pub struct ClipboardEntry {
 
 pub fn history_path(data: &Path) -> PathBuf {
     data.join("clipboard-history.jsonl")
+}
+
+pub fn store_paste(data: &Path, text: &str) -> Result<PathBuf, String> {
+    let dir = data.join("paste-attachments");
+    std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+    let path = dir.join(format!("paste-{}.txt", uuid::Uuid::new_v4()));
+    std::fs::write(&path, text).map_err(|error| error.to_string())?;
+    Ok(path)
 }
 
 pub fn single_line(text: &str) -> String {

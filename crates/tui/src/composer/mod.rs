@@ -10,7 +10,8 @@ use crate::theme::Role;
 use crate::{paths, ui};
 use chrono::{DateTime, Duration, Utc};
 use hl_core::{
-    Attachment, EngineCommand, Notice, NoticeLevel, SessionId, SessionSetting, SessionStatus,
+    AccountId, Attachment, EngineCommand, Notice, NoticeLevel, SessionId, SessionSetting,
+    SessionStatus,
 };
 use ratatui::buffer::{Buffer, Cell};
 use ratatui::crossterm::event::{
@@ -44,6 +45,7 @@ pub struct State {
     input: TextArea<'static>,
     attachments: Vec<Attachment>,
     queues: HashMap<SessionId, VecDeque<Prompt>>,
+    stashes: HashMap<Option<AccountId>, VecDeque<Prompt>>,
     drafts: HashMap<SessionId, Draft>,
     session: Option<SessionId>,
     slash: Option<usize>,
@@ -127,6 +129,10 @@ pub enum Msg {
     TurnCancelled(SessionId),
     PromptHistoryLoaded(Vec<String>),
     Attach(Attachment),
+    AttachTo {
+        session: Option<SessionId>,
+        attachment: Attachment,
+    },
     Picked {
         tag: String,
         value: String,
@@ -137,6 +143,18 @@ pub fn commands() -> Vec<CommandSpec> {
     [
         ("composer.clear", "Composer: clear the input"),
         ("composer.paste", "Composer: paste from the clipboard"),
+        (
+            "composer.pasteInline",
+            "Composer: paste large clipboard text inline",
+        ),
+        (
+            "composer.stash",
+            "Composer: stash or restore the current draft",
+        ),
+        (
+            "composer.sendNext",
+            "Composer: send and go to the next chat",
+        ),
         ("composer.account", "Composer: switch active account"),
         ("composer.model", "Composer: choose a model"),
         (
@@ -443,6 +461,117 @@ fn reset_input(state: &mut State) {
     state.suppress_input_shortcuts = false;
 }
 
+fn stash_account(cx: &UpdateCx) -> Option<AccountId> {
+    cx.active_session().map(|session| session.account)
+}
+
+fn restore_stash(state: &mut State, prompt: Prompt) -> Vec<Action> {
+    reset_input(state);
+    state.input.insert_str(prompt.text);
+    state.attachments = prompt.attachments;
+    state.suppress_input_shortcuts = !prompt.expand_shortcuts;
+    vec![Action::Focus(Focus::Composer)]
+}
+
+fn stash_or_restore(state: &mut State, cx: &UpdateCx) -> Vec<Action> {
+    let account = stash_account(cx);
+    if !is_empty(state) {
+        let prompt = Prompt {
+            text: state.input.lines().join("\n"),
+            attachments: std::mem::take(&mut state.attachments),
+            expand_shortcuts: !state.suppress_input_shortcuts,
+        };
+        reset_input(state);
+        let stash = state.stashes.entry(account).or_default();
+        stash.push_front(prompt);
+        while stash.len() > 100 {
+            stash.pop_back();
+        }
+        return vec![Action::Notify(Notice {
+            level: NoticeLevel::Success,
+            text: "Stashed draft. Press Ctrl+S in an empty composer to restore it.".into(),
+        })];
+    }
+    let len = state.stashes.get(&account).map_or(0, VecDeque::len);
+    if len == 0 {
+        return vec![Action::Notify(Notice {
+            level: NoticeLevel::Info,
+            text: "No stashed drafts for this account.".into(),
+        })];
+    }
+    if len == 1 {
+        let prompt = state
+            .stashes
+            .get_mut(&account)
+            .and_then(VecDeque::pop_front)
+            .expect("one stash exists");
+        state.stashes.remove(&account);
+        return restore_stash(state, prompt);
+    }
+    let stash = state.stashes.get(&account).expect("multiple stashes exist");
+    let items: Vec<Item> = stash
+        .iter()
+        .enumerate()
+        .map(|(index, prompt)| {
+            let label = prompt
+                .text
+                .lines()
+                .find(|line| !line.trim().is_empty())
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .unwrap_or("[attachments only]");
+            let attachments = prompt.attachments.len();
+            let item = Item::new(
+                index.to_string(),
+                label.chars().take(80).collect::<String>(),
+            );
+            if attachments == 0 {
+                item
+            } else {
+                item.detail(format!(
+                    "{attachments} attachment{}",
+                    if attachments == 1 { "" } else { "s" }
+                ))
+            }
+        })
+        .collect();
+    vec![Action::OpenPicker(Spec {
+        title: "Restore stashed draft".into(),
+        kind: Kind::Search {
+            items: items.into_iter().collect(),
+            initial: String::new(),
+        },
+        purpose: Purpose::Module {
+            owner: "composer",
+            tag: "stash".into(),
+        },
+    })]
+}
+
+fn submit_current_input_and_next(state: &mut State, cx: &UpdateCx) -> Vec<Action> {
+    if is_empty(state) {
+        return vec![Action::Notify(Notice {
+            level: NoticeLevel::Info,
+            text: "Type a prompt before sending and moving to the next chat.".into(),
+        })];
+    }
+    let queued_or_steered = cx
+        .active
+        .is_some_and(|session| cx.model.turn_running(session))
+        && !is_empty(state);
+    let mut actions = submit_current_input(state, cx);
+    let submitted = actions.iter().any(|action| {
+        matches!(
+            action,
+            Action::SubmitPrompt { .. } | Action::SteerTurn { .. }
+        )
+    });
+    if submitted || queued_or_steered {
+        actions.push(Action::Command(Command::new("session.next")));
+    }
+    actions
+}
+
 fn history(state: &mut State, cx: &UpdateCx, older: bool) {
     let next = match (&state.history, older) {
         (None, true) => 0,
@@ -504,6 +633,55 @@ fn mention_query(state: &State, row: usize, start: usize) -> Option<String> {
     }
     let query: String = token.collect();
     (!query.contains(char::is_whitespace)).then_some(query)
+}
+
+fn attachment_error(
+    cx: &UpdateCx,
+    session: Option<SessionId>,
+    attachment: &Attachment,
+) -> Option<String> {
+    let session = session?;
+    let Some(meta) = cx.model.session(session) else {
+        return Some("That chat is no longer open.".into());
+    };
+    let Some(caps) = cx.model.capabilities.get(&meta.account) else {
+        return Some("This session is still connecting to its agent.".into());
+    };
+    let (supported, kind) = match attachment {
+        Attachment::Image { .. } => (caps.images, "images"),
+        Attachment::File(_) => (caps.mentions, "file attachments"),
+    };
+    (!supported).then(|| format!("This session does not accept {kind}."))
+}
+
+fn attach_to_session(
+    state: &mut State,
+    cx: &UpdateCx,
+    session: Option<SessionId>,
+    attachment: Attachment,
+) -> Vec<Action> {
+    if let Some(text) = attachment_error(cx, session, &attachment) {
+        return vec![Action::Notify(Notice {
+            level: NoticeLevel::Warning,
+            text,
+        })];
+    }
+    if session == cx.active {
+        state.attachments.push(attachment);
+    } else if let Some(session) = session {
+        state
+            .drafts
+            .entry(session)
+            .or_insert_with(|| Draft {
+                input: TextArea::default(),
+                attachments: Vec::new(),
+                history: None,
+                suppress_input_shortcuts: false,
+            })
+            .attachments
+            .push(attachment);
+    }
+    Vec::new()
 }
 
 fn configure(cx: &UpdateCx, kind: SettingKind, title: &str) -> Vec<Action> {
@@ -577,6 +755,11 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 }
             }
             "composer.paste" => return vec![Action::Effect(Effect::ReadClipboard)],
+            "composer.pasteInline" => {
+                return vec![Action::Effect(Effect::ReadClipboardInline)];
+            }
+            "composer.stash" => return stash_or_restore(state, cx),
+            "composer.sendNext" => return submit_current_input_and_next(state, cx),
             "composer.account" => {
                 return vec![Action::Command(Command {
                     id: "accounts.switch".into(),
@@ -1181,6 +1364,17 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             _ => {}
         },
         Msg::SessionChanged => {
+            if let Some(account) = stash_account(cx)
+                && let Some(pending) = state.stashes.remove(&None)
+            {
+                let stash = state.stashes.entry(Some(account)).or_default();
+                for prompt in pending {
+                    stash.push_back(prompt);
+                }
+                while stash.len() > 100 {
+                    stash.pop_back();
+                }
+            }
             if state.session != cx.active {
                 let draft = Draft {
                     input: std::mem::take(&mut state.input),
@@ -1310,6 +1504,18 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             state.input.insert_str(&value);
             return vec![Action::Focus(Focus::Composer)];
         }
+        Msg::Picked { tag, value } if tag == "stash" => {
+            let account = stash_account(cx);
+            if let Ok(index) = value.parse::<usize>()
+                && let Some(stash) = state.stashes.get_mut(&account)
+                && let Some(prompt) = stash.remove(index)
+            {
+                if stash.is_empty() {
+                    state.stashes.remove(&account);
+                }
+                return restore_stash(state, prompt);
+            }
+        }
         Msg::Picked { tag, value } if tag == "template_name" => {
             if let Some(body) = state.pending_template.take()
                 && !value.trim().is_empty()
@@ -1366,17 +1572,13 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
         }
         Msg::Mouse(_) | Msg::Picked { .. } => {}
         Msg::Attach(attachment) => {
-            let supported = cx
-                .active_session()
-                .and_then(|session| cx.model.capabilities.get(&session.account))
-                .is_some_and(|caps| caps.images);
-            if !supported {
-                return vec![Action::Notify(Notice {
-                    level: NoticeLevel::Warning,
-                    text: "This session does not accept images.".into(),
-                })];
-            }
-            state.attachments.push(attachment);
+            return attach_to_session(state, cx, cx.active, attachment);
+        }
+        Msg::AttachTo {
+            session,
+            attachment,
+        } => {
+            return attach_to_session(state, cx, session, attachment);
         }
         Msg::Paste(text) => {
             state
@@ -1583,6 +1785,9 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 }
                 KeyCode::Char('j') if key.modifiers == KeyModifiers::CONTROL => {
                     state.input.insert_newline();
+                }
+                KeyCode::Enter if key.modifiers == KeyModifiers::CONTROL => {
+                    return submit_current_input_and_next(state, cx);
                 }
                 KeyCode::Enter if key.modifiers.is_empty() => {
                     return submit_current_input(state, cx);
@@ -3174,6 +3379,9 @@ const SLASH_NAMES: &[(&str, &str)] = &[
     ("delete-template", "composer.deleteTemplate"),
     ("steer", "composer.steer"),
     ("queue", "composer.queue"),
+    ("stash", "composer.stash"),
+    ("send-next", "composer.sendNext"),
+    ("paste-inline", "composer.pasteInline"),
     ("research", "composer.research"),
     ("mention", "composer.mention"),
     ("permissions", "composer.permission"),
