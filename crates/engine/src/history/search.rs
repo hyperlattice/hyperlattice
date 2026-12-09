@@ -43,6 +43,7 @@ enum Revision {
 struct Text {
     original: String,
     folded: String,
+    ascii: bool,
 }
 
 impl Text {
@@ -51,6 +52,7 @@ impl Text {
         if text.is_empty() {
             return;
         }
+        self.ascii &= text.is_ascii();
         self.original.push_str(text);
         self.original.push('\n');
         let start = self.folded.len();
@@ -63,6 +65,7 @@ impl Text {
         if self.original.is_empty() {
             *self = other;
         } else {
+            self.ascii &= other.ascii;
             self.original.push_str(&other.original);
             self.folded.push_str(&other.folded);
         }
@@ -472,20 +475,17 @@ impl Matcher {
     fn hit(&self, doc: &Doc) -> Option<SearchHit> {
         let (title_match, snippet) = match self {
             Self::Ascii { finder, query } => {
-                let title_match = if doc.title.is_ascii() {
-                    finder.find(doc.title_folded.as_bytes()).is_some()
-                } else {
-                    fold_search_text(&doc.title).contains(query)
-                };
+                let title_match = finder.find(doc.title_folded.as_bytes()).is_some()
+                    || (!doc.title.is_ascii() && fold_search_text(&doc.title).contains(query));
                 let snippet = [&doc.committed, &doc.pending].into_iter().find_map(|text| {
-                    if text.original.is_ascii() {
-                        finder
-                            .find(text.folded.as_bytes())
-                            .map(|at| snippet(&text.original, at, finder.needle().len()))
-                    } else {
-                        folded_search_range(&text.original, query)
-                            .map(|(at, end)| snippet(&text.original, at, end.saturating_sub(at)))
+                    if let Some(at) = finder.find(text.folded.as_bytes()) {
+                        return Some(snippet(&text.original, at, finder.needle().len()));
                     }
+                    if text.ascii {
+                        return None;
+                    }
+                    folded_search_range(&text.original, query)
+                        .map(|(at, end)| snippet(&text.original, at, end.saturating_sub(at)))
                 });
                 (title_match, snippet)
             }

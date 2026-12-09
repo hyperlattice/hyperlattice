@@ -882,8 +882,13 @@ fn count_and_write_search_cache(
     matches
 }
 
-fn lowercase_search_text(text: String) -> String {
-    fold_search_text(&text)
+fn lowercase_search_text(mut text: String) -> String {
+    if text.is_ascii() {
+        text.make_ascii_lowercase();
+        text
+    } else {
+        fold_search_text(&text)
+    }
 }
 
 pub fn count_matches_cached(
