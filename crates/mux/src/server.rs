@@ -2577,18 +2577,67 @@ fn process_cwd(pid: u32) -> Option<String> {
         if !output.status.success() {
             return None;
         }
-        String::from_utf8(output.stdout)
-            .ok()?
-            .lines()
-            .find_map(|line| line.strip_prefix('n'))
+        output
+            .stdout
+            .split(|byte| *byte == b'\n')
+            .filter_map(|line| line.strip_prefix(b"n"))
             .filter(|path| !path.is_empty())
-            .map(str::to_owned)
+            .find_map(unescape_lsof_path)
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = pid;
         None
     }
+}
+
+#[cfg(target_os = "macos")]
+fn unescape_lsof_path(bytes: &[u8]) -> Option<String> {
+    fn hex(byte: u8) -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            b'A'..=b'F' => Some(byte - b'A' + 10),
+            _ => None,
+        }
+    }
+
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] != b'\\' {
+            out.push(bytes[index]);
+            index += 1;
+            continue;
+        }
+        let escaped = *bytes.get(index + 1)?;
+        match escaped {
+            b'\\' => {
+                out.push(b'\\');
+                index += 2;
+            }
+            b'n' => {
+                out.push(b'\n');
+                index += 2;
+            }
+            b'r' => {
+                out.push(b'\r');
+                index += 2;
+            }
+            b't' => {
+                out.push(b'\t');
+                index += 2;
+            }
+            b'x' => {
+                let high = hex(*bytes.get(index + 2)?)?;
+                let low = hex(*bytes.get(index + 3)?)?;
+                out.push(high * 16 + low);
+                index += 4;
+            }
+            _ => return None,
+        }
+    }
+    Some(String::from_utf8_lossy(&out).into_owned())
 }
 
 fn pane_cwd(
@@ -4381,6 +4430,40 @@ mod tests {
     fn macos_reports_process_memory_and_current_directory() {
         assert!(rss_bytes().is_some());
         assert!(process_cwd(std::process::id()).is_some());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn lsof_path_unescaping_preserves_bytes() {
+        assert_eq!(
+            unescape_lsof_path(b"/tmp/caf\\xc3\\xa9/back\\\\slash"),
+            Some("/tmp/caf\u{e9}/back\\slash".to_owned())
+        );
+        assert_eq!(
+            unescape_lsof_path(b"/tmp/new\\nline"),
+            Some("/tmp/new\nline".to_owned())
+        );
+        assert_eq!(unescape_lsof_path(b"/tmp/bad\\q"), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_current_directory_preserves_unicode_paths() {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = root.path().join("caf\u{e9}");
+        std::fs::create_dir(&cwd).unwrap();
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "sleep 5"])
+            .current_dir(&cwd)
+            .spawn()
+            .unwrap();
+        let reported = process_cwd(child.id());
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(
+            reported.as_deref().map(Path::new),
+            std::fs::canonicalize(&cwd).ok().as_deref()
+        );
     }
 
     #[test]

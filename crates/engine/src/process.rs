@@ -78,7 +78,7 @@ fn resolve_git_program() -> std::path::PathBuf {
 
 #[cfg(target_os = "macos")]
 fn path_lookup(program: &str) -> Option<std::path::PathBuf> {
-    std::env::var_os("PATH").and_then(|path| {
+    path_with_user_bins().and_then(|path| {
         std::env::split_paths(&path)
             .map(|entry| entry.join(program))
             .find(|candidate| {
