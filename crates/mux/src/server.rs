@@ -14,6 +14,7 @@ use crate::wire::{
     ServerStatus, WaitResult,
 };
 use base64::Engine as _;
+use bytes::Bytes;
 use eyre::{Context as _, Result, bail, eyre};
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use serde::{Deserialize, Serialize};
@@ -4050,29 +4051,8 @@ pub async fn render_attached(
         interval.tick().await;
         match build_snapshot(&state, &session_id, last) {
             Some((version, Some(snapshot))) => {
-                let delta_payload = if snapshot_delta {
-                    sent_snapshot
-                        .as_ref()
-                        .and_then(|previous| encode_snapshot_delta(previous, &snapshot))
-                } else {
-                    None
-                };
-                let (raw_kind, lz4_kind, zstd_kind, payload) = if let Some(payload) = delta_payload
-                {
-                    (
-                        wire::FRAME_SNAPSHOT_DELTA,
-                        wire::FRAME_SNAPSHOT_DELTA_LZ4,
-                        wire::FRAME_SNAPSHOT_DELTA_ZSTD,
-                        payload,
-                    )
-                } else {
-                    (
-                        wire::FRAME_SNAPSHOT,
-                        wire::FRAME_SNAPSHOT_LZ4,
-                        wire::FRAME_SNAPSHOT_ZSTD,
-                        encode_snapshot(&snapshot),
-                    )
-                };
+                let (raw_kind, lz4_kind, zstd_kind, payload) =
+                    snapshot_wire_payload(&snapshot, sent_snapshot.as_ref(), snapshot_delta);
                 let zstd_compressed = zstd_compressor
                     .as_mut()
                     .and_then(|compressor| {
@@ -4118,6 +4098,32 @@ pub async fn render_attached(
             None => break,
         }
     }
+}
+
+fn snapshot_wire_payload(
+    snapshot: &Snapshot,
+    previous: Option<&Snapshot>,
+    snapshot_delta: bool,
+) -> (u8, u8, u8, Bytes) {
+    let full_payload = encode_snapshot(snapshot);
+    if snapshot_delta
+        && let Some(previous) = previous
+        && let Some(delta_payload) = encode_snapshot_delta(previous, snapshot)
+        && delta_payload.len() < full_payload.len()
+    {
+        return (
+            wire::FRAME_SNAPSHOT_DELTA,
+            wire::FRAME_SNAPSHOT_DELTA_LZ4,
+            wire::FRAME_SNAPSHOT_DELTA_ZSTD,
+            delta_payload,
+        );
+    }
+    (
+        wire::FRAME_SNAPSHOT,
+        wire::FRAME_SNAPSHOT_LZ4,
+        wire::FRAME_SNAPSHOT_ZSTD,
+        full_payload,
+    )
 }
 
 fn build_snapshot(
@@ -4237,6 +4243,73 @@ mod tests {
     use super::{Layout, TITLE_SLOTS, Window};
     use crate::model::{PaneId, WindowId};
     use std::collections::HashMap;
+
+    fn payload_test_snapshot(revision: u64, rows: Vec<Bytes>) -> Snapshot {
+        let row_count = rows.len() as u16;
+        Snapshot {
+            revision,
+            cols: 80,
+            rows: row_count,
+            session_label: "session".into(),
+            window_label: "window".into(),
+            panes: vec![SnapshotPane {
+                id: "pane-test".parse().unwrap(),
+                rect: Rect {
+                    x: 0,
+                    y: 0,
+                    cols: 80,
+                    rows: row_count,
+                },
+                focused: true,
+                status: PaneStatus::Running,
+                cursor_row: 0,
+                cursor_col: 0,
+                cursor_visible: true,
+                input_locked: false,
+                rows,
+            }],
+        }
+    }
+
+    #[test]
+    fn snapshot_payload_falls_back_to_full_when_delta_is_larger() {
+        let previous = payload_test_snapshot(
+            7,
+            (0..60)
+                .map(|index| Bytes::from(format!("previous row {index}")))
+                .collect(),
+        );
+        let current = payload_test_snapshot(
+            8,
+            (0..60)
+                .map(|index| Bytes::from(format!("current row {index}")))
+                .collect(),
+        );
+        let (raw_kind, .., payload) = snapshot_wire_payload(&current, Some(&previous), true);
+        assert_eq!(raw_kind, wire::FRAME_SNAPSHOT);
+        assert_eq!(payload, encode_snapshot(&current));
+    }
+
+    #[test]
+    fn snapshot_payload_uses_smaller_scrolled_row_delta() {
+        let previous = payload_test_snapshot(
+            7,
+            [b"one".as_slice(), b"two".as_slice(), b"three".as_slice()]
+                .into_iter()
+                .map(Bytes::from_static)
+                .collect(),
+        );
+        let current = payload_test_snapshot(
+            8,
+            [b"two".as_slice(), b"three".as_slice(), b"four".as_slice()]
+                .into_iter()
+                .map(Bytes::from_static)
+                .collect(),
+        );
+        let (raw_kind, .., payload) = snapshot_wire_payload(&current, Some(&previous), true);
+        assert_eq!(raw_kind, wire::FRAME_SNAPSHOT_DELTA);
+        assert!(payload.len() < encode_snapshot(&current).len());
+    }
 
     #[tokio::test]
     async fn event_broadcasts_share_one_event_allocation() {
