@@ -93,4 +93,46 @@ fn main() {
             typing * 1000.0 / keystrokes as f64
         );
     }
+    let unicode_sessions = (0..10_000u128)
+        .map(|i| SessionMeta {
+            id: SessionId::from_u128(i + 20_000),
+            account,
+            project: ProjectId::from_u128(i % 100 + 1),
+            title: format!("Cafe\u{0301}teria-{i}"),
+            cwd: PathBuf::from("/tmp"),
+            branch: None,
+            updated_at: now - Duration::minutes((i % 100000) as i64),
+            archived: false,
+            worktree: false,
+            parent: None,
+        })
+        .collect();
+    state
+        .model
+        .apply(hl_core::EngineEvent::Snapshot(hl_core::Snapshot {
+            accounts: state.model.accounts.clone(),
+            projects: Vec::new(),
+            sessions: unicode_sessions,
+            usage: state.model.usage.clone().into_iter().collect(),
+            capabilities: state.model.capabilities.clone().into_iter().collect(),
+            workspace: state.model.workspace,
+        }));
+    for query in ["cafe", "café", "Cafe\u{0301}"] {
+        state.palette = Default::default();
+        press(&mut state, "ctrl+p");
+        type_text(&mut state, query);
+        let first_start = Instant::now();
+        let _ = render(&state);
+        let first = first_start.elapsed();
+        let start = Instant::now();
+        for _ in 0..iterations {
+            let _ = render(&state);
+        }
+        let elapsed = start.elapsed();
+        println!(
+            "unicode_query={query:?} first_ms={:.3} warm_avg_ms={:.3}",
+            first.as_secs_f64() * 1000.0,
+            elapsed.as_secs_f64() * 1000.0 / (iterations as f64)
+        );
+    }
 }
