@@ -4100,16 +4100,44 @@ pub async fn render_attached(
     }
 }
 
+fn encoded_snapshot_len(snapshot: &Snapshot) -> usize {
+    fn string_len(value: &str) -> usize {
+        2 + value.len().min(u16::MAX as usize)
+    }
+
+    4 + 8
+        + 2
+        + 2
+        + string_len(&snapshot.session_label)
+        + string_len(&snapshot.window_label)
+        + 2
+        + snapshot
+            .panes
+            .iter()
+            .map(|pane| {
+                string_len(pane.id.as_str())
+                    + 8
+                    + 1
+                    + 1
+                    + 2
+                    + 2
+                    + 1
+                    + 1
+                    + 2
+                    + pane.rows.iter().map(|row| 4 + row.len()).sum::<usize>()
+            })
+            .sum::<usize>()
+}
+
 fn snapshot_wire_payload(
     snapshot: &Snapshot,
     previous: Option<&Snapshot>,
     snapshot_delta: bool,
 ) -> (u8, u8, u8, Bytes) {
-    let full_payload = encode_snapshot(snapshot);
     if snapshot_delta
         && let Some(previous) = previous
         && let Some(delta_payload) = encode_snapshot_delta(previous, snapshot)
-        && delta_payload.len() < full_payload.len()
+        && delta_payload.len() < encoded_snapshot_len(snapshot)
     {
         return (
             wire::FRAME_SNAPSHOT_DELTA,
@@ -4122,7 +4150,7 @@ fn snapshot_wire_payload(
         wire::FRAME_SNAPSHOT,
         wire::FRAME_SNAPSHOT_LZ4,
         wire::FRAME_SNAPSHOT_ZSTD,
-        full_payload,
+        encode_snapshot(snapshot),
     )
 }
 
@@ -4308,6 +4336,10 @@ mod tests {
         );
         let (raw_kind, .., payload) = snapshot_wire_payload(&current, Some(&previous), true);
         assert_eq!(raw_kind, wire::FRAME_SNAPSHOT_DELTA);
+        assert_eq!(
+            encoded_snapshot_len(&current),
+            encode_snapshot(&current).len()
+        );
         assert!(payload.len() < encode_snapshot(&current).len());
     }
 
