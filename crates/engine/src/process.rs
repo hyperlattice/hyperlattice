@@ -57,6 +57,25 @@ pub fn git_command() -> std::process::Command {
     command
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn low_priority_git_command() -> std::process::Command {
+    static TASKPOLICY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let taskpolicy =
+        *TASKPOLICY.get_or_init(|| std::path::Path::new("/usr/sbin/taskpolicy").is_file());
+    let mut command = if taskpolicy {
+        let mut command = blocking_command("/usr/sbin/taskpolicy");
+        command.arg("-b");
+        command
+    } else {
+        let mut command = blocking_command("/usr/bin/nice");
+        command.args(["-n", "10"]);
+        command
+    };
+    command.arg(git_program());
+    command.env("LANGUAGE", "C");
+    command
+}
+
 fn git_program() -> &'static std::path::Path {
     GIT_PROGRAM.get_or_init(resolve_git_program)
 }

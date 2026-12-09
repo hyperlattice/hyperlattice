@@ -91,6 +91,14 @@ fn post_index_hook_present(root: &Path) -> bool {
 }
 
 #[cfg(target_os = "macos")]
+fn git_version(root: &Path) -> Option<String> {
+    static VERSION: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    VERSION
+        .get_or_init(|| git_stdout(root, &["version"]))
+        .clone()
+}
+
+#[cfg(target_os = "macos")]
 fn tracked_checkout_hooks_present(root: &Path) -> bool {
     let Some(hooks_path) = git_stdout(root, &["config", "--get", "core.hooksPath"]) else {
         return false;
@@ -112,18 +120,34 @@ fn tracked_checkout_hooks_present(root: &Path) -> bool {
 
 #[cfg(target_os = "macos")]
 fn cache_context(root: &Path) -> Option<CacheContext> {
-    let tree = git_stdout(root, &["rev-parse", "HEAD^{tree}"])?;
-    if git_stdout(root, &["rev-parse", "--show-object-format"])? != "sha1"
-        || post_index_hook_present(root)
+    let repository = git_stdout(
+        root,
+        &[
+            "rev-parse",
+            "HEAD^{tree}",
+            "--show-object-format",
+            "--path-format=absolute",
+            "--git-common-dir",
+            "--git-path",
+            "hooks/post-index-change",
+            "--git-path",
+            "info/attributes",
+        ],
+    )?;
+    let mut repository_lines = repository.lines();
+    let tree = repository_lines.next()?;
+    let object_format = repository_lines.next()?;
+    let common = repository_lines.next()?.to_owned();
+    let post_index_hook = repository_lines.next()?;
+    let repository_attributes = PathBuf::from(repository_lines.next()?);
+    if object_format != "sha1"
+        || Path::new(post_index_hook).exists()
         || tracked_checkout_hooks_present(root)
     {
         return None;
     }
-    let common = git_stdout(
-        root,
-        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-    )?;
-    let version = git_stdout(root, &["version"])?;
+    let version = git_version(root)?;
+    let tree = tree.to_owned();
     let config = git_stdout(root, &["config", "--show-origin", "--list"])?;
     if config.lines().any(|line| {
         let setting = line.split_once('\t').map_or(line, |(_, setting)| setting);
@@ -141,26 +165,21 @@ fn cache_context(root: &Path) -> Option<CacheContext> {
     hash.update(version.as_bytes());
     hash.update([0]);
     hash.update(config.as_bytes());
+    let variables = git_stdout(root, &["var", "-l"])?;
     for variable in ["GIT_ATTR_SYSTEM", "GIT_ATTR_GLOBAL"] {
-        let path = git_stdout(root, &["var", variable])?;
+        let prefix = format!("{variable}=");
+        let path = variables
+            .lines()
+            .find_map(|line| line.strip_prefix(&prefix))?;
         hash.update([0]);
         hash.update(path.as_bytes());
         if !path.is_empty()
-            && let Ok(contents) = std::fs::read(&path)
+            && let Ok(contents) = std::fs::read(path)
         {
             hash.update(contents.len().to_be_bytes());
             hash.update(contents);
         }
     }
-    let repository_attributes = PathBuf::from(git_stdout(
-        root,
-        &[
-            "rev-parse",
-            "--path-format=absolute",
-            "--git-path",
-            "info/attributes",
-        ],
-    )?);
     if let Ok(contents) = std::fs::read(repository_attributes) {
         hash.update(contents.len().to_be_bytes());
         hash.update(contents);
@@ -168,6 +187,7 @@ fn cache_context(root: &Path) -> Option<CacheContext> {
     let fingerprint = hex(&hash.finalize()[..8]);
     let key = format!("{tree}-{fingerprint}");
     let parent = PathBuf::from(common).join("hl-checkout-cache-v2");
+    cleanup_interrupted_cache_work(&parent);
     let bucket = parent.join(&key);
     let context = CacheContext {
         tree,
@@ -226,12 +246,45 @@ fn uses_filter_for_tree(root: &Path, context: &CacheContext) -> Option<bool> {
 }
 
 #[cfg(target_os = "macos")]
+thread_local! {
+    static LOW_PRIORITY_CACHE_BUILD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(target_os = "macos")]
+struct CacheBuildPriority;
+
+#[cfg(target_os = "macos")]
+impl CacheBuildPriority {
+    fn enter() -> Self {
+        LOW_PRIORITY_CACHE_BUILD.with(|low_priority| low_priority.set(true));
+        Self
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for CacheBuildPriority {
+    fn drop(&mut self) {
+        LOW_PRIORITY_CACHE_BUILD.with(|low_priority| low_priority.set(false));
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn cache_build_git_command() -> std::process::Command {
+    if LOW_PRIORITY_CACHE_BUILD.with(|low_priority| low_priority.get()) {
+        crate::process::low_priority_git_command()
+    } else {
+        git_command()
+    }
+}
+
+#[cfg(target_os = "macos")]
 fn build_cache(root: &Path, context: &CacheContext) -> Option<()> {
     static BUILD_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    let _priority = CacheBuildPriority::enter();
     let _build_guard = BUILD_LOCK
         .get_or_init(|| std::sync::Mutex::new(()))
         .lock()
-        .ok()?;
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let files = context.bucket.join("files");
     let index = context.bucket.join("index");
     if files.is_dir() && index.is_file() {
@@ -320,6 +373,7 @@ fn spawn_cache_task(name: &str, task: impl FnOnce() + Send + 'static) -> bool {
         && let Ok(mut tasks) = cache_tasks().0.lock()
     {
         tasks.active -= 1;
+        cache_tasks().1.notify_all();
     }
     spawn.is_ok()
 }
@@ -339,9 +393,14 @@ fn schedule_cache_build(root: &Path, context: &CacheContext) {
     }
     let pending_key = key.clone();
     if !spawn_cache_task("hyperlattice-worktree-cache", move || {
-        let _ = build_cache(&root, &context);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = build_cache(&root, &context);
+        }));
         if let Ok(mut tasks) = cache_tasks().0.lock() {
             tasks.pending.remove(&pending_key);
+        }
+        if let Err(payload) = result {
+            std::panic::resume_unwind(payload);
         }
     }) && let Ok(mut tasks) = cache_tasks().0.lock()
     {
@@ -383,7 +442,11 @@ struct TreeChanges {
 
 #[cfg(target_os = "macos")]
 fn git_bytes(root: &Path, args: &[&str]) -> Option<Vec<u8>> {
-    let output = git_command().current_dir(root).args(args).output().ok()?;
+    let output = cache_build_git_command()
+        .current_dir(root)
+        .args(args)
+        .output()
+        .ok()?;
     output.status.success().then_some(output.stdout)
 }
 
@@ -544,7 +607,7 @@ fn select_base(
 
 #[cfg(target_os = "macos")]
 fn cache_git_command(root: &Path) -> std::process::Command {
-    let mut command = git_command();
+    let mut command = cache_build_git_command();
     command.current_dir(root);
     for setting in [
         "index.version=2",
@@ -642,7 +705,7 @@ fn populate_staging(
 
 #[cfg(target_os = "macos")]
 fn git_index_output(root: &Path, index: &Path, args: &[&str]) -> Option<Vec<u8>> {
-    let output = git_command()
+    let output = cache_build_git_command()
         .current_dir(root)
         .args(args)
         .env("GIT_INDEX_FILE", index)
@@ -659,7 +722,7 @@ fn git_index_input_output(
     input: Vec<u8>,
 ) -> Option<Vec<u8>> {
     use std::io::Write as _;
-    let mut child = git_command()
+    let mut child = cache_build_git_command()
         .current_dir(root)
         .args(args)
         .env("GIT_INDEX_FILE", index)
@@ -696,6 +759,58 @@ fn uses_filter(root: &Path, index: &Path) -> Option<bool> {
 #[cfg(target_os = "macos")]
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+#[cfg(target_os = "macos")]
+fn interrupted_owner(name: &str) -> Option<u32> {
+    if name.starts_with(".tmp-") {
+        let mut parts = name.rsplit('-');
+        parts.next()?;
+        parts.next()?.parse().ok()
+    } else if name.starts_with(".trash-") {
+        name.rsplit('-').next()?.parse().ok()
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn process_running(process_id: u32) -> bool {
+    std::process::Command::new("/bin/ps")
+        .args(["-p", &process_id.to_string(), "-o", "pid="])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+#[cfg(target_os = "macos")]
+fn cleanup_interrupted_cache_work(parent: &Path) {
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.filter_map(std::result::Result::ok) {
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(owner) = interrupted_owner(&name) else {
+            continue;
+        };
+        if process_running(owner) {
+            continue;
+        }
+        let trash = parent.join(format!(
+            ".trash-interrupted-{}-{}",
+            name,
+            std::process::id()
+        ));
+        if std::fs::rename(entry.path(), &trash).is_ok() {
+            spawn_cache_task("hyperlattice-worktree-cache-cleanup", move || {
+                let _ = std::fs::remove_dir_all(trash);
+            });
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -1290,6 +1405,33 @@ mod tests {
                         .any(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
                 })
                 .unwrap_or(false)
+        );
+    }
+
+    #[test]
+    fn interrupted_cache_work_is_cleaned() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("project");
+        init_repository(&root);
+        let cache = root.join(".git/hl-checkout-cache-v2");
+        let stale_build = cache.join(".tmp-stale-99999999-0");
+        let stale_trash = cache.join(".trash-stale-99999999");
+        std::fs::create_dir_all(&stale_build).unwrap();
+        std::fs::create_dir_all(&stale_trash).unwrap();
+        std::fs::write(stale_build.join("leftover"), []).unwrap();
+        std::fs::write(stale_trash.join("leftover"), []).unwrap();
+
+        let target = root.join(".worktrees/cleanup");
+        create(&root, "cleanup", &target).unwrap();
+        drain_cache_tasks();
+        assert_clean_worktree(&target, "cleanup");
+        assert!(!stale_build.exists());
+        assert!(!stale_trash.exists());
+        assert!(
+            !std::fs::read_dir(&cache)
+                .unwrap()
+                .filter_map(std::result::Result::ok)
+                .any(|entry| entry.file_name().to_string_lossy().contains("stale"))
         );
     }
 
