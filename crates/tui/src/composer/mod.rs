@@ -301,11 +301,12 @@ fn submit(session: SessionId, prompt: Prompt) -> Action {
 }
 
 fn start_chat(state: &mut State, text: String) -> Vec<Action> {
-    if text.trim().is_empty() {
+    if text.trim().is_empty() && state.attachments.is_empty() {
         return Vec::new();
     }
+    let attachments = std::mem::take(&mut state.attachments);
     reset_input(state);
-    vec![Action::Command(Command::with_arg("session.start", text))]
+    vec![Action::StartPrompt { text, attachments }]
 }
 
 fn enqueue(state: &mut State, cx: &UpdateCx, text: String) -> Vec<Action> {

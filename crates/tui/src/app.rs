@@ -62,6 +62,10 @@ pub enum Action {
     Retarget(Option<terminal::PaneId>),
     SelectSession(SessionId),
     StatusNote(String),
+    StartPrompt {
+        text: String,
+        attachments: Vec<Attachment>,
+    },
     SubmitPrompt {
         session: SessionId,
         text: String,
@@ -330,7 +334,7 @@ pub struct AppState {
     requested_session: Option<String>,
     select_created_session: bool,
     pending_new_title: Option<String>,
-    pending_side_prompt: Option<String>,
+    pending_side_prompt: Option<(String, Vec<Attachment>)>,
     compare: Option<Compare>,
     pending_carry_draft: Option<String>,
     focus_after_permission: Option<Focus>,
@@ -940,6 +944,9 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
             vec![Action::Transcript(transcript::Msg::Follow)]
         }
         Action::SelectSession(session) => select_session(state, session),
+        Action::StartPrompt { text, attachments } => {
+            start_session_with_prompt(state, text, attachments)
+        }
         Action::SubmitPrompt {
             session,
             text,
@@ -1519,11 +1526,11 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
                     },
                 )));
             }
-            if let Some(text) = state.pending_side_prompt.take() {
+            if let Some((text, attachments)) = state.pending_side_prompt.take() {
                 follow_ups.push(Action::SubmitPrompt {
                     session: meta.id,
                     text,
-                    attachments: Vec::new(),
+                    attachments,
                 });
             }
             if let Some(draft) = state.pending_carry_draft.take() {
@@ -1761,6 +1768,35 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
         }
     }
     follow_ups
+}
+
+fn start_session_with_prompt(
+    state: &mut AppState,
+    text: String,
+    attachments: Vec<Attachment>,
+) -> Vec<Action> {
+    let anchor = state
+        .main_session
+        .or(state.model.active)
+        .and_then(|id| state.model.session(id));
+    let project = anchor
+        .map(|session| session.project)
+        .or(state.model.workspace)
+        .or_else(|| state.model.projects_newest_first().first().map(|p| p.id));
+    let account = settings::default_account(&state.settings)
+        .or(anchor.map(|session| session.account))
+        .or_else(|| state.model.session_accounts().next().map(|a| a.id));
+    match (project, account) {
+        (Some(project), Some(account)) => {
+            state.select_created_session = true;
+            state.pending_side_prompt =
+                (!text.is_empty() || !attachments.is_empty()).then_some((text, attachments));
+            vec![Action::Effect(Effect::Engine(
+                EngineCommand::CreateSession { account, project },
+            ))]
+        }
+        _ => vec![Action::Command(Command::new("session.new"))],
+    }
 }
 
 fn new_chat(state: &mut AppState, project: ProjectId) -> Option<Action> {
@@ -2553,30 +2589,17 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
             })
         }
         "session.start" => {
-            let anchor = state
-                .main_session
-                .or(state.model.active)
-                .and_then(|id| state.model.session(id));
-            let project = anchor
-                .map(|session| session.project)
-                .or(state.model.workspace)
-                .or_else(|| state.model.projects_newest_first().first().map(|p| p.id));
-            let account = settings::default_account(&state.settings)
-                .or(anchor.map(|session| session.account))
-                .or_else(|| state.model.session_accounts().next().map(|a| a.id));
-            Some(match (project, account) {
-                (Some(project), Some(account)) => {
-                    state.select_created_session = true;
-                    state.pending_side_prompt = command
-                        .arg
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|text| !text.is_empty())
-                        .map(str::to_owned);
-                    vec![engine(EngineCommand::CreateSession { account, project })]
-                }
-                _ => vec![Action::Command(Command::new("session.new"))],
-            })
+            let text = command
+                .arg
+                .as_deref()
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(str::to_owned);
+            Some(start_session_with_prompt(
+                state,
+                text.unwrap_or_default(),
+                Vec::new(),
+            ))
         }
         "session.finishWorktree" => target_session(state, &command).and_then(|session| {
             let meta = state.model.session(session)?;
@@ -2671,7 +2694,7 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .map(str::to_owned);
+                .map(|text| (text.to_owned(), Vec::new()));
             vec![engine(EngineCommand::CreateSideSession { parent })]
         }),
         "session.name" => command_session_meta(state, &command).map(|meta| {
@@ -4946,6 +4969,45 @@ mod tests {
                 text: "summarize this".into(),
                 attachments: vec![Attachment::File(path)],
             })]
+        );
+    }
+
+    #[test]
+    fn a_large_paste_attachment_survives_starting_the_first_chat() {
+        let mut state = booted(100, 30);
+        state.model.active = None;
+        let path = PathBuf::from("/tmp/large-paste.txt");
+        update(
+            &mut state,
+            Action::PasteStored {
+                session: None,
+                path: path.clone(),
+            },
+        );
+
+        let effects = press(&mut state, "enter");
+        let Some(Effect::Engine(EngineCommand::CreateSession { account, project })) = effects
+            .iter()
+            .find(|effect| matches!(effect, Effect::Engine(EngineCommand::CreateSession { .. })))
+        else {
+            panic!("expected CreateSession, got {effects:?}");
+        };
+        let (account, project) = (*account, *project);
+
+        let created = SessionId::from_u128(0xD001);
+        let mut meta = compare_session(0xD001, account, project);
+        meta.id = created;
+        let effects = update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionUpserted(meta)),
+        );
+        assert!(
+            effects.contains(&Effect::Engine(EngineCommand::Prompt {
+                session: created,
+                text: String::new(),
+                attachments: vec![Attachment::File(path)],
+            })),
+            "unexpected effects: {effects:?}"
         );
     }
 
