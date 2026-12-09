@@ -1,8 +1,9 @@
 use chrono::{DateTime, Utc};
 use eyre::{Result, bail, eyre};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 pub const DEFAULT_POLL_INTERVAL_SECS: u64 = 60;
@@ -100,6 +101,7 @@ pub struct ReviewCommentItem {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PrSnapshot {
     pub number: u64,
+    pub required_checks_known: bool,
     pub url: String,
     pub title: String,
     pub state: PrLifecycleState,
@@ -183,8 +185,6 @@ pub struct PrWatchState {
     #[serde(default)]
     pub comment_wakeups_suppressed: bool,
     #[serde(default)]
-    pub consecutive_errors: u32,
-    #[serde(default)]
     pub stopped_reason: Option<StopReason>,
     #[serde(default)]
     pub last_polled_at: Option<DateTime<Utc>>,
@@ -194,6 +194,10 @@ pub struct PrWatchState {
 pub struct PrWatchStore {
     #[serde(default)]
     pub watches: BTreeMap<String, PrWatchState>,
+}
+
+pub fn watch_key(url: &str, scope: &str) -> String {
+    format!("{url}#{scope}")
 }
 
 impl PrWatchStore {
@@ -217,10 +221,106 @@ impl PrWatchStore {
             std::fs::create_dir_all(parent)?;
         }
         let text = serde_json::to_string_pretty(self)?;
-        let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+        static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
+        let unique = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_extension(format!("json.{}.{unique}.tmp", std::process::id()));
         write_private(&tmp, text.as_bytes())?;
         std::fs::rename(tmp, path)?;
         Ok(())
+    }
+}
+
+fn path_with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut value = path.as_os_str().to_os_string();
+    value.push(suffix);
+    PathBuf::from(value)
+}
+
+struct PrWatchStoreLock {
+    path: PathBuf,
+}
+
+impl PrWatchStoreLock {
+    fn acquire(store_path: &Path) -> Result<Self> {
+        let path = path_with_suffix(store_path, ".lock");
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        for _ in 0..200 {
+            match std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&path)
+            {
+                Ok(mut file) => {
+                    use std::io::Write as _;
+                    let _ = writeln!(file, "{}", std::process::id());
+                    return Ok(Self { path });
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let stale = std::fs::metadata(&path)
+                        .and_then(|metadata| metadata.modified())
+                        .ok()
+                        .and_then(|modified| modified.elapsed().ok())
+                        .is_some_and(|age| age > Duration::from_secs(30));
+                    if stale {
+                        let _ = std::fs::remove_file(&path);
+                    } else {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        bail!("timed out waiting for PR watch state lock")
+    }
+}
+
+impl Drop for PrWatchStoreLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+impl PrWatchStore {
+    pub fn load_recovering(path: &Path) -> Result<(Self, Option<String>)> {
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok((Self::default(), None));
+            }
+            Err(error) => return Err(error.into()),
+        };
+        match serde_json::from_str(&text) {
+            Ok(store) => Ok((store, None)),
+            Err(error) => {
+                let backup =
+                    path_with_suffix(path, &format!(".corrupt.{}", Utc::now().timestamp_millis()));
+                if let Err(rename_error) = std::fs::rename(path, &backup) {
+                    return Err(eyre!(
+                        "invalid pr-watch state: {error}; could not preserve corrupt file: {rename_error}"
+                    ));
+                }
+                Ok((
+                    Self::default(),
+                    Some(format!(
+                        "PR watch state was corrupt and was moved to {}.",
+                        backup.display()
+                    )),
+                ))
+            }
+        }
+    }
+
+    pub fn update_recovering<T>(
+        path: &Path,
+        update: impl FnOnce(&mut Self) -> T,
+    ) -> Result<(T, Option<String>)> {
+        let _lock = PrWatchStoreLock::acquire(path)?;
+        let (mut store, warning) = Self::load_recovering(path)?;
+        let result = update(&mut store);
+        store.save(path)?;
+        Ok((result, warning))
     }
 }
 
@@ -264,7 +364,6 @@ pub fn evaluate_poll(
     state.url = snapshot.url.clone();
     state.number = snapshot.number;
     state.title = snapshot.title.clone();
-    state.consecutive_errors = 0;
     state.last_polled_at = Some(now);
 
     match snapshot.state {
@@ -325,7 +424,8 @@ pub fn evaluate_poll(
         state.initialized = true;
         state.head_sha = snapshot.head_sha.clone();
         state.reported_failed_checks = current_failed_checks(&snapshot.checks);
-        let (all_passed, _) = required_checks_passed(&snapshot.checks);
+        let (all_passed, _) =
+            required_checks_passed(&snapshot.checks, snapshot.required_checks_known);
         state.reported_required_checks_passed = all_passed;
         state.reported_conflict = snapshot.is_conflicting();
         for review in &snapshot.reviews {
@@ -381,7 +481,8 @@ pub fn evaluate_poll(
         });
     }
 
-    let (all_passed, required_only) = required_checks_passed(&snapshot.checks);
+    let (all_passed, required_only) =
+        required_checks_passed(&snapshot.checks, snapshot.required_checks_known);
     if all_passed {
         if !state.reported_required_checks_passed {
             state.reported_required_checks_passed = true;
@@ -507,8 +608,11 @@ fn current_failed_checks(checks: &[CheckSummary]) -> BTreeMap<String, String> {
     failed
 }
 
-fn required_checks_passed(checks: &[CheckSummary]) -> (bool, bool) {
+fn required_checks_passed(checks: &[CheckSummary], required_known: bool) -> (bool, bool) {
     let required_only = checks.iter().any(|check| check.is_required);
+    if required_known && !required_only {
+        return (false, true);
+    }
     let mut count = 0usize;
     for check in checks {
         if required_only && !check.is_required {
@@ -534,7 +638,9 @@ pub fn format_wakeup_prompt(
     }
     lines.push(format!(
         "PR watch update for #{} ({}) [{}]:",
-        snapshot.number, snapshot.title, snapshot.url
+        snapshot.number,
+        prompt_safe(&snapshot.title),
+        prompt_safe(&snapshot.url)
     ));
     if !snapshot.head_sha.is_empty() {
         let short_sha: String = snapshot.head_sha.chars().take(12).collect();
@@ -547,9 +653,18 @@ pub fn format_wakeup_prompt(
                 for check in checks {
                     match &check.url {
                         Some(url) if !url.is_empty() => {
-                            lines.push(format!("- {} ({}) {}", check.name, check.reason, url));
+                            lines.push(format!(
+                                "- {} ({}) {}",
+                                prompt_safe(&check.name),
+                                prompt_safe(&check.reason),
+                                prompt_safe(url)
+                            ));
                         }
-                        _ => lines.push(format!("- {} ({})", check.name, check.reason)),
+                        _ => lines.push(format!(
+                            "- {} ({})",
+                            prompt_safe(&check.name),
+                            prompt_safe(&check.reason)
+                        )),
                     }
                 }
             }
@@ -575,7 +690,10 @@ pub fn format_wakeup_prompt(
                     let snippet = truncate_single_line(&item.body, COMMENT_SNIPPET_CHARS);
                     lines.push(format!(
                         "- {} ({}{}): {}",
-                        item.author, item.kind, state, snippet
+                        prompt_safe(&item.author),
+                        prompt_safe(&item.kind),
+                        state,
+                        prompt_safe(&snippet)
                     ));
                 }
             }
@@ -597,6 +715,10 @@ pub fn format_wakeup_prompt(
     lines.join("\n")
 }
 
+fn prompt_safe(text: &str) -> String {
+    text.escape_debug().to_string()
+}
+
 fn truncate_single_line(text: &str, max_chars: usize) -> String {
     let compact = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut chars = compact.chars();
@@ -606,6 +728,14 @@ fn truncate_single_line(text: &str, max_chars: usize) -> String {
     } else {
         prefix
     }
+}
+
+fn null_as_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 #[derive(Deserialize)]
@@ -623,11 +753,15 @@ struct RawPrView {
     merge_state_status: Option<String>,
     #[serde(default, rename = "headRefOid")]
     head_ref_oid: String,
-    #[serde(default, rename = "statusCheckRollup")]
+    #[serde(
+        default,
+        rename = "statusCheckRollup",
+        deserialize_with = "null_as_default"
+    )]
     status_check_rollup: Vec<RawCheck>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     reviews: Vec<RawReview>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     comments: Vec<RawComment>,
 }
 
@@ -637,6 +771,8 @@ struct RawCheck {
     name: Option<String>,
     #[serde(default)]
     context: Option<String>,
+    #[serde(default, rename = "workflowName")]
+    workflow_name: Option<String>,
     #[serde(default)]
     status: Option<String>,
     #[serde(default)]
@@ -683,6 +819,95 @@ struct RawComment {
     created_at: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct RawRequiredCheck {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    workflow: String,
+}
+
+#[derive(Deserialize)]
+struct RawInlineComment {
+    #[serde(default)]
+    id: serde_json::Value,
+    #[serde(default)]
+    user: Option<RawAuthor>,
+    #[serde(default)]
+    body: String,
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    line: Option<u64>,
+    #[serde(default, rename = "original_line")]
+    original_line: Option<u64>,
+    #[serde(default, rename = "pull_request_review_id")]
+    review_id: serde_json::Value,
+}
+
+fn parse_required_checks_json(json: &str) -> Result<Vec<RawRequiredCheck>> {
+    serde_json::from_str(json).map_err(|error| eyre!("could not parse gh pr checks JSON: {error}"))
+}
+
+fn apply_required_check_status(snapshot: &mut PrSnapshot, required: &[RawRequiredCheck]) {
+    for check in &mut snapshot.checks {
+        check.is_required = required.iter().any(|required_check| {
+            display_check_name(
+                required_check.name.trim(),
+                Some(required_check.workflow.trim()),
+            ) == check.name
+                || required_check.name.trim() == check.name
+        });
+    }
+    snapshot.required_checks_known = true;
+}
+
+fn parse_inline_review_comments_json(json: &str) -> Result<Vec<ReviewCommentItem>> {
+    let raw: Vec<RawInlineComment> = serde_json::from_str(json)
+        .map_err(|error| eyre!("could not parse gh inline review comments JSON: {error}"))?;
+    Ok(raw
+        .into_iter()
+        .filter_map(|comment| {
+            let body = comment.body.trim().to_owned();
+            if body.is_empty() {
+                return None;
+            }
+            let author = comment
+                .user
+                .map(|user| user.login)
+                .filter(|login| !login.is_empty())
+                .unwrap_or_else(|| "unknown".into());
+            let id = match comment.id {
+                serde_json::Value::String(id) if !id.trim().is_empty() => id,
+                other if !other.is_null() => other.to_string(),
+                _ if !comment.review_id.is_null() => {
+                    format!("review-comment:{}", comment.review_id)
+                }
+                _ => return None,
+            };
+            let location = match (&comment.path, comment.line.or(comment.original_line)) {
+                (Some(path), Some(line)) => format!("{path}:{line}: "),
+                (Some(path), None) => format!("{path}: "),
+                _ => String::new(),
+            };
+            Some(ReviewCommentItem {
+                id: format!("inline:{id}"),
+                kind: "inline review".into(),
+                author,
+                state: None,
+                body: format!("{location}{body}"),
+            })
+        })
+        .collect())
+}
+
+fn display_check_name(name: &str, workflow: Option<&str>) -> String {
+    match workflow.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(workflow) if workflow != name => format!("{workflow}/{name}"),
+        _ => name.to_owned(),
+    }
+}
+
 pub fn parse_gh_pr_json(json: &str) -> Result<PrSnapshot> {
     let raw: RawPrView =
         serde_json::from_str(json).map_err(|error| eyre!("could not parse gh pr JSON: {error}"))?;
@@ -703,10 +928,15 @@ pub fn parse_gh_pr_json(json: &str) -> Result<PrSnapshot> {
             .details_url
             .or(check.target_url)
             .filter(|value| !value.is_empty());
+        let workflow = check
+            .workflow_name
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
+        let display_name = display_check_name(&name, workflow.as_deref());
         check_map.insert(
-            name.clone(),
+            display_name.clone(),
             CheckSummary {
-                name,
+                name: display_name,
                 outcome,
                 is_required: check.is_required,
                 url,
@@ -721,10 +951,6 @@ pub fn parse_gh_pr_json(json: &str) -> Result<PrSnapshot> {
             let state = review.state.trim().to_ascii_uppercase();
             let body = review.body.trim().to_owned();
             if state == "PENDING" {
-                return None;
-            }
-            let meaningful_state = matches!(state.as_str(), "CHANGES_REQUESTED" | "APPROVED");
-            if body.is_empty() && !meaningful_state {
                 return None;
             }
             let author = review
@@ -797,6 +1023,7 @@ pub fn parse_gh_pr_json(json: &str) -> Result<PrSnapshot> {
 
     Ok(PrSnapshot {
         number: raw.number,
+        required_checks_known: false,
         url,
         title: raw.title,
         state: PrLifecycleState::from_gh(&raw.state),
@@ -855,16 +1082,17 @@ pub fn gh_executable() -> PathBuf {
     PathBuf::from("gh")
 }
 
-pub async fn fetch_pr_snapshot(cwd: &Path, pr_ref: Option<&str>) -> Result<PrSnapshot> {
+async fn run_gh_stdout(
+    cwd: &Path,
+    args: &[String],
+    description: &str,
+    allow_pending_checks_exit: bool,
+) -> Result<String> {
     let gh = gh_executable();
     let mut command = tokio::process::Command::new(&gh);
-    command.current_dir(cwd).arg("pr").arg("view");
-    if let Some(pr_ref) = pr_ref.map(str::trim).filter(|s| !s.is_empty()) {
-        command.arg(pr_ref);
-    }
     command
-        .arg("--json")
-        .arg(GH_PR_VIEW_FIELDS)
+        .current_dir(cwd)
+        .args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -872,20 +1100,92 @@ pub async fn fetch_pr_snapshot(cwd: &Path, pr_ref: Option<&str>) -> Result<PrSna
 
     let output = tokio::time::timeout(Duration::from_secs(GH_TIMEOUT_SECS), command.output())
         .await
-        .map_err(|_| eyre!("timed out running gh pr view after {GH_TIMEOUT_SECS}s"))?
+        .map_err(|_| eyre!("timed out running {description} after {GH_TIMEOUT_SECS}s"))?
         .map_err(|error| eyre!("could not run {}: {error}", gh.display()))?;
 
-    if !output.status.success() {
+    let pending_checks = allow_pending_checks_exit && output.status.code() == Some(8);
+    if !output.status.success() && !pending_checks {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let detail = stderr
             .lines()
             .map(str::trim)
             .find(|line| !line.is_empty())
-            .unwrap_or("gh pr view failed");
+            .unwrap_or(description);
         bail!("{detail}");
     }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    parse_gh_pr_json(&stdout)
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn repo_api_parts(url: &str) -> Option<(String, String)> {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))?;
+    let mut parts = rest.split('/');
+    let host = parts.next()?;
+    let owner = parts.next()?;
+    let repo = parts.next()?;
+    if owner.is_empty() || repo.is_empty() {
+        return None;
+    }
+    Some((host.to_owned(), format!("{owner}/{repo}")))
+}
+
+async fn fetch_required_checks(cwd: &Path, pr_ref: Option<&str>) -> Result<Vec<RawRequiredCheck>> {
+    let mut args = vec![
+        "pr".to_owned(),
+        "checks".to_owned(),
+        "--required".to_owned(),
+        "--json".to_owned(),
+        "name,state,workflow,link,bucket".to_owned(),
+    ];
+    if let Some(pr_ref) = pr_ref.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("--".to_owned());
+        args.push(pr_ref.to_owned());
+    }
+    let stdout = run_gh_stdout(cwd, &args, "gh pr checks", true).await?;
+    parse_required_checks_json(&stdout)
+}
+
+async fn fetch_inline_review_comments(
+    cwd: &Path,
+    snapshot: &PrSnapshot,
+) -> Result<Vec<ReviewCommentItem>> {
+    let Some((host, repo)) = repo_api_parts(&snapshot.url) else {
+        return Ok(Vec::new());
+    };
+    let endpoint = format!(
+        "repos/{repo}/pulls/{}/comments?per_page=100",
+        snapshot.number
+    );
+    let args = vec!["api".to_owned(), "--hostname".to_owned(), host, endpoint];
+    let stdout = run_gh_stdout(cwd, &args, "gh api", false).await?;
+    parse_inline_review_comments_json(&stdout)
+}
+
+pub async fn fetch_pr_snapshot(cwd: &Path, pr_ref: Option<&str>) -> Result<PrSnapshot> {
+    let mut args = vec![
+        "pr".to_owned(),
+        "view".to_owned(),
+        "--json".to_owned(),
+        GH_PR_VIEW_FIELDS.to_owned(),
+    ];
+    if let Some(pr_ref) = pr_ref.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("--".to_owned());
+        args.push(pr_ref.to_owned());
+    }
+    let stdout = run_gh_stdout(cwd, &args, "gh pr view", false).await?;
+    let mut snapshot = parse_gh_pr_json(&stdout)?;
+    let (required, inline) = tokio::join!(
+        fetch_required_checks(cwd, pr_ref),
+        fetch_inline_review_comments(cwd, &snapshot)
+    );
+    if let Ok(required) = required {
+        apply_required_check_status(&mut snapshot, &required);
+    }
+    if let Ok(mut inline) = inline {
+        snapshot.reviews.append(&mut inline);
+    }
+    Ok(snapshot)
 }
 
 #[cfg(test)]
@@ -1217,6 +1517,136 @@ mod tests {
         assert!(third.stop);
         assert_eq!(third.consecutive_errors, 3);
         assert!(third.notice.contains("stopped after 3 consecutive"));
+    }
+
+    #[test]
+    fn null_review_collections_parse_as_empty() {
+        let json = r#"{
+            "number": 42,
+            "url": "https://github.com/org/repo/pull/42",
+            "title": "Null collections",
+            "state": "OPEN",
+            "mergeable": "MERGEABLE",
+            "mergeStateStatus": "CLEAN",
+            "headRefOid": "abc",
+            "statusCheckRollup": null,
+            "reviews": null,
+            "comments": null
+        }"#;
+        let snapshot = parse_gh_pr_json(json).unwrap();
+        assert!(snapshot.checks.is_empty());
+        assert!(snapshot.reviews.is_empty());
+        assert!(snapshot.comments.is_empty());
+    }
+
+    #[test]
+    fn empty_commented_reviews_and_duplicate_check_names_are_retained() {
+        let snapshot = parse_gh_pr_json(&sample_json(
+            "OPEN",
+            "MERGEABLE",
+            "UNSTABLE",
+            "abc",
+            r#"[
+                {"name":"test","workflowName":"CI","status":"COMPLETED","conclusion":"SUCCESS"},
+                {"name":"test","workflowName":"Deploy","status":"COMPLETED","conclusion":"FAILURE"}
+            ]"#,
+            r#"[{"id":"r1","author":{"login":"octo"},"state":"COMMENTED","body":""}]"#,
+            "[]",
+        ))
+        .unwrap();
+        assert_eq!(snapshot.checks.len(), 2);
+        assert!(snapshot.checks.iter().any(|check| check.name == "CI/test"));
+        assert!(
+            snapshot
+                .checks
+                .iter()
+                .any(|check| check.name == "Deploy/test")
+        );
+        assert_eq!(snapshot.reviews.len(), 1);
+        assert_eq!(snapshot.reviews[0].body, "(no comment body)");
+    }
+
+    #[test]
+    fn required_check_output_overrides_optional_rollup_metadata() {
+        let mut snapshot = parse_gh_pr_json(&sample_json(
+            "OPEN",
+            "MERGEABLE",
+            "CLEAN",
+            "abc",
+            r#"[
+                {"name":"test","workflowName":"CI","status":"COMPLETED","conclusion":"SUCCESS","isRequired":false},
+                {"name":"lint","workflowName":"CI","status":"COMPLETED","conclusion":"FAILURE","isRequired":false}
+            ]"#,
+            "[]",
+            "[]",
+        ))
+        .unwrap();
+        let required = parse_required_checks_json(
+            r#"[{"name":"test","workflow":"CI","state":"SUCCESS","bucket":"pass"}]"#,
+        )
+        .unwrap();
+        apply_required_check_status(&mut snapshot, &required);
+        let ci_test = snapshot
+            .checks
+            .iter()
+            .find(|check| check.name == "CI/test")
+            .unwrap();
+        let ci_lint = snapshot
+            .checks
+            .iter()
+            .find(|check| check.name == "CI/lint")
+            .unwrap();
+        assert!(ci_test.is_required);
+        assert!(!ci_lint.is_required);
+        assert!(snapshot.required_checks_known);
+    }
+
+    #[test]
+    fn inline_review_comments_parse_with_location_and_stable_ids() {
+        let comments = parse_inline_review_comments_json(
+            r#"[
+                {
+                    "id": 123,
+                    "user": {"login": "reviewer"},
+                    "body": "Please handle this edge case.",
+                    "path": "crates/tui/src/app.rs",
+                    "line": 42,
+                    "pull_request_review_id": 99
+                },
+                {
+                    "id": 124,
+                    "user": {"login": "reviewer"},
+                    "body": "",
+                    "path": "crates/tui/src/app.rs",
+                    "line": 43,
+                    "pull_request_review_id": 99
+                }
+            ]"#,
+        )
+        .unwrap();
+        assert_eq!(comments.len(), 1);
+        assert_eq!(comments[0].id, "inline:123");
+        assert_eq!(comments[0].kind, "inline review");
+        assert!(comments[0].body.starts_with("crates/tui/src/app.rs:42: "));
+    }
+
+    #[test]
+    fn corrupt_store_is_backed_up_and_recovered() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = PrWatchStore::path(dir.path());
+        std::fs::create_dir_all(dir.path()).unwrap();
+        std::fs::write(&path, "not json").unwrap();
+        let (store, warning) = PrWatchStore::load_recovering(&path).unwrap();
+        assert!(store.watches.is_empty());
+        assert!(warning.unwrap().contains("corrupt"));
+        assert!(!path.exists());
+        assert!(std::fs::read_dir(dir.path()).unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .contains(".corrupt.")
+        }));
     }
 
     #[test]

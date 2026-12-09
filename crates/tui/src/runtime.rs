@@ -537,21 +537,34 @@ async fn event_loop(
                 .err(),
                 Effect::Git(GitAction::StartPrWatch {
                     session,
+                    generation,
                     cwd,
                     pr,
                     interval_secs,
                 }) => {
                     let actions = actions.clone();
                     let data_dir = paths.data.clone();
-                    let handle = spawn_pr_watch(session, cwd, pr, interval_secs, data_dir, actions);
-                    pr_watches.insert(session, handle);
+                    let handle = spawn_pr_watch(
+                        session,
+                        generation,
+                        cwd,
+                        pr,
+                        interval_secs,
+                        data_dir,
+                        actions,
+                    );
+                    pr_watches.insert(session, generation, handle);
                     None
                 }
-                Effect::Git(GitAction::StopPrWatch { session }) => {
-                    let removed = pr_watches.remove(session);
+                Effect::Git(GitAction::StopPrWatch {
+                    session,
+                    generation,
+                }) => {
+                    let removed = pr_watches.remove(session, generation);
                     if removed {
                         let _ = actions.send(Action::PrWatchStatus {
                             session,
+                            generation,
                             notice: Notice {
                                 level: NoticeLevel::Info,
                                 text: "Stopped PR watch.".into(),
@@ -561,6 +574,7 @@ async fn event_loop(
                     } else {
                         let _ = actions.send(Action::PrWatchStatus {
                             session,
+                            generation,
                             notice: Notice {
                                 level: NoticeLevel::Info,
                                 text: "PR watch is not active for this session.".into(),
@@ -2310,28 +2324,32 @@ fn run_git_action(git_action: GitAction, actions: &ActionSender) {
 }
 
 #[derive(Default)]
-struct PrWatchHandles(HashMap<SessionId, tokio::task::AbortHandle>);
+struct PrWatchHandles(HashMap<SessionId, (u64, tokio::task::AbortHandle)>);
 
 impl PrWatchHandles {
-    fn insert(&mut self, session: SessionId, handle: tokio::task::AbortHandle) {
-        if let Some(previous) = self.0.insert(session, handle) {
+    fn insert(&mut self, session: SessionId, generation: u64, handle: tokio::task::AbortHandle) {
+        if let Some((_, previous)) = self.0.insert(session, (generation, handle)) {
             previous.abort();
         }
     }
 
-    fn remove(&mut self, session: SessionId) -> bool {
-        if let Some(handle) = self.0.remove(&session) {
+    fn remove(&mut self, session: SessionId, generation: u64) -> bool {
+        if self
+            .0
+            .get(&session)
+            .is_some_and(|(current, _)| *current == generation)
+            && let Some((_, handle)) = self.0.remove(&session)
+        {
             handle.abort();
-            true
-        } else {
-            false
+            return true;
         }
+        false
     }
 }
 
 impl Drop for PrWatchHandles {
     fn drop(&mut self) {
-        for (_, handle) in self.0.drain() {
+        for (_, (_, handle)) in self.0.drain() {
             handle.abort();
         }
     }
@@ -2339,6 +2357,7 @@ impl Drop for PrWatchHandles {
 
 fn spawn_pr_watch(
     session: SessionId,
+    generation: u64,
     cwd: PathBuf,
     pr: Option<String>,
     interval_secs: u64,
@@ -2354,42 +2373,51 @@ fn spawn_pr_watch(
             match pr_watch::fetch_pr_snapshot(&cwd, pr.as_deref()).await {
                 Ok(snapshot) => {
                     consecutive_errors = 0;
-                    let decision = match pr_watch::PrWatchStore::load(&store_path) {
-                        Ok(mut store) => {
-                            let state = store.watches.entry(snapshot.url.clone()).or_default();
-                            let decision =
-                                pr_watch::evaluate_poll(state, &snapshot, &config, Utc::now());
-                            if let Err(error) = store.save(&store_path) {
-                                let _ = actions.send(Action::PrWatchStatus {
-                                    session,
-                                    notice: Notice {
-                                        level: NoticeLevel::Warning,
-                                        text: format!("Could not save PR watch state: {error}"),
-                                    },
-                                    stopped: false,
-                                });
+                    let key = pr_watch::watch_key(&snapshot.url, &format!("session:{session}"));
+                    let evaluated =
+                        pr_watch::PrWatchStore::update_recovering(&store_path, |store| {
+                            if !store.watches.contains_key(&key)
+                                && let Some(legacy) = store.watches.remove(&snapshot.url)
+                            {
+                                store.watches.insert(key.clone(), legacy);
                             }
-                            decision
-                        }
+                            let state = store.watches.entry(key.clone()).or_default();
+                            pr_watch::evaluate_poll(state, &snapshot, &config, Utc::now())
+                        });
+                    let (decision, recovery_warning) = match evaluated {
+                        Ok(result) => result,
                         Err(error) => {
                             let _ = actions.send(Action::PrWatchStatus {
                                 session,
+                                generation,
                                 notice: Notice {
                                     level: NoticeLevel::Warning,
-                                    text: format!("Could not load PR watch state: {error}"),
+                                    text: format!("Could not update PR watch state: {error}"),
                                 },
                                 stopped: false,
                             });
-                            let mut state = pr_watch::PrWatchState::default();
-                            pr_watch::evaluate_poll(&mut state, &snapshot, &config, Utc::now())
+                            tokio::time::sleep(interval).await;
+                            continue;
                         }
                     };
+                    if let Some(text) = recovery_warning {
+                        let _ = actions.send(Action::PrWatchStatus {
+                            session,
+                            generation,
+                            notice: Notice {
+                                level: NoticeLevel::Warning,
+                                text,
+                            },
+                            stopped: false,
+                        });
+                    }
                     let stopped = decision.stop.is_some();
                     if decision.should_wake {
                         let prompt =
                             pr_watch::format_wakeup_prompt(&snapshot, &decision.events, None);
                         let _ = actions.send(Action::PrWatchWakeup {
                             session,
+                            generation,
                             prompt,
                             notice: decision.notice,
                             stopped,
@@ -2402,6 +2430,7 @@ fn spawn_pr_watch(
                         };
                         let _ = actions.send(Action::PrWatchStatus {
                             session,
+                            generation,
                             notice: Notice { level, text },
                             stopped,
                         });
@@ -2423,6 +2452,7 @@ fn spawn_pr_watch(
                     };
                     let _ = actions.send(Action::PrWatchStatus {
                         session,
+                        generation,
                         notice: Notice {
                             level,
                             text: decision.notice,

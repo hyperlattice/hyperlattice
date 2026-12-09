@@ -2496,6 +2496,13 @@ async fn run_cli(args: Args) -> Result<()> {
             if !cwd.is_dir() {
                 bail!("{} is not a folder", cwd.display());
             }
+            let watch_scope = format!(
+                "cli:{}:{}",
+                cwd.display(),
+                session
+                    .map(|session| session.to_string())
+                    .unwrap_or_else(|| "new-session".into())
+            );
             let store_path = pr_watch::PrWatchStore::path(&paths.data);
             let config = pr_watch::WatchConfig {
                 max_comment_wakeups,
@@ -2507,15 +2514,29 @@ async fn run_cli(args: Args) -> Result<()> {
                 match pr_watch::fetch_pr_snapshot(&cwd, pr.as_deref()).await {
                     Ok(snapshot) => {
                         consecutive_errors = 0;
-                        let mut store = pr_watch::PrWatchStore::load(&store_path)?;
-                        if reset_pending {
-                            store.watches.remove(&snapshot.url);
-                            reset_pending = false;
+                        let key = pr_watch::watch_key(&snapshot.url, &watch_scope);
+                        let evaluated =
+                            pr_watch::PrWatchStore::update_recovering(&store_path, |store| {
+                                if reset_pending {
+                                    store.watches.remove(&key);
+                                    store.watches.remove(&snapshot.url);
+                                    reset_pending = false;
+                                }
+                                if !store.watches.contains_key(&key)
+                                    && let Some(legacy) = store.watches.remove(&snapshot.url)
+                                {
+                                    store.watches.insert(key.clone(), legacy);
+                                }
+                                let prior_state = store.watches.get(&key).cloned();
+                                let state = store.watches.entry(key.clone()).or_default();
+                                let decision =
+                                    pr_watch::evaluate_poll(state, &snapshot, &config, Utc::now());
+                                (decision, prior_state)
+                            })?;
+                        let ((decision, prior_state), recovery_warning) = evaluated;
+                        if let Some(warning) = recovery_warning {
+                            eprintln!("{warning}");
                         }
-                        let state = store.watches.entry(snapshot.url.clone()).or_default();
-                        let decision =
-                            pr_watch::evaluate_poll(state, &snapshot, &config, Utc::now());
-                        store.save(&store_path)?;
 
                         if json {
                             let status = if decision.stop.is_some() {
@@ -2524,7 +2545,7 @@ async fn run_cli(args: Args) -> Result<()> {
                                 "wakeup"
                             } else if decision.initialized_now {
                                 "watching"
-                            } else if decision.notice.is_some() {
+                            } else if decision.notice.is_some() || !decision.events.is_empty() {
                                 "suppressed"
                             } else {
                                 "unchanged"
@@ -2547,6 +2568,7 @@ async fn run_cli(args: Args) -> Result<()> {
                             eprintln!("{notice}");
                         }
 
+                        let mut wakeup_error = None;
                         if decision.should_wake && !no_agent {
                             let wakeup_prompt = pr_watch::format_wakeup_prompt(
                                 &snapshot,
@@ -2589,18 +2611,46 @@ async fn run_cli(args: Args) -> Result<()> {
                                 },
                             )
                             .await;
-                            match result {
+                            wakeup_error = match result {
                                 Ok(code) if code != 0 => {
-                                    eprintln!("PR watch wakeup exited with status {code}");
+                                    Some(format!("PR watch wakeup exited with status {code}"))
                                 }
-                                Ok(_) => {}
-                                Err(error) => {
-                                    eprintln!("PR watch wakeup failed: {error}");
+                                Ok(_) => None,
+                                Err(error) => Some(format!("PR watch wakeup failed: {error}")),
+                            };
+                            if let Some(error) = &wakeup_error {
+                                eprintln!("{error}");
+                                if decision.stop.is_none() {
+                                    let rollback_key = key.clone();
+                                    let rollback = pr_watch::PrWatchStore::update_recovering(
+                                        &store_path,
+                                        |store| {
+                                            if let Some(prior_state) = prior_state {
+                                                store.watches.insert(rollback_key, prior_state);
+                                            } else {
+                                                store.watches.remove(&rollback_key);
+                                            }
+                                        },
+                                    );
+                                    if let Err(error) = rollback {
+                                        eprintln!(
+                                            "Could not restore PR watch state after wakeup failure: {error}"
+                                        );
+                                    }
                                 }
                             }
+                        } else if decision.should_wake && !json {
+                            println!(
+                                "PR #{} wakeup: {} event(s).",
+                                snapshot.number,
+                                decision.events.len()
+                            );
                         }
 
                         if decision.stop.is_some() || once {
+                            if let Some(error) = wakeup_error {
+                                bail!("{error}");
+                            }
                             return Ok(());
                         }
                     }
