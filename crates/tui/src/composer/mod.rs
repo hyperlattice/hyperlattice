@@ -2951,8 +2951,13 @@ fn footer_status(state: &State, model: &Model, active: Option<SessionId>) -> Str
     let Some(session) = active else {
         return String::new();
     };
+    let running = if state.vim_enabled && state.vim_mode == VimMode::Insert {
+        "Running"
+    } else {
+        "Running · Esc stop"
+    };
     let status = match model.status_of(session) {
-        SessionStatus::Running => "Running",
+        SessionStatus::Running => running,
         SessionStatus::WaitingPermission => "Permission needed",
         _ => "",
     };
@@ -4114,6 +4119,15 @@ mod tests {
         assert!(screen.contains("1. first follow-up"), "{screen}");
         assert!(screen.contains("2. second follow-up"), "{screen}");
         assert!(screen.contains("position 2 of 2"), "{screen}");
+    }
+
+    #[test]
+    fn a_running_footer_shows_the_stop_shortcut() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        type_text(&mut state, "initial");
+        press(&mut state, "enter");
+        assert!(render(&state).contains("Running · Esc stop"));
     }
 
     #[test]
