@@ -600,6 +600,17 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                         text: "Open a chat before attaching a file or folder.".into(),
                     })];
                 };
+                if !cx
+                    .model
+                    .capabilities
+                    .get(&session.account)
+                    .is_some_and(|caps| caps.mentions)
+                {
+                    return vec![Action::Notify(Notice {
+                        level: NoticeLevel::Warning,
+                        text: "This session does not accept file attachments.".into(),
+                    })];
+                }
                 let paths = match shell_words::split(raw.trim()) {
                     Ok(paths) if !paths.is_empty() => paths,
                     _ => {
@@ -3949,6 +3960,22 @@ mod tests {
                 attachments: Vec::new(),
             })]
         );
+    }
+
+    #[test]
+    fn attach_requires_file_attachment_support() {
+        let mut state = booted(100, 30);
+        let session = state.model.active_session().unwrap().clone();
+        state
+            .model
+            .capabilities
+            .get_mut(&session.account)
+            .unwrap()
+            .mentions = false;
+        type_text(&mut state, "/attach src/main.rs");
+
+        assert_eq!(press(&mut state, "enter"), Vec::new());
+        assert!(render(&state).contains("does not accept file attachments"));
     }
 
     #[test]
