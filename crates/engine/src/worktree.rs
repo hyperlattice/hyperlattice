@@ -51,6 +51,18 @@ fn prepare_cache(root: &Path) -> Option<CheckoutCache> {
     if git_stdout(root, &["rev-parse", "--show-object-format"])? != "sha1" {
         return None;
     }
+    let index_hook = git_stdout(
+        root,
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "hooks/post-index-change",
+        ],
+    )?;
+    if Path::new(&index_hook).exists() {
+        return None;
+    }
     let common = git_stdout(
         root,
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],
@@ -70,6 +82,30 @@ fn prepare_cache(root: &Path) -> Option<CheckoutCache> {
     hash.update(version.as_bytes());
     hash.update([0]);
     hash.update(config.as_bytes());
+    for variable in ["GIT_ATTR_SYSTEM", "GIT_ATTR_GLOBAL"] {
+        let path = git_stdout(root, &["var", variable])?;
+        hash.update([0]);
+        hash.update(path.as_bytes());
+        if !path.is_empty()
+            && let Ok(contents) = std::fs::read(&path)
+        {
+            hash.update(contents.len().to_be_bytes());
+            hash.update(contents);
+        }
+    }
+    let repository_attributes = PathBuf::from(git_stdout(
+        root,
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "info/attributes",
+        ],
+    )?);
+    if let Ok(contents) = std::fs::read(repository_attributes) {
+        hash.update(contents.len().to_be_bytes());
+        hash.update(contents);
+    }
     let key = format!("{}-{}", commit, hex(&hash.finalize()[..8]));
     let parent = PathBuf::from(common).join("hl-checkout-cache-v2");
     let bucket = parent.join(&key);
@@ -99,6 +135,7 @@ fn prepare_cache(root: &Path) -> Option<CheckoutCache> {
         "core.sparseCheckout=false",
         "core.hooksPath=/dev/null",
         "checkout.workers=0",
+        "submodule.recurse=false",
     ] {
         command.arg("-c").arg(setting);
     }
@@ -111,7 +148,7 @@ fn prepare_cache(root: &Path) -> Option<CheckoutCache> {
         .filter(|output| output.status.success())
         .and_then(|_| restat_index_file(&staging_index, &staging_index, &staging_files, false));
 
-    if populated.is_none() {
+    if populated.is_none() || uses_filter(root, &staging_index) != Some(false) {
         let _ = std::fs::remove_dir_all(&staging);
         return None;
     }
@@ -123,6 +160,57 @@ fn prepare_cache(root: &Path) -> Option<CheckoutCache> {
     }
     prune_caches(&parent, &key);
     Some(CheckoutCache { files, index })
+}
+
+#[cfg(target_os = "macos")]
+fn git_index_output(root: &Path, index: &Path, args: &[&str]) -> Option<Vec<u8>> {
+    let output = git_command()
+        .current_dir(root)
+        .args(args)
+        .env("GIT_INDEX_FILE", index)
+        .output()
+        .ok()?;
+    output.status.success().then_some(output.stdout)
+}
+
+#[cfg(target_os = "macos")]
+fn git_index_input_output(
+    root: &Path,
+    index: &Path,
+    args: &[&str],
+    input: Vec<u8>,
+) -> Option<Vec<u8>> {
+    use std::io::Write as _;
+    let mut child = git_command()
+        .current_dir(root)
+        .args(args)
+        .env("GIT_INDEX_FILE", index)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .ok()?;
+    let mut stdin = child.stdin.take()?;
+    let writer = std::thread::spawn(move || stdin.write_all(&input).ok());
+    let output = child.wait_with_output().ok()?;
+    writer.join().ok()??;
+    output.status.success().then_some(output.stdout)
+}
+
+#[cfg(target_os = "macos")]
+fn uses_filter(root: &Path, index: &Path) -> Option<bool> {
+    let files = git_index_output(root, index, &["ls-files", "-z"])?;
+    let output = git_index_input_output(
+        root,
+        index,
+        &["check-attr", "--cached", "--all", "-z", "--stdin"],
+        files,
+    )?;
+    let fields: Vec<_> = output.split(|byte| *byte == 0).collect();
+    Some(
+        fields
+            .chunks_exact(3)
+            .any(|field| field.get(1) == Some(&b"filter".as_slice())),
+    )
 }
 
 #[cfg(target_os = "macos")]
@@ -566,6 +654,59 @@ mod tests {
             output.status.success() && output.stdout.is_empty(),
             "status: {}",
             String::from_utf8_lossy(&output.stdout)
+        );
+    }
+
+    #[test]
+    fn filtered_checkouts_fall_back_to_plain_git() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("project");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join(".gitattributes"), "*.txt filter=testfilter\n").unwrap();
+        std::fs::write(root.join("file.txt"), "contents\n").unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/café.txt"), "unicode contents\n").unwrap();
+        git(&root, &["init", "-q"]);
+        git(
+            &root,
+            &["add", "--", ".gitattributes", "file.txt", "src/café.txt"],
+        );
+        git(
+            &root,
+            &[
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "user.name=test",
+                "commit",
+                "-qm",
+                "initial",
+            ],
+        );
+        let target = root.join(".worktrees/filtered");
+        create(&root, "filtered", &target).unwrap();
+        assert_clean_worktree(&target, "filtered");
+        assert!(
+            !std::fs::read_dir(root.join(".git/hl-checkout-cache-v2"))
+                .map(|mut entries| entries.next().is_some())
+                .unwrap_or(false)
+        );
+    }
+
+    #[test]
+    fn post_index_change_hooks_fall_back_to_plain_git() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("project");
+        init_repository(&root);
+        let hook = root.join(".git/hooks/post-index-change");
+        std::fs::write(&hook, "#!/bin/sh\nexit 0\n").unwrap();
+        let target = root.join(".worktrees/hooked");
+        create(&root, "hooked", &target).unwrap();
+        assert_clean_worktree(&target, "hooked");
+        assert!(
+            !std::fs::read_dir(root.join(".git/hl-checkout-cache-v2"))
+                .map(|mut entries| entries.next().is_some())
+                .unwrap_or(false)
         );
     }
 
