@@ -1,13 +1,18 @@
-use hl_engine::{process::git_command, worktree};
+use hl_engine::worktree;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-fn run_git(cwd: &Path, args: &[&str]) -> bool {
-    git_command()
+fn baseline_git(cwd: &Path, args: &[&str]) -> std::io::Result<std::process::Output> {
+    // Direct runs and verification commands model the pre-change workflow,
+    // which invoked plain `git` rather than the app's resolved git binary.
+    std::process::Command::new("git")
         .current_dir(cwd)
         .args(args)
         .output()
-        .is_ok_and(|output| output.status.success())
+}
+
+fn run_git(cwd: &Path, args: &[&str]) -> bool {
+    baseline_git(cwd, args).is_ok_and(|output| output.status.success())
 }
 
 fn cleanup(root: &Path, branch: &str, target: &Path) {
@@ -17,10 +22,7 @@ fn cleanup(root: &Path, branch: &str, target: &Path) {
 }
 
 fn clean(target: &Path) -> bool {
-    git_command()
-        .current_dir(target)
-        .args(["status", "--short"])
-        .output()
+    baseline_git(target, &["status", "--short"])
         .is_ok_and(|output| output.status.success() && output.stdout.is_empty())
 }
 
@@ -45,10 +47,7 @@ fn main() {
             worktree::create(&root, &branch, &target)
         } else {
             let target_text = target.to_string_lossy().into_owned();
-            let output = git_command()
-                .current_dir(&root)
-                .args(["worktree", "add", "-b", &branch, &target_text])
-                .output();
+            let output = baseline_git(&root, &["worktree", "add", "-b", &branch, &target_text]);
             match output {
                 Ok(output) if output.status.success() => Ok(()),
                 Ok(output) => Err(String::from_utf8_lossy(&output.stderr).trim().to_owned()),
