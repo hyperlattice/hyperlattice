@@ -577,6 +577,9 @@ pub(super) fn rows(
         .peekable();
     let mut stable_rows = (start_item >= stable_items).then_some(rows.len());
     while let Some((index, item)) = items.next() {
+        if index >= stable_items && stable_rows.is_none() {
+            stable_rows = Some(rows.len());
+        }
         if hidden_work(item, state.work_visibility)
             || (matches!(item, Item::Assistant(_))
                 && zen_intermediate
@@ -584,9 +587,6 @@ pub(super) fn rows(
                     .is_some_and(|hidden| hidden.contains(&index)))
         {
             continue;
-        }
-        if index >= stable_items && stable_rows.is_none() {
-            stable_rows = Some(rows.len());
         }
         if is_work(item) {
             let mut group = vec![(index, item)];

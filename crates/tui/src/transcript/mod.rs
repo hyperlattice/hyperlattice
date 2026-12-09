@@ -1980,18 +1980,31 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 ];
             }
             if command.id == "transcript.workVisibility" {
-                state.work_visibility = match command.arg.as_deref().map(str::trim) {
-                    Some("show" | "show-all" | "all") => WorkVisibility::ShowAll,
-                    Some("hide-successful" | "successful") => WorkVisibility::HideSuccessful,
-                    Some("hide" | "hide-all" | "none") => WorkVisibility::HideAll,
-                    Some("zen") => WorkVisibility::Zen,
-                    _ => match state.work_visibility {
+                let arg = command
+                    .arg
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|arg| !arg.is_empty())
+                    .map(str::to_ascii_lowercase);
+                let next = match arg.as_deref() {
+                    None => match state.work_visibility {
                         WorkVisibility::ShowAll => WorkVisibility::HideSuccessful,
                         WorkVisibility::HideSuccessful => WorkVisibility::HideAll,
                         WorkVisibility::HideAll => WorkVisibility::Zen,
                         WorkVisibility::Zen => WorkVisibility::ShowAll,
                     },
+                    Some("show" | "show-all" | "all") => WorkVisibility::ShowAll,
+                    Some("hide-successful" | "successful") => WorkVisibility::HideSuccessful,
+                    Some("hide" | "hide-all" | "none") => WorkVisibility::HideAll,
+                    Some("zen") => WorkVisibility::Zen,
+                    Some(_) => {
+                        return vec![Action::Notify(Notice {
+                            level: NoticeLevel::Warning,
+                            text: "Unknown work visibility; use show, hide-successful, hide-all, or zen.".into(),
+                        })];
+                    }
                 };
+                state.work_visibility = next;
                 state.rows_cache.borrow_mut().take();
                 let mode = match state.work_visibility {
                     WorkVisibility::ShowAll => "showing all tool calls",
@@ -2876,6 +2889,66 @@ mod tests {
         assert!(!rendered.contains("inspect schema"));
         assert!(!rendered.contains("I will inspect the schema first."));
         assert!(rendered.contains("The migration is complete."));
+    }
+
+    #[test]
+    fn hidden_work_after_a_turn_keeps_incremental_cache_rows() {
+        let mut state = booted(120, 30);
+        press(&mut state, "alt+1");
+        let session = state.model.active.unwrap();
+        let agent = |event| Action::Engine(EngineEvent::Agent { session, event });
+        for event in [
+            AgentEvent::UserMessage("first prompt".into()),
+            AgentEvent::TextDelta("first reply".into()),
+            AgentEvent::TurnEnded(hl_core::StopReason::EndTurn),
+        ] {
+            dispatch(&mut state, agent(event));
+        }
+        dispatch(
+            &mut state,
+            Action::Command(Command::with_arg(
+                "transcript.workVisibility",
+                "hide-successful",
+            )),
+        );
+        assert!(render(&state).contains("first prompt"));
+        dispatch(
+            &mut state,
+            agent(AgentEvent::ShellOutput {
+                command: "true".into(),
+                output: String::new(),
+                exit_code: Some(0),
+                local_only: true,
+                verification: false,
+            }),
+        );
+        let _ = render(&state);
+        dispatch(
+            &mut state,
+            agent(AgentEvent::UserMessage("next prompt".into())),
+        );
+        let rendered = render(&state);
+        assert!(rendered.contains("first prompt"));
+        assert!(rendered.contains("first reply"));
+        assert!(rendered.contains("next prompt"));
+    }
+
+    #[test]
+    fn work_visibility_arguments_are_case_insensitive_and_invalid_values_warn() {
+        let mut state = booted(120, 30);
+        press(&mut state, "alt+1");
+        dispatch(
+            &mut state,
+            Action::Command(Command::with_arg("transcript.workVisibility", "ZEN")),
+        );
+        assert!(render(&state).contains("zen: hiding tool calls"));
+        dispatch(
+            &mut state,
+            Action::Command(Command::with_arg("transcript.workVisibility", "oops")),
+        );
+        let rendered = render(&state);
+        assert!(rendered.contains("Unknown work visibility"));
+        assert!(!rendered.contains("showing all tool calls"));
     }
 
     #[test]
