@@ -2160,14 +2160,7 @@ fn build_command(spec: &crate::model::CommandSpec) -> Result<CommandBuilder> {
         if spec.shell_none {
             bail!("--shell=none requires a command");
         }
-        let mut command = CommandBuilder::new(shell);
-        // Match macOS terminal startup: bash reads login profile files only
-        // when launched as a login shell.
-        #[cfg(target_os = "macos")]
-        if shell_is_bash {
-            command.arg("-l");
-        }
-        command
+        CommandBuilder::new(shell)
     } else if spec.shell_none {
         let program = spec.argv.first().unwrap();
         let mut command = CommandBuilder::new(program);
@@ -4534,23 +4527,6 @@ mod tests {
         assert_eq!(
             unescape_lsof_name(b"/tmp/control^G"),
             b"/tmp/control\x07".to_vec()
-        );
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn macos_default_bash_shell_is_a_login_shell() {
-        let spec = crate::model::CommandSpec {
-            argv: Vec::new(),
-            shell: Some("/bin/bash".into()),
-            shell_none: false,
-            interactive: false,
-            env: Vec::new(),
-        };
-        let command = build_command(&spec).unwrap();
-        assert_eq!(
-            command.get_argv(),
-            &vec![std::ffi::OsString::from("/bin/bash"), "-l".into()]
         );
     }
 

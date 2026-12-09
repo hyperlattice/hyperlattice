@@ -1790,66 +1790,6 @@ async fn server_status_reports_memory_usage() {
     assert!(status.memory_bytes.unwrap() > 0);
 }
 
-#[cfg(target_os = "macos")]
-#[tokio::test]
-async fn macos_default_bash_shell_reads_login_profile() {
-    let (_temp, client) = server_client().await;
-    let home = _temp.path().join("home-login");
-    std::fs::create_dir(&home).unwrap();
-    std::fs::write(home.join(".bash_profile"), "echo login-profile-ok\n").unwrap();
-    std::fs::write(home.join(".bashrc"), "echo interactive-rc-only\n").unwrap();
-    let mut spawn = shell_spawn();
-    spawn.argv.clear();
-    spawn.shell_none = false;
-    spawn.shell = Some("/bin/bash".into());
-    spawn.env.push(format!("HOME={}", home.display()));
-    let Response::CreatedSession(created) = client
-        .request(Request::NewSession {
-            label: None,
-            window_label: None,
-            spawn,
-        })
-        .await
-        .unwrap()
-    else {
-        panic!("unexpected response");
-    };
-
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        let Response::Capture(capture) = client
-            .request(Request::Capture {
-                pane: Some(created.pane_ids[0].to_string()),
-                session: Some(created.session_id.to_string()),
-                window: None,
-                format: hl_mux::model::CaptureFormat::Text,
-                trim: true,
-                unwrap: false,
-            })
-            .await
-            .unwrap()
-        else {
-            panic!("unexpected response");
-        };
-        let text = base64::engine::general_purpose::STANDARD
-            .decode(&capture.bytes_base64)
-            .unwrap();
-        let text = String::from_utf8_lossy(&text);
-        if text.contains("login-profile-ok") {
-            assert!(
-                !text.contains("interactive-rc-only"),
-                "non-login startup file was read: {text}"
-            );
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "login shell did not read .bash_profile: {text}"
-        );
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-}
-
 #[tokio::test]
 async fn shell_startup_preserves_canonically_overlong_input() {
     let (_temp, client) = server_client().await;
