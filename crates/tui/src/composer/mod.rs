@@ -123,6 +123,11 @@ pub enum Msg {
         session: SessionId,
         paths: Vec<String>,
     },
+    ValidatedAttachments {
+        session: SessionId,
+        existing: Vec<PathBuf>,
+        missing: Vec<PathBuf>,
+    },
     TurnEnded(SessionId),
     TurnCancelled(SessionId),
     PromptHistoryLoaded(Vec<String>),
@@ -604,23 +609,18 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                         })];
                     }
                 };
-                let count = paths.len();
+                let mut resolved = Vec::with_capacity(paths.len());
                 for raw in &paths {
                     let path = std::path::PathBuf::from(raw);
-                    let path = if path.is_absolute() {
+                    resolved.push(if path.is_absolute() {
                         path
                     } else {
                         session.cwd.join(path)
-                    };
-                    state.attachments.push(Attachment::File(path));
+                    });
                 }
-                return vec![Action::Notify(Notice {
-                    level: NoticeLevel::Success,
-                    text: if count == 1 {
-                        format!("Attached {}.", paths[0])
-                    } else {
-                        format!("Attached {count} paths.")
-                    },
+                return vec![Action::Effect(Effect::ValidateAttachmentPaths {
+                    session: session.id,
+                    paths: resolved,
                 })];
             }
             "composer.account" => {
@@ -1291,6 +1291,40 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             })];
         }
         Msg::Files { .. } => {}
+        Msg::ValidatedAttachments {
+            session,
+            existing,
+            missing,
+        } if cx.active == Some(session) => {
+            let count = existing.len();
+            state
+                .attachments
+                .extend(existing.into_iter().map(Attachment::File));
+            if missing.is_empty() {
+                return vec![Action::Notify(Notice {
+                    level: NoticeLevel::Success,
+                    text: if count == 1 {
+                        "Attached 1 path.".into()
+                    } else {
+                        format!("Attached {count} paths.")
+                    },
+                })];
+            }
+            let missing = missing
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            return vec![Action::Notify(Notice {
+                level: NoticeLevel::Warning,
+                text: if count == 0 {
+                    format!("Attachment path does not exist: {missing}")
+                } else {
+                    format!("Attached {count} paths; missing: {missing}")
+                },
+            })];
+        }
+        Msg::ValidatedAttachments { .. } => {}
         Msg::Mouse(mouse) if mouse.kind == MouseEventKind::Down(MouseButton::Left) => {
             if let Some(selected) = state.slash {
                 let entries = slash_entries(
@@ -1814,7 +1848,9 @@ fn submit_input(state: &mut State, cx: &UpdateCx, input: &str) -> Vec<Action> {
         .flatten()
         .any(|entry| entry.name.eq_ignore_ascii_case(slash_name));
     if !state.suppress_input_shortcuts
-        && (state.attachments.is_empty() || (project_slash && !builtin_slash_name(slash_name)))
+        && (state.attachments.is_empty()
+            || slash_name == "attach"
+            || (project_slash && !builtin_slash_name(slash_name)))
         && let Some(command) = resolve_slash_command(text, cx, cx.active, None)
     {
         if command.id == "session.bugCatcher" && cx.active.is_none() {
@@ -3923,7 +3959,25 @@ mod tests {
             &mut state,
             "/attach \"fixtures/example folder\" src/main.rs",
         );
-        press(&mut state, "enter");
+        let paths = vec![
+            session.cwd.join("fixtures/example folder"),
+            session.cwd.join("src/main.rs"),
+        ];
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::ValidateAttachmentPaths {
+                session: session.id,
+                paths: paths.clone(),
+            }]
+        );
+        update(
+            &mut state,
+            Action::Composer(Msg::ValidatedAttachments {
+                session: session.id,
+                existing: paths,
+                missing: Vec::new(),
+            }),
+        );
         assert!(render(&state).contains("[2 attached]"));
         type_text(&mut state, "inspect this folder");
         assert_eq!(
@@ -3937,6 +3991,73 @@ mod tests {
                 ],
             })]
         );
+    }
+
+    #[test]
+    fn attach_reports_missing_paths_and_can_be_used_repeatedly() {
+        let mut state = booted(100, 30);
+        let session = state.model.active_session().unwrap().clone();
+        type_text(&mut state, "/attach src/main.rs");
+        let first = session.cwd.join("src/main.rs");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::ValidateAttachmentPaths {
+                session: session.id,
+                paths: vec![first.clone()],
+            }]
+        );
+        update(
+            &mut state,
+            Action::Composer(Msg::ValidatedAttachments {
+                session: session.id,
+                existing: vec![first],
+                missing: Vec::new(),
+            }),
+        );
+
+        type_text(&mut state, "/attach crates");
+        let second = session.cwd.join("crates");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::ValidateAttachmentPaths {
+                session: session.id,
+                paths: vec![second.clone()],
+            }]
+        );
+        update(
+            &mut state,
+            Action::Composer(Msg::ValidatedAttachments {
+                session: session.id,
+                existing: vec![second],
+                missing: Vec::new(),
+            }),
+        );
+        assert!(render(&state).contains("[2 attached]"));
+
+        type_text(&mut state, "/attach missing-path");
+        let missing = session.cwd.join("missing-path");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::ValidateAttachmentPaths {
+                session: session.id,
+                paths: vec![missing.clone()],
+            }]
+        );
+        update(
+            &mut state,
+            Action::Composer(Msg::ValidatedAttachments {
+                session: session.id,
+                existing: Vec::new(),
+                missing: vec![missing],
+            }),
+        );
+        let screen = render(&state);
+        assert!(
+            screen.contains("Attachment path does not exist"),
+            "{screen}"
+        );
+        assert!(screen.contains("[2 attached]"), "{screen}");
+        assert!(!screen.contains("[3 attached]"), "{screen}");
     }
 
     #[test]

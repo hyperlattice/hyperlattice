@@ -600,6 +600,20 @@ async fn event_loop(
                     });
                     None
                 }
+                Effect::ValidateAttachmentPaths { session, paths } => {
+                    let actions = actions.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let (existing, missing): (Vec<_>, Vec<_>) =
+                            paths.into_iter().partition(|path| path.exists());
+                        let _ =
+                            actions.send(Action::Composer(composer::Msg::ValidatedAttachments {
+                                session,
+                                existing,
+                                missing,
+                            }));
+                    });
+                    None
+                }
                 Effect::LoadClipboardHistory => {
                     let actions = actions.clone();
                     let path = clipboard::history_path(&paths.data);
