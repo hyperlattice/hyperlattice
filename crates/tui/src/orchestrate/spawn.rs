@@ -193,6 +193,18 @@ fn invalid_launch(message: &str) -> orchestrator::OrchestratorError {
     orchestrator::OrchestratorError::Invalid(message.into())
 }
 
+fn remove_created_worktree(repo: &std::path::Path, path: &std::path::Path, branch: &str) {
+    let _ = std::process::Command::new("git")
+        .current_dir(repo)
+        .args(["worktree", "remove", "--force"])
+        .arg(path)
+        .output();
+    let _ = std::process::Command::new("git")
+        .current_dir(repo)
+        .args(["branch", "-D", branch])
+        .output();
+}
+
 pub(super) async fn spawn_worker(
     context: &OrchestrateContext,
     label: String,
@@ -249,9 +261,13 @@ pub(super) async fn spawn_worker(
     if branch.is_some() && !worktree {
         bail!("--branch requires --worktree");
     }
+    orchestrator::validate_label(&label)?;
+    if store.find_worker(&label)?.is_some() {
+        bail!("worker label {label:?} already exists");
+    }
     let mut cwd = cwd.unwrap_or(std::env::current_dir()?).canonicalize()?;
     let mut branch = branch;
-    if worktree {
+    let created_worktree = if worktree {
         let fallback = format!(
             "hl-{}",
             &orchestrator::worker_id_for(store.run().id, &label).to_string()[..8]
@@ -261,7 +277,9 @@ pub(super) async fn spawn_worker(
             .filter(|branch| !branch.trim().is_empty())
             .unwrap_or(fallback);
         let worktree_path = cwd.join(".worktrees").join(branch_name.replace('/', "-"));
+        let mut created_worktree = None;
         if matches!(driver, WorkerDriver::PtyMux { .. }) {
+            let repo = cwd.clone();
             let output = std::process::Command::new("git")
                 .current_dir(&cwd)
                 .args(["worktree", "add", "-b", &branch_name])
@@ -273,18 +291,30 @@ pub(super) async fn spawn_worker(
                     String::from_utf8_lossy(&output.stderr).trim()
                 );
             }
-            cwd = worktree_path;
+            cwd = worktree_path.clone();
+            created_worktree = Some((repo, worktree_path, branch_name.clone()));
         }
         branch = Some(branch_name);
-    }
-    let worker = store.add_worker(
+        created_worktree
+    } else {
+        None
+    };
+    let worker = match store.add_worker(
         WorkerLabel::new(&label),
         driver,
         owns,
         cwd,
         worktree,
         branch,
-    )?;
+    ) {
+        Ok(worker) => worker,
+        Err(error) => {
+            if let Some((repo, path, branch)) = created_worktree {
+                remove_created_worktree(&repo, &path, &branch);
+            }
+            return Err(error.into());
+        }
+    };
     let worker = match &worker.driver {
         WorkerDriver::Structured { .. } if prompt.is_some() => {
             spawn_structured(context, &mut store, &label, prompt.as_deref())?
