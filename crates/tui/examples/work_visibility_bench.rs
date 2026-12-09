@@ -11,7 +11,7 @@ fn turn_events(turn: usize, tools_per_turn: usize) -> Vec<AgentEvent> {
         AgentEvent::TextDelta(format!("Planning benchmark slice {turn}.\n")),
     ];
     for tool in 0..tools_per_turn {
-        let failed = tool % 17 == 16;
+        let failed = tool % 8 == 7;
         events.push(AgentEvent::ToolCall(ToolCall {
             id: ToolCallId::new(format!("tool-{turn}-{tool}")),
             kind: ToolKind::Execute,
