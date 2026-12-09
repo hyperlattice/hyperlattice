@@ -266,7 +266,7 @@ impl Open {
 
     fn refilter(&mut self, narrowed: bool) {
         let query = hl_core::fold_search_text(&self.input);
-        if narrowed && query.is_ascii() && !query.is_empty() {
+        if narrowed && query.is_ascii() && !query.is_empty() && !self.filtered.is_empty() {
             let items = match &self.spec.kind {
                 Kind::List(items) => items.as_slice(),
                 Kind::Search { items, .. } => items.as_ref(),
@@ -634,6 +634,26 @@ mod tests {
             assert!(item.matches(query), "query {query:?} did not match");
         }
         assert!(!item.matches("\u{301}"));
+    }
+
+    #[test]
+    fn searchable_suffix_recovers_from_combining_only_prefix() {
+        let mut state = empty(80, 10);
+        update(
+            &mut state,
+            Action::OpenPicker(Spec {
+                title: "Choose".into(),
+                kind: Kind::Search {
+                    items: vec![Item::new("apple", "apple")].into(),
+                    initial: String::new(),
+                },
+                purpose: Purpose::AddProject,
+            }),
+        );
+        type_text(&mut state, "\u{301}");
+        assert!(!render(&state).contains("apple"));
+        type_text(&mut state, "a");
+        assert!(render(&state).contains("apple"));
     }
 
     #[test]
