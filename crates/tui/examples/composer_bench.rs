@@ -3,6 +3,7 @@ use hyperlattice::clipboard;
 use hyperlattice::testing::booted;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use sha2::{Digest, Sha256};
 use std::io::Read;
 use std::time::Instant;
@@ -36,17 +37,42 @@ fn main() {
     text.truncate(size);
     let expected_hash = verify.then(|| Sha256::digest(text.as_bytes()));
     let paste_start = Instant::now();
-    let effects = app::update(&mut state, app::Action::Paste(text.clone()));
-    let mut stored_path = None;
+    let effects = app::update(&mut state, app::Action::Paste(text));
+    let mut stored = None;
     let temp = tempfile::tempdir().unwrap();
     for effect in effects {
-        if let app::Effect::StorePaste { text, .. } = effect {
-            stored_path = Some(clipboard::store_paste(temp.path(), &text).unwrap());
+        if let app::Effect::StorePaste { session, text } = effect {
+            let path = clipboard::store_paste(temp.path(), &text).unwrap();
+            app::update(
+                &mut state,
+                app::Action::PasteStored {
+                    session,
+                    path: path.clone(),
+                },
+            );
+            stored = Some((session, path));
         }
     }
     let paste_ms = paste_start.elapsed().as_secs_f64() * 1000.0;
     let equivalent = if verify {
-        stored_path.is_some_and(|path| Some(file_hash(&path)) == expected_hash)
+        let content_matches = stored
+            .as_ref()
+            .is_some_and(|(_, path)| Some(file_hash(path)) == expected_hash);
+        let submitted_attachment = stored.as_ref().is_some_and(|(_, path)| {
+            app::update(
+                &mut state,
+                app::Action::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            )
+            .iter()
+            .any(|effect| {
+                matches!(
+                    effect,
+                    app::Effect::Engine(hl_core::EngineCommand::Prompt { attachments, .. })
+                        if attachments == &vec![hl_core::Attachment::File(path.clone())]
+                )
+            })
+        });
+        content_matches && submitted_attachment
     } else {
         false
     };
