@@ -57,6 +57,8 @@ def run(binary: str, size: int, frames: int, verify: bool = False) -> dict:
 def summarize(rows: list[dict]) -> dict:
     elapsed = [row["elapsed_s"] for row in rows]
     rss = [row["maxrss_kb"] for row in rows]
+    paste = [row["paste_ms"] for row in rows if row["paste_ms"] is not None]
+    render = [row["render_ms"] for row in rows if row["render_ms"] is not None]
     return {
         "runs": len(rows),
         "median_elapsed_s": statistics.median(elapsed),
@@ -65,6 +67,10 @@ def summarize(rows: list[dict]) -> dict:
         "max_elapsed_s": max(elapsed),
         "peak_rss_kb": max(rss),
         "median_rss_kb": statistics.median(rss),
+        "median_paste_ms": statistics.median(paste) if paste else None,
+        "paste_spread_ms": max(paste) - min(paste) if paste else None,
+        "median_render_ms": statistics.median(render) if render else None,
+        "render_spread_ms": max(render) - min(render) if render else None,
         "raw": rows,
     }
 
@@ -88,7 +94,10 @@ def main() -> None:
     for size in args.sizes:
         rows = {"baseline": [], "candidate": []}
         for round_index in range(args.rounds):
-            for name, binary in (("baseline", args.baseline), ("candidate", args.candidate)):
+            order = (("baseline", args.baseline), ("candidate", args.candidate))
+            if round_index % 2:
+                order = tuple(reversed(order))
+            for name, binary in order:
                 row = run(binary, size, args.frames)
                 row["round"] = round_index
                 rows[name].append(row)
@@ -100,7 +109,7 @@ def main() -> None:
             "candidate": summarize(rows["candidate"]),
             "candidate_output_equivalent": verification["equivalent"] if verification else None,
         }
-        for metric in ("median_elapsed_s", "peak_rss_kb"):
+        for metric in ("median_elapsed_s", "peak_rss_kb", "median_paste_ms", "median_render_ms"):
             base = entry["baseline"][metric]
             candidate = entry["candidate"][metric]
             entry[metric + "_ratio"] = candidate / base if base else None
