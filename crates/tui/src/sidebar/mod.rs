@@ -22,6 +22,8 @@ use unicode_width::UnicodeWidthStr;
 
 const INITIAL_SESSIONS: usize = 10;
 const ARCHIVE_READ: &str = "archive-read";
+const FILTER_HISTORY_LIMIT: usize = 10;
+const CLEAR_FILTER_HISTORY: &str = "__clear-filter-history";
 
 #[derive(Clone, Debug)]
 pub struct State {
@@ -39,6 +41,7 @@ pub struct State {
     collapsed_groups: HashSet<u64>,
     expanded_groups: HashSet<u64>,
     filter: String,
+    filter_history: Vec<String>,
     shape_revision: u64,
     rows_cache: RefCell<Option<RowsCache>>,
     order_cache: RefCell<Option<OrderCache>>,
@@ -62,6 +65,7 @@ impl Default for State {
             collapsed_groups: HashSet::new(),
             expanded_groups: HashSet::new(),
             filter: String::new(),
+            filter_history: Vec::new(),
             shape_revision: 0,
             rows_cache: RefCell::new(None),
             order_cache: RefCell::new(None),
@@ -434,6 +438,10 @@ pub fn commands() -> Vec<CommandSpec> {
             "Sidebar: switch project, account, or custom-group view",
         ),
         ("sidebar.filter", "Sidebar: filter chats"),
+        (
+            "sidebar.filterRecent",
+            "Sidebar: reuse a recent chat filter",
+        ),
         ("sidebar.clearFilter", "Sidebar: clear the chat filter"),
         ("sidebar.archiveRead", "Sidebar: archive read idle chats"),
         ("sidebar.filterTag", "Sidebar: filter chats by tag"),
@@ -461,6 +469,7 @@ pub fn apply_prefs(state: &mut State, prefs: &Prefs) {
     state.pinned = prefs.pinned_sessions.iter().copied().collect();
     state.by_group = prefs.sidebar_by_group;
     state.by_account = prefs.sidebar_by_account && !state.by_group;
+    state.filter_history = normalized_filter_history(prefs.sidebar_filter_history.iter().cloned());
     state.shape_revision += 1;
 }
 
@@ -472,6 +481,7 @@ pub fn write_prefs(state: &State, prefs: &mut Prefs) {
     prefs.pinned_sessions.sort_unstable();
     prefs.sidebar_by_account = state.by_account;
     prefs.sidebar_by_group = state.by_group;
+    prefs.sidebar_filter_history = state.filter_history.clone();
 }
 
 fn cmd(id: &str, arg: impl ToString) -> Action {
@@ -756,11 +766,41 @@ fn update_menu(state: &mut State, msg: &Msg, cx: &UpdateCx, menu: Menu) -> Optio
     Some(Vec::new())
 }
 
+fn normalized_filter_history(values: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut history = Vec::new();
+    for value in values {
+        let value = value.trim().to_owned();
+        if !value.is_empty() && !history.contains(&value) {
+            history.push(value);
+        }
+    }
+    history.truncate(FILTER_HISTORY_LIMIT);
+    history
+}
+
+fn remember_filter(state: &mut State, value: &str) -> bool {
+    let value = value.trim();
+    if value.is_empty() {
+        return false;
+    }
+    if state
+        .filter_history
+        .first()
+        .is_some_and(|first| first == value)
+    {
+        return false;
+    }
+    state.filter_history.retain(|query| query != value);
+    state.filter_history.insert(0, value.to_owned());
+    state.filter_history.truncate(FILTER_HISTORY_LIMIT);
+    true
+}
+
 fn set_filter(state: &mut State, value: &str) -> Vec<Action> {
     let value = value.trim().to_owned();
     let clearing = value.is_empty();
     if state.filter != value {
-        state.filter = value;
+        state.filter = value.clone();
         state.shape_revision += 1;
         state.cursor = None;
     }
@@ -769,6 +809,9 @@ fn set_filter(state: &mut State, value: &str) -> Vec<Action> {
             level: NoticeLevel::Info,
             text: "Cleared the chat filter.".into(),
         })];
+    }
+    if remember_filter(state, &value) {
+        return vec![Action::Effect(Effect::SavePrefs)];
     }
     Vec::new()
 }
@@ -1029,6 +1072,33 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     },
                 })];
             }
+            "sidebar.filterRecent" => {
+                if state.filter_history.is_empty() {
+                    return vec![notify(NoticeLevel::Info, "No recent chat filters yet.")];
+                }
+                let mut items: Vec<_> = state
+                    .filter_history
+                    .iter()
+                    .map(|query| {
+                        picker::Item::new(query.clone(), query.clone()).detail("recent chat filter")
+                    })
+                    .collect();
+                items.push(
+                    picker::Item::new(CLEAR_FILTER_HISTORY, "Clear filter history")
+                        .detail("remove every saved chat filter"),
+                );
+                return vec![Action::OpenPicker(picker::Spec {
+                    title: "Recent chat filters".into(),
+                    kind: picker::Kind::Search {
+                        items: items.into_iter().collect(),
+                        initial: String::new(),
+                    },
+                    purpose: picker::Purpose::Module {
+                        owner: "sidebar",
+                        tag: "filter-recent".into(),
+                    },
+                })];
+            }
             "sidebar.archiveRead" => return confirm_archive_read(state, cx),
             "sidebar.context" if cx.layout.sidebar.is_some() => {
                 if let Some(&target) = rows.get(selected)
@@ -1044,6 +1114,16 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
         },
         Msg::Picked { tag, value } => {
             if tag == "filter" {
+                return set_filter(state, &value);
+            }
+            if tag == "filter-recent" {
+                if value == CLEAR_FILTER_HISTORY {
+                    state.filter_history.clear();
+                    return vec![
+                        Action::Effect(Effect::SavePrefs),
+                        notify(NoticeLevel::Info, "Cleared the recent chat filters."),
+                    ];
+                }
                 return set_filter(state, &value);
             }
             if tag == ARCHIVE_READ && value != "cancel" {
@@ -1744,6 +1824,79 @@ mod tests {
         press(&mut state, "enter");
         assert!(render(&state).contains("pricing-table"));
         assert!(render(&state).contains("deploy-preview"));
+    }
+
+    #[test]
+    fn recent_sidebar_filters_persist_and_can_be_reused_or_cleared() {
+        let mut state = booted(100, 30);
+        press(&mut state, "ctrl+b");
+
+        type_text(&mut state, "/filter pricing");
+        let effects = press(&mut state, "enter");
+        assert!(effects.contains(&Effect::SavePrefs));
+        assert_eq!(state.prefs().sidebar_filter_history, ["pricing"]);
+
+        type_text(&mut state, "/filter deploy");
+        press(&mut state, "enter");
+        assert_eq!(state.prefs().sidebar_filter_history, ["deploy", "pricing"]);
+        let saved = state.prefs();
+        let reloaded = crate::testing::booted_with_prefs(100, 30, saved);
+        assert_eq!(
+            reloaded.prefs().sidebar_filter_history,
+            ["deploy", "pricing"]
+        );
+
+        type_text(&mut state, "/filter-recent");
+        press(&mut state, "enter");
+        let picker = render(&state);
+        assert!(picker.contains("Recent chat filters"), "{picker}");
+        assert!(picker.contains("deploy"), "{picker}");
+        assert!(picker.contains("pricing"), "{picker}");
+        press(&mut state, "down");
+        press(&mut state, "enter");
+        assert!(render(&state).contains("Chats /pricing"));
+        assert_eq!(state.prefs().sidebar_filter_history, ["pricing", "deploy"]);
+
+        type_text(&mut state, "/filter-recent");
+        press(&mut state, "enter");
+        press(&mut state, "down");
+        press(&mut state, "down");
+        let effects = press(&mut state, "enter");
+        assert!(effects.contains(&Effect::SavePrefs));
+        assert!(state.prefs().sidebar_filter_history.is_empty());
+
+        type_text(&mut state, "/filter-recent");
+        press(&mut state, "enter");
+        assert!(render(&state).contains("No recent chat filters yet"));
+    }
+
+    #[test]
+    fn sidebar_filter_history_is_trimmed_deduplicated_and_capped() {
+        let mut sidebar = super::State::default();
+        for index in 0..12 {
+            assert!(super::remember_filter(
+                &mut sidebar,
+                &format!("  query-{index}  ")
+            ));
+        }
+        assert!(!super::remember_filter(&mut sidebar, "query-11"));
+        assert!(super::remember_filter(&mut sidebar, "query-5"));
+        assert_eq!(sidebar.filter_history.len(), super::FILTER_HISTORY_LIMIT);
+        assert_eq!(sidebar.filter_history[0], "query-5");
+        assert_eq!(
+            sidebar
+                .filter_history
+                .iter()
+                .filter(|query| query.as_str() == "query-5")
+                .count(),
+            1
+        );
+        assert!(
+            !sidebar
+                .filter_history
+                .iter()
+                .any(|query| query == "query-1")
+        );
     }
 
     #[test]
