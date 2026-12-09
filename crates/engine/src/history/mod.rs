@@ -21,6 +21,8 @@ use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::thread;
+#[cfg(target_os = "macos")]
+use unicode_normalization::UnicodeNormalization;
 
 const PER_STORE: usize = 200;
 const MAX_EVENTS: usize = 1200;
@@ -111,10 +113,18 @@ pub fn project_id(cwd: &Path) -> ProjectId {
 fn normalize(path: &Path) -> String {
     let text = path.to_string_lossy();
     let text = text.trim_end_matches(['/', '\\']);
-    if cfg!(windows) {
+    let text = if cfg!(windows) {
         text.replace('/', "\\").to_lowercase()
     } else {
         text.to_owned()
+    };
+    #[cfg(target_os = "macos")]
+    {
+        text.nfc().collect()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        text
     }
 }
 
@@ -2113,6 +2123,14 @@ mod tests {
     }
 
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_project_identity_uses_one_unicode_form() {
+        let nfc = Path::new("/tmp/hyperlattice-\u{00e9}");
+        let nfd = Path::new("/tmp/hyperlattice-e\u{0301}");
+        assert_eq!(project_id(nfc), project_id(nfd));
+    }
 
     #[test]
     fn oversized_history_lines_are_skipped() {

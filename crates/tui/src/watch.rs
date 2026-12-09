@@ -1,15 +1,48 @@
 use eyre::{Result, eyre};
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use notify::{EventKind, RecursiveMode, Watcher as _};
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
+#[cfg(target_os = "macos")]
+use unicode_normalization::UnicodeNormalization;
 
 const GENERATED_DIRS: &[&str] = &[".git", ".hg", ".svn", "target", "node_modules"];
 const EVENT_QUEUE_LIMIT: usize = 1024;
+
+#[cfg(target_os = "macos")]
+fn comparison_path(path: &Path) -> Cow<'_, Path> {
+    let Some(text) = path.to_str() else {
+        return Cow::Borrowed(path);
+    };
+    if text.is_ascii() {
+        return Cow::Borrowed(path);
+    }
+    let normalized = text.nfc().collect::<String>();
+    if normalized == text {
+        Cow::Borrowed(path)
+    } else {
+        Cow::Owned(PathBuf::from(normalized))
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn comparison_path(path: &Path) -> Cow<'_, Path> {
+    Cow::Borrowed(path)
+}
+
+fn watched_root_create(event: &notify::Event, root: &Path) -> bool {
+    matches!(event.kind, EventKind::Create(_))
+        && !event.paths.is_empty()
+        && event
+            .paths
+            .iter()
+            .all(|path| comparison_path(path).as_ref() == root)
+}
 
 pub struct FsWatcher {
     root: PathBuf,
@@ -47,17 +80,21 @@ fn relevant_event(
     include_generated: bool,
     ignore: Option<&GlobSet>,
 ) -> bool {
-    if matches!(event.kind, EventKind::Access(_) | EventKind::Other) {
+    if matches!(event.kind, EventKind::Access(_) | EventKind::Other)
+        || watched_root_create(event, root)
+    {
         return false;
     }
     if let Some(target) = target_file {
-        return event
-            .paths
-            .iter()
-            .any(|path| path == target && !ignored_path(path, root, ignore));
+        return event.paths.iter().any(|path| {
+            let path = comparison_path(path);
+            path.as_ref() == target && !ignored_path(path.as_ref(), root, ignore)
+        });
     }
     event.paths.iter().any(|path| {
-        !generated_path(path, root, include_generated) && !ignored_path(path, root, ignore)
+        let path = comparison_path(path);
+        !generated_path(path.as_ref(), root, include_generated)
+            && !ignored_path(path.as_ref(), root, ignore)
     })
 }
 
@@ -73,27 +110,31 @@ fn collect_relevant(
         return false;
     }
     if let Some(target) = target_file {
-        if event.paths.iter().any(|path| path == target) {
+        if event
+            .paths
+            .iter()
+            .any(|path| comparison_path(path).as_ref() == target)
+        {
             changed.insert(target.to_path_buf());
         }
     } else {
-        changed.extend(
-            event
-                .paths
-                .iter()
-                .filter(|path| {
-                    !generated_path(path, root, include_generated)
-                        && !ignored_path(path, root, ignore)
-                })
-                .cloned(),
-        );
+        changed.extend(event.paths.iter().filter_map(|path| {
+            let path = comparison_path(path);
+            if !generated_path(path.as_ref(), root, include_generated)
+                && !ignored_path(path.as_ref(), root, ignore)
+            {
+                Some(path.into_owned())
+            } else {
+                None
+            }
+        }));
     }
     true
 }
 
 impl FsWatcher {
     pub fn watch(path: &Path, include_generated: bool, ignores: &[String]) -> Result<Self> {
-        let requested = path.canonicalize()?;
+        let requested = comparison_path(&path.canonicalize()?).into_owned();
         let (root, target_file, mode) = if requested.is_dir() {
             (requested, None, RecursiveMode::Recursive)
         } else {
@@ -290,6 +331,26 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(changed, vec![file.canonicalize().unwrap()]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn unicode_file_forms_share_one_watch_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let nfc = dir.path().join("watched-\u{00e9}.txt");
+        let nfd = dir.path().join("watched-e\u{0301}.txt");
+        std::fs::write(&nfc, "one").unwrap();
+        let mut watcher = FsWatcher::watch(&nfd, false, &[]).unwrap();
+        let wait =
+            tokio::spawn(async move { watcher.wait_for_change(Duration::from_millis(20)).await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        std::fs::write(&nfc, "two").unwrap();
+        let changed = tokio::time::timeout(Duration::from_secs(2), wait)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(changed, vec![nfc.canonicalize().unwrap()]);
     }
 
     #[tokio::test]
