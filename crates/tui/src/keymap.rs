@@ -558,7 +558,12 @@ const DEFAULTS: &[(&str, &str, Option<&str>, Option<&str>)] = &[
     ("ctrl+,", "settings.open", None, None),
     ("ctrl+v", "composer.paste", None, Some("composerFocus")),
     ("alt+v", "composer.paste", None, Some("composerFocus")),
-    ("ctrl+alt+v", "composer.paste", None, Some("composerFocus")),
+    (
+        "ctrl+alt+v",
+        "composer.pasteInline",
+        None,
+        Some("composerFocus"),
+    ),
     (
         "ctrl+r",
         "composer.searchHistory",
