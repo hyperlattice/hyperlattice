@@ -51,7 +51,7 @@ def frame_summary(frames):
         item['bytes']+=frame['bytes']
     return out
 
-def one_iteration(binary, rows, cols, bytes_per_pane, rate_bytes):
+def one_iteration(binary, rows, cols, bytes_per_pane, rate_bytes, writer_mode):
     binary=os.path.abspath(binary)
     with tempfile.TemporaryDirectory(prefix='hlmux-streambench-') as home:
         root=os.path.join(home,'mux'); os.makedirs(root)
@@ -67,7 +67,7 @@ def one_iteration(binary, rows, cols, bytes_per_pane, rate_bytes):
             writer=base.ensure_writer(); release=os.path.join(home,'start-writers')
             session=base.cli(binary,home,'new','bench','--shell-none=none','--',writer,'0',release,'0').strip().splitlines()[-1]
             base.attach_latency(binary,home,session,meta['endpoint'],meta['token'],rows,cols)[:2]
-            pane=base.cli(binary,home,'run','--session',session,'--shell-none=none','--',writer,str(bytes_per_pane),release,'4').strip().splitlines()[-1]
+            pane=base.cli(binary,home,'run','--session',session,'--shell-none=none','--',writer,str(bytes_per_pane),release,writer_mode).strip().splitlines()[-1]
             with base.RssSampler(server.pid) as rss:
                 first_ms,marker_ms,pty_output,client_peak=attach_stream(
                     binary,home,session,f'tcp://127.0.0.1:{proxy.port}',meta['token'],rows,cols,release
@@ -109,6 +109,7 @@ def main():
     parser.add_argument('--cols',type=int,default=100)
     parser.add_argument('--bytes-per-pane',type=int,default=4096)
     parser.add_argument('--rate-bytes',type=int,default=65536)
+    parser.add_argument('--writer-mode',choices=['4','5','6'],default='4')
     parser.add_argument('--json-out')
     args=parser.parse_args()
     results={'baseline':[],'candidate':[]}
@@ -116,7 +117,7 @@ def main():
         first,second=('baseline','candidate') if index%2==0 else ('candidate','baseline')
         for side in (first,second):
             binary=args.baseline if side=='baseline' else args.candidate
-            results[side].append(one_iteration(binary,args.rows,args.cols,args.bytes_per_pane,args.rate_bytes))
+            results[side].append(one_iteration(binary,args.rows,args.cols,args.bytes_per_pane,args.rate_bytes,args.writer_mode))
     result={
         'baseline':{'binary':os.path.abspath(args.baseline),'rows':results['baseline'],'summary':summarize(results['baseline'])},
         'candidate':{'binary':os.path.abspath(args.candidate),'rows':results['candidate'],'summary':summarize(results['candidate'])},
@@ -126,7 +127,7 @@ def main():
         for key in ('first_frame_ms','stream_marker_ms','server_to_client_bytes','peak_rss_bytes')
     }
     result['equivalent_outputs']=all(row['capture_has_marker'] for row in results['baseline']+results['candidate']) and len({row['capture_sha256'] for row in results['baseline']+results['candidate']})==1
-    result['config']={'runs':args.runs,'rows':args.rows,'cols':args.cols,'bytes_per_pane':args.bytes_per_pane,'rate_bytes':args.rate_bytes,'workload':'paced-logs'}
+    result['config']={'runs':args.runs,'rows':args.rows,'cols':args.cols,'bytes_per_pane':args.bytes_per_pane,'rate_bytes':args.rate_bytes,'workload':'paced-logs' if args.writer_mode == '4' else ('fast-logs' if args.writer_mode == '5' else 'burst-logs')}
     text=json.dumps(result,indent=2)
     if args.json_out: Path(args.json_out).write_text(text+'\n')
     print(text)

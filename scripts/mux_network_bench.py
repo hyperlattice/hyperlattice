@@ -76,7 +76,7 @@ def cli(binary, home, *args, env=None, timeout=10):
     return result.stdout
 
 def ensure_writer():
-    path=Path(f'/tmp/hlmux-bench-writer-v6-{os.getuid()}')
+    path=Path(f'/tmp/hlmux-bench-writer-v8-{os.getuid()}')
     if path.exists(): return str(path)
     source_path=Path(str(path)+'.c')
     source=r'''
@@ -120,7 +120,7 @@ int main(int argc, char **argv) {
     while (access(release, F_OK) != 0) usleep(1000);
     char chunk[8192];
     long long written = 0;
-    if (mode == 4) {
+    if (mode == 4 || mode == 5 || mode == 6) {
         unsigned long long sequence = 0;
         while (written < total) {
             char line[256];
@@ -130,7 +130,7 @@ int main(int argc, char **argv) {
             if (total - written < (long long)amount) amount = (size_t)(total - written);
             if (write_all(line, amount)) return 1;
             written += (long long)amount;
-            usleep(10000);
+            if (mode != 6) usleep(mode == 5 ? 1000 : 10000);
         }
         if (write_all("\nMUXDELTAEND\n", 13)) return 1;
         for (;;) {
@@ -176,7 +176,7 @@ int main(int argc, char **argv) {
     if result.returncode: raise RuntimeError('writer compile failed')
     return str(path)
 
-def writer_mode(workload): return {'uniform':'0','mixed':'1','styled':'2','logs':'3','paced-logs':'4'}[workload]
+def writer_mode(workload): return {'uniform':'0','mixed':'1','styled':'2','logs':'3','paced-logs':'4','fast-logs':'5','burst-logs':'6'}[workload]
 
 class Proxy:
     def __init__(self, upstream_host, upstream_port, rate_bytes):
@@ -346,7 +346,7 @@ def main():
     parser.add_argument('--cols',type=int,default=100)
     parser.add_argument('--bytes-per-pane',type=int,default=32768)
     parser.add_argument('--rate-bytes',type=int,default=65536)
-    parser.add_argument('--workload',choices=['uniform','mixed','styled','logs','paced-logs'],default='mixed')
+    parser.add_argument('--workload',choices=['uniform','mixed','styled','logs','paced-logs','fast-logs','burst-logs'],default='mixed')
     parser.add_argument('--json-out')
     args=parser.parse_args()
     def one(binary): return one_iteration(binary,args.workload,args.rows,args.cols,args.bytes_per_pane,args.rate_bytes)
