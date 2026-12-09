@@ -4,7 +4,7 @@ use crate::keymap::{Binding, KeyCombo, Keymap, When, WhenContext};
 use crate::layout::{self, Layout, LayoutInput};
 use crate::model::{Attention, Model};
 use crate::picker::{self, Purpose, ReviewInputKind, SettingKind};
-use crate::prefs::Prefs;
+use crate::prefs::{Prefs, PromptStashEntry};
 use crate::theme::{Role, Theme};
 use crate::{
     composer, dialog, header, help, inspector, notices, palette, paths, review, settings, sidebar,
@@ -173,6 +173,8 @@ pub enum Effect {
     ReadClipboard,
     LoadClipboardHistory,
     SavePrefs,
+    ReadPromptStashImages(PromptStashEntry),
+    PrunePromptStashImages,
     LoadPromptHistory,
     AppendPromptHistory(String),
     ClearPromptHistory,

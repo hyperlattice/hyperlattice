@@ -25,10 +25,12 @@ pub struct CommandUse {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StashedImage {
     pub mime: String,
-    pub data_base64: String,
+    pub file: PathBuf,
+    pub size_bytes: u64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PromptStashEntry {
     pub text: String,
     pub files: Vec<PathBuf>,
@@ -191,7 +193,8 @@ mod tests {
                 files: vec![PathBuf::from("/tmp/schema.sql")],
                 images: vec![StashedImage {
                     mime: "image/png".into(),
-                    data_base64: "AQID".into(),
+                    file: PathBuf::from("prompt-stash-images/abc.png"),
+                    size_bytes: 3,
                 }],
             }],
             session_tags: BTreeMap::from([(
@@ -239,5 +242,17 @@ mod tests {
         std::fs::write(&path, "sidebar_open = [").unwrap();
         assert_eq!(Prefs::load(&path), Prefs::default());
         std::fs::remove_file(&path).unwrap();
+    }
+    #[test]
+    fn prompt_stash_entries_default_missing_attachment_fields() {
+        let entry: PromptStashEntry = toml::from_str(
+            r#"
+                text = "older format"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(entry.text, "older format");
+        assert!(entry.files.is_empty());
+        assert!(entry.images.is_empty());
     }
 }

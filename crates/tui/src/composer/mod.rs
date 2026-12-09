@@ -8,7 +8,6 @@ use crate::prefs::{Prefs, Preset, PromptStashEntry, StashedImage, Template};
 use crate::prompt_history;
 use crate::theme::Role;
 use crate::{paths, ui};
-use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use chrono::{DateTime, Duration, Utc};
 use hl_core::{
     Attachment, EngineCommand, Notice, NoticeLevel, SessionId, SessionSetting, SessionStatus,
@@ -21,6 +20,7 @@ use ratatui::layout::{Margin, Rect};
 use ratatui::style::Style;
 use ratatui::widgets::{Block, BorderType, Borders, Widget};
 use ratatui_textarea::{CursorMove, TextArea, WrapMode};
+use sha2::{Digest, Sha256};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
@@ -65,6 +65,8 @@ pub struct State {
     save_prompts: bool,
     templates: Vec<Template>,
     prompt_stash: VecDeque<PromptStashEntry>,
+    prompt_stash_blobs: HashMap<PathBuf, Vec<u8>>,
+    pending_stash_restore: bool,
     pending_template: Option<String>,
     suppress_input_shortcuts: bool,
     input_revision: u64,
@@ -124,6 +126,11 @@ pub enum Msg {
     Files {
         session: SessionId,
         paths: Vec<String>,
+    },
+    StashRestoreReady {
+        entry: PromptStashEntry,
+        images: Vec<Attachment>,
+        missing: usize,
     },
     TurnEnded(SessionId),
     TurnCancelled(SessionId),
@@ -439,40 +446,87 @@ fn steer(state: &mut State, cx: &UpdateCx, text: String) -> Vec<Action> {
 }
 
 const PROMPT_STASH_LIMIT: usize = 100;
+const PROMPT_STASH_IMAGE_BYTES_LIMIT: u64 = 80 * 1024 * 1024;
 
-fn stash_entry(text: String, attachments: Vec<Attachment>) -> PromptStashEntry {
+fn hex_digest(data: &[u8]) -> String {
+    Sha256::digest(data)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn image_blob_file(mime: &str, data: &[u8]) -> PathBuf {
+    let extension = match mime.split(';').next().unwrap_or_default() {
+        "image/png" => "png",
+        "image/jpeg" | "image/jpg" => "jpg",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        _ => "bin",
+    };
+    PathBuf::from("prompt-stash-images").join(format!("{}.{extension}", hex_digest(data)))
+}
+
+fn stash_entry(
+    text: String,
+    attachments: Vec<Attachment>,
+) -> (PromptStashEntry, Vec<(PathBuf, Vec<u8>)>, u64) {
     let mut entry = PromptStashEntry {
         text,
         ..PromptStashEntry::default()
     };
+    let mut blobs = Vec::new();
+    let mut image_bytes = 0;
     for attachment in attachments {
         match attachment {
             Attachment::File(path) => entry.files.push(path),
-            Attachment::Image { mime, data } => entry.images.push(StashedImage {
-                mime,
-                data_base64: BASE64.encode(data),
-            }),
+            Attachment::Image { mime, data } => {
+                let file = image_blob_file(&mime, &data);
+                image_bytes += data.len() as u64;
+                entry.images.push(StashedImage {
+                    mime,
+                    file: file.clone(),
+                    size_bytes: data.len() as u64,
+                });
+                blobs.push((file, data));
+            }
         }
     }
-    entry
+    (entry, blobs, image_bytes)
 }
 
-fn stash_attachments(entry: &PromptStashEntry) -> Vec<Attachment> {
-    entry
-        .files
-        .iter()
-        .cloned()
-        .map(Attachment::File)
-        .chain(entry.images.iter().filter_map(|image| {
-            BASE64
-                .decode(&image.data_base64)
-                .ok()
-                .map(|data| Attachment::Image {
-                    mime: image.mime.clone(),
-                    data,
-                })
-        }))
-        .collect()
+fn stash_file_attachments(entry: &PromptStashEntry) -> Vec<Attachment> {
+    entry.files.iter().cloned().map(Attachment::File).collect()
+}
+
+fn finish_restore_stash(
+    state: &mut State,
+    entry: PromptStashEntry,
+    images: Vec<Attachment>,
+    missing: usize,
+) -> Vec<Action> {
+    state.pending_stash_restore = false;
+    reset_input(state);
+    state.input.insert_str(&entry.text);
+    state.attachments = stash_file_attachments(&entry);
+    state.attachments.extend(images);
+    let text = if missing == 0 {
+        "Restored the stashed prompt.".to_owned()
+    } else {
+        format!("Restored the stashed prompt; {missing} image(s) could not be read.")
+    };
+    vec![
+        Action::Effect(Effect::SavePrefs),
+        Action::Effect(Effect::PrunePromptStashImages),
+        Action::Focus(Focus::Composer),
+        Action::Notify(Notice {
+            level: if missing == 0 {
+                NoticeLevel::Success
+            } else {
+                NoticeLevel::Warning
+            },
+            text,
+        }),
+    ]
 }
 
 fn stash_preview(entry: &PromptStashEntry) -> String {
@@ -490,6 +544,16 @@ fn stash_preview(entry: &PromptStashEntry) -> String {
     }
 }
 
+pub(crate) fn prompt_stash_blobs(state: &State) -> &HashMap<PathBuf, Vec<u8>> {
+    &state.prompt_stash_blobs
+}
+
+pub(crate) fn clear_prompt_stash_blobs(state: &mut State, persisted: &[PathBuf]) {
+    for path in persisted {
+        state.prompt_stash_blobs.remove(path);
+    }
+}
+
 fn restore_stash(state: &mut State, index: usize) -> Vec<Action> {
     let Some(entry) = state.prompt_stash.remove(index) else {
         return vec![Action::Notify(Notice {
@@ -497,42 +561,71 @@ fn restore_stash(state: &mut State, index: usize) -> Vec<Action> {
             text: "That stashed prompt is no longer available.".into(),
         })];
     };
-    reset_input(state);
-    state.input.insert_str(&entry.text);
-    state.attachments = stash_attachments(&entry);
+    if entry.images.is_empty() {
+        return finish_restore_stash(state, entry, Vec::new(), 0);
+    }
+    state.pending_stash_restore = true;
     vec![
         Action::Effect(Effect::SavePrefs),
-        Action::Focus(Focus::Composer),
-        Action::Notify(Notice {
-            level: NoticeLevel::Success,
-            text: "Restored the stashed prompt.".into(),
-        }),
+        Action::Effect(Effect::ReadPromptStashImages(entry)),
     ]
 }
 
 fn stash_or_restore(state: &mut State) -> Vec<Action> {
+    if state.pending_stash_restore {
+        return vec![Action::Notify(Notice {
+            level: NoticeLevel::Info,
+            text: "Restoring stashed images…".into(),
+        })];
+    }
     if !is_empty(state) {
-        if state.prompt_stash.len() >= PROMPT_STASH_LIMIT {
-            return vec![Action::Notify(Notice {
-                level: NoticeLevel::Warning,
-                text: format!(
-                    "Prompt stash is full ({PROMPT_STASH_LIMIT}); restore one before stashing another."
-                ),
-            })];
-        }
         let text = state.input.lines().join("\n");
-        let attachments = std::mem::take(&mut state.attachments);
-        state
-            .prompt_stash
-            .push_front(stash_entry(text, attachments));
-        reset_input(state);
-        return vec![
-            Action::Effect(Effect::SavePrefs),
-            Action::Notify(Notice {
-                level: NoticeLevel::Success,
-                text: format!("Stashed the prompt ({} saved).", state.prompt_stash.len()),
-            }),
-        ];
+        if text.trim().is_empty() && state.attachments.is_empty() {
+            reset_input(state);
+        } else {
+            if state.prompt_stash.len() >= PROMPT_STASH_LIMIT {
+                return vec![Action::Notify(Notice {
+                    level: NoticeLevel::Warning,
+                    text: format!(
+                        "Prompt stash is full ({PROMPT_STASH_LIMIT}); restore one before stashing another."
+                    ),
+                })];
+            }
+            let prospective_image_bytes: u64 = state
+                .attachments
+                .iter()
+                .map(|attachment| match attachment {
+                    Attachment::Image { data, .. } => data.len() as u64,
+                    Attachment::File(_) => 0,
+                })
+                .sum();
+            let existing_image_bytes: u64 = state
+                .prompt_stash
+                .iter()
+                .flat_map(|entry| entry.images.iter())
+                .map(|image| image.size_bytes)
+                .sum();
+            if existing_image_bytes + prospective_image_bytes > PROMPT_STASH_IMAGE_BYTES_LIMIT {
+                return vec![Action::Notify(Notice {
+                    level: NoticeLevel::Warning,
+                    text: "Prompt stash image storage is full; restore or send an image draft before stashing another.".into(),
+                })];
+            }
+            let attachments = std::mem::take(&mut state.attachments);
+            let (entry, blobs, _) = stash_entry(text, attachments);
+            for (file, data) in blobs {
+                state.prompt_stash_blobs.insert(file, data);
+            }
+            state.prompt_stash.push_front(entry);
+            reset_input(state);
+            return vec![
+                Action::Effect(Effect::SavePrefs),
+                Action::Notify(Notice {
+                    level: NoticeLevel::Success,
+                    text: format!("Stashed the prompt ({} saved).", state.prompt_stash.len()),
+                }),
+            ];
+        }
     }
     match state.prompt_stash.len() {
         0 => vec![Action::Notify(Notice {
@@ -552,7 +645,9 @@ fn stash_or_restore(state: &mut State) -> Vec<Action> {
                     } else {
                         format!("{attachments} attachment(s)")
                     };
-                    Item::new(index.to_string(), stash_preview(entry)).detail(detail)
+                    Item::new(index.to_string(), stash_preview(entry))
+                        .detail(detail)
+                        .search(&entry.text)
                 })
                 .collect();
             vec![Action::OpenPicker(Spec {
@@ -694,6 +789,16 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
     match msg {
         Msg::Command(command) => match command.id.as_str() {
             "composer.stash" => {
+                if command
+                    .arg
+                    .as_deref()
+                    .is_some_and(|arg| !arg.trim().is_empty())
+                {
+                    return vec![Action::Notify(Notice {
+                        level: NoticeLevel::Warning,
+                        text: "composer.stash does not take arguments.".into(),
+                    })];
+                }
                 return stash_or_restore(state);
             }
             "composer.clear" => {
@@ -1384,6 +1489,11 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 },
             })];
         }
+        Msg::StashRestoreReady {
+            entry,
+            images,
+            missing,
+        } => return finish_restore_stash(state, entry, images, missing),
         Msg::Files { .. } => {}
         Msg::Mouse(mouse) if mouse.kind == MouseEventKind::Down(MouseButton::Left) => {
             if let Some(selected) = state.slash {
@@ -1617,6 +1727,9 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             }
         }
         Msg::Key(key) => {
+            if state.pending_stash_restore {
+                return Vec::new();
+            }
             if state.input.lines().join("\n").trim().is_empty() {
                 state.suppress_input_shortcuts = false;
             }
@@ -5470,6 +5583,22 @@ mod tests {
 
         let effects = press(&mut state, "ctrl+s");
         assert!(effects.contains(&Effect::SavePrefs));
+        let entry = effects
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::ReadPromptStashImages(entry) => Some(entry.clone()),
+                _ => None,
+            })
+            .expect("image restore should be asynchronous");
+        assert!(!render(&state).contains("finish the migration"));
+        update(
+            &mut state,
+            Action::Composer(Msg::StashRestoreReady {
+                entry,
+                images: vec![image.clone()],
+                missing: 0,
+            }),
+        );
         assert!(render(&state).contains("finish the migration"));
         assert!(render(&state).contains("[1 attached]"));
         assert_eq!(
@@ -5480,6 +5609,53 @@ mod tests {
                 attachments: vec![image],
             })]
         );
+    }
+
+    #[test]
+    fn composer_stash_rejects_arguments_and_clears_whitespace_only_input() {
+        let mut state = booted(120, 30);
+        press(&mut state, "alt+4");
+        update(
+            &mut state,
+            Action::Command(Command::with_arg("composer.stash", "unexpected")),
+        );
+        assert!(render(&state).contains("does not take arguments"));
+
+        type_text(&mut state, "   ");
+        let effects = press(&mut state, "ctrl+s");
+        assert!(!effects.contains(&Effect::SavePrefs));
+        assert!(state.composer.input.lines().join("\n").is_empty());
+        assert!(state.composer.prompt_stash.is_empty());
+    }
+
+    #[test]
+    fn prompt_stash_image_storage_cap_preserves_the_current_draft() {
+        let mut state = booted(120, 30);
+        press(&mut state, "alt+4");
+        state
+            .composer
+            .prompt_stash
+            .push_back(crate::prefs::PromptStashEntry {
+                text: "large image draft".into(),
+                images: vec![crate::prefs::StashedImage {
+                    mime: "image/png".into(),
+                    file: PathBuf::from("prompt-stash-images/existing.png"),
+                    size_bytes: super::PROMPT_STASH_IMAGE_BYTES_LIMIT,
+                }],
+                ..crate::prefs::PromptStashEntry::default()
+            });
+        update(
+            &mut state,
+            Action::Clipboard(Clip::Image(Attachment::Image {
+                mime: "image/png".into(),
+                data: vec![1],
+            })),
+        );
+        type_text(&mut state, "keep this draft");
+        let effects = press(&mut state, "ctrl+s");
+        assert!(!effects.contains(&Effect::SavePrefs));
+        assert!(render(&state).contains("keep this draft"));
+        assert!(render(&state).contains("image storage is full"));
     }
 
     #[test]
