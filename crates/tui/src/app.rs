@@ -677,18 +677,22 @@ pub fn window_title(state: &AppState) -> String {
         return "Hyperlattice".to_owned();
     };
     let transcript = state.model.active_transcript();
-    let status = if transcript.is_some_and(|transcript| transcript.pending_permission().is_some()) {
+    let waiting = state.model.attention_pending.contains(&session.id)
+        || state.model.status_of(session.id) == SessionStatus::WaitingPermission;
+    let status = if !waiting {
+        if state.model.turn_running(session.id) {
+            Some("Working")
+        } else {
+            None
+        }
+    } else if transcript.is_some_and(|transcript| transcript.pending_permission().is_some()) {
         Some("Needs approval")
     } else if transcript.is_some_and(|transcript| {
         transcript.pending_question().is_some() || transcript.pending_plan().is_some()
     }) {
         Some("Needs your input")
-    } else if state.model.status_of(session.id) == SessionStatus::WaitingPermission {
-        Some("Needs approval")
-    } else if state.model.turn_running(session.id) {
-        Some("Working")
     } else {
-        None
+        Some("Needs approval")
     };
     let thread = window_title_part(&session.title);
     let project = state
