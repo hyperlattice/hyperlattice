@@ -274,7 +274,7 @@ def clear_derived(home):
 
 
 def output_hash(data):
-    return hashlib.sha256(data.encode()).hexdigest()
+    return hashlib.sha256(data).hexdigest()
 
 
 def tree_hash(root):
