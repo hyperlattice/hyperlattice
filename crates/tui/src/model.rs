@@ -751,6 +751,13 @@ impl Model {
         expired
     }
 
+    pub fn has_expired_snooze(&self, at: DateTime<Utc>) -> bool {
+        self.snoozed.values().any(|snooze| match snooze {
+            SessionSnooze::Until { until } => *until <= at,
+            SessionSnooze::Indefinite => false,
+        })
+    }
+
     pub fn snoozed_sessions(&self) -> Vec<(SessionSnooze, &SessionMeta)> {
         let mut snoozed: Vec<_> = self
             .sessions()

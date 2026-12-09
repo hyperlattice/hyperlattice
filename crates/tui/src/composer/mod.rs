@@ -342,7 +342,11 @@ fn enqueue_with_shortcuts(
     reset_input(state);
     if cx.model.turn_running(session) {
         state.queues.entry(session).or_default().push_back(prompt);
-        Vec::new()
+        if cx.model.is_snoozed(session) {
+            vec![Action::ClearSnooze(session)]
+        } else {
+            Vec::new()
+        }
     } else {
         dispatch_prompt(state, session, prompt, cx)
     }

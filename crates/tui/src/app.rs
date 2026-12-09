@@ -72,6 +72,7 @@ pub enum Action {
         text: String,
         attachments: Vec<Attachment>,
     },
+    ClearSnooze(SessionId),
     AnswerQuestion {
         session: SessionId,
         request: RequestId,
@@ -1034,6 +1035,9 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
             text,
             attachments,
         } => {
+            if state.model.set_snooze(session, None) {
+                effects.push(Effect::SavePrefs);
+            }
             state
                 .last_prompts
                 .insert(session, (text.clone(), attachments.clone()));
@@ -1053,6 +1057,12 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
             } else {
                 Vec::new()
             }
+        }
+        Action::ClearSnooze(session) => {
+            if state.model.set_snooze(session, None) {
+                effects.push(Effect::SavePrefs);
+            }
+            Vec::new()
         }
         Action::AnswerQuestion {
             session,
@@ -3354,12 +3364,12 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
             Some(arg) if arg.parse::<SessionId>().is_err() && !arg.trim().is_empty() => {
                 match snooze_target_session(state, &command) {
                     Some(session) => apply_snooze_input(state, session, arg),
-                    None => vec![notice(NoticeLevel::Info, "No active chat to snooze.")],
+                    None => vec![notice(NoticeLevel::Info, no_snooze_target_message(state))],
                 }
             }
             _ => match snooze_target_session(state, &command) {
                 Some(session) => open_snooze_picker(state, session),
-                None => vec![notice(NoticeLevel::Info, "No active chat to snooze.")],
+                None => vec![notice(NoticeLevel::Info, no_snooze_target_message(state))],
             },
         }),
         "session.unsnooze" => Some(match &command.arg {
@@ -4397,20 +4407,27 @@ fn on_picked(state: &mut AppState, purpose: Purpose, value: String) -> Vec<Actio
     }
 }
 
+fn no_snooze_target_message(state: &AppState) -> &'static str {
+    if state.focus == Focus::Sidebar {
+        "Select a chat in the sidebar to snooze."
+    } else {
+        "No active chat to snooze."
+    }
+}
+
 fn snooze_target_session(state: &AppState, command: &Command) -> Option<SessionId> {
     if let Some(arg) = command.arg.as_deref()
         && let Ok(session) = arg.parse::<SessionId>()
     {
         return state.model.session(session).map(|meta| meta.id);
     }
-    let session = command
-        .target
-        .or_else(|| {
-            (state.focus == Focus::Sidebar)
-                .then(|| sidebar::selected_session(&state.sidebar, &state.model))
-                .flatten()
-        })
-        .or(state.model.active)?;
+    let session = if let Some(target) = command.target {
+        target
+    } else if state.focus == Focus::Sidebar {
+        sidebar::selected_session(&state.sidebar, &state.model)?
+    } else {
+        state.model.active?
+    };
     state.model.session(session).map(|meta| meta.id)
 }
 
@@ -7454,7 +7471,7 @@ mod tests {
         );
         assert!(!bg_effects.contains(&Effect::Alert));
 
-        // Sidebar renders 'z' status mark for snoozed session.
+        // Sidebar renders 'z' alongside the '?' waiting mark for snoozed session.
         if !sidebar::is_open(&state.sidebar) {
             update(&mut state, Action::Command(Command::new("sidebar.toggle")));
         }
@@ -7463,7 +7480,7 @@ mod tests {
         assert!(
             screen
                 .lines()
-                .any(|line| line.contains(&waiting_title) && line.contains(" z ")),
+                .any(|line| line.contains(&waiting_title) && line.contains("z? ")),
             "{screen}"
         );
 
@@ -7757,5 +7774,59 @@ mod tests {
                 GitAction::TrustWorktreeHooks { .. }
             ))]
         ));
+    }
+
+    #[test]
+    fn alt_z_on_sidebar_project_row_does_not_snooze_active_chat() {
+        let mut state = booted(120, 30);
+        let active = state.model.active.unwrap();
+        if !sidebar::is_open(&state.sidebar) {
+            update(&mut state, Action::Command(Command::new("sidebar.toggle")));
+        }
+        update(&mut state, Action::Focus(Focus::Sidebar));
+        // Move to top of sidebar (row 0 is a project/section header, not a session).
+        for _ in 0..20 {
+            press(&mut state, "up");
+        }
+        assert!(sidebar::selected_session(&state.sidebar, &state.model).is_none());
+
+        press(&mut state, "alt+z");
+        assert!(!picker::captures_input(&state.picker));
+        assert!(!state.model.is_snoozed(active));
+        assert!(render(&state).contains("Select a chat in the sidebar to snooze."));
+    }
+
+    #[test]
+    fn steer_and_queue_unsnooze_running_session() {
+        let mut state = booted(120, 30);
+        state.model.transcripts.clear();
+        let session = state.model.active.unwrap();
+        let account = state.model.session(session).unwrap().account;
+        state.model.status.insert(session, SessionStatus::Running);
+        state.model.capabilities.entry(account).or_default().steer = true;
+
+        // Steer unsnoozes a running snoozed session.
+        state
+            .model
+            .set_snooze(session, Some(SessionSnooze::Indefinite));
+        type_text(&mut state, "change direction");
+        let effects = press(&mut state, "enter");
+        assert!(effects.contains(&Effect::SavePrefs));
+        assert!(effects.contains(&Effect::Engine(EngineCommand::SteerTurn {
+            session,
+            text: "change direction".into(),
+            attachments: Vec::new(),
+        })));
+        assert!(!state.model.is_snoozed(session));
+
+        // Queue (Tab while running) also unsnoozes a running snoozed session.
+        state
+            .model
+            .set_snooze(session, Some(SessionSnooze::Indefinite));
+        type_text(&mut state, "queued follow-up");
+        let effects = press(&mut state, "tab");
+        assert!(effects.contains(&Effect::SavePrefs));
+        assert_eq!(composer::queued(&state.composer, session), 1);
+        assert!(!state.model.is_snoozed(session));
     }
 }

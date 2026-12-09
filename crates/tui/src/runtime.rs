@@ -268,6 +268,9 @@ fn tick_needs_redraw(state: &AppState, now: chrono::DateTime<Utc>) -> bool {
     if notices::has_visible(&state.notices) {
         return true;
     }
+    if state.model.has_expired_snooze(now) {
+        return true;
+    }
     if now.timestamp() / 60 != state.model.now.timestamp() / 60 {
         return true;
     }
@@ -3055,6 +3058,48 @@ mod tests {
             &mut effects
         ));
         assert_eq!(state.model.now, now + Duration::minutes(1));
+    }
+
+    #[test]
+    fn due_timed_snooze_triggers_idle_tick_expiry_save_and_redraw() {
+        let mut state = testing::booted(80, 24);
+        state.model.status.set_all(hl_core::SessionStatus::Idle);
+        state.model.unread.clear();
+        state.model.attention_pending.clear();
+        let now = testing::now();
+        state.model.now = now;
+        let target = state
+            .model
+            .sessions_in_sidebar_order()
+            .into_iter()
+            .find(|&session| Some(session) != state.model.active)
+            .expect("background session");
+        state.model.unread.insert(target);
+        state.model.set_snooze(
+            target,
+            Some(crate::prefs::SessionSnooze::Until {
+                until: now + Duration::seconds(5),
+            }),
+        );
+        assert_eq!(state.model.attention_count(), 0);
+
+        let mut effects = Vec::new();
+        assert!(!apply_action(
+            &mut state,
+            Action::Tick(now + Duration::seconds(1)),
+            &mut effects
+        ));
+        assert!(state.model.is_snoozed(target));
+        assert!(effects.is_empty());
+
+        assert!(apply_action(
+            &mut state,
+            Action::Tick(now + Duration::seconds(5)),
+            &mut effects
+        ));
+        assert!(!state.model.is_snoozed(target));
+        assert_eq!(state.model.attention_count(), 1);
+        assert!(effects.contains(&Effect::SavePrefs));
     }
 
     #[test]
