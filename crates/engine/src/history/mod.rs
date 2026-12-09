@@ -2131,7 +2131,7 @@ mod tests {
 
         let missing_nfc = temp.path().join("missing-\u{00e9}");
         let missing_nfd = temp.path().join("missing-e\u{0301}");
-        assert_ne!(project_id(&missing_nfc), project_id(&missing_nfd));
+        assert_eq!(project_id(&missing_nfc), project_id(&missing_nfd));
     }
 
     #[test]

@@ -826,6 +826,7 @@ dependencies = [
  "form_urlencoded",
  "hl-core",
  "memchr",
+ "nix 0.28.0",
  "open",
  "rayon",
  "rusqlite",

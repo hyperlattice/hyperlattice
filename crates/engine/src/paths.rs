@@ -19,6 +19,24 @@ fn unicode_form_strings_are_aliases(nfc: &str, nfd: &str) -> bool {
     nfc_meta.dev() == nfd_meta.dev() && nfc_meta.ino() == nfd_meta.ino()
 }
 
+// APFS, HFS+, exFAT, and FAT compare canonically equivalent Unicode names
+// while preserving or normalizing their spelling. Other filesystems stay exact
+// unless metadata proves an alias.
+#[cfg(target_os = "macos")]
+fn unicode_normalization_insensitive_volume(path: &Path) -> bool {
+    let mut probe = Some(path);
+    while let Some(candidate) = probe {
+        if let Ok(stats) = nix::sys::statfs::statfs(candidate) {
+            return matches!(
+                stats.filesystem_type_name(),
+                "apfs" | "hfs" | "exfat" | "msdos"
+            );
+        }
+        probe = candidate.parent();
+    }
+    false
+}
+
 /// Whether the NFC and NFD spellings of this path currently identify the same
 /// filesystem object. ASCII-only paths have no meaningful Unicode distinction.
 #[cfg(target_os = "macos")]
@@ -31,7 +49,9 @@ pub fn unicode_forms_are_equivalent(path: &Path) -> bool {
     }
     let normalized = text.nfc().collect::<String>();
     let decomposed = text.nfd().collect::<String>();
-    normalized == decomposed || unicode_form_strings_are_aliases(&normalized, &decomposed)
+    normalized == decomposed
+        || unicode_form_strings_are_aliases(&normalized, &decomposed)
+        || unicode_normalization_insensitive_volume(path)
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -55,7 +75,9 @@ pub fn unicode_comparison_path(path: &Path) -> Cow<'_, Path> {
         return Cow::Borrowed(path);
     }
     let decomposed = text.nfd().collect::<String>();
-    if unicode_form_strings_are_aliases(&normalized, &decomposed) {
+    if unicode_form_strings_are_aliases(&normalized, &decomposed)
+        || unicode_normalization_insensitive_volume(path)
+    {
         Cow::Owned(PathBuf::from(normalized))
     } else {
         Cow::Borrowed(path)

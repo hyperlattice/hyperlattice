@@ -19,6 +19,73 @@ struct IgnorePatterns {
     comparison: GlobSet,
 }
 
+#[cfg(target_os = "macos")]
+fn char_len_at(text: &str, index: usize) -> usize {
+    text[index..]
+        .chars()
+        .next()
+        .map_or(1, |character| character.len_utf8())
+}
+
+#[cfg(target_os = "macos")]
+fn glob_class_end(pattern: &str, start: usize) -> usize {
+    let bytes = pattern.as_bytes();
+    let mut index = start + 1;
+    if index < bytes.len() && matches!(bytes[index], b'!' | b'^') {
+        index += 1;
+    }
+    if index < bytes.len() && bytes[index] == b']' {
+        index += 1;
+    }
+    while index < bytes.len() {
+        if bytes[index] == b'\\' {
+            index += 2;
+            continue;
+        }
+        if bytes[index] == b'['
+            && bytes.get(index + 1) == Some(&b':')
+            && let Some(end) = pattern[index + 2..].find(":]")
+        {
+            index += 2 + end + 2;
+            continue;
+        }
+        if bytes[index] == b']' {
+            return index + 1;
+        }
+        index += 1;
+    }
+    bytes.len()
+}
+
+/// Normalize literal text while preserving character-class membership.
+#[cfg(target_os = "macos")]
+fn normalize_glob_literals(pattern: &str) -> String {
+    let bytes = pattern.as_bytes();
+    let mut normalized = String::with_capacity(pattern.len());
+    let mut literal_start = 0;
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'\\' {
+            index += 1;
+            if index < bytes.len() {
+                index += char_len_at(pattern, index);
+            }
+            continue;
+        }
+        if bytes[index] == b'[' {
+            normalized.push_str(&pattern[literal_start..index].nfc().collect::<String>());
+            let end = glob_class_end(pattern, index);
+            normalized.push_str(&pattern[index..end]);
+            index = end;
+            literal_start = end;
+            continue;
+        }
+        index += char_len_at(pattern, index);
+    }
+    normalized.push_str(&pattern[literal_start..].nfc().collect::<String>());
+    normalized
+}
+
 fn build_ignore(ignores: &[String]) -> Result<Option<Arc<IgnorePatterns>>> {
     if ignores.is_empty() {
         return Ok(None);
@@ -28,7 +95,7 @@ fn build_ignore(ignores: &[String]) -> Result<Option<Arc<IgnorePatterns>>> {
     for pattern in ignores {
         exact.add(Glob::new(pattern)?);
         #[cfg(target_os = "macos")]
-        let comparison_pattern = pattern.nfc().collect::<String>();
+        let comparison_pattern = normalize_glob_literals(pattern);
         #[cfg(not(target_os = "macos"))]
         let comparison_pattern = pattern.clone();
         comparison.add(Glob::new(&comparison_pattern)?);
@@ -71,11 +138,13 @@ fn raw_relative<'a>(path: &'a Path, root: &Path) -> &'a Path {
 }
 
 fn comparison_relative(path: &Path, root: &Path) -> PathBuf {
+    comparison_relative_in_root(path, root).unwrap_or_else(|| comparison_path(path).into_owned())
+}
+
+fn comparison_relative_in_root(path: &Path, root: &Path) -> Option<PathBuf> {
     let path = comparison_path(path);
     let root = comparison_path(root);
-    path.strip_prefix(root.as_ref())
-        .unwrap_or(path.as_ref())
-        .to_path_buf()
+    path.strip_prefix(root.as_ref()).ok().map(Path::to_path_buf)
 }
 
 fn generated_relative_path(relative: &Path) -> bool {
@@ -88,11 +157,14 @@ fn generated_path(path: &Path, root: &Path, include_generated: bool) -> bool {
     if include_generated {
         return false;
     }
-    if generated_relative_path(raw_relative(path, root)) {
+    if let Ok(relative) = path.strip_prefix(root)
+        && generated_relative_path(relative)
+    {
         return true;
     }
     hl_engine::paths::unicode_forms_are_equivalent(path)
-        && generated_relative_path(&comparison_relative(path, root))
+        && comparison_relative_in_root(path, root)
+            .is_some_and(|relative| generated_relative_path(&relative))
 }
 
 fn ignored_path(path: &Path, root: &Path, ignore: Option<&IgnorePatterns>) -> bool {
@@ -127,10 +199,10 @@ fn relevant_event(
         return false;
     }
     if let Some(target) = target_file {
-        return event.paths.iter().any(|path| {
-            same_comparison_path(path, target)
-                && allowed_event_path(path, root, include_generated, ignore)
-        });
+        return event
+            .paths
+            .iter()
+            .any(|path| same_comparison_path(path, target) && !ignored_path(path, root, ignore));
     }
     event
         .paths
@@ -319,7 +391,11 @@ pub fn prompt_with_paths(template: &str, paths: &[PathBuf]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{FsWatcher, prompt_with_paths, same_comparison_path};
+    use super::{FsWatcher, prompt_with_paths};
+    #[cfg(target_os = "macos")]
+    use super::{
+        build_ignore, generated_path, ignored_path, normalize_glob_literals, same_comparison_path,
+    };
     use std::path::PathBuf;
     use std::time::Duration;
 
@@ -409,6 +485,87 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(changed, vec![source.canonicalize().unwrap()]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn unicode_ignore_normalization_preserves_character_classes() {
+        assert_eq!(
+            normalize_glob_literals("[e\u{0301}].log"),
+            "[e\u{0301}].log"
+        );
+        assert_eq!(
+            normalize_glob_literals("cafe\u{0301}.log"),
+            "caf\u{00e9}.log"
+        );
+
+        let class_ignore = build_ignore(&["[e\u{0301}].log".to_string()]).unwrap();
+        assert!(ignored_path(
+            std::path::Path::new("/e.log"),
+            std::path::Path::new("/"),
+            class_ignore.as_deref()
+        ));
+        let literal_ignore = build_ignore(&["cafe\u{0301}.log".to_string()]).unwrap();
+        assert!(ignored_path(
+            std::path::Path::new("/caf\u{00e9}.log"),
+            std::path::Path::new("/"),
+            literal_ignore.as_deref()
+        ));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn unicode_alias_events_do_not_match_generated_directories_above_the_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let parent = temp.path().join("target");
+        let root_nfc = parent.join("root-\u{00e9}");
+        let root_nfd = parent.join("root-e\u{0301}");
+        std::fs::create_dir(&parent).unwrap();
+        std::fs::create_dir(&root_nfc).unwrap();
+        let source = root_nfc.join("source.txt");
+        std::fs::write(&source, "one").unwrap();
+        assert!(!generated_path(&source, &root_nfd, false));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn unicode_ignore_literals_match_removal_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let ignored = dir.path().join("cafe\u{0301}.log");
+        let source = dir.path().join("source.txt");
+        std::fs::write(&ignored, "one").unwrap();
+        std::fs::write(&source, "one").unwrap();
+        let ignores = vec!["caf\u{00e9}.log".to_string()];
+        let mut watcher = FsWatcher::watch(dir.path(), false, &ignores).unwrap();
+        let wait =
+            tokio::spawn(async move { watcher.wait_for_change(Duration::from_millis(20)).await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        std::fs::remove_file(&ignored).unwrap();
+        std::fs::write(&source, "two").unwrap();
+        let changed = tokio::time::timeout(Duration::from_secs(2), wait)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(changed, vec![source.canonicalize().unwrap()]);
+    }
+
+    #[tokio::test]
+    async fn explicitly_watched_generated_name_file_still_triggers() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("target");
+        std::fs::write(&file, "one").unwrap();
+        let mut watcher = FsWatcher::watch(&file, false, &[]).unwrap();
+        let wait =
+            tokio::spawn(async move { watcher.wait_for_change(Duration::from_millis(20)).await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        std::fs::write(&file, "two").unwrap();
+        let changed = tokio::time::timeout(Duration::from_secs(2), wait)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(changed, vec![file.canonicalize().unwrap()]);
     }
 
     #[cfg(target_os = "macos")]
