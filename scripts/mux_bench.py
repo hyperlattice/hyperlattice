@@ -4,7 +4,7 @@
 The throughput workload writes an exact number of bytes into panes and waits until
 the server reports those bytes parsed. Peak RSS samples the server process tree.
 """
-import argparse, fcntl, hashlib, json, os, pty, select, socket, statistics, struct, subprocess, tempfile, termios, threading, time
+import argparse, fcntl, hashlib, json, os, platform, pty, select, socket, statistics, struct, subprocess, tempfile, termios, threading, time
 from pathlib import Path
 
 def run(cmd, **kw):
@@ -25,6 +25,20 @@ def wait_file(path, timeout=5):
     raise TimeoutError(f"waiting for {path}")
 
 def process_rows():
+    if platform.system() == 'Linux':
+        rows = {}
+        page_size = os.sysconf('SC_PAGE_SIZE')
+        for entry in Path('/proc').iterdir():
+            if not entry.name.isdigit():
+                continue
+            try:
+                stat = (entry / 'stat').read_text()
+                fields = stat.rsplit(')', 1)[1].split()
+                rss = int((entry / 'statm').read_text().split()[1]) * page_size
+                rows[int(entry.name)] = (int(fields[1]), rss)
+            except (FileNotFoundError, IndexError, PermissionError, ValueError):
+                pass
+        return rows
     result = run(['ps', '-axo', 'pid=,ppid=,rss='])
     if result.returncode != 0:
         return {}
@@ -57,17 +71,24 @@ class RssSampler:
         self.server_peak = 0
         self.children_peak = 0
         self.samples = 0
+        self.sample_errors = 0
         self.stop = threading.Event()
         self.thread = threading.Thread(target=self.loop, daemon=True)
+    def sample(self):
+        tree, rows = process_tree(self.pid)
+        if self.pid not in rows:
+            self.sample_errors += 1
+            return False
+        total = sum(rows.get(pid, (0, 0))[1] for pid in tree)
+        server = rows[self.pid][1]
+        self.peak = max(self.peak, total)
+        self.server_peak = max(self.server_peak, server)
+        self.children_peak = max(self.children_peak, total - server)
+        return True
     def loop(self):
         while not self.stop.is_set():
-            tree, rows = process_tree(self.pid)
-            total = sum(rows.get(pid, (0, 0))[1] for pid in tree)
-            server = rows.get(self.pid, (0, 0))[1]
-            self.peak = max(self.peak, total)
-            self.server_peak = max(self.server_peak, server)
-            self.children_peak = max(self.children_peak, total - server)
-            self.samples += 1
+            if self.sample():
+                self.samples += 1
             time.sleep(.02)
     def __enter__(self):
         self.thread.start()
@@ -76,12 +97,9 @@ class RssSampler:
         self.stop.set()
         self.thread.join()
         # Sample once more after the workload completes.
-        tree, rows = process_tree(self.pid)
-        total = sum(rows.get(pid, (0, 0))[1] for pid in tree)
-        server = rows.get(self.pid, (0, 0))[1]
-        self.peak = max(self.peak, total)
-        self.server_peak = max(self.server_peak, server)
-        self.children_peak = max(self.children_peak, total - server)
+        self.sample()
+        if self.samples == 0:
+            raise RuntimeError('process memory sampling unavailable')
 
 def inspect_pane(binary, home, pane):
     return json.loads(cli(binary, home, 'pane', 'inspect', pane, '--json'))
@@ -271,12 +289,13 @@ def throughput(binary, home, session, panes, bytes_per_pane, sampler, workload, 
         completed += info.get('output_bytes', 0)
         exact += info.get('output_bytes') == expected
         cols = int(info.get("cols", 80))
+        rows = int(info.get("rows", 24))
         visible = bytes_per_pane - (5 if workload == 'styled' else 0)
-        # Once output exceeds configured scrollback, the beginning of the
-        # stream has necessarily been evicted. The retained suffix is still
-        # deterministic, so validate that exact suffix rather than weakening
-        # stress validation to shape-only checks.
-        full_stream = (visible + cols - 1) // cols <= scrollback
+        # Once output exceeds configured scrollback plus the live screen, the
+        # beginning of the stream has necessarily been evicted. The retained
+        # suffix is still deterministic, so validate that exact suffix rather
+        # than weakening stress validation to shape-only checks.
+        full_stream = (visible + cols - 1) // cols <= scrollback + rows
         shape_error = validate_output_shape(binary, home, session, pane, bytes_per_pane, cols, workload, full_stream)
         if shape_error:
             errors += 1
@@ -369,6 +388,7 @@ def one_iteration(binary, panes, bytes_per_pane, scrollback, workload):
                 'server_peak_rss_bytes': sampler.server_peak,
                 'children_peak_rss_bytes': sampler.children_peak,
                 'rss_samples': sampler.samples,
+                'rss_sample_errors': sampler.sample_errors,
                 **output,
             }
         finally:

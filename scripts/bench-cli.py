@@ -273,6 +273,13 @@ def clear_derived(home):
         shutil.rmtree(home / name, ignore_errors=True)
 
 
+def parse_duration(text):
+    try:
+        return float(text)
+    except ValueError:
+        return float(text.replace(",", "."))
+
+
 def output_hash(data):
     # Session rows are a set: historical versions did not define ordering for equal
     # timestamps, so compare canonical row contents rather than incidental row order.
@@ -309,14 +316,14 @@ def run(binary, home, args):
         for line in text.splitlines():
             parts = line.split()
             if len(parts) >= 2 and parts[1] == "real":
-                real = float(parts[0])
+                real = parse_duration(parts[0])
             if "maximum resident set size" in line:
                 maxrss = int(parts[0]) // 1024
             elif "peak memory footprint" in line:
                 peak_footprint = int(parts[0]) // 1024
     else:
         values = dict(token.split("=", 1) for token in text.split() if "=" in token)
-        real = float(values.get("elapsed", "nan"))
+        real = parse_duration(values.get("elapsed", "nan"))
         maxrss = int(values.get("maxrss_kb", "0"))
     return {
         "exit": proc.returncode,

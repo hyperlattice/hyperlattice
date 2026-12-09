@@ -53,19 +53,40 @@ def clear_cache(root):
     shutil.rmtree(cache_path(root), ignore_errors=True)
 
 
+def parse_duration(text):
+    try:
+        return float(text)
+    except ValueError:
+        return float(text.replace(',', '.'))
+
+
 def parse_time(stderr):
     peak = 0
     elapsed = 0.0
     for line in stderr.splitlines():
         parts = line.split()
         if len(parts) >= 2 and parts[1] == 'real':
-            elapsed = float(parts[0])
+            elapsed = parse_duration(parts[0])
         if 'maximum resident set size' in line:
             peak = int(parts[0])
     return elapsed, peak
 
 
 def process_rows():
+    if platform.system() == 'Linux':
+        rows = {}
+        page_size = os.sysconf('SC_PAGE_SIZE')
+        for entry in Path('/proc').iterdir():
+            if not entry.name.isdigit():
+                continue
+            try:
+                stat = (entry / 'stat').read_text()
+                fields = stat.rsplit(')', 1)[1].split()
+                rss = int((entry / 'statm').read_text().split()[1]) * page_size
+                rows[int(entry.name)] = (int(fields[1]), rss)
+            except (FileNotFoundError, IndexError, PermissionError, ValueError):
+                pass
+        return rows
     result = run(['ps', '-axo', 'pid=,ppid=,rss='])
     if result.returncode != 0:
         return {}
@@ -82,6 +103,8 @@ def process_rows():
 
 def process_tree_rss(root):
     rows = process_rows()
+    if root not in rows:
+        return None
     seen = {root}
     changed = True
     while changed:
@@ -98,13 +121,22 @@ class RssSampler:
         self.pid = pid
         self.peak = 0
         self.samples = 0
+        self.sample_errors = 0
         self.stop = threading.Event()
         self.thread = threading.Thread(target=self.loop, daemon=True)
 
+    def sample(self):
+        rss = process_tree_rss(self.pid)
+        if rss is None:
+            self.sample_errors += 1
+            return False
+        self.peak = max(self.peak, rss)
+        return True
+
     def loop(self):
         while not self.stop.is_set():
-            self.peak = max(self.peak, process_tree_rss(self.pid))
-            self.samples += 1
+            if self.sample():
+                self.samples += 1
             time.sleep(0.02)
 
     def __enter__(self):
@@ -114,7 +146,8 @@ class RssSampler:
     def __exit__(self, *_args):
         self.stop.set()
         self.thread.join()
-        self.peak = max(self.peak, process_tree_rss(self.pid))
+        if self.samples == 0:
+            raise RuntimeError('process memory sampling unavailable')
 
 
 def measure(binary, root, mode, count, repeat, cache_state):
@@ -145,6 +178,7 @@ def measure(binary, root, mode, count, repeat, cache_state):
         'max_tree_rss_bytes': sampler.peak,
         'time_max_rss_bytes': time_peak,
         'rss_samples': sampler.samples,
+        'rss_sample_errors': sampler.sample_errors,
     }
     return rows, process
 
