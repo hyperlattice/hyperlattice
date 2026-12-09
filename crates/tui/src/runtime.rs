@@ -1153,7 +1153,10 @@ fn git_review(request: &review::Request) -> Result<review::Reply, String> {
             }
             Ok(review::Reply::Status { root, files })
         }
-        review::Query::Patch(file) => git_patch(&request.cwd, file).map(review::Reply::Patch),
+        review::Query::Patch {
+            file,
+            ignore_whitespace,
+        } => git_patch(&request.cwd, file, *ignore_whitespace).map(review::Reply::Patch),
         review::Query::Stage(path) => {
             let output = git_command(&request.cwd)
                 .args(["add", "--"])
@@ -1298,7 +1301,7 @@ fn capped_git_error(output: &CappedOutput) -> String {
         )
 }
 
-fn git_patch(cwd: &Path, file: &review::Change) -> Result<String, String> {
+fn git_patch(cwd: &Path, file: &review::Change, ignore_whitespace: bool) -> Result<String, String> {
     let untracked = file.status == *b"??";
     let mut sections = Vec::new();
     for (index, status) in file.status.into_iter().enumerate() {
@@ -1306,6 +1309,9 @@ fn git_patch(cwd: &Path, file: &review::Change) -> Result<String, String> {
             continue;
         }
         let mut args = Vec::<OsString>::new();
+        if ignore_whitespace && !untracked {
+            args.push("-w".into());
+        }
         if untracked {
             args.push("--no-index".into());
         } else if index == 0 {
@@ -1362,7 +1368,11 @@ fn git_patch(cwd: &Path, file: &review::Change) -> Result<String, String> {
         }
     }
     Ok(if sections.is_empty() {
-        "Git has no textual changes for this file. Press Esc and refresh the list.".into()
+        if ignore_whitespace {
+            "No non-whitespace changes for this file. Press w to show whitespace changes.".into()
+        } else {
+            "Git has no textual changes for this file. Press Esc and refresh the list.".into()
+        }
     } else {
         sections.join("\n")
     })
@@ -2949,9 +2959,43 @@ mod tests {
                 path: PathBuf::from("big.txt"),
                 previous: None,
             },
+            false,
         )
         .unwrap();
         assert!(patch.contains("Patch truncated."), "{patch}");
+    }
+
+    #[test]
+    fn git_patch_ignore_whitespace_hides_whitespace_only_changes() {
+        let (_dir, root) = repo();
+        std::fs::write(root.join("lib.rs"), "fn main() {\n    let x = 1;\n}\n").unwrap();
+        git_ok(&root, &["add", "lib.rs"]);
+        git_ok(&root, &["commit", "-m", "initial"]);
+
+        std::fs::write(root.join("lib.rs"), "fn main() {\n        let x = 1;\n}\n").unwrap();
+        let change = review::Change {
+            status: *b" M",
+            path: PathBuf::from("lib.rs"),
+            previous: None,
+        };
+        let with_ws = git_patch(&root, &change, false).unwrap();
+        assert!(with_ws.contains("-    let x = 1;"), "{with_ws}");
+        assert!(with_ws.contains("+        let x = 1;"), "{with_ws}");
+
+        let without_ws = git_patch(&root, &change, true).unwrap();
+        assert!(
+            without_ws.contains("No non-whitespace changes"),
+            "{without_ws}"
+        );
+
+        std::fs::write(
+            root.join("lib.rs"),
+            "fn main() {\n        let x = 1;\n    let y = 2;\n}\n",
+        )
+        .unwrap();
+        let mixed = git_patch(&root, &change, true).unwrap();
+        assert!(mixed.contains("+    let y = 2;"), "{mixed}");
+        assert!(!mixed.contains("-    let x = 1;"), "{mixed}");
     }
 
     #[test]
