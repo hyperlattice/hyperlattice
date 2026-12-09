@@ -195,7 +195,7 @@ class PaneProbe:
     def close(self):
         self.sock.close()
 
-def validate_output_shape(binary, home, session, pane, bytes_per_pane, cols, workload):
+def validate_output_shape(binary, home, session, pane, bytes_per_pane, cols, workload, exact=True):
     text = cli(binary, home, 'capture', '--session', session, '--block', pane, '--format', 'text')
     lines = [line.rstrip() for line in text.splitlines() if line.rstrip()]
     if not lines:
@@ -207,6 +207,10 @@ def validate_output_shape(binary, home, session, pane, bytes_per_pane, cols, wor
         return 'capture contained rows other than x-only terminal output'
     visible_bytes = bytes_per_pane - (5 if workload == 'styled' else 0)
     expected_last = visible_bytes % cols or cols
+    if not exact:
+        if any(len(line) > cols for line in lines):
+            return f"capture contained a row wider than {cols}"
+        return None
     if any(len(line) != cols for line in lines[:-1]):
         return f"capture contained a non-final row with a width other than {cols}"
     if len(lines[-1]) != expected_last:
@@ -222,7 +226,7 @@ def validate_output_shape(binary, home, session, pane, bytes_per_pane, cols, wor
             end = start
     return None
 
-def throughput(binary, home, session, panes, bytes_per_pane, sampler, workload):
+def throughput(binary, home, session, panes, bytes_per_pane, sampler, workload, scrollback):
     chunk = 8192
     writes = bytes_per_pane // chunk
     if writes * chunk != bytes_per_pane:
@@ -263,7 +267,15 @@ def throughput(binary, home, session, panes, bytes_per_pane, sampler, workload):
         info = inspect_pane(binary, home, pane)
         completed += info.get('output_bytes', 0)
         exact += info.get('output_bytes') == expected
-        shape_error = validate_output_shape(binary, home, session, pane, bytes_per_pane, int(info.get("cols", 80)), workload)
+        cols = int(info.get("cols", 80))
+        visible = bytes_per_pane - (5 if workload == 'styled' else 0)
+        # Once output exceeds configured scrollback, the beginning of the
+        # stream has necessarily been evicted. Exact row reconstruction is no
+        # longer meaningful there, so large stress runs use byte-count equality
+        # plus structural capture validation; small everyday runs still use
+        # exact row/content validation.
+        exact_shape = (visible + cols - 1) // cols <= scrollback
+        shape_error = validate_output_shape(binary, home, session, pane, bytes_per_pane, cols, workload, exact_shape)
         if shape_error:
             errors += 1
     for pane in targets:
@@ -338,9 +350,13 @@ def one_iteration(binary, panes, bytes_per_pane, scrollback, workload):
             pane = cli(binary, home, 'run', '--session', session, '--shell-none=none', '--', writer, '0', release, writer_mode(workload)).strip().splitlines()[-1]
             create_latency = time.perf_counter() - create_start
             run([binary, '--home', home, 'mux', 'pane', 'close', pane, '--session', session], timeout=5)
-            attach = attach_latency(binary, home, session)
             with RssSampler(server.pid) as sampler:
-                output = throughput(binary, home, session, panes, bytes_per_pane, sampler, workload)
+                output = throughput(binary, home, session, panes, bytes_per_pane, sampler, workload, scrollback)
+            # Validation runs before attach on purpose: resizing reflows long
+            # soft-wrapped output, so exact stream validation must use the
+            # original terminal width. Attach latency is measured afterwards
+            # with no client attached during the throughput measurement.
+            attach = attach_latency(binary, home, session)
             run([binary, '--home', home, 'mux', 'kill', session], timeout=5)
             return {
                 'pane_create_ms': create_latency * 1000,
