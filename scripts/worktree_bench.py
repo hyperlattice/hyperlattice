@@ -209,10 +209,17 @@ def main():
     parser.add_argument('--scenario', choices=['same-head', 'moving-head'], default='same-head')
     parser.add_argument('--moving-changes', type=int, default=1, help='files modified in each moving-head commit')
     parser.add_argument('--json-out')
+    parser.add_argument('--use-existing', action='store_true', help='benchmark an existing repository instead of generating a deterministic fixture')
     args = parser.parse_args()
 
     root = Path(args.repo).resolve()
-    fixture(root, args.files, args.file_bytes)
+    fixture_files = args.files
+    if args.use_existing:
+        if not root.is_dir() or git(root, ['rev-parse', '--verify', 'HEAD'], check=False).returncode != 0:
+            raise RuntimeError(f'{root} is not a repository with a checked-out commit')
+        fixture_files = len(git(root, ['ls-files']).stdout.decode(errors='replace').splitlines())
+    else:
+        fixture(root, args.files, args.file_bytes)
     binary = Path(args.bench_binary).resolve()
     rows = []
     processes = []
@@ -323,7 +330,7 @@ def main():
         })
         accounting = 'the cache is primed at the prior commit, then each measured cached operation happens after one new commit; direct and cached operations at the same HEAD include creation, first git status, and cleanup; cache_wait_ms is completed before the next commit and excluded from total_ms because cache warming is asynchronous in normal use; total_with_wait_ms includes it'
     result = {
-        'fixture': {'repo': str(root), 'files': args.files, 'file_bytes': args.file_bytes, 'scenario': args.scenario, 'moving_changes': args.moving_changes},
+        'fixture': {'repo': str(root), 'files': fixture_files, 'file_bytes': args.file_bytes, 'scenario': args.scenario, 'moving_changes': args.moving_changes, 'use_existing': args.use_existing},
         'binary': str(binary),
         'rows': rows,
         'processes': processes,
