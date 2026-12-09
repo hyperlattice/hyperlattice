@@ -970,7 +970,9 @@ async fn run_cli(args: Args) -> Result<()> {
                     })?;
                     while !pending.is_empty() {
                         match timeout(Duration::from_secs(30), engine.events.recv()).await {
-                            Ok(Some(EngineEvent::History { session, events })) => {
+                            Ok(Some(EngineEvent::History {
+                                session, events, ..
+                            })) => {
                                 pending.remove(&session);
                                 let title_match = sessions
                                     .iter()
@@ -2104,7 +2106,9 @@ async fn run_cli(args: Args) -> Result<()> {
             }
             while !pending.is_empty() {
                 match timeout(Duration::from_secs(30), engine.events.recv()).await {
-                    Ok(Some(EngineEvent::History { session, events })) => {
+                    Ok(Some(EngineEvent::History {
+                        session, events, ..
+                    })) => {
                         let Some(meta) = pending.remove(&session) else {
                             continue;
                         };
@@ -2298,6 +2302,7 @@ async fn run_cli(args: Args) -> Result<()> {
                         Ok(Some(EngineEvent::History {
                             session: id,
                             events,
+                            ..
                         })) if id == meta.id => break events,
                         Ok(Some(EngineEvent::HistoryError { session: id, error }))
                             if id == meta.id =>

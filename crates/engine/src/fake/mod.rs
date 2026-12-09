@@ -107,7 +107,9 @@ async fn run(
             EngineEvent::SessionConfig { session, config } => {
                 world.configs.insert(*session, config.clone());
             }
-            EngineEvent::History { session, events } => {
+            EngineEvent::History {
+                session, events, ..
+            } => {
                 world.histories.insert(*session, events.clone());
             }
             EngineEvent::TokenUsage { session, usage } => {
@@ -460,6 +462,7 @@ impl World {
                 self.emit(EngineEvent::History {
                     session: forked.id,
                     events: history,
+                    complete: true,
                 });
                 if let Some(usage) = self.tokens.get(&session).cloned() {
                     self.tokens.insert(forked.id, usage.clone());
@@ -504,6 +507,7 @@ impl World {
                 self.emit(EngineEvent::History {
                     session: cloned.id,
                     events: history,
+                    complete: true,
                 });
                 if let Some(usage) = self.tokens.get(&session).cloned() {
                     self.tokens.insert(cloned.id, usage.clone());
@@ -536,6 +540,7 @@ impl World {
                 self.emit(EngineEvent::History {
                     session: side.id,
                     events: history,
+                    complete: true,
                 });
             }
             EngineCommand::ChangeDirectory { session, cwd } => {
@@ -599,6 +604,7 @@ impl World {
                     self.emit(EngineEvent::History {
                         session: switched.id,
                         events: history,
+                        complete: true,
                     });
                     if let Some(goal) = self.goals.get(&session).cloned() {
                         self.goals.insert(switched.id, goal.clone());
@@ -650,6 +656,7 @@ impl World {
                 self.emit(EngineEvent::History {
                     session: session.id,
                     events,
+                    complete: true,
                 });
             }
             EngineCommand::SignOut { .. } => {
@@ -977,25 +984,47 @@ impl World {
                 let hits = search_fake_histories(&self.sessions, &self.histories, &query, limit);
                 self.emit(EngineEvent::HistorySearch { query, hits });
             }
-            EngineCommand::LoadHistory { session }
+            EngineCommand::LoadHistory { session } => {
+                if self.sessions.iter().any(|meta| meta.id == session) {
+                    let events = self.histories.get(&session).cloned().unwrap_or_default();
+                    self.emit(EngineEvent::History {
+                        session,
+                        events,
+                        complete: false,
+                    });
+                }
+            }
+            EngineCommand::LoadHistoryComplete { session }
             | EngineCommand::LoadHistoryUncached { session, .. } => {
                 if self.sessions.iter().any(|meta| meta.id == session) {
                     let events = self.histories.get(&session).cloned().unwrap_or_default();
-                    self.emit(EngineEvent::History { session, events });
+                    self.emit(EngineEvent::History {
+                        session,
+                        events,
+                        complete: true,
+                    });
                 }
             }
             EngineCommand::LoadHistoryBatch { sessions, .. } => {
                 for session in sessions {
                     if self.sessions.iter().any(|meta| meta.id == session) {
                         let events = self.histories.get(&session).cloned().unwrap_or_default();
-                        self.emit(EngineEvent::History { session, events });
+                        self.emit(EngineEvent::History {
+                            session,
+                            events,
+                            complete: true,
+                        });
                     }
                 }
             }
             EngineCommand::LoadHistoryPrefilter { session, .. } => {
                 if self.sessions.iter().any(|meta| meta.id == session) {
                     let events = self.histories.get(&session).cloned().unwrap_or_default();
-                    self.emit(EngineEvent::History { session, events });
+                    self.emit(EngineEvent::History {
+                        session,
+                        events,
+                        complete: false,
+                    });
                 }
             }
             EngineCommand::CountHistoryBatch {

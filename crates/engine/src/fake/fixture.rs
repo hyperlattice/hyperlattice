@@ -71,7 +71,11 @@ impl Fixture {
         events.extend(
             self.histories
                 .into_iter()
-                .map(|(session, events)| EngineEvent::History { session, events }),
+                .map(|(session, events)| EngineEvent::History {
+                    session,
+                    events,
+                    complete: true,
+                }),
         );
         events.extend(
             self.statuses

@@ -12,9 +12,9 @@ use crate::theme::{Role, Theme};
 use crate::{paths, ui};
 use hashbrown::HashMap;
 use hl_core::{
-    AgentEvent, AgentQuestion, FileDiff, Notice, NoticeLevel, PermissionOption, PlanDecision,
-    PlanItem, PlanProposal, ProviderError, RequestId, ReviewResult, SessionStatus, StopReason,
-    SubagentInfo, ToolCall, ToolCallId, ToolContent, ToolStatus,
+    AgentEvent, AgentQuestion, EngineCommand, FileDiff, Notice, NoticeLevel, PermissionOption,
+    PlanDecision, PlanItem, PlanProposal, ProviderError, RequestId, ReviewResult, SessionStatus,
+    StopReason, SubagentInfo, ToolCall, ToolCallId, ToolContent, ToolStatus,
 };
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{
@@ -415,6 +415,15 @@ impl Transcript {
         self.items.extend(items);
         if self.items.len() != before {
             self.revision += 1;
+        }
+    }
+
+    pub(crate) fn prepend_items(&mut self, items: impl IntoIterator<Item = Item>) {
+        let before = self.items.len();
+        self.items.splice(0..0, items);
+        if self.items.len() != before {
+            self.generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
+            self.revision = 0;
         }
     }
 
@@ -1302,6 +1311,7 @@ pub enum Msg {
     Mouse(MouseEvent),
     SessionChanged,
     Follow,
+    HistoryPrepended,
 }
 
 pub fn commands() -> Vec<CommandSpec> {
@@ -1713,6 +1723,27 @@ fn jump_to_match(state: &mut State, rows: &Rows, height: u16) {
     state.top = Some(target.min(max));
 }
 
+fn load_earlier(cx: &UpdateCx) -> Vec<Action> {
+    let Some(session) = cx.active else {
+        return Vec::new();
+    };
+    if cx.active_transcript().is_none()
+        || cx.history_complete.contains(&session)
+        || cx.history_loading.contains(&session)
+    {
+        return Vec::new();
+    }
+    vec![
+        Action::Effect(Effect::Engine(EngineCommand::LoadHistoryComplete {
+            session,
+        })),
+        Action::Notify(Notice {
+            level: NoticeLevel::Info,
+            text: "Loading earlier chat history…".into(),
+        }),
+    ]
+}
+
 pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
     match msg {
         Msg::SessionChanged => {
@@ -1727,6 +1758,23 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
         Msg::Follow => {
             state.top = None;
             state.selected = None;
+        }
+        Msg::HistoryPrepended => {
+            let before = state
+                .rows_cache
+                .borrow()
+                .as_ref()
+                .map(|cache| cache.rows.len());
+            let area = body(cx.layout.transcript, cx.focus, state.raw_output);
+            let rows = all_rows(state, cx.model, cx.active, cx.keymap, cx.theme, area.width);
+            if let Some(before) = before {
+                let added = rows.middle.len().saturating_sub(before);
+                if added > 0
+                    && let Some(top) = state.top
+                {
+                    state.top = Some(top + added);
+                }
+            }
         }
         Msg::Key(key) => {
             state.selection = None;
@@ -1924,6 +1972,14 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             _ => {}
         },
         Msg::Command(command) => {
+            let upward = matches!(
+                command.id.as_str(),
+                "transcript.scrollUp"
+                    | "transcript.pageUp"
+                    | "transcript.halfPageUp"
+                    | "transcript.lineUp"
+                    | "transcript.scrollToTop"
+            );
             if command.id == "transcript.scrollToBottom" {
                 state.top = None;
                 state.selected = None;
@@ -2215,6 +2271,9 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 }
                 _ => {}
             }
+            if upward && state.top == Some(0) {
+                return load_earlier(cx);
+            }
         }
     }
     Vec::new()
@@ -2447,6 +2506,42 @@ mod tests {
         expected.set_line(0, 0, &line, area.width);
         set_line(&mut actual, 0, 0, &line, area.width);
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn prepended_history_preserves_the_viewport() {
+        let mut state = booted(100, 30);
+        let session = state.model.active.expect("active session");
+        dispatch(
+            &mut state,
+            Action::Engine(EngineEvent::History {
+                session,
+                events: vec![
+                    AgentEvent::UserMessage("newer question".into()),
+                    AgentEvent::TextDelta("newer answer".into()),
+                ],
+                complete: false,
+            }),
+        );
+        render(&state);
+        dispatch(
+            &mut state,
+            Action::Command(Command::new("transcript.scrollToTop")),
+        );
+        dispatch(
+            &mut state,
+            Action::Engine(EngineEvent::History {
+                session,
+                events: vec![
+                    AgentEvent::UserMessage("older question".into()),
+                    AgentEvent::TextDelta("older answer\nwith another row".into()),
+                    AgentEvent::UserMessage("newer question".into()),
+                    AgentEvent::TextDelta("newer answer".into()),
+                ],
+                complete: true,
+            }),
+        );
+        assert!(state.transcript.top.unwrap_or_default() > 0);
     }
 
     fn replay(events: &[AgentEvent]) -> Transcript {
