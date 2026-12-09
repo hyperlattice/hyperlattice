@@ -1,4 +1,5 @@
 use super::{Fold, Item, State, Transcript, math};
+use crate::prefs::WorkVisibility;
 use crate::theme::{Role, Theme};
 use hashbrown::HashMap;
 use hl_core::{FileDiff, PlanStatus, ToolContent, ToolKind, ToolStatus};
@@ -513,6 +514,46 @@ fn prewarm_assistant_rows(
         .collect()
 }
 
+fn hidden_work(item: &Item, visibility: WorkVisibility) -> bool {
+    if !is_work(item) {
+        return false;
+    }
+    match visibility {
+        WorkVisibility::ShowAll => false,
+        WorkVisibility::HideAll | WorkVisibility::Zen => true,
+        WorkVisibility::HideSuccessful => match item {
+            Item::Tool(call) => call.status == ToolStatus::Completed,
+            Item::Subagent(agent) => agent.status == ToolStatus::Completed,
+            Item::Shell { exit_code, .. } => *exit_code == Some(0),
+            Item::Diff(_) => true,
+            Item::Plan(items) => items
+                .iter()
+                .all(|item| item.status == PlanStatus::Completed),
+            _ => false,
+        },
+    }
+}
+
+fn zen_intermediate_assistants(transcript: &Transcript) -> hashbrown::HashSet<usize> {
+    let mut hidden = hashbrown::HashSet::new();
+    let mut turn_assistants = Vec::new();
+    let mut finish_turn = |assistants: &mut Vec<usize>| {
+        if assistants.len() > 1 {
+            hidden.extend(assistants[..assistants.len() - 1].iter().copied());
+        }
+        assistants.clear();
+    };
+    for (index, item) in transcript.items.iter().enumerate() {
+        match item {
+            Item::User(_) | Item::TurnEnd(_) => finish_turn(&mut turn_assistants),
+            Item::Assistant(_) => turn_assistants.push(index),
+            _ => {}
+        }
+    }
+    finish_turn(&mut turn_assistants);
+    hidden
+}
+
 pub(super) fn rows(
     state: &State,
     transcript: &Transcript,
@@ -527,6 +568,8 @@ pub(super) fn rows(
         .min(transcript.items.len())
         .max(start_item);
     let prewarmed = prewarm_assistant_rows(state, transcript, theme, width, skip, stable_items);
+    let zen_intermediate = (state.work_visibility == WorkVisibility::Zen)
+        .then(|| zen_intermediate_assistants(transcript));
     let mut items = transcript.items[skip..]
         .iter()
         .enumerate()
@@ -534,13 +577,26 @@ pub(super) fn rows(
         .peekable();
     let mut stable_rows = (start_item >= stable_items).then_some(rows.len());
     while let Some((index, item)) = items.next() {
-        if index == stable_items && stable_rows.is_none() {
+        if hidden_work(item, state.work_visibility)
+            || (matches!(item, Item::Assistant(_))
+                && zen_intermediate
+                    .as_ref()
+                    .is_some_and(|hidden| hidden.contains(&index)))
+        {
+            continue;
+        }
+        if index >= stable_items && stable_rows.is_none() {
             stable_rows = Some(rows.len());
         }
         if is_work(item) {
             let mut group = vec![(index, item)];
             while items.peek().is_some_and(|(_, item)| is_work(item)) {
-                group.extend(items.next());
+                let Some((next_index, next_item)) = items.next() else {
+                    break;
+                };
+                if !hidden_work(next_item, state.work_visibility) {
+                    group.push((next_index, next_item));
+                }
             }
             let surface = theme.pair(Role::WorkSummary, Role::WorkBg);
             let indent = if group.len() > 1 {
@@ -778,7 +834,11 @@ pub(super) fn thinking(
                 .map_or(0, |index| index + 1);
             transcript.items[turn..]
                 .iter()
-                .filter(|item| is_work(item) && !matches!(item, Item::Plan(_) | Item::Diff(_)))
+                .filter(|item| {
+                    is_work(item)
+                        && !matches!(item, Item::Plan(_) | Item::Diff(_))
+                        && !hidden_work(item, state.work_visibility)
+                })
                 .map(work_title)
                 .collect()
         })

@@ -7,7 +7,7 @@ use crate::commands::{Command, CommandSpec};
 use crate::keymap::Keymap;
 use crate::model::Model;
 use crate::picker::{self, Purpose};
-use crate::prefs::Prefs;
+use crate::prefs::{Prefs, WorkVisibility};
 use crate::theme::{Role, Theme};
 use crate::{paths, ui};
 use hashbrown::HashMap;
@@ -1046,6 +1046,7 @@ struct RowsKey {
     theme: Theme,
     expanded: HashSet<Fold>,
     verbose: bool,
+    work_visibility: WorkVisibility,
     show_thinking: bool,
     cleared_from: usize,
 }
@@ -1185,6 +1186,7 @@ pub struct State {
     expanded: HashSet<Fold>,
     selected: Option<Fold>,
     verbose: bool,
+    work_visibility: WorkVisibility,
     show_thinking: bool,
     raw_output: bool,
     cleared_from: usize,
@@ -1270,6 +1272,7 @@ impl Default for State {
             expanded: HashSet::new(),
             selected: None,
             verbose: false,
+            work_visibility: WorkVisibility::ShowAll,
             show_thinking: true,
             raw_output: false,
             cleared_from: 0,
@@ -1281,12 +1284,14 @@ impl Default for State {
 
 pub fn apply_prefs(state: &mut State, prefs: &Prefs) {
     state.verbose = prefs.verbose_transcript;
+    state.work_visibility = prefs.work_visibility;
     state.show_thinking = prefs.show_thinking;
     state.raw_output = prefs.raw_output;
 }
 
 pub fn write_prefs(state: &State, prefs: &mut Prefs) {
     prefs.verbose_transcript = state.verbose;
+    prefs.work_visibility = state.work_visibility;
     prefs.show_thinking = state.show_thinking;
     prefs.raw_output = state.raw_output;
 }
@@ -1345,6 +1350,10 @@ pub fn commands() -> Vec<CommandSpec> {
         (
             "transcript.toggleVerbose",
             "Transcript: toggle verbose mode (expand all tools)",
+        ),
+        (
+            "transcript.workVisibility",
+            "Transcript: cycle tool call visibility",
         ),
         (
             "transcript.toggleThinking",
@@ -1445,6 +1454,7 @@ fn rendered_rows(
                 && cache.key.theme == *theme
                 && cache.key.expanded == state.expanded
                 && cache.key.verbose == state.verbose
+                && cache.key.work_visibility == state.work_visibility
                 && cache.key.show_thinking == state.show_thinking
                 && cache.key.cleared_from == state.cleared_from
         })
@@ -1460,6 +1470,7 @@ fn rendered_rows(
         theme: theme.clone(),
         expanded: state.expanded.clone(),
         verbose: state.verbose,
+        work_visibility: state.work_visibility,
         show_thinking: state.show_thinking,
         cleared_from: state.cleared_from,
     };
@@ -1486,6 +1497,7 @@ fn rendered_rows(
             && cache.key.theme == key.theme
             && cache.key.expanded == key.expanded
             && cache.key.verbose == key.verbose
+            && cache.key.work_visibility == key.work_visibility
             && cache.key.show_thinking == key.show_thinking
             && cache.key.cleared_from == key.cleared_from
             && cache.stable_items <= stable_items
@@ -1967,6 +1979,35 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     }),
                 ];
             }
+            if command.id == "transcript.workVisibility" {
+                state.work_visibility = match command.arg.as_deref().map(str::trim) {
+                    Some("show" | "show-all" | "all") => WorkVisibility::ShowAll,
+                    Some("hide-successful" | "successful") => WorkVisibility::HideSuccessful,
+                    Some("hide" | "hide-all" | "none") => WorkVisibility::HideAll,
+                    Some("zen") => WorkVisibility::Zen,
+                    _ => match state.work_visibility {
+                        WorkVisibility::ShowAll => WorkVisibility::HideSuccessful,
+                        WorkVisibility::HideSuccessful => WorkVisibility::HideAll,
+                        WorkVisibility::HideAll => WorkVisibility::Zen,
+                        WorkVisibility::Zen => WorkVisibility::ShowAll,
+                    },
+                };
+                state.rows_cache.borrow_mut().take();
+                let mode = match state.work_visibility {
+                    WorkVisibility::ShowAll => "showing all tool calls",
+                    WorkVisibility::HideSuccessful => "hiding successful tool calls",
+                    WorkVisibility::HideAll => "hiding all tool calls",
+                    WorkVisibility::Zen => "zen: hiding tool calls and intermediate replies",
+                };
+                return vec![
+                    Action::Effect(Effect::SavePrefs),
+                    Action::Notify(Notice {
+                        level: NoticeLevel::Info,
+                        text: format!("Tool call visibility: {mode}."),
+                    }),
+                ];
+            }
+
             if command.id == "transcript.toggleVerbose" {
                 state.verbose = !state.verbose;
                 return vec![
@@ -2752,6 +2793,89 @@ mod tests {
         press(&mut state, "tab");
         press(&mut state, "enter");
         assert!(render(&state).contains("+new line"));
+    }
+
+    #[test]
+    fn work_visibility_modes_hide_completed_and_all_tool_rows() {
+        let mut state = booted(120, 30);
+        press(&mut state, "alt+1");
+        let session = state.model.active.unwrap();
+        let agent = |event| Action::Engine(EngineEvent::Agent { session, event });
+        for (id, title, status) in [
+            (
+                "done-tool",
+                "finished database migration",
+                hl_core::ToolStatus::Completed,
+            ),
+            (
+                "failed-tool",
+                "failed cache rebuild",
+                hl_core::ToolStatus::Failed,
+            ),
+        ] {
+            dispatch(
+                &mut state,
+                agent(AgentEvent::ToolCall(hl_core::ToolCall {
+                    id: hl_core::ToolCallId::new(id),
+                    kind: hl_core::ToolKind::Execute,
+                    title: title.into(),
+                    status,
+                    content: Vec::new(),
+                })),
+            );
+            dispatch(
+                &mut state,
+                agent(AgentEvent::TextDelta("separator\n".into())),
+            );
+        }
+        let cycle = || Action::Command(Command::new("transcript.workVisibility"));
+        assert!(render(&state).contains("finished database migration"));
+        assert!(render(&state).contains("failed cache rebuild"));
+        dispatch(&mut state, cycle());
+        let hidden_successful = render(&state);
+        assert!(!hidden_successful.contains("finished database migration"));
+        assert!(hidden_successful.contains("failed cache rebuild"));
+        dispatch(&mut state, cycle());
+        let hidden_all = render(&state);
+        assert!(!hidden_all.contains("finished database migration"));
+        assert!(!hidden_all.contains("failed cache rebuild"));
+        assert!(hidden_all.contains("separator"));
+        dispatch(&mut state, cycle());
+        assert!(render(&state).contains("separator"));
+        dispatch(&mut state, cycle());
+        assert!(render(&state).contains("finished database migration"));
+    }
+
+    #[test]
+    fn zen_hides_work_and_intermediate_assistant_replies() {
+        let mut state = booted(120, 30);
+        press(&mut state, "alt+1");
+        let session = state.model.active.unwrap();
+        let agent = |event| Action::Engine(EngineEvent::Agent { session, event });
+        for event in [
+            AgentEvent::UserMessage("finish the migration".into()),
+            AgentEvent::TextDelta("I will inspect the schema first.".into()),
+            AgentEvent::ToolCall(hl_core::ToolCall {
+                id: hl_core::ToolCallId::new("inspect-schema"),
+                kind: hl_core::ToolKind::Execute,
+                title: "inspect schema".into(),
+                status: hl_core::ToolStatus::Completed,
+                content: Vec::new(),
+            }),
+            AgentEvent::TextDelta("The migration is complete.".into()),
+            AgentEvent::TurnEnded(hl_core::StopReason::EndTurn),
+        ] {
+            dispatch(&mut state, agent(event));
+        }
+        dispatch(
+            &mut state,
+            Action::Command(Command::with_arg("transcript.workVisibility", "zen")),
+        );
+        let rendered = render(&state);
+        assert!(rendered.contains("finish the migration"));
+        assert!(!rendered.contains("inspect schema"));
+        assert!(!rendered.contains("I will inspect the schema first."));
+        assert!(rendered.contains("The migration is complete."));
     }
 
     #[test]
