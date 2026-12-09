@@ -15,6 +15,7 @@ pub(crate) fn search_key(value: &str) -> String {
         .collect::<String>()
         .to_lowercase()
         .replace('ς', "σ")
+        .replace(['\u{2018}', '\u{2019}'], "'")
 }
 
 pub(crate) fn non_ascii_search_key(value: &str) -> Option<Box<str>> {
@@ -31,6 +32,7 @@ mod tests {
         assert_eq!(search_key("CRÈME"), "creme");
         assert_eq!(search_key("ΟΣΤ"), "οστ");
         assert_eq!(search_key("ASCII Title"), "ascii title");
+        assert_eq!(search_key("l\u{2019}\u{00e9}t\u{2019}\u{00e9}"), "l'et'e");
     }
 
     #[test]
