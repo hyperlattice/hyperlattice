@@ -298,12 +298,16 @@ pub fn remove_index(data: &Path, index: usize) -> Result<Option<ClipboardEntry>,
     Ok(Some(entry))
 }
 
+pub fn text_matches_folded_search(text: &str, folded_needle: &str) -> bool {
+    !folded_needle.is_empty() && hl_core::fold_search_text(text).contains(folded_needle)
+}
+
 pub fn remove_matching(data: &Path, search: &str) -> Result<Option<ClipboardEntry>, String> {
-    let needle = search.to_lowercase();
+    let needle = hl_core::fold_search_text(search);
     let mut entries = load_history(&history_path(data));
     let Some(index) = entries
         .iter()
-        .rposition(|entry| entry.text.to_lowercase().contains(&needle))
+        .rposition(|entry| text_matches_folded_search(&entry.text, &needle))
     else {
         return Ok(None);
     };
@@ -725,5 +729,24 @@ mod tests {
         let path = history_path(dir.path());
         std::fs::write(&path, "not json\n").unwrap();
         assert!(load_history(&path).is_empty());
+    }
+
+    #[test]
+    fn folded_search_matches_decomposed_accentless_and_stroke_spellings() {
+        for (text, query) in [
+            ("Cafe\u{301} review", "cafe"),
+            ("Kestrel ło details", "lo"),
+            ("Straße details", "strasse"),
+            ("don’t details", "don't"),
+        ] {
+            assert!(text_matches_folded_search(
+                text,
+                &hl_core::fold_search_text(query)
+            ));
+        }
+        assert!(!text_matches_folded_search(
+            "plain details",
+            &hl_core::fold_search_text("\u{301}")
+        ));
     }
 }

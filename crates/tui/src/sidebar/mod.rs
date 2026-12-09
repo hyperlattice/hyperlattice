@@ -204,23 +204,24 @@ fn sessions_in_order_filtered(
 }
 
 fn filter_case(value: &str) -> String {
-    value.to_lowercase().replace('ς', "σ")
+    hl_core::fold_search_text(value)
 }
 
 fn uncached_rows(state: &State, model: &Model) -> Vec<Row> {
-    let query = filter_case(state.filter.trim());
-    let text_filtering = !query.is_empty();
+    let raw_query = state.filter.trim();
+    let query = filter_case(raw_query);
+    let text_filtering = !raw_query.is_empty();
     let filtering = text_filtering || state.tag_filter.is_some();
     let matches = |session: &hl_core::SessionMeta| {
-        (!text_filtering
-            || filter_case(&session.title).contains(&query)
-            || model
-                .project(session.project)
-                .is_some_and(|project| filter_case(&project.name).contains(&query))
-            || model
-                .account(session.account)
-                .is_some_and(|account| filter_case(&account.display_name()).contains(&query)))
-            && matches_filter(state, model, session.id)
+        let text_matches = !query.is_empty()
+            && (filter_case(&session.title).contains(&query)
+                || model
+                    .project(session.project)
+                    .is_some_and(|project| filter_case(&project.name).contains(&query))
+                || model
+                    .account(session.account)
+                    .is_some_and(|account| filter_case(&account.display_name()).contains(&query)));
+        (!text_filtering || text_matches) && matches_filter(state, model, session.id)
     };
     let mut rows = Vec::new();
     if state.by_account {
@@ -1456,6 +1457,28 @@ mod tests {
         press(&mut state, "enter");
 
         assert!(render(&state).contains("ΚΟΣΜΟΣ"));
+    }
+
+    #[test]
+    fn sidebar_filter_matches_decomposed_accentless_and_stroke_spellings() {
+        let mut state = booted(100, 30);
+        press(&mut state, "ctrl+b");
+        let session = state.model.sessions().next().unwrap().id;
+        let mut renamed = state.model.session(session).unwrap().clone();
+        renamed.title = "Cafe\u{301} ło Straße don’t".into();
+        state
+            .model
+            .apply(hl_core::EngineEvent::SessionUpserted(renamed));
+
+        for query in ["cafe", "café", "lo", "strasse", "don't"] {
+            state.sidebar.filter.clear();
+            type_text(&mut state, &format!("/filter {query}"));
+            press(&mut state, "enter");
+            assert!(
+                render(&state).contains("Cafe\u{301} ło Straße"),
+                "query {query:?} omitted the folded title"
+            );
+        }
     }
 
     #[test]

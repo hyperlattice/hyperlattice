@@ -29,8 +29,8 @@ pub struct Item {
     pub label: String,
     pub detail: String,
     search_label: Option<Box<str>>,
-    lower_label: Option<Box<str>>,
-    lower_detail: Option<Box<str>>,
+    folded_label: Option<Box<str>>,
+    folded_detail: Option<Box<str>>,
 }
 
 impl Item {
@@ -39,29 +39,34 @@ impl Item {
         Self {
             value: value.into(),
             search_label: None,
-            lower_label: lowercase_non_ascii(&label),
+            folded_label: folded_non_ascii(&label),
             label,
             detail: String::new(),
-            lower_detail: None,
+            folded_detail: None,
         }
     }
 
     pub fn detail(mut self, detail: impl Into<String>) -> Self {
         self.detail = detail.into();
-        self.lower_detail = lowercase_non_ascii(&self.detail);
+        self.folded_detail = folded_non_ascii(&self.detail);
         self
     }
 
     pub fn search(mut self, text: &str) -> Self {
         self.search_label = Some(text.into());
-        self.lower_label = lowercase_non_ascii(text);
+        self.folded_label = folded_non_ascii(text);
         self
     }
 
+    #[cfg(test)]
     fn matches(&self, query: &str) -> bool {
+        self.matches_folded(&hl_core::fold_search_text(query))
+    }
+
+    fn matches_folded(&self, query: &str) -> bool {
         let label = self.search_label.as_deref().unwrap_or(&self.label);
-        contains_case_insensitive(label, self.lower_label.as_deref(), query)
-            || contains_case_insensitive(&self.detail, self.lower_detail.as_deref(), query)
+        contains_case_insensitive(label, self.folded_label.as_deref(), query)
+            || contains_case_insensitive(&self.detail, self.folded_detail.as_deref(), query)
     }
 }
 
@@ -190,8 +195,8 @@ pub struct State {
     open: Option<Open>,
 }
 
-fn lowercase_non_ascii(text: &str) -> Option<Box<str>> {
-    (!text.is_ascii()).then(|| text.to_lowercase().into_boxed_str())
+fn folded_non_ascii(text: &str) -> Option<Box<str>> {
+    (!text.is_ascii()).then(|| hl_core::fold_search_text(text).into_boxed_str())
 }
 
 fn ascii_contains_case_insensitive(text: &str, query: &str) -> bool {
@@ -217,11 +222,14 @@ fn ascii_contains_case_insensitive(text: &str, query: &str) -> bool {
     false
 }
 
-fn contains_case_insensitive(text: &str, lowercase: Option<&str>, query: &str) -> bool {
+fn contains_case_insensitive(text: &str, folded: Option<&str>, query: &str) -> bool {
+    if query.is_empty() {
+        return false;
+    }
     if text.is_ascii() {
         return query.is_ascii() && ascii_contains_case_insensitive(text, query);
     }
-    lowercase.is_some_and(|text| text.contains(query))
+    folded.is_some_and(|text| text.contains(query))
 }
 
 #[derive(Clone, Debug)]
@@ -257,21 +265,24 @@ impl Open {
     }
 
     fn refilter(&mut self, narrowed: bool) {
-        let query = self.input.to_lowercase();
+        let query = hl_core::fold_search_text(&self.input);
         if narrowed && query.is_ascii() && !query.is_empty() {
             let items = match &self.spec.kind {
                 Kind::List(items) => items.as_slice(),
                 Kind::Search { items, .. } => items.as_ref(),
                 Kind::Input { .. } => &[],
             };
-            self.filtered
-                .retain(|index| items.get(*index).is_some_and(|item| item.matches(&query)));
+            self.filtered.retain(|index| {
+                items
+                    .get(*index)
+                    .is_some_and(|item| item.matches_folded(&query))
+            });
         } else {
             self.filtered = self
                 .source_items()
                 .iter()
                 .enumerate()
-                .filter(|(_, item)| query.is_empty() || item.matches(&query))
+                .filter(|(_, item)| self.input.is_empty() || item.matches_folded(&query))
                 .map(|(index, _)| index)
                 .collect();
         }
@@ -610,10 +621,19 @@ mod tests {
     #[test]
     fn ascii_items_do_not_duplicate_lowercase_search_text() {
         let item = Item::new("value", "Session title").detail("Project detail");
-        assert!(item.lower_label.is_none());
-        assert!(item.lower_detail.is_none());
+        assert!(item.folded_label.is_none());
+        assert!(item.folded_detail.is_none());
         assert!(item.matches("session"));
         assert!(item.matches("project"));
+    }
+
+    #[test]
+    fn unicode_items_match_accentless_stroke_sharp_s_and_curly_apostrophe_queries() {
+        let item = Item::new("value", "Cafe\u{301} ło Straße don’t");
+        for query in ["cafe", "café", "lo", "strasse", "don't"] {
+            assert!(item.matches(query), "query {query:?} did not match");
+        }
+        assert!(!item.matches("\u{301}"));
     }
 
     #[test]

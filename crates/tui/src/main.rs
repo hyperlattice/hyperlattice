@@ -3285,10 +3285,10 @@ fn run_clipboard(data: PathBuf, command: ClipboardCommand) -> Result<()> {
             }
             let entries = clipboard_entries(&data);
             let entry = if let Some(search) = search {
-                let needle = search.to_lowercase();
+                let needle = hl_core::fold_search_text(&search);
                 entries
                     .iter()
-                    .find(|entry| entry.text.to_lowercase().contains(&needle))
+                    .find(|entry| clipboard::text_matches_folded_search(&entry.text, &needle))
                     .ok_or_else(|| eyre!("no clipboard history entry matches {search:?}"))
             } else {
                 let index = index.unwrap_or(1);
@@ -3314,13 +3314,13 @@ fn run_clipboard(data: PathBuf, command: ClipboardCommand) -> Result<()> {
                 bail!("--search cannot be empty");
             }
             let entries = clipboard_entries(&data);
-            let needle = search.as_deref().map(str::to_lowercase);
+            let needle = search.as_deref().map(hl_core::fold_search_text);
             let entries = entries
                 .iter()
                 .filter(|entry| {
-                    needle
-                        .as_ref()
-                        .is_none_or(|needle| entry.text.to_lowercase().contains(needle.as_str()))
+                    needle.as_ref().is_none_or(|needle| {
+                        clipboard::text_matches_folded_search(&entry.text, needle)
+                    })
                 })
                 .take(limit.unwrap_or(entries.len()))
                 .collect::<Vec<_>>();
@@ -3413,10 +3413,10 @@ fn run_clipboard(data: PathBuf, command: ClipboardCommand) -> Result<()> {
             }
             let entries = clipboard_entries(&data);
             let entry = if let Some(search) = &search {
-                let needle = search.to_lowercase();
+                let needle = hl_core::fold_search_text(search);
                 entries
                     .iter()
-                    .find(|entry| entry.text.to_lowercase().contains(&needle))
+                    .find(|entry| clipboard::text_matches_folded_search(&entry.text, &needle))
                     .ok_or_else(|| eyre!("no clipboard history entry matches {search:?}"))
             } else {
                 let index = index.unwrap_or(1);
