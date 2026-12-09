@@ -2,6 +2,7 @@ use base64::Engine as _;
 use hl_mux::client::MuxClient;
 use hl_mux::server::run_server;
 use hl_mux::wire::{Request, Response, SpawnRequest};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
@@ -258,13 +259,20 @@ async fn pane_cwd_tracks_shell_directory_changes() {
         else {
             panic!("unexpected response");
         };
-        if cwd.live && cwd.cwd == "/tmp" {
-            assert_eq!(cwd.pid.is_some(), cfg!(target_os = "linux"));
+        let expected = std::fs::canonicalize("/tmp")
+            .unwrap_or_else(|_| PathBuf::from("/tmp"))
+            .display()
+            .to_string();
+        if cwd.live && cwd.cwd == expected {
+            assert_eq!(
+                cwd.pid.is_some(),
+                cfg!(any(target_os = "linux", target_os = "macos"))
+            );
             break;
         }
         assert!(
             Instant::now() < deadline,
-            "pane cwd did not become /tmp: {cwd:?}"
+            "pane cwd did not become {expected}: {cwd:?}"
         );
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
@@ -1719,8 +1727,59 @@ async fn server_status_reports_memory_usage() {
         panic!("unexpected response");
     };
     assert!(status.pid > 0);
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     assert!(status.memory_bytes.unwrap() > 0);
+}
+
+#[tokio::test]
+async fn shell_startup_preserves_canonically_overlong_input() {
+    let (_temp, client) = server_client().await;
+    let mut spawn = shell_spawn();
+    spawn.label = Some("shell".into());
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: None,
+            window_label: None,
+            spawn,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let mut bytes = vec![b'#'; 1500];
+    bytes.extend_from_slice(b"\necho startup-overlong-ok\n");
+    client.input(&created.pane_ids[0], &bytes).await.unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let Response::Capture(capture) = client
+            .request(Request::Capture {
+                pane: Some(created.pane_ids[0].to_string()),
+                session: Some(created.session_id.to_string()),
+                window: None,
+                format: hl_mux::model::CaptureFormat::Text,
+                trim: true,
+                unwrap: false,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        let text = base64::engine::general_purpose::STANDARD
+            .decode(&capture.bytes_base64)
+            .unwrap();
+        let text = String::from_utf8_lossy(&text);
+        if text.contains("startup-overlong-ok") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "capture missing startup input output: {text}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
 }
 
 #[tokio::test]

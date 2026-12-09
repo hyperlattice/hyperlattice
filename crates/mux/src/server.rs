@@ -692,7 +692,7 @@ struct PaneHandle {
     argv: Vec<String>,
     core: Arc<Mutex<PaneCore>>,
     input: Mutex<Option<std::sync::mpsc::SyncSender<bytes::Bytes>>>,
-    master: Mutex<Option<Box<dyn MasterPty + Send>>>,
+    master: Arc<Mutex<Option<Box<dyn MasterPty + Send>>>>,
     killer: Mutex<Option<Box<dyn ChildKiller + Send + Sync>>>,
     input_locked: AtomicBool,
     dirty: Arc<AtomicU64>,
@@ -1221,7 +1221,23 @@ fn rss_bytes() -> Option<u64> {
             .ok()?;
         value.checked_mul(1024)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        let output = std::process::Command::new("/bin/ps")
+            .args(["-o", "rss=", "-p", &std::process::id().to_string()])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let value = String::from_utf8_lossy(&output.stdout)
+            .split_whitespace()
+            .next()?
+            .parse::<u64>()
+            .ok()?;
+        value.checked_mul(1024)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         None
     }
@@ -1376,7 +1392,7 @@ async fn handle_request(
             inspect_pane(&state, &target, session).map(Response::Pane)
         }
         Request::PaneCwd { pane, session } => {
-            pane_cwd(&state, pane, session).map(Response::PaneCwd)
+            pane_cwd(&state, pane, session).await.map(Response::PaneCwd)
         }
         Request::ClosePanes { targets, session } => {
             close_panes(&state, &targets, session)?;
@@ -1687,6 +1703,86 @@ fn get_clipboard(state: &Arc<ServerState>, selection: Option<&str>) -> Result<Re
     }))
 }
 
+#[cfg(unix)]
+fn canonical_line_bytes() -> usize {
+    if cfg!(target_os = "linux") {
+        4095
+    } else {
+        1023
+    }
+}
+
+#[cfg(unix)]
+fn exceeds_canonical_line(bytes: &[u8]) -> bool {
+    let limit = canonical_line_bytes();
+    bytes.len() > limit
+        && bytes
+            .split(|byte| matches!(byte, b'\r' | b'\n'))
+            .any(|line| line.len() > limit)
+}
+
+#[cfg(unix)]
+fn interactive_shell_spawn(spec: &crate::model::CommandSpec) -> bool {
+    let program = if spec.argv.is_empty() && !spec.shell_none {
+        spec.shell
+            .clone()
+            .or_else(|| std::env::var("SHELL").ok())
+            .filter(|shell| !shell.is_empty())
+            .unwrap_or_else(|| "/bin/sh".into())
+    } else if spec.shell_none {
+        let Some(program) = spec.argv.first() else {
+            return false;
+        };
+        program.clone()
+    } else {
+        return false;
+    };
+    let shell = Path::new(&program)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| matches!(name, "sh" | "bash" | "zsh" | "fish" | "dash" | "ksh"));
+    if !shell {
+        return false;
+    }
+    if spec.argv.is_empty() {
+        return true;
+    }
+    !spec.argv[1..].iter().any(|arg| {
+        arg == "-c" || arg == "--command" || (!arg.starts_with('-') && !arg.contains('='))
+    })
+}
+
+#[cfg(unix)]
+fn terminal_input_is_raw(master: &Arc<Mutex<Option<Box<dyn MasterPty + Send>>>>) -> bool {
+    master
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|master| master.get_termios())
+        .is_some_and(|termios| {
+            !termios
+                .local_flags
+                .contains(nix::sys::termios::LocalFlags::ICANON)
+        })
+}
+
+#[cfg(unix)]
+fn wait_for_raw_input(
+    master: &Arc<Mutex<Option<Box<dyn MasterPty + Send>>>>,
+    timeout: std::time::Duration,
+) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if terminal_input_is_raw(master) {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 fn spawn_process(
     state: &Arc<ServerState>,
     session: &SessionId,
@@ -1711,7 +1807,8 @@ fn spawn_process(
         .master
         .take_writer()
         .map_err(|err| eyre!(err.to_string()))?;
-    let mut command = build_command(&spawn.command_spec())?;
+    let command_spec = spawn.command_spec();
+    let mut command = build_command(&command_spec)?;
     command.env("TERM", "xterm-256color");
     command.env("HL_MUX_SESSION", session.as_str());
     command.env("HL_MUX_PANE", id.as_str());
@@ -1725,9 +1822,24 @@ fn spawn_process(
     drop(pty.slave);
     let pid = child.process_id();
     let killer = child.clone_killer();
+    let master = Arc::new(Mutex::new(Some(pty.master)));
+    let input_master = Arc::clone(&master);
+    #[cfg(unix)]
+    let gate_shell_input = interactive_shell_spawn(&command_spec);
     let (input, input_rx) = std::sync::mpsc::sync_channel::<bytes::Bytes>(64);
     std::thread::spawn(move || {
+        #[cfg(unix)]
+        let mut shell_starting = gate_shell_input;
         for bytes in input_rx {
+            #[cfg(unix)]
+            if shell_starting {
+                if terminal_input_is_raw(&input_master) {
+                    shell_starting = false;
+                } else if exceeds_canonical_line(&bytes) {
+                    let _ = wait_for_raw_input(&input_master, std::time::Duration::from_secs(60));
+                    shell_starting = false;
+                }
+            }
             if writer
                 .write_all(&bytes)
                 .and_then(|()| writer.flush())
@@ -1759,7 +1871,7 @@ fn spawn_process(
             formatted_rows: None,
         })),
         input: Mutex::new(Some(input.clone())),
-        master: Mutex::new(Some(pty.master)),
+        master,
         killer: Mutex::new(Some(killer)),
         input_locked: AtomicBool::new(false),
         dirty: Arc::new(AtomicU64::new(1)),
@@ -1886,6 +1998,19 @@ fn build_command(spec: &crate::model::CommandSpec) -> Result<CommandBuilder> {
         .or_else(|| std::env::var(shell_env).ok())
         .filter(|shell| !shell.is_empty())
         .unwrap_or_else(|| fallback.into());
+    #[cfg(target_os = "macos")]
+    let shell_is_bash =
+        Path::new(&shell).file_name().and_then(|name| name.to_str()) == Some("bash");
+    #[cfg(target_os = "macos")]
+    let uses_bash = if spec.shell_none {
+        spec.argv
+            .first()
+            .and_then(|program| Path::new(program).file_name())
+            .and_then(|name| name.to_str())
+            == Some("bash")
+    } else {
+        shell_is_bash
+    };
     let mut command = if spec.argv.is_empty() {
         if spec.shell_none {
             bail!("--shell=none requires a command");
@@ -1920,6 +2045,14 @@ fn build_command(spec: &crate::model::CommandSpec) -> Result<CommandBuilder> {
         } else if let Ok(value) = std::env::var(entry) {
             command.env(entry, value);
         }
+    }
+    #[cfg(target_os = "macos")]
+    if uses_bash
+        && command
+            .get_env("BASH_SILENCE_DEPRECATION_WARNING")
+            .is_none()
+    {
+        command.env("BASH_SILENCE_DEPRECATION_WARNING", "1");
     }
     Ok(command)
 }
@@ -2533,21 +2666,37 @@ fn inspect_pane(
     Ok(pane.info(window))
 }
 
-fn process_cwd(pid: u32) -> Option<String> {
+async fn process_cwd(pid: u32) -> Option<String> {
     #[cfg(target_os = "linux")]
     {
         std::fs::read_link(format!("/proc/{pid}/cwd"))
             .ok()
             .map(|path| path.display().to_string())
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        let output = tokio::process::Command::new("/usr/sbin/lsof")
+            .args(["-a", "-p", &pid.to_string(), "-d", "cwd", "-Fn"])
+            .output()
+            .await
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .find_map(|line| line.strip_prefix('n'))
+            .filter(|path| path.starts_with('/'))
+            .map(str::to_owned)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = pid;
         None
     }
 }
 
-fn pane_cwd(
+async fn pane_cwd(
     state: &Arc<ServerState>,
     target: Option<String>,
     session: Option<String>,
@@ -2556,7 +2705,7 @@ fn pane_cwd(
     let running = matches!(pane.core.lock().unwrap().status, PaneStatus::Running);
     if running
         && let Some(pid) = pane.pid
-        && let Some(cwd) = process_cwd(pid)
+        && let Some(cwd) = process_cwd(pid).await
     {
         return Ok(PaneCwdResult {
             pane: pane.id.clone(),
@@ -4110,6 +4259,33 @@ mod tests {
         let first = first.recv().await.unwrap();
         let second = second.recv().await.unwrap();
         assert!(Arc::ptr_eq(&first, &second));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_shells_silence_the_bash_deprecation_banner_unless_overridden() {
+        let spec = crate::model::CommandSpec {
+            argv: vec!["/bin/bash".into()],
+            shell: None,
+            shell_none: true,
+            interactive: false,
+            env: Vec::new(),
+        };
+        let command = build_command(&spec).unwrap();
+        assert_eq!(
+            command.get_env("BASH_SILENCE_DEPRECATION_WARNING"),
+            Some(std::ffi::OsStr::new("1"))
+        );
+
+        let spec = crate::model::CommandSpec {
+            env: vec!["BASH_SILENCE_DEPRECATION_WARNING=0".into()],
+            ..spec
+        };
+        let command = build_command(&spec).unwrap();
+        assert_eq!(
+            command.get_env("BASH_SILENCE_DEPRECATION_WARNING"),
+            Some(std::ffi::OsStr::new("0"))
+        );
     }
 
     #[test]

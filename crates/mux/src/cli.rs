@@ -1858,8 +1858,13 @@ mod tests {
             panic!("unexpected response");
         };
         let session = created.session_id.to_string();
-        let mut bytes = vec![b'#'; DIRECT_INPUT_MIN_BYTES];
-        bytes.extend_from_slice(b"\necho large-direct-ok\n");
+        let mut bytes = Vec::new();
+        while bytes.len() < DIRECT_INPUT_MIN_BYTES {
+            bytes.extend_from_slice(
+                b"################################################################\n",
+            );
+        }
+        bytes.extend_from_slice(b"echo large-direct-ok\n");
         input(&client, Some("shell".into()), Some(session.clone()), &bytes)
             .await
             .unwrap();
