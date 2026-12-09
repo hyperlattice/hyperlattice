@@ -432,13 +432,11 @@ pub fn run_hook(
         match child.try_wait() {
             Ok(Some(status)) => break Ok(status),
             Ok(None) if cancel.load(Ordering::SeqCst) => {
-                kill_tree(child.as_mut());
-                let _ = child.wait();
+                terminate_tree(child.as_mut());
                 break Err(format!("{label} was cancelled"));
             }
             Ok(None) if started.elapsed() >= hook.timeout => {
-                kill_tree(child.as_mut());
-                let _ = child.wait();
+                terminate_tree(child.as_mut());
                 break Err(format!(
                     "{label} timed out after {}s",
                     hook.timeout.as_secs_f64().ceil() as u64
@@ -446,8 +444,7 @@ pub fn run_hook(
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(20)),
             Err(error) => {
-                kill_tree(child.as_mut());
-                let _ = child.wait();
+                terminate_tree(child.as_mut());
                 break Err(format!("{label} could not be awaited: {error}"));
             }
         }
@@ -492,6 +489,54 @@ fn spawn(command: std::process::Command) -> io::Result<Box<dyn ChildWrapper>> {
             .map(|child| Box::new(child) as Box<dyn ChildWrapper>)
     }
 }
+
+fn terminate_tree(child: &mut dyn ChildWrapper) {
+    let pid = child.id();
+    kill_tree(child);
+    let _ = child.wait();
+    wait_for_process_group_exit(pid);
+}
+
+#[cfg(unix)]
+fn process_group_has_running_processes(pid: u32) -> bool {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !name.bytes().all(|byte| byte.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+            continue;
+        };
+        let Some((_, fields)) = stat.rsplit_once(") ") else {
+            continue;
+        };
+        let mut fields = fields.split_whitespace();
+        let state = fields.next().unwrap_or_default();
+        let _ppid = fields.next();
+        let process_group = fields.next().and_then(|value| value.parse::<u32>().ok());
+        if process_group == Some(pid) && !matches!(state, "Z" | "X") {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(unix)]
+fn wait_for_process_group_exit(pid: u32) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while process_group_has_running_processes(pid) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(not(unix))]
+fn wait_for_process_group_exit(_pid: u32) {}
 
 fn kill_tree(child: &mut dyn ChildWrapper) {
     #[cfg(unix)]
