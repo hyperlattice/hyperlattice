@@ -1675,7 +1675,7 @@ fn search_matches(
     let matches_row = |row: &render::Row| {
         let text = row_text(row);
         contains_case_insensitive(&text, &needle)
-            || (needle_needs_folding || !text.is_ascii())
+            || (needle_needs_folding || crate::text::folding_useful(&text))
                 && crate::text::search_key(&text).contains(&folded_needle)
     };
     let matches = Arc::new(
