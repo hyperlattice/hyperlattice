@@ -184,7 +184,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                                 jump_to_match(text, row, active, body_height);
                             }
                         }
-                        KeyCode::Char('g')
+                        KeyCode::Char('g' | 'G')
                             if key.modifiers == (KeyModifiers::CONTROL | KeyModifiers::SHIFT) =>
                         {
                             if !active.matches.is_empty() {
@@ -201,8 +201,12 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                             }
                         }
                         KeyCode::Enter => {
-                            active.editing = false;
-                            jump_to_match(text, row, active, body_height);
+                            if active.query.is_empty() {
+                                *search = None;
+                            } else {
+                                active.editing = false;
+                                jump_to_match(text, row, active, body_height);
+                            }
                         }
                         KeyCode::Backspace => {
                             active.query.pop();
@@ -340,15 +344,15 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 }
             }
             "review.toggleWhitespace" => {
+                if open.source == Source::Git && open.pending {
+                    return Vec::new();
+                }
                 open.ignore_whitespace = !open.ignore_whitespace;
                 if !matches!(open.page, Page::Patch { .. }) {
                     return Vec::new();
                 }
                 match open.source {
                     Source::Git => {
-                        if open.pending {
-                            return Vec::new();
-                        }
                         let Some(file) = open.files.get(open.selected) else {
                             return Vec::new();
                         };
@@ -1122,7 +1126,10 @@ fn jump_to_match(text: &str, row: &mut u16, search: &mut PatchSearch, body_heigh
     };
     let limit = text.lines().count().saturating_sub(usize::from(viewport));
     if target < usize::from(*row) || target >= usize::from(*row) + usize::from(viewport) {
-        *row = target.saturating_sub(usize::from(viewport) / 2).min(limit) as u16;
+        *row = target
+            .saturating_sub(usize::from(viewport) / 2)
+            .min(limit)
+            .min(usize::from(u16::MAX)) as u16;
     }
 }
 
@@ -1515,5 +1522,163 @@ mod tests {
                 )),
             );
         }
+    }
+
+    #[test]
+    fn search_navigation_supports_ctrl_g_ctrl_shift_g_shift_enter_and_empty_enter_closes() {
+        let (mut app, request) = open_review();
+        load_files(&mut app, request.id);
+        let patch_request =
+            review_request(press(&mut app, "enter")).expect("Enter requests the patch");
+        update(
+            &mut app,
+            Action::Review(Msg::Loaded(
+                patch_request.id,
+                Ok(Reply::Patch(realistic_patch())),
+            )),
+        );
+
+        // Pressing Enter on an empty search query closes the Find bar.
+        press(&mut app, "/");
+        assert!(render(&app).contains("Find:"));
+        press(&mut app, "enter");
+        assert!(!render(&app).contains("Find:"));
+
+        // While editing: Ctrl+G advances, Ctrl+Shift+G (lowercase and uppercase G) and Shift+Enter go back.
+        press(&mut app, "/");
+        type_text(&mut app, "timeout");
+        assert!(render(&app).contains("(1/5)"));
+
+        update(
+            &mut app,
+            Action::Key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL)),
+        );
+        assert!(render(&app).contains("(2/5)"));
+
+        update(
+            &mut app,
+            Action::Key(KeyEvent::new(
+                KeyCode::Char('G'),
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+            )),
+        );
+        assert!(render(&app).contains("(1/5)"));
+
+        update(
+            &mut app,
+            Action::Key(KeyEvent::new(
+                KeyCode::Char('g'),
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+            )),
+        );
+        assert!(render(&app).contains("(5/5)"));
+
+        update(
+            &mut app,
+            Action::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT)),
+        );
+        assert!(render(&app).contains("(4/5)"));
+
+        // Confirm search, then test non-editing Ctrl+G, Ctrl+Shift+G, and Shift+Enter.
+        press(&mut app, "enter");
+        update(
+            &mut app,
+            Action::Key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL)),
+        );
+        assert!(render(&app).contains("(5/5)"));
+
+        update(
+            &mut app,
+            Action::Key(KeyEvent::new(
+                KeyCode::Char('G'),
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+            )),
+        );
+        assert!(render(&app).contains("(4/5)"));
+
+        update(
+            &mut app,
+            Action::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT)),
+        );
+        assert!(render(&app).contains("(3/5)"));
+    }
+
+    #[test]
+    fn toggle_whitespace_ignored_while_pending_and_preserves_active_search() {
+        let (mut app, request) = open_review();
+        load_files(&mut app, request.id);
+        let patch_request =
+            review_request(press(&mut app, "enter")).expect("Enter requests the patch");
+        update(
+            &mut app,
+            Action::Review(Msg::Loaded(
+                patch_request.id,
+                Ok(Reply::Patch(realistic_patch())),
+            )),
+        );
+
+        press(&mut app, "/");
+        type_text(&mut app, "timeout");
+        press(&mut app, "enter");
+        assert!(render(&app).contains("(1/5)"));
+
+        let ws_request =
+            review_request(press(&mut app, "w")).expect("w requests a whitespace-ignored patch");
+        assert!(matches!(
+            ws_request.query,
+            Query::Patch {
+                ignore_whitespace: true,
+                ..
+            }
+        ));
+        assert!(render(&app).contains("· -w"));
+
+        // Pressing w again while the Git request is still pending must not desync the -w indicator.
+        assert!(review_request(press(&mut app, "w")).is_none());
+        assert!(render(&app).contains("· -w"));
+
+        update(
+            &mut app,
+            Action::Review(Msg::Loaded(
+                ws_request.id,
+                Ok(Reply::Patch(
+                    "Unstaged\n\n@@ -1,2 +1,2 @@\n-let timeout = 5;\n+let x = 1;\n".into(),
+                )),
+            )),
+        );
+        let screen = render(&app);
+        assert!(screen.contains("· -w"), "{screen}");
+        assert!(screen.contains("Find: timeout"), "{screen}");
+        assert!(screen.contains("(1/1)"), "{screen}");
+    }
+
+    #[test]
+    fn sorted_session_diffs_places_generated_artifacts_after_hand_written_files() {
+        let mut transcript = crate::transcript::Transcript::default();
+        for path in [
+            "Cargo.lock",
+            "src/lib.rs",
+            "dist/bundle.js",
+            "crates/tui/src/review.rs",
+        ] {
+            transcript.apply(&hl_core::AgentEvent::Diff(hl_core::FileDiff {
+                path: PathBuf::from(path),
+                old_text: Some("a\n".into()),
+                new_text: "b\n".into(),
+            }));
+        }
+        let paths: Vec<_> = sorted_session_diffs(Some(&transcript))
+            .into_iter()
+            .map(|diff| diff.path.clone())
+            .collect();
+        assert_eq!(
+            paths,
+            vec![
+                PathBuf::from("src/lib.rs"),
+                PathBuf::from("crates/tui/src/review.rs"),
+                PathBuf::from("Cargo.lock"),
+                PathBuf::from("dist/bundle.js"),
+            ]
+        );
     }
 }
