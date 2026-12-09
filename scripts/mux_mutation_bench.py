@@ -117,7 +117,23 @@ def main():
             for metric in metrics
         }
     ratios = {metric: summary['baseline'][metric]['median'] / summary['candidate'][metric]['median'] for metric in metrics}
-    out = {'runs': res, 'summary': summary, 'improvement_ratio': ratios}
+    paired = {}
+    for metric in metrics:
+        values = [
+            baseline[metric] / candidate[metric]
+            for baseline, candidate in zip(res['baseline'], res['candidate'])
+        ]
+        paired[metric] = {
+            'median': statistics.median(values),
+            'min': min(values),
+            'max': max(values),
+        }
+    out = {
+        'runs': res,
+        'summary': summary,
+        'improvement_ratio': ratios,
+        'paired_improvement_ratio': paired,
+    }
     text = json.dumps(out, indent=2)
     if args.json_out:
         Path(args.json_out).write_text(text + '\n')
