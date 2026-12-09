@@ -669,6 +669,7 @@ pub fn commands() -> Vec<CommandSpec> {
         ),
         ("session.pwd", "Session: show working directory"),
         ("session.cd", "Session: change working directory"),
+        ("session.moveProject", "Session: move to another project"),
         (
             "session.init",
             "Session: initialize AGENTS.md / CLAUDE.md for this repo",
@@ -2783,6 +2784,64 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                 purpose: Purpose::ChangeDir { session },
             })]
         }),
+        "session.moveProject" => command_session_meta(state, &command).map(|meta| {
+            let session = meta.id;
+            if command.target.is_none()
+                && (state.model.turn_running(session)
+                    || composer::queued(&state.composer, session) > 0)
+            {
+                return vec![notice(
+                    NoticeLevel::Warning,
+                    "Wait until the session is idle with no queued prompts before moving projects.",
+                )];
+            }
+            if let Some(arg) = command.arg.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let selected = state
+                    .model
+                    .projects_newest_first()
+                    .into_iter()
+                    .find(|project| {
+                        project.id.to_string() == arg
+                            || project.name.eq_ignore_ascii_case(arg)
+                            || project.root.to_string_lossy() == arg
+                    })
+                    .map(|project| (project.id, project.root.clone()));
+                return match selected {
+                    Some((project, _)) => vec![engine(EngineCommand::MoveSessionProject {
+                        session,
+                        project,
+                    })],
+                    None => vec![notice(
+                        NoticeLevel::Warning,
+                        format!("No project matches {arg:?}."),
+                    )],
+                };
+            }
+            let items: Vec<_> = state
+                .model
+                .projects_newest_first()
+                .into_iter()
+                .filter(|project| project.id != meta.project)
+                .map(|project| {
+                    picker::Item::new(project.id.to_string(), project.name.clone())
+                        .detail(project.root.display().to_string())
+                })
+                .collect();
+            if items.is_empty() {
+                return vec![notice(
+                    NoticeLevel::Info,
+                    "Add another project before moving this chat.",
+                )];
+            }
+            vec![Action::OpenPicker(picker::Spec {
+                title: "Move chat to project".into(),
+                kind: picker::Kind::Search {
+                    items: items.into(),
+                    initial: String::new(),
+                },
+                purpose: Purpose::MoveProject { session },
+            })]
+        }),
         "session.import" => {
             if let Some(arg) = command.arg.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 let base = state
@@ -3926,6 +3985,17 @@ fn on_picked(state: &mut AppState, purpose: Purpose, value: String) -> Vec<Actio
                 branch,
             }))]
         }
+        Purpose::MoveProject { session } => value
+            .parse::<ProjectId>()
+            .ok()
+            .and_then(|project| state.model.project(project))
+            .map(|project| {
+                engine(EngineCommand::MoveSessionProject {
+                    session,
+                    project: project.id,
+                })
+            })
+            .unwrap_or_default(),
         Purpose::AddProject if !value.is_empty() => engine(EngineCommand::AddProject {
             root: PathBuf::from(value),
         }),
@@ -4490,6 +4560,31 @@ mod tests {
     use super::*;
     use crate::testing::{booted, press, render, type_text};
     use hl_core::{AgentQuestion, RequestId};
+
+    #[test]
+    fn move_project_command_targets_another_project() {
+        let mut state = booted(120, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active_session().unwrap().clone();
+        let project = hl_core::Project {
+            id: ProjectId::random(),
+            root: PathBuf::from("/tmp"),
+            name: "Tmp".into(),
+        };
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::ProjectUpserted(project.clone())),
+        );
+
+        type_text(&mut state, "/move-project Tmp");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::Engine(EngineCommand::MoveSessionProject {
+                session: session.id,
+                project: project.id,
+            })]
+        );
+    }
 
     #[test]
     fn token_usage_warns_as_context_fills() {

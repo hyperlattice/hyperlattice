@@ -3128,6 +3128,7 @@ const SLASH_NAMES: &[(&str, &str)] = &[
     ("goal", "session.goal"),
     ("pwd", "session.pwd"),
     ("cd", "session.cd"),
+    ("move-project", "session.moveProject"),
     ("copy-path", "session.copyPath"),
     ("clipboard", "app.clipboardHistory"),
     ("init", "session.init"),
