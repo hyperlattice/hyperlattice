@@ -84,6 +84,7 @@ def ensure_writer():
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/ioctl.h>
 
 static int write_all(const char *data, size_t len) {
     size_t offset = 0;
