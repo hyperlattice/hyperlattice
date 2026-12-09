@@ -315,6 +315,7 @@ pub struct AppState {
     idle_transcript: transcript::State,
     idle_composer: composer::State,
     chat_open: bool,
+    status_title: bool,
     theme_pref: Option<String>,
     restore_session: Option<SessionId>,
     requested_session: Option<String>,
@@ -376,6 +377,7 @@ impl AppState {
         model.apply_tag_prefs(&options.prefs);
         model.apply_note_prefs(&options.prefs);
         let chat_open = options.prefs.chat_open;
+        let status_title = options.prefs.status_title;
         let mut state = Self {
             model,
             theme: options.theme,
@@ -403,6 +405,7 @@ impl AppState {
             idle_transcript,
             idle_composer,
             chat_open,
+            status_title,
             theme_pref: options.prefs.theme,
             restore_session: options.prefs.last_session,
             requested_session: options.requested_session,
@@ -436,6 +439,7 @@ impl AppState {
             },
             theme: self.theme_pref.clone(),
             chat_open: self.chat_open,
+            status_title: self.status_title,
             auto_verify: self.auto_verify.clone(),
             ..Prefs::default()
         };
@@ -610,6 +614,99 @@ enum Stop {
     Pane(terminal::PaneId),
 }
 
+fn window_title_part(text: &str) -> String {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Ansi {
+        Normal,
+        Escape,
+        Csi,
+        Osc,
+        OscEscape,
+    }
+
+    let mut mode = Ansi::Normal;
+    let mut clean = String::new();
+    for character in text.chars() {
+        match mode {
+            Ansi::Normal => {
+                if character == '\u{1b}' {
+                    mode = Ansi::Escape;
+                } else if character.is_control() {
+                    clean.push(' ');
+                } else {
+                    clean.push(character);
+                }
+            }
+            Ansi::Escape => {
+                mode = match character {
+                    '[' => Ansi::Csi,
+                    ']' => Ansi::Osc,
+                    _ => Ansi::Normal,
+                };
+            }
+            Ansi::Csi => {
+                if ('@'..='~').contains(&character) {
+                    mode = Ansi::Normal;
+                }
+            }
+            Ansi::Osc => {
+                if character == '\u{7}' {
+                    mode = Ansi::Normal;
+                } else if character == '\u{1b}' {
+                    mode = Ansi::OscEscape;
+                }
+            }
+            Ansi::OscEscape => {
+                mode = if character == '\\' {
+                    Ansi::Normal
+                } else {
+                    Ansi::Osc
+                };
+            }
+        }
+    }
+    let collapsed = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+    collapsed.chars().take(72).collect()
+}
+
+pub fn window_title(state: &AppState) -> String {
+    if !state.status_title {
+        return "Hyperlattice".to_owned();
+    }
+    let Some(session) = state.model.active_session() else {
+        return "Hyperlattice".to_owned();
+    };
+    let transcript = state.model.active_transcript();
+    let status = if transcript.is_some_and(|transcript| transcript.pending_permission().is_some()) {
+        Some("Needs approval")
+    } else if transcript.is_some_and(|transcript| {
+        transcript.pending_question().is_some() || transcript.pending_plan().is_some()
+    }) {
+        Some("Needs your input")
+    } else if state.model.status_of(session.id) == SessionStatus::WaitingPermission {
+        Some("Needs approval")
+    } else if state.model.turn_running(session.id) {
+        Some("Working")
+    } else {
+        None
+    };
+    let thread = window_title_part(&session.title);
+    let project = state
+        .model
+        .project(session.project)
+        .map(|project| window_title_part(&project.name))
+        .unwrap_or_default();
+    let context = if project.is_empty() {
+        thread
+    } else {
+        format!("{thread} - {project}")
+    };
+    match status {
+        Some(status) => format!("{status}: {context} - Hyperlattice"),
+        None => format!("{context} - Hyperlattice"),
+    }
+}
+
 pub fn commands() -> Vec<CommandSpec> {
     let mut commands = [
         ("app.quit", "Quit Hyperlattice"),
@@ -623,6 +720,7 @@ pub fn commands() -> Vec<CommandSpec> {
             "Show Hyperlattice version and feature summary",
         ),
         ("chat.toggle", "Chat: collapse or expand the side chat pane"),
+        ("app.statusTitle", "Window title: show chat status and name"),
         ("session.new", "Session: new session"),
         (
             "session.newWorktree",
@@ -1160,6 +1258,7 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
             state.model.apply_tag_prefs(&prefs);
             state.model.apply_note_prefs(&prefs);
             state.chat_open = prefs.chat_open;
+            state.status_title = prefs.status_title;
             state.auto_verify = prefs.auto_verify;
             vec![notice(
                 NoticeLevel::Success,
@@ -2478,6 +2577,20 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                 out.push(Action::Focus(Focus::Composer));
             }
             Some(out)
+        }
+        "app.statusTitle" => {
+            state.status_title = !state.status_title;
+            Some(vec![
+                Action::Effect(Effect::SavePrefs),
+                notice(
+                    NoticeLevel::Success,
+                    if state.status_title {
+                        "Window title now shows chat status and name."
+                    } else {
+                        "Window title no longer shows chat status."
+                    },
+                ),
+            ])
         }
         "app.changelog" => Some(vec![notice(
             NoticeLevel::Info,
@@ -4490,6 +4603,52 @@ mod tests {
     use super::*;
     use crate::testing::{booted, press, render, type_text};
     use hl_core::{AgentQuestion, RequestId};
+
+    #[test]
+    fn status_window_title_leads_with_attention_thread_and_project() {
+        let mut state = booted(100, 30);
+        state.status_title = true;
+        let session = state
+            .model
+            .sessions()
+            .find(|session| session.title == "fix-auth-bug")
+            .expect("fixture session")
+            .id;
+        update(&mut state, Action::SelectSession(session));
+        assert_eq!(
+            window_title(&state),
+            "Needs approval: fix-auth-bug - api - Hyperlattice"
+        );
+    }
+
+    #[test]
+    fn status_window_title_marks_running_chats_and_sanitizes_names() {
+        let mut state = booted(100, 30);
+        state.status_title = true;
+        let session = state.model.active.unwrap();
+        state.model.status.insert(session, SessionStatus::Running);
+        let mut meta = state.model.session(session).unwrap().clone();
+        meta.title = "unsafe \u{1b}]0;bad\u{7} title\nname".into();
+        state.model.apply(EngineEvent::SessionUpserted(meta));
+        let title = window_title(&state);
+        assert!(title.starts_with("Working: unsafe title name - "));
+        assert!(!title.chars().any(char::is_control));
+    }
+
+    #[test]
+    fn status_window_title_toggle_persists_and_can_be_disabled() {
+        let mut state = booted(100, 30);
+        assert_eq!(window_title(&state), "Hyperlattice");
+        let effects = update(&mut state, Action::Command(Command::new("app.statusTitle")));
+        assert!(effects.contains(&Effect::SavePrefs));
+        assert!(state.status_title);
+        assert!(state.prefs().status_title);
+        assert!(window_title(&state).ends_with("- Hyperlattice"));
+
+        update(&mut state, Action::Command(Command::new("app.statusTitle")));
+        assert!(!state.status_title);
+        assert_eq!(window_title(&state), "Hyperlattice");
+    }
 
     #[test]
     fn token_usage_warns_as_context_fills() {

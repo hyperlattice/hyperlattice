@@ -95,6 +95,7 @@ pub fn restore_terminal() {
     }
     let _ = execute!(stdout(), DisableBracketedPaste);
     let _ = execute!(stdout(), DisableMouseCapture);
+    let _ = execute!(stdout(), SetTitle("Hyperlattice"));
     let _ = execute!(stdout(), LeaveAlternateScreen);
     let _ = execute!(stdout(), Show);
     let _ = disable_raw_mode();
@@ -287,6 +288,7 @@ async fn event_loop(
     } = channels;
     let mut shells = HashMap::<shell::PaneId, ShellProcess>::new();
     let mut redraw = true;
+    let mut last_title = "Hyperlattice".to_owned();
     let mut last_draw = None::<Instant>;
     let mut pending = VecDeque::new();
     let mut immediate_redraw = false;
@@ -323,6 +325,11 @@ async fn event_loop(
         immediate_redraw = false;
         if draw_now {
             last_draw = Some(Instant::now());
+            let title = app::window_title(state);
+            if title != last_title {
+                execute!(stdout(), SetTitle(title.as_str()))?;
+                last_title = title;
+            }
             terminal.draw(|frame| app::view(state, frame))?;
             redraw = false;
         }
