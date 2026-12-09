@@ -202,7 +202,8 @@ pub fn format_prompt_with_citations(citations: &[QuoteCitation], prompt: &str) -
                 title,
             } => {
                 out.push_str(&format!(
-                    "- source: plan (id: {request_id}, item #{}, title: {title:?})\n",
+                    "- source: plan (id: {:?}, item #{}, title: {title:?})\n",
+                    request_id,
                     item_index + 1
                 ));
             }
@@ -3542,7 +3543,7 @@ mod tests {
         assert!(formatted.contains("  comment: \"Keep backward compatibility\""));
         assert!(
             formatted
-                .contains("- source: plan (id: plan-42, item #3, title: \"Schema migration\")")
+                .contains("- source: plan (id: \"plan-42\", item #3, title: \"Schema migration\")")
         );
         assert!(formatted.contains("  quote: |\n    Add backfill job\n    Verify row counts\n"));
         assert!(formatted.ends_with("[/Quoted context]\n\nPlease adjust step 1."));

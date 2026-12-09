@@ -4270,10 +4270,23 @@ fn on_picked(state: &mut AppState, purpose: Purpose, value: String) -> Vec<Actio
         Purpose::QuoteComment(mut citation) => {
             let trimmed = value.trim();
             citation.comment = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+            let (level, text) = if state.model.session(citation.session).is_none() {
+                (
+                    NoticeLevel::Warning,
+                    "That quote citation's chat no longer exists.",
+                )
+            } else if state.model.active == Some(citation.session) {
+                (NoticeLevel::Success, "Attached quote citation.")
+            } else {
+                (
+                    NoticeLevel::Success,
+                    "Attached quote citation to its original chat.",
+                )
+            };
             vec![
                 Action::Composer(composer::Msg::AttachCitation(citation)),
                 Action::Focus(Focus::Composer),
-                notice(NoticeLevel::Success, "Attached quote citation."),
+                notice(level, text),
             ]
         }
         Purpose::JumpCitation => {

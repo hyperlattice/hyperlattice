@@ -324,10 +324,23 @@ pub fn queued(state: &State, session: SessionId) -> usize {
 }
 
 fn take_citations_for_session(state: &mut State, session: SessionId) -> Vec<QuoteCitation> {
-    std::mem::take(&mut state.citations)
+    let citations = std::mem::take(&mut state.citations);
+    let (matching, remaining): (Vec<_>, Vec<_>) = citations
         .into_iter()
-        .filter(|citation| citation.session == session)
-        .collect()
+        .partition(|citation| citation.session == session);
+    state.citations = remaining;
+    matching
+}
+
+fn empty_draft() -> Draft {
+    Draft {
+        input: TextArea::default(),
+        attachments: Vec::new(),
+        review_comments: Vec::new(),
+        citations: Vec::new(),
+        history: None,
+        suppress_input_shortcuts: false,
+    }
 }
 
 fn format_outgoing_prompt(
@@ -1621,7 +1634,16 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             }
         }
         Msg::AttachCitation(citation) => {
-            state.citations.push(citation);
+            if cx.active == Some(citation.session) {
+                state.citations.push(citation);
+            } else if cx.model.session(citation.session).is_some() {
+                state
+                    .drafts
+                    .entry(citation.session)
+                    .or_insert_with(empty_draft)
+                    .citations
+                    .push(citation);
+            }
         }
         Msg::RemoveCitation(index) => {
             if index < state.citations.len() {
@@ -1710,14 +1732,7 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                         }),
                     ];
                 }
-                let draft = state.drafts.entry(session).or_insert_with(|| Draft {
-                    input: TextArea::default(),
-                    attachments: Vec::new(),
-                    review_comments: Vec::new(),
-                    citations: Vec::new(),
-                    history: None,
-                    suppress_input_shortcuts: false,
-                });
+                let draft = state.drafts.entry(session).or_insert_with(empty_draft);
                 let queued = texts.join("\n\n");
                 let merged = |existing: String| {
                     if existing.trim().is_empty() {
@@ -2155,14 +2170,7 @@ fn insert_template(state: &mut State, index: usize, background: Option<SessionId
         .replace("\r\n", "\n")
         .replace('\r', "\n");
     if let Some(session) = background {
-        let draft = state.drafts.entry(session).or_insert_with(|| Draft {
-            input: TextArea::default(),
-            attachments: Vec::new(),
-            review_comments: Vec::new(),
-            citations: Vec::new(),
-            history: None,
-            suppress_input_shortcuts: false,
-        });
+        let draft = state.drafts.entry(session).or_insert_with(empty_draft);
         draft.input.insert_str(text);
         return Vec::new();
     }
@@ -6462,7 +6470,10 @@ mod tests {
         assert!(outgoing.contains("- source: assistant_message (item #"));
         assert!(outgoing.contains("Keep the retry budget bounded."));
         assert!(outgoing.contains("comment: \"Make this configurable\""));
-        assert!(outgoing.contains(&format!("- source: plan (id: {plan_id}, item #")));
+        assert!(outgoing.contains(&format!(
+            "- source: plan (id: {:?}, item #",
+            plan_id.to_string()
+        )));
         assert!(outgoing.contains("title: \"Retry hardening\""));
         assert!(outgoing.contains("Cap exponential backoff at 30s"));
         assert!(outgoing.ends_with("[/Quoted context]\n\nApply both changes."));
@@ -6625,6 +6636,65 @@ mod tests {
         assert_eq!(outgoing.matches("[Quoted context]").count(), 1);
         assert_eq!(outgoing.matches("Reuse a scratch buffer here.").count(), 1);
         assert!(super::is_empty(&state.composer));
+    }
+
+    #[test]
+    fn cross_session_citations_stay_with_their_originating_session() {
+        let mut state = booted(100, 30);
+        let first = state.model.active.unwrap();
+        let other = state
+            .model
+            .sessions
+            .iter()
+            .find(|meta| meta.id != first)
+            .unwrap()
+            .id;
+        let citation = crate::transcript::QuoteCitation {
+            session: first,
+            source: crate::transcript::QuoteSource::Assistant { item_index: 0 },
+            quote: "Original chat context.".into(),
+            comment: None,
+        };
+
+        update(&mut state, Action::SelectSession(other));
+        update(
+            &mut state,
+            Action::Composer(Msg::AttachCitation(citation.clone())),
+        );
+        assert!(state.composer.citations.is_empty());
+
+        type_text(&mut state, "other chat prompt");
+        let outgoing = send(&mut state);
+        assert!(!outgoing.contains("[Quoted context]"));
+
+        update(&mut state, Action::SelectSession(first));
+        assert_eq!(state.composer.citations, vec![citation]);
+    }
+
+    #[test]
+    fn mismatched_citations_are_not_dropped_by_another_sessions_submit() {
+        let mut state = booted(100, 30);
+        let first = state.model.active.unwrap();
+        let other = state
+            .model
+            .sessions
+            .iter()
+            .find(|meta| meta.id != first)
+            .unwrap()
+            .id;
+        let citation = crate::transcript::QuoteCitation {
+            session: first,
+            source: crate::transcript::QuoteSource::Assistant { item_index: 0 },
+            quote: "Original chat context.".into(),
+            comment: None,
+        };
+
+        update(&mut state, Action::SelectSession(other));
+        state.composer.citations.push(citation.clone());
+        type_text(&mut state, "other chat prompt");
+        let outgoing = send(&mut state);
+        assert!(!outgoing.contains("[Quoted context]"));
+        assert_eq!(state.composer.citations, vec![citation]);
     }
 
     #[test]
