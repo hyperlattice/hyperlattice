@@ -273,8 +273,8 @@ def clear_derived(home):
         shutil.rmtree(home / name, ignore_errors=True)
 
 
-def sorted_hash(data):
-    return hashlib.sha256(b"\n".join(sorted(data.splitlines()))).hexdigest()
+def output_hash(data):
+    return hashlib.sha256(data.encode()).hexdigest()
 
 
 def tree_hash(root):
@@ -340,7 +340,7 @@ def sequence(binary, home, export_dir):
         if export:
             row["output_sha256"] = tree_hash(export_dir)
         else:
-            row["output_sha256"] = sorted_hash(result["stdout"])
+            row["output_sha256"] = output_hash(result["stdout"])
         rows.append(row)
 
     clear_derived(home)
@@ -374,6 +374,14 @@ def sequence(binary, home, export_dir):
     shutil.rmtree(export_dir, ignore_errors=True)
     add("export-jsonl-warm", ["export-all", str(export_dir), "--format", "jsonl", "--jobs", "8"], True)
     return rows
+
+
+def file_sha256(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def median(rows, key):
@@ -429,6 +437,10 @@ def main():
             "label": label,
             "baseline_wall_ms": median(base, "wall_s") * 1000,
             "candidate_wall_ms": median(cand, "wall_s") * 1000,
+            "baseline_wall_min_ms": min(row["wall_s"] for row in base) * 1000,
+            "baseline_wall_max_ms": max(row["wall_s"] for row in base) * 1000,
+            "candidate_wall_min_ms": min(row["wall_s"] for row in cand) * 1000,
+            "candidate_wall_max_ms": max(row["wall_s"] for row in cand) * 1000,
             "wall_speedup": median(base, "wall_s") / median(cand, "wall_s"),
             "baseline_maxrss_kb": median(base, "maxrss_kb"),
             "candidate_maxrss_kb": median(cand, "maxrss_kb"),
@@ -436,13 +448,27 @@ def main():
             "baseline_output_sha256": base[0]["output_sha256"],
             "candidate_output_sha256": cand[0]["output_sha256"],
         }
-        item["output_match"] = item["baseline_output_sha256"] == item["candidate_output_sha256"]
+        item["output_match"] = (
+            len({row["output_sha256"] for row in base}) == 1
+            and len({row["output_sha256"] for row in cand}) == 1
+            and item["baseline_output_sha256"] == item["candidate_output_sha256"]
+        )
         if not item["output_match"]:
             mismatches.append(label)
         summary.append(item)
 
     report = {
         "manifest": manifest,
+        "binaries": {
+            name: {"path": str(path), "sha256": file_sha256(path)}
+            for name, path in binaries.items()
+        },
+        "machine": {
+            "platform": platform.platform(),
+            "python": platform.python_version(),
+            "cores": os.cpu_count(),
+            "loadavg_end": list(os.getloadavg()) if hasattr(os, "getloadavg") else None,
+        },
         "settings": {
             "rounds": args.rounds,
             "sessions": args.sessions,
