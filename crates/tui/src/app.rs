@@ -624,17 +624,31 @@ fn window_title_part(text: &str) -> String {
         OscEscape,
     }
 
+    fn push_visible(clean: &mut String, character: char) {
+        if character.is_control() || character.is_whitespace() {
+            if !clean.is_empty() && !clean.ends_with(' ') {
+                clean.push(' ');
+            }
+        } else {
+            clean.push(character);
+        }
+    }
+
     let mut mode = Ansi::Normal;
     let mut clean = String::new();
+    let mut visible = 0usize;
     for character in text.chars() {
+        if visible == 72 {
+            break;
+        }
         match mode {
             Ansi::Normal => {
                 if character == '\u{1b}' {
                     mode = Ansi::Escape;
-                } else if character.is_control() {
-                    clean.push(' ');
                 } else {
-                    clean.push(character);
+                    let before = clean.len();
+                    push_visible(&mut clean, character);
+                    visible += usize::from(clean.len() != before);
                 }
             }
             Ansi::Escape => {
@@ -665,8 +679,10 @@ fn window_title_part(text: &str) -> String {
             }
         }
     }
-    let collapsed = clean.split_whitespace().collect::<Vec<_>>().join(" ");
-    collapsed.chars().take(72).collect()
+    while clean.ends_with(' ') {
+        clean.pop();
+    }
+    clean
 }
 
 pub fn window_title(state: &AppState) -> String {
@@ -685,16 +701,19 @@ pub fn window_title(state: &AppState) -> String {
         } else {
             None
         }
-    } else if transcript.is_some_and(|transcript| transcript.pending_permission().is_some()) {
-        Some("Needs approval")
-    } else if transcript.is_some_and(|transcript| {
-        transcript.pending_question().is_some() || transcript.pending_plan().is_some()
-    }) {
-        Some("Needs your input")
     } else {
-        Some("Needs approval")
+        match transcript.and_then(|transcript| transcript.pending_prompt()) {
+            Some(transcript::PendingPrompt::Permission) => Some("Needs approval"),
+            Some(transcript::PendingPrompt::Input) => Some("Needs your input"),
+            None => Some("Needs approval"),
+        }
     };
     let thread = window_title_part(&session.title);
+    let thread = if thread.is_empty() {
+        "Untitled chat".to_owned()
+    } else {
+        thread
+    };
     let project = state
         .model
         .project(session.project)
@@ -4623,6 +4642,35 @@ mod tests {
             window_title(&state),
             "Needs approval: fix-auth-bug - api - Hyperlattice"
         );
+    }
+
+    #[test]
+    fn status_window_title_distinguishes_questions_and_handles_empty_names() {
+        let mut state = booted(100, 30);
+        state.status_title = true;
+        let session = state.model.active.unwrap();
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::QuestionRequest {
+                    id: RequestId::new("question-1"),
+                    title: "Question".into(),
+                    questions: vec![AgentQuestion {
+                        header: "Choice".into(),
+                        question: "Continue?".into(),
+                        options: Vec::new(),
+                        multi_select: false,
+                    }],
+                },
+            }),
+        );
+        assert!(window_title(&state).starts_with("Needs your input: Workspace - "));
+
+        let mut meta = state.model.session(session).unwrap().clone();
+        meta.title = "\u{1b}]0;bad\u{7}".into();
+        state.model.apply(EngineEvent::SessionUpserted(meta));
+        assert!(window_title(&state).starts_with("Needs your input: Untitled chat - "));
     }
 
     #[test]

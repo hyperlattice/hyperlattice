@@ -376,6 +376,7 @@ async fn event_loop(
                 }
                 Effect::Launch(launch) => {
                     let result = hand_off(terminal, input, &launch).await;
+                    last_title = "Hyperlattice".to_owned();
                     let _ = engine.send(EngineCommand::LaunchEnded {
                         id: launch.id,
                         success: matches!(result, Ok(true)),
@@ -459,7 +460,9 @@ async fn event_loop(
                     None
                 }
                 Effect::EditInExternalEditor { initial } => {
-                    match edit_in_external_editor(terminal, input, &initial).await {
+                    let result = edit_in_external_editor(terminal, input, &initial).await;
+                    last_title = "Hyperlattice".to_owned();
+                    match result {
                         Ok(Some(text)) => {
                             let _ =
                                 actions.send(Action::Composer(composer::Msg::ExternalEdited(text)));
