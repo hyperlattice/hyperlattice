@@ -435,6 +435,32 @@ pub(super) fn collect_ownership_overlaps_in(
     Ok(overlaps)
 }
 
+pub(super) fn shared_literal_filter_prefix(prefixes: &[&str]) -> String {
+    let Some(first) = prefixes.first() else {
+        return String::new();
+    };
+    let mut shared = (*first).to_owned();
+    for prefix in prefixes.iter().skip(1) {
+        let mut shared_len = shared
+            .bytes()
+            .zip(prefix.bytes())
+            .take_while(|(first, second)| first == second)
+            .count();
+        while !shared.is_char_boundary(shared_len) {
+            shared_len -= 1;
+        }
+        shared.truncate(shared_len);
+    }
+    if prefixes.len() > 1 && prefixes.iter().any(|prefix| *prefix != *first) {
+        if let Some(last_separator) = shared.rfind('/') {
+            shared.truncate(last_separator);
+        } else {
+            shared.clear();
+        }
+    }
+    shared
+}
+
 pub(super) fn fold_ownership_overlaps_in<T>(
     connection: &Connection,
     scope: ContextScope,
@@ -482,11 +508,23 @@ pub(super) fn fold_ownership_overlaps_in<T>(
             OR substr(candidates.literal_prefix, 1, length(?3) + 1) = ?3 || '/'
 ",
     )?;
-    let mut acc = init;
+    let mut grouped = std::collections::BTreeMap::<String, Vec<(&String, String)>>::new();
     for requested_glob in unique_requested {
         let requested_prefix = ownership_literal_prefix(requested_glob);
-        let requested_root = ownership_root_component(&requested_prefix);
-        let mut rows = candidates.query(params![scope_key, requested_root, requested_prefix])?;
+        let requested_root = ownership_root_component(&requested_prefix).to_owned();
+        grouped
+            .entry(requested_root)
+            .or_default()
+            .push((requested_glob, requested_prefix));
+    }
+    let mut acc = init;
+    for (requested_root, requested) in grouped {
+        let prefixes = requested
+            .iter()
+            .map(|(_, prefix)| prefix.as_str())
+            .collect::<Vec<_>>();
+        let filter_prefix = shared_literal_filter_prefix(&prefixes);
+        let mut rows = candidates.query(params![scope_key, requested_root, filter_prefix])?;
         while let Some(row) = rows.next()? {
             let worker = row.get::<_, String>(0)?;
             if exclude_worker.is_some_and(|excluded| excluded.to_string() == worker) {
@@ -495,18 +533,20 @@ pub(super) fn fold_ownership_overlaps_in<T>(
             let label = row.get::<_, String>(1)?;
             let owned_glob = row.get::<_, String>(2)?;
             let owned_prefix = row.get::<_, String>(3)?;
-            if !literal_prefixes_overlap(&requested_prefix, &owned_prefix) {
-                continue;
+            for (requested_glob, requested_prefix) in &requested {
+                if !literal_prefixes_overlap(requested_prefix, &owned_prefix) {
+                    continue;
+                }
+                acc = fold(
+                    acc,
+                    OwnershipOverlap {
+                        worker: parse_worker_id(worker.clone())?,
+                        label: WorkerLabel::new(label.clone()),
+                        owned_glob: owned_glob.clone(),
+                        requested_glob: (*requested_glob).clone(),
+                    },
+                );
             }
-            acc = fold(
-                acc,
-                OwnershipOverlap {
-                    worker: parse_worker_id(worker)?,
-                    label: WorkerLabel::new(label),
-                    owned_glob,
-                    requested_glob: requested_glob.clone(),
-                },
-            );
         }
     }
     Ok(acc)
@@ -1345,6 +1385,22 @@ mod tests {
         assert_eq!(preview_len as usize, BRIEF_PREAMBLE_PREVIEW_BYTES);
         let preamble = store.render_preamble(scope(), 8192).unwrap();
         assert!(preamble.contains(&"x".repeat(5000)), "{preamble}");
+    }
+
+    #[test]
+    fn shared_literal_filter_prefix_preserves_unicode_boundaries() {
+        assert_eq!(
+            shared_literal_filter_prefix(&["src/café/**", "src/cafê/**"]),
+            "src"
+        );
+        assert_eq!(
+            shared_literal_filter_prefix(&["src/feature"]),
+            "src/feature"
+        );
+        assert_eq!(
+            shared_literal_filter_prefix(&["src/feature", "src/feature"]),
+            "src/feature"
+        );
     }
 
     #[test]
