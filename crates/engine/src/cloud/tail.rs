@@ -3,6 +3,7 @@ use serde::Deserialize;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
+use std::sync::Arc;
 
 const DEFAULT_MAX_MESSAGES: usize = 128;
 const DEFAULT_MAX_BYTES: usize = 128 * 1024;
@@ -486,8 +487,8 @@ impl CloudWorkerCache {
 /// session-index map keeps individual worker lookups constant time.
 #[derive(Clone, Debug, Default)]
 pub struct CloudWorkerCacheSet {
-    workers: Vec<(String, CloudWorkerCache)>,
-    indices: HashMap<String, usize>,
+    workers: Vec<(Arc<str>, CloudWorkerCache)>,
+    indices: HashMap<Arc<str>, usize>,
 }
 
 impl CloudWorkerCacheSet {
@@ -515,9 +516,10 @@ impl CloudWorkerCacheSet {
             return &mut self.workers[index].1;
         }
         let index = self.workers.len();
+        let key: Arc<str> = session_id.into();
         self.workers
-            .push((session_id.to_owned(), CloudWorkerCache::default()));
-        self.indices.insert(session_id.to_owned(), index);
+            .push((key.clone(), CloudWorkerCache::default()));
+        self.indices.insert(key, index);
         &mut self.workers[index].1
     }
 
@@ -531,7 +533,7 @@ impl CloudWorkerCacheSet {
         Some(cache)
     }
 
-    pub fn workers(&self) -> &[(String, CloudWorkerCache)] {
+    pub fn workers(&self) -> &[(Arc<str>, CloudWorkerCache)] {
         &self.workers
     }
 
@@ -542,7 +544,7 @@ impl CloudWorkerCacheSet {
     pub(crate) fn targets_for_changed(
         &mut self,
         changed: Vec<(String, WorkerStatusSnapshot)>,
-    ) -> Vec<(String, WorkerStatusSnapshot, &mut CloudWorkerCache)> {
+    ) -> Vec<(Arc<str>, WorkerStatusSnapshot, &mut CloudWorkerCache)> {
         let mut changed_map = HashMap::with_capacity(changed.len());
         let mut missing = Vec::new();
         for (session_id, snapshot) in changed {
@@ -553,16 +555,17 @@ impl CloudWorkerCacheSet {
         }
         for session_id in missing {
             let index = self.workers.len();
+            let key: Arc<str> = session_id.as_str().into();
             self.workers
-                .push((session_id.clone(), CloudWorkerCache::default()));
-            self.indices.insert(session_id, index);
+                .push((key.clone(), CloudWorkerCache::default()));
+            self.indices.insert(key, index);
         }
         let mut changed = changed_map;
         self.workers
             .iter_mut()
             .filter_map(|(session_id, cache)| {
                 changed
-                    .remove(session_id)
+                    .remove(session_id.as_ref())
                     .or_else(|| cache.pending_snapshot())
                     .map(|snapshot| (session_id.clone(), snapshot, cache))
             })
@@ -1142,6 +1145,19 @@ mod tests {
             assert!(caches.get(&format!("devin-{index}")).is_some());
         }
         assert_eq!(caches.len(), 3);
+    }
+
+    #[test]
+    fn cache_set_shares_one_session_id_allocation_with_its_index() {
+        let mut caches = CloudWorkerCacheSet::default();
+        caches.ensure("devin-shared");
+        let stored = caches.workers()[0].0.clone();
+        assert!(
+            caches
+                .indices
+                .keys()
+                .any(|indexed| Arc::ptr_eq(indexed, &stored))
+        );
     }
 
     #[test]

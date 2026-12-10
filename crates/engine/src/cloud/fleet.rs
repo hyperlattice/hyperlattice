@@ -110,7 +110,12 @@ fn record_streamed_usage(event: &AcpSessionEvent, usage: &mut HashMap<String, Cl
     let AcpStreamEvent::Usage(update) = &event.event else {
         return;
     };
-    let snapshot = usage.entry(event.session_id.clone()).or_default();
+    if !usage.contains_key(event.session_id.as_str()) {
+        usage.insert(event.session_id.clone(), CloudWorkerUsage::default());
+    }
+    let snapshot = usage
+        .get_mut(event.session_id.as_str())
+        .expect("usage entry inserted above");
     snapshot.context_used = update.used;
     snapshot.context_size = update.size;
     snapshot.updated_at = unix_timestamp_now();
