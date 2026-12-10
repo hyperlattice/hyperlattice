@@ -9,13 +9,14 @@ use crate::render::{
 use crate::wire::{
     self, AttachAccept, ClipboardContents, CreatedPane, CreatedSession, Frame, MAX_CLIPBOARD_BYTES,
     PaneCwdResult, PaneListResult, RenameResult, Request, RequestEnvelope, Response,
-    ResponseEnvelope, ServerStatus, SessionListResult, WaitResult, WindowListResult,
+    ResponseEnvelope, ServerStatus, SessionInspectionResult, SessionListResult, WaitResult,
+    WindowListResult,
 };
 use base64::Engine as _;
 use eyre::{Context as _, Result, bail, eyre};
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{Read as _, Write as _};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -292,13 +293,42 @@ impl TitleStack {
     }
 }
 
-type SharedClipboard = Arc<RwLock<Option<ClipboardData>>>;
+type SharedClipboard = Arc<RwLock<ClipboardStore>>;
+
+#[derive(Debug)]
+struct ClipboardStore {
+    data: Option<ClipboardData>,
+    revision: u64,
+}
+
+impl Default for ClipboardStore {
+    fn default() -> Self {
+        Self {
+            data: None,
+            revision: 1,
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 struct ClipboardData {
     selection: String,
     bytes: bytes::Bytes,
     updated_at: chrono::DateTime<chrono::Utc>,
+}
+
+fn clipboard_revision(data: Option<&ClipboardData>) -> u64 {
+    let Some(data) = data else {
+        return 1;
+    };
+    let mut revision = 0x9e3779b97f4a7c15_u64;
+    revision = mux_list_mix_bytes(revision, data.selection.as_bytes());
+    revision = mux_list_mix_u64(revision, data.bytes.len() as u64);
+    revision = mux_list_mix_u64(
+        revision,
+        data.updated_at.timestamp_nanos_opt().unwrap_or_default() as u64,
+    );
+    mux_list_mix_bytes(revision, &data.bytes[..])
 }
 
 struct PaneCallbacks {
@@ -358,7 +388,7 @@ impl Window {
 
 impl Default for PaneCallbacks {
     fn default() -> Self {
-        Self::new(Arc::new(RwLock::new(None)))
+        Self::new(Arc::new(RwLock::new(ClipboardStore::default())))
     }
 }
 
@@ -514,11 +544,14 @@ impl vt100::Callbacks for PaneCallbacks {
         };
         let selection = String::from_utf8_lossy(ty).into_owned();
         let byte_len = decoded.len();
-        *self.clipboard.write().unwrap() = Some(ClipboardData {
+        let mut clipboard = self.clipboard.write().unwrap();
+        let data = ClipboardData {
             selection: selection.clone(),
             bytes: bytes::Bytes::from(decoded),
             updated_at: chrono::Utc::now(),
-        });
+        };
+        clipboard.revision = clipboard_revision(Some(&data));
+        clipboard.data = Some(data);
         self.copied = Some((selection, byte_len));
     }
 
@@ -527,6 +560,7 @@ impl vt100::Callbacks for PaneCallbacks {
             .clipboard
             .read()
             .unwrap()
+            .data
             .as_ref()
             .map(|clipboard| clipboard.bytes.clone())
             .unwrap_or_default();
@@ -756,7 +790,7 @@ impl Inner {
 pub struct ServerState {
     root: PathBuf,
     inner: RwLock<Inner>,
-    automations: Arc<RwLock<HashMap<String, crate::wire::AutomationInfo>>>,
+    automations: Arc<RwLock<BTreeMap<String, crate::wire::AutomationInfo>>>,
     automation_inflight: Arc<AtomicUsize>,
     events: broadcast::Sender<Event>,
     shutdown: Arc<Notify>,
@@ -771,9 +805,9 @@ fn automations_file(root: &Path) -> PathBuf {
     root.join("automations.json")
 }
 
-fn load_automations(root: &Path) -> HashMap<String, crate::wire::AutomationInfo> {
+fn load_automations(root: &Path) -> BTreeMap<String, crate::wire::AutomationInfo> {
     let Ok(bytes) = std::fs::read(automations_file(root)) else {
-        return HashMap::new();
+        return BTreeMap::new();
     };
     match serde_json::from_slice::<Vec<crate::wire::AutomationInfo>>(&bytes) {
         Ok(automations) => automations
@@ -784,7 +818,7 @@ fn load_automations(root: &Path) -> HashMap<String, crate::wire::AutomationInfo>
             tracingless_eprintln(format_args!(
                 "ignoring invalid mux automations file: {error}\n"
             ));
-            HashMap::new()
+            BTreeMap::new()
         }
     }
 }
@@ -815,7 +849,7 @@ impl ServerState {
             token,
             scrollback,
             started,
-            clipboard: Arc::new(RwLock::new(None)),
+            clipboard: Arc::new(RwLock::new(ClipboardStore::default())),
         }
     }
 
@@ -940,7 +974,14 @@ impl ServerState {
         let inner = self.inner.read().unwrap();
         ServerStatus {
             version: env!("CARGO_PKG_VERSION").into(),
-            capabilities: vec!["pane_scrollback".into(), "conditional_session_lists".into()],
+            capabilities: vec![
+                "pane_scrollback".into(),
+                "conditional_session_lists".into(),
+                "conditional_session_inspection".into(),
+                "conditional_clipboard".into(),
+                "conditional_automation_lists".into(),
+                "conditional_pane_inspection".into(),
+            ],
             pid: std::process::id(),
             endpoint: self.endpoint.clone(),
             sessions: inner.sessions.len(),
@@ -1097,8 +1138,16 @@ async fn handle_request(
         Request::ListSessionsConditional { since_revision } => Ok(Response::SessionList(
             list_sessions_conditional(&state, since_revision),
         )),
-        Request::InspectSession { target } => {
-            inspect_session(&state, &target).map(Response::Session)
+        Request::InspectSession {
+            target,
+            since_revision,
+        } => {
+            if let Some(since_revision) = since_revision {
+                inspect_session_conditional(&state, &target, since_revision)
+                    .map(Response::SessionInspection)
+            } else {
+                inspect_session(&state, &target).map(Response::Session)
+            }
         }
         Request::KillSessions { targets } => {
             kill_sessions(&state, &targets)?;
@@ -1137,8 +1186,17 @@ async fn handle_request(
                 list_panes(&state, session).map(Response::Panes)
             }
         }
-        Request::InspectPane { target, session } => {
-            inspect_pane(&state, &target, session).map(Response::Pane)
+        Request::InspectPane {
+            target,
+            session,
+            since_revision,
+        } => {
+            if let Some(since_revision) = since_revision {
+                inspect_pane_conditional(&state, &target, session, since_revision)
+                    .map(Response::PaneInspection)
+            } else {
+                inspect_pane(&state, &target, session).map(Response::Pane)
+            }
         }
         Request::PaneCwd { pane, session } => {
             pane_cwd(&state, pane, session).map(Response::PaneCwd)
@@ -1345,17 +1403,10 @@ async fn handle_request(
             state.persist_automations();
             Ok(Response::Automation(info))
         }
-        Request::AutomationList => {
-            let mut automations: Vec<_> = state
-                .automations
-                .read()
-                .unwrap()
-                .values()
-                .cloned()
-                .collect();
-            automations.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
-            Ok(Response::Automations(automations))
-        }
+        Request::AutomationList => Ok(Response::Automations(list_automations(&state))),
+        Request::AutomationListConditional { since_revision } => Ok(Response::AutomationList(
+            list_automations_conditional(&state, since_revision),
+        )),
         Request::AutomationRemove { targets } => {
             if targets.is_empty() {
                 bail!("pass at least one automation id or name");
@@ -1390,14 +1441,84 @@ async fn handle_request(
             set_clipboard(&state, &selection, &data_base64)?;
             Ok(Response::Done)
         }
-        Request::GetClipboard { selection } => get_clipboard(&state, selection.as_deref()),
+        Request::GetClipboard {
+            selection,
+            since_revision,
+        } => {
+            if let Some(since_revision) = since_revision {
+                get_clipboard_conditional(&state, selection.as_deref(), since_revision)
+            } else {
+                get_clipboard(&state, selection.as_deref())
+            }
+        }
         Request::ClearClipboard => {
-            let existed = state.clipboard.write().unwrap().take().is_some();
+            let mut clipboard = state.clipboard.write().unwrap();
+            let existed = clipboard.data.take().is_some();
             if existed {
+                clipboard.revision = clipboard_revision(None);
+                drop(clipboard);
                 state.event_for("clipboard_cleared", None, None, None, serde_json::json!({}));
             }
             Ok(Response::Done)
         }
+    }
+}
+
+fn automation_info_revision(automation: &crate::wire::AutomationInfo) -> u64 {
+    let mut revision = 0x9e3779b97f4a7c15_u64;
+    revision = mux_list_mix_bytes(revision, automation.id.as_bytes());
+    revision = mux_list_mix_bytes(revision, automation.name.as_bytes());
+    revision = mux_list_mix_bytes(revision, automation.event.as_bytes());
+    revision = mux_list_mix_optional_str(revision, automation.session.as_deref());
+    revision = mux_list_mix_u64(revision, u64::from(automation.once));
+    revision = mux_list_mix_u64(revision, automation.command.len() as u64);
+    for argument in &automation.command {
+        revision = mux_list_mix_bytes(revision, argument.as_bytes());
+    }
+    revision = mux_list_mix_u64(revision, automation.runs);
+    revision = mux_list_mix_u64(revision, u64::from(automation.last_exit_status.is_some()));
+    if let Some(status) = automation.last_exit_status {
+        revision = mux_list_mix_u64(revision, status as u32 as u64);
+    }
+    revision = mux_list_mix_optional_str(revision, automation.last_error.as_deref());
+    revision
+}
+
+fn sorted_automations(
+    automations: &BTreeMap<String, crate::wire::AutomationInfo>,
+) -> Vec<crate::wire::AutomationInfo> {
+    let mut automations: Vec<_> = automations.values().cloned().collect();
+    automations.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
+    automations
+}
+
+fn list_automations(state: &Arc<ServerState>) -> Vec<crate::wire::AutomationInfo> {
+    sorted_automations(&state.automations.read().unwrap())
+}
+
+fn list_automations_conditional(
+    state: &Arc<ServerState>,
+    since_revision: u64,
+) -> crate::wire::AutomationListResult {
+    let stored = state.automations.read().unwrap();
+    let mut revision = 0xcbf29ce484222325_u64;
+    revision = mux_list_mix_u64(revision, stored.len() as u64);
+    for automation in stored.values() {
+        revision = mux_list_mix_u64(revision, automation_info_revision(automation));
+    }
+    if since_revision == revision {
+        return crate::wire::AutomationListResult {
+            revision,
+            unchanged: true,
+            automations: Vec::new(),
+        };
+    }
+    let mut entries: Vec<_> = stored.values().collect();
+    entries.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
+    crate::wire::AutomationListResult {
+        revision,
+        unchanged: false,
+        automations: entries.into_iter().cloned().collect(),
     }
 }
 
@@ -1423,11 +1544,14 @@ fn set_clipboard(state: &Arc<ServerState>, selection: &str, data_base64: &str) -
     }
     let bytes = base64::engine::general_purpose::STANDARD.decode(data_base64)?;
     let byte_len = bytes.len();
-    *state.clipboard.write().unwrap() = Some(ClipboardData {
+    let mut clipboard = state.clipboard.write().unwrap();
+    let data = ClipboardData {
         selection: selection.to_owned(),
         bytes: bytes::Bytes::from(bytes),
         updated_at: chrono::Utc::now(),
-    });
+    };
+    clipboard.revision = clipboard_revision(Some(&data));
+    clipboard.data = Some(data);
     state.event_for(
         "clipboard_changed",
         None,
@@ -1444,7 +1568,7 @@ fn get_clipboard(state: &Arc<ServerState>, selection: Option<&str>) -> Result<Re
     {
         bail!("clipboard selection must use only c, p, q, s, or digits 0 through 7");
     }
-    let clipboard = state.clipboard.read().unwrap().clone();
+    let clipboard = state.clipboard.read().unwrap().data.clone();
     let Some(clipboard) = clipboard else {
         bail!("the shared multiplexor clipboard is empty");
     };
@@ -1453,6 +1577,38 @@ fn get_clipboard(state: &Arc<ServerState>, selection: Option<&str>) -> Result<Re
         bytes_base64: base64::engine::general_purpose::STANDARD.encode(&clipboard.bytes[..]),
         byte_len: clipboard.bytes.len(),
         updated_at: clipboard.updated_at,
+    }))
+}
+
+fn get_clipboard_conditional(
+    state: &Arc<ServerState>,
+    selection: Option<&str>,
+    since_revision: u64,
+) -> Result<Response> {
+    if let Some(selection) = selection
+        && !valid_clipboard_selection(selection)
+    {
+        bail!("clipboard selection must use only c, p, q, s, or digits 0 through 7");
+    }
+    let clipboard = state.clipboard.read().unwrap();
+    let revision = clipboard.revision;
+    if since_revision == revision {
+        return Ok(Response::ClipboardPoll(crate::wire::ClipboardResult {
+            revision,
+            unchanged: true,
+            contents: None,
+        }));
+    }
+    let contents = clipboard.data.as_ref().map(|clipboard| ClipboardContents {
+        selection: clipboard.selection.clone(),
+        bytes_base64: base64::engine::general_purpose::STANDARD.encode(&clipboard.bytes[..]),
+        byte_len: clipboard.bytes.len(),
+        updated_at: clipboard.updated_at,
+    });
+    Ok(Response::ClipboardPoll(crate::wire::ClipboardResult {
+        revision,
+        unchanged: false,
+        contents,
     }))
 }
 
@@ -1766,20 +1922,7 @@ fn list_sessions_conditional(state: &Arc<ServerState>, since_revision: u64) -> S
     let mut revision = 0xcbf29ce484222325_u64;
     revision = mux_list_mix_u64(revision, inner.sessions.len() as u64);
     for session in inner.sessions.values() {
-        let mut item = 0x9e3779b97f4a7c15_u64;
-        item = mux_list_mix_bytes(item, session.id.as_str().as_bytes());
-        item = mux_list_mix_u64(item, u64::from(session.label.is_some()));
-        if let Some(label) = session.label.as_ref() {
-            item = mux_list_mix_bytes(item, label.as_bytes());
-        }
-        item = mux_list_mix_u64(item, session.windows.len() as u64);
-        let panes: usize = session
-            .windows
-            .iter()
-            .map(|window| window.layout.pane_ids().len())
-            .sum();
-        item = mux_list_mix_u64(item, panes as u64);
-        revision = revision.wrapping_add(item);
+        revision = revision.wrapping_add(session_info_revision(session));
     }
     if since_revision == revision {
         return SessionListResult {
@@ -2015,13 +2158,7 @@ fn swap_panes(state: &Arc<ServerState>, first_target: &str, second_target: &str)
     Ok(())
 }
 
-fn inspect_session(state: &Arc<ServerState>, target: &str) -> Result<SessionInspection> {
-    let id = resolve_session(state, Some(target))?;
-    let inner = state.inner.read().unwrap();
-    let session = inner
-        .sessions
-        .get(&id)
-        .ok_or_else(|| eyre!("session not found: {target}"))?;
+fn build_session_inspection(inner: &Inner, session: &Session) -> SessionInspection {
     let windows: Vec<_> = session
         .windows
         .iter()
@@ -2042,7 +2179,7 @@ fn inspect_session(state: &Arc<ServerState>, target: &str) -> Result<SessionInsp
             }
         }
     }
-    Ok(SessionInspection {
+    SessionInspection {
         session: SessionInfo {
             id: session.id.clone(),
             label: session.label.clone(),
@@ -2055,6 +2192,75 @@ fn inspect_session(state: &Arc<ServerState>, target: &str) -> Result<SessionInsp
             .map(|window| window.id.clone()),
         windows,
         panes,
+    }
+}
+
+fn session_inspection_revision(inner: &Inner, session: &Session) -> u64 {
+    let mut revision = 0xcbf29ce484222325_u64;
+    revision = mux_list_mix_u64(revision, session_info_revision(session));
+    revision = mux_list_mix_optional_str(
+        revision,
+        session
+            .windows
+            .get(session.active_window)
+            .map(|window| window.id.as_str()),
+    );
+    revision = mux_list_mix_u64(revision, session.windows.len() as u64);
+    for (index, window) in session.windows.iter().enumerate() {
+        revision = mux_list_mix_u64(
+            revision,
+            window_info_revision(window, index == session.active_window),
+        );
+    }
+    let pane_count: usize = session
+        .windows
+        .iter()
+        .map(|window| window.layout.pane_ids().len())
+        .sum();
+    revision = mux_list_mix_u64(revision, pane_count as u64);
+    for window in &session.windows {
+        for pane_id in window.layout.pane_ids() {
+            if let Some(pane) = inner.panes.get(&pane_id) {
+                revision = mux_list_mix_u64(revision, pane_info_revision(pane, Some(&window.id)));
+            }
+        }
+    }
+    revision
+}
+
+fn inspect_session(state: &Arc<ServerState>, target: &str) -> Result<SessionInspection> {
+    let id = resolve_session(state, Some(target))?;
+    let inner = state.inner.read().unwrap();
+    let session = inner
+        .sessions
+        .get(&id)
+        .ok_or_else(|| eyre!("session not found: {target}"))?;
+    Ok(build_session_inspection(&inner, session))
+}
+
+fn inspect_session_conditional(
+    state: &Arc<ServerState>,
+    target: &str,
+    since_revision: u64,
+) -> Result<SessionInspectionResult> {
+    let id = resolve_session(state, Some(target))?;
+    let inner = state.inner.read().unwrap();
+    let session = inner
+        .sessions
+        .get(&id)
+        .ok_or_else(|| eyre!("session not found: {target}"))?;
+    let revision = session_inspection_revision(&inner, session);
+    if since_revision == revision {
+        return Ok(SessionInspectionResult {
+            revision,
+            unchanged: true,
+            inspection: None,
+        });
+    }
+    Ok(SessionInspectionResult {
+        revision,
+        unchanged: false,
+        inspection: Some(build_session_inspection(&inner, session)),
     })
 }
 
@@ -2226,18 +2432,10 @@ fn list_windows_conditional(
     revision = mux_list_mix_bytes(revision, session.id.as_str().as_bytes());
     revision = mux_list_mix_u64(revision, session.windows.len() as u64);
     for (index, window) in session.windows.iter().enumerate() {
-        revision = mux_list_mix_bytes(revision, window.id.as_str().as_bytes());
-        revision = mux_list_mix_u64(revision, u64::from(window.label.is_some()));
-        if let Some(label) = window.label.as_ref() {
-            revision = mux_list_mix_bytes(revision, label.as_bytes());
-        }
-        revision = mux_list_mix_u64(revision, u64::from(index == session.active_window));
-        revision = mux_list_mix_bytes(revision, window.focused.as_str().as_bytes());
-        let panes = window.layout.pane_ids();
-        revision = mux_list_mix_u64(revision, panes.len() as u64);
-        for pane in panes {
-            revision = mux_list_mix_bytes(revision, pane.as_str().as_bytes());
-        }
+        revision = mux_list_mix_u64(
+            revision,
+            window_info_revision(window, index == session.active_window),
+        );
     }
     if since_revision == revision {
         return Ok(WindowListResult {
@@ -2276,6 +2474,67 @@ fn mux_list_mix_u64(revision: u64, value: u64) -> u64 {
     mux_list_mix_bytes(revision, &value.to_le_bytes())
 }
 
+fn mux_list_mix_optional_str(mut revision: u64, value: Option<&str>) -> u64 {
+    revision = mux_list_mix_u64(revision, u64::from(value.is_some()));
+    if let Some(value) = value {
+        revision = mux_list_mix_bytes(revision, value.as_bytes());
+    }
+    revision
+}
+
+fn session_info_revision(session: &Session) -> u64 {
+    let mut revision = 0x9e3779b97f4a7c15_u64;
+    revision = mux_list_mix_bytes(revision, session.id.as_str().as_bytes());
+    revision = mux_list_mix_optional_str(revision, session.label.as_deref());
+    revision = mux_list_mix_u64(revision, session.windows.len() as u64);
+    let panes: usize = session
+        .windows
+        .iter()
+        .map(|window| window.layout.pane_ids().len())
+        .sum();
+    mux_list_mix_u64(revision, panes as u64)
+}
+
+fn window_info_revision(window: &Window, active: bool) -> u64 {
+    let mut revision = 0x9e3779b97f4a7c15_u64;
+    revision = mux_list_mix_bytes(revision, window.id.as_str().as_bytes());
+    revision = mux_list_mix_optional_str(revision, window.label.as_deref());
+    revision = mux_list_mix_u64(revision, u64::from(active));
+    revision = mux_list_mix_bytes(revision, window.focused.as_str().as_bytes());
+    let panes = window.layout.pane_ids();
+    revision = mux_list_mix_u64(revision, panes.len() as u64);
+    for pane in panes {
+        revision = mux_list_mix_bytes(revision, pane.as_str().as_bytes());
+    }
+    revision
+}
+
+fn pane_info_revision(pane: &Arc<PaneHandle>, window: Option<&WindowId>) -> u64 {
+    let mut revision = 0x9e3779b97f4a7c15_u64;
+    revision = mux_list_mix_bytes(revision, pane.id.as_str().as_bytes());
+    revision = mux_list_mix_bytes(revision, pane.session_id().as_str().as_bytes());
+    revision = mux_list_mix_optional_str(revision, window.map(|id| id.as_str()));
+    revision = mux_list_mix_optional_str(revision, pane.label.read().unwrap().as_deref());
+    {
+        let core = pane.core.lock().unwrap();
+        let (status, status_code) = match core.status {
+            PaneStatus::Running => (0_u64, 0_u64),
+            PaneStatus::Exited(code) => (1_u64, code as u32 as u64),
+            PaneStatus::Closed => (2_u64, 0_u64),
+        };
+        revision = mux_list_mix_u64(revision, status);
+        revision = mux_list_mix_u64(revision, status_code);
+        revision = mux_list_mix_u64(revision, u64::from(core.rows));
+        revision = mux_list_mix_u64(revision, u64::from(core.cols));
+        revision = mux_list_mix_u64(revision, core.output_bytes);
+        revision = mux_list_mix_optional_str(revision, core.title.as_deref());
+    }
+    mux_list_mix_u64(
+        revision,
+        u64::from(pane.input_locked.load(Ordering::Relaxed)),
+    )
+}
+
 fn pane_list_scope(
     state: &Arc<ServerState>,
     session_target: Option<&str>,
@@ -2299,50 +2558,13 @@ fn pane_list_revision(inner: &Inner, session_id: Option<&SessionId>) -> u64 {
             continue;
         }
         pane_count += 1;
-        let pane_session = pane.session_id();
-        let window = inner.sessions.get(&pane_session).and_then(|session| {
+        let window = inner.sessions.get(&pane.session_id()).and_then(|session| {
             session
                 .windows
                 .iter()
                 .find(|window| window.layout.contains(&pane.id))
         });
-        let mut pane_revision = 0x9e3779b97f4a7c15_u64;
-        pane_revision = mux_list_mix_bytes(pane_revision, pane.id.as_str().as_bytes());
-        pane_revision = mux_list_mix_bytes(pane_revision, pane_session.as_str().as_bytes());
-        if let Some(window) = window {
-            pane_revision = mux_list_mix_bytes(pane_revision, window.id.as_str().as_bytes());
-        }
-        {
-            let label = pane.label.read().unwrap();
-            pane_revision = mux_list_mix_u64(pane_revision, u64::from(label.is_some()));
-            if let Some(label) = label.as_ref() {
-                pane_revision = mux_list_mix_bytes(pane_revision, label.as_bytes());
-            }
-        }
-        {
-            let core = pane.core.lock().unwrap();
-            let (status, status_code) = match core.status {
-                PaneStatus::Running => (0_u64, 0_u64),
-                PaneStatus::Exited(code) => (1_u64, code as u32 as u64),
-                PaneStatus::Closed => (2_u64, 0_u64),
-            };
-            pane_revision = mux_list_mix_u64(pane_revision, status);
-            pane_revision = mux_list_mix_u64(pane_revision, status_code);
-            pane_revision = mux_list_mix_u64(pane_revision, u64::from(core.rows));
-            pane_revision = mux_list_mix_u64(pane_revision, u64::from(core.cols));
-            pane_revision = mux_list_mix_u64(pane_revision, core.output_bytes);
-            pane_revision = mux_list_mix_u64(pane_revision, u64::from(core.title.is_some()));
-            if let Some(title) = core.title.as_ref() {
-                pane_revision = mux_list_mix_bytes(pane_revision, title.as_bytes());
-            }
-        }
-        pane_revision = mux_list_mix_u64(
-            pane_revision,
-            u64::from(pane.input_locked.load(Ordering::Relaxed)),
-        );
-        if let Some(session) = inner.sessions.get(&pane_session) {
-            pane_revision = mux_list_mix_u64(pane_revision, session.revision);
-        }
+        let pane_revision = pane_info_revision(pane, window.map(|window| &window.id));
         revision = revision.wrapping_add(pane_revision);
     }
     mux_list_mix_u64(revision, pane_count)
@@ -2446,6 +2668,39 @@ fn inspect_pane(
         })
         .map(|window| window.id.clone());
     Ok(pane.info(window))
+}
+
+fn inspect_pane_conditional(
+    state: &Arc<ServerState>,
+    target: &str,
+    session: Option<String>,
+    since_revision: u64,
+) -> Result<crate::wire::PaneInspectionResult> {
+    let pane = resolve_pane(state, Some(target), session.as_deref())?;
+    let inner = state.inner.read().unwrap();
+    let window = inner
+        .sessions
+        .get(&pane.session_id())
+        .and_then(|session| {
+            session
+                .windows
+                .iter()
+                .find(|window| window.layout.contains(&pane.id))
+        })
+        .map(|window| window.id.clone());
+    let revision = pane_info_revision(&pane, window.as_ref());
+    if since_revision == revision {
+        return Ok(crate::wire::PaneInspectionResult {
+            revision,
+            unchanged: true,
+            pane: None,
+        });
+    }
+    Ok(crate::wire::PaneInspectionResult {
+        revision,
+        unchanged: false,
+        pane: Some(pane.info(window)),
+    })
 }
 
 fn process_cwd(pid: u32) -> Option<String> {
@@ -4123,12 +4378,34 @@ mod tests {
     }
 
     #[test]
-    fn osc52_paste_replies_with_the_shared_clipboard() {
-        let clipboard = Arc::new(RwLock::new(Some(ClipboardData {
+    fn clipboard_revisions_hash_the_returned_contents() {
+        let first = ClipboardData {
             selection: "c".into(),
-            bytes: bytes::Bytes::from_static(b"paste me"),
+            bytes: bytes::Bytes::from_static(b"first"),
             updated_at: chrono::Utc::now(),
-        })));
+        };
+        let second = ClipboardData {
+            bytes: bytes::Bytes::from_static(b"second"),
+            ..first.clone()
+        };
+        assert_ne!(clipboard_revision(Some(&first)), 1);
+        assert_ne!(
+            clipboard_revision(Some(&first)),
+            clipboard_revision(Some(&second))
+        );
+        assert_eq!(clipboard_revision(None), 1);
+    }
+
+    #[test]
+    fn osc52_paste_replies_with_the_shared_clipboard() {
+        let clipboard = Arc::new(RwLock::new(ClipboardStore {
+            data: Some(ClipboardData {
+                selection: "c".into(),
+                bytes: bytes::Bytes::from_static(b"paste me"),
+                updated_at: chrono::Utc::now(),
+            }),
+            revision: 1,
+        }));
         let mut parser = vt100::Parser::new_with_callbacks(
             24,
             80,
@@ -4142,7 +4419,7 @@ mod tests {
 
     #[test]
     fn oversized_osc52_copies_are_ignored() {
-        let clipboard = Arc::new(RwLock::new(None));
+        let clipboard = Arc::new(RwLock::new(ClipboardStore::default()));
         let mut parser = vt100::Parser::new_with_callbacks(
             24,
             80,
@@ -4155,7 +4432,7 @@ mod tests {
         sequence.extend_from_slice(payload.as_bytes());
         sequence.push(b'\x07');
         parser.process(&sequence);
-        assert!(clipboard.read().unwrap().is_none());
+        assert!(clipboard.read().unwrap().data.is_none());
     }
 
     #[test]
