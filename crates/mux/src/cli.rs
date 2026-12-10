@@ -1841,7 +1841,12 @@ mod tests {
                 label: Some("large-input".into()),
                 window_label: None,
                 spawn: SpawnRequest {
-                    argv: vec!["/bin/bash".into()],
+                    argv: vec![
+                        "/bin/bash".into(),
+                        "-c".into(),
+                        "stty -echo 2>/dev/null; exec env PS1='bash-test$ ' /bin/bash --norc"
+                            .into(),
+                    ],
                     cwd: None,
                     keep_open: false,
                     shell: None,
@@ -1858,17 +1863,11 @@ mod tests {
             panic!("unexpected response");
         };
         let session = created.session_id.to_string();
-        let mut bytes = vec![b'#'; DIRECT_INPUT_MIN_BYTES];
-        bytes.extend_from_slice(b"\necho large-direct-ok\n");
-        input(&client, Some("shell".into()), Some(session.clone()), &bytes)
-            .await
-            .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
+        async fn capture_text(client: &MuxClient, session: &str) -> String {
             let Response::Capture(capture) = client
                 .request(Request::Capture {
                     pane: Some("shell".into()),
-                    session: Some(session.clone()),
+                    session: Some(session.to_owned()),
                     window: None,
                     format: crate::model::CaptureFormat::Text,
                     trim: true,
@@ -1882,7 +1881,25 @@ mod tests {
             let text = base64::engine::general_purpose::STANDARD
                 .decode(&capture.bytes_base64)
                 .unwrap();
-            let text = String::from_utf8_lossy(&text);
+            String::from_utf8_lossy(&text).into_owned()
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let text = capture_text(&client, &session).await;
+            if text.contains("bash-test$") {
+                break;
+            }
+            assert!(Instant::now() < deadline, "shell prompt missing: {text}");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let mut bytes = vec![b'#'; DIRECT_INPUT_MIN_BYTES];
+        bytes.extend_from_slice(b"\necho large-direct-ok\n");
+        input(&client, Some("shell".into()), Some(session.clone()), &bytes)
+            .await
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let text = capture_text(&client, &session).await;
             if text.contains("large-direct-ok") {
                 break;
             }

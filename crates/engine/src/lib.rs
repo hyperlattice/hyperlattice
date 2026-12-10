@@ -7,6 +7,7 @@ pub mod history;
 pub mod live;
 pub mod process;
 pub mod spend;
+pub mod worktree;
 
 use hl_core::{EngineCommand, EngineEvent};
 use tokio::sync::mpsc;

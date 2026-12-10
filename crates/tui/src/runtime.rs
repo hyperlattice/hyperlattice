@@ -1116,7 +1116,7 @@ async fn version(provider: ProviderId) -> String {
 }
 
 fn git_command(cwd: &Path) -> std::process::Command {
-    let mut command = std::process::Command::new("git");
+    let mut command = hl_engine::process::git_command();
     command.current_dir(cwd).args([
         "--no-pager",
         "--no-optional-locks",
@@ -1413,7 +1413,7 @@ fn git_patch(cwd: &Path, file: &review::Change) -> Result<String, String> {
 }
 
 fn git_project_files(cwd: &Path, limit: usize) -> Option<Vec<String>> {
-    let mut child = std::process::Command::new("git")
+    let mut child = hl_engine::process::git_command()
         .args([
             "ls-files",
             "--cached",

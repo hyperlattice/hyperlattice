@@ -2,6 +2,7 @@ use base64::Engine as _;
 use hl_mux::client::MuxClient;
 use hl_mux::server::run_server;
 use hl_mux::wire::{Request, Response, SpawnRequest};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
@@ -258,8 +259,15 @@ async fn pane_cwd_tracks_shell_directory_changes() {
         else {
             panic!("unexpected response");
         };
-        if cwd.live && cwd.cwd == "/tmp" {
-            assert_eq!(cwd.pid.is_some(), cfg!(target_os = "linux"));
+        let expected = std::fs::canonicalize("/tmp")
+            .unwrap_or_else(|_| PathBuf::from("/tmp"))
+            .display()
+            .to_string();
+        if cwd.live && cwd.cwd == expected {
+            assert_eq!(
+                cwd.pid.is_some(),
+                cfg!(any(target_os = "linux", target_os = "macos"))
+            );
             break;
         }
         assert!(

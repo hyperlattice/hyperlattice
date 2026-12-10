@@ -1221,7 +1221,25 @@ fn rss_bytes() -> Option<u64> {
             .ok()?;
         value.checked_mul(1024)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        let output = std::process::Command::new("/bin/ps")
+            .args(["-o", "rss=", "-p", &std::process::id().to_string()])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let kb = String::from_utf8(output.stdout)
+            .ok()?
+            .trim()
+            .parse::<u64>()
+            .ok()?;
+        kb.checked_mul(1024)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         None
     }
@@ -1890,7 +1908,15 @@ fn build_command(spec: &crate::model::CommandSpec) -> Result<CommandBuilder> {
         if spec.shell_none {
             bail!("--shell=none requires a command");
         }
-        CommandBuilder::new(shell)
+        let mut command = CommandBuilder::new(shell.clone());
+        if cfg!(target_os = "macos")
+            && Path::new(&shell)
+                .file_name()
+                .is_some_and(|name| name == "bash")
+        {
+            command.arg("-l");
+        }
+        command
     } else if spec.shell_none {
         let program = spec.argv.first().unwrap();
         let mut command = CommandBuilder::new(program);
@@ -2540,11 +2566,78 @@ fn process_cwd(pid: u32) -> Option<String> {
             .ok()
             .map(|path| path.display().to_string())
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        let output = std::process::Command::new("/usr/sbin/lsof")
+            .args(["-a", "-p", &pid.to_string(), "-d", "cwd", "-Fn"])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        output
+            .stdout
+            .split(|byte| *byte == b'\n')
+            .filter_map(|line| line.strip_prefix(b"n"))
+            .filter(|path| !path.is_empty())
+            .find_map(unescape_lsof_path)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = pid;
         None
     }
+}
+
+#[cfg(target_os = "macos")]
+fn unescape_lsof_path(bytes: &[u8]) -> Option<String> {
+    fn hex(byte: u8) -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            b'A'..=b'F' => Some(byte - b'A' + 10),
+            _ => None,
+        }
+    }
+
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] != b'\\' {
+            out.push(bytes[index]);
+            index += 1;
+            continue;
+        }
+        let escaped = *bytes.get(index + 1)?;
+        match escaped {
+            b'\\' => {
+                out.push(b'\\');
+                index += 2;
+            }
+            b'n' => {
+                out.push(b'\n');
+                index += 2;
+            }
+            b'r' => {
+                out.push(b'\r');
+                index += 2;
+            }
+            b't' => {
+                out.push(b'\t');
+                index += 2;
+            }
+            b'x' => {
+                let high = hex(*bytes.get(index + 2)?)?;
+                let low = hex(*bytes.get(index + 3)?)?;
+                out.push(high * 16 + low);
+                index += 4;
+            }
+            _ => return None,
+        }
+    }
+    Some(String::from_utf8_lossy(&out).into_owned())
 }
 
 fn pane_cwd(
@@ -4316,6 +4409,61 @@ mod tests {
         let first = window.previous_focused.clone().unwrap();
         window.focus_pane(&first);
         assert_eq!(window.zoomed, None);
+    }
+
+    #[test]
+    fn macos_bash_shells_start_as_login_shells() {
+        let command = build_command(&crate::model::CommandSpec {
+            argv: Vec::new(),
+            shell: Some("/bin/bash".into()),
+            shell_none: false,
+            interactive: false,
+            env: Vec::new(),
+        })
+        .unwrap();
+        let has_login = command.get_argv().iter().any(|arg| arg == "-l");
+        assert_eq!(has_login, cfg!(target_os = "macos"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_reports_process_memory_and_current_directory() {
+        assert!(rss_bytes().is_some());
+        assert!(process_cwd(std::process::id()).is_some());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn lsof_path_unescaping_preserves_bytes() {
+        assert_eq!(
+            unescape_lsof_path(b"/tmp/caf\\xc3\\xa9/back\\\\slash"),
+            Some("/tmp/caf\u{e9}/back\\slash".to_owned())
+        );
+        assert_eq!(
+            unescape_lsof_path(b"/tmp/new\\nline"),
+            Some("/tmp/new\nline".to_owned())
+        );
+        assert_eq!(unescape_lsof_path(b"/tmp/bad\\q"), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_current_directory_preserves_unicode_paths() {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = root.path().join("caf\u{e9}");
+        std::fs::create_dir(&cwd).unwrap();
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "sleep 5"])
+            .current_dir(&cwd)
+            .spawn()
+            .unwrap();
+        let reported = process_cwd(child.id());
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(
+            reported.as_deref().map(Path::new),
+            std::fs::canonicalize(&cwd).ok().as_deref()
+        );
     }
 
     #[test]
