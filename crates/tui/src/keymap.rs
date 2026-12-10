@@ -501,6 +501,42 @@ const DEFAULTS: &[(&str, &str, Option<&str>, Option<&str>)] = &[
         None,
         Some("terminalFocus || paneFocus"),
     ),
+    (
+        "shift+pageup",
+        "terminal.scrollPageUp",
+        None,
+        Some("terminalFocus"),
+    ),
+    (
+        "shift+pagedown",
+        "terminal.scrollPageDown",
+        None,
+        Some("terminalFocus"),
+    ),
+    (
+        "alt+shift+u",
+        "terminal.scrollPageUp",
+        None,
+        Some("terminalFocus"),
+    ),
+    (
+        "alt+shift+d",
+        "terminal.scrollPageDown",
+        None,
+        Some("terminalFocus"),
+    ),
+    (
+        "ctrl+shift+home",
+        "terminal.scrollStart",
+        None,
+        Some("terminalFocus"),
+    ),
+    (
+        "ctrl+shift+end",
+        "terminal.scrollLatest",
+        None,
+        Some("terminalFocus"),
+    ),
     ("alt+shift+c", "terminal.copy", None, Some("terminalFocus")),
     (
         "alt+shift+x",
