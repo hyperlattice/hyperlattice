@@ -344,6 +344,35 @@ impl ContextStore {
         handoff: &HandoffRecord,
         worker_label: &WorkerLabel,
     ) -> Result<Vec<OwnershipEditOverlap>> {
+        let mut overlaps = self.record_handoff_with_overlap_fold(
+            scope,
+            handoff,
+            worker_label,
+            Vec::new(),
+            |mut overlaps, overlap| {
+                overlaps.push(overlap);
+                overlaps
+            },
+        )?;
+        overlaps.sort_by(|first, second| {
+            (&first.worker.0, &first.owned_glob, &first.changed_file).cmp(&(
+                &second.worker.0,
+                &second.owned_glob,
+                &second.changed_file,
+            ))
+        });
+        Ok(overlaps)
+    }
+
+    /// Folds edit overlaps inside the handoff write transaction; keep the callback fast and nonblocking.
+    pub fn record_handoff_with_overlap_fold<T>(
+        &mut self,
+        scope: ContextScope,
+        handoff: &HandoffRecord,
+        worker_label: &WorkerLabel,
+        init: T,
+        fold: impl FnMut(T, OwnershipEditOverlap) -> T,
+    ) -> Result<T> {
         if handoff.worker.0.is_nil() {
             return Err(invalid("handoff worker cannot be the nil UUID"));
         }
@@ -363,12 +392,14 @@ impl ContextStore {
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let overlaps = collect_ownership_edit_overlaps_in(
+        let overlaps = fold_ownership_edit_overlaps_in(
             &transaction,
             scope,
             &handoff.changed_files,
             None,
             Some(&handoff.worker),
+            init,
+            fold,
         )?;
         transaction.execute(
             "INSERT INTO handoffs(
@@ -422,6 +453,33 @@ impl ContextStore {
         scope: ContextScope,
         ownership: &OwnershipRecord,
     ) -> Result<Vec<OwnershipOverlap>> {
+        let mut overlaps = self.claim_ownership_with_overlap_fold(
+            scope,
+            ownership,
+            Vec::new(),
+            |mut overlaps, overlap| {
+                overlaps.push(overlap);
+                overlaps
+            },
+        )?;
+        overlaps.sort_by(|first, second| {
+            (&first.worker.0, &first.owned_glob, &first.requested_glob).cmp(&(
+                &second.worker.0,
+                &second.owned_glob,
+                &second.requested_glob,
+            ))
+        });
+        Ok(overlaps)
+    }
+
+    /// Folds overlaps inside the ownership write transaction; keep the callback fast and nonblocking.
+    pub fn claim_ownership_with_overlap_fold<T>(
+        &mut self,
+        scope: ContextScope,
+        ownership: &OwnershipRecord,
+        init: T,
+        fold: impl FnMut(T, OwnershipOverlap) -> T,
+    ) -> Result<T> {
         if ownership.worker.0.is_nil() {
             return Err(invalid("ownership worker cannot be the nil UUID"));
         }
@@ -471,11 +529,13 @@ impl ContextStore {
             .iter()
             .map(|glob| glob.to_string())
             .collect::<Vec<_>>();
-        let overlaps = collect_ownership_overlaps_in(
+        let overlaps = fold_ownership_overlaps_in(
             &transaction,
             scope,
             &requested_globs,
             Some(&ownership.worker),
+            init,
+            fold,
         )?;
         transaction.execute(
             "INSERT INTO ownership(

@@ -872,6 +872,7 @@ pub fn update_json(update: &ContextUpdate) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::Utc;
     use hl_core::{OrchestrationRunId, ProjectId};
 
     fn scope() -> ContextScope {
@@ -1426,6 +1427,27 @@ mod tests {
     }
 
     #[test]
+    fn claim_ownership_streams_atomic_overlap_results() {
+        let (_dir, mut store) = store();
+        store
+            .set_ownership(scope(), &ownership_record("worker-a", &["src/**"]))
+            .unwrap();
+        let rows = store
+            .claim_ownership_with_overlap_fold(
+                scope(),
+                &ownership_record("worker-b", &["src/lib.rs"]),
+                0usize,
+                |rows, overlap| {
+                    assert_eq!(overlap.owned_glob, "src/**");
+                    rows + 1
+                },
+            )
+            .unwrap();
+        assert_eq!(rows, 1);
+        assert_eq!(store.ownership(scope()).unwrap().len(), 2);
+    }
+
+    #[test]
     fn ownership_overlaps_detect_nested_claims_and_exclude_current_worker() {
         let (_dir, mut store) = store();
         for (worker, glob) in [
@@ -1517,6 +1539,32 @@ mod tests {
             .record_handoff_with_overlaps(scope(), &handoff, &handoff_label)
             .unwrap();
         assert_eq!(overlaps.len(), 1);
+        assert_eq!(store.handoffs(scope()).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn record_handoff_streams_atomic_edit_overlap_results() {
+        let (_dir, mut store) = store();
+        store
+            .set_ownership(scope(), &ownership_record("worker-a", &["src/**"]))
+            .unwrap();
+        let (worker, label) = labeled_worker("worker-b");
+        let handoff = HandoffRecord {
+            worker,
+            summary: "summary".into(),
+            changed_files: vec![PathBuf::from("src/lib.rs")],
+            branch: None,
+            verification_status: VerificationStatus::Ok,
+            open_questions: Vec::new(),
+            updated_at: Utc::now(),
+        };
+        let rows = store
+            .record_handoff_with_overlap_fold(scope(), &handoff, &label, 0usize, |rows, overlap| {
+                assert_eq!(overlap.owned_glob, "src/**");
+                rows + 1
+            })
+            .unwrap();
+        assert_eq!(rows, 1);
         assert_eq!(store.handoffs(scope()).unwrap().len(), 1);
     }
 
