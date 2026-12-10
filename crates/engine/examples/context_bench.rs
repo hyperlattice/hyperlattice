@@ -196,9 +196,9 @@ fn seed_handoffs(root: &Path, handoffs: usize, summary_len: usize) -> Result<Str
         let mut insert = transaction
             .prepare(
                 "INSERT INTO handoffs(
-                    scope, worker, summary, summary_preview, changed_files_json, branch,
+                    scope, worker, worker_label, summary, summary_preview, changed_files_json, branch,
                     verification_status, open_questions_json, updated_at
-                 ) VALUES (?1, ?2, ?3, substr(?3, 1, 160), '[]', NULL, 'ok', '[]', ?4)
+                 ) VALUES (?1, ?2, ?3, ?4, substr(?4, 1, 160), '[]', NULL, 'ok', '[]', ?5)
                  ON CONFLICT(scope, worker) DO UPDATE SET
                     summary = excluded.summary,
                     summary_preview = excluded.summary_preview,
@@ -211,6 +211,7 @@ fn seed_handoffs(root: &Path, handoffs: usize, summary_len: usize) -> Result<Str
             insert
                 .execute(params![
                     scope,
+                    format!("00000000-0000-0000-0000-{index:012x}"),
                     format!("worker-{index:08}"),
                     summary,
                     index as i64
