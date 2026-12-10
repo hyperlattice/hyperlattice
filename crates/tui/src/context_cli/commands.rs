@@ -109,42 +109,80 @@ pub(super) fn list(
     prefix: Vec<String>,
     after: Option<String>,
     limit: Option<usize>,
+    count: bool,
 ) -> Result<()> {
     let scope = scope.resolve()?;
+    if count {
+        if values || after.is_some() || limit.is_some() {
+            bail!("--count cannot be combined with --values, --after, or --limit");
+        }
+        let all = [String::new()];
+        let prefixes = if key.is_empty() && prefix.is_empty() {
+            &all[..]
+        } else {
+            &prefix[..]
+        };
+        let count = store
+            .count_entry_keys_and_prefixes(scope, &key, prefixes)
+            .map_err(|error| eyre!("{error}"))?;
+        if json {
+            print_json_line(&serde_json::json!({ "count": count }))?;
+        } else {
+            println!("{count}");
+        }
+        return Ok(());
+    }
     let paged = !key.is_empty() || !prefix.is_empty() || after.is_some() || limit.is_some();
     if paged {
+        let limit = limit.unwrap_or(100);
         if values {
-            bail!("--values cannot be combined with --key, --prefix, --after, or --limit");
-        }
-        let entries = if key.is_empty() && prefix.is_empty() {
-            store
-                .entry_summary_page(scope, None, after.as_deref(), limit.unwrap_or(100))
-                .map_err(|error| eyre!("{error}"))?
-        } else if key.is_empty() {
-            store
-                .entry_summary_page_prefixes(scope, &prefix, after.as_deref(), limit.unwrap_or(100))
-                .map_err(|error| eyre!("{error}"))?
-        } else {
-            store
-                .entry_summary_page_keys_and_prefixes(
-                    scope,
-                    &key,
-                    &prefix,
-                    after.as_deref(),
-                    limit.unwrap_or(100),
-                )
-                .map_err(|error| eyre!("{error}"))?
-        };
-        for entry in entries {
-            if json {
-                print_json_line(&entry)?;
+            let entries = if key.is_empty() && prefix.is_empty() {
+                store
+                    .entry_page(scope, None, after.as_deref(), limit)
+                    .map_err(|error| eyre!("{error}"))?
+            } else if key.is_empty() {
+                store
+                    .entry_page_prefixes(scope, &prefix, after.as_deref(), limit)
+                    .map_err(|error| eyre!("{error}"))?
             } else {
-                writeln!(
-                    std::io::stdout().lock(),
-                    "{}\tv{}",
-                    entry.key,
-                    entry.version
-                )?;
+                store
+                    .entry_page_keys_and_prefixes(scope, &key, &prefix, after.as_deref(), limit)
+                    .map_err(|error| eyre!("{error}"))?
+            };
+            for entry in entries {
+                print_json_line(&entry)?;
+            }
+        } else {
+            let entries = if key.is_empty() && prefix.is_empty() {
+                store
+                    .entry_summary_page(scope, None, after.as_deref(), limit)
+                    .map_err(|error| eyre!("{error}"))?
+            } else if key.is_empty() {
+                store
+                    .entry_summary_page_prefixes(scope, &prefix, after.as_deref(), limit)
+                    .map_err(|error| eyre!("{error}"))?
+            } else {
+                store
+                    .entry_summary_page_keys_and_prefixes(
+                        scope,
+                        &key,
+                        &prefix,
+                        after.as_deref(),
+                        limit,
+                    )
+                    .map_err(|error| eyre!("{error}"))?
+            };
+            for entry in entries {
+                if json {
+                    print_json_line(&entry)?;
+                } else {
+                    writeln!(
+                        std::io::stdout().lock(),
+                        "{}\tv{}",
+                        entry.key,
+                        entry.version
+                    )?;
+                }
             }
         }
     } else if json {
