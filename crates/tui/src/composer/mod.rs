@@ -3161,6 +3161,8 @@ const SLASH_NAMES: &[(&str, &str)] = &[
     ("untag", "session.untag"),
     ("filter-tag", "sidebar.filterTag"),
     ("session", "session.info"),
+    ("snooze", "session.snooze"),
+    ("wake", "session.wake"),
     ("archive", "session.archive"),
     ("unarchive", "session.unarchive"),
     ("archive-read", "sidebar.archiveRead"),
