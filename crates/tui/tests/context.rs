@@ -491,3 +491,62 @@ fn watch_can_coalesce_repeated_subjects() {
     assert_eq!(events.len(), 1);
     assert_eq!(events[0]["subject"], "beta");
 }
+
+#[test]
+fn watch_can_filter_one_entry_key() {
+    let dir = tempfile::tempdir().unwrap();
+    for (key, value) in [("alpha", "first"), ("beta", "value"), ("alpha", "second")] {
+        assert_ok(&context(
+            dir.path(),
+            "worker-a",
+            &["set", key, value, "--run", RUN],
+        ));
+    }
+
+    let output = context(
+        dir.path(),
+        "reader",
+        &[
+            "watch", "--run", RUN, "--after", "0", "--once", "--json", "--key", "alpha",
+        ],
+    );
+    assert_ok(&output);
+    let events = json_lines(&output);
+    assert_eq!(events.len(), 2);
+    assert!(events.iter().all(|event| event["subject"] == "alpha"));
+
+    let output = context(
+        dir.path(),
+        "reader",
+        &[
+            "watch",
+            "--run",
+            RUN,
+            "--after",
+            "0",
+            "--once",
+            "--json",
+            "--key",
+            "alpha",
+            "--coalesce",
+        ],
+    );
+    assert_ok(&output);
+    let events = json_lines(&output);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["sequence"], 3);
+
+    let output = context(
+        dir.path(),
+        "reader",
+        &[
+            "watch", "--run", RUN, "--after", "0", "--once", "--key", "alpha", "--kind", "brief",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("--key can only be combined with --kind entry"),
+        "{stderr}"
+    );
+}

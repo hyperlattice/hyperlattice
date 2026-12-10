@@ -189,28 +189,9 @@ impl ContextStore {
         )?;
         let rows = statement.query_map(
             params![scope.storage_key(), after_sequence as i64, limit as i64],
-            |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, Option<String>>(2)?,
-                    row.get::<_, Option<String>>(3)?,
-                    row.get::<_, i64>(4)?,
-                ))
-            },
+            update_row,
         )?;
-        rows.map(|row| {
-            let (sequence, kind, key, worker, updated_at) = row?;
-            Ok(ContextUpdate {
-                sequence: sequence as u64,
-                scope,
-                kind: parse_update_kind(&kind)?,
-                subject: key.map(|key| shared_text(&key)),
-                worker: parse_optional_worker_id(worker)?,
-                updated_at: time(updated_at),
-            })
-        })
-        .collect()
+        rows.map(|row| decode_update(scope, row?)).collect()
     }
 
     pub fn updates_since_kind(
@@ -234,28 +215,68 @@ impl ContextStore {
                 after_sequence as i64,
                 limit as i64
             ],
-            |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, Option<String>>(2)?,
-                    row.get::<_, Option<String>>(3)?,
-                    row.get::<_, i64>(4)?,
-                ))
-            },
+            update_row,
         )?;
-        rows.map(|row| {
-            let (sequence, kind, key, worker, updated_at) = row?;
-            Ok(ContextUpdate {
-                sequence: sequence as u64,
-                scope,
-                kind: parse_update_kind(&kind)?,
-                subject: key.map(|key| shared_text(&key)),
-                worker: parse_optional_worker_id(worker)?,
-                updated_at: time(updated_at),
-            })
-        })
-        .collect()
+        rows.map(|row| decode_update(scope, row?)).collect()
+    }
+
+    pub fn entry_updates_since(
+        &self,
+        scope: ContextScope,
+        key: &str,
+        after_sequence: u64,
+        limit: usize,
+    ) -> Result<Vec<ContextUpdate>> {
+        validate_key(key)?;
+        let mut statement = self.connection.prepare_cached(
+            "SELECT id, kind, key, worker, updated_at
+             FROM context_events INDEXED BY context_events_scope_key_id
+             WHERE scope = ?1 AND key = ?2 AND kind = 'entry' AND id > ?3
+             ORDER BY id
+             LIMIT ?4",
+        )?;
+        let rows = statement.query_map(
+            params![
+                scope.storage_key(),
+                key,
+                after_sequence as i64,
+                limit as i64
+            ],
+            update_row,
+        )?;
+        rows.map(|row| decode_update(scope, row?)).collect()
+    }
+
+    pub fn coalesced_entry_updates_since(
+        &self,
+        scope: ContextScope,
+        key: &str,
+        after_sequence: u64,
+        limit: usize,
+    ) -> Result<Vec<ContextUpdate>> {
+        validate_key(key)?;
+        let mut statement = self.connection.prepare_cached(
+            "SELECT e.id, e.kind, e.key, e.worker, e.updated_at
+             FROM context_latest_events latest
+             JOIN context_events e ON e.id = latest.id
+             WHERE latest.scope = ?1
+                AND latest.kind = 'entry'
+                AND latest.subject_key = ?2
+                AND latest.subject_worker = ''
+                AND latest.id > ?3
+             ORDER BY e.id
+             LIMIT ?4",
+        )?;
+        let rows = statement.query_map(
+            params![
+                scope.storage_key(),
+                key,
+                after_sequence as i64,
+                limit as i64
+            ],
+            update_row,
+        )?;
+        rows.map(|row| decode_update(scope, row?)).collect()
     }
 
     pub fn coalesced_updates_since(
@@ -306,27 +327,8 @@ impl ContextStore {
         ));
         bindings.push((limit as i64).into());
         let mut statement = self.connection.prepare_cached(&sql)?;
-        let rows = statement.query_map(params_from_iter(bindings), |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, Option<String>>(2)?,
-                row.get::<_, Option<String>>(3)?,
-                row.get::<_, i64>(4)?,
-            ))
-        })?;
-        rows.map(|row| {
-            let (sequence, kind, key, worker, updated_at) = row?;
-            Ok(ContextUpdate {
-                sequence: sequence as u64,
-                scope,
-                kind: parse_update_kind(&kind)?,
-                subject: key.map(|key| shared_text(&key)),
-                worker: parse_optional_worker_id(worker)?,
-                updated_at: time(updated_at),
-            })
-        })
-        .collect()
+        let rows = statement.query_map(params_from_iter(bindings), update_row)?;
+        rows.map(|row| decode_update(scope, row?)).collect()
     }
 
     pub fn latest_sequence(&self, scope: ContextScope) -> Result<u64> {
