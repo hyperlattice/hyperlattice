@@ -30,6 +30,7 @@ const OPTIONS_FILE: &str = "agent-options.json";
 const ARCHIVED_FILE: &str = "archived-sessions.json";
 const MAX_PROJECT_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
 const DEVIN_BACKUP: &str = "credentials.hyperlattice-backup.toml";
+const DEVIN_SWAP_OWNER: &str = "credentials.hyperlattice-signing-in";
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct SavedOptions {
@@ -144,6 +145,7 @@ enum Pending {
 struct Swap {
     cli: PathBuf,
     backup: PathBuf,
+    owner: PathBuf,
     target: PathBuf,
 }
 
@@ -1973,168 +1975,206 @@ impl Live {
 
     fn handle_notice(&mut self, notice: SessionNotice) {
         match notice {
-            SessionNotice::Bound { session, native_id } => {
-                let mut archived = None;
-                if let Some(entry) = self.sessions.get_mut(&session) {
-                    entry.native = Some(native_id.clone());
-                    entry.fork = None;
-                    let account = entry.account;
-                    archived = entry.meta.archived.then(|| native_id.clone());
-                    if account != AccountSlot::DevinMain.id()
-                        && account != AccountSlot::CursorMain.id()
-                        && let Some(record) = self.profiles.get(account)
-                    {
-                        self.owners.insert(native_id, record.slug.clone());
-                        if let Ok(text) = toml::to_string(&self.owners) {
-                            let _ = write_atomic(&self.profiles.data.join(OWNERS_FILE), &text);
-                        }
-                    }
-                }
-                if let Some(native) = archived {
-                    self.remember_archived(native, true);
-                }
-                if let Some(pending) = self.reverting.remove(&session) {
-                    if let Some(entry) = self.sessions.get(&session) {
-                        self.superseded
-                            .insert((entry.account, pending.thread_id), session);
-                    }
-                    self.emit(EngineEvent::SessionReverted {
-                        session,
-                        turn: pending.turn,
-                    });
-                    self.notice(
-                        NoticeLevel::Success,
-                        "Rewound the conversation at the checkpoint; files are unchanged.",
-                    );
-                }
-            }
-            SessionNotice::Title { session, title } => {
-                if !title.trim().is_empty() {
-                    self.update(session, |meta| meta.title = title);
-                }
-            }
+            SessionNotice::Bound { session, native_id } => self.notice_bound(session, native_id),
+            SessionNotice::Title { session, title } => self.notice_title(session, title),
             SessionNotice::Capabilities {
                 account,
                 models,
                 modes,
                 efforts,
                 slash_commands,
-            } => {
-                let provider = self.provider_of(account).unwrap_or(ProviderId::Devin);
-                let caps = self
-                    .capabilities
-                    .entry(account)
-                    .or_insert_with(|| capabilities(provider));
-                let mut changed = false;
-                if let Some(models) = models
-                    && !models.is_empty()
-                    && caps.models != models
-                {
-                    caps.models = models;
-                    changed = true;
-                }
-                if let Some(modes) = modes
-                    && !modes.is_empty()
-                    && caps.modes != modes
-                {
-                    caps.modes = modes;
-                    changed = true;
-                }
-                if let Some(efforts) = efforts
-                    && !efforts.is_empty()
-                    && caps.efforts != efforts
-                {
-                    caps.efforts = efforts;
-                    changed = true;
-                }
-                if let Some(commands) = slash_commands
-                    && caps.slash_commands != commands
-                {
-                    caps.slash_commands = commands;
-                    changed = true;
-                }
-                if changed {
-                    let updated = caps.clone();
-                    self.emit(EngineEvent::Capabilities {
-                        account,
-                        capabilities: updated,
-                    });
-                    self.save_options();
-                }
-            }
-            SessionNotice::ModeChanged { session, mode } => {
-                let config = self.configs.entry(session).or_default();
-                if config.mode.as_deref() != Some(mode.as_str()) {
-                    config.mode = Some(mode);
-                    let config = config.clone();
-                    self.emit(EngineEvent::SessionConfig { session, config });
-                }
-            }
-            SessionNotice::ModelChanged { session, model } => {
-                let config = self.configs.entry(session).or_default();
-                if config.model.as_deref() != Some(model.as_str()) {
-                    config.model = Some(model);
-                    let config = config.clone();
-                    self.emit(EngineEvent::SessionConfig { session, config });
-                }
-            }
+            } => self.notice_capabilities(account, models, modes, efforts, slash_commands),
+            SessionNotice::ModeChanged { session, mode } => self.notice_mode(session, mode),
+            SessionNotice::ModelChanged { session, model } => self.notice_model(session, model),
             SessionNotice::TurnFinished { session, account } => {
-                if let Some(entry) = self.sessions.get_mut(&session) {
-                    entry.meta.updated_at = Utc::now();
-                    let meta = entry.meta.clone();
-                    self.emit(EngineEvent::SessionUpserted(meta));
-                }
-                self.rescan(account, None);
-                self.refresh(account);
+                self.notice_turn_finished(session, account)
             }
-            SessionNotice::StartupCancelled { session } => {
-                if self
-                    .agents
-                    .get(&session)
-                    .is_some_and(|handle| handle.is_closed())
-                {
-                    self.agents.remove(&session);
-                }
-                self.restore_revert(session);
+            SessionNotice::StartupCancelled { session } => self.notice_startup_cancelled(session),
+            SessionNotice::Disconnected { session } => self.notice_disconnected(session),
+            SessionNotice::EffortChanged { session, effort } => self.notice_effort(session, effort),
+        }
+    }
+
+    fn notice_bound(&mut self, session: SessionId, native_id: String) {
+        let mut archived = None;
+        let mut bound = None;
+        if let Some(entry) = self.sessions.get_mut(&session) {
+            entry.native = Some(native_id.clone());
+            entry.fork = None;
+            let account = entry.account;
+            archived = entry.meta.archived.then(|| native_id.clone());
+            if let Some(record) = self.profiles.get(account) {
+                bound = Some(history::session_id(&record.slug, &native_id));
             }
-            SessionNotice::Disconnected { session } => {
-                if self
-                    .agents
-                    .get(&session)
-                    .is_some_and(|handle| handle.is_closed())
-                {
-                    self.agents.remove(&session);
-                }
-                if self.reverting.contains_key(&session) {
-                    self.restore_revert(session);
-                    self.notice(
-                        NoticeLevel::Warning,
-                        "The provider could not rewind the chat; the original conversation was restored.",
-                    );
-                } else if self
-                    .sessions
-                    .get(&session)
-                    .is_some_and(|entry| entry.native.is_none() && entry.fork.is_some())
-                {
-                    self.sessions.remove(&session);
-                    self.configs.remove(&session);
-                    self.goals.remove(&session);
-                    self.steered.remove(&session);
-                    self.emit(EngineEvent::SessionRemoved(session));
-                    self.notice(
-                        NoticeLevel::Warning,
-                        "The provider could not create the forked chat.",
-                    );
+            if account != AccountSlot::DevinMain.id()
+                && account != AccountSlot::CursorMain.id()
+                && let Some(record) = self.profiles.get(account)
+            {
+                self.owners.insert(native_id.clone(), record.slug.clone());
+                if let Ok(text) = toml::to_string(&self.owners) {
+                    let _ = write_atomic(&self.profiles.data.join(OWNERS_FILE), &text);
                 }
             }
-            SessionNotice::EffortChanged { session, effort } => {
-                let config = self.configs.entry(session).or_default();
-                if config.effort.as_deref() != Some(effort.as_str()) {
-                    config.effort = Some(effort);
-                    let config = config.clone();
-                    self.emit(EngineEvent::SessionConfig { session, config });
-                }
+        }
+        if let Some(resume_session) = bound {
+            self.emit(EngineEvent::SessionBound {
+                session,
+                native_id: native_id.clone(),
+                resume_session,
+            });
+        }
+        if let Some(native) = archived {
+            self.remember_archived(native, true);
+        }
+        if let Some(pending) = self.reverting.remove(&session) {
+            if let Some(entry) = self.sessions.get(&session) {
+                self.superseded
+                    .insert((entry.account, pending.thread_id), session);
             }
+            self.emit(EngineEvent::SessionReverted {
+                session,
+                turn: pending.turn,
+            });
+            self.notice(
+                NoticeLevel::Success,
+                "Rewound the conversation at the checkpoint; files are unchanged.",
+            );
+        }
+    }
+
+    fn notice_title(&mut self, session: SessionId, title: String) {
+        if !title.trim().is_empty() {
+            self.update(session, |meta| meta.title = title);
+        }
+    }
+
+    fn notice_capabilities(
+        &mut self,
+        account: AccountId,
+        models: Option<Vec<ModelInfo>>,
+        modes: Option<Vec<ModeInfo>>,
+        efforts: Option<Vec<String>>,
+        slash_commands: Option<Vec<SlashCommand>>,
+    ) {
+        let provider = self.provider_of(account).unwrap_or(ProviderId::Devin);
+        let caps = self
+            .capabilities
+            .entry(account)
+            .or_insert_with(|| capabilities(provider));
+        let mut changed = false;
+        if let Some(models) = models
+            && !models.is_empty()
+            && caps.models != models
+        {
+            caps.models = models;
+            changed = true;
+        }
+        if let Some(modes) = modes
+            && !modes.is_empty()
+            && caps.modes != modes
+        {
+            caps.modes = modes;
+            changed = true;
+        }
+        if let Some(efforts) = efforts
+            && !efforts.is_empty()
+            && caps.efforts != efforts
+        {
+            caps.efforts = efforts;
+            changed = true;
+        }
+        if let Some(commands) = slash_commands
+            && caps.slash_commands != commands
+        {
+            caps.slash_commands = commands;
+            changed = true;
+        }
+        if changed {
+            let updated = caps.clone();
+            self.emit(EngineEvent::Capabilities {
+                account,
+                capabilities: updated,
+            });
+            self.save_options();
+        }
+    }
+
+    fn notice_mode(&mut self, session: SessionId, mode: String) {
+        let config = self.configs.entry(session).or_default();
+        if config.mode.as_deref() != Some(mode.as_str()) {
+            config.mode = Some(mode);
+            let config = config.clone();
+            self.emit(EngineEvent::SessionConfig { session, config });
+        }
+    }
+
+    fn notice_model(&mut self, session: SessionId, model: String) {
+        let config = self.configs.entry(session).or_default();
+        if config.model.as_deref() != Some(model.as_str()) {
+            config.model = Some(model);
+            let config = config.clone();
+            self.emit(EngineEvent::SessionConfig { session, config });
+        }
+    }
+
+    fn notice_turn_finished(&mut self, session: SessionId, account: AccountId) {
+        if let Some(entry) = self.sessions.get_mut(&session) {
+            entry.meta.updated_at = Utc::now();
+            let meta = entry.meta.clone();
+            self.emit(EngineEvent::SessionUpserted(meta));
+        }
+        self.rescan(account, None);
+        self.refresh(account);
+    }
+
+    fn notice_startup_cancelled(&mut self, session: SessionId) {
+        if self
+            .agents
+            .get(&session)
+            .is_some_and(|handle| handle.is_closed())
+        {
+            self.agents.remove(&session);
+        }
+        self.restore_revert(session);
+    }
+
+    fn notice_disconnected(&mut self, session: SessionId) {
+        if self
+            .agents
+            .get(&session)
+            .is_some_and(|handle| handle.is_closed())
+        {
+            self.agents.remove(&session);
+        }
+        if self.reverting.contains_key(&session) {
+            self.restore_revert(session);
+            self.notice(
+                NoticeLevel::Warning,
+                "The provider could not rewind the chat; the original conversation was restored.",
+            );
+        } else if self
+            .sessions
+            .get(&session)
+            .is_some_and(|entry| entry.native.is_none() && entry.fork.is_some())
+        {
+            self.sessions.remove(&session);
+            self.configs.remove(&session);
+            self.goals.remove(&session);
+            self.steered.remove(&session);
+            self.emit(EngineEvent::SessionRemoved(session));
+            self.notice(
+                NoticeLevel::Warning,
+                "The provider could not create the forked chat.",
+            );
+        }
+    }
+
+    fn notice_effort(&mut self, session: SessionId, effort: String) {
+        let config = self.configs.entry(session).or_default();
+        if config.effort.as_deref() != Some(effort.as_str()) {
+            config.effort = Some(effort);
+            let config = config.clone();
+            self.emit(EngineEvent::SessionConfig { session, config });
         }
     }
 
@@ -2572,6 +2612,11 @@ impl Live {
         if !backup.exists() {
             return;
         }
+        let owner = cli.with_file_name(DEVIN_SWAP_OWNER);
+        if devin_swap_owner_alive(&owner) {
+            return;
+        }
+        let _ = std::fs::remove_file(&owner);
         if cli.exists() {
             self.notice(
                 NoticeLevel::Warning,
@@ -3058,6 +3103,12 @@ fn native_login(
                         backup.display()
                     ));
                 }
+                let owner = cli.with_file_name(DEVIN_SWAP_OWNER);
+                if devin_swap_owner_alive(&owner) {
+                    return Err("A Devin sign-in is already in progress".into());
+                }
+                create_devin_swap_owner(&owner)
+                    .map_err(|error| format!("Could not mark the Devin sign-in: {error}"))?;
                 let target = profiles
                     .directory(account)
                     .ok_or("Could not resolve the Devin profile")?;
@@ -3071,6 +3122,7 @@ fn native_login(
                 swap = Some(Swap {
                     cli,
                     backup,
+                    owner,
                     target,
                 });
             }
@@ -3107,7 +3159,28 @@ fn native_login(
     ))
 }
 
+fn devin_swap_owner_alive(path: &Path) -> bool {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|owner| owner.trim().parse::<u32>().ok())
+        .is_some_and(crate::orchestrator::pid_alive)
+}
+
+fn create_devin_swap_owner(path: &Path) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let _ = std::fs::remove_file(path);
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    use std::io::Write as _;
+    write!(file, "{}", std::process::id())
+}
+
 fn finish_swap(swap: &Swap) -> Result<(), String> {
+    let _ = std::fs::remove_file(&swap.owner);
     let moved = if swap.cli.exists() {
         std::fs::copy(&swap.cli, swap.target.join("credentials.toml"))
             .and_then(|_| std::fs::remove_file(&swap.cli))
@@ -3403,6 +3476,16 @@ mod tests {
         );
         assert!(events.try_recv().is_ok_and(|event| matches!(
             event,
+            EngineEvent::SessionBound {
+                session: id,
+                native_id,
+                resume_session,
+            } if id == session
+                && native_id == "fork-thread"
+                && resume_session == history::session_id("codex-main", "fork-thread")
+        )));
+        assert!(events.try_recv().is_ok_and(|event| matches!(
+            event,
             EngineEvent::SessionReverted { session: id, turn: 1 } if id == session
         )));
     }
@@ -3491,9 +3574,12 @@ mod tests {
         std::fs::create_dir_all(&target).unwrap();
         std::fs::write(&backup, "main").unwrap();
         std::fs::write(&cli, "alt").unwrap();
+        let owner = dir.path().join(DEVIN_SWAP_OWNER);
+        std::fs::write(&owner, std::process::id().to_string()).unwrap();
         finish_swap(&Swap {
             cli: cli.clone(),
             backup: backup.clone(),
+            owner: owner.clone(),
             target: target.clone(),
         })
         .unwrap();
@@ -3503,6 +3589,21 @@ mod tests {
             "alt"
         );
         assert!(!backup.exists());
+        assert!(!owner.exists());
+    }
+
+    #[test]
+    fn devin_swap_owner_marks_only_live_sign_ins() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = dir
+            .path()
+            .join("missing")
+            .join("devin")
+            .join(DEVIN_SWAP_OWNER);
+        create_devin_swap_owner(&owner).unwrap();
+        assert!(devin_swap_owner_alive(&owner));
+        std::fs::write(&owner, "not-a-pid").unwrap();
+        assert!(!devin_swap_owner_alive(&owner));
     }
 
     #[test]
@@ -3534,6 +3635,7 @@ mod tests {
         let result = finish_swap(&Swap {
             cli: cli.clone(),
             backup,
+            owner: dir.path().join(DEVIN_SWAP_OWNER),
             target: dir.path().to_owned(),
         });
         assert!(result.is_err());

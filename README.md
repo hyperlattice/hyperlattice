@@ -146,6 +146,23 @@ Markdown tables in assistant replies render as aligned terminal grids. Wide cell
 the pane, alignment markers are respected, inline math inside cells renders as math, and copying a grid copies the
 original Markdown table.
 
+## Agent orchestration
+
+Hyperlattice can coordinate structured headless workers as a named orchestration run. Workers continue outside the commanding process, write newline-delimited execution events to a per-run journal, and can be inspected or continued from later CLI invocations.
+
+```sh
+hyperlattice orchestrate init --name refactor --goal "split the storage migration"
+hyperlattice orchestrate spawn schema --prompt "update the schema" --worktree --owns 'crates/core/**'
+hyperlattice orchestrate spawn api --prompt "update the API" --worktree --owns 'crates/engine/**'
+hyperlattice orchestrate ls
+hyperlattice orchestrate send schema "continue with the compatibility layer"
+hyperlattice orchestrate read schema --tail 100
+hyperlattice orchestrate wait schema api --timeout 30m
+hyperlattice orchestrate events --tail 20
+```
+
+`orchestrate status` and `ls` refresh worker state incrementally from the bounded execution logs rather than rescanning prior output. `read --json` prints raw execution events, while the default output renders the worker's assistant text. `read --diff` prints the worker worktree's current `git diff`, `attach` opens the worker's native provider CLI session (or the Hyperlattice interface for Hyperlattice workers), and `cancel` terminates a non-terminal worker. Use `--run` with a run id, unique id prefix, or run name when the current run is not the intended target. `--json` is available on the creation, listing, status, wait, cancel, read, and event surfaces. Structured workers receive `HYPERLATTICE_RUN_ID` and `HYPERLATTICE_WORKER_ID` in their environment.
+
 ## Terminal multiplexor
 
 Hyperlattice includes a persistent terminal multiplexor server. It keeps terminal programs running after the client exits, and normal CLI commands can create sessions, windows and panes, send input, resize terminals, inspect output, and attach or detach interactively.

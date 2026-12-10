@@ -245,6 +245,11 @@ pub enum EngineEvent {
     ProjectUpserted(Project),
     ProjectRemoved(ProjectId),
     SessionUpserted(SessionMeta),
+    SessionBound {
+        session: SessionId,
+        native_id: String,
+        resume_session: SessionId,
+    },
     SessionRemoved(SessionId),
     SessionReplaced {
         old: SessionId,

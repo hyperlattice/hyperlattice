@@ -485,6 +485,7 @@ impl Model {
             EngineEvent::TokenSpendComplete
             | EngineEvent::ContextUpdated(_)
             | EngineEvent::Notice(_)
+            | EngineEvent::SessionBound { .. }
             | EngineEvent::HistoryMatchCounts { .. } => {}
         }
     }
