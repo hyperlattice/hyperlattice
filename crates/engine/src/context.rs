@@ -480,9 +480,9 @@ pub(super) fn fold_ownership_overlaps_in<T>(
             unique_requested.push(requested_glob);
         }
     }
+    let _read_snapshot = ReadSnapshot::begin(connection)?;
     let mut candidates = connection.prepare_cached(
-        "SELECT candidates.worker, ownership.worker_label,
-                glob_values.owned_glob, candidates.literal_prefix
+        "SELECT worker, glob_index, literal_prefix
          FROM (
             SELECT worker, glob_index, literal_prefix
             FROM ownership_glob_index
@@ -496,17 +496,28 @@ pub(super) fn fold_ownership_overlaps_in<T>(
             FROM ownership_glob_index
             WHERE scope = ?1 AND ?2 = ''
          ) candidates
-         JOIN ownership ON ownership.scope = ?1 AND ownership.worker = candidates.worker
-         JOIN ownership_glob_values glob_values
-            ON glob_values.scope = ?1
-            AND glob_values.worker = candidates.worker
-            AND glob_values.glob_index = candidates.glob_index
          WHERE ?3 = ''
             OR candidates.literal_prefix = ''
             OR candidates.literal_prefix = ?3
             OR substr(?3, 1, length(candidates.literal_prefix) + 1) = candidates.literal_prefix || '/'
             OR substr(candidates.literal_prefix, 1, length(?3) + 1) = ?3 || '/'
 ",
+    )?;
+    let mut label_statement = connection.prepare_cached(
+        "SELECT worker, worker_label
+         FROM ownership
+         WHERE scope = ?1",
+    )?;
+    let mut label_rows = label_statement.query(params![scope_key])?;
+    let mut labels = std::collections::HashMap::new();
+    while let Some(row) = label_rows.next()? {
+        labels.insert(row.get::<_, String>(0)?, row.get::<_, String>(1)?);
+    }
+    drop(label_rows);
+    let mut glob_value_statement = connection.prepare_cached(
+        "SELECT owned_glob
+         FROM ownership_glob_values
+         WHERE scope = ?1 AND worker = ?2 AND glob_index = ?3",
     )?;
     let mut grouped = std::collections::BTreeMap::<String, Vec<(&String, String)>>::new();
     for requested_glob in unique_requested {
@@ -524,26 +535,77 @@ pub(super) fn fold_ownership_overlaps_in<T>(
             .map(|(_, prefix)| prefix.as_str())
             .collect::<Vec<_>>();
         let filter_prefix = shared_literal_filter_prefix(&prefixes);
+        let mut sorted_requested = (0..requested.len()).collect::<Vec<_>>();
+        sorted_requested.sort_by(|first, second| requested[*first].1.cmp(&requested[*second].1));
+        let mut exact_prefixes = std::collections::HashMap::<&str, Vec<usize>>::new();
+        for (position, (_, requested_prefix)) in requested.iter().enumerate() {
+            exact_prefixes
+                .entry(requested_prefix.as_str())
+                .or_default()
+                .push(position);
+        }
         let mut rows = candidates.query(params![scope_key, requested_root, filter_prefix])?;
+        let mut matched_requested = Vec::new();
         while let Some(row) = rows.next()? {
             let worker = row.get::<_, String>(0)?;
             if exclude_worker.is_some_and(|excluded| excluded.to_string() == worker) {
                 continue;
             }
-            let label = row.get::<_, String>(1)?;
-            let owned_glob = row.get::<_, String>(2)?;
-            let owned_prefix = row.get::<_, String>(3)?;
-            for (requested_glob, requested_prefix) in &requested {
-                if !literal_prefixes_overlap(requested_prefix, &owned_prefix) {
-                    continue;
+            let glob_index = row.get::<_, i64>(1)? as usize;
+            let owned_prefix = row.get::<_, String>(2)?;
+            matched_requested.clear();
+            if owned_prefix.is_empty() {
+                matched_requested.extend(0..requested.len());
+            } else {
+                if let Some(positions) = exact_prefixes.get("") {
+                    matched_requested.extend(positions.iter().copied());
                 }
+                for (index, character) in owned_prefix.char_indices() {
+                    if character == '/'
+                        && let Some(positions) = exact_prefixes.get(&owned_prefix[..index])
+                    {
+                        matched_requested.extend(positions.iter().copied());
+                    }
+                }
+                if let Some(positions) = exact_prefixes.get(owned_prefix.as_str()) {
+                    matched_requested.extend(positions.iter().copied());
+                }
+                let descendant_prefix = format!("{owned_prefix}/");
+                let first = sorted_requested.partition_point(|position| {
+                    requested[*position].1.as_str() < descendant_prefix.as_str()
+                });
+                for position in sorted_requested[first..].iter().copied() {
+                    let requested_prefix = requested[position].1.as_str();
+                    if !requested_prefix.starts_with(&descendant_prefix) {
+                        break;
+                    }
+                    matched_requested.push(position);
+                }
+            }
+            if matched_requested.is_empty() {
+                continue;
+            }
+            matched_requested.sort_unstable();
+            matched_requested.dedup();
+            let Some(label) = labels.get(&worker) else {
+                continue;
+            };
+            let Some(owned_glob) = glob_value_statement
+                .query_row(params![scope_key, worker, glob_index as i64], |row| {
+                    row.get::<_, String>(0)
+                })
+                .optional()?
+            else {
+                continue;
+            };
+            for position in matched_requested.iter().copied() {
                 acc = fold(
                     acc,
                     OwnershipOverlap {
                         worker: parse_worker_id(worker.clone())?,
                         label: WorkerLabel::new(label.clone()),
                         owned_glob: owned_glob.clone(),
-                        requested_glob: (*requested_glob).clone(),
+                        requested_glob: requested[position].0.clone(),
                     },
                 );
             }
@@ -2332,6 +2394,53 @@ mod tests {
             .unwrap();
         assert_eq!(rows, 1);
         assert_eq!(store.ownership(scope()).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn batched_ownership_overlaps_match_prefix_cartesian_product() {
+        let (_dir, mut store) = store();
+        let owned_globs = [
+            "src/**",
+            "src/alpha/**",
+            "src/alpha/beta/**",
+            "src/foo/**",
+            "docs/**",
+            "**",
+        ];
+        store
+            .set_ownership(scope(), &ownership_record("worker-a", &owned_globs))
+            .unwrap();
+        let requested = vec![
+            "src/**".to_owned(),
+            "src/alpha/x/**".to_owned(),
+            "src/alphanumeric/**".to_owned(),
+            "src/foo-bar/**".to_owned(),
+            "src/foo/main.rs".to_owned(),
+            "docs/guide/**".to_owned(),
+            "other/**".to_owned(),
+            "**".to_owned(),
+        ];
+        let overlaps = store.ownership_overlaps(scope(), &requested, None).unwrap();
+        let actual = overlaps
+            .iter()
+            .map(|overlap| {
+                (
+                    overlap.owned_glob.to_string(),
+                    overlap.requested_glob.to_string(),
+                )
+            })
+            .collect::<std::collections::BTreeSet<_>>();
+        let mut expected = std::collections::BTreeSet::new();
+        for owned_glob in owned_globs {
+            let owned_prefix = ownership_literal_prefix(owned_glob);
+            for requested_glob in &requested {
+                let requested_prefix = ownership_literal_prefix(requested_glob);
+                if literal_prefixes_overlap(&owned_prefix, &requested_prefix) {
+                    expected.insert((owned_glob.to_owned(), requested_glob.clone()));
+                }
+            }
+        }
+        assert_eq!(actual, expected);
     }
 
     #[test]
