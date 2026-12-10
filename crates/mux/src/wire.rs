@@ -125,6 +125,8 @@ pub enum Request {
     InspectPane {
         target: String,
         session: Option<String>,
+        #[serde(default)]
+        since_revision: Option<u64>,
     },
     PaneCwd {
         pane: Option<String>,
@@ -338,6 +340,19 @@ pub struct AutomationInfo {
     pub last_error: Option<String>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PaneInspectionResult {
+    #[serde(
+        serialize_with = "serialize_u64_token",
+        deserialize_with = "deserialize_u64_token"
+    )]
+    pub revision: u64,
+    #[serde(default)]
+    pub unchanged: bool,
+    #[serde(default)]
+    pub pane: Option<PaneInfo>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AutomationListResult {
     #[serde(
         serialize_with = "serialize_u64_token",
@@ -487,6 +502,7 @@ pub enum Response {
     Panes(Vec<PaneInfo>),
     PaneList(PaneListResult),
     Pane(PaneInfo),
+    PaneInspection(PaneInspectionResult),
     PaneCwd(PaneCwdResult),
     Capture(CaptureResult),
     Clipboard(ClipboardContents),

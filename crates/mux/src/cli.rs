@@ -538,6 +538,12 @@ pub enum PaneCommand {
         target: String,
         #[arg(long, short)]
         session: Option<String>,
+        #[arg(
+            long,
+            requires = "json",
+            help = "Return only changes after this pane revision"
+        )]
+        since_revision: Option<u64>,
         #[arg(long)]
         json: bool,
     },
@@ -1433,6 +1439,7 @@ async fn input(
             .request(Request::InspectPane {
                 target: pane,
                 session,
+                since_revision: None,
             })
             .await?
         else {
@@ -1807,12 +1814,37 @@ async fn pane_command(client: &Arc<MuxClient>, command: PaneCommand) -> Result<(
         PaneCommand::Inspect {
             target,
             session,
+            since_revision,
             json,
         } => {
-            let Response::Pane(pane) = client
-                .request(Request::InspectPane { target, session })
-                .await?
-            else {
+            if since_revision.is_some() {
+                let Response::ServerStatus(status) = client.request(Request::ServerStatus).await?
+                else {
+                    bail!("unexpected mux response");
+                };
+                if !status
+                    .capabilities
+                    .iter()
+                    .any(|capability| capability == "conditional_pane_inspection")
+                {
+                    bail!("mux server does not support revisioned pane inspection");
+                }
+            }
+            let response = client
+                .request(Request::InspectPane {
+                    target,
+                    session,
+                    since_revision,
+                })
+                .await?;
+            if since_revision.is_some() {
+                let Response::PaneInspection(result) = response else {
+                    bail!("unexpected mux response");
+                };
+                println!("{}", serde_json::to_string_pretty(&result)?);
+                return Ok(());
+            }
+            let Response::Pane(pane) = response else {
                 bail!("unexpected mux response");
             };
             if json {
