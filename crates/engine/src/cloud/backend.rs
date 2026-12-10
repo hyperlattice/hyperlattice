@@ -1,6 +1,7 @@
 use super::acp::{AcpCancellationOutcome, AcpPromptOutcome, AcpSessionEvent, DevinAcpClient};
 use super::cli::{
     CliSpawnResult, CloudCliPrompt, CloudCliSpawnOptions, CommandSpec, DevinCloudCli,
+    InteractiveCommandOutcome,
 };
 use super::client::{CloudError, DevinCloudApi, SessionsSyncStats, WorkerPollOutcome};
 use super::directory::CloudSessionDirectory;
@@ -398,6 +399,29 @@ impl DevinCloudBackend {
             ))?
             .poll_workers_tail(workers, max_in_flight)
             .await)
+    }
+
+    /// Runs the native cloud attach handoff interactively.
+    pub async fn attach_session(
+        &self,
+        session_id_or_url: impl AsRef<OsStr>,
+    ) -> Result<InteractiveCommandOutcome, CloudError> {
+        let command = self.attach_command(session_id_or_url);
+        self.cli.run_interactive(&command).await
+    }
+
+    /// Runs the optional ssh handoff interactively.
+    pub async fn ssh_session<I, S>(
+        &self,
+        session_id_or_url: impl AsRef<OsStr>,
+        extra_args: I,
+    ) -> Result<InteractiveCommandOutcome, CloudError>
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<std::ffi::OsString>,
+    {
+        let command = self.ssh_command(session_id_or_url, extra_args);
+        self.cli.run_interactive(&command).await
     }
 
     pub fn attach_command(&self, session_id_or_url: impl AsRef<OsStr>) -> CommandSpec {
