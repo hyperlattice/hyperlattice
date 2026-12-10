@@ -1,6 +1,6 @@
 use base64::Engine as _;
 use hl_mux::client::MuxClient;
-use hl_mux::server::run_server;
+use hl_mux::server::{ListenOptions, run_server, run_server_with_idle_timeout};
 use hl_mux::wire::{Request, Response, SpawnRequest};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
@@ -23,6 +23,25 @@ async fn server_client() -> (TempDir, MuxClient) {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().to_path_buf();
     tokio::spawn(run_server(root.clone(), 100));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(client) = MuxClient::connect_root(&root, false).await {
+            return (temp, client);
+        }
+        assert!(Instant::now() < deadline, "server did not start");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+async fn server_client_with_idle_timeout(idle_timeout: Duration) -> (TempDir, MuxClient) {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().to_path_buf();
+    tokio::spawn(run_server_with_idle_timeout(
+        root.clone(),
+        100,
+        ListenOptions::default(),
+        idle_timeout,
+    ));
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         if let Ok(client) = MuxClient::connect_root(&root, false).await {
@@ -2307,6 +2326,77 @@ async fn osc_program_status_drives_structured_pane_activity() {
 }
 
 #[tokio::test]
+async fn pane_activity_events_report_structured_transitions() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("activity-events".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let pane = created.pane_ids[0].clone();
+    let mut events = client.events();
+    client
+        .request(Request::SubscribeEvents {
+            session: Some(created.session_id.to_string()),
+            all: false,
+            kinds: vec!["pane_activity_changed".into()],
+        })
+        .await
+        .unwrap();
+
+    let wait_for_activity =
+        async |events: &mut tokio::sync::broadcast::Receiver<hl_mux::model::Event>,
+               activity: &str| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                match tokio::time::timeout(Duration::from_millis(100), events.recv()).await {
+                    Ok(Ok(event))
+                        if event.kind == "pane_activity_changed"
+                            && event.pane.as_ref() == Some(&pane)
+                            && event.data.get("activity").and_then(|value| value.as_str())
+                                == Some(activity) =>
+                    {
+                        break event;
+                    }
+                    _ => assert!(
+                        Instant::now() < deadline,
+                        "missing pane_activity_changed for {activity}"
+                    ),
+                }
+            }
+        };
+
+    client
+        .input(
+            &pane,
+            b"printf \'\\033]7501;state=working:app=cargo\\033\\\\\'\n",
+        )
+        .await
+        .unwrap();
+    let event = wait_for_activity(&mut events, "working").await;
+    assert_eq!(
+        event.data.get("previous").and_then(|value| value.as_str()),
+        Some("running")
+    );
+
+    client
+        .input(&pane, b"printf \'\\033]133;A\\033\\\\\'\n")
+        .await
+        .unwrap();
+    let event = wait_for_activity(&mut events, "running").await;
+    assert_eq!(
+        event.data.get("previous").and_then(|value| value.as_str()),
+        Some("working")
+    );
+}
+
+#[tokio::test]
 async fn batched_pane_activity_reports_structured_status_for_a_session() {
     let (_temp, client) = server_client().await;
     let Response::ServerStatus(server_status) =
@@ -2386,4 +2476,101 @@ async fn batched_pane_activity_reports_structured_status_for_a_session() {
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+#[tokio::test]
+async fn pane_idle_events_resume_after_output_quiets() {
+    let (_temp, client) = server_client_with_idle_timeout(Duration::from_millis(120)).await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("idle-events".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let pane = created.pane_ids[0].clone();
+    let mut events = client.events();
+    client
+        .request(Request::SubscribeEvents {
+            session: Some(created.session_id.to_string()),
+            all: false,
+            kinds: vec!["pane_idle".into(), "pane_activity_changed".into()],
+        })
+        .await
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut saw_legacy_idle = false;
+    let mut saw_activity_idle = false;
+    while !saw_legacy_idle || !saw_activity_idle {
+        match tokio::time::timeout(Duration::from_millis(100), events.recv()).await {
+            Ok(Ok(event)) if event.kind == "pane_idle" && event.pane.as_ref() == Some(&pane) => {
+                saw_legacy_idle = true;
+            }
+            Ok(Ok(event))
+                if event.kind == "pane_activity_changed"
+                    && event.pane.as_ref() == Some(&pane)
+                    && event.data.get("activity").and_then(|value| value.as_str())
+                        == Some("idle") =>
+            {
+                saw_activity_idle = true;
+            }
+            _ => assert!(
+                Instant::now() < deadline,
+                "missing initial idle events: legacy={saw_legacy_idle} activity={saw_activity_idle}"
+            ),
+        }
+    }
+
+    client.input(&pane, b"echo idle-reset\n").await.unwrap();
+    let restarted = Instant::now();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        match tokio::time::timeout(Duration::from_millis(100), events.recv()).await {
+            Ok(Ok(event))
+                if event.kind == "pane_activity_changed"
+                    && event.pane.as_ref() == Some(&pane)
+                    && event.data.get("activity").and_then(|value| value.as_str())
+                        == Some("running") =>
+            {
+                break;
+            }
+            _ => assert!(
+                Instant::now() < deadline,
+                "missing running activity after output"
+            ),
+        }
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut saw_legacy_idle = false;
+    let mut saw_activity_idle = false;
+    while !saw_legacy_idle || !saw_activity_idle {
+        match tokio::time::timeout(Duration::from_millis(100), events.recv()).await {
+            Ok(Ok(event)) if event.kind == "pane_idle" && event.pane.as_ref() == Some(&pane) => {
+                saw_legacy_idle = true;
+            }
+            Ok(Ok(event))
+                if event.kind == "pane_activity_changed"
+                    && event.pane.as_ref() == Some(&pane)
+                    && event.data.get("activity").and_then(|value| value.as_str())
+                        == Some("idle") =>
+            {
+                saw_activity_idle = true;
+            }
+            _ => assert!(
+                Instant::now() < deadline,
+                "missing post-output idle events: legacy={saw_legacy_idle} activity={saw_activity_idle}"
+            ),
+        }
+    }
+    assert!(
+        restarted.elapsed() >= Duration::from_millis(80),
+        "pane_idle repeated before output quieted: {:?}",
+        restarted.elapsed()
+    );
 }
