@@ -118,6 +118,25 @@ impl DevinCloudBackend {
             .await
     }
 
+    /// Resumes workers, sends one follow-up prompt to each, and multiplexes
+    /// the resulting turns over one streaming connection.
+    pub async fn stream_steered_prompts<F>(
+        &self,
+        prompts: Vec<(String, String)>,
+        on_event: F,
+    ) -> Result<Vec<AcpPromptOutcome>, CloudError>
+    where
+        F: FnMut(AcpSessionEvent) + Send + 'static,
+    {
+        self.acp
+            .as_ref()
+            .ok_or(CloudError::InvalidConfiguration(
+                "Devin ACP streaming is not configured",
+            ))?
+            .stream_steered_prompts(prompts, on_event)
+            .await
+    }
+
     /// Reattaches existing workers through `session/resume` without replaying
     /// their transcripts.
     pub async fn stream_resumed_sessions<F>(

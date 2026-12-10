@@ -180,6 +180,221 @@ impl DevinAcpClient {
         Ok(outcomes.remove(0))
     }
 
+    /// Resumes existing sessions, submits one follow-up prompt to each, and
+    /// multiplexes their resulting turns over one websocket. Resume uses no
+    /// history replay; only output emitted after attachment is projected.
+    pub async fn stream_steered_prompts<F>(
+        &self,
+        prompts: Vec<(String, String)>,
+        on_event: F,
+    ) -> Result<Vec<AcpPromptOutcome>, CloudError>
+    where
+        F: FnMut(AcpSessionEvent) + Send + 'static,
+    {
+        if prompts.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut unique_sessions = std::collections::HashSet::new();
+        if !prompts
+            .iter()
+            .all(|(session_id, _)| unique_sessions.insert(session_id))
+        {
+            return Err(CloudError::InvalidConfiguration(
+                "streamed follow-up prompts require unique session ids",
+            ));
+        }
+        let transport = self.connect_transport().await?;
+        let (completion_tx, mut completion_rx) = channel(prompts.len());
+        let setup_completion_tx = completion_tx.clone();
+        let expected_sessions = std::sync::Arc::new(std::sync::Mutex::new(
+            std::collections::HashSet::<String>::new(),
+        ));
+        let processor = std::sync::Arc::new(std::sync::Mutex::new(AcpStreamProcessor::new(
+            on_event,
+            std::sync::Arc::clone(&expected_sessions),
+        )));
+        if let Ok(mut processor_guard) = processor.lock() {
+            for (session_id, _) in &prompts {
+                processor_guard.require_user_completion(session_id);
+            }
+        }
+        let prompt_processor = std::sync::Arc::clone(&processor);
+
+        let (session_ids, mut completions, setup_error) = Client
+            .v2()
+            .on_receive_notification(
+                async move |notification: schema::UpdateSessionNotification,
+                            _cx: ConnectionTo<Agent>| {
+                    let completion = processor
+                        .lock()
+                        .map_err(|_| {
+                            Error::into_internal_error(io::Error::other(
+                                "ACP event processor poisoned",
+                            ))
+                        })?
+                        .handle(notification);
+                    if let Some(completion) = completion {
+                        completion_tx
+                            .send(completion)
+                            .await
+                            .map_err(Error::into_internal_error)?;
+                    }
+                    Ok(())
+                },
+                agent_client_protocol::on_receive_notification!(),
+            )
+            .connect_with(transport, async move |cx| {
+                cx.send_request(schema::InitializeRequest::new(
+                    ProtocolVersion::V2,
+                    schema::Implementation::new("hyperlattice", env!("CARGO_PKG_VERSION")),
+                ))
+                .block_task()
+                .await?;
+
+                let prompt_count = prompts.len();
+                let session_states =
+                    std::sync::Arc::new(std::sync::Mutex::new(vec![
+                        None::<CloudStreamSession>;
+                        prompt_count
+                    ]));
+                let mut setup_tasks = futures_util::stream::FuturesUnordered::new();
+                for (index, (requested_id, prompt)) in prompts.into_iter().enumerate() {
+                    let cx = cx.clone();
+                    let expected_sessions = std::sync::Arc::clone(&expected_sessions);
+                    let session_states = std::sync::Arc::clone(&session_states);
+                    let prompt_processor = std::sync::Arc::clone(&prompt_processor);
+                    let setup_completion_tx = setup_completion_tx.clone();
+                    setup_tasks.push(async move {
+                        let opened = cx
+                            .resume_session(requested_id.as_str(), "/")
+                            .start_session()
+                            .block_task()
+                            .await
+                            .map_err(|error| (index, error))?;
+                        let session = opened.session;
+                        let session_id = session.session_id().to_string();
+                        if let Ok(mut processor) = prompt_processor.lock() {
+                            processor.require_user_completion(&session_id);
+                        }
+                        if let Ok(mut expected_sessions) = expected_sessions.lock() {
+                            expected_sessions.insert(session_id.clone());
+                        }
+                        if let Ok(mut states) = session_states.lock() {
+                            states[index] = Some(CloudStreamSession {
+                                prompt_index: index,
+                                session_id: session_id.clone(),
+                                prompt_state: CloudStreamPromptState::Unconfirmed,
+                            });
+                        }
+                        match session.send_prompt(prompt).block_task().await {
+                            Ok(response) => {
+                                let deferred_completion =
+                                    if let Ok(mut processor) = prompt_processor.lock() {
+                                        processor.arm_user_completion(
+                                            &session_id,
+                                            response.message_id.0.as_ref(),
+                                        )
+                                    } else {
+                                        None
+                                    };
+                                if let Some((stop_reason, events)) = deferred_completion {
+                                    let _ = setup_completion_tx
+                                        .send((session_id.clone(), stop_reason, events))
+                                        .await;
+                                }
+                                if let Ok(mut states) = session_states.lock()
+                                    && let Some(started) =
+                                        states.get_mut(index).and_then(Option::as_mut)
+                                {
+                                    started.prompt_state = CloudStreamPromptState::Accepted;
+                                }
+                                Ok((index, session_id))
+                            }
+                            Err(error) => {
+                                if let Ok(mut states) = session_states.lock()
+                                    && let Some(started) =
+                                        states.get_mut(index).and_then(Option::as_mut)
+                                {
+                                    started.prompt_state =
+                                        if agent_client_protocol::is_incoming_transport_closed(
+                                            &error,
+                                        ) || agent_client_protocol::is_connection_terminated(
+                                            &error,
+                                        ) {
+                                            CloudStreamPromptState::Unconfirmed
+                                        } else {
+                                            CloudStreamPromptState::Rejected
+                                        };
+                                }
+                                Err((index, error))
+                            }
+                        }
+                    });
+                }
+
+                let mut setup_error = None;
+                while let Some(result) = setup_tasks.next().await {
+                    if let Err((index, error)) = result {
+                        setup_error.get_or_insert((index, error.to_string()));
+                    }
+                }
+                let session_ids = session_states
+                    .lock()
+                    .map(|states| states.iter().flatten().cloned().collect::<Vec<_>>())
+                    .unwrap_or_default();
+                if let Some((index, message)) = setup_error {
+                    return Ok((
+                        session_ids,
+                        std::collections::HashMap::new(),
+                        Some((index, message)),
+                    ));
+                }
+
+                let mut remaining: std::collections::HashSet<_> = session_ids
+                    .iter()
+                    .map(|started| started.session_id.clone())
+                    .collect();
+                let mut completions = std::collections::HashMap::new();
+                while !remaining.is_empty() {
+                    let completion = tokio::select! {
+                        _ = cx.incoming_closed() => None,
+                        completion = completion_rx.recv() => completion,
+                    };
+                    let Some((session_id, stop_reason, events)) = completion else {
+                        break;
+                    };
+                    if remaining.remove(&session_id) {
+                        completions.insert(session_id, (stop_reason, events));
+                    }
+                }
+                Ok((session_ids, completions, None))
+            })
+            .await
+            .map_err(|_| CloudError::Transport("Devin ACP steering stream failed"))?;
+
+        if let Some((_, message)) = setup_error {
+            return Err(CloudError::Stream {
+                message,
+                started_sessions: session_ids,
+            });
+        }
+        let mut outcomes = Vec::new();
+        for started in &session_ids {
+            let Some((stop_reason, events)) = completions.remove(&started.session_id) else {
+                return Err(CloudError::Stream {
+                    message: "stream ended before every steered turn completed".to_owned(),
+                    started_sessions: session_ids,
+                });
+            };
+            outcomes.push(AcpPromptOutcome {
+                session_id: started.session_id.clone(),
+                events,
+                stop_reason,
+            });
+        }
+        Ok(outcomes)
+    }
+
     /// Resumes existing cloud sessions over one websocket and streams updates
     /// until each session reaches an idle boundary. Resume synchronizes the
     /// current foreground state without replaying conversation history, so
@@ -506,6 +721,13 @@ struct AcpStreamProcessor<F> {
     active: std::collections::HashSet<String>,
     counts: std::collections::HashMap<String, usize>,
     completed: std::collections::HashSet<String>,
+    completion_requires_user: std::collections::HashSet<String>,
+    completion_armed: std::collections::HashSet<String>,
+    pending_user_messages: std::collections::HashMap<String, Vec<String>>,
+    unmatched_user_messages:
+        std::collections::HashMap<String, std::collections::VecDeque<(String, u64)>>,
+    deferred_completions: std::collections::HashMap<String, Vec<(u64, String, usize)>>,
+    sequences: std::collections::HashMap<String, u64>,
     expected_sessions: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
 }
 
@@ -522,8 +744,104 @@ where
             active: std::collections::HashSet::new(),
             counts: std::collections::HashMap::new(),
             completed: std::collections::HashSet::new(),
+            completion_requires_user: std::collections::HashSet::new(),
+            completion_armed: std::collections::HashSet::new(),
+            pending_user_messages: std::collections::HashMap::new(),
+            unmatched_user_messages: std::collections::HashMap::new(),
+            deferred_completions: std::collections::HashMap::new(),
+            sequences: std::collections::HashMap::new(),
             expected_sessions,
         }
+    }
+
+    fn require_user_completion(&mut self, session_id: &str) {
+        self.completion_requires_user.insert(session_id.to_owned());
+    }
+
+    fn arm_user_completion(
+        &mut self,
+        session_id: &str,
+        message_id: &str,
+    ) -> Option<(String, usize)> {
+        if self.completion_armed.contains(session_id) {
+            return None;
+        }
+        let seen_sequence = self
+            .unmatched_user_messages
+            .get_mut(session_id)
+            .and_then(|messages| {
+                messages
+                    .iter()
+                    .position(|(seen, _)| seen == message_id)
+                    .and_then(|index| messages.remove(index))
+            })
+            .map(|(_, sequence)| sequence);
+        if let Some(sequence) = seen_sequence {
+            self.completion_armed.insert(session_id.to_owned());
+            return self.take_deferred_completion(session_id, sequence);
+        }
+        self.pending_user_messages
+            .entry(session_id.to_owned())
+            .or_default()
+            .push(message_id.to_owned());
+        None
+    }
+
+    fn observe_user_message(
+        &mut self,
+        session_id: &str,
+        message_id: &str,
+        sequence: u64,
+    ) -> Option<(String, usize)> {
+        if self.completion_armed.contains(session_id) {
+            return None;
+        }
+        let matched = self
+            .pending_user_messages
+            .get_mut(session_id)
+            .and_then(|pending| {
+                pending
+                    .iter()
+                    .position(|pending| pending == message_id)
+                    .map(|index| pending.remove(index))
+            })
+            .is_some();
+        if matched {
+            self.completion_armed.insert(session_id.to_owned());
+            return self.take_deferred_completion(session_id, sequence);
+        }
+        if !self.completion_requires_user.contains(session_id) {
+            return None;
+        }
+        let messages = self
+            .unmatched_user_messages
+            .entry(session_id.to_owned())
+            .or_default();
+        if !messages.iter().any(|(seen, _)| seen == message_id) {
+            messages.push_back((message_id.to_owned(), sequence));
+            while messages.len() > 16 {
+                messages.pop_front();
+            }
+        }
+        None
+    }
+
+    fn take_deferred_completion(
+        &mut self,
+        session_id: &str,
+        user_sequence: u64,
+    ) -> Option<(String, usize)> {
+        let completions = self.deferred_completions.get_mut(session_id)?;
+        let index = completions
+            .iter()
+            .position(|(sequence, _, _)| *sequence > user_sequence)?;
+        let (_, stop_reason, events) = completions.remove(index);
+        if completions.is_empty() {
+            self.deferred_completions.remove(session_id);
+        }
+        self.completed
+            .insert(session_id.to_owned())
+            .then_some((stop_reason, events))
     }
 
     fn handle(
@@ -531,11 +849,45 @@ where
         notification: schema::UpdateSessionNotification,
     ) -> Option<(String, String, usize)> {
         let session_id = notification.session_id.to_string();
-        let event = AcpStreamEvent::from_update(notification.update)?;
+        let sequence = self.sequences.entry(session_id.clone()).or_insert(0);
+        *sequence = sequence.saturating_add(1);
+        let sequence = *sequence;
+        let user_message_id = match &notification.update {
+            schema::SessionUpdate::UserMessageChunk(chunk) => Some(chunk.message_id.to_string()),
+            schema::SessionUpdate::UserMessage(message) => Some(message.message_id.to_string()),
+            _ => None,
+        };
         let mut completion = None;
+        if let Some(message_id) = user_message_id
+            && let Some((stop_reason, events)) =
+                self.observe_user_message(&session_id, &message_id, sequence)
+        {
+            completion = Some((stop_reason, events));
+        }
+        let event = AcpStreamEvent::from_update(notification.update)?;
         match &event {
             AcpStreamEvent::State(AcpStreamState::Idle { stop_reason }) => {
-                if self.active.remove(&session_id)
+                let requires_user = self.completion_requires_user.contains(&session_id);
+                let completion_armed =
+                    !requires_user || self.completion_armed.contains(&session_id);
+                let was_active = self.active.remove(&session_id);
+                let event_count = self
+                    .counts
+                    .get(&session_id)
+                    .copied()
+                    .unwrap_or(0)
+                    .saturating_add(1);
+                if was_active && requires_user && !completion_armed {
+                    let deferred = self
+                        .deferred_completions
+                        .entry(session_id.clone())
+                        .or_default();
+                    if deferred.len() < 16 {
+                        deferred.push((sequence, stop_reason.clone(), event_count));
+                    }
+                }
+                if was_active
+                    && completion_armed
                     && self
                         .expected_sessions
                         .lock()
@@ -543,7 +895,7 @@ where
                         .unwrap_or(false)
                     && self.completed.insert(session_id.clone())
                 {
-                    completion = Some(stop_reason.clone());
+                    completion = Some((stop_reason.clone(), event_count));
                 }
             }
             AcpStreamEvent::State(_) => {
@@ -559,12 +911,11 @@ where
         }
         let count = self.counts.entry(session_id.clone()).or_insert(0usize);
         *count = count.saturating_add(1);
-        let count = *count;
         (self.on_event)(AcpSessionEvent {
             session_id: session_id.clone(),
             event,
         });
-        completion.map(|stop_reason| (session_id, stop_reason, count))
+        completion.map(|(stop_reason, events)| (session_id, stop_reason, events))
     }
 }
 
