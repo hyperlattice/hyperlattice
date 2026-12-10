@@ -95,7 +95,11 @@ impl ContextStore {
             CREATE INDEX IF NOT EXISTS entries_key_versions
                 ON entries(scope, key, version);
             CREATE INDEX IF NOT EXISTS context_events_scope_id
-                ON context_events(scope, id);",
+                ON context_events(scope, id);
+            CREATE INDEX IF NOT EXISTS handoffs_scope_count
+                ON handoffs(scope);
+            CREATE INDEX IF NOT EXISTS ownership_scope_count
+                ON ownership(scope);",
         )?;
         migrate_context_schema(&mut connection)?;
         connection.execute_batch(

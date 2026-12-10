@@ -135,6 +135,23 @@ pub(super) fn list(store: &mut ContextStore, scope: ContextScopeArgs, json: bool
 }
 
 #[allow(clippy::too_many_arguments)]
+pub(super) fn stats(store: &mut ContextStore, scope: ContextScopeArgs, json: bool) -> Result<()> {
+    let scope = scope.resolve()?;
+    let stats = store.stats(scope).map_err(|error| eyre!("{error}"))?;
+    if json {
+        print_json_line(&stats)?;
+    } else {
+        let mut out = std::io::stdout().lock();
+        writeln!(out, "entries\t{}", stats.entries)?;
+        writeln!(out, "handoffs\t{}", stats.handoffs)?;
+        writeln!(out, "ownership\t{}", stats.ownership)?;
+        writeln!(out, "latest_sequence\t{}", stats.latest_sequence)?;
+        writeln!(out, "brief\t{}", if stats.has_brief { "yes" } else { "no" })?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn handoff(
     store: &mut ContextStore,
     scope: ContextScopeArgs,
