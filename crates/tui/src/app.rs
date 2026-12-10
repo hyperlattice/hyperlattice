@@ -221,6 +221,10 @@ pub enum Effect {
         session: SessionId,
         cwd: PathBuf,
     },
+    ValidateAttachmentPaths {
+        session: SessionId,
+        paths: Vec<PathBuf>,
+    },
     Launch(NativeLaunch),
 }
 

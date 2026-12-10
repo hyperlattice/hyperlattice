@@ -123,6 +123,11 @@ pub enum Msg {
         session: SessionId,
         paths: Vec<String>,
     },
+    ValidatedAttachments {
+        session: SessionId,
+        existing: Vec<PathBuf>,
+        missing: Vec<PathBuf>,
+    },
     TurnEnded(SessionId),
     TurnCancelled(SessionId),
     PromptHistoryLoaded(Vec<String>),
@@ -137,6 +142,7 @@ pub fn commands() -> Vec<CommandSpec> {
     [
         ("composer.clear", "Composer: clear the input"),
         ("composer.paste", "Composer: paste from the clipboard"),
+        ("composer.attach", "Composer: attach a file or folder"),
         ("composer.account", "Composer: switch active account"),
         ("composer.model", "Composer: choose a model"),
         (
@@ -623,6 +629,57 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 }
             }
             "composer.paste" => return vec![Action::Effect(Effect::ReadClipboard)],
+            "composer.attach" => {
+                let Some(raw) = command.arg.filter(|value| !value.trim().is_empty()) else {
+                    return vec![Action::Notify(Notice {
+                        level: NoticeLevel::Info,
+                        text: "Type a file or folder path after /attach.".into(),
+                    })];
+                };
+                let Some(session) = command
+                    .target
+                    .or(cx.active)
+                    .and_then(|session| cx.model.session(session))
+                else {
+                    return vec![Action::Notify(Notice {
+                        level: NoticeLevel::Info,
+                        text: "Open a chat before attaching a file or folder.".into(),
+                    })];
+                };
+                if !cx
+                    .model
+                    .capabilities
+                    .get(&session.account)
+                    .is_some_and(|caps| caps.mentions)
+                {
+                    return vec![Action::Notify(Notice {
+                        level: NoticeLevel::Warning,
+                        text: "This session does not accept file attachments.".into(),
+                    })];
+                }
+                let paths = match shell_words::split(raw.trim()) {
+                    Ok(paths) if !paths.is_empty() => paths,
+                    _ => {
+                        return vec![Action::Notify(Notice {
+                            level: NoticeLevel::Warning,
+                            text: "Could not parse that file or folder path.".into(),
+                        })];
+                    }
+                };
+                let mut resolved = Vec::with_capacity(paths.len());
+                for raw in &paths {
+                    let path = std::path::PathBuf::from(raw);
+                    resolved.push(if path.is_absolute() {
+                        path
+                    } else {
+                        session.cwd.join(path)
+                    });
+                }
+                return vec![Action::Effect(Effect::ValidateAttachmentPaths {
+                    session: session.id,
+                    paths: resolved,
+                })];
+            }
             "composer.account" => {
                 return vec![Action::Command(Command {
                     id: "accounts.switch".into(),
@@ -1373,6 +1430,40 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             })];
         }
         Msg::Files { .. } => {}
+        Msg::ValidatedAttachments {
+            session,
+            existing,
+            missing,
+        } if cx.active == Some(session) => {
+            let count = existing.len();
+            state
+                .attachments
+                .extend(existing.into_iter().map(Attachment::File));
+            if missing.is_empty() {
+                return vec![Action::Notify(Notice {
+                    level: NoticeLevel::Success,
+                    text: if count == 1 {
+                        "Attached 1 path.".into()
+                    } else {
+                        format!("Attached {count} paths.")
+                    },
+                })];
+            }
+            let missing = missing
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            return vec![Action::Notify(Notice {
+                level: NoticeLevel::Warning,
+                text: if count == 0 {
+                    format!("Attachment path does not exist: {missing}")
+                } else {
+                    format!("Attached {count} paths; missing: {missing}")
+                },
+            })];
+        }
+        Msg::ValidatedAttachments { .. } => {}
         Msg::Mouse(mouse) if mouse.kind == MouseEventKind::Down(MouseButton::Left) => {
             if let Some(selected) = state.slash {
                 let entries = slash_entries(
@@ -1904,7 +1995,9 @@ fn submit_input(state: &mut State, cx: &UpdateCx, input: &str) -> Vec<Action> {
         .flatten()
         .any(|entry| entry.name.eq_ignore_ascii_case(slash_name));
     if !state.suppress_input_shortcuts
-        && (state.attachments.is_empty() || (project_slash && !builtin_slash_name(slash_name)))
+        && (state.attachments.is_empty()
+            || slash_name == "attach"
+            || (project_slash && !builtin_slash_name(slash_name)))
         && let Some(command) = resolve_slash_command(text, cx, cx.active, None)
     {
         if command.id == "session.bugCatcher" && cx.active.is_none() {
@@ -3331,6 +3424,7 @@ const SLASH_NAMES: &[(&str, &str)] = &[
     ("send-queued", "composer.steerQueued"),
     ("research", "composer.research"),
     ("mention", "composer.mention"),
+    ("attach", "composer.attach"),
     ("permissions", "composer.permission"),
     ("pin", "sidebar.pin"),
     ("filter", "sidebar.filter"),
@@ -4038,6 +4132,131 @@ mod tests {
                 attachments: Vec::new(),
             })]
         );
+    }
+
+    #[test]
+    fn attach_requires_file_attachment_support() {
+        let mut state = booted(100, 30);
+        let session = state.model.active_session().unwrap().clone();
+        state
+            .model
+            .capabilities
+            .get_mut(&session.account)
+            .unwrap()
+            .mentions = false;
+        type_text(&mut state, "/attach src/main.rs");
+
+        assert_eq!(press(&mut state, "enter"), Vec::new());
+        assert!(render(&state).contains("does not accept file attachments"));
+    }
+
+    #[test]
+    fn attach_adds_a_file_or_folder_to_the_next_prompt() {
+        let mut state = booted(100, 30);
+        let session = state.model.active_session().unwrap().clone();
+        type_text(
+            &mut state,
+            "/attach \"fixtures/example folder\" src/main.rs",
+        );
+        let paths = vec![
+            session.cwd.join("fixtures/example folder"),
+            session.cwd.join("src/main.rs"),
+        ];
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::ValidateAttachmentPaths {
+                session: session.id,
+                paths: paths.clone(),
+            }]
+        );
+        update(
+            &mut state,
+            Action::Composer(Msg::ValidatedAttachments {
+                session: session.id,
+                existing: paths,
+                missing: Vec::new(),
+            }),
+        );
+        assert!(render(&state).contains("[2 attached]"));
+        type_text(&mut state, "inspect this folder");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::Engine(EngineCommand::Prompt {
+                session: session.id,
+                text: "inspect this folder".into(),
+                attachments: vec![
+                    Attachment::File(session.cwd.join("fixtures/example folder")),
+                    Attachment::File(session.cwd.join("src/main.rs")),
+                ],
+            })]
+        );
+    }
+
+    #[test]
+    fn attach_reports_missing_paths_and_can_be_used_repeatedly() {
+        let mut state = booted(100, 30);
+        let session = state.model.active_session().unwrap().clone();
+        type_text(&mut state, "/attach src/main.rs");
+        let first = session.cwd.join("src/main.rs");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::ValidateAttachmentPaths {
+                session: session.id,
+                paths: vec![first.clone()],
+            }]
+        );
+        update(
+            &mut state,
+            Action::Composer(Msg::ValidatedAttachments {
+                session: session.id,
+                existing: vec![first],
+                missing: Vec::new(),
+            }),
+        );
+
+        type_text(&mut state, "/attach crates");
+        let second = session.cwd.join("crates");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::ValidateAttachmentPaths {
+                session: session.id,
+                paths: vec![second.clone()],
+            }]
+        );
+        update(
+            &mut state,
+            Action::Composer(Msg::ValidatedAttachments {
+                session: session.id,
+                existing: vec![second],
+                missing: Vec::new(),
+            }),
+        );
+        assert!(render(&state).contains("[2 attached]"));
+
+        type_text(&mut state, "/attach missing-path");
+        let missing = session.cwd.join("missing-path");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::ValidateAttachmentPaths {
+                session: session.id,
+                paths: vec![missing.clone()],
+            }]
+        );
+        update(
+            &mut state,
+            Action::Composer(Msg::ValidatedAttachments {
+                session: session.id,
+                existing: Vec::new(),
+                missing: vec![missing],
+            }),
+        );
+        let screen = render(&state);
+        assert!(
+            screen.contains("Attachment path does not exist"),
+            "{screen}"
+        );
+        assert!(screen.contains("[2 attached]"), "{screen}");
+        assert!(!screen.contains("[3 attached]"), "{screen}");
     }
 
     #[test]
