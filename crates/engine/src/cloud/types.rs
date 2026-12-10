@@ -130,30 +130,37 @@ pub struct DevinSession {
     pub pull_requests: Vec<SessionPullRequest>,
 }
 
+pub fn cloud_worker_state(
+    status: DevinSessionStatus,
+    status_detail: Option<DevinSessionStatusDetail>,
+) -> CloudWorkerState {
+    use DevinSessionStatusDetail as Detail;
+    match status {
+        DevinSessionStatus::New | DevinSessionStatus::Claimed | DevinSessionStatus::Resuming => {
+            CloudWorkerState::Pending
+        }
+        DevinSessionStatus::Running => match status_detail {
+            Some(Detail::WaitingForApproval) => CloudWorkerState::WaitingForApproval,
+            Some(Detail::WaitingForUser) => CloudWorkerState::WaitingForInput,
+            Some(Detail::Finished) => CloudWorkerState::Done,
+            _ => CloudWorkerState::Running,
+        },
+        DevinSessionStatus::Exit => match status_detail {
+            Some(Detail::UserRequest) => CloudWorkerState::Cancelled,
+            Some(Detail::Error) => CloudWorkerState::Failed,
+            _ => CloudWorkerState::Done,
+        },
+        DevinSessionStatus::Error => CloudWorkerState::Failed,
+        DevinSessionStatus::Suspended => CloudWorkerState::Suspended,
+        DevinSessionStatus::Unknown => CloudWorkerState::Unknown,
+    }
+}
+
 impl DevinSession {
     /// Maps the provider-specific status pair onto the orchestrator's cloud
     /// worker state machine without exposing the rest of the API payload.
     pub fn worker_state(&self) -> CloudWorkerState {
-        use DevinSessionStatusDetail as Detail;
-        match self.status {
-            DevinSessionStatus::New
-            | DevinSessionStatus::Claimed
-            | DevinSessionStatus::Resuming => CloudWorkerState::Pending,
-            DevinSessionStatus::Running => match self.status_detail {
-                Some(Detail::WaitingForApproval) => CloudWorkerState::WaitingForApproval,
-                Some(Detail::WaitingForUser) => CloudWorkerState::WaitingForInput,
-                Some(Detail::Finished) => CloudWorkerState::Done,
-                _ => CloudWorkerState::Running,
-            },
-            DevinSessionStatus::Exit => match self.status_detail {
-                Some(Detail::UserRequest) => CloudWorkerState::Cancelled,
-                Some(Detail::Error) => CloudWorkerState::Failed,
-                _ => CloudWorkerState::Done,
-            },
-            DevinSessionStatus::Error => CloudWorkerState::Failed,
-            DevinSessionStatus::Suspended => CloudWorkerState::Suspended,
-            DevinSessionStatus::Unknown => CloudWorkerState::Unknown,
-        }
+        cloud_worker_state(self.status, self.status_detail)
     }
 }
 
@@ -303,6 +310,56 @@ pub struct SessionsQuery {
     pub repo_names: Vec<String>,
     pub origins: Vec<String>,
     pub skills: Vec<String>,
+}
+
+pub(crate) const SESSION_SYNC_OVERLAP_SECONDS: i64 = 2;
+
+/// Cursor state for incremental session-directory synchronization.
+///
+/// The API exposes `updated_after` as a filter rather than a durable cursor.
+/// To avoid losing updates that race with a multi-page scan, the state records
+/// when the previous successful scan started and deliberately overlaps it by
+/// two seconds on the next scan. Consumers must therefore upsert sessions
+/// idempotently by `session_id`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SessionsSyncState {
+    refresh_after: Option<i64>,
+    highest_updated_at: Option<i64>,
+    completed_scans: u64,
+}
+
+impl SessionsSyncState {
+    pub fn is_initial(&self) -> bool {
+        self.refresh_after.is_none()
+    }
+
+    pub fn refresh_after(&self) -> Option<i64> {
+        self.refresh_after
+    }
+
+    pub fn highest_updated_at(&self) -> Option<i64> {
+        self.highest_updated_at
+    }
+
+    pub fn completed_scans(&self) -> u64 {
+        self.completed_scans
+    }
+
+    pub(crate) fn overlap_start(&self) -> Option<i64> {
+        self.refresh_after
+            .map(|updated_after| updated_after.saturating_sub(SESSION_SYNC_OVERLAP_SECONDS))
+    }
+
+    pub(crate) fn finish_scan(&mut self, started_at: i64, highest_updated_at: Option<i64>) {
+        self.refresh_after = Some(started_at);
+        if let Some(highest) = highest_updated_at {
+            self.highest_updated_at = Some(
+                self.highest_updated_at
+                    .map_or(highest, |current| current.max(highest)),
+            );
+        }
+        self.completed_scans = self.completed_scans.saturating_add(1);
+    }
 }
 
 #[cfg(test)]

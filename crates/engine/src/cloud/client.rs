@@ -1,7 +1,9 @@
 use super::tail::{
     CloudWorkerCache, MessagePageMetadata, MessagePageParser, MessageTail, WorkerStatusSnapshot,
 };
-use super::types::{CreateSessionRequest, DevinMessage, DevinSession, Page, SessionsQuery};
+use super::types::{
+    CreateSessionRequest, DevinMessage, DevinSession, Page, SessionsQuery, SessionsSyncState,
+};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use std::fmt;
@@ -170,6 +172,70 @@ impl DevinCloudApi {
             self.session_url(session_id),
             serializer.finish()
         )
+    }
+
+    /// Scans the organization session directory incrementally.
+    ///
+    /// The first scan walks every matching page. Later scans use the API's
+    /// `updated_after` filter with a small overlap and invoke `visit` once per
+    /// returned session. The callback is invoked as each bounded page is
+    /// decoded, so callers can maintain compact projections instead of
+    /// materializing the complete directory. Visits must be idempotent because
+    /// overlap sessions can be reported again. Server-side filters should be
+    /// immutable for correct incremental membership; a session that stops
+    /// matching a mutable filter (for example a tag filter) is not returned as
+    /// a deletion tombstone by this API.
+    pub async fn scan_changed_sessions<F>(
+        &self,
+        query: &SessionsQuery,
+        state: &mut SessionsSyncState,
+        mut visit: F,
+    ) -> Result<SessionsSyncStats, CloudError>
+    where
+        F: FnMut(DevinSession),
+    {
+        let started_at = chrono::Utc::now().timestamp();
+        let initial = state.is_initial();
+        let mut query = query.clone();
+        query.first.get_or_insert(200);
+        if !initial {
+            query.updated_after = state.overlap_start();
+            query.after = None;
+        }
+
+        let mut stats = SessionsSyncStats {
+            initial,
+            ..SessionsSyncStats::default()
+        };
+        let mut highest_updated_at = None;
+        let mut after = query.after.clone();
+        let mut page_query = query;
+        loop {
+            page_query.after = after.clone();
+            let page = self.list_sessions(&page_query).await?;
+            stats.pages = stats.pages.saturating_add(1);
+            stats.sessions = stats.sessions.saturating_add(page.items.len());
+            for session in page.items {
+                highest_updated_at = Some(
+                    highest_updated_at.map_or(session.updated_at, |current: i64| {
+                        current.max(session.updated_at)
+                    }),
+                );
+                visit(session);
+            }
+            if page.has_next_page {
+                after = page.end_cursor;
+                if after.is_none() {
+                    return Err(CloudError::InvalidResponse(
+                        "session page omitted its continuation cursor",
+                    ));
+                }
+            } else {
+                break;
+            }
+        }
+        state.finish_scan(started_at, highest_updated_at);
+        Ok(stats)
     }
 
     /// Poll session status first and synchronize the transcript only when its
@@ -410,6 +476,13 @@ impl DevinCloudApi {
         drop(body_file);
         Ok((status, body.to_vec()))
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SessionsSyncStats {
+    pub pages: usize,
+    pub sessions: usize,
+    pub initial: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

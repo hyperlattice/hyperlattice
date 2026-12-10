@@ -1,9 +1,10 @@
 use super::cli::{
     CliSpawnResult, CloudCliPrompt, CloudCliSpawnOptions, CommandSpec, DevinCloudCli,
 };
-use super::client::{CloudError, DevinCloudApi, WorkerPollOutcome};
+use super::client::{CloudError, DevinCloudApi, SessionsSyncStats, WorkerPollOutcome};
+use super::directory::CloudSessionDirectory;
 use super::tail::CloudWorkerCache;
-use super::types::{CreateSessionRequest, DevinSession};
+use super::types::{CreateSessionRequest, DevinSession, SessionsQuery, SessionsSyncState};
 use std::ffi::OsStr;
 
 /// Cohesive Devin Cloud worker backend used by the orchestrator. API transport
@@ -78,6 +79,50 @@ impl DevinCloudBackend {
         options: &CloudCliSpawnOptions,
     ) -> Result<CliSpawnResult, CloudError> {
         self.cli.spawn(options).await
+    }
+
+    /// Incrementally scans the cloud session directory into the compact worker
+    /// projection. This is the multi-worker counterpart of `poll_worker_tail`:
+    /// after the first backfill it only asks the API for sessions changed since
+    /// the previous successful scan (plus a small correctness overlap). Prefer
+    /// immutable server-side filters and client-side worker selection for
+    /// mutable properties.
+    pub async fn scan_session_directory(
+        &self,
+        query: &SessionsQuery,
+        state: &mut SessionsSyncState,
+        directory: &mut CloudSessionDirectory,
+    ) -> Result<SessionsSyncStats, CloudError> {
+        self.scan_session_directory_matching(query, state, directory, |_| true)
+            .await
+    }
+
+    /// Same as `scan_session_directory`, with an additional client-side worker
+    /// predicate. Unlike mutable server-side filters, sessions that stop
+    /// matching this predicate are evicted when their update is scanned.
+    pub async fn scan_session_directory_matching<F>(
+        &self,
+        query: &SessionsQuery,
+        state: &mut SessionsSyncState,
+        directory: &mut CloudSessionDirectory,
+        mut include: F,
+    ) -> Result<SessionsSyncStats, CloudError>
+    where
+        F: FnMut(&DevinSession) -> bool,
+    {
+        self.api
+            .as_ref()
+            .ok_or(CloudError::InvalidConfiguration(
+                "Devin API is not configured",
+            ))?
+            .scan_changed_sessions(query, state, |session| {
+                if include(&session) {
+                    directory.observe(&session);
+                } else {
+                    directory.remove(&session.session_id);
+                }
+            })
+            .await
     }
 
     pub async fn poll_worker_tail(
