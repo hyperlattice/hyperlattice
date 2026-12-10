@@ -112,12 +112,15 @@ impl ContextStore {
                 ON context_events(scope, kind, id);
             CREATE INDEX IF NOT EXISTS context_events_scope_key_id
                 ON context_events(scope, key, id);
+            CREATE INDEX IF NOT EXISTS context_events_scope_worker_id
+                ON context_events(scope, worker, kind, id);
             CREATE INDEX IF NOT EXISTS context_latest_events_scope_id
                 ON context_latest_events(scope, id);
             CREATE INDEX IF NOT EXISTS context_latest_events_scope_kind_id
                 ON context_latest_events(scope, kind, id);",
         )?;
         migrate_context_schema(&mut connection)?;
+        ensure_canonical_event_workers(&mut connection)?;
         ensure_latest_event_projection(&mut connection)?;
         connection.execute_batch(
             "CREATE INDEX IF NOT EXISTS handoffs_scope_preamble
