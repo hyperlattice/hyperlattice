@@ -28,7 +28,7 @@ pub(super) fn table_has_column(connection: &Connection, table: &str, column: &st
 pub(super) fn migrate_context_schema(connection: &mut Connection) -> Result<()> {
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version: i64 = transaction.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    if version >= 12 {
+    if version >= 13 {
         transaction.commit()?;
         return Ok(());
     }
@@ -46,15 +46,24 @@ pub(super) fn migrate_context_schema(connection: &mut Connection) -> Result<()> 
             worker TEXT NOT NULL,
             glob_index INTEGER NOT NULL,
             literal_prefix TEXT NOT NULL,
+            required_literal TEXT NOT NULL DEFAULT '',
             worktree_path TEXT NOT NULL DEFAULT '',
             PRIMARY KEY (scope, root_component, worker, glob_index)
+        ) STRICT, WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS ownership_glob_values (
+            scope TEXT NOT NULL,
+            worker TEXT NOT NULL,
+            glob_index INTEGER NOT NULL,
+            owned_glob TEXT NOT NULL,
+            PRIMARY KEY (scope, worker, glob_index)
         ) STRICT, WITHOUT ROWID;",
     )?;
-    migrate_step_79e4cf4a(&transaction, version)?;
+    migrate_step_8e24a99d(&transaction, version)?;
+    migrate_step_a76b3328(&transaction, version)?;
     migrate_step_1c82cf91(&transaction, version)?;
     migrate_step_b119daf6(&transaction, version)?;
     migrate_step_d76a0e64(&transaction, version)?;
-    transaction.pragma_update(None, "user_version", 12)?;
+    transaction.pragma_update(None, "user_version", 13)?;
     transaction.commit()?;
     Ok(())
 }
@@ -191,7 +200,7 @@ fn migrate_step_a981f196(transaction: &Transaction<'_>, version: i64) -> Result<
             })?;
             rows.collect::<std::result::Result<_, _>>()?
         };
-        for (scope, worker, worktree) in ownership_keys {
+        for (scope, worker, _worktree) in ownership_keys {
             let globs_json: String = transaction.query_row(
                 "SELECT owned_globs_json FROM ownership WHERE scope = ?1 AND worker = ?2",
                 params![scope, worker],
@@ -221,17 +230,6 @@ fn migrate_step_a981f196(transaction: &Transaction<'_>, version: i64) -> Result<
                 "UPDATE ownership SET owned_globs_json = ?3, owned_globs_preview = ?4
                  WHERE scope = ?1 AND worker = ?2",
                 params![scope, worker, deduped_json, globs_preview],
-            )?;
-            transaction.execute(
-                "DELETE FROM ownership_glob_index WHERE scope = ?1 AND worker = ?2",
-                params![scope, worker],
-            )?;
-            insert_ownership_index_rows(
-                transaction,
-                &scope,
-                &worker,
-                worktree.as_deref().unwrap_or(""),
-                &globs,
             )?;
         }
         transaction.execute(
@@ -319,9 +317,22 @@ fn migrate_step_1beb8ec2(transaction: &Transaction<'_>, version: i64) -> Result<
 }
 
 #[allow(unused_variables)]
-fn migrate_step_79e4cf4a(transaction: &Transaction<'_>, version: i64) -> Result<()> {
-    if version < 11 && table_exists(transaction, "ownership")? {
+fn migrate_step_8e24a99d(transaction: &Transaction<'_>, version: i64) -> Result<()> {
+    if table_exists(transaction, "ownership_glob_index")?
+        && !table_has_column(transaction, "ownership_glob_index", "required_literal")?
+    {
+        transaction.execute_batch(
+            "ALTER TABLE ownership_glob_index ADD COLUMN required_literal TEXT NOT NULL DEFAULT '';",
+        )?;
+    }
+    Ok(())
+}
+
+#[allow(unused_variables)]
+fn migrate_step_a76b3328(transaction: &Transaction<'_>, version: i64) -> Result<()> {
+    if version < 13 && table_exists(transaction, "ownership")? {
         transaction.execute("DELETE FROM ownership_glob_index", [])?;
+        transaction.execute("DELETE FROM ownership_glob_values", [])?;
         let keys: Vec<(String, String, Option<String>)> = {
             let mut statement = transaction.prepare(
                 "SELECT scope, worker, worktree_path FROM ownership ORDER BY scope, worker",
