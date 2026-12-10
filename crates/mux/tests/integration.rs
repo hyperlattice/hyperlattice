@@ -188,6 +188,133 @@ async fn attach_can_disable_snapshot_deltas() {
 }
 
 #[tokio::test]
+async fn attached_snapshots_wake_for_focus_changes() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("focus-wakeup".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let first = created.pane_ids[0].to_string();
+    client
+        .request(Request::CreatePane {
+            session: Some(session.clone()),
+            window: None,
+            anchor: None,
+            direction: Some(hl_mux::model::SplitDirection::Right),
+            ratio: 50,
+            new_window: false,
+            focus: true,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap();
+    let mut snapshots = client.take_snapshots().unwrap();
+    client
+        .request(Request::Attach {
+            session: session.clone(),
+            rows: 12,
+            cols: 80,
+            snapshot_deltas: false,
+        })
+        .await
+        .unwrap();
+    let first_frame = tokio::time::timeout(Duration::from_millis(500), snapshots.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        decode_snapshot_frame(&first_frame).unwrap(),
+        SnapshotFrame::Full(_)
+    ));
+
+    client
+        .request(Request::Focus {
+            session: Some(session),
+            target: first.clone(),
+        })
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_millis(500);
+    loop {
+        let payload = tokio::time::timeout(Duration::from_millis(200), snapshots.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let SnapshotFrame::Full(snapshot) = decode_snapshot_frame(&payload).unwrap() else {
+            panic!("unexpected delta snapshot");
+        };
+        if snapshot
+            .panes
+            .iter()
+            .any(|pane| pane.focused && pane.id.as_str() == first)
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "focus snapshot did not arrive");
+    }
+}
+
+#[tokio::test]
+async fn idle_attachments_do_not_rescan_snapshots() {
+    let (_temp, client) = server_client().await;
+    let quiet_spawn = SpawnRequest {
+        argv: vec!["/bin/sh".into(), "-c".into(), "exec sleep 5".into()],
+        cwd: None,
+        keep_open: false,
+        shell: None,
+        shell_none: true,
+        interactive: false,
+        env: Vec::new(),
+        label: None,
+        scrollback: None,
+    };
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("idle-wakeup".into()),
+            window_label: None,
+            spawn: quiet_spawn,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let mut snapshots = client.take_snapshots().unwrap();
+    client
+        .request(Request::Attach {
+            session: created.session_id.to_string(),
+            rows: 12,
+            cols: 80,
+            snapshot_deltas: false,
+        })
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_millis(500), snapshots.recv())
+        .await
+        .unwrap()
+        .unwrap();
+
+    let Response::ServerStatus(before) = client.request(Request::ServerStatus).await.unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let Response::ServerStatus(after) = client.request(Request::ServerStatus).await.unwrap() else {
+        panic!("unexpected response");
+    };
+    let scans = after.snapshot_scans - before.snapshot_scans;
+    assert!(scans <= 1, "idle attachment scanned {scans} times in 300ms");
+}
+
+#[tokio::test]
 async fn unobserved_attach_snapshots_do_not_block_requests() {
     let (_temp, client) = server_client().await;
     let Response::CreatedSession(created) = client

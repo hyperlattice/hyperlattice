@@ -336,6 +336,8 @@ pub struct ServerStatus {
     pub sessions: usize,
     pub panes: usize,
     pub memory_bytes: Option<u64>,
+    #[serde(default)]
+    pub snapshot_scans: u64,
     pub started: chrono::DateTime<chrono::Utc>,
 }
 

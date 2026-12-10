@@ -383,35 +383,53 @@ pub fn decode_snapshot_frame(bytes: &[u8]) -> Option<SnapshotFrame> {
     }
 }
 
-pub fn apply_snapshot_delta(base: &Snapshot, delta: SnapshotDelta) -> Option<Snapshot> {
-    if base.revision != delta.base_revision
-        || base.cols != delta.cols
-        || base.rows != delta.rows
-        || base.panes.len() != usize::from(delta.pane_count)
+pub fn apply_snapshot_delta_in_place(snapshot: &mut Snapshot, delta: &SnapshotDelta) -> bool {
+    if snapshot.revision != delta.base_revision
+        || snapshot.cols != delta.cols
+        || snapshot.rows != delta.rows
+        || snapshot.panes.len() != usize::from(delta.pane_count)
     {
-        return None;
+        return false;
     }
-    let mut snapshot = base.clone();
-    snapshot.revision = delta.revision;
-    snapshot.session_label = delta.session_label;
-    snapshot.window_label = delta.window_label;
-    for pane_delta in delta.panes {
-        let pane = snapshot.panes.get_mut(usize::from(pane_delta.pane_index))?;
-        if pane.id != pane_delta.id || pane.rect != pane_delta.rect {
-            return None;
+    for pane_delta in &delta.panes {
+        let Some(pane) = snapshot.panes.get(usize::from(pane_delta.pane_index)) else {
+            return false;
+        };
+        if pane.id != pane_delta.id
+            || pane.rect != pane_delta.rect
+            || pane_delta
+                .rows
+                .iter()
+                .any(|(index, _)| usize::from(*index) >= pane.rows.len())
+        {
+            return false;
         }
+    }
+    snapshot.revision = delta.revision;
+    if snapshot.session_label != delta.session_label {
+        snapshot.session_label = delta.session_label.clone();
+    }
+    if snapshot.window_label != delta.window_label {
+        snapshot.window_label = delta.window_label.clone();
+    }
+    for pane_delta in &delta.panes {
+        let pane = &mut snapshot.panes[usize::from(pane_delta.pane_index)];
         pane.focused = pane_delta.focused;
-        pane.status = pane_delta.status;
+        pane.status = pane_delta.status.clone();
         pane.cursor_row = pane_delta.cursor_row;
         pane.cursor_col = pane_delta.cursor_col;
         pane.cursor_visible = pane_delta.cursor_visible;
         pane.input_locked = pane_delta.input_locked;
-        for (index, row) in pane_delta.rows {
-            let target = pane.rows.get_mut(usize::from(index))?;
-            *target = row;
+        for (index, row) in &pane_delta.rows {
+            pane.rows[usize::from(*index)] = row.clone();
         }
     }
-    Some(snapshot)
+    true
+}
+
+pub fn apply_snapshot_delta(base: &Snapshot, delta: SnapshotDelta) -> Option<Snapshot> {
+    let mut snapshot = base.clone();
+    apply_snapshot_delta_in_place(&mut snapshot, &delta).then_some(snapshot)
 }
 
 pub fn rows_to_text(rows: &[(String, bool)], unwrap: bool) -> String {
@@ -840,6 +858,33 @@ pub fn pane_rows(screen: &vt100::Screen, cols: u16, rows: u16) -> Vec<Bytes> {
     ranges.into_iter().map(|range| data.slice(range)).collect()
 }
 
+pub fn pane_rows_reusing(
+    screen: &vt100::Screen,
+    cols: u16,
+    rows: u16,
+    scratch: &mut Vec<u8>,
+    previous: &[Bytes],
+) -> Vec<Bytes> {
+    scratch.clear();
+    let mut ranges = screen.write_inline_rows(cols, rows, b"\x1b[m\x1b]8;;\x1b\\", scratch);
+    while ranges.len() < usize::from(rows) {
+        let start = scratch.len();
+        scratch.extend_from_slice(b"\x1b[m\x1b]8;;\x1b\\");
+        ranges.push(start..scratch.len());
+    }
+    ranges
+        .into_iter()
+        .enumerate()
+        .map(|(index, range)| {
+            previous
+                .get(index)
+                .filter(|cached| cached.as_ref() == &scratch[range.clone()])
+                .cloned()
+                .unwrap_or_else(|| Bytes::copy_from_slice(&scratch[range]))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -973,6 +1018,21 @@ mod tests {
     }
 
     #[test]
+    fn pane_rows_reusing_reuses_unchanged_row_storage() {
+        let mut parser = vt100::Parser::new(4, 16, 0);
+        parser.process(b"one\r\ntwo\r\nthree");
+        let before = pane_rows(parser.screen(), 16, 4);
+        parser.process(b"\x1b[1;1HONE");
+        let mut scratch = Vec::new();
+        let after = pane_rows_reusing(parser.screen(), 16, 4, &mut scratch, &before);
+        assert_eq!(after[0].as_ref()[..3], *b"ONE");
+        assert_ne!(before[0].as_ptr(), after[0].as_ptr());
+        assert_eq!(before[1].as_ptr(), after[1].as_ptr());
+        assert_eq!(before[2].as_ptr(), after[2].as_ptr());
+        assert!(scratch.capacity() >= scratch.len());
+    }
+
+    #[test]
     fn snapshot_delta_round_trips_rows_and_metadata() {
         let base = snapshot_fixture(7, Bytes::from(vec![b'a'; 2048]));
         let mut next = snapshot_fixture(8, Bytes::from(vec![b'b'; 2048]));
@@ -1017,6 +1077,41 @@ mod tests {
         let decoded = apply_snapshot_delta(&base, delta).unwrap();
         assert_eq!(decoded.panes[0].rows[0], Bytes::from_static(b"before"));
         assert_eq!(decoded.panes[1].rows[0], Bytes::from_static(b"changed"));
+    }
+
+    #[test]
+    fn invalid_delta_does_not_partially_mutate_in_place() {
+        let base = snapshot_fixture(7, Bytes::from_static(b"before"));
+        let mut delta = SnapshotDelta {
+            base_revision: 7,
+            revision: 8,
+            cols: base.cols,
+            rows: base.rows,
+            session_label: base.session_label.clone(),
+            window_label: base.window_label.clone(),
+            pane_count: 1,
+            panes: vec![SnapshotPaneDelta {
+                pane_index: 0,
+                id: base.panes[0].id.clone(),
+                rect: base.panes[0].rect,
+                focused: false,
+                status: PaneStatus::Closed,
+                cursor_row: 9,
+                cursor_col: 9,
+                cursor_visible: false,
+                input_locked: true,
+                rows: vec![(99, Bytes::from_static(b"invalid"))],
+            }],
+        };
+        let mut target = base.clone();
+        assert!(!apply_snapshot_delta_in_place(&mut target, &delta));
+        assert_eq!(target.revision, base.revision);
+        assert!(target.panes[0].focused);
+        delta.panes[0].rows[0].0 = 0;
+        assert!(apply_snapshot_delta_in_place(&mut target, &delta));
+        assert_eq!(target.revision, 8);
+        assert_eq!(target.panes[0].rows[0], Bytes::from_static(b"invalid"));
+        assert!(!target.panes[0].focused);
     }
 
     #[test]

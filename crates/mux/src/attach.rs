@@ -1,5 +1,7 @@
 use crate::client::MuxClient;
-use crate::render::{Snapshot, SnapshotFrame, apply_snapshot_delta, decode_snapshot_frame};
+use crate::render::{
+    Snapshot, SnapshotFrame, apply_snapshot_delta_in_place, decode_snapshot_frame,
+};
 use crate::wire::{Request, Response, SpawnRequest};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use crossterm::{cursor, event, execute, terminal};
@@ -65,16 +67,31 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
                 let Some(payload) = frame else {
                     break;
                 };
-                let snapshot = match decode_snapshot_frame(&payload) {
-                    Some(SnapshotFrame::Full(snapshot)) => Some(snapshot),
-                    Some(SnapshotFrame::Delta(delta)) => latest
-                        .as_ref()
-                        .and_then(|base| apply_snapshot_delta(base, delta)),
-                    None => None,
-                };
-                if let Some(snapshot) = snapshot {
-                    draw(&snapshot, latest.as_ref())?;
-                    latest = Some(snapshot);
+                match decode_snapshot_frame(&payload) {
+                    Some(SnapshotFrame::Full(snapshot)) => {
+                        draw(&snapshot, latest.as_ref())?;
+                        latest = Some(snapshot);
+                    }
+                    Some(SnapshotFrame::Delta(delta)) => {
+                        let mut redraw_status = false;
+                        let applied = latest.as_mut().is_some_and(|base| {
+                            let labels_changed = base.session_label != delta.session_label
+                                || base.window_label != delta.window_label;
+                            let locked_before = focused_input_locked(base);
+                            if !apply_snapshot_delta_in_place(base, &delta) {
+                                return false;
+                            }
+                            redraw_status =
+                                labels_changed || locked_before != focused_input_locked(base);
+                            true
+                        });
+                        if applied
+                            && let Some(snapshot) = latest.as_ref()
+                        {
+                            draw_delta(snapshot, &delta, redraw_status)?;
+                        }
+                    }
+                    None => {}
                 }
             }
             key = events.next() => {
@@ -284,23 +301,107 @@ fn render_frame(snapshot: &Snapshot, previous: Option<&Snapshot>) -> std::io::Re
             }
         }
     }
-    draw_dividers(&mut out, snapshot)?;
-    let status_y = snapshot.rows;
-    write_move(&mut out, 0, status_y)?;
-    out.write_all(b"\x1b[7m\x1b[2K")?;
-    let locked = snapshot
+    draw_chrome(&mut out, snapshot)?;
+    Ok(out)
+}
+
+fn draw_delta(
+    snapshot: &Snapshot,
+    delta: &crate::render::SnapshotDelta,
+    redraw_status: bool,
+) -> Result<()> {
+    let frame = render_frame_delta(snapshot, delta, redraw_status)?;
+    let mut out = std::io::stdout().lock();
+    out.write_all(&frame)?;
+    out.flush()?;
+    Ok(())
+}
+
+fn render_frame_delta(
+    snapshot: &Snapshot,
+    delta: &crate::render::SnapshotDelta,
+    redraw_status: bool,
+) -> std::io::Result<Vec<u8>> {
+    let capacity = delta
+        .panes
+        .iter()
+        .flat_map(|pane| &pane.rows)
+        .map(|(_, row)| row.len())
+        .sum::<usize>()
+        + 1024;
+    let mut out = Vec::with_capacity(capacity);
+    out.write_all(b"\x1b[?25l")?;
+    for pane_delta in &delta.panes {
+        let Some(pane) = snapshot.panes.get(usize::from(pane_delta.pane_index)) else {
+            continue;
+        };
+        if pane.rect.is_empty() {
+            continue;
+        }
+        for (row, _) in &pane_delta.rows {
+            if *row >= pane.rect.rows {
+                continue;
+            }
+            let y = pane.rect.y + *row;
+            write_move(&mut out, pane.rect.x, y)?;
+            out.write_all(b"\x1b[K")?;
+            if let Some(bytes) = pane.rows.get(usize::from(*row)) {
+                out.write_all(bytes)?;
+            }
+        }
+    }
+    if redraw_status {
+        draw_status(&mut out, snapshot)?;
+    }
+    draw_cursor(&mut out, snapshot)?;
+    Ok(out)
+}
+
+fn draw_chrome(out: &mut Vec<u8>, snapshot: &Snapshot) -> std::io::Result<()> {
+    draw_dividers(out, snapshot)?;
+    draw_status(out, snapshot)?;
+    draw_cursor(out, snapshot)
+}
+
+fn focused_input_locked(snapshot: &Snapshot) -> bool {
+    snapshot
         .panes
         .iter()
         .find(|pane| pane.focused)
-        .is_some_and(|pane| pane.input_locked);
+        .is_some_and(|pane| pane.input_locked)
+}
+
+fn fit_status(status: &str, cols: u16) -> String {
+    let mut fitted = String::new();
+    let mut width = 0_usize;
+    for ch in status.chars() {
+        let ch_width = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+        if width + ch_width > usize::from(cols) {
+            break;
+        }
+        width += ch_width;
+        fitted.push(ch);
+    }
+    fitted
+}
+
+fn draw_status(out: &mut Vec<u8>, snapshot: &Snapshot) -> std::io::Result<()> {
+    let status_y = snapshot.rows;
+    write_move(out, 0, status_y)?;
+    out.write_all(b"\x1b[7m\x1b[2K")?;
+    let locked = focused_input_locked(snapshot);
     let status = format!(
         " {} / {}{}  |  Ctrl-B d detach  c window  n/p pane  z zoom  x close ",
         snapshot.session_label,
         snapshot.window_label,
         if locked { "  LOCKED" } else { "" }
     );
-    out.write_all(status.as_bytes())?;
+    out.write_all(fit_status(&status, snapshot.cols).as_bytes())?;
     out.write_all(b"\x1b[m")?;
+    Ok(())
+}
+
+fn draw_cursor(out: &mut Vec<u8>, snapshot: &Snapshot) -> std::io::Result<()> {
     if let Some(pane) = snapshot
         .panes
         .iter()
@@ -310,13 +411,13 @@ fn render_frame(snapshot: &Snapshot, previous: Option<&Snapshot>) -> std::io::Re
         && pane.cursor_col < pane.rect.cols
     {
         write_move(
-            &mut out,
+            out,
             pane.rect.x + pane.cursor_col,
             pane.rect.y + pane.cursor_row,
         )?;
         out.write_all(b"\x1b[?25h")?;
     }
-    Ok(out)
+    Ok(())
 }
 
 fn write_move(out: &mut impl std::io::Write, x: u16, y: u16) -> std::io::Result<()> {
@@ -457,6 +558,34 @@ mod tests {
         assert_eq!(clear_count(&second), 1);
         assert!(!String::from_utf8_lossy(&second).contains("stable"));
         assert!(String::from_utf8_lossy(&second).contains("second"));
+    }
+
+    #[test]
+    fn delta_frames_repaint_only_delta_rows() {
+        let before = snapshot("first");
+        let mut after = snapshot("second");
+        after.revision = 2;
+        after.panes[0].id = before.panes[0].id.clone();
+        after.panes[0].row_revision = 1;
+        let encoded = crate::render::encode_snapshot_delta(&before, &after).unwrap();
+        let SnapshotFrame::Delta(delta) = crate::render::decode_snapshot_frame(&encoded).unwrap()
+        else {
+            panic!("expected delta snapshot");
+        };
+        let mut in_place = before.clone();
+        assert!(apply_snapshot_delta_in_place(&mut in_place, &delta));
+        let frame = render_frame_delta(&in_place, &delta, false).unwrap();
+        let text = String::from_utf8_lossy(&frame);
+        assert!(text.contains("second"));
+        assert!(!text.contains("stable"));
+        assert_eq!(text.matches("\x1b[K").count(), 1);
+        assert!(!text.contains("Ctrl-B"));
+    }
+
+    #[test]
+    fn status_text_is_truncated_to_terminal_width() {
+        assert_eq!(fit_status("session/window", 7), "session");
+        assert_eq!(fit_status("abＣd", 3), "ab");
     }
 
     #[test]
