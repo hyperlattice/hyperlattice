@@ -211,7 +211,6 @@ pub enum ContextCommand {
         key: Vec<String>,
         #[arg(
             long,
-            conflicts_with = "key",
             help = "Only print updates for entry keys with this prefix; repeat for multiple prefixes"
         )]
         key_prefix: Vec<String>,
@@ -222,6 +221,11 @@ pub enum ContextCommand {
         worker: Vec<String>,
         #[arg(long, help = "Only print the latest update for each subject")]
         coalesce: bool,
+        #[arg(
+            long,
+            help = "Print the number of currently available matching updates and exit"
+        )]
+        count: bool,
         #[arg(long, default_value_t = 250, help = "Polling interval in milliseconds")]
         interval_ms: u64,
     },
@@ -374,6 +378,7 @@ pub fn run(data_dir: PathBuf, command: ContextCommand) -> Result<()> {
             key_prefix,
             worker,
             coalesce,
+            count,
             interval_ms,
         } => commands::watch(
             &mut store,
@@ -386,6 +391,7 @@ pub fn run(data_dir: PathBuf, command: ContextCommand) -> Result<()> {
             key_prefix,
             worker,
             coalesce,
+            count,
             interval_ms,
         ),
         ContextCommand::Preamble { scope, max_bytes } => {

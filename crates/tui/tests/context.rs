@@ -1043,3 +1043,135 @@ fn watch_can_filter_workers_across_handoff_and_ownership() {
     let events = json_lines(&output);
     assert_eq!(events.len(), 4);
 }
+
+#[test]
+fn watch_can_combine_entry_keys_and_prefixes() {
+    let dir = tempfile::tempdir().unwrap();
+    for (key, value) in [
+        ("manual", "first"),
+        ("beta", "skip"),
+        ("alpha-one", "first"),
+        ("alpha-two", "first"),
+        ("manual", "second"),
+        ("alpha-one", "second"),
+    ] {
+        assert_ok(&context(
+            dir.path(),
+            "worker-a",
+            &["set", key, value, "--run", RUN],
+        ));
+    }
+
+    let output = context(
+        dir.path(),
+        "reader",
+        &[
+            "watch",
+            "--run",
+            RUN,
+            "--after",
+            "0",
+            "--once",
+            "--json",
+            "--key",
+            "manual",
+            "--key-prefix",
+            "alpha",
+        ],
+    );
+    assert_ok(&output);
+    let events = json_lines(&output);
+    assert_eq!(events.len(), 5);
+    assert_eq!(events[0]["sequence"], 1);
+    assert_eq!(events[1]["sequence"], 3);
+    assert_eq!(events[2]["sequence"], 4);
+    assert_eq!(events[3]["sequence"], 5);
+    assert_eq!(events[4]["sequence"], 6);
+
+    let output = context(
+        dir.path(),
+        "reader",
+        &[
+            "watch",
+            "--run",
+            RUN,
+            "--after",
+            "0",
+            "--once",
+            "--json",
+            "--key",
+            "manual",
+            "--key-prefix",
+            "alpha",
+            "--coalesce",
+        ],
+    );
+    assert_ok(&output);
+    let events = json_lines(&output);
+    assert_eq!(events.len(), 3);
+    assert_eq!(events[0]["sequence"], 4);
+    assert_eq!(events[1]["sequence"], 5);
+    assert_eq!(events[2]["sequence"], 6);
+}
+
+#[test]
+fn watch_can_count_filtered_updates() {
+    let dir = tempfile::tempdir().unwrap();
+    for (key, value) in [
+        ("alpha", "first"),
+        ("beta", "skip"),
+        ("alpha", "second"),
+        ("alpha-two", "value"),
+    ] {
+        assert_ok(&context(
+            dir.path(),
+            "worker-a",
+            &["set", key, value, "--run", RUN],
+        ));
+    }
+
+    let output = context(
+        dir.path(),
+        "reader",
+        &[
+            "watch",
+            "--run",
+            RUN,
+            "--after",
+            "0",
+            "--json",
+            "--key",
+            "alpha",
+            "--key-prefix",
+            "alpha-t",
+            "--count",
+        ],
+    );
+    assert_ok(&output);
+    let rows = json_lines(&output);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["count"], 3);
+
+    let output = context(
+        dir.path(),
+        "reader",
+        &[
+            "watch",
+            "--run",
+            RUN,
+            "--after",
+            "0",
+            "--json",
+            "--key",
+            "alpha",
+            "--key-prefix",
+            "alpha-t",
+            "--coalesce",
+            "--count",
+        ],
+    );
+    assert_ok(&output);
+    let rows = json_lines(&output);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["count"], 2);
+}
