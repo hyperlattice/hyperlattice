@@ -1,0 +1,336 @@
+use hl_engine::cloud::{
+    CloudWorkerCache, CreateSessionRequest, DevinCloudApi, DevinCloudBackend, MessageTail,
+    WorkerPollOutcome,
+};
+use std::sync::{Arc, Mutex};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+#[derive(Clone, Debug)]
+struct Route {
+    method: &'static str,
+    path: String,
+    status: u16,
+    body: String,
+}
+
+#[derive(Clone, Debug)]
+struct Request {
+    method: String,
+    path: String,
+    body: String,
+    authorization: Option<String>,
+}
+
+async fn start_server(
+    routes: Vec<Route>,
+) -> (
+    String,
+    Arc<Mutex<Vec<Request>>>,
+    tokio::task::JoinHandle<Vec<String>>,
+) {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let worker_requests = Arc::clone(&requests);
+    let handle = tokio::spawn(async move {
+        let mut failures = Vec::new();
+        for route in routes {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let request = read_request(&mut stream).await;
+            if request.method != route.method {
+                failures.push(format!(
+                    "expected {} but got {} for {}",
+                    route.method, request.method, request.path
+                ));
+            }
+            if request.path != route.path {
+                failures.push(format!(
+                    "expected path {} but got {}",
+                    route.path, request.path
+                ));
+            }
+            worker_requests.lock().unwrap().push(request);
+            write_response(&mut stream, route.status, &route.body).await;
+        }
+        failures
+    });
+    (format!("http://127.0.0.1:{port}"), requests, handle)
+}
+
+async fn read_request(stream: &mut TcpStream) -> Request {
+    let mut bytes = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let header_end = loop {
+        let read = stream.read(&mut chunk).await.unwrap();
+        assert_ne!(read, 0, "client closed before sending headers");
+        bytes.extend_from_slice(&chunk[..read]);
+        if let Some(end) = find_subslice(&bytes, b"\r\n\r\n") {
+            break end + 4;
+        }
+    };
+    let headers = String::from_utf8_lossy(&bytes[..header_end]).into_owned();
+    if headers
+        .lines()
+        .any(|line| line.eq_ignore_ascii_case("expect: 100-continue"))
+    {
+        stream
+            .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
+            .await
+            .unwrap();
+    }
+    let content_length = headers
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("content-length")
+                .then(|| value.trim().parse::<usize>().ok())
+                .flatten()
+        })
+        .unwrap_or(0);
+    while bytes.len() < header_end + content_length {
+        let read = stream.read(&mut chunk).await.unwrap();
+        assert_ne!(read, 0, "client closed before sending body");
+        bytes.extend_from_slice(&chunk[..read]);
+    }
+    let head: Vec<_> = headers.lines().collect();
+    let mut request_parts = head[0].split_whitespace();
+    let method = request_parts.next().unwrap().to_owned();
+    let path = request_parts.next().unwrap().to_owned();
+    let authorization = headers.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.eq_ignore_ascii_case("authorization")
+            .then(|| value.trim().to_owned())
+    });
+    Request {
+        method,
+        path,
+        body: String::from_utf8_lossy(&bytes[header_end..header_end + content_length]).into_owned(),
+        authorization,
+    }
+}
+
+fn find_subslice(bytes: &[u8], needle: &[u8]) -> Option<usize> {
+    bytes
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+async fn write_response(stream: &mut TcpStream, status: u16, body: &str) {
+    let reason = match status {
+        200 => "OK",
+        _ => "Error",
+    };
+    let response = format!(
+        "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(response.as_bytes()).await.unwrap();
+}
+
+fn session_json(updated_at: i64) -> String {
+    format!(
+        r#"{{"session_id":"devin-one","url":"https://app.devin.ai/sessions/devin-one","status":"running","status_detail":"working","tags":[],"org_id":"org-test","created_at":1,"updated_at":{updated_at},"acus_consumed":0.1,"pull_requests":[]}}"#
+    )
+}
+
+fn message(id: &str, created_at: i64) -> String {
+    format!(
+        r#"{{"event_id":"{id}","source":"devin","message":"message {id}","created_at":{created_at}}}"#
+    )
+}
+
+fn api() -> DevinCloudApi {
+    DevinCloudApi::new("org-test", "test-token").unwrap()
+}
+
+#[tokio::test]
+async fn api_client_constructs_and_executes_session_requests() {
+    let session = session_json(10);
+    let (base, requests, server) = start_server(vec![
+        Route {
+            method: "POST",
+            path: "/v3/organizations/org-test/sessions".into(),
+            status: 200,
+            body: session.clone(),
+        },
+        Route {
+            method: "GET",
+            path: "/v3/organizations/org-test/sessions/devin-one".into(),
+            status: 200,
+            body: session.clone(),
+        },
+        Route {
+            method: "POST",
+            path: "/v3/organizations/org-test/sessions/devin-one/messages".into(),
+            status: 200,
+            body: session.clone(),
+        },
+        Route {
+            method: "DELETE",
+            path: "/v3/organizations/org-test/sessions/devin-one".into(),
+            status: 200,
+            body: session,
+        },
+    ])
+    .await;
+    let client = DevinCloudApi::with_base_url(base, "org-test", "test-token").unwrap();
+
+    let created = client
+        .create_session(&CreateSessionRequest::new("fix the tests"))
+        .await
+        .unwrap();
+    assert_eq!(created.session_id, "devin-one");
+    assert_eq!(
+        client.get_session("devin-one").await.unwrap().updated_at,
+        10
+    );
+    client.send_message("devin-one", "continue").await.unwrap();
+    client.terminate_session("devin-one").await.unwrap();
+
+    let failures = server.await.unwrap();
+    assert!(failures.is_empty(), "{failures:?}");
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 4);
+    assert!(
+        requests
+            .iter()
+            .all(|request| request.authorization.as_deref() == Some("Bearer test-token"))
+    );
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&requests[0].body).unwrap()["prompt"],
+        "fix the tests"
+    );
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&requests[2].body).unwrap()["message"],
+        "continue"
+    );
+}
+
+#[tokio::test]
+async fn worker_polling_deduplicates_incremental_pages_and_skips_unchanged_status() {
+    let page_one = format!(
+        r#"{{"items":[{},{}],"has_next_page":true,"end_cursor":"cursor-a"}}"#,
+        message("e1", 1),
+        message("e2", 2)
+    );
+    let page_two = format!(
+        r#"{{"items":[{},{}],"has_next_page":false,"end_cursor":null}}"#,
+        message("e3", 3),
+        message("e4", 4)
+    );
+    let page_three = format!(
+        r#"{{"items":[{},{},{}],"has_next_page":false,"end_cursor":null}}"#,
+        message("e3", 3),
+        message("e4", 4),
+        message("e5", 5)
+    );
+    let message_path = "/v3/organizations/org-test/sessions/devin-one/messages?first=200";
+    let cursor_path =
+        "/v3/organizations/org-test/sessions/devin-one/messages?first=200&after=cursor-a";
+    let session_path = "/v3/organizations/org-test/sessions/devin-one";
+    let (base, requests, server) = start_server(vec![
+        Route {
+            method: "GET",
+            path: session_path.into(),
+            status: 200,
+            body: session_json(10),
+        },
+        Route {
+            method: "GET",
+            path: message_path.into(),
+            status: 200,
+            body: page_one,
+        },
+        Route {
+            method: "GET",
+            path: cursor_path.into(),
+            status: 200,
+            body: page_two,
+        },
+        Route {
+            method: "GET",
+            path: session_path.into(),
+            status: 200,
+            body: session_json(10),
+        },
+        Route {
+            method: "GET",
+            path: session_path.into(),
+            status: 200,
+            body: session_json(11),
+        },
+        Route {
+            method: "GET",
+            path: cursor_path.into(),
+            status: 200,
+            body: page_three,
+        },
+    ])
+    .await;
+    let client = DevinCloudApi::with_base_url(base, "org-test", "test-token").unwrap();
+    let mut cache = CloudWorkerCache::new(MessageTail::new(3, 8192));
+
+    let first = client
+        .poll_worker_tail("devin-one", &mut cache)
+        .await
+        .unwrap();
+    assert!(matches!(first, WorkerPollOutcome::Updated { pages: 2, .. }));
+    let second = client
+        .poll_worker_tail("devin-one", &mut cache)
+        .await
+        .unwrap();
+    assert!(matches!(second, WorkerPollOutcome::Unchanged { .. }));
+    let third = client
+        .poll_worker_tail("devin-one", &mut cache)
+        .await
+        .unwrap();
+    assert!(matches!(third, WorkerPollOutcome::Updated { pages: 1, .. }));
+
+    let ids: Vec<_> = cache
+        .tail()
+        .messages()
+        .map(|message| message.event_id.as_str())
+        .collect();
+    assert_eq!(ids, ["e3", "e4", "e5"]);
+    assert_eq!(cache.tail().stats().duplicate_messages, 2);
+
+    let failures = server.await.unwrap();
+    assert!(failures.is_empty(), "{failures:?}");
+    let requests = requests.lock().unwrap();
+    let paths: Vec<_> = requests
+        .iter()
+        .map(|request| request.path.as_str())
+        .collect();
+    assert_eq!(
+        paths,
+        [
+            session_path,
+            message_path,
+            cursor_path,
+            session_path,
+            session_path,
+            cursor_path
+        ]
+    );
+}
+
+#[test]
+fn backend_constructs_attach_and_ssh_handoff_commands() {
+    let backend = DevinCloudBackend::default();
+    assert_eq!(
+        backend.attach_command("devin-one").display_lossy(),
+        "devin --cloud --resume devin-one"
+    );
+    assert_eq!(
+        backend.ssh_command("devin-one", ["-N"]).display_lossy(),
+        "devin ssh devin-one -N"
+    );
+}
+
+#[test]
+fn public_api_client_requires_https_except_loopback_tests() {
+    assert!(api().org_id() == "org-test");
+    assert!(DevinCloudApi::with_base_url("http://example.com", "org-test", "token").is_err());
+    assert!(DevinCloudApi::with_base_url("http://127.0.0.1:1", "org-test", "token").is_ok());
+}

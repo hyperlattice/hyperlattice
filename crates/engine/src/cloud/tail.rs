@@ -1,0 +1,727 @@
+use super::types::{DevinSession, DevinSessionStatus, DevinSessionStatusDetail, MessageSource};
+use serde::Deserialize;
+use std::borrow::Cow;
+use std::collections::{HashSet, VecDeque};
+use std::fmt;
+
+const DEFAULT_MAX_MESSAGES: usize = 128;
+const DEFAULT_MAX_BYTES: usize = 128 * 1024;
+const DEFAULT_MAX_MESSAGE_BYTES: usize = 16 * 1024;
+const DEFAULT_SEEN_IDS: usize = 512;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TailMessage {
+    pub event_id: String,
+    pub source: MessageSource,
+    pub text: String,
+    pub created_at: i64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TailStats {
+    pub kept_messages: usize,
+    pub kept_bytes: usize,
+    pub seen_messages: usize,
+    pub duplicate_messages: usize,
+}
+
+/// Bounded, append-only view of a cloud worker's recent output.
+///
+/// Orchestrator reads are tail-oriented, so retaining the complete transcript
+/// would make memory proportional to session age for no benefit. This type keeps
+/// a bounded tail plus a small ring of recent event ids used to deduplicate the
+/// overlap between incremental message pages.
+#[derive(Clone, Debug)]
+pub struct MessageTail {
+    max_messages: usize,
+    max_bytes: usize,
+    max_message_bytes: usize,
+    max_seen_ids: usize,
+    messages: VecDeque<TailMessage>,
+    retired: Vec<TailMessage>,
+    seen_hashes: HashSet<u64>,
+    seen_order: VecDeque<u64>,
+    bytes: usize,
+    seen_messages: usize,
+    duplicate_messages: usize,
+}
+
+impl Default for MessageTail {
+    fn default() -> Self {
+        Self::new(DEFAULT_MAX_MESSAGES, DEFAULT_MAX_BYTES)
+    }
+}
+
+impl MessageTail {
+    pub fn new(max_messages: usize, max_bytes: usize) -> Self {
+        Self::with_message_limit(
+            max_messages.max(1),
+            max_bytes.max(1),
+            DEFAULT_MAX_MESSAGE_BYTES,
+        )
+    }
+
+    pub fn with_message_limit(
+        max_messages: usize,
+        max_bytes: usize,
+        max_message_bytes: usize,
+    ) -> Self {
+        Self {
+            max_messages: max_messages.max(1),
+            max_bytes: max_bytes.max(1),
+            max_message_bytes: max_message_bytes.max(1),
+            max_seen_ids: DEFAULT_SEEN_IDS.max(max_messages.saturating_mul(2)).max(1),
+            messages: VecDeque::new(),
+            retired: Vec::new(),
+            seen_hashes: HashSet::new(),
+            seen_order: VecDeque::new(),
+            bytes: 0,
+            seen_messages: 0,
+            duplicate_messages: 0,
+        }
+    }
+
+    pub fn push(
+        &mut self,
+        event_id: &str,
+        source: MessageSource,
+        text: &str,
+        created_at: i64,
+    ) -> bool {
+        if event_id.is_empty() {
+            return false;
+        }
+        self.seen_messages = self.seen_messages.saturating_add(1);
+        let hash = event_hash(event_id);
+        if self.seen_hashes.contains(&hash) {
+            self.duplicate_messages = self.duplicate_messages.saturating_add(1);
+            return false;
+        }
+
+        let text = clip_text(text, self.max_message_bytes);
+        self.bytes = self
+            .bytes
+            .saturating_add(event_id.len())
+            .saturating_add(text.len());
+        self.seen_hashes.insert(hash);
+        self.seen_order.push_back(hash);
+        while self.seen_order.len() > self.max_seen_ids {
+            if let Some(old) = self.seen_order.pop_front() {
+                self.seen_hashes.remove(&old);
+            }
+        }
+        let mut slot = self.retired.pop().unwrap_or_default();
+        slot.event_id.clear();
+        slot.event_id.push_str(event_id);
+        slot.source = source;
+        slot.text.clear();
+        slot.text.push_str(text);
+        slot.created_at = created_at;
+        self.messages.push_back(slot);
+        self.evict();
+        true
+    }
+
+    fn evict(&mut self) {
+        while self.messages.len() > self.max_messages || self.bytes > self.max_bytes {
+            let Some(message) = self.messages.pop_front() else {
+                break;
+            };
+            self.bytes = self
+                .bytes
+                .saturating_sub(message.event_id.len() + message.text.len());
+            if self.retired.len() < self.max_messages {
+                self.retired.push(message);
+            }
+        }
+    }
+
+    pub fn messages(&self) -> impl DoubleEndedIterator<Item = &TailMessage> {
+        self.messages.iter()
+    }
+
+    pub fn latest(&self) -> Option<&TailMessage> {
+        self.messages.back()
+    }
+
+    pub fn stats(&self) -> TailStats {
+        TailStats {
+            kept_messages: self.messages.len(),
+            kept_bytes: self.bytes,
+            seen_messages: self.seen_messages,
+            duplicate_messages: self.duplicate_messages,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.messages.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.messages.is_empty()
+    }
+}
+
+fn event_hash(event_id: &str) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for &byte in event_id.as_bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+fn clip_text(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WorkerStatusSnapshot {
+    pub updated_at: i64,
+    pub status: DevinSessionStatus,
+    pub status_detail: Option<DevinSessionStatusDetail>,
+}
+
+impl From<&DevinSession> for WorkerStatusSnapshot {
+    fn from(session: &DevinSession) -> Self {
+        Self {
+            updated_at: session.updated_at,
+            status: session.status,
+            status_detail: session.status_detail,
+        }
+    }
+}
+
+/// Per-worker polling cache. The expensive transcript endpoint is read only
+/// when the session status fingerprint changes; message pages then resume near
+/// the final page and deduplicate their overlap instead of rescanning the full
+/// transcript on every poll.
+#[derive(Clone, Debug, Default)]
+pub struct CloudWorkerCache {
+    tail: MessageTail,
+    status: Option<WorkerStatusSnapshot>,
+    messages_updated_at: Option<i64>,
+    message_cursor: Option<String>,
+}
+
+impl CloudWorkerCache {
+    pub fn new(tail: MessageTail) -> Self {
+        Self {
+            tail,
+            ..Self::default()
+        }
+    }
+
+    pub fn tail(&self) -> &MessageTail {
+        &self.tail
+    }
+
+    pub fn tail_mut(&mut self) -> &mut MessageTail {
+        &mut self.tail
+    }
+
+    pub fn status(&self) -> Option<WorkerStatusSnapshot> {
+        self.status
+    }
+
+    /// Records the latest lightweight session status and returns whether the
+    /// transcript needs to be synchronized.
+    pub fn begin_session_sync(&mut self, snapshot: WorkerStatusSnapshot) -> bool {
+        let needs_messages =
+            self.status != Some(snapshot) || self.messages_updated_at != Some(snapshot.updated_at);
+        self.status = Some(snapshot);
+        needs_messages
+    }
+
+    pub fn finish_message_sync(&mut self) {
+        if let Some(status) = self.status {
+            self.messages_updated_at = Some(status.updated_at);
+        }
+    }
+
+    pub fn message_cursor(&self) -> Option<&str> {
+        self.message_cursor.as_deref()
+    }
+
+    pub fn set_message_cursor(&mut self, cursor: Option<String>) {
+        self.message_cursor = cursor;
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MessagePageMetadata {
+    pub end_cursor: Option<String>,
+    pub has_next_page: bool,
+    pub total: Option<u64>,
+    pub items_seen: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MessageParseError {
+    pub offset: usize,
+    pub message: String,
+}
+
+impl fmt::Display for MessageParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "invalid message page at byte {}: {}",
+            self.offset, self.message
+        )
+    }
+}
+
+impl std::error::Error for MessageParseError {}
+
+#[derive(Deserialize)]
+struct WireMessage<'a> {
+    #[serde(borrow)]
+    event_id: Cow<'a, str>,
+    #[serde(borrow)]
+    source: Cow<'a, str>,
+    #[serde(borrow)]
+    message: Cow<'a, str>,
+    created_at: i64,
+}
+
+/// Incremental parser for `GET .../messages` responses.
+///
+/// It extracts complete objects from the top-level `items` array as they arrive
+/// and copies only the bounded tail. The full response is never materialized,
+/// which keeps peak memory independent of transcript size. It also captures the
+/// small amount of top-level pagination metadata needed by the API client.
+pub struct MessagePageParser {
+    in_string: bool,
+    escaped: bool,
+    obj_depth: usize,
+    arr_depth: usize,
+    in_items: bool,
+    items_arr_depth: usize,
+    item: Option<Vec<u8>>,
+    spare_item: Option<Vec<u8>>,
+    active_string: Option<Vec<u8>>,
+    pending_string: Option<Vec<u8>>,
+    current_key: Option<String>,
+    literal: Option<Vec<u8>>,
+    end_cursor: Option<String>,
+    has_next_page: bool,
+    total: Option<u64>,
+    items_seen: usize,
+    offset: usize,
+}
+
+impl Default for MessagePageParser {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MessagePageParser {
+    pub fn new() -> Self {
+        Self {
+            in_string: false,
+            escaped: false,
+            obj_depth: 0,
+            arr_depth: 0,
+            in_items: false,
+            items_arr_depth: 0,
+            item: None,
+            spare_item: None,
+            active_string: None,
+            pending_string: None,
+            current_key: None,
+            literal: None,
+            end_cursor: None,
+            has_next_page: false,
+            total: None,
+            items_seen: 0,
+            offset: 0,
+        }
+    }
+
+    pub fn feed(&mut self, bytes: &[u8], tail: &mut MessageTail) -> Result<(), MessageParseError> {
+        let mut position = 0;
+        while position < bytes.len() {
+            if self.in_string && !self.escaped {
+                let haystack = &bytes[position..];
+                let Some(special) = memchr::memchr2(b'\\', b'"', haystack) else {
+                    self.append_string_slice(haystack);
+                    self.offset = self.offset.saturating_add(haystack.len());
+                    break;
+                };
+                if special > 0 {
+                    self.append_string_slice(&haystack[..special]);
+                    self.offset = self.offset.saturating_add(special);
+                }
+                position += special;
+            }
+            let byte = bytes[position];
+            self.feed_byte(byte, tail)?;
+            self.offset = self.offset.saturating_add(1);
+            position += 1;
+        }
+        Ok(())
+    }
+
+    fn append_string_slice(&mut self, bytes: &[u8]) {
+        if let Some(item) = &mut self.item {
+            item.extend_from_slice(bytes);
+        }
+        if let Some(active) = &mut self.active_string {
+            active.extend_from_slice(bytes);
+        }
+    }
+
+    pub fn finish(self) -> Result<MessagePageMetadata, MessageParseError> {
+        if self.in_string {
+            return Err(self.error("unterminated string"));
+        }
+        if self.item.is_some() {
+            return Err(self.error("unterminated message object"));
+        }
+        if self.literal.is_some() {
+            return Err(self.error("unterminated scalar value"));
+        }
+        if self.obj_depth != 0 || self.arr_depth != 0 {
+            return Err(self.error("unterminated JSON document"));
+        }
+        Ok(MessagePageMetadata {
+            end_cursor: self.end_cursor,
+            has_next_page: self.has_next_page,
+            total: self.total,
+            items_seen: self.items_seen,
+        })
+    }
+
+    fn error(&self, message: impl Into<String>) -> MessageParseError {
+        MessageParseError {
+            offset: self.offset,
+            message: message.into(),
+        }
+    }
+
+    fn feed_byte(&mut self, byte: u8, tail: &mut MessageTail) -> Result<(), MessageParseError> {
+        if self.in_string {
+            if let Some(item) = &mut self.item {
+                item.push(byte);
+            }
+            if let Some(active) = &mut self.active_string {
+                active.push(byte);
+            }
+            if self.escaped {
+                self.escaped = false;
+            } else {
+                match byte {
+                    b'\\' => self.escaped = true,
+                    b'"' => {
+                        self.in_string = false;
+                        if let Some(active) = self.active_string.take() {
+                            self.pending_string = Some(active);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            return Ok(());
+        }
+
+        if self.literal.is_some() {
+            let finished = byte.is_ascii_whitespace() || matches!(byte, b',' | b'}' | b']');
+            if finished {
+                self.finish_literal()?;
+                if byte.is_ascii_whitespace() {
+                    if let Some(item) = &mut self.item {
+                        item.push(byte);
+                    }
+                    return Ok(());
+                }
+            } else {
+                self.literal
+                    .as_mut()
+                    .expect("literal checked above")
+                    .push(byte);
+                return Ok(());
+            }
+        }
+
+        if byte.is_ascii_whitespace() {
+            if let Some(item) = &mut self.item {
+                item.push(byte);
+            }
+            return Ok(());
+        }
+
+        self.resolve_pending_string(byte)?;
+
+        if self.can_capture_literal(byte) {
+            self.literal = Some(vec![byte]);
+            return Ok(());
+        }
+
+        if byte == b'"' {
+            if let Some(item) = &mut self.item {
+                item.push(byte);
+            }
+            self.in_string = true;
+            self.escaped = false;
+            if self.item.is_none() && self.at_top_level() {
+                self.active_string = Some(vec![byte]);
+            }
+            return Ok(());
+        }
+
+        if self.in_items {
+            if self.item.is_some() {
+                self.feed_item_byte(byte, tail)?;
+                return Ok(());
+            }
+            if byte == b'{' && self.obj_depth == 1 && self.arr_depth == self.items_arr_depth {
+                let mut item = self.spare_item.take().unwrap_or_default();
+                item.push(byte);
+                self.item = Some(item);
+                self.obj_depth = self.obj_depth.saturating_add(1);
+                return Ok(());
+            }
+            if byte == b']' && self.arr_depth == self.items_arr_depth {
+                self.arr_depth = self.arr_depth.saturating_sub(1);
+                self.in_items = false;
+                self.current_key = None;
+                return Ok(());
+            }
+        }
+
+        match byte {
+            b'{' => {
+                self.obj_depth = self.obj_depth.saturating_add(1);
+            }
+            b'}' => {
+                self.obj_depth = self.obj_depth.saturating_sub(1);
+                if self.obj_depth == 0 {
+                    self.current_key = None;
+                }
+            }
+            b'[' => {
+                if !self.in_items
+                    && self.obj_depth == 1
+                    && self.arr_depth == 0
+                    && self.current_key.as_deref() == Some("items")
+                {
+                    self.in_items = true;
+                    self.items_arr_depth = self.arr_depth.saturating_add(1);
+                }
+                self.arr_depth = self.arr_depth.saturating_add(1);
+            }
+            b']' => {
+                self.arr_depth = self.arr_depth.saturating_sub(1);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn at_top_level(&self) -> bool {
+        !self.in_items && self.obj_depth == 1 && self.arr_depth == 0
+    }
+
+    fn resolve_pending_string(&mut self, byte: u8) -> Result<(), MessageParseError> {
+        let Some(raw) = self.pending_string.take() else {
+            return Ok(());
+        };
+        let text: String =
+            serde_json::from_slice(&raw).map_err(|_| self.error("invalid top-level string"))?;
+        if byte == b':' {
+            self.current_key = Some(text);
+        } else {
+            if self.current_key.as_deref() == Some("end_cursor") {
+                self.end_cursor = Some(text);
+            }
+            self.current_key = None;
+        }
+        Ok(())
+    }
+
+    fn can_capture_literal(&self, byte: u8) -> bool {
+        if !self.at_top_level() || !matches!(byte, b't' | b'f' | b'n' | b'0'..=b'9') {
+            return false;
+        }
+        matches!(
+            self.current_key.as_deref(),
+            Some("end_cursor") | Some("has_next_page") | Some("total")
+        )
+    }
+
+    fn finish_literal(&mut self) -> Result<(), MessageParseError> {
+        let Some(raw) = self.literal.take() else {
+            return Ok(());
+        };
+        let key = self.current_key.clone();
+        match key.as_deref() {
+            Some("has_next_page") => {
+                self.has_next_page = match raw.as_slice() {
+                    b"true" => true,
+                    b"false" => false,
+                    _ => return Err(self.error("invalid has_next_page value")),
+                };
+            }
+            Some("total") => {
+                self.total = if raw.as_slice() == b"null" {
+                    None
+                } else {
+                    let text =
+                        std::str::from_utf8(&raw).map_err(|_| self.error("invalid total value"))?;
+                    Some(
+                        text.parse::<u64>()
+                            .map_err(|_| self.error("invalid total value"))?,
+                    )
+                };
+            }
+            Some("end_cursor") if raw.as_slice() != b"null" => {
+                return Err(self.error("invalid end_cursor value"));
+            }
+            _ => {}
+        }
+        self.current_key = None;
+        Ok(())
+    }
+
+    fn feed_item_byte(
+        &mut self,
+        byte: u8,
+        tail: &mut MessageTail,
+    ) -> Result<(), MessageParseError> {
+        if let Some(item) = &mut self.item {
+            item.push(byte);
+        }
+        match byte {
+            b'{' => {
+                self.obj_depth = self.obj_depth.saturating_add(1);
+            }
+            b'}' => {
+                self.obj_depth = self.obj_depth.saturating_sub(1);
+                if self.obj_depth == 1 {
+                    let mut item = self.item.take().expect("item is present while feeding it");
+                    self.parse_item(&item, tail)?;
+                    item.clear();
+                    self.spare_item = Some(item);
+                }
+            }
+            b'[' => {
+                self.arr_depth = self.arr_depth.saturating_add(1);
+            }
+            b']' => {
+                self.arr_depth = self.arr_depth.saturating_sub(1);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn parse_item(
+        &mut self,
+        bytes: &[u8],
+        tail: &mut MessageTail,
+    ) -> Result<(), MessageParseError> {
+        let wire: WireMessage<'_> = sonic_rs::from_slice(bytes)
+            .map_err(|error| self.error(format!("invalid message object: {error}")))?;
+        let source = match wire.source.as_ref() {
+            "devin" => MessageSource::Devin,
+            "user" => MessageSource::User,
+            _ => MessageSource::Unknown,
+        };
+        tail.push(
+            wire.event_id.as_ref(),
+            source,
+            wire.message.as_ref(),
+            wire.created_at,
+        );
+        self.items_seen = self.items_seen.saturating_add(1);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_in_chunks(page: &str, chunk: usize, tail: &mut MessageTail) -> MessagePageMetadata {
+        let mut parser = MessagePageParser::new();
+        for bytes in page.as_bytes().chunks(chunk) {
+            parser.feed(bytes, tail).unwrap();
+        }
+        parser.finish().unwrap()
+    }
+
+    #[test]
+    fn parses_messages_and_metadata_across_chunk_boundaries() {
+        let page = r#"{
+            "items": [
+                {"event_id":"e1","source":"user","message":"hello } [ \"items\" world","created_at":10,"username":"u"},
+                {"event_id":"e2","source":"devin","message":"escaped \\n and \"quote\"","created_at":11}
+            ],
+            "has_next_page": true,
+            "end_cursor": "cursor-1",
+            "total": 2
+        }"#;
+        for chunk in [1, 3, 7, 64, 4096] {
+            let mut tail = MessageTail::default();
+            let metadata = parse_in_chunks(page, chunk, &mut tail);
+            assert_eq!(metadata.end_cursor.as_deref(), Some("cursor-1"));
+            assert!(metadata.has_next_page);
+            assert_eq!(metadata.total, Some(2));
+            assert_eq!(metadata.items_seen, 2);
+            let messages: Vec<_> = tail.messages().collect();
+            assert_eq!(messages.len(), 2);
+            assert_eq!(messages[0].source, MessageSource::User);
+            assert!(messages[0].text.contains("hello"));
+            assert_eq!(messages[1].created_at, 11);
+        }
+    }
+
+    #[test]
+    fn tail_is_bounded_and_deduplicates_overlapping_pages() {
+        let mut tail = MessageTail::with_message_limit(2, 1024, 1024);
+        assert!(tail.push("e1", MessageSource::User, "one", 1));
+        assert!(tail.push("e2", MessageSource::Devin, "two", 2));
+        assert!(!tail.push("e1", MessageSource::User, "one again", 1));
+        assert!(tail.push("e3", MessageSource::Devin, "three", 3));
+        let ids: Vec<_> = tail
+            .messages()
+            .map(|message| message.event_id.as_str())
+            .collect();
+        assert_eq!(ids, ["e2", "e3"]);
+        assert_eq!(tail.stats().duplicate_messages, 1);
+    }
+
+    #[test]
+    fn long_messages_are_clipped_before_copying_to_the_tail() {
+        let mut tail = MessageTail::with_message_limit(4, 1024, 5);
+        assert!(tail.push("e1", MessageSource::Devin, "123456789", 1));
+        assert_eq!(tail.latest().unwrap().text, "12345");
+    }
+
+    #[test]
+    fn cache_skips_message_sync_for_an_unchanged_status_fingerprint() {
+        let mut cache = CloudWorkerCache::default();
+        let snapshot = WorkerStatusSnapshot {
+            updated_at: 10,
+            status: DevinSessionStatus::Running,
+            status_detail: Some(DevinSessionStatusDetail::Working),
+        };
+        assert!(cache.begin_session_sync(snapshot));
+        cache.finish_message_sync();
+        assert!(!cache.begin_session_sync(snapshot));
+        let changed = WorkerStatusSnapshot {
+            updated_at: 11,
+            ..snapshot
+        };
+        assert!(cache.begin_session_sync(changed));
+    }
+}
