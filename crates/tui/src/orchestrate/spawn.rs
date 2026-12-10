@@ -9,7 +9,7 @@ use hl_engine::orchestrator::{
 };
 use std::collections::BTreeMap;
 
-fn build_structured_driver(
+pub(crate) fn build_structured_driver(
     context: &OrchestrateContext,
     provider: &str,
     account: Option<&str>,
@@ -97,7 +97,7 @@ pub(super) fn resolve_structured_account(
     bail!("no account matches {selector:?}")
 }
 
-fn spawn_structured(
+pub(crate) fn spawn_structured(
     context: &OrchestrateContext,
     store: &mut OrchestratorStore,
     label: &str,
@@ -193,7 +193,11 @@ fn invalid_launch(message: &str) -> orchestrator::OrchestratorError {
     orchestrator::OrchestratorError::Invalid(message.into())
 }
 
-fn remove_created_worktree(repo: &std::path::Path, path: &std::path::Path, branch: &str) {
+pub(crate) fn remove_created_worktree(
+    repo: &std::path::Path,
+    path: &std::path::Path,
+    branch: &str,
+) {
     let _ = std::process::Command::new("git")
         .current_dir(repo)
         .args(["worktree", "remove", "--force"])
@@ -344,7 +348,7 @@ pub(super) async fn send_worker(
         WorkerDriver::Structured { .. } => {
             spawn_structured(context, &mut store, &label, Some(&prompt))?
         }
-        WorkerDriver::PtyMux { .. } => send_pty(context, &mut store, &label, &prompt).await?,
+        WorkerDriver::PtyMux { .. } => send_pty(context, &mut store, &label, &prompt, None).await?,
         WorkerDriver::Cloud { .. } => {
             bail!("cloud orchestrator workers are not implemented yet")
         }

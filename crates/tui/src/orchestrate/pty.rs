@@ -12,12 +12,12 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 
 #[cfg(not(windows))]
-pub(super) fn pty_shell_command(command: &str) -> Vec<String> {
+pub(crate) fn pty_shell_command(command: &str) -> Vec<String> {
     vec!["/bin/sh".into(), "-lc".into(), command.into()]
 }
 
 #[cfg(windows)]
-pub(super) fn pty_shell_command(command: &str) -> Vec<String> {
+pub(crate) fn pty_shell_command(command: &str) -> Vec<String> {
     vec!["cmd.exe".into(), "/C".into(), command.into()]
 }
 
@@ -42,14 +42,14 @@ fn missing_mux_target(error: &eyre::Report) -> bool {
     message.contains("pane not found") || message.contains("session not found")
 }
 
-pub(super) fn validate_mux_endpoint(endpoint: &str) -> Result<()> {
+pub(crate) fn validate_mux_endpoint(endpoint: &str) -> Result<()> {
     if !endpoint.starts_with("ssh://") && !loopback_tcp_endpoint(endpoint) {
         bail!("remote mux endpoints must use encrypted ssh:// transport");
     }
     Ok(())
 }
 
-pub(super) async fn connect_mux(
+pub(crate) async fn connect_mux(
     context: &OrchestrateContext,
     server: Option<&str>,
 ) -> Result<MuxClient> {
@@ -112,8 +112,14 @@ pub(super) fn record_missing_pty_worker(
             label,
             |worker| same_pty_attachment(worker, current),
             |worker| {
-                worker.status = WorkerStatus::Failed;
-                worker.error = Some("pty pane is no longer present in the mux".into());
+                if hl_engine::orchestrator::cancellation_request_active(worker) {
+                    worker.status = WorkerStatus::Cancelled;
+                    worker.output.cancelled = true;
+                    worker.error = Some("cancelled".into());
+                } else {
+                    worker.status = WorkerStatus::Failed;
+                    worker.error = Some("pty pane is no longer present in the mux".into());
+                }
             },
         )?
         .0)
@@ -172,7 +178,7 @@ async fn refresh_pty_worker(
     if current.status.terminal() {
         return Ok(current);
     }
-    let (server, session, pane) = match pty_target(&current) {
+    let (server, _, pane) = match pty_target(&current) {
         Ok(target) => target,
         Err(_) => return Ok(current),
     };
@@ -195,21 +201,10 @@ async fn refresh_pty_worker(
     };
     let response = client
         .request(Request::InspectPane {
-            target: pane.clone(),
-            session: Some(session),
+            target: pane,
+            session: None,
         })
         .await;
-    let response = match response {
-        Err(error) if missing_mux_target(&error) => {
-            client
-                .request(Request::InspectPane {
-                    target: pane,
-                    session: None,
-                })
-                .await
-        }
-        response => response,
-    };
     let info = match response {
         Ok(Response::Pane(info)) => info,
         Ok(_) => bail!("unexpected mux response"),
@@ -226,7 +221,7 @@ async fn refresh_pty_worker(
     update_pty_worker_from_info(store, label, &current, info)
 }
 
-pub(super) async fn refresh_worker_any(
+pub(crate) async fn refresh_worker_any(
     context: &OrchestrateContext,
     store: &mut OrchestratorStore,
     label: &str,
@@ -239,14 +234,14 @@ pub(super) async fn refresh_worker_any(
     }
 }
 
-pub(super) async fn refresh_workers_any(
+pub(crate) async fn refresh_workers_any(
     context: &OrchestrateContext,
     store: &mut OrchestratorStore,
 ) -> Result<Vec<WorkerRecord>> {
     refresh_workers_selected(context, store, None, None).await
 }
 
-pub(super) async fn refresh_workers_selected(
+pub(crate) async fn refresh_workers_selected(
     context: &OrchestrateContext,
     store: &mut OrchestratorStore,
     labels: Option<&[String]>,
@@ -344,7 +339,7 @@ pub(super) async fn refresh_workers_selected(
     Ok(workers)
 }
 
-pub(super) async fn spawn_pty(
+pub(crate) async fn spawn_pty(
     context: &OrchestrateContext,
     store: &mut OrchestratorStore,
     label: &str,
@@ -398,9 +393,20 @@ pub(super) async fn spawn_pty(
             pane: Some(pane.clone()),
             command: command.clone(),
         };
-        worker.status = WorkerStatus::Running;
-        worker.error = None;
+        if !worker.status.terminal() {
+            worker.status = WorkerStatus::Running;
+            worker.error = None;
+        }
     })?;
+    if worker.status.terminal() {
+        let _ = client
+            .request(Request::ClosePanes {
+                targets: vec![pane.to_string()],
+                session: Some(session.to_string()),
+            })
+            .await;
+        return Ok(worker);
+    }
     if let Some(prompt) = prompt.filter(|prompt| !prompt.trim().is_empty()) {
         send_mux_input(&client, &worker, prompt).await?;
         worker = store.worker(label)?;
@@ -424,47 +430,93 @@ async fn send_mux_input(client: &MuxClient, worker: &WorkerRecord, prompt: &str)
     Ok(())
 }
 
-pub(super) async fn send_pty(
+pub(crate) async fn send_pty(
     context: &OrchestrateContext,
     store: &mut OrchestratorStore,
     label: &str,
     prompt: &str,
+    shared_client: Option<&MuxClient>,
 ) -> Result<WorkerRecord> {
     if prompt.trim().is_empty() {
         bail!("prompt cannot be empty");
     }
-    let worker = refresh_pty_worker(context, store, label, None).await?;
+    let worker = refresh_pty_worker(context, store, label, shared_client).await?;
     if worker.status.terminal() {
         bail!("worker {label:?} is already {}", worker.status);
     }
     let (server, _, _) = pty_target(&worker)?;
-    let client = connect_mux(context, server.as_deref()).await?;
-    send_mux_input(&client, &worker, prompt).await?;
+    let owned_client;
+    let client = if let Some(client) = shared_client.filter(|_| server.is_none()) {
+        client
+    } else {
+        owned_client = connect_mux(context, server.as_deref()).await?;
+        &owned_client
+    };
+    send_mux_input(client, &worker, prompt).await?;
     Ok(store.worker(label)?)
 }
 
-pub(super) async fn close_pty(context: &OrchestrateContext, worker: &WorkerRecord) -> Result<()> {
-    let Ok((server, session, pane)) = pty_target(worker) else {
+pub(crate) async fn cancel_pty_worker(
+    context: &OrchestrateContext,
+    store: &mut OrchestratorStore,
+    label: &str,
+    shared_client: Option<&MuxClient>,
+) -> Result<WorkerRecord> {
+    let worker = store.request_worker_cancellation(label)?;
+    if worker.status.terminal() {
+        return Ok(worker);
+    }
+    if !matches!(worker.driver, WorkerDriver::PtyMux { .. }) {
+        bail!("worker {label:?} is not a PTY worker");
+    }
+    match close_pty(context, &worker, shared_client).await {
+        Ok(()) => Ok(store.cancel_worker(label)?),
+        Err(error) if missing_mux_target(&error) => Ok(store.cancel_worker(label)?),
+        Err(error) => {
+            let _ = store.clear_worker_cancellation(label);
+            Err(error)
+        }
+    }
+}
+
+pub(crate) async fn close_pty(
+    context: &OrchestrateContext,
+    worker: &WorkerRecord,
+    shared_client: Option<&MuxClient>,
+) -> Result<()> {
+    let Ok((server, _, pane)) = pty_target(worker) else {
         return Ok(());
     };
-    let client = connect_mux(context, server.as_deref()).await?;
-    let _ = client
+    let owned_client;
+    let client = if let Some(client) = shared_client.filter(|_| server.is_none()) {
+        client
+    } else {
+        owned_client = connect_mux(context, server.as_deref()).await?;
+        &owned_client
+    };
+    client
         .request(Request::ClosePanes {
             targets: vec![pane],
-            session: Some(session),
+            session: None,
         })
-        .await;
+        .await?;
     Ok(())
 }
 
-pub(super) async fn print_pty_output(
+pub(crate) async fn capture_pty_text(
     context: &OrchestrateContext,
     worker: &WorkerRecord,
     tail: usize,
-    json: bool,
-) -> Result<()> {
+    shared_client: Option<&MuxClient>,
+) -> Result<String> {
     let (server, session, pane) = pty_target(worker)?;
-    let client = connect_mux(context, server.as_deref()).await?;
+    let owned_client;
+    let client = if let Some(client) = shared_client.filter(|_| server.is_none()) {
+        client
+    } else {
+        owned_client = connect_mux(context, server.as_deref()).await?;
+        &owned_client
+    };
     let Response::Capture(capture) = client
         .request(Request::Capture {
             pane: Some(pane),
@@ -480,7 +532,16 @@ pub(super) async fn print_pty_output(
         bail!("unexpected mux response");
     };
     let bytes = base64::engine::general_purpose::STANDARD.decode(capture.bytes_base64)?;
-    let text = String::from_utf8_lossy(&bytes);
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+pub(super) async fn print_pty_output(
+    context: &OrchestrateContext,
+    worker: &WorkerRecord,
+    tail: usize,
+    json: bool,
+) -> Result<()> {
+    let text = capture_pty_text(context, worker, tail, None).await?;
     if json {
         return print_json_line(&serde_json::json!({
             "type": "pty_capture",

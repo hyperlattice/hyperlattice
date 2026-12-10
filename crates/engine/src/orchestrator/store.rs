@@ -4,7 +4,7 @@ use super::{invalid, validate_label, write_current_run};
 use chrono::Utc;
 use sha2::Digest as _;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 
 impl OrchestratorStore {
@@ -60,7 +60,7 @@ impl OrchestratorStore {
         &self.root
     }
 
-    pub(super) fn lock(&self) -> Result<RunLock> {
+    pub fn lock(&self) -> Result<RunLock> {
         lock_file(&self.root.join("run.lock"))
     }
 
@@ -247,6 +247,13 @@ impl OrchestratorStore {
 
     pub fn append_event(&mut self, event: ControlPlaneEvent) -> Result<EventEnvelope> {
         let _lock = self.lock()?;
+        self.append_event_with_held_lock(event)
+    }
+
+    pub fn append_event_with_held_lock(
+        &mut self,
+        event: ControlPlaneEvent,
+    ) -> Result<EventEnvelope> {
         let path = self.root.join("events.jsonl");
         let length = path.metadata().map(|metadata| metadata.len()).unwrap_or(0);
         let cached = *self.event_sequence_cache.borrow();
@@ -305,5 +312,63 @@ impl OrchestratorStore {
             }
         }
         Ok(events)
+    }
+
+    pub fn events_since_from_offset(
+        &self,
+        since: u64,
+        offset: u64,
+        limit: usize,
+    ) -> Result<(Vec<EventEnvelope>, u64, bool)> {
+        let path = self.root.join("events.jsonl");
+        if limit == 0 {
+            return Ok((Vec::new(), offset, false));
+        }
+        let length = match path.metadata() {
+            Ok(metadata) => metadata.len(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok((Vec::new(), offset, false));
+            }
+            Err(error) => return Err(error.into()),
+        };
+        if length == offset {
+            return Ok((Vec::new(), offset, false));
+        }
+        let mut file = File::open(&path)?;
+        let start = if length < offset { 0 } else { offset };
+        file.seek(SeekFrom::Start(start))?;
+        let mut reader = BufReader::new(file);
+        let mut position = start;
+        let mut included_end = start;
+        let mut events = Vec::new();
+        let mut has_more = false;
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let read = reader.read_line(&mut line)? as u64;
+            if read == 0 {
+                break;
+            }
+            if !line.ends_with('\n') {
+                break;
+            }
+            position += read;
+            if line.trim().is_empty() {
+                included_end = position;
+                continue;
+            }
+            let event: EventEnvelope = serde_json::from_str(&line)?;
+            if event.sequence <= since {
+                included_end = position;
+                continue;
+            }
+            if events.len() == limit {
+                has_more = true;
+                break;
+            }
+            events.push(event);
+            included_end = position;
+        }
+        Ok((events, included_end, has_more))
     }
 }
