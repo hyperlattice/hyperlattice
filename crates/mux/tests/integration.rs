@@ -63,6 +63,8 @@ async fn direct_input_frames_reach_panes() {
                 format: hl_mux::model::CaptureFormat::Text,
                 trim: true,
                 unwrap: false,
+                since_revision: None,
+                lines: None,
             })
             .await
             .unwrap()
@@ -228,6 +230,8 @@ async fn session_split_input_capture_resize_and_close() {
                 format: hl_mux::model::CaptureFormat::Text,
                 trim: true,
                 unwrap: false,
+                since_revision: None,
+                lines: None,
             })
             .await
             .unwrap()
@@ -632,6 +636,8 @@ async fn pane_spawn_scrollback_overrides_the_server_limit() {
                 format: hl_mux::model::CaptureFormat::Text,
                 trim: false,
                 unwrap: false,
+                since_revision: None,
+                lines: None,
             })
             .await
             .unwrap()
@@ -912,6 +918,8 @@ async fn capture_contains(client: &MuxClient, session: &str, pane: &str, needle:
                 format: hl_mux::model::CaptureFormat::Text,
                 trim: true,
                 unwrap: false,
+                since_revision: None,
+                lines: None,
             })
             .await
             .unwrap()
@@ -1026,6 +1034,8 @@ async fn capture_honors_window_targets() {
                 format: hl_mux::model::CaptureFormat::Text,
                 trim: true,
                 unwrap: false,
+                since_revision: None,
+                lines: None,
             })
             .await
             .unwrap()
@@ -1056,6 +1066,8 @@ async fn capture_honors_window_targets() {
                 format: hl_mux::model::CaptureFormat::Text,
                 trim: true,
                 unwrap: false,
+                since_revision: None,
+                lines: None,
             })
             .await
             .is_err()
@@ -1555,6 +1567,8 @@ async fn live_panes_move_across_sessions_without_restarting() {
                 format: hl_mux::model::CaptureFormat::Text,
                 trim: true,
                 unwrap: false,
+                since_revision: None,
+                lines: None,
             })
             .await
             .unwrap()
@@ -2355,6 +2369,8 @@ os.write(1, data.hex().encode())
                 format: hl_mux::model::CaptureFormat::Text,
                 trim: true,
                 unwrap: false,
+                since_revision: None,
+                lines: None,
             })
             .await
             .unwrap()
@@ -2374,6 +2390,209 @@ os.write(1, data.hex().encode())
             Instant::now() < deadline,
             "capture did not contain palette reply hex {expected}: {text}"
         );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn conditional_capture_returns_empty_payload_until_revision_changes() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("conditional-capture".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let pane = created.pane_ids[0].clone();
+    let session = created.session_id.to_string();
+    let capture = async |since_revision: Option<String>| {
+        let Response::Capture(capture) = client
+            .request(Request::Capture {
+                pane: Some(pane.to_string()),
+                session: Some(session.clone()),
+                window: None,
+                format: hl_mux::model::CaptureFormat::Text,
+                trim: true,
+                unwrap: false,
+                since_revision,
+                lines: None,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        capture
+    };
+
+    client
+        .input(&pane, b"echo conditional-first\n")
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let initial = loop {
+        let capture = capture(None).await;
+        let text = String::from_utf8_lossy(
+            &base64::Engine::decode(
+                &base64::engine::general_purpose::STANDARD,
+                &capture.bytes_base64,
+            )
+            .unwrap(),
+        )
+        .into_owned();
+        if text.contains("conditional-first") {
+            break capture;
+        }
+        assert!(Instant::now() < deadline, "missing initial output: {text}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let settled = capture(None).await;
+    assert!(!initial.revision.is_empty());
+
+    let unchanged = capture(Some(settled.revision.clone())).await;
+    assert!(unchanged.unchanged);
+    assert_eq!(unchanged.revision, settled.revision);
+    assert!(unchanged.bytes_base64.is_empty());
+
+    let Response::Capture(different_format) = client
+        .request(Request::Capture {
+            pane: Some(pane.to_string()),
+            session: Some(session.clone()),
+            window: None,
+            format: hl_mux::model::CaptureFormat::Vt,
+            trim: true,
+            unwrap: false,
+            since_revision: Some(settled.revision.clone()),
+            lines: None,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert!(!different_format.unchanged);
+
+    let Response::CreatedPane(_) = client
+        .request(Request::CreatePane {
+            session: Some(session.clone()),
+            window: None,
+            anchor: None,
+            direction: Some(hl_mux::model::SplitDirection::Right),
+            ratio: 50,
+            new_window: false,
+            focus: true,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let Response::Capture(focus_changed) = client
+        .request(Request::Capture {
+            pane: None,
+            session: Some(session.clone()),
+            window: None,
+            format: hl_mux::model::CaptureFormat::Text,
+            trim: true,
+            unwrap: false,
+            since_revision: Some(settled.revision.clone()),
+            lines: None,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert_ne!(focus_changed.pane, pane);
+    assert!(!focus_changed.unchanged);
+
+    client
+        .input(&pane, b"echo conditional-second\n")
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let changed = loop {
+        let capture = capture(Some(settled.revision.clone())).await;
+        if !capture.unchanged {
+            let text = String::from_utf8_lossy(
+                &base64::Engine::decode(
+                    &base64::engine::general_purpose::STANDARD,
+                    &capture.bytes_base64,
+                )
+                .unwrap(),
+            )
+            .into_owned();
+            if text.contains("conditional-second") {
+                break capture;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "missing changed capture: {capture:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_ne!(changed.revision, settled.revision);
+}
+
+#[tokio::test]
+async fn capture_lines_returns_only_the_tail() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("capture-tail".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    client
+        .input(
+            &created.pane_ids[0],
+            b"for i in $(seq 1 200); do echo row-$i; done\n",
+        )
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let Response::Capture(capture) = client
+            .request(Request::Capture {
+                pane: Some(created.pane_ids[0].to_string()),
+                session: Some(created.session_id.to_string()),
+                window: None,
+                format: hl_mux::model::CaptureFormat::Text,
+                trim: true,
+                unwrap: false,
+                since_revision: None,
+                lines: Some(20),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        let bytes = base64::Engine::decode(
+            &base64::engine::general_purpose::STANDARD,
+            &capture.bytes_base64,
+        )
+        .unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        if text.contains("row-200") {
+            assert!(text.contains("row-190"), "missing tail row: {text}");
+            assert!(!text.contains("row-180"), "kept pre-tail row: {text}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "missing tail output: {text}");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }

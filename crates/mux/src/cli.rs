@@ -135,6 +135,12 @@ pub enum MuxCommand {
         trim: bool,
         #[arg(long)]
         unwrap: bool,
+        #[arg(long, help = "Return no payload when the pane revision is unchanged")]
+        since_revision: Option<String>,
+        #[arg(long, help = "Capture only the last N rows")]
+        lines: Option<usize>,
+        #[arg(long)]
+        json: bool,
     },
     #[command(about = "Copy text or standard input into the shared multiplexor clipboard")]
     Copy {
@@ -828,7 +834,13 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand, connection: ConnectionA
             format,
             trim,
             unwrap,
+            since_revision,
+            lines,
+            json,
         } => {
+            if lines.is_some() {
+                require_capability(&client, "tail_capture").await?;
+            }
             let Response::Capture(capture) = client
                 .request(Request::Capture {
                     pane: block,
@@ -837,14 +849,21 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand, connection: ConnectionA
                     format: format.into(),
                     trim,
                     unwrap,
+                    since_revision,
+                    lines,
                 })
                 .await?
             else {
                 bail!("unexpected mux response");
             };
-            let bytes = base64::engine::general_purpose::STANDARD.decode(capture.bytes_base64)?;
-            std::io::stdout().write_all(&bytes)?;
-            std::io::stdout().flush()?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&capture)?);
+            } else {
+                let bytes =
+                    base64::engine::general_purpose::STANDARD.decode(capture.bytes_base64)?;
+                std::io::stdout().write_all(&bytes)?;
+                std::io::stdout().flush()?;
+            }
         }
         MuxCommand::Copy {
             text,
@@ -1896,6 +1915,8 @@ mod tests {
                     format: crate::model::CaptureFormat::Text,
                     trim: true,
                     unwrap: false,
+                    since_revision: None,
+                    lines: None,
                 })
                 .await
                 .unwrap()
