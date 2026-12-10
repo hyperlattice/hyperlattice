@@ -5,7 +5,7 @@ use crate::model::{
 };
 use crate::render::{
     Snapshot, SnapshotPane, capture_html, capture_text, capture_vt, encode_snapshot,
-    encode_snapshot_delta, pane_rows,
+    encode_snapshot_delta, pane_rows_reusing,
 };
 use crate::wire::{
     self, AttachAccept, ClipboardContents, CreatedPane, CreatedSession, Frame, MAX_CLIPBOARD_BYTES,
@@ -595,6 +595,14 @@ fn ansi_palette_color(index: u8) -> (u8, u8, u8) {
     }
 }
 
+struct FormattedRows {
+    dirty: u64,
+    rows: u16,
+    cols: u16,
+    data: Vec<bytes::Bytes>,
+    scratch: Vec<u8>,
+}
+
 struct PaneCore {
     parser: vt100::Parser<PaneCallbacks>,
     status: PaneStatus,
@@ -602,7 +610,7 @@ struct PaneCore {
     cols: u16,
     output_bytes: u64,
     title: Option<String>,
-    formatted_rows: Option<(u64, u16, u16, Vec<bytes::Bytes>)>,
+    formatted_rows: Option<FormattedRows>,
 }
 
 fn mark_pane_dirty(dirty: &AtomicU64, activity: &watch::Sender<()>) {
@@ -3780,17 +3788,36 @@ fn build_snapshot(
         let mut core = handle.core.lock().unwrap();
         let pane_dirty = handle.dirty.load(Ordering::Relaxed);
         dirty_version = dirty_version.wrapping_add(pane_dirty);
-        let rows = match &core.formatted_rows {
-            Some((cached_dirty, cached_rows, cached_cols, rows))
-                if *cached_dirty == pane_dirty
-                    && *cached_rows == core.rows
-                    && *cached_cols == core.cols =>
+        let rows = {
+            let pane_row_count = core.rows;
+            let pane_col_count = core.cols;
+            let core = &mut *core;
+            let cache = core.formatted_rows.get_or_insert_with(|| FormattedRows {
+                dirty: 0,
+                rows: 0,
+                cols: 0,
+                data: Vec::new(),
+                scratch: Vec::new(),
+            });
+            if cache.dirty == pane_dirty
+                && cache.rows == pane_row_count
+                && cache.cols == pane_col_count
             {
-                rows.clone()
-            }
-            _ => {
-                let rows = pane_rows(core.parser.screen(), core.cols, core.rows);
-                core.formatted_rows = Some((pane_dirty, core.rows, core.cols, rows.clone()));
+                cache.data.clone()
+            } else {
+                let mut scratch = std::mem::take(&mut cache.scratch);
+                let rows = pane_rows_reusing(
+                    core.parser.screen(),
+                    pane_col_count,
+                    pane_row_count,
+                    &mut scratch,
+                    &cache.data,
+                );
+                cache.scratch = scratch;
+                cache.dirty = pane_dirty;
+                cache.rows = pane_row_count;
+                cache.cols = pane_col_count;
+                cache.data.clone_from(&rows);
                 rows
             }
         };
