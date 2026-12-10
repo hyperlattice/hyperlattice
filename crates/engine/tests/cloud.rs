@@ -545,6 +545,42 @@ async fn worker_polling_deduplicates_incremental_pages_and_skips_unchanged_statu
 }
 
 #[tokio::test]
+async fn session_directory_streaming_bounds_and_reports_oversized_sessions() {
+    let huge_title = "x".repeat(300 * 1024);
+    let huge = listed_session_json("devin-huge", 100).replacen(
+        "\"status\":\"running\"",
+        &format!("\"title\":\"{huge_title}\",\"status\":\"running\""),
+        1,
+    );
+    let page = format!(
+        r#"{{"items":[{},{}],"has_next_page":false,"end_cursor":null}}"#,
+        huge,
+        listed_session_json("devin-small", 101)
+    );
+    let sessions_path = "/v3/organizations/org-test/sessions?first=200";
+    let (base, _requests, server) = start_server(vec![Route {
+        method: "GET",
+        path: sessions_path.into(),
+        status: 200,
+        body: page,
+    }])
+    .await;
+    let client = DevinCloudApi::with_base_url(base, "org-test", "test-token").unwrap();
+    let mut state = SessionsSyncState::default();
+    let mut seen = Vec::new();
+    let stats = client
+        .scan_changed_sessions(&SessionsQuery::default(), &mut state, |session| {
+            seen.push(session.session_id);
+        })
+        .await
+        .unwrap();
+    assert_eq!(stats.sessions, 2);
+    assert_eq!(stats.oversized_sessions, 1);
+    assert_eq!(seen, ["devin-small"]);
+    assert!(server.await.unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn fleet_sync_uses_directory_snapshots_without_per_worker_status_requests() {
     let sessions_path = "/v3/organizations/org-test/sessions?first=200&is_archived=false";
     let first_page = format!(
