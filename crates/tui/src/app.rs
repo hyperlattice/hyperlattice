@@ -5653,6 +5653,7 @@ mod tests {
                 id: RequestId::new("inbox-permission"),
                 tool_call: None,
                 title: "Run cargo test".into(),
+                detail: None,
                 options: Vec::new(),
             },
         );
