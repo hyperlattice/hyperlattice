@@ -1,4 +1,7 @@
-use super::types::{DevinSession, DevinSessionStatus, DevinSessionStatusDetail, MessageSource};
+use super::types::{
+    CloudWorkerState, DevinSession, DevinSessionStatus, DevinSessionStatusDetail, MessageSource,
+    cloud_worker_state,
+};
 use serde::Deserialize;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -42,6 +45,7 @@ pub struct MessageTail {
     max_bytes: usize,
     max_message_bytes: usize,
     max_seen_ids: usize,
+    eviction_ring: bool,
     messages: VecDeque<TailMessage>,
     retired: Vec<TailMessage>,
     retired_capacity: usize,
@@ -80,6 +84,7 @@ impl MessageTail {
             max_bytes: max_bytes.max(1),
             max_message_bytes: max_message_bytes.max(1),
             max_seen_ids: DEFAULT_SEEN_IDS,
+            eviction_ring: false,
             messages: VecDeque::new(),
             retired: Vec::new(),
             retired_capacity: 0,
@@ -92,6 +97,19 @@ impl MessageTail {
             seen_messages: 0,
             duplicate_messages: 0,
         }
+    }
+
+    /// Uses the seen ring as a bounded record of recently evicted live IDs
+    /// rather than a first-seen transcript-overlap filter.
+    pub(crate) fn with_eviction_ring(mut self, max_seen_ids: usize) -> Self {
+        self.max_seen_ids = max_seen_ids.max(1);
+        self.eviction_ring = true;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seen_id_limit(&self) -> usize {
+        self.max_seen_ids
     }
 
     pub fn push(
@@ -116,13 +134,7 @@ impl MessageTail {
             .bytes
             .saturating_add(event_id.len())
             .saturating_add(text.len());
-        self.seen_hashes.insert(hash);
-        self.seen_order.push_back(hash);
-        while self.seen_order.len() > self.max_seen_ids {
-            if let Some(old) = self.seen_order.pop_front() {
-                self.seen_hashes.remove(&old);
-            }
-        }
+        self.remember_first_seen(hash);
         let mut slot = self.take_retired_slot();
         slot.event_id.clear();
         Self::prepare_retained_text(&mut slot.event_id, event_id.len());
@@ -181,13 +193,7 @@ impl MessageTail {
             return false;
         }
         self.seen_messages = self.seen_messages.saturating_add(1);
-        self.seen_hashes.insert(hash);
-        self.seen_order.push_back(hash);
-        while self.seen_order.len() > self.max_seen_ids {
-            if let Some(old) = self.seen_order.pop_front() {
-                self.seen_hashes.remove(&old);
-            }
-        }
+        self.remember_first_seen(hash);
 
         let text = clip_text(text, self.max_message_bytes);
         self.bytes = self
@@ -243,15 +249,13 @@ impl MessageTail {
             self.rebuild_live_positions();
             return true;
         }
-        if !self.seen_hashes.contains(&hash) {
+        let was_seen = self.seen_hashes.contains(&hash);
+        if self.eviction_ring {
+            self.forget_seen(hash);
+        }
+        if !was_seen {
             self.seen_messages = self.seen_messages.saturating_add(1);
-            self.seen_hashes.insert(hash);
-            self.seen_order.push_back(hash);
-            while self.seen_order.len() > self.max_seen_ids {
-                if let Some(old) = self.seen_order.pop_front() {
-                    self.seen_hashes.remove(&old);
-                }
-            }
+            self.remember_first_seen(hash);
         }
         if let Some(position) = self.live_position(event_id, hash) {
             if let Some(message) = self.messages.get_mut(position) {
@@ -287,6 +291,26 @@ impl MessageTail {
         true
     }
 
+    /// Releases hidden reuse capacity once a worker reaches a terminal or idle synced
+    /// state. Retained output remains intact, but terminal workers no longer
+    /// carry the slack needed for efficient append reuse.
+    pub(crate) fn compact_inactive(&mut self) {
+        for message in &mut self.messages {
+            if message.event_id.capacity() > message.event_id.len() {
+                message.event_id.shrink_to(message.event_id.len());
+            }
+            if message.text.capacity() > message.text.len() {
+                message.text.shrink_to(message.text.len());
+            }
+        }
+        self.retired = Vec::new();
+        self.retired_capacity = 0;
+        self.messages.shrink_to_fit();
+        self.seen_hashes.shrink_to_fit();
+        self.seen_order.shrink_to_fit();
+        self.live_positions.shrink_to_fit();
+    }
+
     fn take_retired_slot(&mut self) -> TailMessage {
         let Some(slot) = self.retired.pop() else {
             return TailMessage::default();
@@ -310,6 +334,30 @@ impl MessageTail {
     fn prepare_retained_text(value: &mut String, needed: usize) {
         if value.capacity() > needed.saturating_mul(2).max(256) {
             value.shrink_to(needed);
+        }
+    }
+
+    fn remember_first_seen(&mut self, hash: u64) {
+        if self.eviction_ring {
+            return;
+        }
+        self.seen_hashes.insert(hash);
+        self.seen_order.push_back(hash);
+        while self.seen_order.len() > self.max_seen_ids {
+            if let Some(old) = self.seen_order.pop_front() {
+                self.seen_hashes.remove(&old);
+            }
+        }
+    }
+
+    fn remember_evicted(&mut self, hash: u64) {
+        self.seen_order.retain(|seen| *seen != hash);
+        self.seen_hashes.insert(hash);
+        self.seen_order.push_back(hash);
+        while self.seen_order.len() > self.max_seen_ids {
+            if let Some(old) = self.seen_order.pop_front() {
+                self.seen_hashes.remove(&old);
+            }
         }
     }
 
@@ -344,7 +392,11 @@ impl MessageTail {
             self.bytes = self
                 .bytes
                 .saturating_sub(message.event_id.len() + message.text.len());
-            self.live_positions.remove(&event_hash(&message.event_id));
+            let hash = event_hash(&message.event_id);
+            self.live_positions.remove(&hash);
+            if self.eviction_ring {
+                self.remember_evicted(hash);
+            }
             self.base_position = self.base_position.saturating_add(1);
             self.retire_slot(message);
         }
@@ -464,6 +516,18 @@ impl CloudWorkerCache {
     pub fn finish_message_sync(&mut self) {
         if let Some(status) = self.status {
             self.messages_synced = Some(status);
+            let inactive = matches!(
+                cloud_worker_state(status.status, status.status_detail),
+                CloudWorkerState::WaitingForApproval
+                    | CloudWorkerState::WaitingForInput
+                    | CloudWorkerState::Done
+                    | CloudWorkerState::Failed
+                    | CloudWorkerState::Cancelled
+                    | CloudWorkerState::Suspended
+            );
+            if inactive {
+                self.tail.compact_inactive();
+            }
         }
     }
 
@@ -516,17 +580,27 @@ impl CloudWorkerCacheSet {
         if let Some(index) = self.position(session_id) {
             return &mut self.workers[index].1;
         }
-        self.ensure_shared(session_id.into())
+        self.ensure_shared(&session_id.into())
     }
 
-    pub(crate) fn ensure_shared(&mut self, key: Arc<str>) -> &mut CloudWorkerCache {
-        if let Some(index) = self.position(&key) {
+    pub(crate) fn ensure_shared(&mut self, key: &Arc<str>) -> &mut CloudWorkerCache {
+        self.ensure_shared_with(key, CloudWorkerCache::default)
+    }
+
+    pub(crate) fn ensure_shared_with<F>(
+        &mut self,
+        key: &Arc<str>,
+        make_cache: F,
+    ) -> &mut CloudWorkerCache
+    where
+        F: FnOnce() -> CloudWorkerCache,
+    {
+        if let Some(index) = self.position(key) {
             return &mut self.workers[index].1;
         }
         let index = self.workers.len();
-        self.workers
-            .push((key.clone(), CloudWorkerCache::default()));
-        self.indices.insert(key, index);
+        self.workers.push((key.clone(), make_cache()));
+        self.indices.insert(key.clone(), index);
         &mut self.workers[index].1
     }
 
@@ -1286,6 +1360,31 @@ mod tests {
         caches.ensure("devin-one");
         assert_eq!(caches.len(), 1);
         assert!(caches.get("devin-one").is_some());
+    }
+
+    #[test]
+    fn inactive_message_sync_releases_hidden_reuse_capacity() {
+        let mut cache = CloudWorkerCache::new(MessageTail::with_message_limit(2, 4096, 1024));
+        for index in 0..3 {
+            cache.tail_mut().push(
+                &format!("event-{index}"),
+                MessageSource::Devin,
+                &"x".repeat(1024),
+                index as i64,
+            );
+        }
+        assert!(cache.tail.retired_capacity > 0);
+        let snapshot = WorkerStatusSnapshot {
+            updated_at: 10,
+            status: DevinSessionStatus::Running,
+            status_detail: Some(DevinSessionStatusDetail::Finished),
+        };
+        cache.begin_session_sync(snapshot);
+        cache.finish_message_sync();
+        assert_eq!(cache.tail.retired_capacity, 0);
+        assert!(cache.tail.messages().all(|message| {
+            message.event_id.capacity() < 256 && message.text.capacity() <= message.text.len()
+        }));
     }
 
     #[test]
