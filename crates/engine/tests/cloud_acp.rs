@@ -1,8 +1,8 @@
 use futures_util::{SinkExt, StreamExt};
 use hl_engine::cloud::{
-    AcpStreamEvent, AcpStreamState, CloudError, CloudFleetDriver, CloudStreamPromptState,
-    CloudStreamSession, DevinAcpClient, DevinCloudBackend, DevinCloudCli, MessageSource,
-    SessionsQuery,
+    AcpPromptSubmission, AcpStreamEvent, AcpStreamState, CloudError, CloudFleetDriver,
+    CloudStreamPromptState, CloudStreamSession, DevinAcpClient, DevinCloudBackend, DevinCloudCli,
+    MessageSource, SessionsQuery,
 };
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
@@ -281,6 +281,12 @@ async fn acp_batch_multiplexes_independent_prompts_on_one_connection() {
     }));
     drop(events);
     server.abort();
+}
+
+#[test]
+fn acp_rejects_invalid_idempotency_keys() {
+    assert!(AcpPromptSubmission::with_idempotency_key("prompt", "").is_err());
+    assert!(AcpPromptSubmission::with_idempotency_key("prompt", "x".repeat(256)).is_err());
 }
 
 #[test]
@@ -816,6 +822,7 @@ async fn fleet_driver_steers_resumed_workers_over_streaming() {
                     websocket.send(Message::Text(response(&id, json!({"sessionId":"devin-one"})).into())).await.unwrap();
                 }
                 "session/prompt" => {
+                    assert_eq!(request["params"]["idempotencyKey"], "retry-continue");
                     for update in [
                         json!({"sessionUpdate":"state_update","state":"idle","stopReason":"end_turn"}),
                         json!({"sessionUpdate":"user_message","messageId":"user-two","content":[{"type":"text","text":"continue"}]}),
@@ -844,8 +851,11 @@ async fn fleet_driver_steers_resumed_workers_over_streaming() {
     let backend = DevinCloudBackend::new(None, DevinCloudCli::default()).with_acp(Some(acp));
     let mut driver = CloudFleetDriver::new(backend, SessionsQuery::default());
     let outcomes = driver
-        .stream_steered_prompts(
-            vec![("devin-one".to_owned(), "continue".to_owned())],
+        .stream_steered_prompt_submissions(
+            vec![(
+                "devin-one".to_owned(),
+                AcpPromptSubmission::with_idempotency_key("continue", "retry-continue").unwrap(),
+            )],
             |_| {},
         )
         .await
@@ -924,6 +934,54 @@ async fn steered_stream_ignores_idle_snapshot_after_prompt_echo() {
             .text,
         "late output"
     );
+    server.abort();
+}
+
+#[tokio::test]
+async fn deduplicated_steering_retry_completes_at_acceptance() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut websocket = tokio_tungstenite::accept_async(socket).await.unwrap();
+        while let Some(frame) = websocket.next().await {
+            let Ok(Message::Text(text)) = frame else {
+                continue;
+            };
+            let request: Value = serde_json::from_str(&text).unwrap();
+            let id = request["id"].clone();
+            match request["method"].as_str().unwrap() {
+                "initialize" => websocket.send(Message::Text(response(&id, json!({"protocolVersion":2,"info":{"name":"mock","version":"1"},"capabilities":{}})).into())).await.unwrap(),
+                "session/resume" => websocket.send(Message::Text(response(&id, json!({"sessionId":"devin-one"})).into())).await.unwrap(),
+                "session/prompt" => {
+                    assert_eq!(request["params"]["idempotencyKey"], "retry-key");
+                    // A deduplicated retry returns the original insertion without echoing it again.
+                    websocket.send(Message::Text(response(&id, json!({"messageId":"user-original"})).into())).await.unwrap();
+                }
+                other => panic!("unexpected ACP method {other}"),
+            }
+        }
+    });
+    let client = DevinAcpClient::with_url(
+        format!("ws://127.0.0.1:{port}/acp/live"),
+        "test-token",
+        Some("org-test"),
+    )
+    .unwrap();
+    let outcomes = client
+        .stream_steered_prompt_submissions(
+            vec![(
+                "devin-one".to_owned(),
+                AcpPromptSubmission::retry_with_idempotency_key("continue", "retry-key").unwrap(),
+            )],
+            |_| {},
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcomes.len(), 1);
+    assert_eq!(outcomes[0].session_id, "devin-one");
+    assert_eq!(outcomes[0].stop_reason, "accepted_unobserved");
+    assert_eq!(outcomes[0].events, 0);
     server.abort();
 }
 

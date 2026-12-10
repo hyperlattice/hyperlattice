@@ -1,4 +1,6 @@
-use super::acp::{AcpCancellationOutcome, AcpPromptOutcome, AcpSessionEvent, AcpStreamEvent};
+use super::acp::{
+    AcpCancellationOutcome, AcpPromptOutcome, AcpPromptSubmission, AcpSessionEvent, AcpStreamEvent,
+};
 use super::backend::{CloudFleetSyncOutcome, CloudWorkerSpawn, DevinCloudBackend};
 use super::cli::{CommandSpec, InteractiveCommandOutcome};
 use super::client::CloudError;
@@ -339,6 +341,26 @@ impl CloudFleetDriver {
     pub async fn stream_steered_prompts<F>(
         &mut self,
         prompts: Vec<(String, String)>,
+        on_event: F,
+    ) -> Result<Vec<AcpPromptOutcome>, CloudError>
+    where
+        F: FnMut(AcpSessionEvent) + Send + 'static,
+    {
+        self.stream_steered_prompt_submissions(
+            prompts
+                .into_iter()
+                .map(|(session_id, prompt)| (session_id, AcpPromptSubmission::new(prompt)))
+                .collect(),
+            on_event,
+        )
+        .await
+    }
+
+    /// Steers workers with optional prompt idempotency keys while folding
+    /// output into bounded live-output caches.
+    pub async fn stream_steered_prompt_submissions<F>(
+        &mut self,
+        prompts: Vec<(String, AcpPromptSubmission)>,
         mut on_event: F,
     ) -> Result<Vec<AcpPromptOutcome>, CloudError>
     where
@@ -354,7 +376,7 @@ impl CloudFleetDriver {
             projection: Arc::clone(&projection),
         };
         let result = backend
-            .stream_steered_prompts(prompts, move |event| {
+            .stream_steered_prompt_submissions(prompts, move |event| {
                 if let Ok(mut projection) = callback_projection.lock() {
                     ingest_streamed_event(&event, &mut projection.caches);
                 }

@@ -164,7 +164,7 @@ impl DevinAcpClient {
         let observed_parent = std::sync::Arc::clone(&parent_session);
         let mut outcomes = self
             .stream_prompt_batch_inner(
-                vec![prompt.to_owned()],
+                vec![AcpPromptSubmission::new(prompt)],
                 move |event| {
                     let is_parent = parent_session
                         .lock()
@@ -191,6 +191,31 @@ impl DevinAcpClient {
     where
         F: FnMut(AcpSessionEvent) + Send + 'static,
     {
+        let prompts = prompts
+            .into_iter()
+            .map(|(session_id, prompt)| (session_id, AcpPromptSubmission::new(prompt)))
+            .collect();
+        self.stream_steered_prompt_submissions(prompts, on_event)
+            .await
+    }
+
+    /// Variant of [`Self::stream_steered_prompts`] that can carry an ACP
+    /// idempotency key for each prompt. Use
+    /// [`AcpPromptSubmission::retry_with_idempotency_key`] when retrying a
+    /// submission whose first response may have been lost; deduplicated retries
+    /// complete at acceptance because they are not guaranteed to echo or start
+    /// another turn on this connection.
+    pub async fn stream_steered_prompt_submissions<F>(
+        &self,
+        prompts: Vec<(String, AcpPromptSubmission)>,
+        on_event: F,
+    ) -> Result<Vec<AcpPromptOutcome>, CloudError>
+    where
+        F: FnMut(AcpSessionEvent) + Send + 'static,
+    {
+        for (_, submission) in &prompts {
+            submission.validate()?;
+        }
         if prompts.is_empty() {
             return Ok(Vec::new());
         }
@@ -286,21 +311,38 @@ impl DevinAcpClient {
                                 prompt_state: CloudStreamPromptState::Unconfirmed,
                             });
                         }
-                        match session.send_prompt(prompt).block_task().await {
+                        let acceptance_only = prompt.acceptance_only;
+                        let prompt_key = prompt.send_key();
+                        let prompt_request = if let Some(key) = prompt_key {
+                            session.send_prompt_blocks_with_key(vec![prompt.prompt.into()], key)
+                        } else {
+                            session.send_prompt(prompt.prompt)
+                        };
+                        match prompt_request.block_task().await {
                             Ok(response) => {
-                                let deferred_completion =
-                                    if let Ok(mut processor) = prompt_processor.lock() {
-                                        processor.arm_user_completion(
-                                            &session_id,
-                                            response.message_id.0.as_ref(),
-                                        )
-                                    } else {
-                                        None
-                                    };
-                                if let Some((stop_reason, events)) = deferred_completion {
+                                if acceptance_only {
                                     let _ = setup_completion_tx
-                                        .send((session_id.clone(), stop_reason, events))
+                                        .send((
+                                            session_id.clone(),
+                                            "accepted_unobserved".to_owned(),
+                                            0,
+                                        ))
                                         .await;
+                                } else {
+                                    let deferred_completion =
+                                        if let Ok(mut processor) = prompt_processor.lock() {
+                                            processor.arm_user_completion(
+                                                &session_id,
+                                                response.message_id.0.as_ref(),
+                                            )
+                                        } else {
+                                            None
+                                        };
+                                    if let Some((stop_reason, events)) = deferred_completion {
+                                        let _ = setup_completion_tx
+                                            .send((session_id.clone(), stop_reason, events))
+                                            .await;
+                                    }
                                 }
                                 if let Ok(mut states) = session_states.lock()
                                     && let Some(started) =
@@ -619,13 +661,17 @@ impl DevinAcpClient {
     where
         F: FnMut(AcpSessionEvent) + Send + 'static,
     {
-        self.stream_prompt_batch_inner(prompts, on_event, None)
-            .await
+        self.stream_prompt_batch_inner(
+            prompts.into_iter().map(AcpPromptSubmission::new).collect(),
+            on_event,
+            None,
+        )
+        .await
     }
 
     async fn stream_prompt_batch_inner<F>(
         &self,
-        prompts: Vec<String>,
+        prompts: Vec<AcpPromptSubmission>,
         on_event: F,
         created_session: Option<std::sync::Arc<std::sync::Mutex<Option<String>>>>,
     ) -> Result<Vec<AcpPromptOutcome>, CloudError>
@@ -634,6 +680,9 @@ impl DevinAcpClient {
     {
         if prompts.is_empty() {
             return Ok(Vec::new());
+        }
+        for submission in &prompts {
+            submission.validate()?;
         }
         let transport = self.connect_transport().await?;
         let (completion_tx, mut completion_rx) = channel(prompts.len());
@@ -719,7 +768,13 @@ impl DevinAcpClient {
                                 prompt_state: CloudStreamPromptState::Unconfirmed,
                             });
                         }
-                        match session.send_prompt(prompt).block_task().await {
+                        let prompt_key = prompt.send_key();
+                        let prompt_request = if let Some(key) = prompt_key {
+                            session.send_prompt_blocks_with_key(vec![prompt.prompt.into()], key)
+                        } else {
+                            session.send_prompt(prompt.prompt)
+                        };
+                        match prompt_request.block_task().await {
                             Ok(_) => {
                                 if let Ok(mut states) = session_states.lock()
                                     && let Some(started) =
@@ -1019,6 +1074,68 @@ where
             event,
         });
         completion.map(|(stop_reason, events)| (session_id, stop_reason, events))
+    }
+}
+
+/// One streaming prompt submission. An idempotency key is optional; when it
+/// is retained by the agent, retrying the same prompt and key returns the
+/// original user-message insertion instead of creating a duplicate.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AcpPromptSubmission {
+    prompt: String,
+    idempotency_key: Option<String>,
+    acceptance_only: bool,
+}
+
+impl AcpPromptSubmission {
+    pub fn new(prompt: impl Into<String>) -> Self {
+        Self {
+            prompt: prompt.into(),
+            idempotency_key: None,
+            acceptance_only: false,
+        }
+    }
+
+    pub fn with_idempotency_key(
+        prompt: impl Into<String>,
+        idempotency_key: impl Into<String>,
+    ) -> Result<Self, CloudError> {
+        let submission = Self {
+            prompt: prompt.into(),
+            idempotency_key: Some(idempotency_key.into()),
+            acceptance_only: false,
+        };
+        submission.validate()?;
+        Ok(submission)
+    }
+
+    /// Builds a retry for a prompt previously submitted to an existing
+    /// session. Retry completion means the keyed submission was accepted; the
+    /// client intentionally does not wait for a user-message echo or turn
+    /// boundary because a deduplicated retry may not emit either on this
+    /// connection. Use `stream_resumed_sessions` to observe the original turn.
+    pub fn retry_with_idempotency_key(
+        prompt: impl Into<String>,
+        idempotency_key: impl Into<String>,
+    ) -> Result<Self, CloudError> {
+        let mut submission = Self::with_idempotency_key(prompt, idempotency_key)?;
+        submission.acceptance_only = true;
+        Ok(submission)
+    }
+
+    fn validate(&self) -> Result<(), CloudError> {
+        if let Some(key) = &self.idempotency_key {
+            schema::IdempotencyKey::new(key.as_str()).map_err(|_| {
+                CloudError::InvalidRequest("idempotency keys must contain 1 to 255 characters")
+            })?;
+        }
+        Ok(())
+    }
+
+    fn send_key(&self) -> Option<schema::IdempotencyKey> {
+        self.idempotency_key
+            .as_deref()
+            .map(|key| schema::IdempotencyKey::new(key).expect("validated idempotency key"))
     }
 }
 
