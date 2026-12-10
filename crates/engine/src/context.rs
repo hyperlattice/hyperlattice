@@ -347,6 +347,20 @@ mod tests {
     }
 
     #[test]
+    fn entry_summary_reads_one_metadata_row() {
+        let (_dir, mut store) = store();
+        let worker = WorkerId::from_u128(42);
+        store
+            .set_entry(scope(), "contract", "large-value", Some(&worker))
+            .unwrap();
+        let summary = store.entry_summary(scope(), "contract").unwrap().unwrap();
+        assert_eq!(summary.key.as_ref(), "contract");
+        assert_eq!(summary.author_worker, Some(worker));
+        assert_eq!(summary.version, 1);
+        assert!(store.entry_summary(scope(), "missing").unwrap().is_none());
+    }
+
+    #[test]
     fn entry_summaries_omit_values() {
         let (_dir, mut store) = store();
         let worker = WorkerId::from_u128(42);

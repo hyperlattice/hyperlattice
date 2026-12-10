@@ -54,6 +54,23 @@ impl ContextStore {
             .map_err(Into::into)
     }
 
+    pub fn entry_summary(
+        &self,
+        scope: ContextScope,
+        key: &str,
+    ) -> Result<Option<ContextEntrySummary>> {
+        validate_key(key)?;
+        self.connection
+            .prepare_cached(
+                "SELECT key, author_worker, version, updated_at
+                 FROM entries INDEXED BY entries_scope_summary
+                 WHERE scope = ?1 AND key = ?2",
+            )?
+            .query_row(params![scope.storage_key(), key], entry_summary_row)
+            .optional()
+            .map_err(Into::into)
+    }
+
     pub fn entries(&self, scope: ContextScope) -> Result<Vec<ContextEntry>> {
         self.fold_entries(scope, Vec::new(), |mut entries, entry| {
             entries.push(entry);
