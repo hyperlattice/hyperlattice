@@ -609,6 +609,18 @@ const DEFAULTS: &[(&str, &str, Option<&str>, Option<&str>)] = &[
         Some("composerFocus"),
     ),
     (
+        "ctrl+enter",
+        "composer.steerQueued",
+        None,
+        Some("!terminalFocus && composerEmpty && turnRunning"),
+    ),
+    (
+        "ctrl+shift+enter",
+        "composer.steerQueued",
+        None,
+        Some("!terminalFocus && turnRunning"),
+    ),
+    (
         "ctrl+g",
         "composer.externalEditor",
         None,
@@ -804,6 +816,23 @@ impl Keymap {
                 when: when.map(|when| When::parse(when).expect("default when parses")),
             })
             .collect();
+        #[cfg(target_os = "macos")]
+        let bindings = {
+            let mut bindings = bindings;
+            bindings.push(Binding {
+                key: KeyCombo::parse("ctrl+enter").expect("default key parses"),
+                command: Command {
+                    id: "composer.steerQueued".into(),
+                    arg: None,
+                    target: None,
+                },
+                when: Some(
+                    When::parse("composerFocus && !composerEmpty && turnRunning")
+                        .expect("default when parses"),
+                ),
+            });
+            bindings
+        };
         Self { bindings }
     }
 

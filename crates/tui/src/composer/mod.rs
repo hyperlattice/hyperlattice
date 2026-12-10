@@ -200,6 +200,10 @@ pub fn commands() -> Vec<CommandSpec> {
         ),
         ("composer.queue", "Composer: queue a follow-up prompt"),
         (
+            "composer.steerQueued",
+            "Composer: send the oldest queued follow-up now",
+        ),
+        (
             "composer.research",
             "Composer: research a topic with math and diagrams",
         ),
@@ -551,6 +555,48 @@ fn configure(cx: &UpdateCx, kind: SettingKind, title: &str) -> Vec<Action> {
             kind,
         },
     })]
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QueuedPromptKind {
+    Shell,
+    SteerCommand,
+    StopCommand,
+    OtherSlashCommand,
+    NaturalLanguage,
+}
+
+fn queued_prompt_kind(prompt: &Prompt, cx: &UpdateCx, session: SessionId) -> QueuedPromptKind {
+    if !prompt.expand_shortcuts || !prompt.attachments.is_empty() {
+        return QueuedPromptKind::NaturalLanguage;
+    }
+    let text = prompt.text.trim_start();
+    if let Some(rest) = text.strip_prefix('!') {
+        let command = match rest.strip_prefix('!') {
+            Some(command) => command.trim(),
+            None => rest.trim(),
+        };
+        return if command.is_empty() {
+            QueuedPromptKind::NaturalLanguage
+        } else {
+            QueuedPromptKind::Shell
+        };
+    }
+    let Some(command) = resolve_slash_command(text, cx, Some(session), Some(session)) else {
+        return QueuedPromptKind::NaturalLanguage;
+    };
+    match command.id.as_str() {
+        "composer.steer"
+            if command
+                .arg
+                .as_deref()
+                .is_some_and(|arg| !arg.trim().is_empty()) =>
+        {
+            QueuedPromptKind::SteerCommand
+        }
+        "turn.cancel" => QueuedPromptKind::StopCommand,
+        _ => QueuedPromptKind::OtherSlashCommand,
+    }
 }
 
 fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
@@ -1081,6 +1127,88 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     )];
                 }
                 return send_with_shortcuts(state, cx, text, true);
+            }
+            "composer.steerQueued" => {
+                let Some(session) = command.target.or(cx.active) else {
+                    return vec![Action::Notify(Notice {
+                        level: NoticeLevel::Info,
+                        text: "Open a chat before sending queued follow-ups.".into(),
+                    })];
+                };
+                let Some(queue) = state.queues.get_mut(&session) else {
+                    return vec![Action::Notify(Notice {
+                        level: NoticeLevel::Info,
+                        text: "No queued follow-up to send.".into(),
+                    })];
+                };
+                if queue.front().is_none() {
+                    state.queues.remove(&session);
+                    return vec![Action::Notify(Notice {
+                        level: NoticeLevel::Info,
+                        text: "No queued follow-up to send.".into(),
+                    })];
+                }
+                if !cx.model.turn_running(session) {
+                    let prompt = queue.pop_front().unwrap();
+                    if queue.is_empty() {
+                        state.queues.remove(&session);
+                    }
+                    return dispatch_prompt(state, session, prompt, cx);
+                }
+                let kind = queued_prompt_kind(queue.front().unwrap(), cx, session);
+                let can_steer = cx
+                    .model
+                    .session(session)
+                    .and_then(|meta| cx.model.capabilities.get(&meta.account))
+                    .is_some_and(|caps| caps.steer);
+                match kind {
+                    QueuedPromptKind::Shell | QueuedPromptKind::StopCommand => {
+                        let prompt = queue.pop_front().unwrap();
+                        if queue.is_empty() {
+                            state.queues.remove(&session);
+                        }
+                        return dispatch_prompt(state, session, prompt, cx);
+                    }
+                    QueuedPromptKind::SteerCommand if can_steer => {
+                        let prompt = queue.pop_front().unwrap();
+                        if queue.is_empty() {
+                            state.queues.remove(&session);
+                        }
+                        return dispatch_prompt(state, session, prompt, cx);
+                    }
+                    QueuedPromptKind::NaturalLanguage if can_steer => {
+                        let mut prompt = queue.pop_front().unwrap();
+                        if queue.is_empty() {
+                            state.queues.remove(&session);
+                        }
+                        if prompt.expand_shortcuts
+                            && !prompt.attachments.is_empty()
+                            && let Some(expanded) =
+                                expand_project_prompt(prompt.text.trim(), cx, session)
+                        {
+                            prompt.text = expanded;
+                            prompt.expand_shortcuts = false;
+                        }
+                        return vec![Action::SteerTurn {
+                            session,
+                            text: prompt.text,
+                            attachments: prompt.attachments,
+                        }];
+                    }
+                    QueuedPromptKind::SteerCommand | QueuedPromptKind::NaturalLanguage => {
+                        return vec![Action::Notify(Notice {
+                            level: NoticeLevel::Info,
+                            text: "This provider cannot interrupt the running turn.".into(),
+                        })];
+                    }
+                    QueuedPromptKind::OtherSlashCommand => {
+                        return vec![Action::Notify(Notice {
+                            level: NoticeLevel::Info,
+                            text: "That queued command will run when the current turn finishes."
+                                .into(),
+                        })];
+                    }
+                }
             }
             "composer.popQueued" => {
                 if let Some(session) = cx.active
@@ -3200,6 +3328,7 @@ const SLASH_NAMES: &[(&str, &str)] = &[
     ("delete-template", "composer.deleteTemplate"),
     ("steer", "composer.steer"),
     ("queue", "composer.queue"),
+    ("send-queued", "composer.steerQueued"),
     ("research", "composer.research"),
     ("mention", "composer.mention"),
     ("permissions", "composer.permission"),
@@ -4474,6 +4603,229 @@ mod tests {
                 attachments: Vec::new(),
             })]
         );
+    }
+
+    #[test]
+    fn ctrl_enter_promotes_a_queued_follow_up_while_preserving_the_draft() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        type_text(&mut state, "first");
+        press(&mut state, "enter");
+
+        type_text(&mut state, "/queue later follow-up");
+        press(&mut state, "enter");
+        assert_eq!(super::queued(&state.composer, session), 1);
+        type_text(&mut state, "draft in progress");
+        assert_eq!(
+            press(&mut state, "ctrl+shift+enter"),
+            vec![Effect::Engine(EngineCommand::SteerTurn {
+                session,
+                text: "later follow-up".into(),
+                attachments: Vec::new(),
+            })]
+        );
+        assert_eq!(super::queued(&state.composer, session), 0);
+        assert!(render(&state).contains("draft in progress"));
+
+        update(&mut state, Action::Composer(Msg::SetText(String::new())));
+        type_text(&mut state, "/queue another follow-up");
+        press(&mut state, "enter");
+        assert_eq!(super::queued(&state.composer, session), 1);
+        assert_eq!(
+            press(&mut state, "ctrl+enter"),
+            vec![Effect::Engine(EngineCommand::SteerTurn {
+                session,
+                text: "another follow-up".into(),
+                attachments: Vec::new(),
+            })]
+        );
+        assert_eq!(super::queued(&state.composer, session), 0);
+    }
+
+    #[test]
+    fn ctrl_enter_does_not_promote_a_queue_when_the_provider_cannot_steer() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        let account = state.model.active_session().unwrap().account;
+        let mut capabilities = state.model.capabilities.get(&account).unwrap().clone();
+        capabilities.steer = false;
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::Capabilities {
+                account,
+                capabilities,
+            }),
+        );
+        type_text(&mut state, "first");
+        press(&mut state, "enter");
+        type_text(&mut state, "queued follow-up");
+        press(&mut state, "enter");
+        assert_eq!(super::queued(&state.composer, session), 1);
+
+        assert_eq!(press(&mut state, "ctrl+enter"), Vec::new());
+        assert!(render(&state).contains("cannot interrupt"));
+        assert_eq!(super::queued(&state.composer, session), 1);
+
+        let effects = update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::TurnEnded(StopReason::EndTurn),
+            }),
+        );
+        assert_eq!(
+            effects,
+            vec![Effect::Engine(EngineCommand::Prompt {
+                session,
+                text: "queued follow-up".into(),
+                attachments: Vec::new(),
+            })]
+        );
+    }
+
+    #[test]
+    fn ctrl_enter_sends_a_queued_steer_or_shell_command_immediately() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        type_text(&mut state, "first");
+        press(&mut state, "enter");
+        type_text(&mut state, "/queue /steer narrow the scope");
+        press(&mut state, "enter");
+        assert_eq!(
+            press(&mut state, "ctrl+enter"),
+            vec![Effect::Engine(EngineCommand::SteerTurn {
+                session,
+                text: "narrow the scope".into(),
+                attachments: Vec::new(),
+            })]
+        );
+
+        type_text(&mut state, "/queue !echo queued");
+        press(&mut state, "enter");
+        let cwd = state.model.active_session().unwrap().cwd.clone();
+        assert_eq!(
+            press(&mut state, "ctrl+enter"),
+            vec![Effect::RunShellCommand {
+                session,
+                cwd,
+                command: "echo queued".into(),
+                local_only: false,
+            }]
+        );
+    }
+
+    #[test]
+    fn ctrl_enter_keeps_a_queued_steer_when_the_provider_cannot_steer() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        let account = state.model.active_session().unwrap().account;
+        let mut capabilities = state.model.capabilities.get(&account).unwrap().clone();
+        capabilities.steer = false;
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::Capabilities {
+                account,
+                capabilities,
+            }),
+        );
+        type_text(&mut state, "first");
+        press(&mut state, "enter");
+        type_text(&mut state, "/queue /steer narrow the scope");
+        press(&mut state, "enter");
+
+        assert_eq!(press(&mut state, "ctrl+enter"), Vec::new());
+        assert!(render(&state).contains("cannot interrupt"));
+        assert_eq!(super::queued(&state.composer, session), 1);
+    }
+
+    #[test]
+    fn ctrl_enter_treats_unknown_slash_text_as_a_natural_follow_up() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        type_text(&mut state, "first");
+        press(&mut state, "enter");
+        type_text(&mut state, "/queue /tmp/error.log shows the failure");
+        press(&mut state, "enter");
+
+        assert_eq!(
+            press(&mut state, "ctrl+enter"),
+            vec![Effect::Engine(EngineCommand::SteerTurn {
+                session,
+                text: "/tmp/error.log shows the failure".into(),
+                attachments: Vec::new(),
+            })]
+        );
+        assert_eq!(super::queued(&state.composer, session), 0);
+    }
+
+    #[test]
+    fn ctrl_enter_treats_a_bare_shell_prefix_as_natural_language() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        type_text(&mut state, "first");
+        press(&mut state, "enter");
+        type_text(&mut state, "/queue !");
+        press(&mut state, "enter");
+
+        assert_eq!(
+            press(&mut state, "ctrl+enter"),
+            vec![Effect::Engine(EngineCommand::SteerTurn {
+                session,
+                text: "!".into(),
+                attachments: Vec::new(),
+            })]
+        );
+    }
+
+    #[test]
+    fn ctrl_enter_preserves_shortcut_suppression_with_attachments() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        type_text(&mut state, "first");
+        press(&mut state, "enter");
+        let attachment = Attachment::File("/tmp/error.log".into());
+        state
+            .composer
+            .queues
+            .entry(session)
+            .or_default()
+            .push_back(super::Prompt {
+                text: "/steer narrow the scope".into(),
+                attachments: vec![attachment.clone()],
+                expand_shortcuts: true,
+            });
+
+        assert_eq!(
+            press(&mut state, "ctrl+enter"),
+            vec![Effect::Engine(EngineCommand::SteerTurn {
+                session,
+                text: "/steer narrow the scope".into(),
+                attachments: vec![attachment],
+            })]
+        );
+    }
+
+    #[test]
+    fn ctrl_enter_keeps_a_queued_command_in_place_while_the_turn_is_running() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        type_text(&mut state, "first");
+        press(&mut state, "enter");
+        type_text(&mut state, "/queue /review");
+        press(&mut state, "enter");
+        assert_eq!(super::queued(&state.composer, session), 1);
+
+        assert_eq!(press(&mut state, "ctrl+enter"), Vec::new());
+        assert!(render(&state).contains("will run when the current turn finishes"));
+        assert_eq!(super::queued(&state.composer, session), 1);
     }
 
     #[test]
