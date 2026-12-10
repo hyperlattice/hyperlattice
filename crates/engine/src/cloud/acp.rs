@@ -5,6 +5,7 @@ use agent_client_protocol::{Agent, Client, ConnectTo, Error, Lines};
 use futures_util::{SinkExt, StreamExt};
 use std::fmt;
 use std::io;
+use std::sync::Arc;
 use tokio::sync::mpsc::channel;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::{Message, protocol::WebSocketConfig};
@@ -168,7 +169,7 @@ impl DevinAcpClient {
                 move |event| {
                     let is_parent = parent_session
                         .lock()
-                        .map(|parent| parent.as_ref() == Some(&event.session_id))
+                        .map(|parent| parent.as_deref() == Some(&*event.session_id))
                         .unwrap_or(false);
                     if is_parent {
                         on_event(event.event);
@@ -333,7 +334,7 @@ impl DevinAcpClient {
                                         if let Ok(mut processor) = prompt_processor.lock() {
                                             processor.arm_user_completion(
                                                 &session_id,
-                                                response.message_id.0.as_ref(),
+                                                &response.message_id.0,
                                             )
                                         } else {
                                             None
@@ -466,7 +467,7 @@ impl DevinAcpClient {
         )));
         if let Ok(mut processor_guard) = processor.lock() {
             for session_id in &session_ids {
-                processor_guard.active.insert(session_id.clone());
+                processor_guard.active.insert(session_id.as_str().into());
             }
         }
 
@@ -945,16 +946,16 @@ impl DevinAcpClient {
 
 struct AcpStreamProcessor<F> {
     on_event: F,
-    active: std::collections::HashSet<String>,
-    counts: std::collections::HashMap<String, usize>,
-    completed: std::collections::HashSet<String>,
-    completion_requires_user: std::collections::HashSet<String>,
-    completion_armed: std::collections::HashSet<String>,
-    pending_user_messages: std::collections::HashMap<String, Vec<String>>,
+    active: std::collections::HashSet<Arc<str>>,
+    counts: std::collections::HashMap<Arc<str>, usize>,
+    completed: std::collections::HashSet<Arc<str>>,
+    completion_requires_user: std::collections::HashSet<Arc<str>>,
+    completion_armed: std::collections::HashSet<Arc<str>>,
+    pending_user_messages: std::collections::HashMap<Arc<str>, Vec<Arc<str>>>,
     unmatched_user_messages:
-        std::collections::HashMap<String, std::collections::VecDeque<(String, u64)>>,
-    deferred_completions: std::collections::HashMap<String, Vec<(u64, String, usize)>>,
-    sequences: std::collections::HashMap<String, u64>,
+        std::collections::HashMap<Arc<str>, std::collections::VecDeque<(Arc<str>, u64)>>,
+    deferred_completions: std::collections::HashMap<Arc<str>, Vec<(u64, String, usize)>>,
+    sequences: std::collections::HashMap<Arc<str>, u64>,
     expected_sessions: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
 }
 
@@ -982,13 +983,13 @@ where
     }
 
     fn require_user_completion(&mut self, session_id: &str) {
-        self.completion_requires_user.insert(session_id.to_owned());
+        self.completion_requires_user.insert(session_id.into());
     }
 
     fn arm_user_completion(
         &mut self,
         session_id: &str,
-        message_id: &str,
+        message_id: &Arc<str>,
     ) -> Option<(String, usize)> {
         if self.completion_armed.contains(session_id) {
             return None;
@@ -1004,20 +1005,20 @@ where
             })
             .map(|(_, sequence)| sequence);
         if let Some(sequence) = seen_sequence {
-            self.completion_armed.insert(session_id.to_owned());
+            self.completion_armed.insert(session_id.into());
             return self.take_deferred_completion(session_id, sequence);
         }
         self.pending_user_messages
-            .entry(session_id.to_owned())
+            .entry(session_id.into())
             .or_default()
-            .push(message_id.to_owned());
+            .push(message_id.clone());
         None
     }
 
     fn observe_user_message(
         &mut self,
         session_id: &str,
-        message_id: &str,
+        message_id: &Arc<str>,
         sequence: u64,
     ) -> Option<(String, usize)> {
         if self.completion_armed.contains(session_id) {
@@ -1034,7 +1035,7 @@ where
             })
             .is_some();
         if matched {
-            self.completion_armed.insert(session_id.to_owned());
+            self.completion_armed.insert(session_id.into());
             return self.take_deferred_completion(session_id, sequence);
         }
         if !self.completion_requires_user.contains(session_id) {
@@ -1042,10 +1043,10 @@ where
         }
         let messages = self
             .unmatched_user_messages
-            .entry(session_id.to_owned())
+            .entry(session_id.into())
             .or_default();
         if !messages.iter().any(|(seen, _)| seen == message_id) {
-            messages.push_back((message_id.to_owned(), sequence));
+            messages.push_back((message_id.clone(), sequence));
             while messages.len() > 16 {
                 messages.pop_front();
             }
@@ -1067,7 +1068,7 @@ where
             self.deferred_completions.remove(session_id);
         }
         self.completed
-            .insert(session_id.to_owned())
+            .insert(session_id.into())
             .then_some((stop_reason, events))
     }
 
@@ -1075,13 +1076,13 @@ where
         &mut self,
         notification: schema::UpdateSessionNotification,
     ) -> Option<(String, String, usize)> {
-        let session_id = notification.session_id.to_string();
+        let session_id = notification.session_id.0.clone();
         let sequence = self.sequences.entry(session_id.clone()).or_insert(0);
         *sequence = sequence.saturating_add(1);
         let sequence = *sequence;
         let user_message_id = match &notification.update {
-            schema::SessionUpdate::UserMessageChunk(chunk) => Some(chunk.message_id.to_string()),
-            schema::SessionUpdate::UserMessage(message) => Some(message.message_id.to_string()),
+            schema::SessionUpdate::UserMessageChunk(chunk) => Some(chunk.message_id.0.clone()),
+            schema::SessionUpdate::UserMessage(message) => Some(message.message_id.0.clone()),
             _ => None,
         };
         let mut completion = None;
@@ -1118,7 +1119,7 @@ where
                     && self
                         .expected_sessions
                         .lock()
-                        .map(|expected| expected.contains(&session_id))
+                        .map(|expected| expected.contains(&*session_id))
                         .unwrap_or(false)
                     && self.completed.insert(session_id.clone())
                 {
@@ -1144,7 +1145,8 @@ where
             session_id: session_id.clone(),
             event,
         });
-        completion.map(|(stop_reason, events)| (session_id, stop_reason, events))
+        completion
+            .map(|(stop_reason, events)| (session_id.as_ref().to_owned(), stop_reason, events))
     }
 }
 
@@ -1257,7 +1259,7 @@ pub struct AcpCancellationOutcome {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct AcpSessionEvent {
-    pub session_id: String,
+    pub session_id: Arc<str>,
     pub event: AcpStreamEvent,
 }
 
@@ -1282,32 +1284,32 @@ pub enum AcpStreamUsageCost {
 pub enum AcpStreamEvent {
     /// Incremental agent text. Chunks with the same ACP message id append.
     AgentText {
-        message_id: String,
+        message_id: Arc<str>,
         text: String,
     },
     /// Incremental agent reasoning text. Chunks with the same ACP message id append.
     AgentThought {
-        message_id: String,
+        message_id: Arc<str>,
         text: String,
     },
     /// Incremental user text. Chunks with the same ACP message id append.
     UserText {
-        message_id: String,
+        message_id: Arc<str>,
         text: String,
     },
     /// Complete agent message content. A repeated message id replaces prior content.
     AgentMessageSnapshot {
-        message_id: String,
+        message_id: Arc<str>,
         text: String,
     },
     /// Complete agent reasoning content. A repeated message id replaces prior content.
     AgentThoughtSnapshot {
-        message_id: String,
+        message_id: Arc<str>,
         text: String,
     },
     /// Complete user message content. A repeated message id replaces prior content.
     UserMessageSnapshot {
-        message_id: String,
+        message_id: Arc<str>,
         text: String,
     },
     /// Aggregate foreground context usage and optional cumulative cost.
@@ -1320,37 +1322,37 @@ impl AcpStreamEvent {
         match update {
             schema::SessionUpdate::AgentMessageChunk(chunk) => {
                 text_block(chunk.content).map(|text| Self::AgentText {
-                    message_id: chunk.message_id.to_string(),
+                    message_id: chunk.message_id.0,
                     text,
                 })
             }
             schema::SessionUpdate::AgentThoughtChunk(chunk) => {
                 text_block(chunk.content).map(|text| Self::AgentThought {
-                    message_id: chunk.message_id.to_string(),
+                    message_id: chunk.message_id.0,
                     text,
                 })
             }
             schema::SessionUpdate::UserMessageChunk(chunk) => {
                 text_block(chunk.content).map(|text| Self::UserText {
-                    message_id: chunk.message_id.to_string(),
+                    message_id: chunk.message_id.0,
                     text,
                 })
             }
             schema::SessionUpdate::AgentMessage(message) => {
-                snapshot_text(&message.content).map(|text| Self::AgentMessageSnapshot {
-                    message_id: message.message_id.to_string(),
+                snapshot_text(message.content).map(|text| Self::AgentMessageSnapshot {
+                    message_id: message.message_id.0,
                     text,
                 })
             }
             schema::SessionUpdate::AgentThought(message) => {
-                snapshot_text(&message.content).map(|text| Self::AgentThoughtSnapshot {
-                    message_id: message.message_id.to_string(),
+                snapshot_text(message.content).map(|text| Self::AgentThoughtSnapshot {
+                    message_id: message.message_id.0,
                     text,
                 })
             }
             schema::SessionUpdate::UserMessage(message) => {
-                snapshot_text(&message.content).map(|text| Self::UserMessageSnapshot {
-                    message_id: message.message_id.to_string(),
+                snapshot_text(message.content).map(|text| Self::UserMessageSnapshot {
+                    message_id: message.message_id.0,
                     text,
                 })
             }
@@ -1425,7 +1427,7 @@ fn text_block(content: schema::ContentBlock) -> Option<String> {
     }
 }
 
-fn snapshot_text(content: &MaybeUndefined<Vec<schema::ContentBlock>>) -> Option<String> {
+fn snapshot_text(content: MaybeUndefined<Vec<schema::ContentBlock>>) -> Option<String> {
     match content {
         MaybeUndefined::Undefined => None,
         MaybeUndefined::Null => Some(String::new()),
@@ -1433,12 +1435,43 @@ fn snapshot_text(content: &MaybeUndefined<Vec<schema::ContentBlock>>) -> Option<
     }
 }
 
-fn full_text(blocks: &[schema::ContentBlock]) -> Option<String> {
-    let mut text = String::new();
+fn full_text(blocks: Vec<schema::ContentBlock>) -> Option<String> {
+    let mut text = None::<String>;
     for block in blocks {
         if let schema::ContentBlock::Text(block) = block {
-            text.push_str(&block.text);
+            match &mut text {
+                // The common snapshot shape is one text block. Moving it keeps
+                // large recovery snapshots zero-copy until the bounded tail
+                // projection intentionally owns its retained slice.
+                None => text = Some(block.text),
+                Some(joined) => joined.push_str(&block.text),
+            }
         }
     }
-    (!text.is_empty()).then_some(text)
+    text.filter(|text| !text.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn single_block_snapshots_move_text_without_copying() {
+        let text = "hello".repeat(1024);
+        let ptr = text.as_ptr();
+        let content = MaybeUndefined::Value(vec![schema::ContentBlock::Text(
+            schema::TextContent::new(text),
+        )]);
+        let snapshot = snapshot_text(content).unwrap();
+        assert_eq!(snapshot.as_ptr(), ptr);
+    }
+
+    #[test]
+    fn multi_block_snapshots_preserve_concatenation() {
+        let content = MaybeUndefined::Value(vec![
+            schema::ContentBlock::Text(schema::TextContent::new("hello")),
+            schema::ContentBlock::Text(schema::TextContent::new(" world")),
+        ]);
+        assert_eq!(snapshot_text(content).unwrap(), "hello world");
+    }
 }
