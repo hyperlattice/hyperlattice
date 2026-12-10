@@ -58,7 +58,7 @@ pub enum OrchestrateCommand {
         #[arg(long)]
         cwd: Option<PathBuf>,
         #[command(flatten)]
-        selector: RunSelector,
+        selector: Box<RunSelector>,
         #[arg(long)]
         json: bool,
     },
@@ -168,7 +168,7 @@ pub async fn run(context: OrchestrateContext, command: OrchestrateCommand) -> Re
             json,
         } => spawn::spawn_worker(
             &context, label, driver, provider, account, model, effort, cmd, worktree, branch, owns,
-            prompt, cwd, selector, json,
+            prompt, cwd, *selector, json,
         )?,
         OrchestrateCommand::Ls { selector, json } => print::list_workers(&context, selector, json)?,
         OrchestrateCommand::Status {

@@ -31,6 +31,8 @@ pub(super) fn lock_file(path: &Path) -> Result<RunLock> {
 }
 
 fn secure_dir(path: &Path) -> std::io::Result<()> {
+    #[cfg(not(unix))]
+    let _ = path;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
@@ -40,6 +42,8 @@ fn secure_dir(path: &Path) -> std::io::Result<()> {
 }
 
 pub(super) fn secure_file(file: &File) -> std::io::Result<()> {
+    #[cfg(not(unix))]
+    let _ = file;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;

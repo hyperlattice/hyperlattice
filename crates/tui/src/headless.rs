@@ -429,14 +429,12 @@ async fn execute(
                 native_id,
                 resume_session,
                 ..
-            } if id == session => {
-                if options.json {
-                    emit(&JsonLine::SessionBound {
-                        session,
-                        native_id,
-                        resume_session,
-                    })?;
-                }
+            } if id == session && options.json => {
+                emit(&JsonLine::SessionBound {
+                    session,
+                    native_id,
+                    resume_session,
+                })?;
             }
             EngineEvent::Agent { session: id, event } if id == session => {
                 if options.json {
