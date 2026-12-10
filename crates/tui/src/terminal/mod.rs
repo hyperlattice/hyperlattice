@@ -278,6 +278,16 @@ pub fn commands() -> Vec<CommandSpec> {
             "terminal.searchAgain",
             "Terminal: repeat the last scrollback search",
         ),
+        ("terminal.scrollPageUp", "Terminal: scroll one page up"),
+        ("terminal.scrollPageDown", "Terminal: scroll one page down"),
+        (
+            "terminal.scrollStart",
+            "Terminal: jump to the oldest scrollback",
+        ),
+        (
+            "terminal.scrollLatest",
+            "Terminal: jump to the latest output",
+        ),
         ("terminal.stopTask", "Terminal: stop a background terminal"),
         (
             "terminal.stopAll",
@@ -1338,6 +1348,52 @@ fn command(state: &mut State, command: &Command, cx: &UpdateCx) -> Vec<Action> {
                 }
             }
         }
+        "terminal.scrollPageUp"
+        | "terminal.scrollPageDown"
+        | "terminal.scrollStart"
+        | "terminal.scrollLatest" => {
+            let Some(pane) = state.active() else {
+                return Vec::new();
+            };
+            let pane_id = pane.id;
+            let ended = pane.ended;
+            let Some(parser) = pane.parser.as_mut() else {
+                return vec![Action::Notify(Notice {
+                    level: NoticeLevel::Info,
+                    text: "Open a shell terminal before scrolling it.".into(),
+                })];
+            };
+            if parser.screen().alternate_screen() {
+                let key = match command.id.as_str() {
+                    "terminal.scrollPageUp" => KeyCode::PageUp,
+                    "terminal.scrollPageDown" => KeyCode::PageDown,
+                    "terminal.scrollStart" => KeyCode::Home,
+                    _ => KeyCode::End,
+                };
+                if !ended
+                    && let Some(bytes) = key_bytes(
+                        KeyEvent::new(key, KeyModifiers::NONE),
+                        parser.screen().application_cursor(),
+                    )
+                {
+                    return vec![effect(Operation::Write {
+                        pane: pane_id,
+                        bytes,
+                    })];
+                }
+                return Vec::new();
+            }
+            let screen = parser.screen_mut();
+            let page = usize::from(screen.size().0).max(1);
+            let offset = screen.scrollback();
+            let next = match command.id.as_str() {
+                "terminal.scrollPageUp" => offset.saturating_add(page),
+                "terminal.scrollPageDown" => offset.saturating_sub(page),
+                "terminal.scrollStart" => usize::MAX,
+                _ => 0,
+            };
+            screen.set_scrollback(next);
+        }
         "terminal.searchAgain" => {
             let Some(pane) = state.active() else {
                 return Vec::new();
@@ -2352,6 +2408,73 @@ mod tests {
         );
         update(&mut state, Action::Terminal(Msg::Exited(pane, Some(17))));
         assert!(render(&state).contains("exited with status 17"));
+    }
+
+    #[test]
+    fn terminal_scrollback_keys_page_and_jump_through_output() {
+        let mut state = booted(100, 30);
+        let [Effect::Terminal(Operation::Spawn { pane, .. })] = press(&mut state, "ctrl+alt+d")[..]
+        else {
+            panic!("splitting with a shell did not spawn one");
+        };
+        let mut output = String::new();
+        for index in 0..100 {
+            output.push_str(&format!("line{index:03}\r\n"));
+        }
+        update(
+            &mut state,
+            Action::Terminal(Msg::Output {
+                pane,
+                len: output.len(),
+                bytes: output.into_bytes(),
+            }),
+        );
+        let offset = |state: &crate::app::AppState| {
+            state.terminal.tabs[state.terminal.tab].panes[0]
+                .parser
+                .as_ref()
+                .map(|parser| parser.screen().scrollback())
+                .unwrap_or(0)
+        };
+        assert_eq!(offset(&state), 0);
+
+        press(&mut state, "shift+pageup");
+        let page_up = offset(&state);
+        assert!(page_up > 0);
+        press(&mut state, "shift+pagedown");
+        assert!(offset(&state) < page_up);
+        press(&mut state, "ctrl+shift+home");
+        assert!(offset(&state) >= page_up);
+        press(&mut state, "ctrl+shift+end");
+        assert_eq!(offset(&state), 0);
+        press(&mut state, "alt+shift+u");
+        assert!(offset(&state) > 0);
+        press(&mut state, "alt+shift+d");
+        assert_eq!(offset(&state), 0);
+    }
+
+    #[test]
+    fn scrollback_keys_pass_through_in_alternate_screen_apps() {
+        let mut state = booted(100, 30);
+        let [Effect::Terminal(Operation::Spawn { pane, .. })] = press(&mut state, "ctrl+alt+d")[..]
+        else {
+            panic!("splitting with a shell did not spawn one");
+        };
+        update(
+            &mut state,
+            Action::Terminal(Msg::Output {
+                pane,
+                len: 8,
+                bytes: b"\x1b[?1049h".to_vec(),
+            }),
+        );
+        assert_eq!(
+            press(&mut state, "shift+pageup"),
+            vec![Effect::Terminal(Operation::Write {
+                pane,
+                bytes: b"\x1b[5~".to_vec(),
+            })]
+        );
     }
 
     #[test]
