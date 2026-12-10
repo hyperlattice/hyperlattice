@@ -220,6 +220,75 @@ impl ContextStore {
         rows.map(|row| decode_update(scope, row?)).collect()
     }
 
+    pub fn updates_since_kinds(
+        &self,
+        scope: ContextScope,
+        kinds: &[ContextUpdateKind],
+        after_sequence: u64,
+        limit: usize,
+    ) -> Result<Vec<ContextUpdate>> {
+        let unique: std::collections::BTreeSet<ContextUpdateKind> = kinds.iter().copied().collect();
+        if unique.is_empty() {
+            return Ok(Vec::new());
+        }
+        if unique.len() == 1 {
+            return self.updates_since_kind(
+                scope,
+                *unique.iter().next().expect("one unique kind"),
+                after_sequence,
+                limit,
+            );
+        }
+        let _snapshot = ConsistentRead::begin(&self.connection)?;
+        let mut selected = Vec::new();
+        for kind in unique {
+            selected.extend(self.updates_since_kind(scope, kind, after_sequence, limit)?);
+            if selected.len() > limit {
+                selected.sort_unstable_by_key(|update: &ContextUpdate| update.sequence);
+                selected.truncate(limit);
+            }
+        }
+        selected.sort_unstable_by_key(|update: &ContextUpdate| update.sequence);
+        Ok(selected)
+    }
+
+    pub fn coalesced_updates_since_kinds(
+        &self,
+        scope: ContextScope,
+        kinds: &[ContextUpdateKind],
+        after_sequence: u64,
+        limit: usize,
+    ) -> Result<Vec<ContextUpdate>> {
+        let unique: std::collections::BTreeSet<ContextUpdateKind> = kinds.iter().copied().collect();
+        if unique.is_empty() {
+            return Ok(Vec::new());
+        }
+        if unique.len() == 1 {
+            return self.coalesced_updates_since_kind(
+                scope,
+                *unique.iter().next().expect("one unique kind"),
+                after_sequence,
+                limit,
+            );
+        }
+        let _snapshot = ConsistentRead::begin(&self.connection)?;
+        let mut selected = Vec::new();
+        for kind in unique {
+            selected.extend(self.coalesced_updates_since_kind(
+                scope,
+                kind,
+                after_sequence,
+                limit,
+            )?);
+            if selected.len() > limit {
+                selected.sort_unstable_by_key(|update: &ContextUpdate| update.sequence);
+                selected.truncate(limit);
+            }
+        }
+        selected.sort_unstable_by_key(|update: &ContextUpdate| update.sequence);
+        Ok(selected)
+    }
+
     pub fn entry_updates_since(
         &self,
         scope: ContextScope,
@@ -277,6 +346,83 @@ impl ContextStore {
             update_row,
         )?;
         rows.map(|row| decode_update(scope, row?)).collect()
+    }
+
+    pub fn entry_updates_since_keys(
+        &self,
+        scope: ContextScope,
+        keys: &[String],
+        after_sequence: u64,
+        limit: usize,
+    ) -> Result<Vec<ContextUpdate>> {
+        let mut unique = std::collections::BTreeSet::new();
+        for key in keys {
+            validate_key(key)?;
+            unique.insert(key.as_str());
+        }
+        if unique.is_empty() {
+            return Ok(Vec::new());
+        }
+        if unique.len() == 1 {
+            return self.entry_updates_since(
+                scope,
+                unique.iter().next().expect("one unique key"),
+                after_sequence,
+                limit,
+            );
+        }
+        let _snapshot = ConsistentRead::begin(&self.connection)?;
+        let mut selected = Vec::new();
+        for key in unique {
+            selected.extend(self.entry_updates_since(scope, key, after_sequence, limit)?);
+            if selected.len() > limit {
+                selected.sort_unstable_by_key(|update: &ContextUpdate| update.sequence);
+                selected.truncate(limit);
+            }
+        }
+        selected.sort_unstable_by_key(|update: &ContextUpdate| update.sequence);
+        Ok(selected)
+    }
+
+    pub fn coalesced_entry_updates_since_keys(
+        &self,
+        scope: ContextScope,
+        keys: &[String],
+        after_sequence: u64,
+        limit: usize,
+    ) -> Result<Vec<ContextUpdate>> {
+        let mut unique = std::collections::BTreeSet::new();
+        for key in keys {
+            validate_key(key)?;
+            unique.insert(key.as_str());
+        }
+        if unique.is_empty() {
+            return Ok(Vec::new());
+        }
+        if unique.len() == 1 {
+            return self.coalesced_entry_updates_since(
+                scope,
+                unique.iter().next().expect("one unique key"),
+                after_sequence,
+                limit,
+            );
+        }
+        let _snapshot = ConsistentRead::begin(&self.connection)?;
+        let mut selected = Vec::new();
+        for key in unique {
+            selected.extend(self.coalesced_entry_updates_since(
+                scope,
+                key,
+                after_sequence,
+                limit,
+            )?);
+            if selected.len() > limit {
+                selected.sort_unstable_by_key(|update: &ContextUpdate| update.sequence);
+                selected.truncate(limit);
+            }
+        }
+        selected.sort_unstable_by_key(|update: &ContextUpdate| update.sequence);
+        Ok(selected)
     }
 
     pub fn worker_updates_since(
@@ -340,6 +486,184 @@ impl ContextStore {
             update_row,
         )?;
         rows.map(|row| decode_update(scope, row?)).collect()
+    }
+
+    pub fn updates_since_workers(
+        &self,
+        scope: ContextScope,
+        kind: ContextUpdateKind,
+        workers: &[WorkerId],
+        after_sequence: u64,
+        limit: usize,
+    ) -> Result<Vec<ContextUpdate>> {
+        validate_worker_update_kind(kind)?;
+        let unique: std::collections::BTreeSet<WorkerId> = workers.iter().copied().collect();
+        if unique.is_empty() {
+            return Ok(Vec::new());
+        }
+        if unique.len() == 1 {
+            return self.worker_updates_since(
+                scope,
+                kind,
+                *unique.iter().next().expect("one unique worker"),
+                after_sequence,
+                limit,
+            );
+        }
+        let _snapshot = ConsistentRead::begin(&self.connection)?;
+        let mut selected = Vec::new();
+        for worker in unique {
+            selected.extend(self.worker_updates_since(
+                scope,
+                kind,
+                worker,
+                after_sequence,
+                limit,
+            )?);
+            if selected.len() > limit {
+                selected.sort_unstable_by_key(|update: &ContextUpdate| update.sequence);
+                selected.truncate(limit);
+            }
+        }
+        selected.sort_unstable_by_key(|update: &ContextUpdate| update.sequence);
+        Ok(selected)
+    }
+
+    pub fn coalesced_updates_since_workers(
+        &self,
+        scope: ContextScope,
+        kind: ContextUpdateKind,
+        workers: &[WorkerId],
+        after_sequence: u64,
+        limit: usize,
+    ) -> Result<Vec<ContextUpdate>> {
+        validate_worker_update_kind(kind)?;
+        let unique: std::collections::BTreeSet<WorkerId> = workers.iter().copied().collect();
+        if unique.is_empty() {
+            return Ok(Vec::new());
+        }
+        if unique.len() == 1 {
+            return self.coalesced_worker_updates_since(
+                scope,
+                kind,
+                *unique.iter().next().expect("one unique worker"),
+                after_sequence,
+                limit,
+            );
+        }
+        let _snapshot = ConsistentRead::begin(&self.connection)?;
+        let mut selected = Vec::new();
+        for worker in unique {
+            selected.extend(self.coalesced_worker_updates_since(
+                scope,
+                kind,
+                worker,
+                after_sequence,
+                limit,
+            )?);
+            if selected.len() > limit {
+                selected.sort_unstable_by_key(|update: &ContextUpdate| update.sequence);
+                selected.truncate(limit);
+            }
+        }
+        selected.sort_unstable_by_key(|update: &ContextUpdate| update.sequence);
+        Ok(selected)
+    }
+
+    pub fn updates_since_worker_kinds(
+        &self,
+        scope: ContextScope,
+        kinds: &[ContextUpdateKind],
+        workers: &[WorkerId],
+        after_sequence: u64,
+        limit: usize,
+    ) -> Result<Vec<ContextUpdate>> {
+        let unique_kinds: std::collections::BTreeSet<ContextUpdateKind> =
+            kinds.iter().copied().collect();
+        let unique_workers: std::collections::BTreeSet<WorkerId> =
+            workers.iter().copied().collect();
+        for kind in &unique_kinds {
+            validate_worker_update_kind(*kind)?;
+        }
+        if unique_kinds.is_empty() || unique_workers.is_empty() {
+            return Ok(Vec::new());
+        }
+        if unique_kinds.len() == 1 {
+            return self.updates_since_workers(
+                scope,
+                *unique_kinds.iter().next().expect("one unique kind"),
+                workers,
+                after_sequence,
+                limit,
+            );
+        }
+        let _snapshot = ConsistentRead::begin(&self.connection)?;
+        let mut selected = Vec::new();
+        for kind in unique_kinds {
+            for worker in &unique_workers {
+                selected.extend(self.worker_updates_since(
+                    scope,
+                    kind,
+                    *worker,
+                    after_sequence,
+                    limit,
+                )?);
+                if selected.len() > limit {
+                    selected.sort_unstable_by_key(|update: &ContextUpdate| update.sequence);
+                    selected.truncate(limit);
+                }
+            }
+        }
+        selected.sort_unstable_by_key(|update: &ContextUpdate| update.sequence);
+        Ok(selected)
+    }
+
+    pub fn coalesced_updates_since_worker_kinds(
+        &self,
+        scope: ContextScope,
+        kinds: &[ContextUpdateKind],
+        workers: &[WorkerId],
+        after_sequence: u64,
+        limit: usize,
+    ) -> Result<Vec<ContextUpdate>> {
+        let unique_kinds: std::collections::BTreeSet<ContextUpdateKind> =
+            kinds.iter().copied().collect();
+        let unique_workers: std::collections::BTreeSet<WorkerId> =
+            workers.iter().copied().collect();
+        for kind in &unique_kinds {
+            validate_worker_update_kind(*kind)?;
+        }
+        if unique_kinds.is_empty() || unique_workers.is_empty() {
+            return Ok(Vec::new());
+        }
+        if unique_kinds.len() == 1 {
+            return self.coalesced_updates_since_workers(
+                scope,
+                *unique_kinds.iter().next().expect("one unique kind"),
+                workers,
+                after_sequence,
+                limit,
+            );
+        }
+        let _snapshot = ConsistentRead::begin(&self.connection)?;
+        let mut selected = Vec::new();
+        for kind in unique_kinds {
+            for worker in &unique_workers {
+                selected.extend(self.coalesced_worker_updates_since(
+                    scope,
+                    kind,
+                    *worker,
+                    after_sequence,
+                    limit,
+                )?);
+                if selected.len() > limit {
+                    selected.sort_unstable_by_key(|update: &ContextUpdate| update.sequence);
+                    selected.truncate(limit);
+                }
+            }
+        }
+        selected.sort_unstable_by_key(|update: &ContextUpdate| update.sequence);
+        Ok(selected)
     }
 
     pub(super) fn entry_keys_in_prefix(
@@ -439,6 +763,217 @@ impl ContextStore {
         rows.map(|row| decode_update(scope, row?)).collect()
     }
 
+    pub fn entry_updates_since_prefixes(
+        &self,
+        scope: ContextScope,
+        prefixes: &[String],
+        after_sequence: u64,
+        limit: usize,
+    ) -> Result<Vec<ContextUpdate>> {
+        let mut unique = std::collections::BTreeSet::new();
+        for prefix in prefixes {
+            unique.insert(prefix.as_str());
+        }
+        if unique.is_empty() {
+            return Ok(Vec::new());
+        }
+        for prefix in unique.iter().filter(|prefix| !prefix.is_empty()) {
+            validate_key_prefix(prefix)?;
+        }
+        if unique.iter().any(|prefix| prefix.is_empty()) {
+            return self.updates_since_kind(scope, ContextUpdateKind::Entry, after_sequence, limit);
+        }
+        if unique.len() == 1 {
+            return self.entry_updates_since_prefix(
+                scope,
+                unique.iter().next().expect("one unique prefix"),
+                after_sequence,
+                limit,
+            );
+        }
+        let _snapshot = ConsistentRead::begin(&self.connection)?;
+        let mut keys = std::collections::BTreeSet::new();
+        for prefix in unique {
+            keys.extend(self.entry_keys_in_prefix(scope, prefix)?);
+        }
+        let mut selected = Vec::new();
+        for key in keys {
+            selected.extend(self.entry_updates_since(scope, &key, after_sequence, limit)?);
+            if selected.len() > limit {
+                selected.sort_unstable_by_key(|update: &ContextUpdate| update.sequence);
+                selected.truncate(limit);
+            }
+        }
+        selected.sort_unstable_by_key(|update: &ContextUpdate| update.sequence);
+        Ok(selected)
+    }
+
+    pub fn coalesced_entry_updates_since_prefixes(
+        &self,
+        scope: ContextScope,
+        prefixes: &[String],
+        after_sequence: u64,
+        limit: usize,
+    ) -> Result<Vec<ContextUpdate>> {
+        let mut unique = std::collections::BTreeSet::new();
+        for prefix in prefixes {
+            unique.insert(prefix.as_str());
+        }
+        if unique.is_empty() {
+            return Ok(Vec::new());
+        }
+        for prefix in unique.iter().filter(|prefix| !prefix.is_empty()) {
+            validate_key_prefix(prefix)?;
+        }
+        if unique.iter().any(|prefix| prefix.is_empty()) {
+            return self.coalesced_updates_since_kind(
+                scope,
+                ContextUpdateKind::Entry,
+                after_sequence,
+                limit,
+            );
+        }
+        if unique.len() == 1 {
+            return self.coalesced_entry_updates_since_prefix(
+                scope,
+                unique.iter().next().expect("one unique prefix"),
+                after_sequence,
+                limit,
+            );
+        }
+        let _snapshot = ConsistentRead::begin(&self.connection)?;
+        let mut keys = std::collections::BTreeSet::new();
+        for prefix in unique {
+            keys.extend(self.entry_keys_in_prefix(scope, prefix)?);
+        }
+        let mut selected = Vec::new();
+        for key in keys {
+            selected.extend(self.coalesced_entry_updates_since(
+                scope,
+                &key,
+                after_sequence,
+                limit,
+            )?);
+            if selected.len() > limit {
+                selected.sort_unstable_by_key(|update: &ContextUpdate| update.sequence);
+                selected.truncate(limit);
+            }
+        }
+        selected.sort_unstable_by_key(|update: &ContextUpdate| update.sequence);
+        Ok(selected)
+    }
+
+    pub fn entry_updates_since_keys_and_prefixes(
+        &self,
+        scope: ContextScope,
+        keys: &[String],
+        prefixes: &[String],
+        after_sequence: u64,
+        limit: usize,
+    ) -> Result<Vec<ContextUpdate>> {
+        let unique_keys: std::collections::BTreeSet<&str> =
+            keys.iter().map(String::as_str).collect();
+        let unique_prefixes: std::collections::BTreeSet<&str> =
+            prefixes.iter().map(String::as_str).collect();
+        for key in &unique_keys {
+            validate_key(key)?;
+        }
+        for prefix in unique_prefixes.iter().filter(|prefix| !prefix.is_empty()) {
+            validate_key_prefix(prefix)?;
+        }
+        if unique_keys.is_empty() && unique_prefixes.is_empty() {
+            return Ok(Vec::new());
+        }
+        if unique_prefixes.iter().any(|prefix| prefix.is_empty()) {
+            return self.updates_since_kind(scope, ContextUpdateKind::Entry, after_sequence, limit);
+        }
+        if unique_prefixes.is_empty() {
+            return self.entry_updates_since_keys(scope, keys, after_sequence, limit);
+        }
+        if unique_keys.is_empty() {
+            return self.entry_updates_since_prefixes(scope, prefixes, after_sequence, limit);
+        }
+        let _snapshot = ConsistentRead::begin(&self.connection)?;
+        let mut subjects: std::collections::BTreeSet<String> =
+            unique_keys.iter().map(|key| (*key).to_owned()).collect();
+        for prefix in unique_prefixes {
+            subjects.extend(self.entry_keys_in_prefix(scope, prefix)?);
+        }
+        let mut selected = Vec::new();
+        for key in subjects {
+            selected.extend(self.entry_updates_since(scope, &key, after_sequence, limit)?);
+            if selected.len() > limit {
+                selected.sort_unstable_by_key(|update: &ContextUpdate| update.sequence);
+                selected.truncate(limit);
+            }
+        }
+        selected.sort_unstable_by_key(|update: &ContextUpdate| update.sequence);
+        Ok(selected)
+    }
+
+    pub fn coalesced_entry_updates_since_keys_and_prefixes(
+        &self,
+        scope: ContextScope,
+        keys: &[String],
+        prefixes: &[String],
+        after_sequence: u64,
+        limit: usize,
+    ) -> Result<Vec<ContextUpdate>> {
+        let unique_keys: std::collections::BTreeSet<&str> =
+            keys.iter().map(String::as_str).collect();
+        let unique_prefixes: std::collections::BTreeSet<&str> =
+            prefixes.iter().map(String::as_str).collect();
+        for key in &unique_keys {
+            validate_key(key)?;
+        }
+        for prefix in unique_prefixes.iter().filter(|prefix| !prefix.is_empty()) {
+            validate_key_prefix(prefix)?;
+        }
+        if unique_keys.is_empty() && unique_prefixes.is_empty() {
+            return Ok(Vec::new());
+        }
+        if unique_prefixes.iter().any(|prefix| prefix.is_empty()) {
+            return self.coalesced_updates_since_kind(
+                scope,
+                ContextUpdateKind::Entry,
+                after_sequence,
+                limit,
+            );
+        }
+        if unique_prefixes.is_empty() {
+            return self.coalesced_entry_updates_since_keys(scope, keys, after_sequence, limit);
+        }
+        if unique_keys.is_empty() {
+            return self.coalesced_entry_updates_since_prefixes(
+                scope,
+                prefixes,
+                after_sequence,
+                limit,
+            );
+        }
+        let _snapshot = ConsistentRead::begin(&self.connection)?;
+        let mut subjects: std::collections::BTreeSet<String> =
+            unique_keys.iter().map(|key| (*key).to_owned()).collect();
+        for prefix in unique_prefixes {
+            subjects.extend(self.entry_keys_in_prefix(scope, prefix)?);
+        }
+        let mut selected = Vec::new();
+        for key in subjects {
+            selected.extend(self.coalesced_entry_updates_since(
+                scope,
+                &key,
+                after_sequence,
+                limit,
+            )?);
+            if selected.len() > limit {
+                selected.sort_unstable_by_key(|update: &ContextUpdate| update.sequence);
+                selected.truncate(limit);
+            }
+        }
+        selected.sort_unstable_by_key(|update: &ContextUpdate| update.sequence);
+        Ok(selected)
+    }
+
     pub fn coalesced_updates_since(
         &self,
         scope: ContextScope,
@@ -489,6 +1024,311 @@ impl ContextStore {
         let mut statement = self.connection.prepare_cached(&sql)?;
         let rows = statement.query_map(params_from_iter(bindings), update_row)?;
         rows.map(|row| decode_update(scope, row?)).collect()
+    }
+
+    pub(super) fn count_rows(
+        &self,
+        sql: &str,
+        bindings: Vec<rusqlite::types::Value>,
+    ) -> Result<u64> {
+        let mut statement = self.connection.prepare_cached(sql)?;
+        let count: i64 = statement.query_row(params_from_iter(bindings), |row| row.get(0))?;
+        Ok(count as u64)
+    }
+
+    pub(super) fn count_update_stream(
+        &self,
+        scope: ContextScope,
+        table: &str,
+        index: &str,
+        kind: Option<ContextUpdateKind>,
+        after_sequence: u64,
+    ) -> Result<u64> {
+        let mut sql =
+            format!("SELECT COUNT(*) FROM {table} INDEXED BY {index} WHERE scope = ?1 AND id > ?2");
+        let mut bindings = vec![
+            rusqlite::types::Value::from(scope.storage_key()),
+            rusqlite::types::Value::from(after_sequence as i64),
+        ];
+        if let Some(kind) = kind {
+            sql.push_str(" AND kind = ?3");
+            bindings.push(kind.slug().to_owned().into());
+        }
+        self.count_rows(&sql, bindings)
+    }
+
+    pub fn count_updates_since(&self, scope: ContextScope, after_sequence: u64) -> Result<u64> {
+        self.count_update_stream(
+            scope,
+            "context_events",
+            "context_events_scope_id",
+            None,
+            after_sequence,
+        )
+    }
+
+    pub fn count_coalesced_updates_since(
+        &self,
+        scope: ContextScope,
+        after_sequence: u64,
+    ) -> Result<u64> {
+        self.count_update_stream(
+            scope,
+            "context_latest_events",
+            "context_latest_events_scope_id",
+            None,
+            after_sequence,
+        )
+    }
+
+    pub fn count_updates_since_kinds(
+        &self,
+        scope: ContextScope,
+        kinds: &[ContextUpdateKind],
+        after_sequence: u64,
+    ) -> Result<u64> {
+        let unique: std::collections::BTreeSet<ContextUpdateKind> = kinds.iter().copied().collect();
+        if unique.is_empty() {
+            return Ok(0);
+        }
+        let _snapshot = ConsistentRead::begin(&self.connection)?;
+        let mut total = 0;
+        for kind in unique {
+            total += self.count_update_stream(
+                scope,
+                "context_events",
+                "context_events_scope_kind_id",
+                Some(kind),
+                after_sequence,
+            )?;
+        }
+        Ok(total)
+    }
+
+    pub fn count_coalesced_updates_since_kinds(
+        &self,
+        scope: ContextScope,
+        kinds: &[ContextUpdateKind],
+        after_sequence: u64,
+    ) -> Result<u64> {
+        let unique: std::collections::BTreeSet<ContextUpdateKind> = kinds.iter().copied().collect();
+        if unique.is_empty() {
+            return Ok(0);
+        }
+        let _snapshot = ConsistentRead::begin(&self.connection)?;
+        let mut total = 0;
+        for kind in unique {
+            total += self.count_update_stream(
+                scope,
+                "context_latest_events",
+                "context_latest_events_scope_kind_id",
+                Some(kind),
+                after_sequence,
+            )?;
+        }
+        Ok(total)
+    }
+
+    pub fn count_updates_since_worker_kinds(
+        &self,
+        scope: ContextScope,
+        kinds: &[ContextUpdateKind],
+        workers: &[WorkerId],
+        after_sequence: u64,
+    ) -> Result<u64> {
+        let unique_kinds: std::collections::BTreeSet<ContextUpdateKind> =
+            kinds.iter().copied().collect();
+        let unique_workers: std::collections::BTreeSet<WorkerId> =
+            workers.iter().copied().collect();
+        for kind in &unique_kinds {
+            validate_worker_update_kind(*kind)?;
+        }
+        if unique_kinds.is_empty() || unique_workers.is_empty() {
+            return Ok(0);
+        }
+        let _snapshot = ConsistentRead::begin(&self.connection)?;
+        let mut total = 0;
+        for kind in unique_kinds {
+            for worker in &unique_workers {
+                total += self.count_rows(
+                    "SELECT COUNT(*) FROM context_events INDEXED BY context_events_scope_worker_id
+                     WHERE scope = ?1 AND worker = ?2 AND kind = ?3 AND id > ?4",
+                    vec![
+                        scope.storage_key().into(),
+                        worker.to_string().into(),
+                        kind.slug().to_owned().into(),
+                        (after_sequence as i64).into(),
+                    ],
+                )?;
+            }
+        }
+        Ok(total)
+    }
+
+    pub fn count_coalesced_updates_since_worker_kinds(
+        &self,
+        scope: ContextScope,
+        kinds: &[ContextUpdateKind],
+        workers: &[WorkerId],
+        after_sequence: u64,
+    ) -> Result<u64> {
+        let unique_kinds: std::collections::BTreeSet<ContextUpdateKind> =
+            kinds.iter().copied().collect();
+        let unique_workers: std::collections::BTreeSet<WorkerId> =
+            workers.iter().copied().collect();
+        for kind in &unique_kinds {
+            validate_worker_update_kind(*kind)?;
+        }
+        if unique_kinds.is_empty() || unique_workers.is_empty() {
+            return Ok(0);
+        }
+        let _snapshot = ConsistentRead::begin(&self.connection)?;
+        let mut total = 0;
+        for kind in unique_kinds {
+            for worker in &unique_workers {
+                total += self.count_rows(
+                    "SELECT COUNT(*) FROM context_latest_events
+                     WHERE scope = ?1 AND kind = ?2 AND subject_key = ''
+                       AND subject_worker = ?3 AND id > ?4",
+                    vec![
+                        scope.storage_key().into(),
+                        kind.slug().to_owned().into(),
+                        worker.to_string().into(),
+                        (after_sequence as i64).into(),
+                    ],
+                )?;
+            }
+        }
+        Ok(total)
+    }
+
+    pub(super) fn count_entry_update_key_streams(
+        &self,
+        scope: ContextScope,
+        keys: &[String],
+        prefixes: &[String],
+        after_sequence: u64,
+        coalesced: bool,
+    ) -> Result<u64> {
+        let unique_keys: std::collections::BTreeSet<&str> =
+            keys.iter().map(String::as_str).collect();
+        let unique_prefixes: std::collections::BTreeSet<&str> =
+            prefixes.iter().map(String::as_str).collect();
+        for key in &unique_keys {
+            validate_key(key)?;
+        }
+        for prefix in unique_prefixes.iter().filter(|prefix| !prefix.is_empty()) {
+            validate_key_prefix(prefix)?;
+        }
+        if unique_keys.is_empty() && unique_prefixes.is_empty() {
+            return Ok(0);
+        }
+        if unique_prefixes.iter().any(|prefix| prefix.is_empty()) {
+            return self.count_update_stream(
+                scope,
+                if coalesced {
+                    "context_latest_events"
+                } else {
+                    "context_events"
+                },
+                if coalesced {
+                    "context_latest_events_scope_kind_id"
+                } else {
+                    "context_events_scope_kind_id"
+                },
+                Some(ContextUpdateKind::Entry),
+                after_sequence,
+            );
+        }
+        let mut canonical = Vec::new();
+        'prefixes: for prefix in unique_prefixes.iter().copied() {
+            for other in unique_prefixes.iter().copied() {
+                if other.len() < prefix.len() && prefix.starts_with(other) {
+                    continue 'prefixes;
+                }
+            }
+            canonical.push(prefix);
+        }
+        let _snapshot = ConsistentRead::begin(&self.connection)?;
+        let mut total = 0;
+        for key in unique_keys {
+            if canonical.iter().any(|prefix| key.starts_with(prefix)) {
+                continue;
+            }
+            total += if coalesced {
+                self.count_rows(
+                    "SELECT COUNT(*) FROM context_latest_events
+                     WHERE scope = ?1 AND kind = 'entry' AND subject_key = ?2 AND id > ?3",
+                    vec![
+                        scope.storage_key().into(),
+                        key.to_owned().into(),
+                        (after_sequence as i64).into(),
+                    ],
+                )?
+            } else {
+                self.count_rows(
+                    "SELECT COUNT(*) FROM context_events INDEXED BY context_events_scope_key_id
+                     WHERE scope = ?1 AND key = ?2 AND kind = 'entry' AND id > ?3",
+                    vec![
+                        scope.storage_key().into(),
+                        key.to_owned().into(),
+                        (after_sequence as i64).into(),
+                    ],
+                )?
+            };
+        }
+        for prefix in canonical {
+            if coalesced {
+                let upper = update_prefix_successor(prefix);
+                let mut sql = String::from(
+                    "SELECT COUNT(*) FROM context_latest_events
+                     WHERE scope = ?1 AND kind = 'entry' AND subject_key >= ?2 AND id > ?3",
+                );
+                let mut bindings = vec![
+                    rusqlite::types::Value::from(scope.storage_key()),
+                    rusqlite::types::Value::from(prefix.to_owned()),
+                    rusqlite::types::Value::from(after_sequence as i64),
+                ];
+                if let Some(upper) = upper {
+                    sql.push_str(&format!(" AND subject_key < ?{}", bindings.len() + 1));
+                    bindings.push(upper.into());
+                }
+                total += self.count_rows(&sql, bindings)?;
+            } else {
+                for key in self.entry_keys_in_prefix(scope, prefix)? {
+                    total += self.count_rows(
+                        "SELECT COUNT(*) FROM context_events INDEXED BY context_events_scope_key_id
+                         WHERE scope = ?1 AND key = ?2 AND kind = 'entry' AND id > ?3",
+                        vec![
+                            scope.storage_key().into(),
+                            key.into(),
+                            (after_sequence as i64).into(),
+                        ],
+                    )?;
+                }
+            }
+        }
+        Ok(total)
+    }
+
+    pub fn count_entry_updates_since_keys_and_prefixes(
+        &self,
+        scope: ContextScope,
+        keys: &[String],
+        prefixes: &[String],
+        after_sequence: u64,
+    ) -> Result<u64> {
+        self.count_entry_update_key_streams(scope, keys, prefixes, after_sequence, false)
+    }
+
+    pub fn count_coalesced_entry_updates_since_keys_and_prefixes(
+        &self,
+        scope: ContextScope,
+        keys: &[String],
+        prefixes: &[String],
+        after_sequence: u64,
+    ) -> Result<u64> {
+        self.count_entry_update_key_streams(scope, keys, prefixes, after_sequence, true)
     }
 
     pub fn latest_sequence(&self, scope: ContextScope) -> Result<u64> {

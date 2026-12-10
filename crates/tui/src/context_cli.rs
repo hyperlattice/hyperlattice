@@ -84,7 +84,7 @@ impl From<CliVerificationStatus> for VerificationStatus {
     }
 }
 
-#[derive(Clone, Copy, Debug, ValueEnum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum CliContextUpdateKind {
     Brief,
     Entry,
@@ -198,23 +198,34 @@ pub enum ContextCommand {
         after: Option<u64>,
         #[arg(long, help = "Exit after printing currently available updates")]
         once: bool,
-        #[arg(long, value_enum, help = "Only print this update kind")]
-        kind: Option<CliContextUpdateKind>,
-        #[arg(long, help = "Only print updates for this entry key")]
-        key: Option<String>,
         #[arg(
             long,
-            conflicts_with = "key",
-            help = "Only print updates for entry keys with this prefix"
+            value_enum,
+            help = "Only print this update kind; repeat for multiple kinds"
         )]
-        key_prefix: Option<String>,
+        kind: Vec<CliContextUpdateKind>,
         #[arg(
             long,
-            help = "Only print handoff or ownership updates for this canonical worker UUID"
+            help = "Only print updates for this entry key; repeat for multiple keys"
         )]
-        worker: Option<String>,
+        key: Vec<String>,
+        #[arg(
+            long,
+            help = "Only print updates for entry keys with this prefix; repeat for multiple prefixes"
+        )]
+        key_prefix: Vec<String>,
+        #[arg(
+            long,
+            help = "Only print handoff or ownership updates for this canonical worker UUID; repeat for multiple workers"
+        )]
+        worker: Vec<String>,
         #[arg(long, help = "Only print the latest update for each subject")]
         coalesce: bool,
+        #[arg(
+            long,
+            help = "Print the number of currently available matching updates and exit"
+        )]
+        count: bool,
         #[arg(long, default_value_t = 250, help = "Polling interval in milliseconds")]
         interval_ms: u64,
     },
@@ -367,6 +378,7 @@ pub fn run(data_dir: PathBuf, command: ContextCommand) -> Result<()> {
             key_prefix,
             worker,
             coalesce,
+            count,
             interval_ms,
         } => commands::watch(
             &mut store,
@@ -379,6 +391,7 @@ pub fn run(data_dir: PathBuf, command: ContextCommand) -> Result<()> {
             key_prefix,
             worker,
             coalesce,
+            count,
             interval_ms,
         ),
         ContextCommand::Preamble { scope, max_bytes } => {
