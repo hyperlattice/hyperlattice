@@ -97,20 +97,36 @@ impl CloudSessionDirectory {
         if session.is_archived {
             return self.sessions.remove(session.session_id.as_str()).is_some();
         }
-        if self
-            .sessions
-            .get(session.session_id.as_str())
-            .is_some_and(|existing| existing.matches_session(session))
-        {
-            return false;
+        self.observe_key_changed(session)
+            .is_some_and(|(_, changed)| changed)
+    }
+
+    /// Observes one borrowed session update and returns the canonical shared
+    /// key while it remains active. Reusing the existing key keeps directory
+    /// and transcript-cache ownership to one allocation per session.
+    pub(crate) fn observe_key(&mut self, session: &DevinSession) -> Option<Arc<str>> {
+        self.observe_key_changed(session).map(|(key, _)| key)
+    }
+
+    fn observe_key_changed(&mut self, session: &DevinSession) -> Option<(Arc<str>, bool)> {
+        if session.is_archived {
+            self.sessions.remove(session.session_id.as_str());
+            return None;
         }
-        if let Some(existing) = self.sessions.get_mut(session.session_id.as_str()) {
-            *existing = session.into();
-            return true;
+        if let Some((key, existing)) = self.sessions.get_key_value(session.session_id.as_str()) {
+            if existing.matches_session(session) {
+                return Some((key.clone(), false));
+            }
+            let key = key.clone();
+            *self
+                .sessions
+                .get_mut(&*key)
+                .expect("existing key checked above") = session.into();
+            return Some((key, true));
         }
-        self.sessions
-            .insert(session.session_id.as_str().into(), session.into());
-        true
+        let key: Arc<str> = session.session_id.as_str().into();
+        self.sessions.insert(key.clone(), session.into());
+        Some((key, true))
     }
 
     /// Observes one owned scanned session and returns the shared key only when
@@ -205,6 +221,23 @@ mod tests {
             Some(MAX_SESSION_TITLE_BYTES)
         );
         assert!(directory.observe_scan(session).is_none());
+    }
+
+    #[test]
+    fn borrowed_observation_reuses_existing_key_allocations() {
+        let mut directory = CloudSessionDirectory::default();
+        let session = DevinSession {
+            session_id: "devin-one".into(),
+            ..DevinSession::default()
+        };
+        let first = directory.observe_key(&session).unwrap();
+        let updated = DevinSession {
+            updated_at: 2,
+            ..session.clone()
+        };
+        let second = directory.observe_key(&updated).unwrap();
+        assert_eq!(first.as_ptr(), second.as_ptr());
+        assert!(Arc::ptr_eq(&first, &second));
     }
 
     #[test]
