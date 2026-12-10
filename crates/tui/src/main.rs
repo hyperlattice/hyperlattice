@@ -10,6 +10,7 @@ use hl_engine::fake::{self, FakeOptions};
 use hl_engine::live::{self, LiveOptions};
 use hyperlattice::automation::{self, AutomationCommand};
 use hyperlattice::clipboard::{self, ClipboardEntry};
+use hyperlattice::context_cli::ContextCommand;
 use hyperlattice::headless::{self, Permission as ExecPermission};
 use hyperlattice::orchestrate::{OrchestrateCommand, OrchestrateContext};
 use hyperlattice::paths::{Launch, Paths, launch_dir};
@@ -109,6 +110,11 @@ enum CliCommand {
         shell: clap_complete::Shell,
         #[arg(long, help = "Install completions for bash, fish, or zsh")]
         install: bool,
+    },
+    #[command(about = "Read and write shared orchestration context")]
+    Context {
+        #[command(subcommand)]
+        command: ContextCommand,
     },
     #[command(about = "Manage shared clipboard history", visible_alias = "clip")]
     Clipboard {
@@ -772,6 +778,10 @@ async fn run_cli(args: Args) -> Result<()> {
                 )?;
             }
             return Ok(());
+        }
+        Some(CliCommand::Context { command }) => {
+            let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
+            return hyperlattice::context_cli::run(paths.data, command);
         }
         Some(CliCommand::Clipboard { command }) => {
             let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
