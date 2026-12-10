@@ -319,6 +319,7 @@ pub fn commands() -> Vec<CommandSpec> {
         ("sidebar.expand", "Sidebar: expand or collapse a project"),
         ("sidebar.more", "Sidebar: show more sessions"),
         ("sidebar.pin", "Sidebar: pin or unpin the active chat"),
+        ("sidebar.rename", "Sidebar: rename the selected chat"),
         ("sidebar.context", "Sidebar: open the context menu"),
         (
             "sidebar.group",
@@ -775,6 +776,15 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     state.shape_revision += 1;
                 }
                 return set_filter(state, "");
+            }
+            "sidebar.rename" => {
+                if let Some(Row::Session(session)) = rows.get(selected) {
+                    return vec![cmd("session.rename", *session)];
+                }
+                return vec![notify(
+                    NoticeLevel::Info,
+                    "Select a chat before renaming it.",
+                )];
             }
             "sidebar.pin" => {
                 let session = command
@@ -1761,6 +1771,31 @@ mod tests {
         update(&mut state, Action::Command(Command::new("sidebar.group")));
         assert!(state.prefs().sidebar_by_account);
         assert!(render(&state).contains(" Claude main"));
+    }
+
+    #[test]
+    fn f2_renames_the_focused_sidebar_chat() {
+        let mut state = booted(100, 30);
+        press(&mut state, "ctrl+b");
+        state.focus = crate::app::Focus::Sidebar;
+        let active = state.model.active.unwrap();
+        let (row, title) = rows(&state.sidebar, &state.model)
+            .iter()
+            .filter_map(|row| match row {
+                Row::Session(session) if *session != active => {
+                    Some((*row, state.model.session(*session).unwrap().title.clone()))
+                }
+                _ => None,
+            })
+            .next()
+            .unwrap();
+        state.sidebar.cursor = Some(row);
+
+        press(&mut state, "f2");
+
+        assert!(crate::picker::captures_input(&state.picker));
+        assert!(render(&state).contains("Rename session"));
+        assert!(render(&state).contains(&title));
     }
 
     #[test]
