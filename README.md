@@ -181,6 +181,7 @@ hyperlattice mux --server tcp://host.example:7411 --token <token> attach build
 | Input | Action |
 | --- | --- |
 | `Enter` | Send the prompt, or steer the running turn |
+| `Ctrl+Enter` | Send the typed prompt without accepting a slash completion |
 | `Tab` | Queue the prompt during a turn |
 | `Alt+Enter`, `Shift+Enter`, or `Ctrl+J` | Insert a line break |
 | `Up` and `Down` | Move between lines or recall prompts at the ends of the draft |

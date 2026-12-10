@@ -1483,6 +1483,9 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             if state.modal.is_some() {
                 return handle_modal_key(state, key, cx);
             }
+            if key.code == KeyCode::Enter && key.modifiers == KeyModifiers::CONTROL {
+                return submit_current_input(state, cx);
+            }
             if let Some(selected) = state.slash {
                 match key.code {
                     KeyCode::Esc => {
@@ -3780,6 +3783,22 @@ mod tests {
             vec![Effect::Engine(EngineCommand::Prompt {
                 session: state.model.active.unwrap(),
                 text: "first\nsecond".into(),
+                attachments: Vec::new(),
+            })]
+        );
+    }
+
+    #[test]
+    fn ctrl_enter_sends_instead_of_choosing_a_slash_completion() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        type_text(&mut state, "/mod");
+        assert!(render(&state).contains("/model"));
+        assert_eq!(
+            press(&mut state, "ctrl+enter"),
+            vec![Effect::Engine(EngineCommand::Prompt {
+                session: state.model.active.unwrap(),
+                text: "/mod".into(),
                 attachments: Vec::new(),
             })]
         );
