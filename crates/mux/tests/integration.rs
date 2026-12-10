@@ -520,6 +520,92 @@ async fn focus_last_pane_toggles_between_panes() {
 }
 
 #[tokio::test]
+async fn indexed_focus_targets_preserve_window_position_ordering() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: None,
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let first_window = created.window_id.clone();
+    let first_pane = created.pane_ids[0].clone();
+    let Response::CreatedPane(split) = client
+        .request(Request::CreatePane {
+            session: Some(session.clone()),
+            window: None,
+            anchor: None,
+            direction: None,
+            ratio: 50,
+            new_window: true,
+            focus: false,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let second_window = split.window_id.clone();
+
+    for target in [
+        first_window.short().to_owned(),
+        second_window.short().to_owned(),
+        first_window
+            .suffix()
+            .chars()
+            .filter(|ch| *ch != '-')
+            .take(6)
+            .collect::<String>(),
+    ] {
+        assert_eq!(target.len(), 6);
+        client
+            .request(Request::Focus {
+                session: Some(session.clone()),
+                target,
+            })
+            .await
+            .unwrap();
+    }
+
+    let overlap = first_pane.short().to_owned();
+    client
+        .request(Request::Rename {
+            target: second_window.to_string(),
+            session: Some(session.clone()),
+            kind: Some("window".into()),
+            label: Some(overlap.clone()),
+        })
+        .await
+        .unwrap();
+    client
+        .request(Request::Focus {
+            session: Some(session.clone()),
+            target: overlap,
+        })
+        .await
+        .unwrap();
+    let Response::Windows(windows) = client
+        .request(Request::ListWindows {
+            session: Some(session.clone()),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert!(windows[0].active);
+    assert!(!windows[1].active);
+    assert_eq!(windows[0].focused_pane.as_ref(), Some(&first_pane));
+}
+
+#[tokio::test]
 async fn directional_focus_uses_pane_geometry() {
     let (_temp, client) = server_client().await;
     let Response::CreatedSession(created) = client
@@ -1471,6 +1557,91 @@ async fn indexed_session_targets_resolve_and_follow_renames() {
         panic!("unexpected response");
     };
     assert_eq!(inspected.session.id, session);
+}
+
+#[tokio::test]
+async fn indexed_rename_resolution_matches_and_preserves_ambiguity() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: None,
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let pane = created.pane_ids[0].clone();
+
+    for target in [pane.short().to_owned(), {
+        pane.suffix()
+            .chars()
+            .filter(|ch| *ch != '-')
+            .take(6)
+            .collect::<String>()
+    }] {
+        assert_eq!(target.len(), 6);
+        client
+            .request(Request::Rename {
+                target,
+                session: Some(session.clone()),
+                kind: Some("pane".into()),
+                label: Some("worker".into()),
+            })
+            .await
+            .unwrap();
+    }
+    client
+        .request(Request::Rename {
+            target: "worker".into(),
+            session: Some(session.clone()),
+            kind: None,
+            label: Some("unique".into()),
+        })
+        .await
+        .unwrap();
+
+    client
+        .request(Request::Rename {
+            target: created.window_id.to_string(),
+            session: Some(session.clone()),
+            kind: Some("window".into()),
+            label: Some("shared".into()),
+        })
+        .await
+        .unwrap();
+    client
+        .request(Request::Rename {
+            target: pane.to_string(),
+            session: Some(session.clone()),
+            kind: Some("pane".into()),
+            label: Some("shared".into()),
+        })
+        .await
+        .unwrap();
+    assert!(
+        client
+            .request(Request::Rename {
+                target: "shared".into(),
+                session: Some(session.clone()),
+                kind: None,
+                label: Some("other".into()),
+            })
+            .await
+            .is_err()
+    );
+    client
+        .request(Request::Rename {
+            target: "shared".into(),
+            session: Some(session),
+            kind: Some("window".into()),
+            label: Some("window".into()),
+        })
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
