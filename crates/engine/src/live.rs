@@ -706,13 +706,58 @@ impl Live {
     }
 
     fn project_for(&mut self, dir: &Path) -> ProjectId {
-        let id = history::project_id(dir);
+        let scratch = self.profiles.data.join("scratch");
+        let root = if dir.starts_with(&scratch) {
+            scratch.as_path()
+        } else {
+            dir
+        };
+        let id = history::project_id(root);
         self.projects.entry(id).or_insert_with(|| Project {
             id,
-            root: dir.to_owned(),
-            name: project_name(dir),
+            root: root.to_owned(),
+            name: project_name(root),
         });
         id
+    }
+
+    fn create_session(&mut self, account: AccountId, project: ProjectId, cwd: Option<PathBuf>) {
+        let (Some(_), Some(root)) = (
+            self.profiles.get(account),
+            self.projects
+                .get(&project)
+                .map(|project| project.root.clone()),
+        ) else {
+            return self.notice(NoticeLevel::Warning, "That project or account is gone");
+        };
+        let cwd = cwd.filter(|path| path.is_dir()).unwrap_or(root);
+        let meta = SessionMeta {
+            id: SessionId::random(),
+            account,
+            project,
+            title: DRAFT_TITLE.into(),
+            cwd,
+            branch: None,
+            updated_at: Utc::now(),
+            archived: false,
+            worktree: false,
+            parent: None,
+        };
+        self.sessions.insert(
+            meta.id,
+            Entry {
+                meta: meta.clone(),
+                account,
+                native: None,
+                source: None,
+                fork: None,
+                history_cutoff: None,
+            },
+        );
+        let id = meta.id;
+        self.emit(EngineEvent::SessionUpserted(meta));
+        self.emit_prompt_commands(id);
+        self.start_agent(id, true);
     }
 
     fn insert(&mut self, mut found: Found, honor_superseded: bool) -> (SessionMeta, bool, bool) {
@@ -876,42 +921,13 @@ impl Live {
                 self.emit(EngineEvent::ProjectRemoved(project));
             }
             EngineCommand::CreateSession { account, project } => {
-                let (Some(_), Some(root)) = (
-                    self.profiles.get(account),
-                    self.projects
-                        .get(&project)
-                        .map(|project| project.root.clone()),
-                ) else {
-                    return self.notice(NoticeLevel::Warning, "That project or account is gone");
-                };
-                let meta = SessionMeta {
-                    id: SessionId::random(),
-                    account,
-                    project,
-                    title: DRAFT_TITLE.into(),
-                    cwd: root,
-                    branch: None,
-                    updated_at: Utc::now(),
-                    archived: false,
-                    worktree: false,
-                    parent: None,
-                };
-                self.sessions.insert(
-                    meta.id,
-                    Entry {
-                        meta: meta.clone(),
-                        account,
-                        native: None,
-                        source: None,
-                        fork: None,
-                        history_cutoff: None,
-                    },
-                );
-                let id = meta.id;
-                self.emit(EngineEvent::SessionUpserted(meta));
-                self.emit_prompt_commands(id);
-                self.start_agent(id, true);
+                self.create_session(account, project, None)
             }
+            EngineCommand::CreateSessionIn {
+                account,
+                project,
+                cwd,
+            } => self.create_session(account, project, Some(cwd)),
             EngineCommand::CreateWorktreeSession {
                 account,
                 project,
@@ -3178,6 +3194,24 @@ mod tests {
             events,
         };
         (data, live, event_rx, notice_rx)
+    }
+
+    #[test]
+    fn scratch_descendants_share_the_scratch_project() {
+        let (_data, mut live, _events, _notices) =
+            test_live(mock_connector(Vec::new(), |_, _| async move {}));
+        let scratch = live.profiles.data.join("scratch");
+        let first = scratch.join("20261209-080000-aaaaaaaa");
+        let second = scratch.join("20261209-080001-bbbbbbbb");
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+
+        let first_project = live.project_for(&first);
+        let second_project = live.project_for(&second);
+
+        assert_eq!(first_project, second_project);
+        assert_eq!(live.projects.len(), 1);
+        assert_eq!(live.projects[&first_project].root, scratch);
     }
 
     #[test]

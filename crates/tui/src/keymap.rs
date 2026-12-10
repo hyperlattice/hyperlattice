@@ -351,6 +351,12 @@ const DEFAULTS: &[(&str, &str, Option<&str>, Option<&str>)] = &[
     ("f2", "sidebar.rename", None, Some("sidebarFocus")),
     ("shift+f10", "sidebar.context", None, Some("sidebarFocus")),
     ("ctrl+n", "session.new", None, Some("!terminalFocus")),
+    (
+        "ctrl+alt+n",
+        "session.newScratch",
+        None,
+        Some("!terminalFocus"),
+    ),
     ("ctrl+n", "terminal.new", None, Some("terminalFocus")),
     ("ctrl+shift+n", "project.add", None, None),
     ("ctrl+tab", "session.next", None, None),

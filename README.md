@@ -195,6 +195,7 @@ hyperlattice mux --server tcp://host.example:7411 --token <token> attach build
 | `Alt+P` and `Shift+Tab` | Open the model or permission picker |
 | `Ctrl+P` or `Ctrl+Shift+P` | Search commands, projects, sessions, and settings. Use `Ctrl+Shift+P` when the shell has focus. |
 | `Ctrl+B` or `«` | Hide the session sidebar. `Ctrl+B` or `≡` shows it again |
+| `Ctrl+Alt+N` or `/scratch` | Start a scratch chat in a dedicated folder grouped under the scratch project |
 | `/spawn [command]` | Add a shell or agent pane. The command can be any agent CLI, for example `/spawn codex --model codex-small` |
 | `Ctrl+Shift+G` or `/grid <count>` | Split the right side into a grid of chats sized to the available space. `/orchestrate [pane]` marks a pane as the controller |
 | `Ctrl+Alt+D` | Split with a shell |
