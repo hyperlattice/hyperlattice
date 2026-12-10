@@ -86,6 +86,94 @@ async fn direct_input_frames_reach_panes() {
 }
 
 #[tokio::test]
+async fn conditional_window_lists_skip_unchanged_payloads() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("conditional-window-list".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+
+    let Response::WindowList(first) = client
+        .request(Request::ListWindows {
+            session: Some(session.clone()),
+            since_revision: Some(0),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert!(!first.unchanged);
+    assert_eq!(first.windows.len(), 1);
+
+    let Response::WindowList(unchanged) = client
+        .request(Request::ListWindows {
+            session: Some(session.clone()),
+            since_revision: Some(first.revision),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert!(unchanged.unchanged);
+    assert!(unchanged.windows.is_empty());
+    assert_eq!(unchanged.revision, first.revision);
+
+    client
+        .request(Request::AttachResize {
+            session: session.clone(),
+            rows: 30,
+            cols: 100,
+        })
+        .await
+        .unwrap();
+    let Response::WindowList(after_resize) = client
+        .request(Request::ListWindows {
+            session: Some(session.clone()),
+            since_revision: Some(first.revision),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert!(after_resize.unchanged);
+    assert_eq!(after_resize.revision, first.revision);
+
+    client
+        .request(Request::Rename {
+            target: created.window_id.to_string(),
+            session: Some(session.clone()),
+            kind: Some("window".into()),
+            label: Some("renamed-window".into()),
+        })
+        .await
+        .unwrap();
+    let Response::WindowList(changed) = client
+        .request(Request::ListWindows {
+            session: Some(session),
+            since_revision: Some(first.revision),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert!(!changed.unchanged);
+    assert_eq!(changed.windows[0].label.as_deref(), Some("renamed-window"));
+    assert_ne!(changed.revision, first.revision);
+}
+
+#[tokio::test]
 async fn conditional_pane_lists_skip_unchanged_payloads() {
     let (_temp, client) = server_client().await;
     let Response::CreatedSession(created) = client
@@ -419,6 +507,7 @@ async fn focus_last_pane_toggles_between_panes() {
             .unwrap();
         let Response::Windows(windows) = client
             .request(Request::ListWindows {
+                since_revision: None,
                 session: Some(session.clone()),
             })
             .await
@@ -494,6 +583,7 @@ async fn directional_focus_uses_pane_geometry() {
             .unwrap();
         let Response::Windows(windows) = client
             .request(Request::ListWindows {
+                since_revision: None,
                 session: Some(session.clone()),
             })
             .await
@@ -1503,6 +1593,7 @@ async fn rename_updates_session_window_and_pane_labels() {
     assert_eq!(sessions[0].label.as_deref(), Some("after"));
     let Response::Windows(windows) = client
         .request(Request::ListWindows {
+            since_revision: None,
             session: Some(session.clone()),
         })
         .await
