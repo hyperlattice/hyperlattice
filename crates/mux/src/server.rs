@@ -1999,6 +1999,17 @@ fn shell_quote(value: &str) -> String {
     }
 }
 
+fn interactive_shell_args(shell: &Path) -> &'static [&'static str] {
+    let name = shell.file_name();
+    if !cfg!(windows) && name.is_some_and(|name| name == "zsh") {
+        return &["-o", "nopromptsp"];
+    }
+    if cfg!(target_os = "macos") && name.is_some_and(|name| name == "bash") {
+        return &["-l"];
+    }
+    &[]
+}
+
 fn build_command(spec: &crate::model::CommandSpec) -> Result<CommandBuilder> {
     let shell_env = if cfg!(windows) { "COMSPEC" } else { "SHELL" };
     let fallback = if cfg!(windows) { "cmd.exe" } else { "/bin/sh" };
@@ -2013,12 +2024,8 @@ fn build_command(spec: &crate::model::CommandSpec) -> Result<CommandBuilder> {
             bail!("--shell=none requires a command");
         }
         let mut command = CommandBuilder::new(shell.clone());
-        if cfg!(target_os = "macos")
-            && Path::new(&shell)
-                .file_name()
-                .is_some_and(|name| name == "bash")
-        {
-            command.arg("-l");
+        for arg in interactive_shell_args(Path::new(&shell)) {
+            command.arg(arg);
         }
         command
     } else if spec.shell_none {
@@ -4747,6 +4754,29 @@ mod tests {
         .unwrap();
         let has_login = command.get_argv().iter().any(|arg| arg == "-l");
         assert_eq!(has_login, cfg!(target_os = "macos"));
+    }
+
+    #[test]
+    fn zsh_shells_disable_the_prompt_spacer() {
+        let command = build_command(&crate::model::CommandSpec {
+            argv: Vec::new(),
+            shell: Some("/bin/zsh".into()),
+            shell_none: false,
+            interactive: false,
+            env: Vec::new(),
+        })
+        .unwrap();
+        let args: Vec<_> = command
+            .get_argv()
+            .iter()
+            .skip(1)
+            .map(|arg| arg.to_string_lossy())
+            .collect();
+        if cfg!(windows) {
+            assert!(args.is_empty());
+        } else {
+            assert_eq!(args, ["-o", "nopromptsp"]);
+        }
     }
 
     #[cfg(target_os = "macos")]
