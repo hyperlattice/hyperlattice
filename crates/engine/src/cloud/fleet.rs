@@ -1,6 +1,6 @@
 use super::acp::{
     AcpCancellationOutcome, AcpPromptOutcome, AcpPromptSubmission, AcpSessionEvent,
-    AcpSessionStatusOutcome, AcpStreamEvent,
+    AcpSessionStatusOutcome, AcpStreamEvent, AcpStreamState,
 };
 use super::backend::{CloudFleetSyncOutcome, CloudWorkerSpawn, DevinCloudBackend};
 use super::cli::{CommandSpec, InteractiveCommandOutcome};
@@ -102,6 +102,11 @@ fn ingest_streamed_event(
             text,
             MessageSource::User,
         ),
+        AcpStreamEvent::State(AcpStreamState::Idle { .. }) => {
+            if let Some(cache) = caches.get_mut(&event.session_id) {
+                cache.tail_mut().compact_inactive();
+            }
+        }
         AcpStreamEvent::Usage(_) | AcpStreamEvent::State(_) => {}
     }
 }
@@ -824,6 +829,53 @@ mod tests {
                 .map(|message| message.text.as_str()),
             Some("new output")
         );
+    }
+
+    #[test]
+    fn idle_stream_events_compact_live_cache_capacity() {
+        let mut caches = CloudWorkerCacheSet::default();
+        let mut scratch = String::new();
+        let session_id: Arc<str> = "devin-one".into();
+        append_streamed_message(
+            &mut caches,
+            &mut scratch,
+            &session_id,
+            StreamMessageKind::AgentMessage,
+            "message",
+            &"x".repeat(1000),
+            MessageSource::Devin,
+        );
+        append_streamed_message(
+            &mut caches,
+            &mut scratch,
+            &session_id,
+            StreamMessageKind::AgentMessage,
+            "message",
+            "y",
+            MessageSource::Devin,
+        );
+        let before = caches
+            .get("devin-one")
+            .unwrap()
+            .tail()
+            .latest()
+            .unwrap()
+            .text
+            .capacity();
+        assert!(before > 1001);
+        ingest_streamed_event(
+            &AcpSessionEvent {
+                session_id: session_id.clone(),
+                event: AcpStreamEvent::State(AcpStreamState::Idle {
+                    stop_reason: "end_turn".into(),
+                }),
+            },
+            &mut caches,
+            &mut scratch,
+        );
+        let message = caches.get("devin-one").unwrap().tail().latest().unwrap();
+        assert_eq!(message.text.len(), 1001);
+        assert!(message.text.capacity() < before);
     }
 
     #[test]
