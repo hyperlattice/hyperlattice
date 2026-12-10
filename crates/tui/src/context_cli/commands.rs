@@ -175,6 +175,7 @@ pub(super) fn watch(
     kind: Option<CliContextUpdateKind>,
     key: Option<String>,
     key_prefix: Option<String>,
+    worker: Option<String>,
     coalesce: bool,
     interval_ms: u64,
 ) -> Result<()> {
@@ -187,7 +188,38 @@ pub(super) fn watch(
     };
     const WATCH_BATCH_SIZE: usize = 100;
     loop {
-        let updates = if let Some(key) = key.as_deref() {
+        let updates = if let Some(worker) = worker.as_deref() {
+            if key.is_some() || key_prefix.is_some() {
+                bail!("--worker cannot be combined with --key or --key-prefix");
+            }
+            let Some(kind) = kind else {
+                bail!("--worker requires --kind handoff or --kind ownership");
+            };
+            if !matches!(
+                kind,
+                CliContextUpdateKind::Handoff | CliContextUpdateKind::Ownership
+            ) {
+                bail!("--worker requires --kind handoff or --kind ownership");
+            }
+            let worker = worker
+                .parse::<WorkerId>()
+                .map_err(|error| eyre!("invalid worker id: {error}"))?;
+            if coalesce {
+                store
+                    .coalesced_worker_updates_since(
+                        scope,
+                        kind.into(),
+                        worker,
+                        sequence,
+                        WATCH_BATCH_SIZE,
+                    )
+                    .map_err(|error| eyre!("{error}"))?
+            } else {
+                store
+                    .worker_updates_since(scope, kind.into(), worker, sequence, WATCH_BATCH_SIZE)
+                    .map_err(|error| eyre!("{error}"))?
+            }
+        } else if let Some(key) = key.as_deref() {
             if matches!(
                 kind,
                 Some(

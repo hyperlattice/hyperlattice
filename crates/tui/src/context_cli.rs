@@ -208,6 +208,11 @@ pub enum ContextCommand {
             help = "Only print updates for entry keys with this prefix"
         )]
         key_prefix: Option<String>,
+        #[arg(
+            long,
+            help = "Only print handoff or ownership updates for this canonical worker UUID"
+        )]
+        worker: Option<String>,
         #[arg(long, help = "Only print the latest update for each subject")]
         coalesce: bool,
         #[arg(long, default_value_t = 250, help = "Polling interval in milliseconds")]
@@ -360,6 +365,7 @@ pub fn run(data_dir: PathBuf, command: ContextCommand) -> Result<()> {
             kind,
             key,
             key_prefix,
+            worker,
             coalesce,
             interval_ms,
         } => commands::watch(
@@ -371,6 +377,7 @@ pub fn run(data_dir: PathBuf, command: ContextCommand) -> Result<()> {
             kind,
             key,
             key_prefix,
+            worker,
             coalesce,
             interval_ms,
         ),
