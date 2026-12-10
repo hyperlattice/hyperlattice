@@ -199,6 +199,7 @@ struct Session {
     label: Option<String>,
     windows: Vec<Window>,
     window_target_index: WindowTargetIndex,
+    pane_window_index: hashbrown::HashMap<PaneId, usize>,
     active_window: usize,
     revision: u64,
     rows: u16,
@@ -233,8 +234,14 @@ impl Session {
 
     fn rebuild_window_target_index(&mut self) {
         self.window_target_index.clear();
+        self.pane_window_index.clear();
         for index in 0..self.windows.len() {
             self.index_window(index);
+            for pane in self.windows[index].layout.pane_ids() {
+                // Match scan semantics: the lowest-positioned window wins when a
+                // pane is duplicated across windows.
+                self.pane_window_index.entry(pane).or_insert(index);
+            }
         }
     }
 
@@ -1975,6 +1982,7 @@ fn new_session(
         label,
         windows: vec![window],
         window_target_index: WindowTargetIndex::default(),
+        pane_window_index: hashbrown::HashMap::default(),
         active_window: 0,
         revision: 1,
         rows: DEFAULT_ROWS,
@@ -2290,6 +2298,7 @@ fn swap_panes(state: &Arc<ServerState>, first_target: &str, second_target: &str)
                 }
             }
             if dirty {
+                session.rebuild_window_target_index();
                 session.revision += 1;
             }
         }
@@ -2414,9 +2423,7 @@ fn create_pane(
             .sessions
             .get_mut(&session_id)
             .ok_or_else(|| eyre!("session not found"))?;
-        let mut windows_changed = false;
         let window_id = if new_window || session.windows.is_empty() {
-            windows_changed = true;
             let window_id = WindowId::new();
             session.windows.push(Window {
                 id: window_id.clone(),
@@ -2434,9 +2441,9 @@ fn create_pane(
             let window_index = if window_target.is_none() && anchor_target.is_some() {
                 let anchor = PaneId::from_str_lenient(anchor_target.as_deref().unwrap());
                 session
-                    .windows
-                    .iter()
-                    .position(|window| window.layout.contains(&anchor))
+                    .pane_window_index
+                    .get(&anchor)
+                    .copied()
                     .ok_or_else(|| eyre!("split anchor is not in the session"))?
             } else {
                 resolve_window_in(session, window_target.as_deref())?
@@ -2460,9 +2467,7 @@ fn create_pane(
             }
             window.id.clone()
         };
-        if windows_changed {
-            session.rebuild_window_target_index();
-        }
+        session.rebuild_window_target_index();
         session.revision += 1;
         let revision = session.revision;
         inner.index_pane(&pane);
@@ -2525,16 +2530,12 @@ fn list_panes(state: &Arc<ServerState>, session_target: Option<String>) -> Resul
         {
             continue;
         }
-        let window = inner
-            .sessions
-            .get(&pane.session_id())
-            .and_then(|session| {
-                session
-                    .windows
-                    .iter()
-                    .find(|window| window.layout.contains(&pane.id))
-            })
-            .map(|window| window.id.clone());
+        let window = inner.sessions.get(&pane.session_id()).and_then(|session| {
+            session
+                .pane_window_index
+                .get(&pane.id)
+                .map(|index| session.windows[*index].id.clone())
+        });
         out.push(pane.info(window));
     }
     out.sort_by(|a, b| a.id.as_str().cmp(b.id.as_str()));
@@ -2548,16 +2549,12 @@ fn inspect_pane(
 ) -> Result<PaneInfo> {
     let pane = resolve_pane(state, Some(target), session.as_deref())?;
     let inner = state.inner.read().unwrap();
-    let window = inner
-        .sessions
-        .get(&pane.session_id())
-        .and_then(|session| {
-            session
-                .windows
-                .iter()
-                .find(|window| window.layout.contains(&pane.id))
-        })
-        .map(|window| window.id.clone());
+    let window = inner.sessions.get(&pane.session_id()).and_then(|session| {
+        session
+            .pane_window_index
+            .get(&pane.id)
+            .map(|index| session.windows[*index].id.clone())
+    });
     Ok(pane.info(window))
 }
 
@@ -2623,9 +2620,9 @@ fn close_panes(
 
 fn remove_pane_from_session(session: &mut Session, pane_id: &PaneId) -> Result<WindowId> {
     let window_index = session
-        .windows
-        .iter()
-        .position(|window| window.layout.contains(pane_id))
+        .pane_window_index
+        .get(pane_id)
+        .copied()
         .ok_or_else(|| eyre!("pane is not placed in a window"))?;
     let window_id = session.windows[window_index].id.clone();
     let was_root =
@@ -2652,9 +2649,7 @@ fn remove_pane_from_session(session: &mut Session, pane_id: &PaneId) -> Result<W
             window.zoomed = None;
         }
     }
-    if was_root {
-        session.rebuild_window_target_index();
-    }
+    session.rebuild_window_target_index();
     session.revision += 1;
     Ok(window_id)
 }
@@ -2667,7 +2662,6 @@ fn insert_pane_into_session(
     ratio: u8,
     focus: bool,
 ) -> Result<WindowId> {
-    let mut windows_changed = false;
     let window_index = if let Some(target_window) = target_window {
         session
             .windows
@@ -2675,7 +2669,6 @@ fn insert_pane_into_session(
             .position(|window| window.id == *target_window)
             .ok_or_else(|| eyre!("target window not found"))?
     } else {
-        windows_changed = true;
         session.windows.push(Window {
             id: WindowId::new(),
             label: None,
@@ -2699,9 +2692,7 @@ fn insert_pane_into_session(
         session.active_window = window_index;
     }
     let window_id = window.id.clone();
-    if windows_changed {
-        session.rebuild_window_target_index();
-    }
+    session.rebuild_window_target_index();
     session.revision += 1;
     Ok(window_id)
 }
@@ -2746,10 +2737,9 @@ fn move_pane(
                 .ok_or_else(|| eyre!("target session not found"))?
         };
         let source_window_id = source_session
-            .windows
-            .iter()
-            .find(|window| window.layout.contains(&pane_id))
-            .map(|window| window.id.clone())
+            .pane_window_index
+            .get(&pane_id)
+            .map(|index| source_session.windows[*index].id.clone())
             .ok_or_else(|| eyre!("pane is not placed in a window"))?;
         let target_window_id = if new_window || target_session.windows.is_empty() {
             None
@@ -2813,10 +2803,9 @@ fn move_pane(
 
     resize_window_panes(state, &source_session_id, &source_window_id);
     let target_window_id = target_session
-        .windows
-        .iter()
-        .find(|window| window.layout.contains(&pane_id))
-        .map(|window| window.id.clone())
+        .pane_window_index
+        .get(&pane_id)
+        .map(|index| target_session.windows[*index].id.clone())
         .ok_or_else(|| eyre!("moved pane is not placed in a window"))?;
     resize_window_panes(state, &target_session_id, &target_window_id);
     if source_empty && target_session_id != source_session_id {
@@ -3365,10 +3354,7 @@ fn focus(state: &Arc<ServerState>, session_target: Option<String>, target: &str)
         let best_window = window_matches.iter().min().copied();
         let mut best_pane: Option<(usize, PaneId)> = None;
         for pane_id in &pane_matches {
-            if let Some(position) = session
-                .windows
-                .iter()
-                .position(|window| window.layout.contains(pane_id))
+            if let Some(position) = session.pane_window_index.get(pane_id).copied()
                 && best_pane
                     .as_ref()
                     .is_none_or(|(best_position, _)| position < *best_position)
@@ -3652,16 +3638,12 @@ fn rename_target(
                     {
                         continue;
                     }
-                    let window = inner
-                        .sessions
-                        .get(&pane.session_id())
-                        .and_then(|session| {
-                            session
-                                .windows
-                                .iter()
-                                .find(|window| window.layout.contains(&pane.id))
-                        })
-                        .map(|window| window.id.clone());
+                    let window = inner.sessions.get(&pane.session_id()).and_then(|session| {
+                        session
+                            .pane_window_index
+                            .get(&pane.id)
+                            .map(|index| session.windows[*index].id.clone())
+                    });
                     matches.push(RenameMatch {
                         kind: "pane",
                         session: pane.session_id(),
@@ -3721,16 +3703,12 @@ fn rename_target(
                         || pane.label.read().unwrap().as_deref() == Some(target)
                         || matches_id(pane.id.as_str(), target)
                     {
-                        let window = inner
-                            .sessions
-                            .get(&pane.session_id())
-                            .and_then(|session| {
-                                session
-                                    .windows
-                                    .iter()
-                                    .find(|window| window.layout.contains(&pane.id))
-                            })
-                            .map(|window| window.id.clone());
+                        let window = inner.sessions.get(&pane.session_id()).and_then(|session| {
+                            session
+                                .pane_window_index
+                                .get(&pane.id)
+                                .map(|index| session.windows[*index].id.clone())
+                        });
                         matches.push(RenameMatch {
                             kind: "pane",
                             session: pane.session_id(),
@@ -4085,13 +4063,11 @@ fn window_for_pane(
     pane_id: &PaneId,
 ) -> Option<WindowId> {
     let inner = state.inner.read().unwrap();
-    inner
-        .sessions
-        .get(session_id)?
-        .windows
-        .iter()
-        .find(|window| window.layout.contains(pane_id))
-        .map(|window| window.id.clone())
+    let session = inner.sessions.get(session_id)?;
+    session
+        .pane_window_index
+        .get(pane_id)
+        .map(|index| session.windows[*index].id.clone())
 }
 
 fn cached_event_frame(state: &Arc<ServerState>, event: &Event) -> std::io::Result<Frame> {
