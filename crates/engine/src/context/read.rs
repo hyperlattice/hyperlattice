@@ -87,13 +87,15 @@ impl ContextStore {
         Ok(acc)
     }
 
-    pub fn entry_summary_page(
+    pub(super) fn entry_page_projection<T>(
         &self,
         scope: ContextScope,
         prefix: Option<&str>,
         after: Option<&str>,
         limit: usize,
-    ) -> Result<Vec<ContextEntrySummary>> {
+        columns: &str,
+        row_mapper: fn(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+    ) -> Result<Vec<T>> {
         if limit == 0 {
             return Err(invalid("entry page limit cannot be zero"));
         }
@@ -101,10 +103,10 @@ impl ContextStore {
         let upper = prefix.and_then(prefix_successor);
         let after_inside_prefix =
             after.is_some_and(|after| prefix.is_some_and(|prefix| after >= prefix));
-        let mut sql = String::from(
-            "SELECT key, author_worker, version, updated_at
+        let mut sql = format!(
+            "SELECT {columns}
              FROM entries INDEXED BY entries_scope_summary
-             WHERE scope = ?1",
+             WHERE scope = ?1"
         );
         let mut bindings = vec![rusqlite::types::Value::from(scope.storage_key())];
         if let Some(prefix) = prefix.filter(|_| !after_inside_prefix) {
@@ -122,9 +124,43 @@ impl ContextStore {
         sql.push_str(&format!(" ORDER BY key LIMIT ?{}", bindings.len() + 1));
         bindings.push((limit as i64).into());
         let mut statement = self.connection.prepare_cached(&sql)?;
-        let rows = statement.query_map(params_from_iter(bindings), entry_summary_row)?;
+        let rows = statement.query_map(params_from_iter(bindings), row_mapper)?;
         rows.collect::<std::result::Result<Vec<_>, _>>()
             .map_err(Into::into)
+    }
+
+    pub fn entry_page(
+        &self,
+        scope: ContextScope,
+        prefix: Option<&str>,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ContextEntry>> {
+        self.entry_page_projection(
+            scope,
+            prefix,
+            after,
+            limit,
+            "key, value, author_worker, version, updated_at",
+            entry_row,
+        )
+    }
+
+    pub fn entry_summary_page(
+        &self,
+        scope: ContextScope,
+        prefix: Option<&str>,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ContextEntrySummary>> {
+        self.entry_page_projection(
+            scope,
+            prefix,
+            after,
+            limit,
+            "key, author_worker, version, updated_at",
+            entry_summary_row,
+        )
     }
 
     pub fn entry_summary_page_prefixes(
@@ -173,14 +209,20 @@ impl ContextStore {
         Ok(selected)
     }
 
-    pub fn entry_summary_page_keys_and_prefixes(
+    pub(super) fn entry_page_keys_and_prefixes_projection<T>(
         &self,
         scope: ContextScope,
-        keys: &[String],
-        prefixes: &[String],
-        after: Option<&str>,
-        limit: usize,
-    ) -> Result<Vec<ContextEntrySummary>> {
+        selection: EntryPageSelection<'_>,
+        columns: &str,
+        row_mapper: fn(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+        key_of: impl Fn(&T) -> &str,
+    ) -> Result<Vec<T>> {
+        let EntryPageSelection {
+            keys,
+            prefixes,
+            after,
+            limit,
+        } = selection;
         if limit == 0 {
             return Err(invalid("entry page limit cannot be zero"));
         }
@@ -198,10 +240,7 @@ impl ContextStore {
             return Ok(Vec::new());
         }
         if unique_prefixes.iter().any(|prefix| prefix.is_empty()) {
-            return self.entry_summary_page(scope, None, after, limit);
-        }
-        if unique_keys.is_empty() {
-            return self.entry_summary_page_prefixes(scope, prefixes, after, limit);
+            return self.entry_page_projection(scope, None, after, limit, columns, row_mapper);
         }
         let mut canonical = Vec::new();
         'prefixes: for prefix in unique_prefixes.iter().copied() {
@@ -212,37 +251,121 @@ impl ContextStore {
             }
             canonical.push(prefix);
         }
-        let _snapshot = ConsistentRead::begin(&self.connection)?;
         let mut selected = Vec::new();
-        let mut exact_statement = self.connection.prepare_cached(
-            "SELECT key, author_worker, version, updated_at
-             FROM entries INDEXED BY entries_scope_summary
-             WHERE scope = ?1 AND key = ?2",
-        )?;
-        for key in unique_keys {
-            if after.is_some_and(|after| key <= after) {
-                continue;
-            }
-            if let Some(summary) = exact_statement
-                .query_row(params![scope.storage_key(), key], entry_summary_row)
-                .optional()?
-            {
-                selected.push(summary);
+        if !unique_keys.is_empty() {
+            let mut exact_statement = self.connection.prepare_cached(&format!(
+                "SELECT {columns}
+                 FROM entries INDEXED BY entries_scope_summary
+                 WHERE scope = ?1 AND key = ?2"
+            ))?;
+            for key in unique_keys {
+                if after.is_some_and(|after| key <= after) {
+                    continue;
+                }
+                if let Some(entry) = exact_statement
+                    .query_row(params![scope.storage_key(), key], row_mapper)
+                    .optional()?
+                {
+                    selected.push(entry);
+                }
             }
         }
-        drop(exact_statement);
         for prefix in canonical {
-            selected.extend(self.entry_summary_page(scope, Some(prefix), after, limit)?);
+            selected.extend(self.entry_page_projection(
+                scope,
+                Some(prefix),
+                after,
+                limit,
+                columns,
+                row_mapper,
+            )?);
             if selected.len() > limit {
-                selected.sort_unstable_by(|left, right| left.key.cmp(&right.key));
-                selected.dedup_by(|right, left| right.key == left.key);
+                selected.sort_unstable_by(|left, right| key_of(left).cmp(key_of(right)));
+                selected.dedup_by(|right, left| key_of(right) == key_of(left));
                 selected.truncate(limit);
             }
         }
-        selected.sort_unstable_by(|left, right| left.key.cmp(&right.key));
-        selected.dedup_by(|right, left| right.key == left.key);
+        selected.sort_unstable_by(|left, right| key_of(left).cmp(key_of(right)));
+        selected.dedup_by(|right, left| key_of(right) == key_of(left));
         selected.truncate(limit);
         Ok(selected)
+    }
+
+    pub fn entry_page_keys_and_prefixes(
+        &self,
+        scope: ContextScope,
+        keys: &[String],
+        prefixes: &[String],
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ContextEntry>> {
+        let _snapshot = ConsistentRead::begin(&self.connection)?;
+        let summaries = self.entry_page_keys_and_prefixes_projection(
+            scope,
+            EntryPageSelection {
+                keys,
+                prefixes,
+                after,
+                limit,
+            },
+            "key, author_worker, version, updated_at",
+            entry_summary_row,
+            |entry| entry.key.as_ref(),
+        )?;
+        if summaries.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut statement = self.connection.prepare_cached(
+            "SELECT key, value, author_worker, version, updated_at
+             FROM entries INDEXED BY entries_scope_summary
+             WHERE scope = ?1 AND key = ?2",
+        )?;
+        let mut entries = Vec::with_capacity(summaries.len());
+        for summary in summaries {
+            if let Some(entry) = statement
+                .query_row(
+                    params![scope.storage_key(), summary.key.as_ref()],
+                    entry_row,
+                )
+                .optional()?
+            {
+                entries.push(entry);
+            }
+        }
+        Ok(entries)
+    }
+
+    pub fn entry_page_prefixes(
+        &self,
+        scope: ContextScope,
+        prefixes: &[String],
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ContextEntry>> {
+        self.entry_page_keys_and_prefixes(scope, &[], prefixes, after, limit)
+    }
+
+    pub fn entry_summary_page_keys_and_prefixes(
+        &self,
+        scope: ContextScope,
+        keys: &[String],
+        prefixes: &[String],
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ContextEntrySummary>> {
+        let _snapshot = ConsistentRead::begin(&self.connection)?;
+        self.entry_page_keys_and_prefixes_projection(
+            scope,
+            EntryPageSelection {
+                keys,
+                prefixes,
+                after,
+                limit,
+            },
+            "key, author_worker, version, updated_at",
+            entry_summary_row,
+            |entry| entry.key.as_ref(),
+        )
     }
 
     pub fn count_entry_keys_and_prefixes(

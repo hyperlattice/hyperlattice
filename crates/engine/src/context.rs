@@ -89,6 +89,13 @@ pub(super) fn parse_optional_worker_id(value: Option<String>) -> Result<Option<W
     value.map(parse_worker_id).transpose()
 }
 
+struct EntryPageSelection<'a> {
+    keys: &'a [String],
+    prefixes: &'a [String],
+    after: Option<&'a str>,
+    limit: usize,
+}
+
 struct ConsistentRead<'conn> {
     connection: &'conn Connection,
 }
@@ -572,6 +579,61 @@ mod tests {
                     None,
                     10,
                 )
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn entry_value_pages_merge_exact_keys_and_prefixes_without_duplicates() {
+        let (_dir, mut store) = store();
+        for key in ["alpha-one", "alpha-two", "beta", "manual", "manual-extra"] {
+            store
+                .set_entry(scope(), key, &format!("value-{key}"), None)
+                .unwrap();
+        }
+        let keys = vec!["manual".to_owned(), "alpha-one".to_owned()];
+        let prefixes = vec!["alpha".to_owned()];
+
+        let entries = store
+            .entry_page_keys_and_prefixes(scope(), &keys, &prefixes, None, 10)
+            .unwrap();
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| (entry.key.as_ref(), entry.value.as_ref()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("alpha-one", "value-alpha-one"),
+                ("alpha-two", "value-alpha-two"),
+                ("manual", "value-manual"),
+            ]
+        );
+
+        let overlapping = store
+            .entry_page_keys_and_prefixes(
+                scope(),
+                &["manual".to_owned()],
+                &["man".to_owned()],
+                None,
+                10,
+            )
+            .unwrap();
+        assert_eq!(
+            overlapping
+                .iter()
+                .map(|entry| entry.key.as_ref())
+                .collect::<Vec<_>>(),
+            vec!["manual", "manual-extra"]
+        );
+        assert!(
+            store
+                .entry_page_keys_and_prefixes(scope(), &[], &[], None, 10)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            store
+                .entry_page_keys_and_prefixes(scope(), &["bad\nkey".to_owned()], &[], None, 10,)
                 .is_err()
         );
     }

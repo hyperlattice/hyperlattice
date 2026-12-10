@@ -134,38 +134,55 @@ pub(super) fn list(
     }
     let paged = !key.is_empty() || !prefix.is_empty() || after.is_some() || limit.is_some();
     if paged {
+        let limit = limit.unwrap_or(100);
         if values {
-            bail!("--values cannot be combined with --key, --prefix, --after, or --limit");
-        }
-        let entries = if key.is_empty() && prefix.is_empty() {
-            store
-                .entry_summary_page(scope, None, after.as_deref(), limit.unwrap_or(100))
-                .map_err(|error| eyre!("{error}"))?
-        } else if key.is_empty() {
-            store
-                .entry_summary_page_prefixes(scope, &prefix, after.as_deref(), limit.unwrap_or(100))
-                .map_err(|error| eyre!("{error}"))?
-        } else {
-            store
-                .entry_summary_page_keys_and_prefixes(
-                    scope,
-                    &key,
-                    &prefix,
-                    after.as_deref(),
-                    limit.unwrap_or(100),
-                )
-                .map_err(|error| eyre!("{error}"))?
-        };
-        for entry in entries {
-            if json {
-                print_json_line(&entry)?;
+            let entries = if key.is_empty() && prefix.is_empty() {
+                store
+                    .entry_page(scope, None, after.as_deref(), limit)
+                    .map_err(|error| eyre!("{error}"))?
+            } else if key.is_empty() {
+                store
+                    .entry_page_prefixes(scope, &prefix, after.as_deref(), limit)
+                    .map_err(|error| eyre!("{error}"))?
             } else {
-                writeln!(
-                    std::io::stdout().lock(),
-                    "{}\tv{}",
-                    entry.key,
-                    entry.version
-                )?;
+                store
+                    .entry_page_keys_and_prefixes(scope, &key, &prefix, after.as_deref(), limit)
+                    .map_err(|error| eyre!("{error}"))?
+            };
+            for entry in entries {
+                print_json_line(&entry)?;
+            }
+        } else {
+            let entries = if key.is_empty() && prefix.is_empty() {
+                store
+                    .entry_summary_page(scope, None, after.as_deref(), limit)
+                    .map_err(|error| eyre!("{error}"))?
+            } else if key.is_empty() {
+                store
+                    .entry_summary_page_prefixes(scope, &prefix, after.as_deref(), limit)
+                    .map_err(|error| eyre!("{error}"))?
+            } else {
+                store
+                    .entry_summary_page_keys_and_prefixes(
+                        scope,
+                        &key,
+                        &prefix,
+                        after.as_deref(),
+                        limit,
+                    )
+                    .map_err(|error| eyre!("{error}"))?
+            };
+            for entry in entries {
+                if json {
+                    print_json_line(&entry)?;
+                } else {
+                    writeln!(
+                        std::io::stdout().lock(),
+                        "{}\tv{}",
+                        entry.key,
+                        entry.version
+                    )?;
+                }
             }
         }
     } else if json {
