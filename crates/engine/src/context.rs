@@ -89,6 +89,30 @@ pub(super) fn parse_optional_worker_id(value: Option<String>) -> Result<Option<W
     value.map(parse_worker_id).transpose()
 }
 
+struct EntryPageSelection<'a> {
+    keys: &'a [String],
+    prefixes: &'a [String],
+    after: Option<&'a str>,
+    limit: usize,
+}
+
+struct ConsistentRead<'conn> {
+    connection: &'conn Connection,
+}
+
+impl<'conn> ConsistentRead<'conn> {
+    fn begin(connection: &'conn Connection) -> Result<Self> {
+        connection.execute_batch("BEGIN DEFERRED")?;
+        Ok(Self { connection })
+    }
+}
+
+impl Drop for ConsistentRead<'_> {
+    fn drop(&mut self) {
+        let _ = self.connection.execute_batch("ROLLBACK");
+    }
+}
+
 pub struct ContextStore {
     connection: Connection,
 }
@@ -141,6 +165,15 @@ pub(super) fn validate_key(key: &str) -> Result<()> {
     }
     if key.chars().any(char::is_control) {
         return Err(invalid("context key cannot contain control characters"));
+    }
+    Ok(())
+}
+
+pub(super) fn validate_key_prefix(prefix: &str) -> Result<()> {
+    if prefix.chars().any(char::is_control) {
+        return Err(invalid(
+            "context key prefix cannot contain control characters",
+        ));
     }
     Ok(())
 }
@@ -410,6 +443,279 @@ mod tests {
         assert_eq!(loaded.value.as_ref(), "v2");
         assert_eq!(loaded.author_worker, Some(worker));
         assert_eq!(store.entries(scope()).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn entry_key_counts_combine_exact_keys_and_prefixes_without_duplicates() {
+        let (_dir, mut store) = store();
+        for key in [
+            "alpha-one",
+            "alpha-two",
+            "beta",
+            "manual",
+            "manual-extra",
+            " plan",
+        ] {
+            store.set_entry(scope(), key, "value", None).unwrap();
+        }
+        let keys = vec!["manual".to_owned(), "missing".to_owned()];
+        let prefixes = vec!["alpha".to_owned()];
+        assert_eq!(
+            store
+                .count_entry_keys_and_prefixes(scope(), &keys, &prefixes)
+                .unwrap(),
+            3
+        );
+        assert_eq!(
+            store
+                .count_entry_keys_and_prefixes(
+                    scope(),
+                    &["manual".to_owned()],
+                    &["man".to_owned()],
+                )
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            store
+                .count_entry_keys_and_prefixes(scope(), &[], &[" ".to_owned()])
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            store
+                .count_entry_keys_and_prefixes(scope(), &[], &[String::new()])
+                .unwrap(),
+            6
+        );
+        assert_eq!(
+            store
+                .count_entry_keys_and_prefixes(scope(), &[], &[])
+                .unwrap(),
+            0
+        );
+        assert!(
+            store
+                .count_entry_keys_and_prefixes(scope(), &["bad\nkey".to_owned()], &[])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn entry_summary_pages_merge_exact_keys_and_prefixes_without_duplicates() {
+        let (_dir, mut store) = store();
+        for key in [
+            "alpha-one",
+            "alpha-two",
+            "beta",
+            "manual",
+            "manual-extra",
+            " plan",
+        ] {
+            store.set_entry(scope(), key, "value", None).unwrap();
+        }
+        let keys = vec!["manual".to_owned(), "alpha-one".to_owned()];
+        let prefixes = vec!["alpha".to_owned()];
+
+        let entries = store
+            .entry_summary_page_keys_and_prefixes(scope(), &keys, &prefixes, None, 10)
+            .unwrap();
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry.key.as_ref())
+                .collect::<Vec<_>>(),
+            vec!["alpha-one", "alpha-two", "manual"]
+        );
+        let entries = store
+            .entry_summary_page_keys_and_prefixes(scope(), &keys, &prefixes, Some("alpha-one"), 10)
+            .unwrap();
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry.key.as_ref())
+                .collect::<Vec<_>>(),
+            vec!["alpha-two", "manual"]
+        );
+
+        let overlapping = store
+            .entry_summary_page_keys_and_prefixes(
+                scope(),
+                &["manual".to_owned()],
+                &["man".to_owned()],
+                None,
+                10,
+            )
+            .unwrap();
+        assert_eq!(
+            overlapping
+                .iter()
+                .map(|entry| entry.key.as_ref())
+                .collect::<Vec<_>>(),
+            vec!["manual", "manual-extra"]
+        );
+        let whitespace = store
+            .entry_summary_page_keys_and_prefixes(scope(), &[], &[" ".to_owned()], None, 10)
+            .unwrap();
+        assert_eq!(
+            whitespace
+                .iter()
+                .map(|entry| entry.key.as_ref())
+                .collect::<Vec<_>>(),
+            vec![" plan"]
+        );
+        assert!(
+            store
+                .entry_summary_page_keys_and_prefixes(scope(), &[], &[], None, 10)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            store
+                .entry_summary_page_keys_and_prefixes(
+                    scope(),
+                    &["bad\nkey".to_owned()],
+                    &[],
+                    None,
+                    10,
+                )
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn entry_value_pages_merge_exact_keys_and_prefixes_without_duplicates() {
+        let (_dir, mut store) = store();
+        for key in ["alpha-one", "alpha-two", "beta", "manual", "manual-extra"] {
+            store
+                .set_entry(scope(), key, &format!("value-{key}"), None)
+                .unwrap();
+        }
+        let keys = vec!["manual".to_owned(), "alpha-one".to_owned()];
+        let prefixes = vec!["alpha".to_owned()];
+
+        let entries = store
+            .entry_page_keys_and_prefixes(scope(), &keys, &prefixes, None, 10)
+            .unwrap();
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| (entry.key.as_ref(), entry.value.as_ref()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("alpha-one", "value-alpha-one"),
+                ("alpha-two", "value-alpha-two"),
+                ("manual", "value-manual"),
+            ]
+        );
+
+        let overlapping = store
+            .entry_page_keys_and_prefixes(
+                scope(),
+                &["manual".to_owned()],
+                &["man".to_owned()],
+                None,
+                10,
+            )
+            .unwrap();
+        assert_eq!(
+            overlapping
+                .iter()
+                .map(|entry| entry.key.as_ref())
+                .collect::<Vec<_>>(),
+            vec!["manual", "manual-extra"]
+        );
+        assert!(
+            store
+                .entry_page_keys_and_prefixes(scope(), &[], &[], None, 10)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            store
+                .entry_page_keys_and_prefixes(scope(), &["bad\nkey".to_owned()], &[], None, 10,)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn entry_summary_pages_merge_multiple_prefixes_without_duplicates() {
+        let (_dir, mut store) = store();
+        for key in [
+            "alpha-one",
+            "alpha-two",
+            "alphabet",
+            "beta",
+            "manual",
+            " plan",
+        ] {
+            store.set_entry(scope(), key, "value", None).unwrap();
+        }
+        let overlapping = vec![
+            "alpha-o".to_owned(),
+            "alpha".to_owned(),
+            "alpha-t".to_owned(),
+        ];
+        let entries = store
+            .entry_summary_page_prefixes(scope(), &overlapping, None, 10)
+            .unwrap();
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry.key.as_ref())
+                .collect::<Vec<_>>(),
+            vec!["alpha-one", "alpha-two", "alphabet"]
+        );
+
+        let disjoint = vec!["alpha-o".to_owned(), "beta".to_owned()];
+        let entries = store
+            .entry_summary_page_prefixes(scope(), &disjoint, None, 10)
+            .unwrap();
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry.key.as_ref())
+                .collect::<Vec<_>>(),
+            vec!["alpha-one", "beta"]
+        );
+        let entries = store
+            .entry_summary_page_prefixes(scope(), &disjoint, Some("alpha-one"), 10)
+            .unwrap();
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry.key.as_ref())
+                .collect::<Vec<_>>(),
+            vec!["beta"]
+        );
+        assert!(
+            store
+                .entry_summary_page_prefixes(scope(), &[], None, 10)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            store
+                .entry_summary_page_prefixes(scope(), &[String::new()], None, 10)
+                .unwrap()
+                .len(),
+            6
+        );
+        let entries = store
+            .entry_summary_page_prefixes(scope(), &[" ".to_owned()], None, 10)
+            .unwrap();
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry.key.as_ref())
+                .collect::<Vec<_>>(),
+            vec![" plan"]
+        );
+        assert!(
+            store
+                .entry_summary_page_prefixes(scope(), &["bad\nkey".to_owned()], None, 10)
+                .is_err()
+        );
     }
 
     #[test]
