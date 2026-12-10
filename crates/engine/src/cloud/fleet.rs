@@ -5,11 +5,13 @@ use super::acp::{
 use super::backend::{CloudFleetSyncOutcome, CloudWorkerSpawn, DevinCloudBackend};
 #[cfg(test)]
 use super::cli::DevinCloudCli;
-use super::cli::{CommandSpec, InteractiveCommandOutcome};
+use super::cli::{CliSpawnResult, CloudCliSpawnOptions, CommandSpec, InteractiveCommandOutcome};
 use super::client::CloudError;
 use super::directory::{CloudSessionDirectory, CloudSessionSummary};
-use super::tail::{CloudWorkerCache, CloudWorkerCacheSet, WorkerStatusSnapshot};
-use super::types::{DevinSession, MessageSource, SessionsQuery, SessionsSyncState};
+use super::tail::{CloudWorkerCache, CloudWorkerCacheSet, MessageTail, WorkerStatusSnapshot};
+use super::types::{
+    CreateSessionRequest, DevinSession, MessageSource, SessionsQuery, SessionsSyncState,
+};
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::sync::{Arc, Mutex};
@@ -23,14 +25,19 @@ enum StreamMessageKind {
 }
 
 impl StreamMessageKind {
-    fn as_str(self) -> &'static str {
+    fn key_prefix(self) -> char {
         match self {
-            Self::AgentMessage => "agent-message",
-            Self::AgentThought => "agent-thought",
-            Self::UserMessage => "user-message",
+            Self::AgentMessage => 'a',
+            Self::AgentThought => 't',
+            Self::UserMessage => 'u',
         }
     }
 }
+
+/// Live streams do not paginate overlapping transcript pages. Their seen ring
+/// only suppresses recently evicted chunk IDs. One ring slot per retained row
+/// avoids aging those IDs out during a full-tail eviction batch.
+const STREAM_SEEN_IDS: usize = 128;
 
 /// Live streaming output projection.
 ///
@@ -144,6 +151,10 @@ fn record_streamed_usage(event: &AcpSessionEvent, usage: &mut HashMap<Arc<str>, 
     }
 }
 
+fn new_stream_cache() -> CloudWorkerCache {
+    CloudWorkerCache::new(MessageTail::default().with_eviction_ring(STREAM_SEEN_IDS))
+}
+
 fn append_streamed_message(
     caches: &mut CloudWorkerCacheSet,
     key_scratch: &mut String,
@@ -156,13 +167,11 @@ fn append_streamed_message(
     if text.is_empty() {
         return;
     }
-    let event_id = write_streamed_event_id(key_scratch, session_id, kind, message_id);
-    caches.ensure_shared(session_id).tail_mut().append_live(
-        event_id,
-        source,
-        text,
-        unix_timestamp_now(),
-    );
+    let event_id = write_streamed_event_id(key_scratch, kind, message_id);
+    caches
+        .ensure_shared_with(session_id, new_stream_cache)
+        .tail_mut()
+        .append_live(event_id, source, text, unix_timestamp_now());
 }
 
 fn replace_streamed_message(
@@ -174,26 +183,20 @@ fn replace_streamed_message(
     text: &str,
     source: MessageSource,
 ) {
-    let event_id = write_streamed_event_id(key_scratch, session_id, kind, message_id);
-    caches.ensure_shared(session_id).tail_mut().replace_live(
-        event_id,
-        source,
-        text,
-        unix_timestamp_now(),
-    );
+    let event_id = write_streamed_event_id(key_scratch, kind, message_id);
+    caches
+        .ensure_shared_with(session_id, new_stream_cache)
+        .tail_mut()
+        .replace_live(event_id, source, text, unix_timestamp_now());
 }
 
 fn write_streamed_event_id<'a>(
     scratch: &'a mut String,
-    session_id: &str,
     kind: StreamMessageKind,
     message_id: &str,
 ) -> &'a str {
     scratch.clear();
-    scratch.push_str("acp:");
-    scratch.push_str(session_id);
-    scratch.push(':');
-    scratch.push_str(kind.as_str());
+    scratch.push(kind.key_prefix());
     scratch.push(':');
     scratch.push_str(message_id);
     scratch
@@ -325,6 +328,28 @@ impl CloudFleetDriver {
             self.observe_session(session);
         }
         Ok(spawn)
+    }
+
+    /// Spawns through the API with the full session-configuration surface and
+    /// records the returned status locally. This is the fleet-owned equivalent
+    /// of calling `backend().spawn_api`, with the projection update included.
+    pub async fn spawn_api_request(
+        &mut self,
+        request: &CreateSessionRequest,
+    ) -> Result<DevinSession, CloudError> {
+        let session = self.backend.spawn_api(request).await?;
+        self.observe_session(&session);
+        Ok(session)
+    }
+
+    /// Spawns through CLI authentication with explicit model, permission,
+    /// prompt-file, trust, and working-directory options. Structured status is
+    /// picked up by the next fleet sync because CLI output does not include it.
+    pub async fn spawn_cli_with_options(
+        &mut self,
+        options: &CloudCliSpawnOptions,
+    ) -> Result<CliSpawnResult, CloudError> {
+        self.backend.spawn_cli(options).await
     }
 
     /// Sends user input to a worker and records the returned status locally.
@@ -652,18 +677,18 @@ mod tests {
         let prefix = "m".repeat(300);
         let first = write_streamed_event_id(
             &mut scratch,
-            "devin-one",
             StreamMessageKind::AgentMessage,
             &format!("{prefix}-one"),
         )
         .to_owned();
         let second = write_streamed_event_id(
             &mut scratch,
-            "devin-one",
             StreamMessageKind::AgentMessage,
             &format!("{prefix}-two"),
         );
         assert_ne!(first, second);
+        assert!(!first.contains("devin-one"));
+        assert_eq!(first.len(), prefix.len() + 6);
     }
 
     #[test]
@@ -851,6 +876,112 @@ mod tests {
                 .latest()
                 .map(|message| message.text.as_str()),
             Some("new output")
+        );
+    }
+
+    #[test]
+    fn chunks_can_reuse_ids_cleared_by_empty_snapshots() {
+        let mut caches = CloudWorkerCacheSet::default();
+        let mut scratch = String::new();
+        let session_id: Arc<str> = "devin-one".into();
+        append_streamed_message(
+            &mut caches,
+            &mut scratch,
+            &session_id,
+            StreamMessageKind::AgentMessage,
+            "message",
+            "draft",
+            MessageSource::Devin,
+        );
+        replace_streamed_message(
+            &mut caches,
+            &mut scratch,
+            &session_id,
+            StreamMessageKind::AgentMessage,
+            "message",
+            "",
+            MessageSource::Devin,
+        );
+        append_streamed_message(
+            &mut caches,
+            &mut scratch,
+            &session_id,
+            StreamMessageKind::AgentMessage,
+            "message",
+            "new output",
+            MessageSource::Devin,
+        );
+        assert_eq!(
+            caches
+                .get("devin-one")
+                .unwrap()
+                .tail()
+                .latest()
+                .unwrap()
+                .text,
+            "new output"
+        );
+    }
+
+    #[test]
+    fn evicted_stream_chunks_remain_ignored_after_other_messages_arrive() {
+        let mut caches = CloudWorkerCacheSet::default();
+        let mut scratch = String::new();
+        let session_id: Arc<str> = "devin-one".into();
+        append_streamed_message(
+            &mut caches,
+            &mut scratch,
+            &session_id,
+            StreamMessageKind::AgentMessage,
+            "target",
+            "start",
+            MessageSource::Devin,
+        );
+        for index in 0..140 {
+            append_streamed_message(
+                &mut caches,
+                &mut scratch,
+                &session_id,
+                StreamMessageKind::AgentMessage,
+                &format!("message-{index}"),
+                "body",
+                MessageSource::Devin,
+            );
+        }
+        append_streamed_message(
+            &mut caches,
+            &mut scratch,
+            &session_id,
+            StreamMessageKind::AgentMessage,
+            "target",
+            "suffix",
+            MessageSource::Devin,
+        );
+        let cache = caches.get("devin-one").unwrap();
+        assert!(
+            !cache
+                .tail()
+                .messages()
+                .any(|message| message.text == "suffix")
+        );
+    }
+
+    #[test]
+    fn stream_caches_use_compact_seen_rings() {
+        let mut caches = CloudWorkerCacheSet::default();
+        let mut scratch = String::new();
+        append_streamed_message(
+            &mut caches,
+            &mut scratch,
+            &"devin-one".into(),
+            StreamMessageKind::AgentMessage,
+            "message",
+            "hello",
+            MessageSource::Devin,
+        );
+        assert_eq!(
+            caches.get("devin-one").unwrap().tail().seen_id_limit(),
+            STREAM_SEEN_IDS
         );
     }
 

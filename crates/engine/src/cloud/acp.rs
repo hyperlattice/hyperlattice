@@ -1339,19 +1339,19 @@ impl AcpStreamEvent {
                 })
             }
             schema::SessionUpdate::AgentMessage(message) => {
-                snapshot_text(&message.content).map(|text| Self::AgentMessageSnapshot {
+                snapshot_text(message.content).map(|text| Self::AgentMessageSnapshot {
                     message_id: message.message_id.0,
                     text,
                 })
             }
             schema::SessionUpdate::AgentThought(message) => {
-                snapshot_text(&message.content).map(|text| Self::AgentThoughtSnapshot {
+                snapshot_text(message.content).map(|text| Self::AgentThoughtSnapshot {
                     message_id: message.message_id.0,
                     text,
                 })
             }
             schema::SessionUpdate::UserMessage(message) => {
-                snapshot_text(&message.content).map(|text| Self::UserMessageSnapshot {
+                snapshot_text(message.content).map(|text| Self::UserMessageSnapshot {
                     message_id: message.message_id.0,
                     text,
                 })
@@ -1427,7 +1427,7 @@ fn text_block(content: schema::ContentBlock) -> Option<String> {
     }
 }
 
-fn snapshot_text(content: &MaybeUndefined<Vec<schema::ContentBlock>>) -> Option<String> {
+fn snapshot_text(content: MaybeUndefined<Vec<schema::ContentBlock>>) -> Option<String> {
     match content {
         MaybeUndefined::Undefined => None,
         MaybeUndefined::Null => Some(String::new()),
@@ -1435,12 +1435,43 @@ fn snapshot_text(content: &MaybeUndefined<Vec<schema::ContentBlock>>) -> Option<
     }
 }
 
-fn full_text(blocks: &[schema::ContentBlock]) -> Option<String> {
-    let mut text = String::new();
+fn full_text(blocks: Vec<schema::ContentBlock>) -> Option<String> {
+    let mut text = None::<String>;
     for block in blocks {
         if let schema::ContentBlock::Text(block) = block {
-            text.push_str(&block.text);
+            match &mut text {
+                // The common snapshot shape is one text block. Moving it keeps
+                // large recovery snapshots zero-copy until the bounded tail
+                // projection intentionally owns its retained slice.
+                None => text = Some(block.text),
+                Some(joined) => joined.push_str(&block.text),
+            }
         }
     }
-    (!text.is_empty()).then_some(text)
+    text.filter(|text| !text.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn single_block_snapshots_move_text_without_copying() {
+        let text = "hello".repeat(1024);
+        let ptr = text.as_ptr();
+        let content = MaybeUndefined::Value(vec![schema::ContentBlock::Text(
+            schema::TextContent::new(text),
+        )]);
+        let snapshot = snapshot_text(content).unwrap();
+        assert_eq!(snapshot.as_ptr(), ptr);
+    }
+
+    #[test]
+    fn multi_block_snapshots_preserve_concatenation() {
+        let content = MaybeUndefined::Value(vec![
+            schema::ContentBlock::Text(schema::TextContent::new("hello")),
+            schema::ContentBlock::Text(schema::TextContent::new(" world")),
+        ]);
+        assert_eq!(snapshot_text(content).unwrap(), "hello world");
+    }
 }
