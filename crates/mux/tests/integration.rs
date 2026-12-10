@@ -594,6 +594,7 @@ async fn indexed_focus_targets_preserve_window_position_ordering() {
     let Response::Windows(windows) = client
         .request(Request::ListWindows {
             session: Some(session.clone()),
+            since_revision: None,
         })
         .await
         .unwrap()
