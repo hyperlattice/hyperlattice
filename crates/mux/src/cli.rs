@@ -507,6 +507,13 @@ pub enum PaneCommand {
         #[arg(long)]
         json: bool,
     },
+    #[command(about = "List compact structured status for every pane")]
+    Status {
+        #[arg(long, short)]
+        session: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
     Close {
         targets: Vec<String>,
         #[arg(long, short)]
@@ -1684,6 +1691,32 @@ async fn pane_command(client: &Arc<MuxClient>, command: PaneCommand) -> Result<(
                 println!("title: {}", pane.title.unwrap_or_else(|| "-".into()));
                 println!("cwd: {}", pane.cwd.unwrap_or_else(|| "-".into()));
                 println!("command: {}", pane.command.join(" "));
+            }
+        }
+        PaneCommand::Status { session, json } => {
+            require_capability(client, "pane_status_fanin").await?;
+            let Response::PaneActivities(panes) = client
+                .request(Request::ListPaneActivities { session })
+                .await?
+            else {
+                bail!("unexpected mux response");
+            };
+            if json {
+                println!("{}", serde_json::to_string_pretty(&panes)?);
+            } else {
+                println!("ID\tSTATUS\tACTIVITY\tPROGRAMS\tWINDOW");
+                for pane in panes {
+                    println!(
+                        "{}\t{}\t{}\t{}\t{}",
+                        pane.id.short(),
+                        status_text(&pane.status),
+                        activity_text(pane.activity),
+                        pane.program_records.len(),
+                        pane.window
+                            .map(|id| id.short().to_owned())
+                            .unwrap_or_else(|| "-".into())
+                    );
+                }
             }
         }
         PaneCommand::Close { targets, session } => {
