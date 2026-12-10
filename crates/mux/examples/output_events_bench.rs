@@ -74,6 +74,8 @@ async fn main() {
     let mut events = client.events();
     let subscribe_request = Request::SubscribeEvents {
         session: Some(session.clone()),
+        pane: None,
+        window: None,
         all: false,
         kinds: vec!["pane_output".into()],
     };

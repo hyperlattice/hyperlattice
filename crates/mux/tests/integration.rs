@@ -1568,6 +1568,8 @@ async fn event_subscriptions_filter_event_kinds() {
     client
         .request(Request::SubscribeEvents {
             session: Some(session.clone()),
+            pane: None,
+            window: None,
             all: false,
             kinds: vec!["pane_exit*".into()],
         })
@@ -1729,6 +1731,8 @@ async fn event_subscription_rejects_unknown_sessions() {
         client
             .request(Request::SubscribeEvents {
                 session: Some("missing".into()),
+                pane: None,
+                window: None,
                 all: false,
                 kinds: Vec::new(),
             })
@@ -1756,6 +1760,8 @@ async fn pane_exit_events_include_window_and_status() {
     client
         .request(Request::SubscribeEvents {
             session: Some(session.clone()),
+            pane: None,
+            window: None,
             all: false,
             kinds: Vec::new(),
         })
@@ -1849,6 +1855,8 @@ async fn closing_last_pane_emits_window_closed() {
     client
         .request(Request::SubscribeEvents {
             session: Some(session.clone()),
+            pane: None,
+            window: None,
             all: false,
             kinds: Vec::new(),
         })
@@ -2203,6 +2211,8 @@ async fn pane_output_events_report_coalesced_output_invalidations() {
     client
         .request(Request::SubscribeEvents {
             session: Some(session.clone()),
+            pane: None,
+            window: None,
             all: false,
             kinds: vec!["pane_output".into()],
         })
@@ -2261,6 +2271,8 @@ async fn pane_output_events_keep_window_after_fast_exit() {
     client
         .request(Request::SubscribeEvents {
             session: Some(session.clone()),
+            pane: None,
+            window: None,
             all: false,
             kinds: vec!["pane_output".into()],
         })
@@ -2349,5 +2361,185 @@ async fn pane_output_automations_run_without_event_subscribers() {
             "pane_output automation did not run"
         );
         tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+#[tokio::test]
+async fn event_subscriptions_filter_pane_and_window_server_side() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("event-filters".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let mut quiet_spawn = shell_spawn();
+    quiet_spawn.argv = vec!["/bin/sh".into(), "-c".into(), "sleep 60".into()];
+    let Response::CreatedPane(other) = client
+        .request(Request::CreatePane {
+            session: Some(session.clone()),
+            window: None,
+            anchor: None,
+            direction: None,
+            ratio: 50,
+            new_window: true,
+            focus: false,
+            spawn: quiet_spawn,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+
+    let mut events = client.events();
+    client
+        .request(Request::SubscribeEvents {
+            session: Some(session.clone()),
+            pane: Some(other.pane_ids[0].to_string()),
+            window: None,
+            all: false,
+            kinds: vec!["pane_output".into()],
+        })
+        .await
+        .unwrap();
+    client
+        .input(&created.pane_ids[0], b"echo pane-filtered-out\n")
+        .await
+        .unwrap();
+    if let Ok(Ok(event)) = tokio::time::timeout(Duration::from_millis(150), events.recv()).await {
+        panic!("unexpected pane-filtered event: {event:?}");
+    }
+
+    client
+        .request(Request::SubscribeEvents {
+            session: Some(session.clone()),
+            pane: Some(created.pane_ids[0].to_string()),
+            window: None,
+            all: false,
+            kinds: vec!["pane_output".into()],
+        })
+        .await
+        .unwrap();
+    client
+        .input(&created.pane_ids[0], b"echo pane-filtered-in\n")
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match tokio::time::timeout(Duration::from_millis(100), events.recv()).await {
+            Ok(Ok(event))
+                if event.kind == "pane_output"
+                    && event.pane.as_ref() == Some(&created.pane_ids[0]) =>
+            {
+                break;
+            }
+            _ => assert!(Instant::now() < deadline, "missing filtered pane_output"),
+        }
+    }
+
+    let window_client = MuxClient::connect_root(_temp.path(), false).await.unwrap();
+    let mut window_events = window_client.events();
+    window_client
+        .request(Request::SubscribeEvents {
+            session: Some(session.clone()),
+            pane: None,
+            window: Some("2".into()),
+            all: false,
+            kinds: vec!["pane_output".into()],
+        })
+        .await
+        .unwrap();
+    window_client
+        .input(&created.pane_ids[0], b"echo window-filtered-out\n")
+        .await
+        .unwrap();
+    if let Ok(Ok(event)) =
+        tokio::time::timeout(Duration::from_millis(150), window_events.recv()).await
+    {
+        panic!(
+            "unexpected window-filtered event: {event:?}; first={} other={}",
+            created.pane_ids[0], other.pane_ids[0]
+        );
+    }
+
+    window_client
+        .request(Request::SubscribeEvents {
+            session: Some(session.clone()),
+            pane: None,
+            window: Some("1".into()),
+            all: false,
+            kinds: vec!["pane_output".into()],
+        })
+        .await
+        .unwrap();
+    window_client
+        .input(&created.pane_ids[0], b"echo window-filtered-in\n")
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match tokio::time::timeout(Duration::from_millis(100), window_events.recv()).await {
+            Ok(Ok(event))
+                if event.kind == "pane_output"
+                    && event.pane.as_ref() == Some(&created.pane_ids[0]) =>
+            {
+                break;
+            }
+            _ => assert!(
+                Instant::now() < deadline,
+                "missing numbered-window pane_output"
+            ),
+        }
+    }
+
+    let Response::Renamed(_) = client
+        .request(Request::Rename {
+            target: created.window_id.to_string(),
+            session: Some(session.clone()),
+            kind: Some("window".into()),
+            label: Some("events-main".into()),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let label_client = MuxClient::connect_root(_temp.path(), false).await.unwrap();
+    let mut label_events = label_client.events();
+    label_client
+        .request(Request::SubscribeEvents {
+            session: Some(session.clone()),
+            pane: None,
+            window: Some("events-main".into()),
+            all: false,
+            kinds: vec!["pane_output".into()],
+        })
+        .await
+        .unwrap();
+    label_client
+        .input(&created.pane_ids[0], b"echo label-filtered-in\n")
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match tokio::time::timeout(Duration::from_millis(100), label_events.recv()).await {
+            Ok(Ok(event))
+                if event.kind == "pane_output"
+                    && event.pane.as_ref() == Some(&created.pane_ids[0]) =>
+            {
+                break;
+            }
+            _ => assert!(
+                Instant::now() < deadline,
+                "missing labeled-window pane_output"
+            ),
+        }
     }
 }

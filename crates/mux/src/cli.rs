@@ -203,6 +203,10 @@ pub enum MuxCommand {
         #[arg(long, short)]
         session: Option<String>,
         #[arg(long)]
+        pane: Option<String>,
+        #[arg(long)]
+        window: Option<String>,
+        #[arg(long)]
         all: bool,
         #[arg(
             long = "kind",
@@ -970,6 +974,8 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand, connection: ConnectionA
         }
         MuxCommand::Events {
             session,
+            pane,
+            window,
             all,
             kinds,
             json,
@@ -977,6 +983,8 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand, connection: ConnectionA
             client
                 .request(Request::SubscribeEvents {
                     session,
+                    pane: pane.clone(),
+                    window: window.clone(),
                     all,
                     kinds,
                 })
@@ -990,6 +998,14 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand, connection: ConnectionA
                 };
                 if event.kind == "mux_disconnected" {
                     bail!("mux server disconnected");
+                }
+                if !event_id_matches(event.pane.as_ref().map(|id| id.as_str()), pane.as_ref())
+                    || !event_id_matches(
+                        event.window.as_ref().map(|id| id.as_str()),
+                        window.as_ref(),
+                    )
+                {
+                    continue;
                 }
                 if json {
                     println!("{}", serde_json::to_string(&event)?);
@@ -1019,6 +1035,8 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand, connection: ConnectionA
             client
                 .request(Request::SubscribeEvents {
                     session,
+                    pane: pane.clone(),
+                    window: window.clone(),
                     all,
                     kinds: Vec::new(),
                 })
@@ -1727,8 +1745,8 @@ async fn pane_command(client: &Arc<MuxClient>, command: PaneCommand) -> Result<(
     Ok(())
 }
 
-async fn require_capability(client: &Arc<MuxClient>, capability: &str) -> Result<()> {
-    let supported = client
+async fn supports_capability(client: &Arc<MuxClient>, capability: &str) -> bool {
+    client
         .request(Request::ServerStatus)
         .await
         .ok()
@@ -1741,8 +1759,11 @@ async fn require_capability(client: &Arc<MuxClient>, capability: &str) -> Result
                 .capabilities
                 .iter()
                 .any(|available| available == capability)
-        });
-    if !supported {
+        })
+}
+
+async fn require_capability(client: &Arc<MuxClient>, capability: &str) -> Result<()> {
+    if !supports_capability(client, capability).await {
         bail!("mux server does not support {capability}; restart the mux server");
     }
     Ok(())
