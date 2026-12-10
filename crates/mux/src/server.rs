@@ -1016,6 +1016,25 @@ pub struct ServerState {
     started: chrono::DateTime<chrono::Utc>,
     clipboard: SharedClipboard,
     event_frames: Mutex<HashMap<u64, Frame>>,
+    runtime: Option<tokio::runtime::Handle>,
+}
+
+fn record_automation_result(
+    automations: &Arc<RwLock<HashMap<String, crate::wire::AutomationInfo>>>,
+    automation_id: &str,
+    result: std::io::Result<std::process::ExitStatus>,
+) {
+    if let Some(stored) = automations.write().unwrap().get_mut(automation_id) {
+        match result {
+            Ok(status) => {
+                stored.last_exit_status = status.code();
+                stored.last_error = None;
+            }
+            Err(error) => {
+                stored.last_error = Some(error.to_string());
+            }
+        }
+    }
 }
 
 fn automations_file(root: &Path) -> PathBuf {
@@ -1071,6 +1090,7 @@ impl ServerState {
             started,
             clipboard: Arc::new(RwLock::new(None)),
             event_frames: Mutex::new(HashMap::new()),
+            runtime: tokio::runtime::Handle::try_current().ok(),
         }
     }
 
@@ -1187,6 +1207,34 @@ impl ServerState {
             let event_session = event_session.clone();
             let event_window = event_window.clone();
             let event_pane = event_pane.clone();
+            if let Some(runtime) = &self.runtime {
+                runtime.spawn(async move {
+                    let _guard = guard;
+                    let Some((program, args)) = automation.command.split_first() else {
+                        return;
+                    };
+                    let mut command = tokio::process::Command::new(program);
+                    command.args(args);
+                    command.env("HL_MUX_EVENT_JSON", event_json.as_ref());
+                    command.env("HL_MUX_EVENT_KIND", event_kind.as_ref());
+                    command.env("HL_MUX_AUTOMATION_ID", &automation_id);
+                    if let Some(session) = &event_session {
+                        command.env("HL_MUX_SESSION", session.as_ref());
+                    }
+                    if let Some(window) = &event_window {
+                        command.env("HL_MUX_WINDOW", window.as_ref());
+                    }
+                    if let Some(pane) = &event_pane {
+                        command.env("HL_MUX_PANE", pane.as_ref());
+                    }
+                    let result = match command.spawn() {
+                        Ok(mut child) => child.wait().await,
+                        Err(error) => Err(error),
+                    };
+                    record_automation_result(&automations, &automation_id, result);
+                });
+                continue;
+            }
             std::thread::spawn(move || {
                 let _guard = guard;
                 let Some((program, args)) = automation.command.split_first() else {
