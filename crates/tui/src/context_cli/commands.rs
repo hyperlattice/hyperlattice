@@ -172,7 +172,7 @@ pub(super) fn watch(
     json: bool,
     after: Option<u64>,
     once: bool,
-    kind: Option<CliContextUpdateKind>,
+    kind: Vec<CliContextUpdateKind>,
     key: Vec<String>,
     key_prefix: Option<String>,
     worker: Option<String>,
@@ -186,19 +186,24 @@ pub(super) fn watch(
             .latest_sequence(scope)
             .map_err(|error| eyre!("{error}"))?,
     };
+    let update_kinds = kind
+        .iter()
+        .map(|kind| (*kind).into())
+        .collect::<Vec<ContextUpdateKind>>();
     const WATCH_BATCH_SIZE: usize = 100;
     loop {
         let updates = if let Some(worker) = worker.as_deref() {
             if !key.is_empty() || key_prefix.is_some() {
                 bail!("--worker cannot be combined with --key or --key-prefix");
             }
-            let Some(kind) = kind else {
+            let Some(worker_kind) = kind.first().copied() else {
                 bail!("--worker requires --kind handoff or --kind ownership");
             };
             if !matches!(
-                kind,
+                worker_kind,
                 CliContextUpdateKind::Handoff | CliContextUpdateKind::Ownership
-            ) {
+            ) || kind.iter().any(|kind| *kind != worker_kind)
+            {
                 bail!("--worker requires --kind handoff or --kind ownership");
             }
             let worker = worker
@@ -208,7 +213,7 @@ pub(super) fn watch(
                 store
                     .coalesced_worker_updates_since(
                         scope,
-                        kind.into(),
+                        worker_kind.into(),
                         worker,
                         sequence,
                         WATCH_BATCH_SIZE,
@@ -216,18 +221,17 @@ pub(super) fn watch(
                     .map_err(|error| eyre!("{error}"))?
             } else {
                 store
-                    .worker_updates_since(scope, kind.into(), worker, sequence, WATCH_BATCH_SIZE)
+                    .worker_updates_since(
+                        scope,
+                        worker_kind.into(),
+                        worker,
+                        sequence,
+                        WATCH_BATCH_SIZE,
+                    )
                     .map_err(|error| eyre!("{error}"))?
             }
         } else if !key.is_empty() {
-            if matches!(
-                kind,
-                Some(
-                    CliContextUpdateKind::Brief
-                        | CliContextUpdateKind::Handoff
-                        | CliContextUpdateKind::Ownership
-                )
-            ) {
+            if kind.iter().any(|kind| *kind != CliContextUpdateKind::Entry) {
                 bail!("--key can only be combined with --kind entry");
             }
             if coalesce {
@@ -240,14 +244,7 @@ pub(super) fn watch(
                     .map_err(|error| eyre!("{error}"))?
             }
         } else if let Some(prefix) = key_prefix.as_deref() {
-            if matches!(
-                kind,
-                Some(
-                    CliContextUpdateKind::Brief
-                        | CliContextUpdateKind::Handoff
-                        | CliContextUpdateKind::Ownership
-                )
-            ) {
+            if kind.iter().any(|kind| *kind != CliContextUpdateKind::Entry) {
                 bail!("--key-prefix can only be combined with --kind entry");
             }
             if coalesce {
@@ -260,18 +257,24 @@ pub(super) fn watch(
                     .map_err(|error| eyre!("{error}"))?
             }
         } else {
-            match (kind, coalesce) {
-                (Some(kind), true) => store
-                    .coalesced_updates_since_kind(scope, kind.into(), sequence, WATCH_BATCH_SIZE)
-                    .map_err(|error| eyre!("{error}"))?,
-                (Some(kind), false) => store
-                    .updates_since_kind(scope, kind.into(), sequence, WATCH_BATCH_SIZE)
-                    .map_err(|error| eyre!("{error}"))?,
-                (None, true) => store
+            match (kind.len(), coalesce) {
+                (0, true) => store
                     .coalesced_updates_since(scope, sequence, WATCH_BATCH_SIZE)
                     .map_err(|error| eyre!("{error}"))?,
-                (None, false) => store
+                (0, false) => store
                     .updates_since(scope, sequence, WATCH_BATCH_SIZE)
+                    .map_err(|error| eyre!("{error}"))?,
+                (1, true) => store
+                    .coalesced_updates_since_kind(scope, kind[0].into(), sequence, WATCH_BATCH_SIZE)
+                    .map_err(|error| eyre!("{error}"))?,
+                (1, false) => store
+                    .updates_since_kind(scope, kind[0].into(), sequence, WATCH_BATCH_SIZE)
+                    .map_err(|error| eyre!("{error}"))?,
+                (_, true) => store
+                    .coalesced_updates_since_kinds(scope, &update_kinds, sequence, WATCH_BATCH_SIZE)
+                    .map_err(|error| eyre!("{error}"))?,
+                (_, false) => store
+                    .updates_since_kinds(scope, &update_kinds, sequence, WATCH_BATCH_SIZE)
                     .map_err(|error| eyre!("{error}"))?,
             }
         };

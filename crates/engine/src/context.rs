@@ -937,6 +937,75 @@ mod tests {
     }
 
     #[test]
+    fn multi_kind_updates_merge_requested_kinds() {
+        let (_dir, mut store) = store();
+        store.set_brief(scope(), "goal", &[], &[]).unwrap();
+        store.set_entry(scope(), "key", "value", None).unwrap();
+        let (worker, label) = labeled_worker("worker-a");
+        for summary in ["first", "second"] {
+            let handoff = HandoffRecord {
+                worker,
+                summary: summary.into(),
+                changed_files: vec![],
+                branch: None,
+                verification_status: VerificationStatus::Ok,
+                open_questions: vec![],
+                updated_at: chrono::Utc::now(),
+            };
+            store.record_handoff(scope(), &handoff, &label).unwrap();
+            if summary == "first" {
+                let ownership = OwnershipRecord {
+                    worker,
+                    label: label.clone(),
+                    worktree: PathBuf::from("/tmp/worktree"),
+                    branch: None,
+                    globs: vec![],
+                };
+                store.set_ownership(scope(), &ownership).unwrap();
+                store.set_entry(scope(), "other", "skip", None).unwrap();
+            }
+        }
+        let kinds = vec![
+            ContextUpdateKind::Ownership,
+            ContextUpdateKind::Handoff,
+            ContextUpdateKind::Ownership,
+        ];
+
+        let updates = store.updates_since_kinds(scope(), &kinds, 0, 10).unwrap();
+        assert_eq!(
+            updates
+                .iter()
+                .map(|update| update.sequence)
+                .collect::<Vec<_>>(),
+            vec![3, 4, 6]
+        );
+        let updates = store.updates_since_kinds(scope(), &kinds, 0, 2).unwrap();
+        assert_eq!(
+            updates
+                .iter()
+                .map(|update| update.sequence)
+                .collect::<Vec<_>>(),
+            vec![3, 4]
+        );
+        let updates = store
+            .coalesced_updates_since_kinds(scope(), &kinds, 0, 10)
+            .unwrap();
+        assert_eq!(
+            updates
+                .iter()
+                .map(|update| update.sequence)
+                .collect::<Vec<_>>(),
+            vec![4, 6]
+        );
+        assert!(
+            store
+                .updates_since_kinds(scope(), &[], 0, 10)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn worker_filtered_updates_match_handoff_and_ownership_subjects() {
         let (_dir, mut store) = store();
         let (worker_a, label_a) = labeled_worker("worker-a");
