@@ -172,26 +172,190 @@ pub(super) fn watch(
     json: bool,
     after: Option<u64>,
     once: bool,
-    kind: Option<CliContextUpdateKind>,
+    kind: Vec<CliContextUpdateKind>,
+    key: Vec<String>,
+    key_prefix: Vec<String>,
+    worker: Vec<String>,
+    coalesce: bool,
+    count: bool,
     interval_ms: u64,
 ) -> Result<()> {
     let scope = scope.resolve()?;
     let mut sequence = match after {
         Some(after) => after,
+        None if count => 0,
         None => store
             .latest_sequence(scope)
             .map_err(|error| eyre!("{error}"))?,
     };
+    let update_kinds = kind
+        .iter()
+        .map(|kind| (*kind).into())
+        .collect::<Vec<ContextUpdateKind>>();
+    let mut workers = Vec::with_capacity(worker.len());
+    for worker in &worker {
+        workers.push(
+            worker
+                .parse::<WorkerId>()
+                .map_err(|error| eyre!("invalid worker id: {error}"))?,
+        );
+    }
+    if !worker.is_empty() {
+        if !key.is_empty() || !key_prefix.is_empty() {
+            bail!("--worker cannot be combined with --key or --key-prefix");
+        }
+        if kind.is_empty()
+            || kind.iter().any(|kind| {
+                !matches!(
+                    *kind,
+                    CliContextUpdateKind::Handoff | CliContextUpdateKind::Ownership
+                )
+            })
+        {
+            bail!("--worker requires --kind handoff or --kind ownership");
+        }
+    } else if (!key.is_empty() || !key_prefix.is_empty())
+        && kind.iter().any(|kind| *kind != CliContextUpdateKind::Entry)
+    {
+        let filter = if key.is_empty() {
+            "--key-prefix"
+        } else {
+            "--key"
+        };
+        bail!("{filter} can only be combined with --kind entry");
+    }
     const WATCH_BATCH_SIZE: usize = 100;
     loop {
-        let updates = if let Some(kind) = kind {
-            store
-                .updates_since_kind(scope, kind.into(), sequence, WATCH_BATCH_SIZE)
-                .map_err(|error| eyre!("{error}"))?
+        if count {
+            let count = if !worker.is_empty() {
+                if coalesce {
+                    store
+                        .count_coalesced_updates_since_worker_kinds(
+                            scope,
+                            &update_kinds,
+                            &workers,
+                            sequence,
+                        )
+                        .map_err(|error| eyre!("{error}"))?
+                } else {
+                    store
+                        .count_updates_since_worker_kinds(scope, &update_kinds, &workers, sequence)
+                        .map_err(|error| eyre!("{error}"))?
+                }
+            } else if !key.is_empty() || !key_prefix.is_empty() {
+                if coalesce {
+                    store
+                        .count_coalesced_entry_updates_since_keys_and_prefixes(
+                            scope,
+                            &key,
+                            &key_prefix,
+                            sequence,
+                        )
+                        .map_err(|error| eyre!("{error}"))?
+                } else {
+                    store
+                        .count_entry_updates_since_keys_and_prefixes(
+                            scope,
+                            &key,
+                            &key_prefix,
+                            sequence,
+                        )
+                        .map_err(|error| eyre!("{error}"))?
+                }
+            } else {
+                match (kind.len(), coalesce) {
+                    (0, true) => store
+                        .count_coalesced_updates_since(scope, sequence)
+                        .map_err(|error| eyre!("{error}"))?,
+                    (0, false) => store
+                        .count_updates_since(scope, sequence)
+                        .map_err(|error| eyre!("{error}"))?,
+                    (1, true) => store
+                        .count_coalesced_updates_since_kinds(scope, &[kind[0].into()], sequence)
+                        .map_err(|error| eyre!("{error}"))?,
+                    (1, false) => store
+                        .count_updates_since_kinds(scope, &[kind[0].into()], sequence)
+                        .map_err(|error| eyre!("{error}"))?,
+                    (_, true) => store
+                        .count_coalesced_updates_since_kinds(scope, &update_kinds, sequence)
+                        .map_err(|error| eyre!("{error}"))?,
+                    (_, false) => store
+                        .count_updates_since_kinds(scope, &update_kinds, sequence)
+                        .map_err(|error| eyre!("{error}"))?,
+                }
+            };
+            if json {
+                print_json_line(&serde_json::json!({ "count": count }))?;
+            } else {
+                println!("{count}");
+            }
+            break;
+        }
+        let updates = if !worker.is_empty() {
+            if coalesce {
+                store
+                    .coalesced_updates_since_worker_kinds(
+                        scope,
+                        &update_kinds,
+                        &workers,
+                        sequence,
+                        WATCH_BATCH_SIZE,
+                    )
+                    .map_err(|error| eyre!("{error}"))?
+            } else {
+                store
+                    .updates_since_worker_kinds(
+                        scope,
+                        &update_kinds,
+                        &workers,
+                        sequence,
+                        WATCH_BATCH_SIZE,
+                    )
+                    .map_err(|error| eyre!("{error}"))?
+            }
+        } else if !key.is_empty() || !key_prefix.is_empty() {
+            if coalesce {
+                store
+                    .coalesced_entry_updates_since_keys_and_prefixes(
+                        scope,
+                        &key,
+                        &key_prefix,
+                        sequence,
+                        WATCH_BATCH_SIZE,
+                    )
+                    .map_err(|error| eyre!("{error}"))?
+            } else {
+                store
+                    .entry_updates_since_keys_and_prefixes(
+                        scope,
+                        &key,
+                        &key_prefix,
+                        sequence,
+                        WATCH_BATCH_SIZE,
+                    )
+                    .map_err(|error| eyre!("{error}"))?
+            }
         } else {
-            store
-                .updates_since(scope, sequence, WATCH_BATCH_SIZE)
-                .map_err(|error| eyre!("{error}"))?
+            match (kind.len(), coalesce) {
+                (0, true) => store
+                    .coalesced_updates_since(scope, sequence, WATCH_BATCH_SIZE)
+                    .map_err(|error| eyre!("{error}"))?,
+                (0, false) => store
+                    .updates_since(scope, sequence, WATCH_BATCH_SIZE)
+                    .map_err(|error| eyre!("{error}"))?,
+                (1, true) => store
+                    .coalesced_updates_since_kind(scope, kind[0].into(), sequence, WATCH_BATCH_SIZE)
+                    .map_err(|error| eyre!("{error}"))?,
+                (1, false) => store
+                    .updates_since_kind(scope, kind[0].into(), sequence, WATCH_BATCH_SIZE)
+                    .map_err(|error| eyre!("{error}"))?,
+                (_, true) => store
+                    .coalesced_updates_since_kinds(scope, &update_kinds, sequence, WATCH_BATCH_SIZE)
+                    .map_err(|error| eyre!("{error}"))?,
+                (_, false) => store
+                    .updates_since_kinds(scope, &update_kinds, sequence, WATCH_BATCH_SIZE)
+                    .map_err(|error| eyre!("{error}"))?,
+            }
         };
         let page_len = updates.len();
         for update in updates {
