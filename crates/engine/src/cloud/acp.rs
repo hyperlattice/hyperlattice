@@ -547,6 +547,77 @@ impl DevinAcpClient {
         Ok(outcomes)
     }
 
+    /// Checks session liveness and foreground state over one websocket without
+    /// resuming workers or replaying transcript history. Every input receives
+    /// an outcome so one missing worker does not hide the rest of the fleet.
+    pub async fn stream_session_statuses(
+        &self,
+        session_ids: Vec<String>,
+    ) -> Result<Vec<AcpSessionStatusOutcome>, CloudError> {
+        if session_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let transport = self.connect_transport().await?;
+        Client
+            .v2()
+            .on_receive_notification(
+                async move |_notification: schema::UpdateSessionNotification,
+                            _cx: ConnectionTo<Agent>| { Ok(()) },
+                agent_client_protocol::on_receive_notification!(),
+            )
+            .connect_with(transport, async move |cx| {
+                cx.send_request(schema::InitializeRequest::new(
+                    ProtocolVersion::V2,
+                    schema::Implementation::new("hyperlattice", env!("CARGO_PKG_VERSION")),
+                ))
+                .block_task()
+                .await?;
+
+                let session_count = session_ids.len();
+                let mut tasks = futures_util::stream::FuturesUnordered::new();
+                for (index, requested_id) in session_ids.into_iter().enumerate() {
+                    let cx = cx.clone();
+                    tasks.push(async move {
+                        let outcome = match cx
+                            .send_request(schema::SessionStatusRequest::new(requested_id.as_str()))
+                            .block_task()
+                            .await
+                        {
+                            Ok(response) => AcpSessionStatusOutcome {
+                                session_id: requested_id,
+                                status: response.status.into(),
+                                foreground_state: response.state.map(AcpStreamState::from),
+                                error: None,
+                            },
+                            Err(error) => AcpSessionStatusOutcome {
+                                session_id: requested_id,
+                                status: AcpSessionStatus::Unknown,
+                                foreground_state: None,
+                                error: Some(error.to_string()),
+                            },
+                        };
+                        (index, outcome)
+                    });
+                }
+
+                let mut outcomes = vec![
+                    AcpSessionStatusOutcome {
+                        session_id: String::new(),
+                        status: AcpSessionStatus::Unknown,
+                        foreground_state: None,
+                        error: Some("status task did not finish".to_owned()),
+                    };
+                    session_count
+                ];
+                while let Some((index, outcome)) = tasks.next().await {
+                    outcomes[index] = outcome;
+                }
+                Ok(outcomes)
+            })
+            .await
+            .map_err(|_| CloudError::Transport("Devin ACP status stream failed"))
+    }
+
     /// Resumes existing sessions over one websocket and asks each to cancel
     /// its current foreground work with `session/cancel`. Every input receives
     /// an outcome so one missing worker does not hide successful cancellation
@@ -1144,6 +1215,33 @@ pub struct AcpPromptOutcome {
     pub session_id: String,
     pub events: usize,
     pub stop_reason: String,
+}
+
+/// Liveness reported by the ACP session-status endpoint.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AcpSessionStatus {
+    Open,
+    Saved,
+    Unknown,
+}
+
+impl From<schema::SessionStatus> for AcpSessionStatus {
+    fn from(status: schema::SessionStatus) -> Self {
+        match status {
+            schema::SessionStatus::Open => Self::Open,
+            schema::SessionStatus::Saved => Self::Saved,
+            _ => Self::Saved,
+        }
+    }
+}
+
+/// Result of one streaming session-status query.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AcpSessionStatusOutcome {
+    pub session_id: String,
+    pub status: AcpSessionStatus,
+    pub foreground_state: Option<AcpStreamState>,
+    pub error: Option<String>,
 }
 
 /// Result of one best-effort streaming cancellation request. Cancellation is
