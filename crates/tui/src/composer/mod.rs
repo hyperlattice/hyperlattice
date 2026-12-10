@@ -11,6 +11,7 @@ use crate::{paths, ui};
 use chrono::{DateTime, Duration, Utc};
 use hl_core::{
     Attachment, EngineCommand, Notice, NoticeLevel, SessionId, SessionSetting, SessionStatus,
+    fold_search_text,
 };
 use ratatui::buffer::{Buffer, Cell};
 use ratatui::crossterm::event::{
@@ -3547,7 +3548,7 @@ fn slash_entries(
     registry: &Registry,
     keymap: &Keymap,
 ) -> Vec<SlashEntry> {
-    let query = query.to_lowercase();
+    let query = fold_search_text(query);
     let aliases = SLASH_NAMES
         .iter()
         .filter_map(|&(name, id)| builtin_slash_entry(name, id, registry, keymap));
@@ -3595,8 +3596,8 @@ fn slash_entries(
     let mut entries: Vec<_> = aliases
         .chain(project)
         .chain(native)
-        .filter(|entry| entry.name.to_lowercase().contains(&query))
-        .filter(|entry| seen.insert(entry.name.to_lowercase()))
+        .filter(|entry| fold_search_text(&entry.name).contains(&query))
+        .filter(|entry| seen.insert(fold_search_text(&entry.name)))
         .collect();
     if let Some(alias_target) = exact_alias
         && !entries.iter().any(|entry| entry.command.id == alias_target)
@@ -3611,7 +3612,7 @@ fn slash_entries(
         entries.push(entry);
     }
     entries.sort_by_key(|entry| {
-        let name = entry.name.to_lowercase();
+        let name = fold_search_text(&entry.name);
         let exact = name == query || exact_alias.is_some_and(|id| entry.command.id == id);
         (!exact, !name.starts_with(&query))
     });

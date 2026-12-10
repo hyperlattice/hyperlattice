@@ -14,7 +14,7 @@ use hashbrown::HashMap;
 use hl_core::{
     AgentEvent, AgentQuestion, FileDiff, Notice, NoticeLevel, PermissionOption, PlanDecision,
     PlanItem, PlanProposal, ProviderError, RequestId, ReviewResult, SessionStatus, StopReason,
-    SubagentInfo, ToolCall, ToolCallId, ToolContent, ToolStatus,
+    SubagentInfo, ToolCall, ToolCallId, ToolContent, ToolStatus, fold_search_text,
 };
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{
@@ -1622,7 +1622,7 @@ fn row_text(row: &render::Row) -> Cow<'_, str> {
 
 fn contains_case_insensitive(haystack: &str, needle: &str) -> bool {
     if !haystack.is_ascii() || !needle.is_ascii() {
-        return haystack.to_lowercase().contains(needle);
+        return fold_search_text(haystack).contains(&fold_search_text(needle));
     }
     let haystack = haystack.as_bytes();
     let needle = needle.as_bytes();
@@ -1651,7 +1651,7 @@ fn search_matches(
     rows: &Rows,
     query: &str,
 ) -> Arc<Vec<usize>> {
-    let needle = query.trim().to_lowercase();
+    let needle = fold_search_text(query.trim());
     if needle.is_empty() {
         cache.borrow_mut().take();
         return Arc::new(Vec::new());
@@ -2942,7 +2942,9 @@ mod tests {
     #[test]
     fn case_insensitive_search_preserves_unicode_fallback() {
         assert!(contains_case_insensitive("RÉSUMÉ details", "sumé"));
-        assert!(contains_case_insensitive("Straße details", "straße"));
+        assert!(contains_case_insensitive("RÉSUMÉ details", "resume"));
+        assert!(contains_case_insensitive("Straße details", "strasse"));
+        assert!(contains_case_insensitive("l’atelier", "l'atelier"));
     }
 
     #[test]

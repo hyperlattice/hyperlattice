@@ -19,6 +19,7 @@ pub use agent::{
     QuestionOption, RevertScope, ReviewFinding, ReviewResult, ReviewTarget, SessionGoal,
     StopReason, SubagentInfo, TerminalOutput, TokenUsage, ToolCall, ToolContent, ToolKind,
     ToolStatus, ToolUpdate, append_event_search_text, event_matches_search, event_search_text,
+    fold_search_text, folded_search_range,
 };
 pub use capabilities::{Capabilities, ModeInfo, ModelInfo, SlashCommand};
 pub use ids::{
