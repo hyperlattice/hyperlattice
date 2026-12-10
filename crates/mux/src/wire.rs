@@ -168,6 +168,8 @@ pub enum Request {
         unwrap: bool,
         #[serde(default)]
         since_revision: Option<String>,
+        #[serde(default)]
+        lines: Option<usize>,
     },
     SwapPanes {
         first: String,

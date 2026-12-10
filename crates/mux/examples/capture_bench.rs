@@ -34,6 +34,7 @@ async fn capture(
             trim: true,
             unwrap: true,
             since_revision,
+            lines: None,
         })
         .await
         .unwrap()

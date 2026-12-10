@@ -63,6 +63,7 @@ async fn direct_input_frames_reach_panes() {
                 trim: true,
                 unwrap: false,
                 since_revision: None,
+                lines: None,
             })
             .await
             .unwrap()
@@ -138,6 +139,7 @@ async fn session_split_input_capture_resize_and_close() {
                 trim: true,
                 unwrap: false,
                 since_revision: None,
+                lines: None,
             })
             .await
             .unwrap()
@@ -533,6 +535,7 @@ async fn pane_spawn_scrollback_overrides_the_server_limit() {
                 trim: false,
                 unwrap: false,
                 since_revision: None,
+                lines: None,
             })
             .await
             .unwrap()
@@ -814,6 +817,7 @@ async fn capture_contains(client: &MuxClient, session: &str, pane: &str, needle:
                 trim: true,
                 unwrap: false,
                 since_revision: None,
+                lines: None,
             })
             .await
             .unwrap()
@@ -929,6 +933,7 @@ async fn capture_honors_window_targets() {
                 trim: true,
                 unwrap: false,
                 since_revision: None,
+                lines: None,
             })
             .await
             .unwrap()
@@ -960,6 +965,7 @@ async fn capture_honors_window_targets() {
                 trim: true,
                 unwrap: false,
                 since_revision: None,
+                lines: None,
             })
             .await
             .is_err()
@@ -1457,6 +1463,7 @@ async fn live_panes_move_across_sessions_without_restarting() {
                 trim: true,
                 unwrap: false,
                 since_revision: None,
+                lines: None,
             })
             .await
             .unwrap()
@@ -2253,6 +2260,7 @@ os.write(1, data.hex().encode())
                 trim: true,
                 unwrap: false,
                 since_revision: None,
+                lines: None,
             })
             .await
             .unwrap()
@@ -2302,6 +2310,7 @@ async fn conditional_capture_returns_empty_payload_until_revision_changes() {
                 trim: true,
                 unwrap: false,
                 since_revision,
+                lines: None,
             })
             .await
             .unwrap()
@@ -2350,6 +2359,7 @@ async fn conditional_capture_returns_empty_payload_until_revision_changes() {
             trim: true,
             unwrap: false,
             since_revision: Some(settled.revision.clone()),
+            lines: None,
         })
         .await
         .unwrap()
@@ -2383,6 +2393,7 @@ async fn conditional_capture_returns_empty_payload_until_revision_changes() {
             trim: true,
             unwrap: false,
             since_revision: Some(settled.revision.clone()),
+            lines: None,
         })
         .await
         .unwrap()
@@ -2419,4 +2430,59 @@ async fn conditional_capture_returns_empty_payload_until_revision_changes() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     };
     assert_ne!(changed.revision, settled.revision);
+}
+
+#[tokio::test]
+async fn capture_lines_returns_only_the_tail() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("capture-tail".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    client
+        .input(
+            &created.pane_ids[0],
+            b"for i in $(seq 1 200); do echo row-$i; done\n",
+        )
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let Response::Capture(capture) = client
+            .request(Request::Capture {
+                pane: Some(created.pane_ids[0].to_string()),
+                session: Some(created.session_id.to_string()),
+                window: None,
+                format: hl_mux::model::CaptureFormat::Text,
+                trim: true,
+                unwrap: false,
+                since_revision: None,
+                lines: Some(20),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        let bytes = base64::Engine::decode(
+            &base64::engine::general_purpose::STANDARD,
+            &capture.bytes_base64,
+        )
+        .unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        if text.contains("row-200") {
+            assert!(text.contains("row-190"), "missing tail row: {text}");
+            assert!(!text.contains("row-180"), "kept pre-tail row: {text}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "missing tail output: {text}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
