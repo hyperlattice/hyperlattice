@@ -228,6 +228,7 @@ struct AcpClient {
     acp_session_id: String,
     image_supported: bool,
     seen_tools: HashSet<String>,
+    tool_details: HashMap<String, (ToolKind, String)>,
     advertised_modes: HashSet<String>,
     advertised_models: HashSet<String>,
     model_config_id: Option<String>,
@@ -267,6 +268,7 @@ async fn connect_and_initialize(
         acp_session_id: String::new(),
         image_supported: false,
         seen_tools: HashSet::new(),
+        tool_details: HashMap::new(),
         advertised_modes: HashSet::new(),
         advertised_models: HashSet::new(),
         model_config_id: None,
@@ -967,12 +969,20 @@ impl AcpClient {
         params: &Value,
     ) -> Result<(), String> {
         let tool_call = params.get("toolCall").unwrap_or(&Value::Null);
-        let kind = parse_tool_kind(tool_call.get("kind").and_then(Value::as_str));
+        let parsed_kind = parse_tool_kind(tool_call.get("kind").and_then(Value::as_str));
         let tool_call_id = tool_call
             .get("toolCallId")
             .and_then(Value::as_str)
             .filter(|id| !id.is_empty())
             .map(ToolCallId::new);
+        let tracked = tool_call_id
+            .as_ref()
+            .and_then(|id| self.tool_details.get(&id.0).cloned());
+        let kind = if parsed_kind == ToolKind::Other {
+            tracked.as_ref().map_or(parsed_kind, |(kind, _)| *kind)
+        } else {
+            parsed_kind
+        };
         let title = tool_call
             .get("title")
             .and_then(Value::as_str)
@@ -981,6 +991,12 @@ impl AcpClient {
             .to_owned();
 
         let content = parse_tool_content(tool_call);
+        let detail =
+            tool_detail(kind, tool_call, &content).or_else(|| tracked.map(|(_, detail)| detail));
+        if let (Some(id), Some(detail)) = (&tool_call_id, detail.clone()) {
+            self.tool_details.insert(id.0.clone(), (kind, detail));
+        }
+        let title = approval_title(kind, title, detail.as_deref());
         if let Some(id) = &tool_call_id
             && self.seen_tools.insert(id.0.clone())
             && kind != ToolKind::SwitchMode
@@ -1127,13 +1143,18 @@ impl AcpClient {
                     .filter(|s| !s.is_empty())
                     .unwrap_or("Tool call")
                     .to_owned();
+                let kind = parse_tool_kind(update.get("kind").and_then(Value::as_str));
+                let content = parse_tool_content(update);
+                if let Some(detail) = tool_detail(kind, update, &content) {
+                    self.tool_details.insert(raw_id.to_owned(), (kind, detail));
+                }
                 self.emit_agent(AgentEvent::ToolCall(ToolCall {
                     id: ToolCallId::new(raw_id),
-                    kind: parse_tool_kind(update.get("kind").and_then(Value::as_str)),
+                    kind,
                     title,
                     status: parse_tool_status(update.get("status").and_then(Value::as_str))
                         .unwrap_or(ToolStatus::Pending),
-                    content: parse_tool_content(update),
+                    content,
                 }));
             }
             "tool_call_update" if !suppress_replay => {
@@ -1146,6 +1167,10 @@ impl AcpClient {
                 };
                 let parsed_content = parse_tool_content(update);
                 let status = parse_tool_status(update.get("status").and_then(Value::as_str));
+                let kind = parse_tool_kind(update.get("kind").and_then(Value::as_str));
+                if let Some(detail) = tool_detail(kind, update, &parsed_content) {
+                    self.tool_details.insert(raw_id.to_owned(), (kind, detail));
+                }
                 let title = update
                     .get("title")
                     .and_then(Value::as_str)
@@ -1513,6 +1538,100 @@ fn parse_permission_kind(kind: Option<&str>) -> PermissionKind {
     }
 }
 
+fn string_field<'a>(value: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    keys.iter().find_map(|key| {
+        value
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+    })
+}
+
+fn normalize_detail(detail: &str) -> String {
+    clip_text(
+        &detail.split_whitespace().collect::<Vec<_>>().join(" "),
+        160,
+    )
+}
+
+fn raw_input_detail(kind: ToolKind, update: &Value) -> Option<String> {
+    let raw = update.get("rawInput").or_else(|| update.get("raw_input"))?;
+    let command = string_field(
+        raw,
+        &[
+            "command",
+            "CommandLine",
+            "command_line",
+            "cmd",
+            "shellCommand",
+        ],
+    );
+    let path = string_field(
+        raw,
+        &[
+            "path",
+            "filePath",
+            "file_path",
+            "absolutePath",
+            "targetFile",
+        ],
+    );
+    let query = string_field(raw, &["query", "pattern", "url", "uri"]);
+    let detail = match kind {
+        ToolKind::Execute => command.or(path).or(query),
+        ToolKind::Read | ToolKind::Edit | ToolKind::Delete | ToolKind::Move => {
+            path.or(command).or(query)
+        }
+        ToolKind::Search | ToolKind::Fetch => query.or(path).or(command),
+        _ => command.or(path).or(query),
+    }?;
+    Some(normalize_detail(detail))
+}
+
+fn content_detail(content: &[ToolContent]) -> Option<String> {
+    content.iter().find_map(|item| match item {
+        ToolContent::Terminal(terminal) if !terminal.command.trim().is_empty() => {
+            Some(normalize_detail(&terminal.command))
+        }
+        ToolContent::Diff(diff) => {
+            let path = diff.path.to_string_lossy();
+            (!path.trim().is_empty()).then(|| normalize_detail(&path))
+        }
+        _ => None,
+    })
+}
+
+fn tool_detail(kind: ToolKind, update: &Value, content: &[ToolContent]) -> Option<String> {
+    raw_input_detail(kind, update).or_else(|| content_detail(content))
+}
+
+fn approval_title(kind: ToolKind, title: String, detail: Option<&str>) -> String {
+    let Some(detail) = detail.filter(|detail| !detail.is_empty()) else {
+        return title;
+    };
+    if title.contains(detail) {
+        return title;
+    }
+    let action = match kind {
+        ToolKind::Read => "Read",
+        ToolKind::Edit => "Edit",
+        ToolKind::Delete => "Delete",
+        ToolKind::Move => "Move",
+        ToolKind::Search => "Search",
+        ToolKind::Execute => "Run",
+        ToolKind::Fetch => "Fetch",
+        _ => "Use",
+    };
+    if title.eq_ignore_ascii_case("permission required")
+        || title.eq_ignore_ascii_case("permission needed")
+    {
+        format!("{action} `{detail}`?")
+    } else {
+        format!("{title} (`{detail}`)")
+    }
+}
+
 fn stream_content_text(content: StreamContent) -> Option<String> {
     match content {
         StreamContent::Text(text) => Some(text),
@@ -1787,6 +1906,48 @@ mod tests {
             acp_auth_method: None,
             warm: false,
         }
+    }
+
+    #[test]
+    fn approval_details_prefer_raw_commands_and_normalize_whitespace() {
+        let update = json!({
+            "rawInput": { "CommandLine": "git status\n  && cargo test" }
+        });
+        assert_eq!(
+            tool_detail(ToolKind::Execute, &update, &[]).as_deref(),
+            Some("git status && cargo test")
+        );
+        assert_eq!(
+            approval_title(
+                ToolKind::Execute,
+                "Permission required".into(),
+                Some("git status && cargo test"),
+            ),
+            "Run `git status && cargo test`?"
+        );
+    }
+
+    #[test]
+    fn approval_details_use_file_paths_and_preserve_specific_titles() {
+        let update = json!({
+            "rawInput": { "filePath": "src/main.rs" }
+        });
+        assert_eq!(
+            tool_detail(ToolKind::Edit, &update, &[]).as_deref(),
+            Some("src/main.rs")
+        );
+        assert_eq!(
+            approval_title(ToolKind::Edit, "Allow edit?".into(), Some("src/main.rs"),),
+            "Allow edit? (`src/main.rs`)"
+        );
+        assert_eq!(
+            approval_title(
+                ToolKind::Edit,
+                "Edit `src/main.rs`?".into(),
+                Some("src/main.rs"),
+            ),
+            "Edit `src/main.rs`?"
+        );
     }
 
     #[tokio::test]
@@ -2144,6 +2305,111 @@ mod tests {
         }
         assert_eq!(bound.as_deref(), Some("devin-sess-1"));
         assert_eq!(command_names, ["review", "workspace-skill", "full-send"]);
+    }
+
+    #[tokio::test]
+    async fn id_only_permissions_use_tracked_raw_input_details() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = test_spec(dir.path().to_owned(), None);
+        let connector = mock_connector(Vec::new(), |_, mut peer| async move {
+            let init = peer.read().await;
+            peer.send(json!({
+                "jsonrpc": "2.0",
+                "id": init["id"],
+                "result": { "protocolVersion": 1, "agentCapabilities": {} }
+            }))
+            .await;
+            let created = peer.read().await;
+            peer.send(json!({
+                "jsonrpc": "2.0",
+                "id": created["id"],
+                "result": { "sessionId": "approval-session" }
+            }))
+            .await;
+            let prompt = peer.read().await;
+            peer.send(json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "approval-session",
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "execute-1",
+                        "title": "shell",
+                        "kind": "execute",
+                        "status": "pending",
+                        "rawInput": { "CommandLine": "git status --short" }
+                    }
+                }
+            }))
+            .await;
+            peer.send(json!({
+                "jsonrpc": "2.0",
+                "id": 99,
+                "method": "session/request_permission",
+                "params": {
+                    "sessionId": "approval-session",
+                    "toolCall": {
+                        "toolCallId": "execute-1",
+                        "title": "Permission required"
+                    },
+                    "options": [
+                        { "optionId": "allow-once", "name": "Allow once", "kind": "allow_once" },
+                        { "optionId": "reject-once", "name": "Reject", "kind": "reject_once" }
+                    ]
+                }
+            }))
+            .await;
+            let permission = peer.read().await;
+            assert_eq!(permission["id"], 99);
+            assert_eq!(permission["result"]["outcome"]["optionId"], "allow-once");
+            peer.send(json!({
+                "jsonrpc": "2.0",
+                "id": prompt["id"],
+                "result": { "stopReason": "end_turn" }
+            }))
+            .await;
+        });
+
+        let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+        let (notices_tx, _notices_rx) = mpsc::unbounded_channel();
+        let handle = spawn_session(spec, connector, events_tx, notices_tx);
+        handle
+            .send(SessionControl::Prompt {
+                text: "check status".into(),
+                attachments: Vec::new(),
+            })
+            .unwrap();
+
+        let mut saw_permission = false;
+        let mut saw_turn_end = false;
+        while let Some(event) = events_rx.recv().await {
+            match event {
+                EngineEvent::Agent {
+                    event: AgentEvent::PermissionRequest { id, title, .. },
+                    ..
+                } => {
+                    assert_eq!(title, "Run `git status --short`?");
+                    saw_permission = true;
+                    handle
+                        .send(SessionControl::RespondPermission {
+                            request: id,
+                            option: "allow-once".into(),
+                        })
+                        .unwrap();
+                }
+                EngineEvent::Agent {
+                    event: AgentEvent::TurnEnded(StopReason::EndTurn),
+                    ..
+                } => {
+                    saw_turn_end = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_permission);
+        assert!(saw_turn_end);
     }
 
     #[tokio::test]
