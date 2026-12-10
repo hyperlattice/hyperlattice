@@ -3,8 +3,9 @@ use super::cli::{
 };
 use super::client::{CloudError, DevinCloudApi, SessionsSyncStats, WorkerPollOutcome};
 use super::directory::CloudSessionDirectory;
-use super::tail::CloudWorkerCache;
+use super::tail::{CloudWorkerCache, CloudWorkerCacheSet, WorkerStatusSnapshot};
 use super::types::{CreateSessionRequest, DevinSession, SessionsQuery, SessionsSyncState};
+use std::collections::HashMap;
 use std::ffi::OsStr;
 
 /// Cohesive Devin Cloud worker backend used by the orchestrator. API transport
@@ -86,7 +87,8 @@ impl DevinCloudBackend {
     /// after the first backfill it only asks the API for sessions changed since
     /// the previous successful scan (plus a small correctness overlap). Prefer
     /// immutable server-side filters and client-side worker selection for
-    /// mutable properties.
+    /// mutable properties. Startup scans only non-archived workers; later
+    /// unfiltered incremental scans preserve archive tombstones for eviction.
     pub async fn scan_session_directory(
         &self,
         query: &SessionsQuery,
@@ -115,7 +117,7 @@ impl DevinCloudBackend {
             .ok_or(CloudError::InvalidConfiguration(
                 "Devin API is not configured",
             ))?
-            .scan_changed_sessions(query, state, |session| {
+            .scan_changed_sessions(&directory_scan_query(query, state), state, |session| {
                 if include(&session) {
                     directory.observe(&session);
                 } else {
@@ -139,6 +141,104 @@ impl DevinCloudBackend {
             .await
     }
 
+    /// Synchronizes a fleet using one incremental directory scan plus transcript
+    /// syncs only for workers whose compact status fingerprint changed. This
+    /// avoids the naive pattern of one status request per worker on every tick.
+    /// Transcript requests are bounded by `max_in_flight`.
+    pub async fn sync_fleet(
+        &self,
+        query: &SessionsQuery,
+        state: &mut SessionsSyncState,
+        directory: &mut CloudSessionDirectory,
+        caches: &mut CloudWorkerCacheSet,
+        max_in_flight: usize,
+    ) -> Result<CloudFleetSyncOutcome, CloudError> {
+        self.sync_fleet_matching(query, state, directory, caches, max_in_flight, |_| true)
+            .await
+    }
+
+    /// `sync_fleet` with client-side worker selection. Use broad immutable
+    /// server-side filters in `query` and mutable worker selection here. The
+    /// archive filter is managed internally: startup scans only non-archived
+    /// workers, while later unfiltered incremental scans can observe archival
+    /// transitions and evict those workers.
+    pub async fn sync_fleet_matching<F>(
+        &self,
+        query: &SessionsQuery,
+        state: &mut SessionsSyncState,
+        directory: &mut CloudSessionDirectory,
+        caches: &mut CloudWorkerCacheSet,
+        max_in_flight: usize,
+        mut include: F,
+    ) -> Result<CloudFleetSyncOutcome, CloudError>
+    where
+        F: FnMut(&DevinSession) -> bool,
+    {
+        let api = self.api.as_ref().ok_or(CloudError::InvalidConfiguration(
+            "Devin API is not configured",
+        ))?;
+        let scan_query = directory_scan_query(query, state);
+        let mut changed_order = Vec::new();
+        let mut changed = HashMap::new();
+        let directory_stats = api
+            .scan_changed_sessions(&scan_query, state, |session| {
+                if include(&session) && !session.is_archived {
+                    if directory.observe(&session) {
+                        let snapshot = WorkerStatusSnapshot::from(&session);
+                        caches
+                            .ensure(&session.session_id)
+                            .begin_session_sync(snapshot);
+                        if !changed.contains_key(&session.session_id) {
+                            changed_order.push(session.session_id.clone());
+                        }
+                        changed.insert(session.session_id.clone(), snapshot);
+                    }
+                } else {
+                    directory.remove(&session.session_id);
+                    caches.remove(&session.session_id);
+                    changed.remove(&session.session_id);
+                }
+            })
+            .await?;
+        let changed = changed_order
+            .into_iter()
+            .filter_map(|session_id| {
+                changed
+                    .remove(&session_id)
+                    .map(|snapshot| (session_id, snapshot))
+            })
+            .collect();
+
+        let transcripts = api
+            .sync_workers_tail_snapshots(caches.targets_for_changed(changed), max_in_flight)
+            .await;
+        Ok(CloudFleetSyncOutcome {
+            directory: directory_stats,
+            transcripts,
+        })
+    }
+
+    /// Polls several cloud workers with bounded concurrency using the same
+    /// incremental cache discipline as single-worker polling.
+    pub async fn poll_workers_tail<'a, I, S>(
+        &self,
+        workers: I,
+        max_in_flight: usize,
+    ) -> Result<Vec<(String, Result<WorkerPollOutcome, CloudError>)>, CloudError>
+    where
+        I: IntoIterator<Item = (S, &'a mut CloudWorkerCache)>,
+        S: AsRef<str>,
+    {
+        Ok(self
+            .api
+            .as_ref()
+            .ok_or(CloudError::InvalidConfiguration(
+                "Devin API is not configured",
+            ))?
+            .poll_workers_tail(workers, max_in_flight)
+            .await)
+    }
+
     pub fn attach_command(&self, session_id_or_url: impl AsRef<OsStr>) -> CommandSpec {
         self.cli.attach_command(session_id_or_url)
     }
@@ -154,6 +254,18 @@ impl DevinCloudBackend {
     {
         self.cli.ssh_command(session_id_or_url, extra_args)
     }
+}
+
+fn directory_scan_query(query: &SessionsQuery, state: &SessionsSyncState) -> SessionsQuery {
+    let mut query = query.clone();
+    query.is_archived = state.is_initial().then_some(false);
+    query
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CloudFleetSyncOutcome {
+    pub directory: SessionsSyncStats,
+    pub transcripts: Vec<(String, Result<WorkerPollOutcome, CloudError>)>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

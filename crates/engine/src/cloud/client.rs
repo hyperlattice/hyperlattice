@@ -238,6 +238,36 @@ impl DevinCloudApi {
         Ok(stats)
     }
 
+    /// Polls multiple workers with bounded concurrency.
+    ///
+    /// Each worker still performs its status check before any transcript sync,
+    /// but independent workers overlap their network round trips. `max_in_flight`
+    /// bounds concurrent curl processes, parser state, and kernel buffers; results
+    /// are returned in completion order rather than input order.
+    pub async fn poll_workers_tail<'a, I, S>(
+        &self,
+        workers: I,
+        max_in_flight: usize,
+    ) -> Vec<(String, Result<WorkerPollOutcome, CloudError>)>
+    where
+        I: IntoIterator<Item = (S, &'a mut CloudWorkerCache)>,
+        S: AsRef<str>,
+    {
+        use futures_util::StreamExt as _;
+
+        futures_util::stream::iter(workers)
+            .map(|(session_id, cache)| {
+                let session_id = session_id.as_ref().to_owned();
+                async move {
+                    let outcome = self.poll_worker_tail(&session_id, cache).await;
+                    (session_id, outcome)
+                }
+            })
+            .buffer_unordered(max_in_flight.max(1))
+            .collect()
+            .await
+    }
+
     /// Poll session status first and synchronize the transcript only when its
     /// fingerprint changed. Message polling resumes at the start of the final
     /// page (rather than the beginning of the transcript); the overlap is
@@ -251,6 +281,19 @@ impl DevinCloudApi {
     ) -> Result<WorkerPollOutcome, CloudError> {
         let session = self.get_session(session_id).await?;
         let snapshot = WorkerStatusSnapshot::from(&session);
+        self.sync_worker_tail_snapshot(session_id, snapshot, cache)
+            .await
+    }
+
+    /// Synchronizes one transcript from an already-known status snapshot. Fleet
+    /// synchronization uses this to avoid a redundant per-worker status request
+    /// after the directory scan has supplied the same fingerprint.
+    pub async fn sync_worker_tail_snapshot(
+        &self,
+        session_id: &str,
+        snapshot: WorkerStatusSnapshot,
+        cache: &mut CloudWorkerCache,
+    ) -> Result<WorkerPollOutcome, CloudError> {
         if !cache.begin_session_sync(snapshot) {
             return Ok(WorkerPollOutcome::Unchanged { snapshot });
         }
@@ -281,6 +324,34 @@ impl DevinCloudApi {
             pages,
             tail: cache.tail().stats(),
         })
+    }
+
+    /// Synchronizes transcripts for workers whose snapshots are already known,
+    /// with bounded concurrency and no duplicate status requests.
+    pub async fn sync_workers_tail_snapshots<'a, I, S>(
+        &self,
+        workers: I,
+        max_in_flight: usize,
+    ) -> Vec<(String, Result<WorkerPollOutcome, CloudError>)>
+    where
+        I: IntoIterator<Item = (S, WorkerStatusSnapshot, &'a mut CloudWorkerCache)>,
+        S: AsRef<str>,
+    {
+        use futures_util::StreamExt as _;
+
+        futures_util::stream::iter(workers)
+            .map(|(session_id, snapshot, cache)| {
+                let session_id = session_id.as_ref().to_owned();
+                async move {
+                    let outcome = self
+                        .sync_worker_tail_snapshot(&session_id, snapshot, cache)
+                        .await;
+                    (session_id, outcome)
+                }
+            })
+            .buffer_unordered(max_in_flight.max(1))
+            .collect()
+            .await
     }
 
     /// Streams one message page directly from curl's stdout into the incremental

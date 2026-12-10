@@ -1,6 +1,7 @@
 use hl_engine::cloud::{
-    CloudSessionDirectory, CloudWorkerCache, CreateSessionRequest, DevinCloudApi,
-    DevinCloudBackend, MessageTail, SessionsQuery, SessionsSyncState, WorkerPollOutcome,
+    CloudSessionDirectory, CloudWorkerCache, CloudWorkerCacheSet, CreateSessionRequest,
+    DevinCloudApi, DevinCloudBackend, DevinSessionStatus, DevinSessionStatusDetail, MessageTail,
+    SessionsQuery, SessionsSyncState, WorkerPollOutcome, WorkerStatusSnapshot,
 };
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -56,6 +57,29 @@ async fn start_server(
         failures
     });
     (format!("http://127.0.0.1:{port}"), requests, handle)
+}
+
+async fn start_delayed_session_server(
+    delay: std::time::Duration,
+    requests: usize,
+) -> (String, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let handle = tokio::spawn(async move {
+        let mut tasks = Vec::new();
+        for _ in 0..requests {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            tasks.push(tokio::spawn(async move {
+                let _request = read_request(&mut stream).await;
+                tokio::time::sleep(delay).await;
+                write_response(&mut stream, 200, &session_json(10)).await;
+            }));
+        }
+        for task in tasks {
+            task.await.unwrap();
+        }
+    });
+    (format!("http://127.0.0.1:{port}"), handle)
 }
 
 async fn read_request(stream: &mut TcpStream) -> Request {
@@ -446,6 +470,363 @@ async fn worker_polling_deduplicates_incremental_pages_and_skips_unchanged_statu
             cursor_path
         ]
     );
+}
+
+#[tokio::test]
+async fn fleet_sync_uses_directory_snapshots_without_per_worker_status_requests() {
+    let sessions_path = "/v3/organizations/org-test/sessions?first=200&is_archived=false";
+    let first_page = format!(
+        r#"{{"items":[{},{}],"has_next_page":false,"end_cursor":null}}"#,
+        listed_session_json("devin-one", 100),
+        listed_session_json("devin-two", 100)
+    );
+    let changed_page = format!(
+        r#"{{"items":[{}],"has_next_page":false,"end_cursor":null}}"#,
+        listed_session_json("devin-one", 101)
+    );
+    let one_messages = format!(
+        r#"{{"items":[{}],"has_next_page":false,"end_cursor":null,"total":null}}"#,
+        message("one-e1", 1)
+    );
+    let two_messages = format!(
+        r#"{{"items":[{}],"has_next_page":false,"end_cursor":null,"total":null}}"#,
+        message("two-e1", 1)
+    );
+    let one_updated_messages = format!(
+        r#"{{"items":[{},{}],"has_next_page":false,"end_cursor":null,"total":null}}"#,
+        message("one-e1", 1),
+        message("one-e2", 2)
+    );
+    let one_message_path = "/v3/organizations/org-test/sessions/devin-one/messages?first=200";
+    let two_message_path = "/v3/organizations/org-test/sessions/devin-two/messages?first=200";
+    let (base, requests, server) = start_server(vec![
+        Route {
+            method: "GET",
+            path: sessions_path.into(),
+            status: 200,
+            body: first_page,
+        },
+        Route {
+            method: "GET",
+            path: one_message_path.into(),
+            status: 200,
+            body: one_messages,
+        },
+        Route {
+            method: "GET",
+            path: two_message_path.into(),
+            status: 200,
+            body: two_messages,
+        },
+        Route {
+            method: "GET",
+            path: "*".into(),
+            status: 200,
+            body: changed_page,
+        },
+        Route {
+            method: "GET",
+            path: one_message_path.into(),
+            status: 200,
+            body: one_updated_messages,
+        },
+    ])
+    .await;
+    let client = DevinCloudApi::with_base_url(base, "org-test", "test-token").unwrap();
+    let backend = DevinCloudBackend::new(Some(client), Default::default());
+    let mut state = SessionsSyncState::default();
+    let mut directory = CloudSessionDirectory::default();
+    let mut caches = CloudWorkerCacheSet::default();
+
+    let first = backend
+        .sync_fleet(
+            &SessionsQuery::default(),
+            &mut state,
+            &mut directory,
+            &mut caches,
+            1,
+        )
+        .await
+        .unwrap();
+    assert_eq!(first.directory.sessions, 2);
+    assert_eq!(first.transcripts.len(), 2);
+    assert_eq!(caches.len(), 2);
+
+    let second = backend
+        .sync_fleet(
+            &SessionsQuery::default(),
+            &mut state,
+            &mut directory,
+            &mut caches,
+            1,
+        )
+        .await
+        .unwrap();
+    assert_eq!(second.directory.sessions, 1);
+    assert_eq!(second.transcripts.len(), 1);
+    assert_eq!(second.transcripts[0].0, "devin-one");
+    let cache = caches.get("devin-one").unwrap();
+    let ids: Vec<_> = cache
+        .tail()
+        .messages()
+        .map(|message| message.event_id.as_str())
+        .collect();
+    assert_eq!(ids, ["one-e1", "one-e2"]);
+    assert_eq!(cache.tail().stats().duplicate_messages, 1);
+
+    let failures = server.await.unwrap();
+    assert!(failures.is_empty(), "{failures:?}");
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 5);
+    assert!(requests.iter().all(|request| request.path
+        != "/v3/organizations/org-test/sessions/devin-one"
+        && request.path != "/v3/organizations/org-test/sessions/devin-two"));
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| request.path == one_message_path)
+            .count(),
+        2
+    );
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| request.path == two_message_path)
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn fleet_sync_retries_transcripts_that_failed_or_were_cut_off() {
+    let sessions_path = "/v3/organizations/org-test/sessions?first=200&is_archived=false";
+    let cursor_path =
+        "/v3/organizations/org-test/sessions?first=200&after=cursor-a&is_archived=false";
+    let message_path = "/v3/organizations/org-test/sessions/devin-one/messages?first=200";
+    let first_page = format!(
+        r#"{{"items":[{}],"has_next_page":true,"end_cursor":"cursor-a"}}"#,
+        listed_session_json("devin-one", 100)
+    );
+    let complete_page = format!(
+        r#"{{"items":[{}],"has_next_page":false,"end_cursor":null}}"#,
+        listed_session_json("devin-one", 100)
+    );
+    let empty_page = r#"{"items":[],"has_next_page":false,"end_cursor":null}"#.to_owned();
+    let messages = format!(
+        r#"{{"items":[{}],"has_next_page":false,"end_cursor":null,"total":null}}"#,
+        message("e1", 1)
+    );
+    let (base, _requests, server) = start_server(vec![
+        Route {
+            method: "GET",
+            path: sessions_path.into(),
+            status: 200,
+            body: first_page,
+        },
+        Route {
+            method: "GET",
+            path: cursor_path.into(),
+            status: 500,
+            body: r#"{"title":"scan failed"}"#.into(),
+        },
+        Route {
+            method: "GET",
+            path: sessions_path.into(),
+            status: 200,
+            body: complete_page,
+        },
+        Route {
+            method: "GET",
+            path: message_path.into(),
+            status: 500,
+            body: r#"{"title":"transcript failed"}"#.into(),
+        },
+        Route {
+            method: "GET",
+            path: "*".into(),
+            status: 200,
+            body: empty_page,
+        },
+        Route {
+            method: "GET",
+            path: message_path.into(),
+            status: 200,
+            body: messages,
+        },
+    ])
+    .await;
+    let client = DevinCloudApi::with_base_url(base, "org-test", "test-token").unwrap();
+    let backend = DevinCloudBackend::new(Some(client), Default::default());
+    let mut state = SessionsSyncState::default();
+    let mut directory = CloudSessionDirectory::default();
+    let mut caches = CloudWorkerCacheSet::default();
+
+    assert!(
+        backend
+            .sync_fleet(
+                &SessionsQuery::default(),
+                &mut state,
+                &mut directory,
+                &mut caches,
+                1,
+            )
+            .await
+            .is_err()
+    );
+    let recovered_scan = backend
+        .sync_fleet(
+            &SessionsQuery::default(),
+            &mut state,
+            &mut directory,
+            &mut caches,
+            1,
+        )
+        .await
+        .unwrap();
+    assert_eq!(recovered_scan.transcripts.len(), 1);
+    assert!(recovered_scan.transcripts[0].1.is_err());
+
+    let retried = backend
+        .sync_fleet(
+            &SessionsQuery::default(),
+            &mut state,
+            &mut directory,
+            &mut caches,
+            1,
+        )
+        .await
+        .unwrap();
+    assert_eq!(retried.transcripts.len(), 1);
+    assert!(matches!(
+        retried.transcripts[0].1,
+        Ok(WorkerPollOutcome::Updated { .. })
+    ));
+    assert_eq!(caches.get("devin-one").unwrap().tail().len(), 1);
+    let failures = server.await.unwrap();
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[tokio::test]
+async fn fleet_sync_evicts_archived_workers_without_transcript_requests() {
+    let sessions_path = "/v3/organizations/org-test/sessions?first=200&is_archived=false";
+    let message_path = "/v3/organizations/org-test/sessions/devin-one/messages?first=200";
+    let running = listed_session_json("devin-one", 100);
+    let archived = running.replace("\"is_archived\":false", "\"is_archived\":true");
+    let first_page = format!(r#"{{"items":[{running}],"has_next_page":false,"end_cursor":null}}"#);
+    let archive_page =
+        format!(r#"{{"items":[{archived}],"has_next_page":false,"end_cursor":null}}"#);
+    let messages = format!(
+        r#"{{"items":[{}],"has_next_page":false,"end_cursor":null,"total":null}}"#,
+        message("e1", 1)
+    );
+    let (base, requests, server) = start_server(vec![
+        Route {
+            method: "GET",
+            path: sessions_path.into(),
+            status: 200,
+            body: first_page,
+        },
+        Route {
+            method: "GET",
+            path: message_path.into(),
+            status: 200,
+            body: messages,
+        },
+        Route {
+            method: "GET",
+            path: "*".into(),
+            status: 200,
+            body: archive_page,
+        },
+    ])
+    .await;
+    let client = DevinCloudApi::with_base_url(base, "org-test", "test-token").unwrap();
+    let backend = DevinCloudBackend::new(Some(client), Default::default());
+    let mut state = SessionsSyncState::default();
+    let mut directory = CloudSessionDirectory::default();
+    let mut caches = CloudWorkerCacheSet::default();
+
+    backend
+        .sync_fleet(
+            &SessionsQuery::default(),
+            &mut state,
+            &mut directory,
+            &mut caches,
+            1,
+        )
+        .await
+        .unwrap();
+    assert_eq!(caches.len(), 1);
+    let archived = backend
+        .sync_fleet(
+            &SessionsQuery::default(),
+            &mut state,
+            &mut directory,
+            &mut caches,
+            1,
+        )
+        .await
+        .unwrap();
+    assert!(archived.transcripts.is_empty());
+    assert!(directory.is_empty());
+    assert!(caches.is_empty());
+    let failures = server.await.unwrap();
+    assert!(failures.is_empty(), "{failures:?}");
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    assert!(requests[0].path.contains("is_archived=false"));
+    assert!(!requests[2].path.contains("is_archived="));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn worker_polling_overlaps_independent_workers_with_bounded_concurrency() {
+    const WORKERS: usize = 50;
+    let delay = std::time::Duration::from_millis(20);
+    let (base, server) = start_delayed_session_server(delay, WORKERS * 2).await;
+    let client = DevinCloudApi::with_base_url(base, "org-test", "test-token").unwrap();
+    let snapshot = WorkerStatusSnapshot {
+        updated_at: 10,
+        status: DevinSessionStatus::Running,
+        status_detail: Some(DevinSessionStatusDetail::Working),
+    };
+    let mut caches: Vec<_> = (0..WORKERS)
+        .map(|index| {
+            let mut cache = CloudWorkerCache::default();
+            assert!(cache.begin_session_sync(snapshot));
+            cache.finish_message_sync();
+            (format!("devin-{index}"), cache)
+        })
+        .collect();
+
+    let sequential_start = std::time::Instant::now();
+    for (session_id, cache) in &mut caches {
+        let outcome = client.poll_worker_tail(session_id, cache).await.unwrap();
+        assert!(matches!(outcome, WorkerPollOutcome::Unchanged { .. }));
+    }
+    let sequential = sequential_start.elapsed();
+
+    let parallel_start = std::time::Instant::now();
+    let outcomes = client
+        .poll_workers_tail(
+            caches
+                .iter_mut()
+                .map(|(session_id, cache)| (session_id.as_str(), cache)),
+            WORKERS,
+        )
+        .await;
+    let parallel = parallel_start.elapsed();
+    assert_eq!(outcomes.len(), WORKERS);
+    assert!(
+        outcomes
+            .iter()
+            .all(|(_, outcome)| matches!(outcome, Ok(WorkerPollOutcome::Unchanged { .. })))
+    );
+    println!("sequential={sequential:?} parallel={parallel:?}");
+    assert!(
+        parallel < sequential / 2,
+        "parallel polling took {parallel:?}, sequential took {sequential:?}"
+    );
+    server.await.unwrap();
 }
 
 #[test]

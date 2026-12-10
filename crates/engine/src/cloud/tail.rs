@@ -1,7 +1,7 @@
 use super::types::{DevinSession, DevinSessionStatus, DevinSessionStatusDetail, MessageSource};
 use serde::Deserialize;
 use std::borrow::Cow;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 
 const DEFAULT_MAX_MESSAGES: usize = 128;
@@ -207,7 +207,7 @@ impl From<&DevinSession> for WorkerStatusSnapshot {
 pub struct CloudWorkerCache {
     tail: MessageTail,
     status: Option<WorkerStatusSnapshot>,
-    messages_updated_at: Option<i64>,
+    messages_synced: Option<WorkerStatusSnapshot>,
     message_cursor: Option<String>,
 }
 
@@ -235,15 +235,20 @@ impl CloudWorkerCache {
     /// transcript needs to be synchronized.
     pub fn begin_session_sync(&mut self, snapshot: WorkerStatusSnapshot) -> bool {
         let needs_messages =
-            self.status != Some(snapshot) || self.messages_updated_at != Some(snapshot.updated_at);
+            self.status != Some(snapshot) || self.messages_synced != Some(snapshot);
         self.status = Some(snapshot);
         needs_messages
     }
 
     pub fn finish_message_sync(&mut self) {
         if let Some(status) = self.status {
-            self.messages_updated_at = Some(status.updated_at);
+            self.messages_synced = Some(status);
         }
+    }
+
+    pub fn pending_snapshot(&self) -> Option<WorkerStatusSnapshot> {
+        self.status
+            .filter(|snapshot| self.messages_synced != Some(*snapshot))
     }
 
     pub fn message_cursor(&self) -> Option<&str> {
@@ -252,6 +257,98 @@ impl CloudWorkerCache {
 
     pub fn set_message_cursor(&mut self, cursor: Option<String>) {
         self.message_cursor = cursor;
+    }
+}
+
+/// A fleet of per-worker transcript caches keyed by unique session id.
+///
+/// The vec-backed representation lets bounded-concurrency synchronization borrow
+/// disjoint worker caches mutably without unsafe code or locking. Lookup is linear,
+/// but fleet synchronization already scans the active worker set and cloud fleets
+/// are expected to be far smaller than the organization-wide session directory.
+#[derive(Clone, Debug, Default)]
+pub struct CloudWorkerCacheSet {
+    workers: Vec<(String, CloudWorkerCache)>,
+    indices: HashMap<String, usize>,
+}
+
+impl CloudWorkerCacheSet {
+    pub fn len(&self) -> usize {
+        self.workers.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.workers.is_empty()
+    }
+
+    pub fn get(&self, session_id: &str) -> Option<&CloudWorkerCache> {
+        self.workers
+            .iter()
+            .find(|(id, _)| id == session_id)
+            .map(|(_, cache)| cache)
+    }
+
+    pub fn get_mut(&mut self, session_id: &str) -> Option<&mut CloudWorkerCache> {
+        self.workers
+            .iter_mut()
+            .find(|(id, _)| id == session_id)
+            .map(|(_, cache)| cache)
+    }
+
+    pub fn ensure(&mut self, session_id: &str) -> &mut CloudWorkerCache {
+        if let Some(index) = self.position(session_id) {
+            return &mut self.workers[index].1;
+        }
+        let index = self.workers.len();
+        self.workers
+            .push((session_id.to_owned(), CloudWorkerCache::default()));
+        self.indices.insert(session_id.to_owned(), index);
+        &mut self.workers[index].1
+    }
+
+    pub fn remove(&mut self, session_id: &str) -> Option<CloudWorkerCache> {
+        let index = self.indices.remove(session_id)?;
+        let (_, cache) = self.workers.swap_remove(index);
+        if index < self.workers.len() {
+            let swapped_id = self.workers[index].0.clone();
+            self.indices.insert(swapped_id, index);
+        }
+        Some(cache)
+    }
+
+    pub fn workers(&self) -> &[(String, CloudWorkerCache)] {
+        &self.workers
+    }
+
+    fn position(&self, session_id: &str) -> Option<usize> {
+        self.indices.get(session_id).copied()
+    }
+
+    pub(crate) fn targets_for_changed(
+        &mut self,
+        changed: Vec<(String, WorkerStatusSnapshot)>,
+    ) -> Vec<(String, WorkerStatusSnapshot, &mut CloudWorkerCache)> {
+        let mut changed_map = HashMap::with_capacity(changed.len());
+        let mut missing = Vec::new();
+        for (session_id, snapshot) in changed {
+            if self.position(&session_id).is_none() && !changed_map.contains_key(&session_id) {
+                missing.push(session_id.clone());
+            }
+            changed_map.insert(session_id, snapshot);
+        }
+        for session_id in missing {
+            self.workers.push((session_id, CloudWorkerCache::default()));
+        }
+        let mut changed = changed_map;
+        self.workers
+            .iter_mut()
+            .filter_map(|(session_id, cache)| {
+                changed
+                    .remove(session_id)
+                    .or_else(|| cache.pending_snapshot())
+                    .map(|snapshot| (session_id.clone(), snapshot, cache))
+            })
+            .collect()
     }
 }
 
@@ -708,6 +805,20 @@ mod tests {
     }
 
     #[test]
+    fn cache_set_preserves_keyed_lookup_after_swap_removal() {
+        let mut caches = CloudWorkerCacheSet::default();
+        for index in 0..4 {
+            caches.ensure(&format!("devin-{index}"));
+        }
+        assert!(caches.remove("devin-1").is_some());
+        assert!(caches.get("devin-1").is_none());
+        for index in [0, 2, 3] {
+            assert!(caches.get(&format!("devin-{index}")).is_some());
+        }
+        assert_eq!(caches.len(), 3);
+    }
+
+    #[test]
     fn cache_skips_message_sync_for_an_unchanged_status_fingerprint() {
         let mut cache = CloudWorkerCache::default();
         let snapshot = WorkerStatusSnapshot {
@@ -718,6 +829,13 @@ mod tests {
         assert!(cache.begin_session_sync(snapshot));
         cache.finish_message_sync();
         assert!(!cache.begin_session_sync(snapshot));
+        let same_timestamp_detail_change = WorkerStatusSnapshot {
+            status_detail: Some(DevinSessionStatusDetail::WaitingForUser),
+            ..snapshot
+        };
+        assert!(cache.begin_session_sync(same_timestamp_detail_change));
+        cache.finish_message_sync();
+        assert!(!cache.begin_session_sync(same_timestamp_detail_change));
         let changed = WorkerStatusSnapshot {
             updated_at: 11,
             ..snapshot
