@@ -8,7 +8,7 @@ use super::cli::DevinCloudCli;
 use super::cli::{CliSpawnResult, CloudCliSpawnOptions, CommandSpec, InteractiveCommandOutcome};
 use super::client::CloudError;
 use super::directory::{CloudSessionDirectory, CloudSessionSummary};
-use super::tail::{CloudWorkerCache, CloudWorkerCacheSet, WorkerStatusSnapshot};
+use super::tail::{CloudWorkerCache, CloudWorkerCacheSet, MessageTail, WorkerStatusSnapshot};
 use super::types::{
     CreateSessionRequest, DevinSession, MessageSource, SessionsQuery, SessionsSyncState,
 };
@@ -33,6 +33,11 @@ impl StreamMessageKind {
         }
     }
 }
+
+/// Live streams do not paginate overlapping transcript pages. Their seen ring
+/// only suppresses recently evicted chunk IDs. One ring slot per retained row
+/// avoids aging those IDs out during a full-tail eviction batch.
+const STREAM_SEEN_IDS: usize = 128;
 
 /// Live streaming output projection.
 ///
@@ -146,6 +151,10 @@ fn record_streamed_usage(event: &AcpSessionEvent, usage: &mut HashMap<Arc<str>, 
     }
 }
 
+fn new_stream_cache() -> CloudWorkerCache {
+    CloudWorkerCache::new(MessageTail::default().with_eviction_ring(STREAM_SEEN_IDS))
+}
+
 fn append_streamed_message(
     caches: &mut CloudWorkerCacheSet,
     key_scratch: &mut String,
@@ -159,12 +168,10 @@ fn append_streamed_message(
         return;
     }
     let event_id = write_streamed_event_id(key_scratch, kind, message_id);
-    caches.ensure_shared(session_id).tail_mut().append_live(
-        event_id,
-        source,
-        text,
-        unix_timestamp_now(),
-    );
+    caches
+        .ensure_shared_with(session_id, new_stream_cache)
+        .tail_mut()
+        .append_live(event_id, source, text, unix_timestamp_now());
 }
 
 fn replace_streamed_message(
@@ -177,12 +184,10 @@ fn replace_streamed_message(
     source: MessageSource,
 ) {
     let event_id = write_streamed_event_id(key_scratch, kind, message_id);
-    caches.ensure_shared(session_id).tail_mut().replace_live(
-        event_id,
-        source,
-        text,
-        unix_timestamp_now(),
-    );
+    caches
+        .ensure_shared_with(session_id, new_stream_cache)
+        .tail_mut()
+        .replace_live(event_id, source, text, unix_timestamp_now());
 }
 
 fn write_streamed_event_id<'a>(
@@ -871,6 +876,112 @@ mod tests {
                 .latest()
                 .map(|message| message.text.as_str()),
             Some("new output")
+        );
+    }
+
+    #[test]
+    fn chunks_can_reuse_ids_cleared_by_empty_snapshots() {
+        let mut caches = CloudWorkerCacheSet::default();
+        let mut scratch = String::new();
+        let session_id: Arc<str> = "devin-one".into();
+        append_streamed_message(
+            &mut caches,
+            &mut scratch,
+            &session_id,
+            StreamMessageKind::AgentMessage,
+            "message",
+            "draft",
+            MessageSource::Devin,
+        );
+        replace_streamed_message(
+            &mut caches,
+            &mut scratch,
+            &session_id,
+            StreamMessageKind::AgentMessage,
+            "message",
+            "",
+            MessageSource::Devin,
+        );
+        append_streamed_message(
+            &mut caches,
+            &mut scratch,
+            &session_id,
+            StreamMessageKind::AgentMessage,
+            "message",
+            "new output",
+            MessageSource::Devin,
+        );
+        assert_eq!(
+            caches
+                .get("devin-one")
+                .unwrap()
+                .tail()
+                .latest()
+                .unwrap()
+                .text,
+            "new output"
+        );
+    }
+
+    #[test]
+    fn evicted_stream_chunks_remain_ignored_after_other_messages_arrive() {
+        let mut caches = CloudWorkerCacheSet::default();
+        let mut scratch = String::new();
+        let session_id: Arc<str> = "devin-one".into();
+        append_streamed_message(
+            &mut caches,
+            &mut scratch,
+            &session_id,
+            StreamMessageKind::AgentMessage,
+            "target",
+            "start",
+            MessageSource::Devin,
+        );
+        for index in 0..140 {
+            append_streamed_message(
+                &mut caches,
+                &mut scratch,
+                &session_id,
+                StreamMessageKind::AgentMessage,
+                &format!("message-{index}"),
+                "body",
+                MessageSource::Devin,
+            );
+        }
+        append_streamed_message(
+            &mut caches,
+            &mut scratch,
+            &session_id,
+            StreamMessageKind::AgentMessage,
+            "target",
+            "suffix",
+            MessageSource::Devin,
+        );
+        let cache = caches.get("devin-one").unwrap();
+        assert!(
+            !cache
+                .tail()
+                .messages()
+                .any(|message| message.text == "suffix")
+        );
+    }
+
+    #[test]
+    fn stream_caches_use_compact_seen_rings() {
+        let mut caches = CloudWorkerCacheSet::default();
+        let mut scratch = String::new();
+        append_streamed_message(
+            &mut caches,
+            &mut scratch,
+            &"devin-one".into(),
+            StreamMessageKind::AgentMessage,
+            "message",
+            "hello",
+            MessageSource::Devin,
+        );
+        assert_eq!(
+            caches.get("devin-one").unwrap().tail().seen_id_limit(),
+            STREAM_SEEN_IDS
         );
     }
 

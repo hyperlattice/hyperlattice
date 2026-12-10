@@ -45,6 +45,7 @@ pub struct MessageTail {
     max_bytes: usize,
     max_message_bytes: usize,
     max_seen_ids: usize,
+    eviction_ring: bool,
     messages: VecDeque<TailMessage>,
     retired: Vec<TailMessage>,
     retired_capacity: usize,
@@ -83,6 +84,7 @@ impl MessageTail {
             max_bytes: max_bytes.max(1),
             max_message_bytes: max_message_bytes.max(1),
             max_seen_ids: DEFAULT_SEEN_IDS,
+            eviction_ring: false,
             messages: VecDeque::new(),
             retired: Vec::new(),
             retired_capacity: 0,
@@ -95,6 +97,19 @@ impl MessageTail {
             seen_messages: 0,
             duplicate_messages: 0,
         }
+    }
+
+    /// Uses the seen ring as a bounded record of recently evicted live IDs
+    /// rather than a first-seen transcript-overlap filter.
+    pub(crate) fn with_eviction_ring(mut self, max_seen_ids: usize) -> Self {
+        self.max_seen_ids = max_seen_ids.max(1);
+        self.eviction_ring = true;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seen_id_limit(&self) -> usize {
+        self.max_seen_ids
     }
 
     pub fn push(
@@ -119,13 +134,7 @@ impl MessageTail {
             .bytes
             .saturating_add(event_id.len())
             .saturating_add(text.len());
-        self.seen_hashes.insert(hash);
-        self.seen_order.push_back(hash);
-        while self.seen_order.len() > self.max_seen_ids {
-            if let Some(old) = self.seen_order.pop_front() {
-                self.seen_hashes.remove(&old);
-            }
-        }
+        self.remember_first_seen(hash);
         let mut slot = self.take_retired_slot();
         slot.event_id.clear();
         Self::prepare_retained_text(&mut slot.event_id, event_id.len());
@@ -184,13 +193,7 @@ impl MessageTail {
             return false;
         }
         self.seen_messages = self.seen_messages.saturating_add(1);
-        self.seen_hashes.insert(hash);
-        self.seen_order.push_back(hash);
-        while self.seen_order.len() > self.max_seen_ids {
-            if let Some(old) = self.seen_order.pop_front() {
-                self.seen_hashes.remove(&old);
-            }
-        }
+        self.remember_first_seen(hash);
 
         let text = clip_text(text, self.max_message_bytes);
         self.bytes = self
@@ -246,15 +249,13 @@ impl MessageTail {
             self.rebuild_live_positions();
             return true;
         }
-        if !self.seen_hashes.contains(&hash) {
+        let was_seen = self.seen_hashes.contains(&hash);
+        if self.eviction_ring {
+            self.forget_seen(hash);
+        }
+        if !was_seen {
             self.seen_messages = self.seen_messages.saturating_add(1);
-            self.seen_hashes.insert(hash);
-            self.seen_order.push_back(hash);
-            while self.seen_order.len() > self.max_seen_ids {
-                if let Some(old) = self.seen_order.pop_front() {
-                    self.seen_hashes.remove(&old);
-                }
-            }
+            self.remember_first_seen(hash);
         }
         if let Some(position) = self.live_position(event_id, hash) {
             if let Some(message) = self.messages.get_mut(position) {
@@ -336,6 +337,30 @@ impl MessageTail {
         }
     }
 
+    fn remember_first_seen(&mut self, hash: u64) {
+        if self.eviction_ring {
+            return;
+        }
+        self.seen_hashes.insert(hash);
+        self.seen_order.push_back(hash);
+        while self.seen_order.len() > self.max_seen_ids {
+            if let Some(old) = self.seen_order.pop_front() {
+                self.seen_hashes.remove(&old);
+            }
+        }
+    }
+
+    fn remember_evicted(&mut self, hash: u64) {
+        self.seen_order.retain(|seen| *seen != hash);
+        self.seen_hashes.insert(hash);
+        self.seen_order.push_back(hash);
+        while self.seen_order.len() > self.max_seen_ids {
+            if let Some(old) = self.seen_order.pop_front() {
+                self.seen_hashes.remove(&old);
+            }
+        }
+    }
+
     fn forget_seen(&mut self, hash: u64) {
         if self.seen_hashes.remove(&hash) {
             self.seen_order.retain(|seen| *seen != hash);
@@ -367,7 +392,11 @@ impl MessageTail {
             self.bytes = self
                 .bytes
                 .saturating_sub(message.event_id.len() + message.text.len());
-            self.live_positions.remove(&event_hash(&message.event_id));
+            let hash = event_hash(&message.event_id);
+            self.live_positions.remove(&hash);
+            if self.eviction_ring {
+                self.remember_evicted(hash);
+            }
             self.base_position = self.base_position.saturating_add(1);
             self.retire_slot(message);
         }
@@ -555,12 +584,22 @@ impl CloudWorkerCacheSet {
     }
 
     pub(crate) fn ensure_shared(&mut self, key: &Arc<str>) -> &mut CloudWorkerCache {
+        self.ensure_shared_with(key, CloudWorkerCache::default)
+    }
+
+    pub(crate) fn ensure_shared_with<F>(
+        &mut self,
+        key: &Arc<str>,
+        make_cache: F,
+    ) -> &mut CloudWorkerCache
+    where
+        F: FnOnce() -> CloudWorkerCache,
+    {
         if let Some(index) = self.position(key) {
             return &mut self.workers[index].1;
         }
         let index = self.workers.len();
-        self.workers
-            .push((key.clone(), CloudWorkerCache::default()));
+        self.workers.push((key.clone(), make_cache()));
         self.indices.insert(key.clone(), index);
         &mut self.workers[index].1
     }
