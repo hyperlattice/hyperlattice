@@ -643,6 +643,8 @@ pub fn commands() -> Vec<CommandSpec> {
         ("session.fork", "Session: fork into a new branch session"),
         ("session.clone", "Session: clone active session"),
         ("session.side", "Session: open a side chat"),
+        ("session.parent", "Session: open the parent chat"),
+        ("session.children", "Session: open a linked child chat"),
         (
             "session.compare",
             "Session: compare one prompt across every signed-in account",
@@ -2658,6 +2660,43 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                 .map(str::to_owned);
             vec![engine(EngineCommand::CreateSideSession { parent })]
         }),
+        "session.parent" => target_session(state, &command)
+            .and_then(|session| state.model.session(session))
+            .map(|meta| match meta.parent {
+                Some(parent) if state.model.session(parent).is_some() => {
+                    vec![Action::SelectSession(parent)]
+                }
+                Some(_) => vec![notice(
+                    NoticeLevel::Warning,
+                    "The parent chat no longer exists.",
+                )],
+                None => vec![notice(NoticeLevel::Info, "This chat has no parent.")],
+            }),
+        "session.children" => target_session(state, &command)
+            .and_then(|session| state.model.session(session).map(|meta| (session, meta)))
+            .map(|(session, meta)| {
+                let mut children: Vec<_> = state
+                    .model
+                    .sessions()
+                    .filter(|child| child.parent == Some(session) && !child.archived)
+                    .collect();
+                children.sort_by_key(|child| std::cmp::Reverse(child.updated_at));
+                if children.is_empty() {
+                    return vec![notice(NoticeLevel::Info, "This chat has no child chats.")];
+                }
+                let items = children.into_iter().map(|child| {
+                    picker::Item::new(child.id.to_string(), &child.title)
+                        .detail(format!("{} ago", ui::age(state.model.now, child.updated_at)))
+                });
+                vec![Action::OpenPicker(picker::Spec {
+                    title: format!("Child chats of {}", meta.title),
+                    kind: picker::Kind::Search {
+                        items: items.collect(),
+                        initial: String::new(),
+                    },
+                    purpose: Purpose::OpenSession,
+                })]
+            }),
         "session.name" => command_session_meta(state, &command).map(|meta| {
             if let Some(title) = command.arg.filter(|arg| !arg.trim().is_empty()) {
                 vec![engine(EngineCommand::RenameSession {
@@ -3842,7 +3881,7 @@ fn on_picked(state: &mut AppState, purpose: Purpose, value: String) -> Vec<Actio
             .ok()
             .map(|session| start_recall_load(state, session))
             .unwrap_or_default(),
-        Purpose::GlobalSearchResult | Purpose::ResumeSession => {
+        Purpose::GlobalSearchResult | Purpose::ResumeSession | Purpose::OpenSession => {
             vec![Action::Command(Command::with_arg("session.select", value))]
         }
         Purpose::UnarchiveSession => value
@@ -6113,6 +6152,66 @@ mod tests {
             e,
             Effect::SaveKeybinding { key, .. } if key == "f9"
         )));
+    }
+
+    #[test]
+    fn lineage_commands_open_parent_and_child_chats() {
+        let mut state = booted(120, 30);
+        let parent = state.model.active.expect("active session");
+        let parent_meta = state.model.session(parent).unwrap().clone();
+        let mut older = parent_meta.clone();
+        older.id = SessionId::from_u128(0x201);
+        older.title = "Older child".into();
+        older.parent = Some(parent);
+        older.updated_at = parent_meta.updated_at + chrono::Duration::seconds(1);
+        let mut newer = parent_meta.clone();
+        newer.id = SessionId::from_u128(0x202);
+        newer.title = "Newer child".into();
+        newer.parent = Some(parent);
+        newer.updated_at = parent_meta.updated_at + chrono::Duration::seconds(2);
+        for child in [older.clone(), newer.clone()] {
+            update(
+                &mut state,
+                Action::Engine(EngineEvent::SessionUpserted(child)),
+            );
+        }
+
+        type_text(&mut state, "/children");
+        press(&mut state, "enter");
+        let screen = render(&state);
+        assert!(screen.contains("Child chats"), "{screen}");
+        assert!(screen.contains("Newer child"), "{screen}");
+        assert!(screen.contains("Older child"), "{screen}");
+        press(&mut state, "enter");
+        assert_eq!(state.model.active, Some(newer.id));
+
+        type_text(&mut state, "/parent");
+        press(&mut state, "enter");
+        assert_eq!(state.model.active, Some(parent));
+    }
+
+    #[test]
+    fn lineage_commands_report_missing_links() {
+        let mut state = booted(120, 30);
+        let parent = state.model.active.expect("active session");
+        type_text(&mut state, "/parent");
+        press(&mut state, "enter");
+        assert!(render(&state).contains("This chat has no parent."));
+        type_text(&mut state, "/children");
+        press(&mut state, "enter");
+        assert!(render(&state).contains("This chat has no child chats."));
+
+        let mut orphan = state.model.session(parent).unwrap().clone();
+        orphan.id = SessionId::from_u128(0x211);
+        orphan.parent = Some(SessionId::from_u128(0xDEAD));
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionUpserted(orphan.clone())),
+        );
+        update(&mut state, Action::SelectSession(orphan.id));
+        type_text(&mut state, "/parent");
+        press(&mut state, "enter");
+        assert!(render(&state).contains("The parent chat no longer exists."));
     }
 
     #[test]

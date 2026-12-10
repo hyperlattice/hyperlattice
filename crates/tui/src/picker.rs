@@ -79,6 +79,7 @@ pub enum Purpose {
         project: ProjectId,
     },
     ResumeSession,
+    OpenSession,
     GlobalSearch,
     GlobalSearchResult,
     Recall,
