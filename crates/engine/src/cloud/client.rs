@@ -358,6 +358,7 @@ impl DevinCloudApi {
         }
 
         let mut pages = 0usize;
+        let mut oversized_items = 0usize;
         let mut after = cache.message_cursor().map(str::to_owned);
         loop {
             let page_start = after.clone();
@@ -365,6 +366,7 @@ impl DevinCloudApi {
                 .stream_messages_page(session_id, page_start.as_deref(), cache.tail_mut())
                 .await?;
             pages = pages.saturating_add(1);
+            oversized_items = oversized_items.saturating_add(page.oversized_items);
             if page.has_next_page {
                 after = page.end_cursor.clone();
                 if after.is_none() {
@@ -381,6 +383,7 @@ impl DevinCloudApi {
         Ok(WorkerPollOutcome::Updated {
             snapshot,
             pages,
+            oversized_items,
             tail: cache.tail().stats(),
         })
     }
@@ -517,6 +520,7 @@ pub enum WorkerPollOutcome {
     Updated {
         snapshot: WorkerStatusSnapshot,
         pages: usize,
+        oversized_items: usize,
         tail: super::tail::TailStats,
     },
 }

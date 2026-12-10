@@ -670,6 +670,52 @@ async fn fleet_sync_uses_directory_snapshots_without_per_worker_status_requests(
 }
 
 #[tokio::test]
+async fn transcript_sync_bounds_and_reports_oversized_message_objects() {
+    let huge_message = "x".repeat(128 * 1024);
+    let page = format!(
+        r#"{{"items":[{{"event_id":"huge","source":"devin","message":"{huge_message}","created_at":1}},{}],"has_next_page":false,"end_cursor":null}}"#,
+        message("small", 2)
+    );
+    let session_path = "/v3/organizations/org-test/sessions/devin-one";
+    let message_path = "/v3/organizations/org-test/sessions/devin-one/messages?first=200";
+    let (base, _requests, server) = start_server(vec![
+        Route {
+            method: "GET",
+            path: session_path.into(),
+            status: 200,
+            body: session_json(10),
+        },
+        Route {
+            method: "GET",
+            path: message_path.into(),
+            status: 200,
+            body: page,
+        },
+    ])
+    .await;
+    let client = DevinCloudApi::with_base_url(base, "org-test", "test-token").unwrap();
+    let mut cache = CloudWorkerCache::default();
+    let outcome = client
+        .poll_worker_tail("devin-one", &mut cache)
+        .await
+        .unwrap();
+    assert!(matches!(
+        outcome,
+        WorkerPollOutcome::Updated {
+            oversized_items: 1,
+            ..
+        }
+    ));
+    let ids: Vec<_> = cache
+        .tail()
+        .messages()
+        .map(|message| message.event_id.as_str())
+        .collect();
+    assert_eq!(ids, ["small"]);
+    assert!(server.await.unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn fleet_sync_retries_transcripts_that_failed_or_were_cut_off() {
     let sessions_path = "/v3/organizations/org-test/sessions?first=200&is_archived=false";
     let cursor_path =
