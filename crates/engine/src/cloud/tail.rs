@@ -1,4 +1,7 @@
-use super::types::{DevinSession, DevinSessionStatus, DevinSessionStatusDetail, MessageSource};
+use super::types::{
+    CloudWorkerState, DevinSession, DevinSessionStatus, DevinSessionStatusDetail, MessageSource,
+    cloud_worker_state,
+};
 use serde::Deserialize;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -42,6 +45,7 @@ pub struct MessageTail {
     max_bytes: usize,
     max_message_bytes: usize,
     max_seen_ids: usize,
+    eviction_ring: bool,
     messages: VecDeque<TailMessage>,
     retired: Vec<TailMessage>,
     retired_capacity: usize,
@@ -80,6 +84,7 @@ impl MessageTail {
             max_bytes: max_bytes.max(1),
             max_message_bytes: max_message_bytes.max(1),
             max_seen_ids: DEFAULT_SEEN_IDS,
+            eviction_ring: false,
             messages: VecDeque::new(),
             retired: Vec::new(),
             retired_capacity: 0,
@@ -92,6 +97,19 @@ impl MessageTail {
             seen_messages: 0,
             duplicate_messages: 0,
         }
+    }
+
+    /// Uses the seen ring as a bounded record of recently evicted live IDs
+    /// rather than a first-seen transcript-overlap filter.
+    pub(crate) fn with_eviction_ring(mut self, max_seen_ids: usize) -> Self {
+        self.max_seen_ids = max_seen_ids.max(1);
+        self.eviction_ring = true;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seen_id_limit(&self) -> usize {
+        self.max_seen_ids
     }
 
     pub fn push(
@@ -116,13 +134,7 @@ impl MessageTail {
             .bytes
             .saturating_add(event_id.len())
             .saturating_add(text.len());
-        self.seen_hashes.insert(hash);
-        self.seen_order.push_back(hash);
-        while self.seen_order.len() > self.max_seen_ids {
-            if let Some(old) = self.seen_order.pop_front() {
-                self.seen_hashes.remove(&old);
-            }
-        }
+        self.remember_first_seen(hash);
         let mut slot = self.take_retired_slot();
         slot.event_id.clear();
         Self::prepare_retained_text(&mut slot.event_id, event_id.len());
@@ -181,13 +193,7 @@ impl MessageTail {
             return false;
         }
         self.seen_messages = self.seen_messages.saturating_add(1);
-        self.seen_hashes.insert(hash);
-        self.seen_order.push_back(hash);
-        while self.seen_order.len() > self.max_seen_ids {
-            if let Some(old) = self.seen_order.pop_front() {
-                self.seen_hashes.remove(&old);
-            }
-        }
+        self.remember_first_seen(hash);
 
         let text = clip_text(text, self.max_message_bytes);
         self.bytes = self
@@ -243,15 +249,13 @@ impl MessageTail {
             self.rebuild_live_positions();
             return true;
         }
-        if !self.seen_hashes.contains(&hash) {
+        let was_seen = self.seen_hashes.contains(&hash);
+        if self.eviction_ring {
+            self.forget_seen(hash);
+        }
+        if !was_seen {
             self.seen_messages = self.seen_messages.saturating_add(1);
-            self.seen_hashes.insert(hash);
-            self.seen_order.push_back(hash);
-            while self.seen_order.len() > self.max_seen_ids {
-                if let Some(old) = self.seen_order.pop_front() {
-                    self.seen_hashes.remove(&old);
-                }
-            }
+            self.remember_first_seen(hash);
         }
         if let Some(position) = self.live_position(event_id, hash) {
             if let Some(message) = self.messages.get_mut(position) {
@@ -287,6 +291,26 @@ impl MessageTail {
         true
     }
 
+    /// Releases hidden reuse capacity once a worker reaches a terminal or idle synced
+    /// state. Retained output remains intact, but terminal workers no longer
+    /// carry the slack needed for efficient append reuse.
+    pub(crate) fn compact_inactive(&mut self) {
+        for message in &mut self.messages {
+            if message.event_id.capacity() > message.event_id.len() {
+                message.event_id.shrink_to(message.event_id.len());
+            }
+            if message.text.capacity() > message.text.len() {
+                message.text.shrink_to(message.text.len());
+            }
+        }
+        self.retired = Vec::new();
+        self.retired_capacity = 0;
+        self.messages.shrink_to_fit();
+        self.seen_hashes.shrink_to_fit();
+        self.seen_order.shrink_to_fit();
+        self.live_positions.shrink_to_fit();
+    }
+
     fn take_retired_slot(&mut self) -> TailMessage {
         let Some(slot) = self.retired.pop() else {
             return TailMessage::default();
@@ -310,6 +334,30 @@ impl MessageTail {
     fn prepare_retained_text(value: &mut String, needed: usize) {
         if value.capacity() > needed.saturating_mul(2).max(256) {
             value.shrink_to(needed);
+        }
+    }
+
+    fn remember_first_seen(&mut self, hash: u64) {
+        if self.eviction_ring {
+            return;
+        }
+        self.seen_hashes.insert(hash);
+        self.seen_order.push_back(hash);
+        while self.seen_order.len() > self.max_seen_ids {
+            if let Some(old) = self.seen_order.pop_front() {
+                self.seen_hashes.remove(&old);
+            }
+        }
+    }
+
+    fn remember_evicted(&mut self, hash: u64) {
+        self.seen_order.retain(|seen| *seen != hash);
+        self.seen_hashes.insert(hash);
+        self.seen_order.push_back(hash);
+        while self.seen_order.len() > self.max_seen_ids {
+            if let Some(old) = self.seen_order.pop_front() {
+                self.seen_hashes.remove(&old);
+            }
         }
     }
 
@@ -344,7 +392,11 @@ impl MessageTail {
             self.bytes = self
                 .bytes
                 .saturating_sub(message.event_id.len() + message.text.len());
-            self.live_positions.remove(&event_hash(&message.event_id));
+            let hash = event_hash(&message.event_id);
+            self.live_positions.remove(&hash);
+            if self.eviction_ring {
+                self.remember_evicted(hash);
+            }
             self.base_position = self.base_position.saturating_add(1);
             self.retire_slot(message);
         }
@@ -464,6 +516,18 @@ impl CloudWorkerCache {
     pub fn finish_message_sync(&mut self) {
         if let Some(status) = self.status {
             self.messages_synced = Some(status);
+            let inactive = matches!(
+                cloud_worker_state(status.status, status.status_detail),
+                CloudWorkerState::WaitingForApproval
+                    | CloudWorkerState::WaitingForInput
+                    | CloudWorkerState::Done
+                    | CloudWorkerState::Failed
+                    | CloudWorkerState::Cancelled
+                    | CloudWorkerState::Suspended
+            );
+            if inactive {
+                self.tail.compact_inactive();
+            }
         }
     }
 
@@ -516,17 +580,27 @@ impl CloudWorkerCacheSet {
         if let Some(index) = self.position(session_id) {
             return &mut self.workers[index].1;
         }
-        self.ensure_shared(session_id.into())
+        self.ensure_shared(&session_id.into())
     }
 
-    pub(crate) fn ensure_shared(&mut self, key: Arc<str>) -> &mut CloudWorkerCache {
-        if let Some(index) = self.position(&key) {
+    pub(crate) fn ensure_shared(&mut self, key: &Arc<str>) -> &mut CloudWorkerCache {
+        self.ensure_shared_with(key, CloudWorkerCache::default)
+    }
+
+    pub(crate) fn ensure_shared_with<F>(
+        &mut self,
+        key: &Arc<str>,
+        make_cache: F,
+    ) -> &mut CloudWorkerCache
+    where
+        F: FnOnce() -> CloudWorkerCache,
+    {
+        if let Some(index) = self.position(key) {
             return &mut self.workers[index].1;
         }
         let index = self.workers.len();
-        self.workers
-            .push((key.clone(), CloudWorkerCache::default()));
-        self.indices.insert(key, index);
+        self.workers.push((key.clone(), make_cache()));
+        self.indices.insert(key.clone(), index);
         &mut self.workers[index].1
     }
 
@@ -650,6 +724,11 @@ pub struct MessagePageParser {
     items_arr_depth: usize,
     item: Option<Vec<u8>>,
     item_overflow: bool,
+    // While true, the active object exists only in the caller's current input
+    // slice. If the object crosses a slice boundary, the partial prefix is
+    // copied once and later bytes use the normal incremental copy path.
+    item_deferred: bool,
+    item_start: usize,
     max_item_bytes: usize,
     spare_item: Option<Vec<u8>>,
     active_string: Option<Vec<u8>>,
@@ -682,6 +761,8 @@ impl MessagePageParser {
             items_arr_depth: 0,
             item: None,
             item_overflow: false,
+            item_deferred: false,
+            item_start: 0,
             max_item_bytes: MAX_MESSAGE_OBJECT_BYTES,
             spare_item: None,
             active_string: None,
@@ -716,6 +797,7 @@ impl MessagePageParser {
     where
         F: FnMut(&[u8]) -> Result<(), String>,
     {
+        let chunk_base = self.offset;
         let mut position = 0;
         while position < bytes.len() {
             if self.in_string && !self.escaped {
@@ -732,10 +814,13 @@ impl MessagePageParser {
                 position += special;
             }
             let byte = bytes[position];
-            self.feed_byte(byte, parse_item)?;
+            if self.feed_byte(byte)? {
+                self.finish_item(bytes, chunk_base, position, parse_item)?;
+            }
             self.offset = self.offset.saturating_add(1);
             position += 1;
         }
+        self.flush_deferred_item(bytes, chunk_base);
         Ok(())
     }
 
@@ -751,6 +836,9 @@ impl MessagePageParser {
     }
 
     fn push_item_byte(&mut self, byte: u8) {
+        if self.item_deferred {
+            return;
+        }
         if let Some(item) = &mut self.item {
             if item.len() < self.max_item_bytes {
                 item.push(byte);
@@ -761,6 +849,13 @@ impl MessagePageParser {
     }
 
     fn append_item_slice(&mut self, bytes: &[u8]) {
+        if self.item_deferred {
+            return;
+        }
+        self.append_item_slice_inner(bytes);
+    }
+
+    fn append_item_slice_inner(&mut self, bytes: &[u8]) {
         if let Some(item) = &mut self.item {
             let remaining = self.max_item_bytes.saturating_sub(item.len());
             let kept = remaining.min(bytes.len());
@@ -769,6 +864,48 @@ impl MessagePageParser {
                 self.item_overflow = true;
             }
         }
+    }
+
+    fn flush_deferred_item(&mut self, bytes: &[u8], chunk_base: usize) {
+        if !self.item_deferred {
+            return;
+        }
+        let start = self.item_start.saturating_sub(chunk_base);
+        debug_assert!(start <= bytes.len());
+        self.item_deferred = false;
+        self.append_item_slice_inner(&bytes[start.min(bytes.len())..]);
+    }
+
+    fn finish_item<F>(
+        &mut self,
+        bytes: &[u8],
+        chunk_base: usize,
+        end_position: usize,
+        parse_item: &mut F,
+    ) -> Result<(), MessageParseError>
+    where
+        F: FnMut(&[u8]) -> Result<(), String>,
+    {
+        let mut item = self.item.take().expect("item is present while feeding it");
+        let direct_start = self.item_start.saturating_sub(chunk_base);
+        let direct = self.item_deferred && self.item_start >= chunk_base;
+        let direct_len = end_position.saturating_add(1).saturating_sub(direct_start);
+        if self.item_overflow || (direct && direct_len > self.max_item_bytes) {
+            self.oversized_items = self.oversized_items.saturating_add(1);
+        } else if direct {
+            parse_item(&bytes[direct_start..=end_position])
+                .map_err(|message| self.error(message))?;
+        } else {
+            debug_assert!(!self.item_deferred);
+            parse_item(&item).map_err(|message| self.error(message))?;
+        }
+        self.items_seen = self.items_seen.saturating_add(1);
+        self.item_overflow = false;
+        self.item_deferred = false;
+        self.item_start = 0;
+        item.clear();
+        self.spare_item = Some(item);
+        Ok(())
     }
 
     pub fn finish(self) -> Result<MessagePageMetadata, MessageParseError> {
@@ -803,10 +940,7 @@ impl MessagePageParser {
         }
     }
 
-    fn feed_byte<F>(&mut self, byte: u8, parse_item: &mut F) -> Result<(), MessageParseError>
-    where
-        F: FnMut(&[u8]) -> Result<(), String>,
-    {
+    fn feed_byte(&mut self, byte: u8) -> Result<bool, MessageParseError> {
         if self.in_string {
             self.push_item_byte(byte);
             if let Some(active) = &mut self.active_string {
@@ -829,7 +963,7 @@ impl MessagePageParser {
                     _ => {}
                 }
             }
-            return Ok(());
+            return Ok(false);
         }
 
         if self.literal.is_some() {
@@ -840,7 +974,7 @@ impl MessagePageParser {
                     if let Some(item) = &mut self.item {
                         item.push(byte);
                     }
-                    return Ok(());
+                    return Ok(false);
                 }
             } else {
                 let literal = self.literal.as_mut().expect("literal checked above");
@@ -848,20 +982,20 @@ impl MessagePageParser {
                     return Err(self.error("oversized scalar value"));
                 }
                 literal.push(byte);
-                return Ok(());
+                return Ok(false);
             }
         }
 
         if byte.is_ascii_whitespace() {
             self.push_item_byte(byte);
-            return Ok(());
+            return Ok(false);
         }
 
         self.resolve_pending_string(byte)?;
 
         if self.can_capture_literal(byte) {
             self.literal = Some(vec![byte]);
-            return Ok(());
+            return Ok(false);
         }
 
         if byte == b'"' {
@@ -871,27 +1005,27 @@ impl MessagePageParser {
             if self.item.is_none() && self.at_top_level() {
                 self.active_string = Some(vec![byte]);
             }
-            return Ok(());
+            return Ok(false);
         }
 
         if self.in_items {
             if self.item.is_some() {
-                self.feed_item_byte(byte, parse_item)?;
-                return Ok(());
+                return self.feed_item_byte(byte);
             }
             if byte == b'{' && self.obj_depth == 1 && self.arr_depth == self.items_arr_depth {
-                let mut item = self.spare_item.take().unwrap_or_default();
-                item.push(byte);
+                let item = self.spare_item.take().unwrap_or_default();
                 self.item = Some(item);
                 self.item_overflow = false;
+                self.item_deferred = true;
+                self.item_start = self.offset;
                 self.obj_depth = self.obj_depth.saturating_add(1);
-                return Ok(());
+                return Ok(false);
             }
             if byte == b']' && self.arr_depth == self.items_arr_depth {
                 self.arr_depth = self.arr_depth.saturating_sub(1);
                 self.in_items = false;
                 self.current_key = None;
-                return Ok(());
+                return Ok(false);
             }
         }
 
@@ -922,7 +1056,7 @@ impl MessagePageParser {
             }
             _ => {}
         }
-        Ok(())
+        Ok(false)
     }
 
     fn at_top_level(&self) -> bool {
@@ -990,10 +1124,7 @@ impl MessagePageParser {
         Ok(())
     }
 
-    fn feed_item_byte<F>(&mut self, byte: u8, parse_item: &mut F) -> Result<(), MessageParseError>
-    where
-        F: FnMut(&[u8]) -> Result<(), String>,
-    {
+    fn feed_item_byte(&mut self, byte: u8) -> Result<bool, MessageParseError> {
         self.push_item_byte(byte);
         match byte {
             b'{' => {
@@ -1002,16 +1133,7 @@ impl MessagePageParser {
             b'}' => {
                 self.obj_depth = self.obj_depth.saturating_sub(1);
                 if self.obj_depth == 1 {
-                    let mut item = self.item.take().expect("item is present while feeding it");
-                    if self.item_overflow {
-                        self.oversized_items = self.oversized_items.saturating_add(1);
-                    } else {
-                        parse_item(&item).map_err(|message| self.error(message))?;
-                    }
-                    self.items_seen = self.items_seen.saturating_add(1);
-                    self.item_overflow = false;
-                    item.clear();
-                    self.spare_item = Some(item);
+                    return Ok(true);
                 }
             }
             b'[' => {
@@ -1022,7 +1144,7 @@ impl MessagePageParser {
             }
             _ => {}
         }
-        Ok(())
+        Ok(false)
     }
 }
 
@@ -1119,6 +1241,21 @@ mod tests {
                 .unwrap_or(false)
         );
         parser.feed(&page.as_bytes()[split..], &mut tail).unwrap();
+        let metadata = parser.finish().unwrap();
+        assert_eq!(metadata.items_seen, 1);
+        assert_eq!(metadata.oversized_items, 1);
+        assert!(tail.is_empty());
+    }
+
+    #[test]
+    fn oversized_single_chunk_objects_are_reported_without_copying() {
+        let huge_message = "x".repeat(MAX_MESSAGE_OBJECT_BYTES * 2);
+        let page = format!(
+            r#"{{"items":[{{"event_id":"huge","source":"devin","message":"{huge_message}","created_at":10}}],"has_next_page":false}}"#
+        );
+        let mut parser = MessagePageParser::new();
+        let mut tail = MessageTail::default();
+        parser.feed(page.as_bytes(), &mut tail).unwrap();
         let metadata = parser.finish().unwrap();
         assert_eq!(metadata.items_seen, 1);
         assert_eq!(metadata.oversized_items, 1);
@@ -1223,6 +1360,31 @@ mod tests {
         caches.ensure("devin-one");
         assert_eq!(caches.len(), 1);
         assert!(caches.get("devin-one").is_some());
+    }
+
+    #[test]
+    fn inactive_message_sync_releases_hidden_reuse_capacity() {
+        let mut cache = CloudWorkerCache::new(MessageTail::with_message_limit(2, 4096, 1024));
+        for index in 0..3 {
+            cache.tail_mut().push(
+                &format!("event-{index}"),
+                MessageSource::Devin,
+                &"x".repeat(1024),
+                index as i64,
+            );
+        }
+        assert!(cache.tail.retired_capacity > 0);
+        let snapshot = WorkerStatusSnapshot {
+            updated_at: 10,
+            status: DevinSessionStatus::Running,
+            status_detail: Some(DevinSessionStatusDetail::Finished),
+        };
+        cache.begin_session_sync(snapshot);
+        cache.finish_message_sync();
+        assert_eq!(cache.tail.retired_capacity, 0);
+        assert!(cache.tail.messages().all(|message| {
+            message.event_id.capacity() < 256 && message.text.capacity() <= message.text.len()
+        }));
     }
 
     #[test]

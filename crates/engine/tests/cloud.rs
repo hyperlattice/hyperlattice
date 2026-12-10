@@ -993,6 +993,35 @@ async fn fleet_driver_tracks_spawned_workers_before_directory_indexing() {
     assert!(failures.is_empty(), "{failures:?}");
 }
 
+#[tokio::test]
+async fn fleet_driver_configured_api_spawn_updates_projection() {
+    let sessions_path = "/v3/organizations/org-test/sessions";
+    let (base, requests, server) = start_server(vec![Route {
+        method: "POST",
+        path: sessions_path.into(),
+        status: 200,
+        body: session_json(100),
+    }])
+    .await;
+    let client = DevinCloudApi::with_base_url(base, "org-test", "test-token").unwrap();
+    let backend = DevinCloudBackend::new(Some(client), Default::default());
+    let mut driver = CloudFleetDriver::new(backend, SessionsQuery::default());
+    let mut request = CreateSessionRequest::new("fix the flaky test");
+    request.title = Some("flaky test".into());
+    request.tags = Some(vec!["orchestrated".into()]);
+    request.max_acu_limit = Some(25);
+
+    let session = driver.spawn_api_request(&request).await.unwrap();
+    assert_eq!(session.session_id, "devin-one");
+    assert_eq!(driver.workers().count(), 1);
+    assert!(driver.cache("devin-one").is_some());
+    let body = requests.lock().unwrap()[0].body.clone();
+    assert!(body.contains("\"title\":\"flaky test\""));
+    assert!(body.contains("\"max_acu_limit\":25"));
+    let failures = server.await.unwrap();
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn fleet_driver_reconciles_after_interactive_attach_exits() {

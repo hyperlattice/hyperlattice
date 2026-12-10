@@ -319,7 +319,7 @@ impl DevinCloudBackend {
             ))?
             .scan_changed_sessions(&directory_scan_query(query, state), state, |session| {
                 if include(&session) {
-                    directory.observe(&session);
+                    directory.observe_scan(session);
                 } else {
                     directory.remove(&session.session_id);
                 }
@@ -386,7 +386,7 @@ impl DevinCloudBackend {
                     let snapshot = WorkerStatusSnapshot::from(&session);
                     if let Some(session_id) = directory.observe_scan(session) {
                         caches
-                            .ensure_shared(session_id.clone())
+                            .ensure_shared(&session_id)
                             .begin_session_sync(snapshot);
                         if !changed.contains_key(&session_id) {
                             changed_order.push(session_id.clone());
