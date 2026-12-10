@@ -8,8 +8,8 @@ use crate::render::{
 };
 use crate::wire::{
     self, AttachAccept, ClipboardContents, CreatedPane, CreatedSession, Frame, MAX_CLIPBOARD_BYTES,
-    PaneCwdResult, RenameResult, Request, RequestEnvelope, Response, ResponseEnvelope,
-    ServerStatus, WaitResult,
+    PaneCwdResult, PaneListResult, RenameResult, Request, RequestEnvelope, Response,
+    ResponseEnvelope, ServerStatus, WaitResult,
 };
 use base64::Engine as _;
 use eyre::{Context as _, Result, bail, eyre};
@@ -1389,7 +1389,16 @@ async fn handle_request(
         )
         .map(Response::CreatedPane),
         Request::ListWindows { session } => list_windows(&state, session).map(Response::Windows),
-        Request::ListPanes { session } => list_panes(&state, session).map(Response::Panes),
+        Request::ListPanes {
+            session,
+            since_revision,
+        } => {
+            if let Some(since_revision) = since_revision {
+                list_panes_conditional(&state, session, since_revision).map(Response::PaneList)
+            } else {
+                list_panes(&state, session).map(Response::Panes)
+            }
+        }
         Request::InspectPane { target, session } => {
             inspect_pane(&state, &target, session).map(Response::Pane)
         }
@@ -2505,6 +2514,137 @@ fn list_windows(
             panes: window.layout.pane_ids(),
         })
         .collect())
+}
+
+fn pane_list_mix_bytes(mut revision: u64, bytes: &[u8]) -> u64 {
+    for byte in bytes {
+        revision = (revision ^ u64::from(*byte)).wrapping_mul(0x100000001b3);
+    }
+    revision
+}
+
+fn pane_list_mix_u64(revision: u64, value: u64) -> u64 {
+    pane_list_mix_bytes(revision, &value.to_le_bytes())
+}
+
+fn pane_list_scope(
+    state: &Arc<ServerState>,
+    session_target: Option<&str>,
+) -> Result<Option<SessionId>> {
+    let needs_session = session_target.is_some() || state.inner.read().unwrap().sessions.len() == 1;
+    if needs_session {
+        resolve_session(state, session_target).map(Some)
+    } else {
+        Ok(None)
+    }
+}
+
+fn pane_list_revision(inner: &Inner, session_id: Option<&SessionId>) -> u64 {
+    let mut revision = 0xcbf29ce484222325_u64;
+    if let Some(session_id) = session_id {
+        revision = pane_list_mix_bytes(revision, session_id.as_str().as_bytes());
+    }
+    let mut pane_count = 0_u64;
+    for pane in inner.panes.values() {
+        if session_id.is_some_and(|id| pane.session_id() != *id) {
+            continue;
+        }
+        pane_count += 1;
+        let pane_session = pane.session_id();
+        let window = inner.sessions.get(&pane_session).and_then(|session| {
+            session
+                .windows
+                .iter()
+                .find(|window| window.layout.contains(&pane.id))
+        });
+        let mut pane_revision = 0x9e3779b97f4a7c15_u64;
+        pane_revision = pane_list_mix_bytes(pane_revision, pane.id.as_str().as_bytes());
+        pane_revision = pane_list_mix_bytes(pane_revision, pane_session.as_str().as_bytes());
+        if let Some(window) = window {
+            pane_revision = pane_list_mix_bytes(pane_revision, window.id.as_str().as_bytes());
+        }
+        {
+            let label = pane.label.read().unwrap();
+            pane_revision = pane_list_mix_u64(pane_revision, u64::from(label.is_some()));
+            if let Some(label) = label.as_ref() {
+                pane_revision = pane_list_mix_bytes(pane_revision, label.as_bytes());
+            }
+        }
+        {
+            let core = pane.core.lock().unwrap();
+            let (status, status_code) = match core.status {
+                PaneStatus::Running => (0_u64, 0_u64),
+                PaneStatus::Exited(code) => (1_u64, code as u32 as u64),
+                PaneStatus::Closed => (2_u64, 0_u64),
+            };
+            pane_revision = pane_list_mix_u64(pane_revision, status);
+            pane_revision = pane_list_mix_u64(pane_revision, status_code);
+            pane_revision = pane_list_mix_u64(pane_revision, u64::from(core.rows));
+            pane_revision = pane_list_mix_u64(pane_revision, u64::from(core.cols));
+            pane_revision = pane_list_mix_u64(pane_revision, core.output_bytes);
+            pane_revision = pane_list_mix_u64(pane_revision, u64::from(core.title.is_some()));
+            if let Some(title) = core.title.as_ref() {
+                pane_revision = pane_list_mix_bytes(pane_revision, title.as_bytes());
+            }
+        }
+        pane_revision = pane_list_mix_u64(
+            pane_revision,
+            u64::from(pane.input_locked.load(Ordering::Relaxed)),
+        );
+        if let Some(session) = inner.sessions.get(&pane_session) {
+            pane_revision = pane_list_mix_u64(pane_revision, session.revision);
+        }
+        revision = revision.wrapping_add(pane_revision);
+    }
+    pane_list_mix_u64(revision, pane_count)
+}
+
+fn list_panes_conditional(
+    state: &Arc<ServerState>,
+    session_target: Option<String>,
+    since_revision: u64,
+) -> Result<PaneListResult> {
+    let session_id = pane_list_scope(state, session_target.as_deref())?;
+    let inner = state.inner.read().unwrap();
+    let revision = pane_list_revision(&inner, session_id.as_ref());
+    if since_revision == revision {
+        return Ok(PaneListResult {
+            revision,
+            unchanged: true,
+            panes: Vec::new(),
+        });
+    }
+    let mut entries = Vec::new();
+    for pane in inner.panes.values() {
+        if session_id
+            .as_ref()
+            .is_some_and(|id| pane.session_id() != *id)
+        {
+            continue;
+        }
+        let window = inner
+            .sessions
+            .get(&pane.session_id())
+            .and_then(|session| {
+                session
+                    .windows
+                    .iter()
+                    .find(|window| window.layout.contains(&pane.id))
+            })
+            .map(|window| window.id.clone());
+        entries.push((pane.clone(), window));
+    }
+    entries.sort_by(|(first, _), (second, _)| first.id.as_str().cmp(second.id.as_str()));
+    drop(inner);
+    let panes = entries
+        .into_iter()
+        .map(|(pane, window)| pane.info(window))
+        .collect();
+    Ok(PaneListResult {
+        revision,
+        unchanged: false,
+        panes,
+    })
 }
 
 fn list_panes(state: &Arc<ServerState>, session_target: Option<String>) -> Result<Vec<PaneInfo>> {

@@ -84,6 +84,97 @@ async fn direct_input_frames_reach_panes() {
 }
 
 #[tokio::test]
+async fn conditional_pane_lists_skip_unchanged_payloads() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("conditional-pane-list".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let pane = created.pane_ids[0].clone();
+
+    let Response::PaneList(first) = client
+        .request(Request::ListPanes {
+            session: Some(session.clone()),
+            since_revision: Some(0),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert!(!first.unchanged);
+    assert_eq!(first.panes.len(), 1);
+    assert_ne!(first.revision, 0);
+
+    let Response::PaneList(unchanged) = client
+        .request(Request::ListPanes {
+            session: Some(session.clone()),
+            since_revision: Some(first.revision),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert!(unchanged.unchanged);
+    assert!(unchanged.panes.is_empty());
+    assert_eq!(unchanged.revision, first.revision);
+
+    client
+        .request(Request::SetPaneInputLock {
+            pane: Some(pane.to_string()),
+            session: Some(session.clone()),
+            locked: true,
+        })
+        .await
+        .unwrap();
+    let Response::PaneList(changed) = client
+        .request(Request::ListPanes {
+            session: Some(session.clone()),
+            since_revision: Some(first.revision),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert!(!changed.unchanged);
+    assert_eq!(changed.panes.len(), 1);
+    assert_ne!(changed.revision, first.revision);
+    assert!(changed.panes[0].input_locked);
+
+    client
+        .request(Request::Rename {
+            target: pane.to_string(),
+            session: None,
+            kind: Some("pane".into()),
+            label: Some("renamed".into()),
+        })
+        .await
+        .unwrap();
+    let Response::PaneList(renamed) = client
+        .request(Request::ListPanes {
+            session: Some(session),
+            since_revision: Some(changed.revision),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert!(!renamed.unchanged);
+    assert_eq!(renamed.panes[0].label.as_deref(), Some("renamed"));
+}
+
+#[tokio::test]
 async fn session_split_input_capture_resize_and_close() {
     let (_temp, client) = server_client().await;
     let Response::CreatedSession(created) = client
@@ -162,6 +253,7 @@ async fn session_split_input_capture_resize_and_close() {
 
     let Response::Panes(panes) = client
         .request(Request::ListPanes {
+            since_revision: None,
             session: Some(session.clone()),
         })
         .await
@@ -184,6 +276,7 @@ async fn session_split_input_capture_resize_and_close() {
     loop {
         let Response::Panes(panes) = client
             .request(Request::ListPanes {
+                since_revision: None,
                 session: Some(session.clone()),
             })
             .await
@@ -207,6 +300,7 @@ async fn session_split_input_capture_resize_and_close() {
         .unwrap();
     let Response::Panes(panes) = client
         .request(Request::ListPanes {
+            since_revision: None,
             session: Some(session.clone()),
         })
         .await
@@ -1269,6 +1363,7 @@ async fn rename_updates_session_window_and_pane_labels() {
     assert_eq!(windows[0].label.as_deref(), Some("window-after"));
     let Response::Panes(panes) = client
         .request(Request::ListPanes {
+            since_revision: None,
             session: Some(session.clone()),
         })
         .await
@@ -1412,6 +1507,7 @@ async fn live_panes_move_across_sessions_without_restarting() {
 
     let Response::Panes(source_panes) = client
         .request(Request::ListPanes {
+            since_revision: None,
             session: Some(source.session_id.to_string()),
         })
         .await
@@ -1421,6 +1517,7 @@ async fn live_panes_move_across_sessions_without_restarting() {
     };
     let Response::Panes(target_panes) = client
         .request(Request::ListPanes {
+            since_revision: None,
             session: Some(target.session_id.to_string()),
         })
         .await
@@ -1545,6 +1642,7 @@ async fn even_layout_preset_rearranges_and_resizes_panes() {
     loop {
         let Response::Panes(panes) = client
             .request(Request::ListPanes {
+                since_revision: None,
                 session: Some(session.clone()),
             })
             .await
@@ -1614,6 +1712,7 @@ async fn window_layout_presets_resize_live_panes() {
         .unwrap();
     let Response::Panes(panes) = client
         .request(Request::ListPanes {
+            since_revision: None,
             session: Some(session.clone()),
         })
         .await
@@ -1636,6 +1735,7 @@ async fn window_layout_presets_resize_live_panes() {
         .unwrap();
     let Response::Panes(panes) = client
         .request(Request::ListPanes {
+            since_revision: None,
             session: Some(session.clone()),
         })
         .await
@@ -1916,6 +2016,7 @@ async fn zoomed_pane_resizes_to_full_window() {
     let (zoomed_cols, zoomed_rows) = loop {
         let Response::Panes(panes) = client
             .request(Request::ListPanes {
+                since_revision: None,
                 session: Some(session.clone()),
             })
             .await
@@ -1952,6 +2053,7 @@ async fn zoomed_pane_resizes_to_full_window() {
     loop {
         let Response::Panes(panes) = client
             .request(Request::ListPanes {
+                since_revision: None,
                 session: Some(session.clone()),
             })
             .await
