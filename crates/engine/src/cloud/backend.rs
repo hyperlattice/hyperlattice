@@ -12,6 +12,7 @@ use super::tail::{CloudWorkerCache, CloudWorkerCacheSet, WorkerStatusSnapshot};
 use super::types::{CreateSessionRequest, DevinSession, SessionsQuery, SessionsSyncState};
 use std::collections::HashMap;
 use std::ffi::OsStr;
+use std::sync::Arc;
 
 /// Cohesive Devin Cloud worker backend used by the orchestrator. API transport
 /// is preferred because it returns structured metadata; the CLI transport is
@@ -318,7 +319,7 @@ impl DevinCloudBackend {
             ))?
             .scan_changed_sessions(&directory_scan_query(query, state), state, |session| {
                 if include(&session) {
-                    directory.observe(&session);
+                    directory.observe_scan(session);
                 } else {
                     directory.remove(&session.session_id);
                 }
@@ -382,20 +383,20 @@ impl DevinCloudBackend {
         let directory_stats = api
             .scan_changed_sessions(&scan_query, state, |session| {
                 if include(&session) && !session.is_archived {
-                    if directory.observe(&session) {
-                        let snapshot = WorkerStatusSnapshot::from(&session);
+                    let snapshot = WorkerStatusSnapshot::from(&session);
+                    if let Some(session_id) = directory.observe_scan(session) {
                         caches
-                            .ensure(&session.session_id)
+                            .ensure_shared(&session_id)
                             .begin_session_sync(snapshot);
-                        if !changed.contains_key(&session.session_id) {
-                            changed_order.push(session.session_id.clone());
+                        if !changed.contains_key(&session_id) {
+                            changed_order.push(session_id.clone());
                         }
-                        changed.insert(session.session_id.clone(), snapshot);
+                        changed.insert(session_id, snapshot);
                     }
                 } else {
                     directory.remove(&session.session_id);
                     caches.remove(&session.session_id);
-                    changed.remove(&session.session_id);
+                    changed.remove(session.session_id.as_str());
                 }
             })
             .await?;
@@ -403,7 +404,7 @@ impl DevinCloudBackend {
             .into_iter()
             .filter_map(|session_id| {
                 changed
-                    .remove(&session_id)
+                    .remove(&*session_id)
                     .map(|snapshot| (session_id, snapshot))
             })
             .collect();
@@ -423,7 +424,7 @@ impl DevinCloudBackend {
         &self,
         workers: I,
         max_in_flight: usize,
-    ) -> Result<Vec<(String, Result<WorkerPollOutcome, CloudError>)>, CloudError>
+    ) -> Result<Vec<(S, Result<WorkerPollOutcome, CloudError>)>, CloudError>
     where
         I: IntoIterator<Item = (S, &'a mut CloudWorkerCache)>,
         S: AsRef<str>,
@@ -487,7 +488,7 @@ fn directory_scan_query(query: &SessionsQuery, state: &SessionsSyncState) -> Ses
 #[derive(Clone, Debug, PartialEq)]
 pub struct CloudFleetSyncOutcome {
     pub directory: SessionsSyncStats,
-    pub transcripts: Vec<(String, Result<WorkerPollOutcome, CloudError>)>,
+    pub transcripts: Vec<(Arc<str>, Result<WorkerPollOutcome, CloudError>)>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
