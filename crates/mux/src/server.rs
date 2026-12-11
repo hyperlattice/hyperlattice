@@ -1270,6 +1270,7 @@ struct OutputJournal {
     tail: bytes::BytesMut,
     start: u64,
     len: usize,
+    front_skip: usize,
 }
 
 enum OutputJournalChunk {
@@ -1311,12 +1312,6 @@ impl OutputJournalChunk {
             }
         }
     }
-
-    fn drop_prefix(&mut self, prefix: usize) {
-        if let Some(bytes) = self.bytes_after(prefix) {
-            *self = Self::compressed_or_raw(bytes);
-        }
-    }
 }
 
 impl OutputJournal {
@@ -1347,6 +1342,7 @@ impl OutputJournal {
             self.chunks.clear();
             self.tail.clear();
             self.len = 0;
+            self.front_skip = 0;
             self.start = chunk_start;
         }
         if len < INLINE_CHUNK_BYTES {
@@ -1363,30 +1359,24 @@ impl OutputJournal {
         if self.len <= OUTPUT_JOURNAL_BYTES {
             return;
         }
-        let mut excess = self.len - OUTPUT_JOURNAL_BYTES;
-        while excess > 0 {
-            if let Some(front) = self.chunks.front_mut() {
-                let front_len = front.len();
-                if front_len <= excess {
-                    excess -= front_len;
-                    self.len -= front_len;
-                    self.start += front_len as u64;
-                    self.chunks.pop_front();
-                } else {
-                    front.drop_prefix(excess);
-                    self.len -= excess;
-                    self.start += excess as u64;
-                    excess = 0;
-                }
-            } else if !self.tail.is_empty() {
-                let drop_len = excess.min(self.tail.len());
-                let _ = self.tail.split_to(drop_len);
-                excess -= drop_len;
-                self.len -= drop_len;
-                self.start += drop_len as u64;
-            } else {
+        let excess = self.len - OUTPUT_JOURNAL_BYTES;
+        self.len -= excess;
+        self.start += excess as u64;
+        let mut skip = self.front_skip + excess;
+        while let Some(front) = self.chunks.front() {
+            let front_len = front.len();
+            if front_len > skip {
                 break;
             }
+            skip -= front_len;
+            self.chunks.pop_front();
+        }
+        if self.chunks.is_empty() {
+            self.front_skip = 0;
+            let drop_len = skip.min(self.tail.len());
+            let _ = self.tail.split_to(drop_len);
+        } else {
+            self.front_skip = skip;
         }
     }
 
@@ -1395,7 +1385,9 @@ impl OutputJournal {
     }
 
     fn parts_after(&self, after: u64) -> Vec<bytes::Bytes> {
-        let mut skip = after.saturating_sub(self.start);
+        let mut skip = after
+            .saturating_sub(self.start)
+            .saturating_add(self.front_skip as u64);
         let mut parts = Vec::new();
         for chunk in &self.chunks {
             let chunk_len = chunk.len() as u64;
@@ -2286,6 +2278,14 @@ fn load_or_create_node_info(root: &Path) -> NodeInfo {
     })
     .ok()
     .filter(|name| !name.is_empty())
+    .or_else(|| {
+        let output = std::process::Command::new("hostname").output().ok()?;
+        output
+            .status
+            .success()
+            .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+            .filter(|name| !name.is_empty())
+    })
     .unwrap_or_else(|| "mux-node".into());
     let node = NodeInfo {
         id: Uuid::new_v4().to_string(),
@@ -3099,16 +3099,15 @@ fn coalesce_output_frame(
     if first.kind != wire::FRAME_OUTPUT {
         return (first, None);
     }
-    let Some((pane, mut end, bytes)) =
-        wire::decode_output(&first.payload).map(|(pane, end, bytes)| (pane.to_owned(), end, bytes))
-    else {
+    let Some((pane, mut end, bytes)) = wire::decode_output(&first.payload) else {
         return (first, None);
     };
     if bytes.is_empty() {
         return (first, None);
     }
     let mut total = bytes.len();
-    let mut parts = vec![bytes];
+    let mut first_bytes = Some(bytes);
+    let mut parts = Vec::new();
     let mut pending = None;
     while total < MAX_BATCH_BYTES {
         let Ok(next) = outgoing_rx.try_recv() else {
@@ -3136,9 +3135,12 @@ fn coalesce_output_frame(
         let (_, next_end, next_bytes) = decoded.expect("compatible output frame");
         end = next_end;
         total += next_bytes.len();
+        if parts.is_empty() {
+            parts.push(first_bytes.take().expect("first output bytes"));
+        }
         parts.push(next_bytes);
     }
-    if parts.len() == 1 {
+    if parts.is_empty() {
         return (first, pending);
     }
     let part_refs = parts.iter().map(|part| part.as_ref()).collect::<Vec<_>>();
@@ -6006,16 +6008,34 @@ struct CaptureOptions {
     zstd: bool,
 }
 
-fn replay_bytes_after(journal: &OutputJournal, position: u64, end: u64) -> Vec<u8> {
+fn replay_parts_after(journal: &OutputJournal, position: u64, end: u64) -> Vec<bytes::Bytes> {
     if position >= end {
         return Vec::new();
     }
-    let parts = journal.parts_after(position);
+    journal.parts_after(position)
+}
+
+fn flatten_bytes_parts(parts: &[bytes::Bytes]) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(parts.iter().map(|part| part.len()).sum());
     for part in parts {
-        bytes.extend_from_slice(&part);
+        bytes.extend_from_slice(part);
     }
     bytes
+}
+
+fn encode_base64_parts(parts: &[bytes::Bytes]) -> String {
+    let decoded_len = parts.iter().map(|part| part.len()).sum::<usize>();
+    let mut encoder = base64::write::EncoderWriter::new(
+        Vec::with_capacity(decoded_len.div_ceil(3) * 4),
+        &base64::engine::general_purpose::STANDARD,
+    );
+    for part in parts {
+        encoder
+            .write_all(part)
+            .expect("writing to memory cannot fail");
+    }
+    let encoded = encoder.finish().expect("writing to memory cannot fail");
+    String::from_utf8(encoded).expect("base64 is valid UTF-8")
 }
 
 fn stream_pane_data(
@@ -6025,7 +6045,7 @@ fn stream_pane_data(
     after: Option<u64>,
     outgoing: mpsc::Sender<Frame>,
     capture_zstd: bool,
-) -> Result<(wire::StreamPaneResult, Vec<u8>)> {
+) -> Result<(wire::StreamPaneResult, Vec<bytes::Bytes>)> {
     let pane = resolve_pane(state, Some(pane_target), session_target)?;
     let output_guard = pane.output_lock.lock().unwrap();
     pane.subscribe_output(outgoing.clone());
@@ -6037,22 +6057,40 @@ fn stream_pane_data(
         after >= available_from && after <= end && (after == end || !core.output_journal.is_empty())
     });
     let status = core.status.clone();
-    let bytes = if resumed {
-        replay_bytes_after(&core.output_journal, after.unwrap_or(0), end)
+    let mut payload_parts = if resumed {
+        replay_parts_after(&core.output_journal, after.unwrap_or(0), end)
     } else {
-        capture_vt_limited(core.parser.screen(), false, false, None)
+        vec![bytes::Bytes::from(capture_vt_limited(
+            core.parser.screen(),
+            false,
+            false,
+            None,
+        ))]
     };
     drop(core);
     drop(output_guard);
     let mut encoding = None;
-    let mut payload = bytes;
-    if capture_zstd
-        && payload.len() >= 4096
-        && let Some(compressed) = compress_capture_zstd(&payload)
-        && compressed.len() < payload.len()
-    {
-        encoding = Some("zstd".into());
-        payload = compressed;
+    let payload_len = payload_parts.iter().map(|part| part.len()).sum::<usize>();
+    if capture_zstd && payload_len >= 1024 {
+        let contiguous;
+        let payload = if payload_parts.len() == 1 {
+            payload_parts[0].as_ref()
+        } else {
+            contiguous = flatten_bytes_parts(&payload_parts);
+            contiguous.as_slice()
+        };
+        if payload_len < 4096 {
+            let compressed = lz4_flex::block::compress_prepend_size(payload);
+            if compressed.len() < payload_len {
+                encoding = Some("lz4".into());
+                payload_parts = vec![bytes::Bytes::from(compressed)];
+            }
+        } else if let Some(compressed) = compress_capture_zstd(payload)
+            && compressed.len() < payload_len
+        {
+            encoding = Some("zstd".into());
+            payload_parts = vec![bytes::Bytes::from(compressed)];
+        }
     }
     Ok((
         wire::StreamPaneResult {
@@ -6065,7 +6103,7 @@ fn stream_pane_data(
             resumed,
             bytes: None,
         },
-        payload,
+        payload_parts,
     ))
 }
 
@@ -6085,7 +6123,7 @@ fn stream_pane(
         outgoing,
         capture_zstd,
     )?;
-    result.bytes_base64 = base64::engine::general_purpose::STANDARD.encode(payload);
+    result.bytes_base64 = encode_base64_parts(&payload);
     Ok(result)
 }
 
@@ -8373,12 +8411,48 @@ mod tests {
     }
 
     #[test]
+    fn output_journal_lazy_trim_preserves_the_logical_tail() {
+        let mut journal = OutputJournal::default();
+        let mut reference = Vec::new();
+        let mut end = 0_u64;
+        for (index, len) in [37_usize, 911, 4_096, 83, 12_000, 2_048, 601]
+            .into_iter()
+            .cycle()
+            .take(80)
+            .enumerate()
+        {
+            let bytes = (0..len)
+                .map(|offset| ((index + offset) % 251) as u8)
+                .collect::<Vec<_>>();
+            end += len as u64;
+            reference.extend_from_slice(&bytes);
+            journal.push(end, bytes::Bytes::from(bytes));
+            if reference.len() > OUTPUT_JOURNAL_BYTES {
+                reference.drain(..reference.len() - OUTPUT_JOURNAL_BYTES);
+            }
+            assert_eq!(journal.len, reference.len());
+            assert_eq!(
+                journal.available_from(end),
+                end - reference.len() as u64,
+                "mismatched journal start after push {index}"
+            );
+            let start = journal.available_from(end);
+            assert_eq!(
+                journal.parts_after(start).concat(),
+                reference,
+                "mismatched journal bytes after push {index}"
+            );
+        }
+    }
+
+    #[test]
     fn output_journal_restarts_when_streaming_starts_late() {
         let mut journal = OutputJournal::default();
         journal.push(10, bytes::Bytes::from_static(b"0123456789"));
         journal.chunks.clear();
         journal.tail.clear();
         journal.len = 0;
+        journal.front_skip = 0;
         journal.push(105, bytes::Bytes::from_static(b"abcde"));
         assert_eq!(journal.available_from(105), 100);
         let parts = journal.parts_after(101);

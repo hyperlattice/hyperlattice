@@ -627,6 +627,15 @@ impl StreamPaneResult {
             return match self.encoding.as_deref() {
                 None | Some("identity") => Some(bytes.clone()),
                 Some("zstd") => decode_zstd_frame(bytes, MAX_FRAME).map(Bytes::from),
+                Some("lz4") => {
+                    let (size, _) = lz4_flex::block::uncompressed_size(bytes).ok()?;
+                    if size > MAX_FRAME {
+                        return None;
+                    }
+                    lz4_flex::block::decompress_size_prepended(bytes)
+                        .ok()
+                        .map(Bytes::from)
+                }
                 _ => None,
             };
         }
@@ -640,19 +649,21 @@ impl StreamPaneResult {
 
 const STREAM_ENCODING_IDENTITY: u8 = 0;
 const STREAM_ENCODING_ZSTD: u8 = 1;
+const STREAM_ENCODING_LZ4: u8 = 2;
 const STREAM_RESPONSE_FIXED_LEN: usize = 8 + 2 + 1 + 4 + 8 + 8 + 1 + 1 + 4;
 
 pub fn encode_stream_response(
     request_id: u64,
     result: &StreamPaneResult,
-    payload: &[u8],
+    parts: &[Bytes],
 ) -> Option<Frame> {
     let pane = result.pane.as_str().as_bytes();
     let pane_len = u16::try_from(pane.len()).ok()?;
-    let payload_len = u32::try_from(payload.len()).ok()?;
+    let payload_len = u32::try_from(parts.iter().map(|part| part.len()).sum::<usize>()).ok()?;
     let encoding = match result.encoding.as_deref() {
         None | Some("identity") => STREAM_ENCODING_IDENTITY,
         Some("zstd") => STREAM_ENCODING_ZSTD,
+        Some("lz4") => STREAM_ENCODING_LZ4,
         _ => return None,
     };
     let (status, exit_code) = match result.status {
@@ -660,7 +671,8 @@ pub fn encode_stream_response(
         crate::model::PaneStatus::Closed => (1_u8, 0_i32),
         crate::model::PaneStatus::Exited(code) => (2_u8, code),
     };
-    let mut bytes = Vec::with_capacity(STREAM_RESPONSE_FIXED_LEN + pane.len() + payload.len());
+    let payload_len_usize = payload_len as usize;
+    let mut bytes = Vec::with_capacity(STREAM_RESPONSE_FIXED_LEN + pane.len() + payload_len_usize);
     bytes.extend_from_slice(&request_id.to_le_bytes());
     bytes.extend_from_slice(&pane_len.to_le_bytes());
     bytes.push(status);
@@ -671,7 +683,9 @@ pub fn encode_stream_response(
     bytes.push(encoding);
     bytes.extend_from_slice(&payload_len.to_le_bytes());
     bytes.extend_from_slice(pane);
-    bytes.extend_from_slice(payload);
+    for part in parts {
+        bytes.extend_from_slice(part);
+    }
     Some(Frame {
         kind: FRAME_STREAM_RESPONSE,
         payload: Bytes::from(bytes),
@@ -692,6 +706,7 @@ pub fn decode_stream_response(payload: &Bytes) -> Option<(u64, StreamPaneResult)
     let encoding = match payload[32] {
         STREAM_ENCODING_IDENTITY => None,
         STREAM_ENCODING_ZSTD => Some("zstd".into()),
+        STREAM_ENCODING_LZ4 => Some("lz4".into()),
         _ => return None,
     };
     let payload_len = u32::from_le_bytes(payload[33..37].try_into().ok()?) as usize;
@@ -918,7 +933,8 @@ mod tests {
             resumed: true,
             bytes: None,
         };
-        let frame = encode_stream_response(9, &result, b"raw-output").unwrap();
+        let frame =
+            encode_stream_response(9, &result, &[Bytes::from_static(b"raw-output")]).unwrap();
         assert_eq!(frame.kind, FRAME_STREAM_RESPONSE);
         let (request_id, decoded) = decode_stream_response(&frame.payload).unwrap();
         assert_eq!(request_id, 9);
@@ -929,6 +945,17 @@ mod tests {
         assert!(decoded.resumed);
         assert_eq!(&decoded.decode_bytes_shared().unwrap()[..], b"raw-output");
         assert!(frame.payload.windows(10).any(|part| part == b"raw-output"));
+
+        let compressed = lz4_flex::block::compress_prepend_size(b"raw-output");
+        let result = StreamPaneResult {
+            encoding: Some("lz4".into()),
+            ..result
+        };
+        let frame = encode_stream_response(10, &result, &[Bytes::from(compressed)]).unwrap();
+        let (request_id, decoded) = decode_stream_response(&frame.payload).unwrap();
+        assert_eq!(request_id, 10);
+        assert_eq!(decoded.encoding.as_deref(), Some("lz4"));
+        assert_eq!(&decoded.decode_bytes_shared().unwrap()[..], b"raw-output");
     }
 
     #[test]

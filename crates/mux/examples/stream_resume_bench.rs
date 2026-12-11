@@ -8,12 +8,15 @@ use std::time::{Duration, Instant};
 #[global_allocator]
 static GLOBAL: &StatsAlloc<System> = &INSTRUMENTED_SYSTEM;
 
-fn spawn_request(scrollback: usize) -> SpawnRequest {
+fn spawn_request(scrollback: usize, output_path: &std::path::Path) -> SpawnRequest {
     SpawnRequest {
         argv: vec![
             "/bin/bash".into(),
             "-c".into(),
-            "for i in $(seq 1 2400); do printf 'line-%04d-abcdefghijklmnopqrstuvwxyz\\n' \"$i\"; done; printf 'READY-MARKER\\n'; sleep 30".into(),
+            format!(
+                "cat '{}'; printf 'READY-MARKER\\n'; sleep 30",
+                output_path.display()
+            ),
         ],
         cwd: None,
         keep_open: false,
@@ -124,13 +127,20 @@ async fn main() {
         .await
         .unwrap();
     let tcp_ping_floor = measure_ping_floor(&tcp_client, rounds).await;
+    let mut parser_output = Vec::new();
+    for line in 1..=2400 {
+        parser_output
+            .extend_from_slice(format!("line-{line:04}-abcdefghijklmnopqrstuvwxyz\n").as_bytes());
+    }
+    let output_file = root.join("bench-output.txt");
+    std::fs::write(&output_file, &parser_output).unwrap();
     let mut outputs = client.outputs();
     let fill_started = Instant::now();
     let Response::CreatedSession(created) = client
         .request(Request::NewSession {
             label: Some("stream-resume-bench".into()),
             window_label: None,
-            spawn: spawn_request(2000),
+            spawn: spawn_request(2000, &output_file),
         })
         .await
         .unwrap()
@@ -169,18 +179,18 @@ async fn main() {
     }
     assert!(position > missed_bytes);
     let after = position - missed_bytes;
-    let mut parser_output = Vec::new();
-    for line in 1..=2400 {
-        parser_output
-            .extend_from_slice(format!("line-{line:04}-abcdefghijklmnopqrstuvwxyz\n").as_bytes());
-    }
     warm_parser_interner();
     let memory_0 = parser_memory_bytes(0, &parser_output);
     let journal_len = parser_output.len().min(64 * 1024);
     let journal_sample = &parser_output[parser_output.len() - journal_len..];
-    let journal_compressed = zstd::bulk::compress(journal_sample, 1)
-        .map(|bytes| bytes.len())
-        .unwrap_or(journal_len);
+    let journal_compressed = journal_sample
+        .chunks(4096)
+        .map(|chunk| {
+            zstd::bulk::compress(chunk, 1)
+                .map(|bytes| bytes.len())
+                .unwrap_or(chunk.len())
+        })
+        .sum::<usize>();
     let memory_2000 = parser_memory_bytes(2000, &parser_output);
 
     let mut capture_times = Vec::with_capacity(rounds);
