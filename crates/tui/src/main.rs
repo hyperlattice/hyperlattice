@@ -3,15 +3,17 @@ use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use eyre::{Result, bail, eyre};
 use hl_core::{
     AccountId, EngineCommand, EngineEvent, LoginMethod, McpState, NoticeLevel, ProviderId,
-    SessionId, SessionMeta, UsageState,
+    SessionId, SessionMeta, UsageState, fold_search_text, folded_search_range,
 };
 use hl_engine::accounts;
 use hl_engine::fake::{self, FakeOptions};
 use hl_engine::live::{self, LiveOptions};
 use hyperlattice::automation::{self, AutomationCommand};
 use hyperlattice::clipboard::{self, ClipboardEntry};
+use hyperlattice::context_cli::ContextCommand;
 use hyperlattice::headless::{self, Permission as ExecPermission};
 use hyperlattice::hosts;
+use hyperlattice::orchestrate::{OrchestrateCommand, OrchestrateContext};
 use hyperlattice::paths::{Launch, Paths, launch_dir};
 use hyperlattice::settings_transfer;
 use hyperlattice::setup;
@@ -103,12 +105,22 @@ enum CliCommand {
         #[command(subcommand)]
         command: hosts::HostsCommand,
     },
+    #[command(about = "Coordinate multiple agent workers")]
+    Orchestrate {
+        #[command(subcommand)]
+        command: OrchestrateCommand,
+    },
     #[command(about = "Print shell completions", visible_alias = "completions")]
     Completion {
         #[arg(value_enum)]
         shell: clap_complete::Shell,
         #[arg(long, help = "Install completions for bash, fish, or zsh")]
         install: bool,
+    },
+    #[command(about = "Read and write shared orchestration context")]
+    Context {
+        #[command(subcommand)]
+        command: ContextCommand,
     },
     #[command(about = "Manage shared clipboard history", visible_alias = "clip")]
     Clipboard {
@@ -737,6 +749,21 @@ async fn run_cli(args: Args) -> Result<()> {
             let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
             return hosts::run(&paths, command).await;
         }
+        Some(CliCommand::Orchestrate { command }) => {
+            let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
+            return hyperlattice::orchestrate::run(
+                OrchestrateContext {
+                    config: paths.config,
+                    data: paths.data,
+                    engine: engine_name(args.engine),
+                    explicit_config: explicit_config_path,
+                    explicit_data: explicit_data_path,
+                    adopt: adopt_defaults,
+                },
+                command,
+            )
+            .await;
+        }
         Some(CliCommand::Automation { command }) => {
             let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
             return automation::run(
@@ -764,6 +791,10 @@ async fn run_cli(args: Args) -> Result<()> {
                 )?;
             }
             return Ok(());
+        }
+        Some(CliCommand::Context { command }) => {
+            let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
+            return hyperlattice::context_cli::run(paths.data, command);
         }
         Some(CliCommand::Clipboard { command }) => {
             let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
@@ -920,7 +951,7 @@ async fn run_cli(args: Args) -> Result<()> {
                     })
                 })
                 .collect();
-            sessions.sort_by_key(|session| std::cmp::Reverse(session.updated_at));
+            sessions.sort_by_key(|session| (std::cmp::Reverse(session.updated_at), session.id));
             if let Some(since) = since {
                 sessions.retain(|session| session.updated_at >= since);
             }
@@ -931,7 +962,7 @@ async fn run_cli(args: Args) -> Result<()> {
                 .as_deref()
                 .map(str::trim)
                 .filter(|query| !query.is_empty())
-                .map(str::to_lowercase);
+                .map(fold_search_text);
             if search.is_none() && search_arg_empty {
                 bail!("--search cannot be empty");
             }
@@ -985,10 +1016,10 @@ async fn run_cli(args: Args) -> Result<()> {
                         match timeout(Duration::from_secs(30), engine.events.recv()).await {
                             Ok(Some(EngineEvent::History { session, events })) => {
                                 pending.remove(&session);
-                                let title_match = sessions
-                                    .iter()
-                                    .find(|meta| meta.id == session)
-                                    .is_some_and(|meta| meta.title.to_lowercase().contains(&query));
+                                let title_match =
+                                    sessions.iter().find(|meta| meta.id == session).is_some_and(
+                                        |meta| fold_search_text(&meta.title).contains(&query),
+                                    );
                                 let snippet = transcript_snippet(&events, &query);
                                 search_hits.insert(session, (title_match, snippet));
                             }
@@ -1156,7 +1187,7 @@ async fn run_cli(args: Args) -> Result<()> {
                         .accounts
                         .iter()
                         .find(|account| account.id == session.account)
-                        .is_some_and(&account_matches)
+                        .is_some_and(account_matches)
                 })
                 .filter(|session| {
                     wanted_project.as_ref().is_none_or(|wanted| {
@@ -2062,7 +2093,7 @@ async fn run_cli(args: Args) -> Result<()> {
                 .cloned()
                 .collect();
             let mut selected = selected;
-            selected.sort_by_key(|session| std::cmp::Reverse(session.updated_at));
+            selected.sort_by_key(|session| (std::cmp::Reverse(session.updated_at), session.id));
             if let Some(since) = since {
                 selected.retain(|session| session.updated_at >= since);
             }
@@ -2650,41 +2681,20 @@ fn transcript_snippet(events: &[hl_core::AgentEvent], query: &str) -> Option<Str
 }
 
 fn snippet_at(text: &str, query: &str) -> Option<String> {
-    let query = query.to_lowercase();
-    let mut folded = String::new();
-    let mut original_starts = Vec::new();
-    let mut chars = text.char_indices().peekable();
-    while let Some((original_start, ch)) = chars.next() {
-        original_starts.push((folded.len(), original_start));
-        if ch == 'Σ' && !chars.peek().is_some_and(|(_, next)| next.is_alphabetic()) {
-            folded.push('ς');
-        } else {
-            folded.extend(ch.to_lowercase());
-        }
-    }
-    let at = folded.find(&query)?;
-    let bytes = folded.as_bytes();
+    let query = fold_search_text(query);
+    let (at, end) = folded_search_range(text, &query)?;
+    let bytes = text.as_bytes();
     let line_start = memchr::memrchr(b'\n', &bytes[..at]).map_or(0, |index| index + 1);
-    let end = at + query.len();
-    let line_end = memchr::memchr(b'\n', &bytes[end..]).map_or(folded.len(), |index| end + index);
+    let line_end = memchr::memchr(b'\n', &bytes[end..]).map_or(text.len(), |index| end + index);
     let mut start = at.saturating_sub(48).max(line_start);
-    while !folded.is_char_boundary(start) {
+    while !text.is_char_boundary(start) {
         start -= 1;
     }
     let mut stop = (end + 48).min(line_end);
-    while !folded.is_char_boundary(stop) {
+    while !text.is_char_boundary(stop) {
         stop += 1;
     }
-    let original_start = original_starts
-        .iter()
-        .rev()
-        .find(|(folded_start, _)| *folded_start <= start)
-        .map_or(0, |(_, original_start)| *original_start);
-    let original_end = original_starts
-        .iter()
-        .find(|(folded_start, _)| *folded_start >= stop)
-        .map_or(text.len(), |(_, original_start)| *original_start);
-    let body: String = text[original_start..original_end]
+    let body: String = text[start..stop]
         .chars()
         .map(|ch| {
             if ch.is_whitespace() {
@@ -3290,10 +3300,10 @@ fn run_clipboard(data: PathBuf, command: ClipboardCommand) -> Result<()> {
             }
             let entries = clipboard_entries(&data);
             let entry = if let Some(search) = search {
-                let needle = search.to_lowercase();
+                let needle = fold_search_text(&search);
                 entries
                     .iter()
-                    .find(|entry| entry.text.to_lowercase().contains(&needle))
+                    .find(|entry| fold_search_text(&entry.text).contains(&needle))
                     .ok_or_else(|| eyre!("no clipboard history entry matches {search:?}"))
             } else {
                 let index = index.unwrap_or(1);
@@ -3319,13 +3329,13 @@ fn run_clipboard(data: PathBuf, command: ClipboardCommand) -> Result<()> {
                 bail!("--search cannot be empty");
             }
             let entries = clipboard_entries(&data);
-            let needle = search.as_deref().map(str::to_lowercase);
+            let needle = search.as_deref().map(fold_search_text);
             let entries = entries
                 .iter()
                 .filter(|entry| {
-                    needle
-                        .as_ref()
-                        .is_none_or(|needle| entry.text.to_lowercase().contains(needle.as_str()))
+                    needle.as_ref().is_none_or(|needle| {
+                        fold_search_text(&entry.text).contains(needle.as_str())
+                    })
                 })
                 .take(limit.unwrap_or(entries.len()))
                 .collect::<Vec<_>>();
@@ -3418,10 +3428,10 @@ fn run_clipboard(data: PathBuf, command: ClipboardCommand) -> Result<()> {
             }
             let entries = clipboard_entries(&data);
             let entry = if let Some(search) = &search {
-                let needle = search.to_lowercase();
+                let needle = fold_search_text(search);
                 entries
                     .iter()
-                    .find(|entry| entry.text.to_lowercase().contains(&needle))
+                    .find(|entry| fold_search_text(&entry.text).contains(&needle))
                     .ok_or_else(|| eyre!("no clipboard history entry matches {search:?}"))
             } else {
                 let index = index.unwrap_or(1);
@@ -3717,6 +3727,14 @@ mod tests {
         assert_eq!(
             snippet_at("status ΟΣ complete", "ος").as_deref(),
             Some("status ΟΣ complete")
+        );
+        assert_eq!(
+            snippet_at("aller au CAFÉ maintenant", "cafe").as_deref(),
+            Some("aller au CAFÉ maintenant")
+        );
+        assert_eq!(
+            snippet_at("ouvrir l’atelier", "l'atelier").as_deref(),
+            Some("ouvrir l’atelier")
         );
     }
 

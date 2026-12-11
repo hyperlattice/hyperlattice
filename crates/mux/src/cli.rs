@@ -142,6 +142,12 @@ pub enum MuxCommand {
         trim: bool,
         #[arg(long)]
         unwrap: bool,
+        #[arg(long, help = "Return no payload when the pane revision is unchanged")]
+        since_revision: Option<String>,
+        #[arg(long, help = "Capture only the last N rows")]
+        lines: Option<usize>,
+        #[arg(long)]
+        json: bool,
     },
     #[command(about = "Copy text or standard input into the shared multiplexor clipboard")]
     Copy {
@@ -459,6 +465,12 @@ pub enum WindowCommand {
     Ls {
         #[arg(long, short)]
         session: Option<String>,
+        #[arg(
+            long,
+            requires = "json",
+            help = "Return only changes after this window-list revision"
+        )]
+        since_revision: Option<u64>,
         #[arg(long)]
         json: bool,
     },
@@ -502,6 +514,12 @@ pub enum PaneCommand {
     Ls {
         #[arg(long, short)]
         session: Option<String>,
+        #[arg(
+            long,
+            requires = "json",
+            help = "Return only changes after this pane-list revision"
+        )]
+        since_revision: Option<u64>,
         #[arg(long)]
         json: bool,
     },
@@ -829,7 +847,13 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand, connection: ConnectionA
             format,
             trim,
             unwrap,
+            since_revision,
+            lines,
+            json,
         } => {
+            if lines.is_some() {
+                require_capability(&client, "tail_capture").await?;
+            }
             let Response::Capture(capture) = client
                 .request(Request::Capture {
                     pane: block,
@@ -838,14 +862,21 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand, connection: ConnectionA
                     format: format.into(),
                     trim,
                     unwrap,
+                    since_revision,
+                    lines,
                 })
                 .await?
             else {
                 bail!("unexpected mux response");
             };
-            let bytes = base64::engine::general_purpose::STANDARD.decode(capture.bytes_base64)?;
-            std::io::stdout().write_all(&bytes)?;
-            std::io::stdout().flush()?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&capture)?);
+            } else {
+                let bytes =
+                    base64::engine::general_purpose::STANDARD.decode(capture.bytes_base64)?;
+                std::io::stdout().write_all(&bytes)?;
+                std::io::stdout().flush()?;
+            }
         }
         MuxCommand::Copy {
             text,
@@ -1266,6 +1297,7 @@ async fn broadcast(
     let Response::Panes(panes) = client
         .request(Request::ListPanes {
             session: session.clone(),
+            since_revision: None,
         })
         .await?
     else {
@@ -1357,6 +1389,7 @@ async fn focused_pane(client: &Arc<MuxClient>, session: Option<String>) -> Resul
     let Response::Panes(panes) = client
         .request(Request::ListPanes {
             session: session.clone(),
+            since_revision: None,
         })
         .await?
     else {
@@ -1366,7 +1399,12 @@ async fn focused_pane(client: &Arc<MuxClient>, session: Option<String>) -> Resul
         // The server already resolves an empty pane target to the focused pane;
         // this branch is retained for clarity but prefer the server's active window
         // when it is available through the window list.
-        let Response::Windows(windows) = client.request(Request::ListWindows { session }).await?
+        let Response::Windows(windows) = client
+            .request(Request::ListWindows {
+                session,
+                since_revision: None,
+            })
+            .await?
         else {
             bail!("unexpected mux response");
         };
@@ -1513,10 +1551,25 @@ async fn window_command(client: &Arc<MuxClient>, command: WindowCommand) -> Resu
                 .await?;
             print_created(response, json)?;
         }
-        WindowCommand::Ls { session, json } => {
-            let Response::Windows(windows) =
-                client.request(Request::ListWindows { session }).await?
-            else {
+        WindowCommand::Ls {
+            session,
+            since_revision,
+            json,
+        } => {
+            let response = client
+                .request(Request::ListWindows {
+                    session,
+                    since_revision,
+                })
+                .await?;
+            if since_revision.is_some() {
+                let Response::WindowList(result) = response else {
+                    bail!("unexpected mux response");
+                };
+                println!("{}", serde_json::to_string_pretty(&result)?);
+                return Ok(());
+            }
+            let Response::Windows(windows) = response else {
                 bail!("unexpected mux response");
             };
             if json {
@@ -1620,9 +1673,25 @@ async fn window_command(client: &Arc<MuxClient>, command: WindowCommand) -> Resu
 
 async fn pane_command(client: &Arc<MuxClient>, command: PaneCommand) -> Result<()> {
     match command {
-        PaneCommand::Ls { session, json } => {
-            let Response::Panes(panes) = client.request(Request::ListPanes { session }).await?
-            else {
+        PaneCommand::Ls {
+            session,
+            since_revision,
+            json,
+        } => {
+            let response = client
+                .request(Request::ListPanes {
+                    session,
+                    since_revision,
+                })
+                .await?;
+            if since_revision.is_some() {
+                let Response::PaneList(result) = response else {
+                    bail!("unexpected mux response");
+                };
+                println!("{}", serde_json::to_string_pretty(&result)?);
+                return Ok(());
+            }
+            let Response::Panes(panes) = response else {
                 bail!("unexpected mux response");
             };
             if json {
@@ -1855,7 +1924,12 @@ mod tests {
                 label: Some("large-input".into()),
                 window_label: None,
                 spawn: SpawnRequest {
-                    argv: vec!["/bin/bash".into()],
+                    argv: vec![
+                        "/bin/bash".into(),
+                        "-c".into(),
+                        "stty -echo 2>/dev/null; exec env PS1='bash-test$ ' /bin/bash --norc"
+                            .into(),
+                    ],
                     cwd: None,
                     keep_open: false,
                     shell: None,
@@ -1872,21 +1946,17 @@ mod tests {
             panic!("unexpected response");
         };
         let session = created.session_id.to_string();
-        let mut bytes = vec![b'#'; DIRECT_INPUT_MIN_BYTES];
-        bytes.extend_from_slice(b"\necho large-direct-ok\n");
-        input(&client, Some("shell".into()), Some(session.clone()), &bytes)
-            .await
-            .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
+        async fn capture_text(client: &MuxClient, session: &str) -> String {
             let Response::Capture(capture) = client
                 .request(Request::Capture {
                     pane: Some("shell".into()),
-                    session: Some(session.clone()),
+                    session: Some(session.to_owned()),
                     window: None,
                     format: crate::model::CaptureFormat::Text,
                     trim: true,
                     unwrap: false,
+                    since_revision: None,
+                    lines: None,
                 })
                 .await
                 .unwrap()
@@ -1896,7 +1966,25 @@ mod tests {
             let text = base64::engine::general_purpose::STANDARD
                 .decode(&capture.bytes_base64)
                 .unwrap();
-            let text = String::from_utf8_lossy(&text);
+            String::from_utf8_lossy(&text).into_owned()
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let text = capture_text(&client, &session).await;
+            if text.contains("bash-test$") {
+                break;
+            }
+            assert!(Instant::now() < deadline, "shell prompt missing: {text}");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let mut bytes = vec![b'#'; DIRECT_INPUT_MIN_BYTES];
+        bytes.extend_from_slice(b"\necho large-direct-ok\n");
+        input(&client, Some("shell".into()), Some(session.clone()), &bytes)
+            .await
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let text = capture_text(&client, &session).await;
             if text.contains("large-direct-ok") {
                 break;
             }
