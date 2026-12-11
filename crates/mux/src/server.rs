@@ -25,7 +25,7 @@ use std::io::{Read as _, Write as _};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, broadcast, mpsc, oneshot};
@@ -1733,8 +1733,7 @@ struct PaneHandle {
     resume: bool,
     scrollback: Option<usize>,
     core: PaneMutex<PaneCore>,
-    input: PaneMutex<Option<SharedPaneInputWriter>>,
-    input_queue: std::sync::mpsc::SyncSender<PaneInputJob>,
+    input: PaneMutex<Option<std::sync::mpsc::SyncSender<bytes::Bytes>>>,
     master: PaneMutex<Option<Box<dyn MasterPty + Send>>>,
     killer: PaneMutex<Option<Box<dyn ChildKiller + Send + Sync>>>,
     input_locked: AtomicBool,
@@ -1999,11 +1998,8 @@ impl PaneHandle {
         let Some(input) = input else {
             bail!("pane {} is closed", self.id);
         };
-        self.input_queue
-            .try_send(PaneInputJob {
-                writer: Arc::downgrade(&input),
-                bytes,
-            })
+        input
+            .try_send(bytes)
             .map_err(|_| eyre!("pane {} input queue is full or closed", self.id))
     }
 
@@ -2550,58 +2546,6 @@ struct AttachmentSize {
     cols: u16,
 }
 
-type SharedPaneInputWriter = Arc<PaneMutex<Option<Box<dyn std::io::Write + Send>>>>;
-
-struct PaneInputJob {
-    writer: Weak<PaneMutex<Option<Box<dyn std::io::Write + Send>>>>,
-    bytes: bytes::Bytes,
-}
-
-fn spawn_input_lane(receiver: std::sync::mpsc::Receiver<PaneInputJob>) {
-    std::thread::spawn(move || {
-        for job in receiver {
-            let Some(writer) = job.writer.upgrade() else {
-                continue;
-            };
-            let mut guard = writer.lock().unwrap();
-            let Some(writer) = guard.as_mut() else {
-                continue;
-            };
-            if writer
-                .write_all(&job.bytes)
-                .and_then(|()| writer.flush())
-                .is_err()
-            {
-                *guard = None;
-            }
-        }
-    });
-}
-
-fn spawn_input_workers() -> Vec<std::sync::mpsc::SyncSender<PaneInputJob>> {
-    let lanes = std::thread::available_parallelism()
-        .map(|parallelism| parallelism.get())
-        .unwrap_or(2)
-        .clamp(2, 4);
-    (0..lanes)
-        .map(|_| {
-            let (sender, receiver) = std::sync::mpsc::sync_channel::<PaneInputJob>(1024);
-            spawn_input_lane(receiver);
-            sender
-        })
-        .collect()
-}
-
-fn input_lane(pane: &PaneId, lanes: usize) -> usize {
-    let hash = pane
-        .as_str()
-        .bytes()
-        .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
-            (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
-        });
-    (hash as usize) % lanes
-}
-
 struct PaneReaperRegistration {
     child: Box<dyn Child + Send>,
     pane: PaneId,
@@ -2706,7 +2650,7 @@ struct PaneOutputRegistration {
     pane: PaneId,
     handle: Arc<PaneHandle>,
     state: Arc<ServerState>,
-    input: Weak<PaneMutex<Option<Box<dyn std::io::Write + Send>>>>,
+    input: std::sync::mpsc::SyncSender<bytes::Bytes>,
 }
 
 #[cfg(unix)]
@@ -2897,7 +2841,7 @@ fn process_pane_output(
     state: &Arc<ServerState>,
     handle: &Arc<PaneHandle>,
     pane: &PaneId,
-    input: &Weak<PaneMutex<Option<Box<dyn std::io::Write + Send>>>>,
+    input: &std::sync::mpsc::SyncSender<bytes::Bytes>,
     bytes: &[u8],
 ) {
     let mut output = handle.output_lock.lock().unwrap();
@@ -2934,11 +2878,10 @@ fn process_pane_output(
     };
     drop(output);
     for reply in replies {
-        if let Some(input) = input.upgrade() {
-            let _ = handle.input_queue.try_send(PaneInputJob {
-                writer: Arc::downgrade(&input),
-                bytes: reply,
-            });
+        if input.try_send(reply).is_err() {
+            tracingless_eprintln(format_args!(
+                "dropped terminal reply for pane {pane}: input queue is full or closed\n"
+            ));
         }
     }
     let activity_records = program_records
@@ -3037,7 +2980,6 @@ pub struct ServerState {
     attachments: Mutex<BTreeMap<u64, AttachmentSize>>,
     next_attachment: AtomicU64,
     pane_reaper: std::sync::mpsc::Sender<PaneReaperRegistration>,
-    input_queues: Vec<std::sync::mpsc::SyncSender<PaneInputJob>>,
     #[cfg(unix)]
     output_queue: PaneOutputHub,
     runtime: Option<tokio::runtime::Handle>,
@@ -3294,7 +3236,6 @@ impl ServerState {
             attachments: Mutex::new(BTreeMap::new()),
             next_attachment: AtomicU64::new(1),
             pane_reaper: spawn_pane_reaper(),
-            input_queues: spawn_input_workers(),
             #[cfg(unix)]
             output_queue: spawn_pane_output_workers(),
             runtime: tokio::runtime::Handle::try_current().ok(),
@@ -4973,7 +4914,7 @@ fn spawn_process_with_id(
                 .map_err(|err| eyre!(err.to_string()))?,
         )
     };
-    let writer = pty
+    let mut writer = pty
         .master
         .take_writer()
         .map_err(|err| eyre!(err.to_string()))?;
@@ -4992,8 +4933,19 @@ fn spawn_process_with_id(
     drop(pty.slave);
     let pid = child.process_id();
     let killer = child.clone_killer();
-    let input = Arc::new(PaneMutex::new(Some(writer)));
-    let read_input = Arc::downgrade(&input);
+    let (input, input_rx) = std::sync::mpsc::sync_channel::<bytes::Bytes>(64);
+    std::thread::spawn(move || {
+        for bytes in input_rx {
+            if writer
+                .write_all(&bytes)
+                .and_then(|()| writer.flush())
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+    let read_input = input.clone();
     let output_subscribers: Vec<_> = stream_output.into_iter().collect();
     let output_subscriber_count = output_subscribers.len();
     let handle = Arc::new(PaneHandle {
@@ -5026,7 +4978,6 @@ fn spawn_process_with_id(
             pending_activity_events: Vec::new(),
         }),
         input: PaneMutex::new(Some(input)),
-        input_queue: state.input_queues[input_lane(&id, state.input_queues.len())].clone(),
         master: PaneMutex::new(Some(pty.master)),
         killer: PaneMutex::new(Some(killer)),
         input_locked: AtomicBool::new(false),
