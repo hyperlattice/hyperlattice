@@ -9,10 +9,11 @@ use hl_core::{
     TokenUsage, UsageState,
 };
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::rc::Rc;
 
 const MAX_TAG_LEN: usize = 24;
+pub(crate) const HISTORY_SYNC_CHUNK: u32 = 300;
 
 pub fn normalize_tag(raw: &str) -> Option<String> {
     let trimmed = raw.trim().trim_start_matches('#').trim();
@@ -129,6 +130,52 @@ impl StatusMap {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+struct JournaledTextTail {
+    text: String,
+    offset: usize,
+}
+
+fn filter_journaled_text_tail(
+    tails: &mut HashMap<(SessionId, bool), JournaledTextTail>,
+    session: SessionId,
+    event: AgentEvent,
+) -> Option<AgentEvent> {
+    let Some((thought, fragment)) = text_event_parts(&event) else {
+        return Some(event);
+    };
+    let key = (session, thought);
+    let Some(state) = tails.get_mut(&key) else {
+        return Some(event);
+    };
+    let tail = &state.text[state.offset..];
+    let common = tail.len().min(fragment.len());
+    if tail.as_bytes()[..common] != fragment.as_bytes()[..common] {
+        tails.remove(&key);
+        return Some(event);
+    }
+    if fragment.len() <= tail.len() {
+        state.offset += fragment.len();
+        if state.offset == state.text.len() {
+            tails.remove(&key);
+        }
+        return None;
+    }
+    let overflow = tail.len();
+    tails.remove(&key);
+    match event {
+        AgentEvent::TextDelta(mut text) => {
+            let rest = text.split_off(overflow);
+            Some(AgentEvent::TextDelta(rest))
+        }
+        AgentEvent::ThoughtDelta(mut text) => {
+            let rest = text.split_off(overflow);
+            Some(AgentEvent::ThoughtDelta(rest))
+        }
+        other => Some(other),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct Model {
     pub accounts: Vec<Account>,
     pub(crate) projects: Vec<Project>,
@@ -145,6 +192,13 @@ pub struct Model {
     pub tags: HashMap<SessionId, Vec<String>>,
     pub notes: HashMap<SessionId, String>,
     pub transcripts: HashMap<SessionId, Transcript>,
+    history_cursors: HashMap<SessionId, hl_core::HistoryCursor>,
+    history_base_seqs: HashMap<SessionId, u64>,
+    pending_history_events: HashMap<SessionId, VecDeque<PendingHistoryEvent>>,
+    speculative_history_tails: HashSet<SessionId>,
+    forward_syncing: HashSet<SessionId>,
+    deferred_history_events: HashMap<SessionId, VecDeque<AgentEvent>>,
+    journaled_text_tails: HashMap<(SessionId, bool), JournaledTextTail>,
     pub prompt_commands: HashMap<SessionId, Vec<PromptCommand>>,
     pub token_usage: HashMap<SessionId, TokenUsage>,
     pub spend: HashMap<AccountId, TokenSpend>,
@@ -204,6 +258,211 @@ struct SessionOrder {
     groups: Vec<(usize, Vec<usize>)>,
 }
 
+fn history_durable(event: &AgentEvent) -> bool {
+    matches!(
+        event,
+        AgentEvent::UserMessage(_)
+            | AgentEvent::TextDelta(_)
+            | AgentEvent::ThoughtDelta(_)
+            | AgentEvent::ToolCall(_)
+            | AgentEvent::ToolUpdate(_)
+            | AgentEvent::TurnEnded(_)
+    )
+}
+
+const TEXT_FINGERPRINT_SEED: u64 = 0x7465_7874_646c_7431;
+const THOUGHT_FINGERPRINT_SEED: u64 = 0x7468_6f75_6768_7431;
+
+#[derive(Clone)]
+enum PendingHistoryEvent {
+    Other(u64),
+    Text {
+        thought: bool,
+        hasher: xxhash_rust::xxh64::Xxh64,
+        open: bool,
+    },
+}
+
+impl std::fmt::Debug for PendingHistoryEvent {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PendingHistoryEvent")
+            .field("fingerprint", &self.fingerprint())
+            .finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for PendingHistoryEvent {
+    fn eq(&self, other: &Self) -> bool {
+        self.fingerprint() == other.fingerprint()
+    }
+}
+
+impl PendingHistoryEvent {
+    fn fingerprint(&self) -> u64 {
+        match self {
+            Self::Other(fingerprint) => *fingerprint,
+            Self::Text { hasher, .. } => hasher.digest(),
+        }
+    }
+}
+
+fn pending_text_kind(event: &AgentEvent) -> Option<bool> {
+    match event {
+        AgentEvent::TextDelta(_) => Some(false),
+        AgentEvent::ThoughtDelta(_) => Some(true),
+        _ => None,
+    }
+}
+
+fn text_fingerprint(text: &str, thought: bool) -> xxhash_rust::xxh64::Xxh64 {
+    let seed = if thought {
+        THOUGHT_FINGERPRINT_SEED
+    } else {
+        TEXT_FINGERPRINT_SEED
+    };
+    let mut hasher = xxhash_rust::xxh64::Xxh64::new(seed);
+    hasher.update(text.as_bytes());
+    hasher
+}
+
+fn history_event_fingerprint(event: &AgentEvent) -> u64 {
+    match event {
+        AgentEvent::TextDelta(text) => text_fingerprint(text, false).digest(),
+        AgentEvent::ThoughtDelta(text) => text_fingerprint(text, true).digest(),
+        _ => bincode::serialize(event)
+            .map(|bytes| xxhash_rust::xxh3::xxh3_64(&bytes))
+            .unwrap_or_default(),
+    }
+}
+
+fn close_pending_text(pending: &mut VecDeque<PendingHistoryEvent>) {
+    if let Some(PendingHistoryEvent::Text { open, .. }) = pending.back_mut() {
+        *open = false;
+    }
+}
+
+fn push_pending_history_event(pending: &mut VecDeque<PendingHistoryEvent>, event: &AgentEvent) {
+    if let Some(thought) = pending_text_kind(event) {
+        let text = match event {
+            AgentEvent::TextDelta(text) | AgentEvent::ThoughtDelta(text) => text,
+            _ => unreachable!(),
+        };
+        if let Some(PendingHistoryEvent::Text {
+            thought: open_thought,
+            hasher,
+            open: true,
+        }) = pending.back_mut()
+            && *open_thought == thought
+        {
+            hasher.update(text.as_bytes());
+            return;
+        }
+        if pending.len() < 2048 {
+            pending.push_back(PendingHistoryEvent::Text {
+                thought,
+                hasher: text_fingerprint(text, thought),
+                open: true,
+            });
+        }
+    } else if pending.len() < 2048 {
+        pending.push_back(PendingHistoryEvent::Other(history_event_fingerprint(event)));
+    }
+}
+
+fn push_deferred_history_event(deferred: &mut VecDeque<AgentEvent>, event: AgentEvent) {
+    match (deferred.back_mut(), event) {
+        (Some(AgentEvent::TextDelta(existing)), AgentEvent::TextDelta(text)) => {
+            existing.push_str(&text);
+        }
+        (Some(AgentEvent::ThoughtDelta(existing)), AgentEvent::ThoughtDelta(text)) => {
+            existing.push_str(&text);
+        }
+        (_, event) => deferred.push_back(event),
+    }
+}
+
+fn text_event_parts(event: &AgentEvent) -> Option<(bool, &str)> {
+    match event {
+        AgentEvent::TextDelta(text) => Some((false, text)),
+        AgentEvent::ThoughtDelta(text) => Some((true, text)),
+        _ => None,
+    }
+}
+
+fn deferred_text_parts(
+    deferred: Option<&VecDeque<AgentEvent>>,
+    thought: bool,
+) -> Option<(usize, &str)> {
+    let deferred = deferred?;
+    let mut skipped = 0;
+    while matches!(deferred.get(skipped), Some(AgentEvent::TextItemStarted)) {
+        skipped += 1;
+    }
+    let (kind, text) = text_event_parts(deferred.get(skipped)?)?;
+    (kind == thought).then_some((skipped, text))
+}
+
+fn transcript_text_tail(transcript: &Transcript, thought: bool) -> Option<&str> {
+    match (thought, transcript.items.last()) {
+        (false, Some(crate::transcript::Item::Assistant(text))) => Some(text),
+        (true, Some(crate::transcript::Item::Thought(text))) => Some(text),
+        _ => None,
+    }
+}
+
+fn text_parts_start_with(history: &str, visible: &str, deferred: &str) -> bool {
+    let visible_take = visible.len().min(history.len());
+    if history.as_bytes()[..visible_take] != visible.as_bytes()[..visible_take] {
+        return false;
+    }
+    let deferred_take = history.len() - visible_take;
+    deferred_take <= deferred.len()
+        && history.as_bytes()[visible_take..] == deferred.as_bytes()[..deferred_take]
+}
+
+fn streaming_text_overlap(
+    history: &str,
+    visible: &str,
+    deferred: &str,
+    thought: bool,
+) -> Option<(usize, u64)> {
+    let mut hasher = text_fingerprint(visible, thought);
+    hasher.update(deferred.as_bytes());
+    let combined = visible.len() + deferred.len();
+    if combined <= history.len()
+        && history.as_bytes()[..visible.len()] == *visible.as_bytes()
+        && history.as_bytes()[visible.len()..combined] == *deferred.as_bytes()
+    {
+        return Some((combined, hasher.digest()));
+    }
+    if visible.is_empty() && !deferred.is_empty() {
+        let start = history.rfind(deferred)?;
+        return Some((start + deferred.len(), hasher.digest()));
+    }
+    None
+}
+
+fn history_text_includes_deferred(history: &AgentEvent, deferred: &AgentEvent) -> bool {
+    match (history, deferred) {
+        (AgentEvent::TextDelta(history), AgentEvent::TextDelta(deferred))
+        | (AgentEvent::ThoughtDelta(history), AgentEvent::ThoughtDelta(deferred)) => {
+            !deferred.is_empty() && history.ends_with(deferred)
+        }
+        _ => false,
+    }
+}
+
+fn history_text_is_a_deferred_prefix(history: &AgentEvent, deferred: &AgentEvent) -> bool {
+    match (history, deferred) {
+        (AgentEvent::TextDelta(history), AgentEvent::TextDelta(deferred))
+        | (AgentEvent::ThoughtDelta(history), AgentEvent::ThoughtDelta(deferred)) => {
+            !history.is_empty() && deferred.starts_with(history)
+        }
+        _ => false,
+    }
+}
+
 impl Model {
     pub fn new(now: DateTime<Utc>) -> Self {
         Self {
@@ -222,6 +481,13 @@ impl Model {
             tags: HashMap::new(),
             notes: HashMap::new(),
             transcripts: HashMap::new(),
+            history_cursors: HashMap::new(),
+            history_base_seqs: HashMap::new(),
+            pending_history_events: HashMap::new(),
+            speculative_history_tails: HashSet::new(),
+            forward_syncing: HashSet::new(),
+            deferred_history_events: HashMap::new(),
+            journaled_text_tails: HashMap::new(),
             prompt_commands: HashMap::new(),
             token_usage: HashMap::new(),
             spend: HashMap::new(),
@@ -362,6 +628,29 @@ impl Model {
                 if let Some(note) = self.notes.remove(&old) {
                     self.notes.entry(id).or_insert(note);
                 }
+                if let Some(cursor) = self.history_cursors.remove(&old) {
+                    self.history_cursors.insert(id, cursor);
+                }
+                if let Some(base) = self.history_base_seqs.remove(&old) {
+                    self.history_base_seqs.insert(id, base);
+                }
+                if let Some(pending) = self.pending_history_events.remove(&old) {
+                    self.pending_history_events.insert(id, pending);
+                }
+                if self.speculative_history_tails.remove(&old) {
+                    self.speculative_history_tails.insert(id);
+                }
+                if self.forward_syncing.remove(&old) {
+                    self.forward_syncing.insert(id);
+                }
+                if let Some(deferred) = self.deferred_history_events.remove(&old) {
+                    self.deferred_history_events.insert(id, deferred);
+                }
+                for thought in [false, true] {
+                    if let Some(tail) = self.journaled_text_tails.remove(&(old, thought)) {
+                        self.journaled_text_tails.insert((id, thought), tail);
+                    }
+                }
                 self.session_order_revision += 1;
                 if self.active == Some(old) {
                     self.active = Some(id);
@@ -376,6 +665,14 @@ impl Model {
             }
             EngineEvent::SessionCleared { session } => {
                 self.transcripts.insert(session, Transcript::default());
+                self.history_cursors.remove(&session);
+                self.history_base_seqs.remove(&session);
+                self.pending_history_events.remove(&session);
+                self.speculative_history_tails.remove(&session);
+                self.forward_syncing.remove(&session);
+                self.deferred_history_events.remove(&session);
+                self.journaled_text_tails.remove(&(session, false));
+                self.journaled_text_tails.remove(&(session, true));
                 self.token_usage.remove(&session);
                 self.goals.remove(&session);
                 self.attention_pending.remove(&session);
@@ -386,99 +683,325 @@ impl Model {
                 session,
                 events,
                 complete,
+                base_seq,
+                next_seq,
+                cursor_hash,
+                reset,
+                speculative_tail,
+                has_more,
             } => {
-                let mut transcript = Transcript::default();
-                for event in events {
-                    transcript.apply_owned(event);
+                let events_empty = events.is_empty();
+                let backward = !reset
+                    && cursor_hash != 0
+                    && self
+                        .history_base_seqs
+                        .get(&session)
+                        .is_some_and(|base| base_seq < *base)
+                    && self.transcripts.contains_key(&session);
+                let incremental = !reset
+                    && cursor_hash != 0
+                    && self
+                        .history_cursors
+                        .get(&session)
+                        .is_some_and(|cursor| cursor.seq == base_seq)
+                    && self.transcripts.contains_key(&session);
+                let stale_forward = !reset
+                    && !backward
+                    && !incremental
+                    && cursor_hash != 0
+                    && base_seq > 0
+                    && self.history_cursors.contains_key(&session)
+                    && self.transcripts.contains_key(&session);
+                if !backward && !stale_forward && (reset || !events.is_empty()) {
+                    self.remove_speculative_history_tail(session);
                 }
-                let local_overlay = |item: &crate::transcript::Item| {
-                    matches!(
-                        item,
-                        crate::transcript::Item::Shell { .. }
-                            | crate::transcript::Item::StatusNote(_)
-                    )
-                };
-                let mut replace = false;
-                let mut extension = None;
-                let mut prepend = None;
-                if let Some(existing) = self.transcripts.get(&session) {
-                    let existing_provider: Vec<_> = existing
-                        .items
-                        .iter()
-                        .filter(|item| !local_overlay(item))
-                        .collect();
-                    let history_provider: Vec<_> = transcript
-                        .items
-                        .iter()
-                        .filter(|item| !local_overlay(item))
-                        .collect();
-                    let prefix_len = existing_provider
-                        .iter()
-                        .zip(&history_provider)
-                        .take_while(|(existing, history)| existing == history)
-                        .count();
-                    if prefix_len == existing_provider.len() {
-                        extension = Some(prefix_len);
-                    } else if complete && !existing_provider.is_empty() {
-                        if history_provider.len() >= existing_provider.len() {
-                            let prepend_len = history_provider.len() - existing_provider.len();
-                            if history_provider[prepend_len..] == existing_provider[..] {
-                                prepend = Some(prepend_len);
+                if reset {
+                    self.consume_deferred_history_events(session, &events);
+                }
+                if backward {
+                    let mut transcript = Transcript::default();
+                    for event in events {
+                        transcript.apply_owned(event);
+                    }
+                    let count = transcript.items.len();
+                    if let Some(existing) = self.transcripts.get_mut(&session) {
+                        self.history_prepend = Some((session, count));
+                        existing.prepend_items(transcript.items);
+                    }
+                    self.history_base_seqs.insert(session, base_seq);
+                } else if incremental {
+                    if let Some(existing) = self.transcripts.get_mut(&session) {
+                        let pending = self.pending_history_events.entry(session).or_default();
+                        for event in events {
+                            let needs_dedup = pending.front().is_some()
+                                || self
+                                    .deferred_history_events
+                                    .get(&session)
+                                    .and_then(VecDeque::front)
+                                    .is_some();
+                            if !needs_dedup {
+                                existing.apply_owned(event);
+                                continue;
                             }
-                        }
-                        if prepend.is_none()
-                            && let Some(first) = existing_provider.first()
-                        {
-                            let mut best = None;
-                            for (start, candidate) in history_provider.iter().enumerate() {
-                                if candidate != first {
+                            let fingerprint = history_event_fingerprint(&event);
+                            let pending_matches =
+                                pending.front().map(PendingHistoryEvent::fingerprint)
+                                    == Some(fingerprint);
+                            if pending_matches {
+                                pending.pop_front();
+                            }
+                            let deferred_front = self
+                                .deferred_history_events
+                                .get(&session)
+                                .and_then(VecDeque::front);
+                            let deferred_matches = deferred_front.is_some_and(|deferred| {
+                                history_event_fingerprint(deferred) == fingerprint
+                            });
+                            let deferred_suffix = deferred_front.is_some_and(|deferred| {
+                                history_text_includes_deferred(&event, deferred)
+                                    && pending.front().map(PendingHistoryEvent::fingerprint)
+                                        == Some(history_event_fingerprint(deferred))
+                            });
+                            let deferred_prefix = deferred_front.is_some_and(|deferred| {
+                                history_text_is_a_deferred_prefix(&event, deferred)
+                            });
+                            let streaming_overlap =
+                                text_event_parts(&event).and_then(|(thought, history_text)| {
+                                    let deferred_parts = deferred_text_parts(
+                                        self.deferred_history_events.get(&session),
+                                        thought,
+                                    );
+                                    let has_deferred_text = deferred_parts.is_some();
+                                    let (deferred_text_skip, deferred_text) =
+                                        deferred_parts.unwrap_or_default();
+                                    let visible =
+                                        transcript_text_tail(existing, thought).unwrap_or_default();
+                                    if text_parts_start_with(history_text, visible, deferred_text) {
+                                        return Some((
+                                            visible.len(),
+                                            0,
+                                            history_text,
+                                            thought,
+                                            deferred_text_skip,
+                                            has_deferred_text,
+                                            true,
+                                        ));
+                                    }
+                                    let (combined, fingerprint) = streaming_text_overlap(
+                                        history_text,
+                                        visible,
+                                        deferred_text,
+                                        thought,
+                                    )?;
+                                    (pending.front().map(PendingHistoryEvent::fingerprint)
+                                        == Some(fingerprint))
+                                    .then_some((
+                                        visible.len(),
+                                        combined,
+                                        history_text,
+                                        thought,
+                                        deferred_text_skip,
+                                        has_deferred_text,
+                                        false,
+                                    ))
+                                });
+                            if let Some((
+                                visible,
+                                combined,
+                                history_text,
+                                thought,
+                                deferred_text_skip,
+                                has_deferred,
+                                covered,
+                            )) = streaming_overlap
+                            {
+                                if covered {
                                     continue;
                                 }
-                                let overlap = history_provider[start..]
-                                    .iter()
-                                    .zip(&existing_provider)
-                                    .take_while(|(history, existing)| history == existing)
-                                    .count();
-                                if best.is_none_or(|(_, best_overlap)| overlap > best_overlap) {
-                                    best = Some((start, overlap));
+                                if combined < history_text.len() {
+                                    self.journaled_text_tails.insert(
+                                        (session, thought),
+                                        JournaledTextTail {
+                                            text: history_text[combined..].to_owned(),
+                                            offset: 0,
+                                        },
+                                    );
                                 }
-                            }
-                            if let Some((start, overlap)) = best
-                                && overlap > 0
-                            {
-                                prepend = Some(start);
-                                if overlap == existing_provider.len() {
-                                    extension = Some(start + overlap);
+                                if has_deferred
+                                    && let Some(deferred) =
+                                        self.deferred_history_events.get_mut(&session)
+                                {
+                                    for _ in 0..=deferred_text_skip {
+                                        deferred.pop_front();
+                                    }
                                 }
+                                pending.pop_front();
+                                if visible < history_text.len() {
+                                    let suffix = history_text[visible..].to_owned();
+                                    existing.apply_owned(if thought {
+                                        AgentEvent::ThoughtDelta(suffix)
+                                    } else {
+                                        AgentEvent::TextDelta(suffix)
+                                    });
+                                }
+                            } else if deferred_matches || deferred_suffix {
+                                self.deferred_history_events
+                                    .get_mut(&session)
+                                    .and_then(VecDeque::pop_front);
+                                if deferred_suffix && !deferred_matches {
+                                    pending.pop_front();
+                                }
+                                existing.apply_owned(event);
+                            } else if !deferred_prefix && !pending_matches {
+                                existing.apply_owned(event);
                             }
                         }
                     }
-                } else {
-                    replace = true;
+                } else if !stale_forward {
+                    let mut transcript = Transcript::default();
+                    for event in events {
+                        transcript.apply_owned(event);
+                    }
+                    let local_overlay = |item: &crate::transcript::Item| {
+                        matches!(
+                            item,
+                            crate::transcript::Item::Shell { .. }
+                                | crate::transcript::Item::StatusNote(_)
+                        )
+                    };
+                    let mut replace = false;
+                    let mut extension = None;
+                    let mut prepend = None;
+                    if let Some(existing) = self.transcripts.get(&session) {
+                        let existing_provider: Vec<_> = existing
+                            .items
+                            .iter()
+                            .filter(|item| !local_overlay(item))
+                            .collect();
+                        let history_provider: Vec<_> = transcript
+                            .items
+                            .iter()
+                            .filter(|item| !local_overlay(item))
+                            .collect();
+                        let prefix_len = existing_provider
+                            .iter()
+                            .zip(&history_provider)
+                            .take_while(|(existing, history)| existing == history)
+                            .count();
+                        if prefix_len == existing_provider.len() {
+                            extension = Some(prefix_len);
+                        } else if complete && !existing_provider.is_empty() {
+                            if history_provider.len() >= existing_provider.len() {
+                                let prepend_len = history_provider.len() - existing_provider.len();
+                                if history_provider[prepend_len..] == existing_provider[..] {
+                                    prepend = Some(prepend_len);
+                                }
+                            }
+                            if prepend.is_none()
+                                && let Some(first) = existing_provider.first()
+                            {
+                                let mut best = None;
+                                for (start, candidate) in history_provider.iter().enumerate() {
+                                    if candidate != first {
+                                        continue;
+                                    }
+                                    let overlap = history_provider[start..]
+                                        .iter()
+                                        .zip(&existing_provider)
+                                        .take_while(|(history, existing)| history == existing)
+                                        .count();
+                                    if best.is_none_or(|(_, best_overlap)| overlap > best_overlap) {
+                                        best = Some((start, overlap));
+                                    }
+                                }
+                                if let Some((start, overlap)) = best
+                                    && overlap > 0
+                                {
+                                    prepend = Some(start);
+                                    if overlap == existing_provider.len() {
+                                        extension = Some(start + overlap);
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        replace = true;
+                    }
+                    if replace {
+                        self.transcripts.insert(session, transcript);
+                    } else if let Some(existing) = self.transcripts.get_mut(&session) {
+                        let items: Vec<_> = transcript
+                            .items
+                            .into_iter()
+                            .filter(|item| !local_overlay(item))
+                            .collect();
+                        if let Some(count) = prepend {
+                            self.history_prepend = Some((session, count));
+                            existing.prepend_items(items.iter().take(count).cloned());
+                        }
+                        if let Some(skip) = extension {
+                            existing.extend_items(items.into_iter().skip(skip));
+                        }
+                    }
                 }
-                if replace {
-                    self.transcripts.insert(session, transcript);
-                } else if let Some(existing) = self.transcripts.get_mut(&session) {
-                    let items: Vec<_> = transcript
-                        .items
-                        .into_iter()
-                        .filter(|item| !local_overlay(item))
-                        .collect();
-                    if let Some(count) = prepend {
-                        self.history_prepend = Some((session, count));
-                        existing.prepend_items(items.iter().take(count).cloned());
-                    }
-                    if let Some(skip) = extension {
-                        existing.extend_items(items.into_iter().skip(skip));
-                    }
+                if speculative_tail && !stale_forward {
+                    self.speculative_history_tails.insert(session);
+                }
+                if cursor_hash != 0 && (reset || events_empty) {
+                    self.history_base_seqs
+                        .entry(session)
+                        .and_modify(|base| *base = (*base).min(base_seq))
+                        .or_insert(base_seq);
+                }
+                if cursor_hash != 0
+                    && (reset || incremental || (!backward && (base_seq == 0 || events_empty)))
+                {
+                    self.history_cursors.insert(
+                        session,
+                        hl_core::HistoryCursor {
+                            seq: next_seq,
+                            hash: cursor_hash,
+                        },
+                    );
+                }
+                if has_more {
+                    self.forward_syncing.insert(session);
+                } else if !backward {
+                    self.finish_forward_sync(session);
                 }
                 self.refresh_attention(session);
             }
+            EngineEvent::HistoryError { session, .. } => {
+                self.finish_forward_sync(session);
+            }
             EngineEvent::Launch(_)
             | EngineEvent::LoginLink { .. }
-            | EngineEvent::HistoryError { .. }
             | EngineEvent::HistorySearch { .. } => {}
             EngineEvent::Agent { session, event } => {
+                let Some(event) =
+                    filter_journaled_text_tail(&mut self.journaled_text_tails, session, event)
+                else {
+                    return;
+                };
+                if history_durable(&event) && pending_text_kind(&event).is_none() {
+                    self.journaled_text_tails.remove(&(session, false));
+                    self.journaled_text_tails.remove(&(session, true));
+                }
+                match event {
+                    AgentEvent::UserMessage(_) | AgentEvent::TurnEnded(_) => {
+                        self.speculative_history_tails.remove(&session);
+                    }
+                    _ => self.remove_speculative_history_tail(session),
+                }
+                if history_durable(&event) {
+                    let pending = self.pending_history_events.entry(session).or_default();
+                    if pending_text_kind(&event).is_none() {
+                        close_pending_text(pending);
+                    }
+                    push_pending_history_event(pending, &event);
+                } else if let Some(pending) = self.pending_history_events.get_mut(&session) {
+                    close_pending_text(pending);
+                }
                 let needs_input = matches!(
                     &event,
                     AgentEvent::PermissionRequest { .. }
@@ -493,10 +1016,18 @@ impl Model {
                         | AgentEvent::UserMessage(_)
                 );
                 let error = matches!(&event, AgentEvent::Error(_));
-                self.transcripts
-                    .entry(session)
-                    .or_default()
-                    .apply_owned(event);
+                let defer = self.forward_syncing.contains(&session);
+                if defer {
+                    push_deferred_history_event(
+                        self.deferred_history_events.entry(session).or_default(),
+                        event,
+                    );
+                } else {
+                    self.transcripts
+                        .entry(session)
+                        .or_default()
+                        .apply_owned(event);
+                }
                 if error {
                     self.acknowledged_failures.remove(&session);
                 }
@@ -546,6 +1077,18 @@ impl Model {
         self.configs.retain(|session, _| known.contains(session));
         self.goals.retain(|session, _| known.contains(session));
         self.transcripts
+            .retain(|session, _| known.contains(session));
+        self.history_cursors
+            .retain(|session, _| known.contains(session));
+        self.history_base_seqs
+            .retain(|session, _| known.contains(session));
+        self.pending_history_events
+            .retain(|session, _| known.contains(session));
+        self.speculative_history_tails
+            .retain(|session| known.contains(session));
+        self.forward_syncing
+            .retain(|session| known.contains(session));
+        self.deferred_history_events
             .retain(|session, _| known.contains(session));
         self.token_usage
             .retain(|session, _| known.contains(session));
@@ -631,6 +1174,96 @@ impl Model {
 
     pub fn active_transcript(&self) -> Option<&Transcript> {
         self.active.and_then(|id| self.transcripts.get(&id))
+    }
+
+    fn remove_speculative_history_tail(&mut self, session: SessionId) {
+        if self.speculative_history_tails.remove(&session)
+            && let Some(transcript) = self.transcripts.get_mut(&session)
+            && matches!(
+                transcript.items.last(),
+                Some(crate::transcript::Item::TurnEnd(_))
+            )
+        {
+            transcript.items.pop();
+        }
+    }
+
+    pub fn history_base_seq(&self, session: SessionId) -> Option<u64> {
+        self.history_base_seqs.get(&session).copied()
+    }
+
+    pub fn history_cursor(&self, session: SessionId) -> Option<hl_core::HistoryCursor> {
+        self.history_cursors.get(&session).copied()
+    }
+
+    fn consume_deferred_history_events(&mut self, session: SessionId, events: &[AgentEvent]) {
+        if self
+            .deferred_history_events
+            .get(&session)
+            .is_none_or(|deferred| deferred.is_empty())
+        {
+            return;
+        }
+        for event in events {
+            let fingerprint = history_event_fingerprint(event);
+            if self
+                .pending_history_events
+                .get(&session)
+                .and_then(|pending| pending.front())
+                .map(PendingHistoryEvent::fingerprint)
+                == Some(fingerprint)
+            {
+                self.pending_history_events
+                    .get_mut(&session)
+                    .and_then(VecDeque::pop_front);
+            }
+            let deferred_front = self
+                .deferred_history_events
+                .get(&session)
+                .and_then(VecDeque::front);
+            let deferred_matches = deferred_front
+                .is_some_and(|deferred| history_event_fingerprint(deferred) == fingerprint);
+            let deferred_suffix = deferred_front.is_some_and(|deferred| {
+                history_text_includes_deferred(event, deferred)
+                    && self
+                        .pending_history_events
+                        .get(&session)
+                        .and_then(|pending| pending.front())
+                        .map(PendingHistoryEvent::fingerprint)
+                        == Some(history_event_fingerprint(deferred))
+            });
+            if deferred_matches || deferred_suffix {
+                self.deferred_history_events
+                    .get_mut(&session)
+                    .and_then(VecDeque::pop_front);
+                if deferred_suffix && !deferred_matches {
+                    self.pending_history_events
+                        .get_mut(&session)
+                        .and_then(VecDeque::pop_front);
+                }
+            }
+        }
+    }
+
+    pub fn begin_forward_sync(&mut self, session: SessionId) {
+        self.forward_syncing.insert(session);
+    }
+
+    pub fn forward_syncing(&self, session: SessionId) -> bool {
+        self.forward_syncing.contains(&session)
+    }
+
+    fn finish_forward_sync(&mut self, session: SessionId) {
+        if !self.forward_syncing.remove(&session) {
+            return;
+        }
+        let Some(mut deferred) = self.deferred_history_events.remove(&session) else {
+            return;
+        };
+        let transcript = self.transcripts.entry(session).or_default();
+        while let Some(event) = deferred.pop_front() {
+            transcript.apply_owned(event);
+        }
     }
 
     pub fn session_tags(&self, session: SessionId) -> &[String] {
@@ -1269,6 +1902,12 @@ mod tests {
             session: id,
             events,
             complete: false,
+            base_seq: 0,
+            next_seq: 0,
+            cursor_hash: 0,
+            reset: true,
+            speculative_tail: false,
+            has_more: false,
         };
 
         model.apply(history(vec![AgentEvent::UserMessage("old".into())]));
@@ -1319,6 +1958,1172 @@ mod tests {
     }
 
     #[test]
+    fn history_delta_appends_only_new_events() {
+        let id = SessionId::from_u128(1);
+        let mut model = Model::new(Utc::now());
+        model.apply(EngineEvent::History {
+            session: id,
+            events: vec![AgentEvent::UserMessage("old".into())],
+            complete: false,
+            base_seq: 0,
+            next_seq: 1,
+            cursor_hash: 11,
+            reset: true,
+            speculative_tail: false,
+            has_more: false,
+        });
+        model.apply(EngineEvent::History {
+            session: id,
+            events: vec![AgentEvent::UserMessage("new".into())],
+            complete: false,
+            base_seq: 1,
+            next_seq: 2,
+            cursor_hash: 22,
+            reset: false,
+            speculative_tail: false,
+            has_more: false,
+        });
+
+        let users = model.transcripts[&id]
+            .items
+            .iter()
+            .filter(|item| matches!(item, crate::transcript::Item::User(_)))
+            .count();
+        assert_eq!(users, 2);
+        assert_eq!(
+            model.history_cursor(id),
+            Some(hl_core::HistoryCursor { seq: 2, hash: 22 })
+        );
+    }
+
+    #[test]
+    fn history_delta_skips_matching_live_events_already_shown() {
+        let id = SessionId::from_u128(1);
+        let mut model = Model::new(Utc::now());
+        model.apply(EngineEvent::History {
+            session: id,
+            events: vec![AgentEvent::UserMessage("old".into())],
+            complete: false,
+            base_seq: 0,
+            next_seq: 1,
+            cursor_hash: 11,
+            reset: true,
+            speculative_tail: false,
+            has_more: false,
+        });
+        model.apply(EngineEvent::Agent {
+            session: id,
+            event: AgentEvent::UserMessage("live".into()),
+        });
+        model.apply(EngineEvent::History {
+            session: id,
+            events: vec![
+                AgentEvent::UserMessage("live".into()),
+                AgentEvent::UserMessage("new".into()),
+            ],
+            complete: false,
+            base_seq: 1,
+            next_seq: 3,
+            cursor_hash: 33,
+            reset: false,
+            speculative_tail: false,
+            has_more: false,
+        });
+
+        let count = |text: &str| {
+            model.transcripts[&id]
+                .items
+                .iter()
+                .filter(|item| matches!(item, crate::transcript::Item::User(item) if item == text))
+                .count()
+        };
+        assert_eq!(count("live"), 1);
+        assert_eq!(count("new"), 1);
+    }
+
+    #[test]
+    fn history_delta_matches_coalesced_live_text_fragments() {
+        let id = SessionId::from_u128(1);
+        let mut model = Model::new(Utc::now());
+        model.apply(EngineEvent::History {
+            session: id,
+            events: vec![AgentEvent::UserMessage("old".into())],
+            complete: false,
+            base_seq: 0,
+            next_seq: 1,
+            cursor_hash: 11,
+            reset: true,
+            speculative_tail: false,
+            has_more: false,
+        });
+        for text in ["hel", "lo"] {
+            model.apply(EngineEvent::Agent {
+                session: id,
+                event: AgentEvent::TextDelta(text.into()),
+            });
+        }
+        model.apply(EngineEvent::History {
+            session: id,
+            events: vec![AgentEvent::TextDelta("hello".into())],
+            complete: false,
+            base_seq: 1,
+            next_seq: 2,
+            cursor_hash: 22,
+            reset: false,
+            speculative_tail: false,
+            has_more: false,
+        });
+        let assistant: Vec<_> = model.transcripts[&id]
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                crate::transcript::Item::Assistant(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(assistant, ["hello"]);
+    }
+
+    #[test]
+    fn initial_history_load_orders_deferred_live_events_after_history() {
+        let id = SessionId::from_u128(1);
+        let mut model = Model::new(Utc::now());
+        model.begin_forward_sync(id);
+        model.apply(EngineEvent::Agent {
+            session: id,
+            event: AgentEvent::UserMessage("live".into()),
+        });
+        model.apply(EngineEvent::History {
+            session: id,
+            events: vec![AgentEvent::UserMessage("old".into())],
+            complete: false,
+            base_seq: 0,
+            next_seq: 1,
+            cursor_hash: 11,
+            reset: true,
+            speculative_tail: false,
+            has_more: false,
+        });
+
+        let users: Vec<_> = model.transcripts[&id]
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                crate::transcript::Item::User(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(users, ["old", "live"]);
+    }
+
+    #[test]
+    fn forward_sync_merges_live_text_overlapping_a_longer_journaled_message() {
+        let id = SessionId::from_u128(1);
+        let mut model = Model::new(Utc::now());
+        model.apply(EngineEvent::History {
+            session: id,
+            events: vec![AgentEvent::UserMessage("old".into())],
+            complete: false,
+            base_seq: 0,
+            next_seq: 1,
+            cursor_hash: 11,
+            reset: true,
+            speculative_tail: false,
+            has_more: false,
+        });
+        model.apply(EngineEvent::Agent {
+            session: id,
+            event: AgentEvent::TextDelta("hel".into()),
+        });
+        model.begin_forward_sync(id);
+        model.apply(EngineEvent::Agent {
+            session: id,
+            event: AgentEvent::TextDelta("lo".into()),
+        });
+        model.apply(EngineEvent::History {
+            session: id,
+            events: vec![AgentEvent::TextDelta("hello world".into())],
+            complete: false,
+            base_seq: 1,
+            next_seq: 2,
+            cursor_hash: 22,
+            reset: false,
+            speculative_tail: false,
+            has_more: false,
+        });
+
+        let assistant: Vec<_> = model.transcripts[&id]
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                crate::transcript::Item::Assistant(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(assistant, ["hello world"]);
+
+        model.apply(EngineEvent::Agent {
+            session: id,
+            event: AgentEvent::TextDelta(" ".into()),
+        });
+        model.apply(EngineEvent::Agent {
+            session: id,
+            event: AgentEvent::TextDelta("world!".into()),
+        });
+        let assistant: Vec<_> = model.transcripts[&id]
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                crate::transcript::Item::Assistant(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(assistant, ["hello world!"]);
+    }
+
+    #[test]
+    fn forward_sync_merges_visible_live_text_with_a_longer_journaled_message() {
+        let id = SessionId::from_u128(1);
+        let mut model = Model::new(Utc::now());
+        model.apply(EngineEvent::History {
+            session: id,
+            events: vec![AgentEvent::UserMessage("old".into())],
+            complete: false,
+            base_seq: 0,
+            next_seq: 1,
+            cursor_hash: 11,
+            reset: true,
+            speculative_tail: false,
+            has_more: false,
+        });
+        model.apply(EngineEvent::Agent {
+            session: id,
+            event: AgentEvent::TextDelta("hel".into()),
+        });
+        model.begin_forward_sync(id);
+        model.apply(EngineEvent::History {
+            session: id,
+            events: vec![AgentEvent::TextDelta("hello world".into())],
+            complete: false,
+            base_seq: 1,
+            next_seq: 2,
+            cursor_hash: 22,
+            reset: false,
+            speculative_tail: false,
+            has_more: false,
+        });
+
+        let assistant: Vec<_> = model.transcripts[&id]
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                crate::transcript::Item::Assistant(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(assistant, ["hello world"]);
+    }
+
+    #[test]
+    fn forward_sync_ignores_journaled_text_already_visible_live() {
+        let id = SessionId::from_u128(1);
+        let mut model = Model::new(Utc::now());
+        model.apply(EngineEvent::Agent {
+            session: id,
+            event: AgentEvent::TextDelta("hello".into()),
+        });
+        model.begin_forward_sync(id);
+        model.apply(EngineEvent::History {
+            session: id,
+            events: vec![AgentEvent::TextDelta("hel".into())],
+            complete: false,
+            base_seq: 0,
+            next_seq: 1,
+            cursor_hash: 11,
+            reset: false,
+            speculative_tail: false,
+            has_more: false,
+        });
+
+        let assistant: Vec<_> = model.transcripts[&id]
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                crate::transcript::Item::Assistant(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(assistant, ["hello"]);
+    }
+
+    #[test]
+    fn forward_sync_reassembles_fragmented_live_text_overlap_matrix() {
+        let full = "hello world!";
+        for visible_len in 1..6 {
+            for deferred_len in 0..5 {
+                let id = SessionId::from_u128(1);
+                let mut model = Model::new(Utc::now());
+                model.apply(EngineEvent::History {
+                    session: id,
+                    events: vec![AgentEvent::UserMessage("old".into())],
+                    complete: false,
+                    base_seq: 0,
+                    next_seq: 1,
+                    cursor_hash: 11,
+                    reset: true,
+                    speculative_tail: false,
+                    has_more: false,
+                });
+                model.apply(EngineEvent::Agent {
+                    session: id,
+                    event: AgentEvent::TextDelta(full[..visible_len].into()),
+                });
+                model.begin_forward_sync(id);
+                let deferred_end = visible_len + deferred_len.min(full.len() - visible_len);
+                if deferred_end > visible_len {
+                    model.apply(EngineEvent::Agent {
+                        session: id,
+                        event: AgentEvent::TextDelta(full[visible_len..deferred_end].into()),
+                    });
+                }
+                model.apply(EngineEvent::History {
+                    session: id,
+                    events: vec![AgentEvent::TextDelta(full.into())],
+                    complete: false,
+                    base_seq: 1,
+                    next_seq: 2,
+                    cursor_hash: 22,
+                    reset: false,
+                    speculative_tail: false,
+                    has_more: false,
+                });
+                for byte in full[deferred_end..].chars() {
+                    model.apply(EngineEvent::Agent {
+                        session: id,
+                        event: AgentEvent::TextDelta(byte.to_string()),
+                    });
+                }
+                let assistant: Vec<_> = model.transcripts[&id]
+                    .items
+                    .iter()
+                    .filter_map(|item| match item {
+                        crate::transcript::Item::Assistant(text) => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(
+                    assistant,
+                    [full],
+                    "visible_len={visible_len} deferred_len={deferred_len}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn empty_history_metadata_installs_a_cursor_without_touching_transcript() {
+        let id = SessionId::from_u128(1);
+        let mut model = Model::new(Utc::now());
+        model.apply(EngineEvent::History {
+            session: id,
+            events: vec![AgentEvent::UserMessage("old".into())],
+            complete: false,
+            base_seq: 0,
+            next_seq: 0,
+            cursor_hash: 0,
+            reset: true,
+            speculative_tail: false,
+            has_more: false,
+        });
+        let before = model.transcripts[&id].items.clone();
+
+        model.apply(EngineEvent::History {
+            session: id,
+            events: Vec::new(),
+            complete: false,
+            base_seq: 10,
+            next_seq: 20,
+            cursor_hash: 99,
+            reset: false,
+            speculative_tail: false,
+            has_more: false,
+        });
+
+        assert_eq!(model.transcripts[&id].items, before);
+        assert_eq!(model.history_base_seq(id), Some(10));
+        assert_eq!(
+            model.history_cursor(id),
+            Some(hl_core::HistoryCursor { seq: 20, hash: 99 })
+        );
+    }
+
+    #[test]
+    fn forward_sync_merges_deferred_text_behind_a_text_item_start() {
+        let id = SessionId::from_u128(1);
+        let mut model = Model::new(Utc::now());
+        model.apply(EngineEvent::History {
+            session: id,
+            events: vec![AgentEvent::UserMessage("old".into())],
+            complete: false,
+            base_seq: 0,
+            next_seq: 1,
+            cursor_hash: 11,
+            reset: true,
+            speculative_tail: false,
+            has_more: false,
+        });
+        model.begin_forward_sync(id);
+        model.apply(EngineEvent::Agent {
+            session: id,
+            event: AgentEvent::TextItemStarted,
+        });
+        model.apply(EngineEvent::Agent {
+            session: id,
+            event: AgentEvent::TextDelta("lo".into()),
+        });
+        model.apply(EngineEvent::History {
+            session: id,
+            events: vec![AgentEvent::TextDelta("hello world".into())],
+            complete: false,
+            base_seq: 1,
+            next_seq: 2,
+            cursor_hash: 22,
+            reset: false,
+            speculative_tail: false,
+            has_more: false,
+        });
+        for text in [" wo", "rld"] {
+            model.apply(EngineEvent::Agent {
+                session: id,
+                event: AgentEvent::TextDelta(text.into()),
+            });
+        }
+
+        let assistant: Vec<_> = model.transcripts[&id]
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                crate::transcript::Item::Assistant(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(assistant, ["hello world"]);
+    }
+
+    #[test]
+    fn forward_sync_consumes_live_text_already_included_in_a_journaled_message() {
+        let id = SessionId::from_u128(1);
+        let mut model = Model::new(Utc::now());
+        model.apply(EngineEvent::History {
+            session: id,
+            events: vec![AgentEvent::UserMessage("old".into())],
+            complete: false,
+            base_seq: 0,
+            next_seq: 1,
+            cursor_hash: 11,
+            reset: true,
+            speculative_tail: false,
+            has_more: false,
+        });
+        model.begin_forward_sync(id);
+        for text in ["li", "ve"] {
+            model.apply(EngineEvent::Agent {
+                session: id,
+                event: AgentEvent::TextDelta(text.into()),
+            });
+        }
+        model.apply(EngineEvent::History {
+            session: id,
+            events: vec![
+                AgentEvent::TextDelta("missing\n\nlive".into()),
+                AgentEvent::UserMessage("later".into()),
+            ],
+            complete: false,
+            base_seq: 1,
+            next_seq: 3,
+            cursor_hash: 33,
+            reset: false,
+            speculative_tail: false,
+            has_more: false,
+        });
+
+        let items = &model.transcripts[&id].items;
+        assert_eq!(
+            items
+                .iter()
+                .filter(|item| matches!(item, crate::transcript::Item::Assistant(text) if text.contains("live")))
+                .count(),
+            1
+        );
+        assert!(
+            items
+                .iter()
+                .any(|item| matches!(item, crate::transcript::Item::User(text) if text == "later"))
+        );
+    }
+
+    #[test]
+    fn forward_sync_does_not_duplicate_a_prefix_of_still_streaming_text() {
+        let id = SessionId::from_u128(1);
+        let mut model = Model::new(Utc::now());
+        model.apply(EngineEvent::History {
+            session: id,
+            events: vec![AgentEvent::UserMessage("old".into())],
+            complete: false,
+            base_seq: 0,
+            next_seq: 1,
+            cursor_hash: 11,
+            reset: true,
+            speculative_tail: false,
+            has_more: false,
+        });
+        model.begin_forward_sync(id);
+        for text in ["hel", "lo", "!"] {
+            model.apply(EngineEvent::Agent {
+                session: id,
+                event: AgentEvent::TextDelta(text.into()),
+            });
+        }
+        model.apply(EngineEvent::History {
+            session: id,
+            events: vec![AgentEvent::TextDelta("hello".into())],
+            complete: false,
+            base_seq: 1,
+            next_seq: 2,
+            cursor_hash: 22,
+            reset: false,
+            speculative_tail: false,
+            has_more: false,
+        });
+
+        let assistant: Vec<_> = model.transcripts[&id]
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                crate::transcript::Item::Assistant(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(assistant, ["hello!"]);
+    }
+
+    #[test]
+    fn stale_forward_chunks_do_not_move_the_cursor_backwards() {
+        let id = SessionId::from_u128(1);
+        let mut model = Model::new(Utc::now());
+        model.apply(EngineEvent::History {
+            session: id,
+            events: vec![AgentEvent::UserMessage("current".into())],
+            complete: false,
+            base_seq: 0,
+            next_seq: 5,
+            cursor_hash: 55,
+            reset: true,
+            speculative_tail: false,
+            has_more: false,
+        });
+        model.apply(EngineEvent::History {
+            session: id,
+            events: vec![
+                AgentEvent::UserMessage("current".into()),
+                AgentEvent::UserMessage("stale".into()),
+            ],
+            complete: false,
+            base_seq: 2,
+            next_seq: 3,
+            cursor_hash: 33,
+            reset: false,
+            speculative_tail: false,
+            has_more: false,
+        });
+        assert_eq!(
+            model.history_cursor(id),
+            Some(hl_core::HistoryCursor { seq: 5, hash: 55 })
+        );
+        assert!(
+            !model.transcripts[&id]
+                .items
+                .iter()
+                .any(|item| matches!(item, crate::transcript::Item::User(text) if text == "stale"))
+        );
+    }
+
+    #[test]
+    fn reset_history_does_not_forget_already_loaded_earlier_rows() {
+        let id = SessionId::from_u128(1);
+        let mut model = Model::new(Utc::now());
+        model.apply(EngineEvent::History {
+            session: id,
+            events: vec![AgentEvent::UserMessage("newer".into())],
+            complete: false,
+            base_seq: 3,
+            next_seq: 6,
+            cursor_hash: 22,
+            reset: true,
+            speculative_tail: false,
+            has_more: false,
+        });
+        model.apply(EngineEvent::History {
+            session: id,
+            events: vec![AgentEvent::UserMessage("older".into())],
+            complete: false,
+            base_seq: 0,
+            next_seq: 6,
+            cursor_hash: 22,
+            reset: false,
+            speculative_tail: false,
+            has_more: false,
+        });
+        model.apply(EngineEvent::History {
+            session: id,
+            events: vec![AgentEvent::UserMessage("newer".into())],
+            complete: false,
+            base_seq: 3,
+            next_seq: 6,
+            cursor_hash: 22,
+            reset: true,
+            speculative_tail: false,
+            has_more: false,
+        });
+        assert_eq!(model.history_base_seq(id), Some(0));
+    }
+
+    #[test]
+    fn forward_sync_defers_live_events_until_chunks_complete() {
+        let id = SessionId::from_u128(1);
+        let mut model = Model::new(Utc::now());
+        model.apply(EngineEvent::History {
+            session: id,
+            events: vec![AgentEvent::UserMessage("old".into())],
+            complete: false,
+            base_seq: 0,
+            next_seq: 1,
+            cursor_hash: 11,
+            reset: true,
+            speculative_tail: false,
+            has_more: false,
+        });
+        model.begin_forward_sync(id);
+        model.apply(EngineEvent::Agent {
+            session: id,
+            event: AgentEvent::UserMessage("live".into()),
+        });
+        assert!(
+            !model.transcripts[&id]
+                .items
+                .iter()
+                .any(|item| matches!(item, crate::transcript::Item::User(text) if text == "live"))
+        );
+        model.apply(EngineEvent::History {
+            session: id,
+            events: vec![AgentEvent::UserMessage("middle".into())],
+            complete: false,
+            base_seq: 1,
+            next_seq: 2,
+            cursor_hash: 22,
+            reset: false,
+            speculative_tail: false,
+            has_more: true,
+        });
+        model.apply(EngineEvent::History {
+            session: id,
+            events: Vec::new(),
+            complete: false,
+            base_seq: 2,
+            next_seq: 2,
+            cursor_hash: 22,
+            reset: false,
+            speculative_tail: false,
+            has_more: false,
+        });
+
+        let users: Vec<_> = model.transcripts[&id]
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                crate::transcript::Item::User(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(users, ["old", "middle", "live"]);
+    }
+
+    #[test]
+    fn forward_sync_uses_journaled_live_events_in_their_original_order() {
+        let id = SessionId::from_u128(1);
+        let mut model = Model::new(Utc::now());
+        model.apply(EngineEvent::History {
+            session: id,
+            events: vec![AgentEvent::UserMessage("old".into())],
+            complete: false,
+            base_seq: 0,
+            next_seq: 1,
+            cursor_hash: 11,
+            reset: true,
+            speculative_tail: false,
+            has_more: false,
+        });
+        model.begin_forward_sync(id);
+        model.apply(EngineEvent::Agent {
+            session: id,
+            event: AgentEvent::UserMessage("live".into()),
+        });
+        model.apply(EngineEvent::History {
+            session: id,
+            events: vec![
+                AgentEvent::UserMessage("live".into()),
+                AgentEvent::UserMessage("later".into()),
+            ],
+            complete: false,
+            base_seq: 1,
+            next_seq: 3,
+            cursor_hash: 33,
+            reset: false,
+            speculative_tail: false,
+            has_more: false,
+        });
+
+        let users: Vec<_> = model.transcripts[&id]
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                crate::transcript::Item::User(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(users, ["old", "live", "later"]);
+    }
+
+    #[test]
+    fn deferred_live_events_are_not_duplicated_by_a_later_sync() {
+        let id = SessionId::from_u128(1);
+        let mut model = Model::new(Utc::now());
+        model.apply(EngineEvent::History {
+            session: id,
+            events: vec![AgentEvent::UserMessage("old".into())],
+            complete: false,
+            base_seq: 0,
+            next_seq: 1,
+            cursor_hash: 11,
+            reset: true,
+            speculative_tail: false,
+            has_more: false,
+        });
+        model.begin_forward_sync(id);
+        model.apply(EngineEvent::Agent {
+            session: id,
+            event: AgentEvent::UserMessage("live".into()),
+        });
+        model.apply(EngineEvent::History {
+            session: id,
+            events: Vec::new(),
+            complete: false,
+            base_seq: 1,
+            next_seq: 1,
+            cursor_hash: 11,
+            reset: false,
+            speculative_tail: false,
+            has_more: false,
+        });
+        model.apply(EngineEvent::History {
+            session: id,
+            events: vec![AgentEvent::UserMessage("live".into())],
+            complete: false,
+            base_seq: 1,
+            next_seq: 2,
+            cursor_hash: 22,
+            reset: false,
+            speculative_tail: false,
+            has_more: false,
+        });
+
+        let count = model.transcripts[&id]
+            .items
+            .iter()
+            .filter(|item| matches!(item, crate::transcript::Item::User(text) if text == "live"))
+            .count();
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn live_text_fingerprints_continue_across_a_finished_forward_sync() {
+        let id = SessionId::from_u128(1);
+        let mut model = Model::new(Utc::now());
+        model.apply(EngineEvent::History {
+            session: id,
+            events: vec![AgentEvent::UserMessage("old".into())],
+            complete: false,
+            base_seq: 0,
+            next_seq: 1,
+            cursor_hash: 11,
+            reset: true,
+            speculative_tail: false,
+            has_more: false,
+        });
+        model.begin_forward_sync(id);
+        for text in ["hel", "lo"] {
+            model.apply(EngineEvent::Agent {
+                session: id,
+                event: AgentEvent::TextDelta(text.into()),
+            });
+        }
+        model.apply(EngineEvent::History {
+            session: id,
+            events: Vec::new(),
+            complete: false,
+            base_seq: 1,
+            next_seq: 1,
+            cursor_hash: 11,
+            reset: false,
+            speculative_tail: false,
+            has_more: false,
+        });
+        model.apply(EngineEvent::Agent {
+            session: id,
+            event: AgentEvent::TextDelta("!".into()),
+        });
+        model.apply(EngineEvent::History {
+            session: id,
+            events: vec![AgentEvent::TextDelta("hello!".into())],
+            complete: false,
+            base_seq: 1,
+            next_seq: 2,
+            cursor_hash: 22,
+            reset: false,
+            speculative_tail: false,
+            has_more: false,
+        });
+
+        let assistant: Vec<_> = model.transcripts[&id]
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                crate::transcript::Item::Assistant(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(assistant, ["hello!"]);
+    }
+
+    #[test]
+    fn reset_history_consumes_deferred_live_events_already_in_the_reset() {
+        let id = SessionId::from_u128(1);
+        let mut model = Model::new(Utc::now());
+        model.apply(EngineEvent::History {
+            session: id,
+            events: vec![AgentEvent::UserMessage("old".into())],
+            complete: false,
+            base_seq: 0,
+            next_seq: 1,
+            cursor_hash: 11,
+            reset: true,
+            speculative_tail: false,
+            has_more: false,
+        });
+        model.begin_forward_sync(id);
+        model.apply(EngineEvent::Agent {
+            session: id,
+            event: AgentEvent::UserMessage("live".into()),
+        });
+        model.apply(EngineEvent::History {
+            session: id,
+            events: vec![
+                AgentEvent::UserMessage("old".into()),
+                AgentEvent::UserMessage("live".into()),
+            ],
+            complete: false,
+            base_seq: 0,
+            next_seq: 2,
+            cursor_hash: 22,
+            reset: true,
+            speculative_tail: false,
+            has_more: false,
+        });
+
+        let count = model.transcripts[&id]
+            .items
+            .iter()
+            .filter(|item| matches!(item, crate::transcript::Item::User(text) if text == "live"))
+            .count();
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn backward_history_delta_prepends_the_requested_chunk() {
+        let id = SessionId::from_u128(1);
+        let mut model = Model::new(Utc::now());
+        model.apply(EngineEvent::History {
+            session: id,
+            events: vec![AgentEvent::UserMessage("newer".into())],
+            complete: false,
+            base_seq: 3,
+            next_seq: 6,
+            cursor_hash: 22,
+            reset: true,
+            speculative_tail: false,
+            has_more: false,
+        });
+        model.apply(EngineEvent::History {
+            session: id,
+            events: vec![
+                AgentEvent::UserMessage("oldest".into()),
+                AgentEvent::UserMessage("middle".into()),
+            ],
+            complete: false,
+            base_seq: 0,
+            next_seq: 6,
+            cursor_hash: 22,
+            reset: false,
+            speculative_tail: false,
+            has_more: false,
+        });
+        let users: Vec<_> = model.transcripts[&id]
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                crate::transcript::Item::User(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(users, ["oldest", "middle", "newer"]);
+        assert_eq!(model.history_base_seq(id), Some(0));
+    }
+
+    #[test]
+    fn backward_history_is_still_applied_after_the_forward_cursor_advances() {
+        let id = SessionId::from_u128(1);
+        let mut model = Model::new(Utc::now());
+        model.apply(EngineEvent::History {
+            session: id,
+            events: vec![AgentEvent::UserMessage("newer".into())],
+            complete: false,
+            base_seq: 3,
+            next_seq: 6,
+            cursor_hash: 22,
+            reset: true,
+            speculative_tail: false,
+            has_more: false,
+        });
+        model.apply(EngineEvent::History {
+            session: id,
+            events: vec![AgentEvent::UserMessage("live tail".into())],
+            complete: false,
+            base_seq: 6,
+            next_seq: 8,
+            cursor_hash: 88,
+            reset: false,
+            speculative_tail: false,
+            has_more: false,
+        });
+        model.apply(EngineEvent::History {
+            session: id,
+            events: vec![AgentEvent::UserMessage("older".into())],
+            complete: false,
+            base_seq: 0,
+            next_seq: 6,
+            cursor_hash: 22,
+            reset: false,
+            speculative_tail: false,
+            has_more: false,
+        });
+        let users: Vec<_> = model.transcripts[&id]
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                crate::transcript::Item::User(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(users, ["older", "newer", "live tail"]);
+        assert_eq!(model.history_base_seq(id), Some(0));
+        assert_eq!(
+            model.history_cursor(id),
+            Some(hl_core::HistoryCursor { seq: 8, hash: 88 })
+        );
+    }
+
+    #[test]
+    fn backward_history_delta_preserves_the_speculative_tail() {
+        let id = SessionId::from_u128(1);
+        let mut model = Model::new(Utc::now());
+        model.apply(EngineEvent::History {
+            session: id,
+            events: vec![
+                AgentEvent::UserMessage("newer".into()),
+                AgentEvent::TurnEnded(hl_core::StopReason::EndTurn),
+            ],
+            complete: false,
+            base_seq: 3,
+            next_seq: 6,
+            cursor_hash: 22,
+            reset: true,
+            speculative_tail: true,
+            has_more: false,
+        });
+        model.apply(EngineEvent::History {
+            session: id,
+            events: vec![AgentEvent::UserMessage("older".into())],
+            complete: false,
+            base_seq: 2,
+            next_seq: 6,
+            cursor_hash: 22,
+            reset: false,
+            speculative_tail: false,
+            has_more: false,
+        });
+        assert_eq!(
+            model.transcripts[&id]
+                .items
+                .iter()
+                .filter(|item| matches!(item, crate::transcript::Item::TurnEnd(_)))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn history_delta_does_not_duplicate_the_virtual_terminal_turn_end() {
+        let id = SessionId::from_u128(1);
+        let mut model = Model::new(Utc::now());
+        model.apply(EngineEvent::History {
+            session: id,
+            events: vec![
+                AgentEvent::UserMessage("old".into()),
+                AgentEvent::TurnEnded(hl_core::StopReason::EndTurn),
+            ],
+            complete: false,
+            base_seq: 0,
+            next_seq: 2,
+            cursor_hash: 11,
+            reset: true,
+            speculative_tail: true,
+            has_more: false,
+        });
+        model.apply(EngineEvent::History {
+            session: id,
+            events: vec![
+                AgentEvent::TurnEnded(hl_core::StopReason::EndTurn),
+                AgentEvent::UserMessage("new".into()),
+                AgentEvent::TextDelta("answer".into()),
+                AgentEvent::TurnEnded(hl_core::StopReason::EndTurn),
+            ],
+            complete: false,
+            base_seq: 2,
+            next_seq: 4,
+            cursor_hash: 22,
+            reset: false,
+            speculative_tail: true,
+            has_more: false,
+        });
+
+        let turn_ends = model.transcripts[&id]
+            .items
+            .iter()
+            .filter(|item| matches!(item, crate::transcript::Item::TurnEnd(_)))
+            .count();
+        assert_eq!(turn_ends, 2);
+        let first_turn_end = items_position(&model, id, 0);
+        assert_ne!(first_turn_end, items_position(&model, id, 1));
+    }
+
+    fn items_position(model: &Model, id: SessionId, occurrence: usize) -> Option<usize> {
+        model.transcripts[&id]
+            .items
+            .iter()
+            .enumerate()
+            .filter_map(|(index, item)| {
+                matches!(item, crate::transcript::Item::TurnEnd(_)).then_some(index)
+            })
+            .nth(occurrence)
+    }
+
+    #[test]
+    fn history_delta_reopens_a_virtual_terminal_for_continued_output() {
+        let id = SessionId::from_u128(1);
+        let mut model = Model::new(Utc::now());
+        model.apply(EngineEvent::History {
+            session: id,
+            events: vec![
+                AgentEvent::UserMessage("question".into()),
+                AgentEvent::TextDelta("part one".into()),
+                AgentEvent::TurnEnded(hl_core::StopReason::EndTurn),
+            ],
+            complete: false,
+            base_seq: 0,
+            next_seq: 2,
+            cursor_hash: 11,
+            reset: true,
+            speculative_tail: true,
+            has_more: false,
+        });
+        model.apply(EngineEvent::History {
+            session: id,
+            events: vec![
+                AgentEvent::TextDelta(" part two".into()),
+                AgentEvent::TurnEnded(hl_core::StopReason::EndTurn),
+            ],
+            complete: false,
+            base_seq: 2,
+            next_seq: 3,
+            cursor_hash: 22,
+            reset: false,
+            speculative_tail: true,
+            has_more: false,
+        });
+
+        let items = &model.transcripts[&id].items;
+        assert!(items.iter().any(
+            |item| matches!(item, crate::transcript::Item::Assistant(text) if text == "part one part two")
+        ));
+        assert_eq!(
+            items
+                .iter()
+                .filter(|item| matches!(item, crate::transcript::Item::TurnEnd(_)))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn empty_history_delta_preserves_the_speculative_tail() {
+        let id = SessionId::from_u128(1);
+        let mut model = Model::new(Utc::now());
+        model.apply(EngineEvent::History {
+            session: id,
+            events: vec![
+                AgentEvent::UserMessage("question".into()),
+                AgentEvent::TurnEnded(hl_core::StopReason::EndTurn),
+            ],
+            complete: false,
+            base_seq: 0,
+            next_seq: 1,
+            cursor_hash: 11,
+            reset: true,
+            speculative_tail: true,
+            has_more: false,
+        });
+        model.apply(EngineEvent::History {
+            session: id,
+            events: Vec::new(),
+            complete: false,
+            base_seq: 1,
+            next_seq: 1,
+            cursor_hash: 11,
+            reset: false,
+            speculative_tail: false,
+            has_more: false,
+        });
+        assert_eq!(
+            model.transcripts[&id]
+                .items
+                .iter()
+                .filter(|item| matches!(item, crate::transcript::Item::TurnEnd(_)))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
     fn complete_history_prepends_earlier_turns() {
         let id = SessionId::from_u128(1);
         let mut model = Model::new(Utc::now());
@@ -1329,6 +3134,12 @@ mod tests {
                 AgentEvent::TextDelta("newer answer".into()),
             ],
             complete: false,
+            base_seq: 0,
+            next_seq: 0,
+            cursor_hash: 0,
+            reset: true,
+            speculative_tail: false,
+            has_more: false,
         });
         model.apply(EngineEvent::History {
             session: id,
@@ -1339,6 +3150,12 @@ mod tests {
                 AgentEvent::TextDelta("newer answer".into()),
             ],
             complete: true,
+            base_seq: 0,
+            next_seq: 0,
+            cursor_hash: 0,
+            reset: true,
+            speculative_tail: false,
+            has_more: false,
         });
 
         let users: Vec<_> = model.transcripts[&id]
@@ -1363,6 +3180,12 @@ mod tests {
                 AgentEvent::TextDelta("newer answer".into()),
             ],
             complete: false,
+            base_seq: 0,
+            next_seq: 0,
+            cursor_hash: 0,
+            reset: true,
+            speculative_tail: false,
+            has_more: false,
         });
         model.apply(EngineEvent::Agent {
             session: id,
@@ -1377,6 +3200,12 @@ mod tests {
                 AgentEvent::TextDelta("newer answer".into()),
             ],
             complete: true,
+            base_seq: 0,
+            next_seq: 0,
+            cursor_hash: 0,
+            reset: true,
+            speculative_tail: false,
+            has_more: false,
         });
 
         let users: Vec<_> = model.transcripts[&id]
@@ -1401,6 +3230,12 @@ mod tests {
                 AgentEvent::TextDelta("newer answer".into()),
             ],
             complete: false,
+            base_seq: 0,
+            next_seq: 0,
+            cursor_hash: 0,
+            reset: true,
+            speculative_tail: false,
+            has_more: false,
         });
         model.apply(EngineEvent::Agent {
             session: id,
@@ -1423,6 +3258,12 @@ mod tests {
                 AgentEvent::TextDelta("latest answer".into()),
             ],
             complete: true,
+            base_seq: 0,
+            next_seq: 0,
+            cursor_hash: 0,
+            reset: true,
+            speculative_tail: false,
+            has_more: false,
         });
 
         let users: Vec<_> = model.transcripts[&id]

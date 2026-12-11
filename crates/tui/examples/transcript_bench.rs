@@ -37,6 +37,12 @@ fn make_state(markdown: &str, repeats: usize, salt: usize) -> hyperlattice::app:
         session,
         events,
         complete: true,
+        base_seq: 0,
+        next_seq: 0,
+        cursor_hash: 0,
+        reset: true,
+        speculative_tail: false,
+        has_more: false,
     });
     state
 }

@@ -65,6 +65,7 @@ unicode-normalization = "0.1"
 unicode-segmentation = "1"
 unicode-width = "0.2"
 uuid = { version = "1", features = ["v4", "v5", "serde"] }
+xxhash-rust = { version = "0.8", features = ["xxh3", "xxh64"] }
 vt100 = "0.16"
 
 [profile.dev.package."*"]

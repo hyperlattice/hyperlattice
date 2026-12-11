@@ -5,7 +5,7 @@ mod render;
 use crate::app::{Action, Effect, Focus, UpdateCx, ViewCx};
 use crate::commands::{Command, CommandSpec};
 use crate::keymap::Keymap;
-use crate::model::Model;
+use crate::model::{HISTORY_SYNC_CHUNK, Model};
 use crate::picker::{self, Purpose};
 use crate::prefs::{Prefs, WorkVisibility};
 use crate::theme::{Role, Theme};
@@ -284,7 +284,12 @@ impl Transcript {
                 });
             }
             AgentEvent::StatusNote(note) => self.items.push(Item::StatusNote(note.clone())),
-            AgentEvent::TurnEnded(reason) => self.items.push(Item::TurnEnd(*reason)),
+            AgentEvent::TurnEnded(reason) => {
+                if !matches!(self.items.last(), Some(Item::TurnEnd(existing)) if existing == reason)
+                {
+                    self.items.push(Item::TurnEnd(*reason));
+                }
+            }
             AgentEvent::Error(error) => self.items.push(Item::Error(error.clone())),
         }
     }
@@ -1796,15 +1801,31 @@ fn load_earlier(cx: &UpdateCx) -> Vec<Action> {
     {
         return Vec::new();
     }
-    vec![
-        Action::Effect(Effect::Engine(EngineCommand::LoadHistoryComplete {
-            session,
-        })),
-        Action::Notify(Notice {
+    let (command, slow) = match (
+        cx.model.history_base_seq(session),
+        cx.model.history_cursor(session),
+    ) {
+        (Some(before_seq), Some(after)) if before_seq > 0 => (
+            EngineCommand::SyncBefore {
+                session,
+                before_seq,
+                after,
+                limit: HISTORY_SYNC_CHUNK,
+                tool_content: true,
+                complete: false,
+            },
+            false,
+        ),
+        _ => (EngineCommand::LoadHistoryComplete { session }, true),
+    };
+    let mut actions = vec![Action::Effect(Effect::Engine(command))];
+    if slow {
+        actions.push(Action::Notify(Notice {
             level: NoticeLevel::Info,
             text: "Loading earlier chat history…".into(),
-        }),
-    ]
+        }));
+    }
+    actions
 }
 
 pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
@@ -2381,7 +2402,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 }
                 _ => {}
             }
-            if upward && state.top == Some(0) {
+            if upward && state.top.is_some_and(|top| top <= usize::from(area.height)) {
                 return load_earlier(cx);
             }
         }
@@ -2631,6 +2652,12 @@ mod tests {
                     AgentEvent::TextDelta("newer answer".into()),
                 ],
                 complete: false,
+                base_seq: 0,
+                next_seq: 0,
+                cursor_hash: 0,
+                reset: true,
+                speculative_tail: false,
+                has_more: false,
             }),
         );
         render(&state);
@@ -2649,6 +2676,12 @@ mod tests {
                     AgentEvent::TextDelta("newer answer".into()),
                 ],
                 complete: true,
+                base_seq: 0,
+                next_seq: 0,
+                cursor_hash: 0,
+                reset: true,
+                speculative_tail: false,
+                has_more: false,
             }),
         );
         assert!(state.transcript.top.unwrap_or_default() > 0);
@@ -2672,6 +2705,12 @@ mod tests {
                     AgentEvent::TurnEnded(StopReason::EndTurn),
                 ],
                 complete: false,
+                base_seq: 0,
+                next_seq: 0,
+                cursor_hash: 0,
+                reset: true,
+                speculative_tail: false,
+                has_more: false,
             }),
         );
         render(&state);
@@ -2709,6 +2748,12 @@ mod tests {
                     AgentEvent::TurnEnded(StopReason::EndTurn),
                 ],
                 complete: true,
+                base_seq: 0,
+                next_seq: 0,
+                cursor_hash: 0,
+                reset: true,
+                speculative_tail: false,
+                has_more: false,
             }),
         );
         render(&state);

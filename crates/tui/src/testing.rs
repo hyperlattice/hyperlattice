@@ -54,6 +54,24 @@ pub fn booted_with_prefs(width: u16, height: u16, prefs: Prefs) -> AppState {
     for event in hl_engine::fake::fixture(now()).startup_events() {
         update(&mut state, Action::Engine(event));
     }
+    if let Some(session) = state.model.active
+        && state.model.forward_syncing(session)
+    {
+        update(
+            &mut state,
+            Action::Engine(hl_core::EngineEvent::History {
+                session,
+                events: Vec::new(),
+                complete: true,
+                base_seq: 0,
+                next_seq: 0,
+                cursor_hash: 0,
+                reset: true,
+                speculative_tail: false,
+                has_more: false,
+            }),
+        );
+    }
     state
 }
 

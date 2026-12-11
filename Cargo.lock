@@ -1182,12 +1182,14 @@ dependencies = [
  "sha1 0.11.0",
  "sha2",
  "sonic-rs",
+ "stats_alloc",
  "tempfile",
  "tokio",
  "tokio-tungstenite",
  "toml",
  "unicode-normalization",
  "uuid",
+ "xxhash-rust",
 ]
 
 [[package]]
@@ -1332,6 +1334,7 @@ version = "0.1.0"
 dependencies = [
  "arboard",
  "base64 0.23.1",
+ "bincode",
  "bytes",
  "chrono",
  "clap",
@@ -1370,6 +1373,7 @@ dependencies = [
  "unicode-width",
  "uuid",
  "vt100",
+ "xxhash-rust",
 ]
 
 [[package]]
