@@ -704,6 +704,7 @@ struct PaneHandle {
     killer: Mutex<Option<Box<dyn ChildKiller + Send + Sync>>>,
     input_locked: AtomicBool,
     dirty: Arc<AtomicU64>,
+    snapshot_epoch: Arc<AtomicU64>,
 }
 
 impl PaneHandle {
@@ -743,6 +744,11 @@ impl PaneHandle {
             .map_err(|_| eyre!("pane {} input queue is full or closed", self.id))
     }
 
+    fn mark_dirty(&self) {
+        self.dirty.fetch_add(1, Ordering::SeqCst);
+        self.snapshot_epoch.fetch_add(1, Ordering::SeqCst);
+    }
+
     fn resize(&self, rows: u16, cols: u16) -> Result<()> {
         if rows == 0 || cols == 0 {
             return Ok(());
@@ -767,6 +773,7 @@ impl PaneHandle {
                 })
                 .map_err(|err| eyre!(err.to_string()))?;
         }
+        self.mark_dirty();
         Ok(())
     }
 
@@ -780,7 +787,7 @@ impl PaneHandle {
         if matches!(core.status, PaneStatus::Running) {
             core.status = PaneStatus::Closed;
         }
-        self.dirty.fetch_add(1, Ordering::Relaxed);
+        self.mark_dirty();
     }
 }
 
@@ -1057,6 +1064,8 @@ pub struct ServerState {
     started: chrono::DateTime<chrono::Utc>,
     clipboard: SharedClipboard,
     event_frames: Mutex<HashMap<u64, Frame>>,
+    snapshot_epoch: Arc<AtomicU64>,
+    snapshot_frames: Mutex<HashMap<SessionId, (SnapshotCacheKey, bytes::Bytes)>>,
     completion_waiters: Mutex<CompletionWaiters>,
     next_completion_waiter: AtomicU64,
     runtime: Option<tokio::runtime::Handle>,
@@ -1133,10 +1142,16 @@ impl ServerState {
             started,
             clipboard: Arc::new(RwLock::new(None)),
             event_frames: Mutex::new(HashMap::new()),
+            snapshot_epoch: Arc::new(AtomicU64::new(1)),
+            snapshot_frames: Mutex::new(HashMap::new()),
             completion_waiters: Mutex::new(CompletionWaiters::default()),
             next_completion_waiter: AtomicU64::new(1),
             runtime: tokio::runtime::Handle::try_current().ok(),
         }
+    }
+
+    fn remove_snapshot_frame(&self, session: &SessionId) {
+        self.snapshot_frames.lock().unwrap().remove(session);
     }
 
     fn event_for(
@@ -1659,7 +1674,7 @@ async fn handle_request(
         } => {
             let pane = resolve_pane(&state, pane.as_deref(), session.as_deref())?;
             pane.input_locked.store(locked, Ordering::Relaxed);
-            pane.dirty.fetch_add(1, Ordering::Relaxed);
+            pane.mark_dirty();
             state.event_for(
                 if locked {
                     "pane_input_locked"
@@ -2017,22 +2032,21 @@ fn spawn_process(
         killer: Mutex::new(Some(killer)),
         input_locked: AtomicBool::new(false),
         dirty: Arc::new(AtomicU64::new(1)),
+        snapshot_epoch: Arc::clone(&state.snapshot_epoch),
     });
     let read_core = Arc::clone(&handle.core);
     let read_input = input.clone();
-    let read_dirty = Arc::clone(&handle.dirty);
     let pane_for_read = id.clone();
     let handle_for_read = Arc::clone(&handle);
     let state_for_read = Arc::clone(state);
     std::thread::spawn(move || {
-        let dirty = read_dirty;
         let mut bytes = vec![0_u8; 4 * 1024];
         loop {
             let count = match reader.read(&mut bytes) {
                 Ok(0) | Err(_) => break,
                 Ok(count) => count,
             };
-            let (replies, title, _resize, clipboard_copy) = {
+            let (replies, title, clipboard_copy) = {
                 let mut core = read_core.lock().unwrap();
                 core.parser.process(&bytes[..count]);
                 core.output_bytes += count as u64;
@@ -2054,12 +2068,12 @@ fn spawn_process(
                     core.cols = cols;
                     core.parser.screen_mut().set_size(rows, cols);
                 }
-                dirty.fetch_add(1, Ordering::Relaxed);
-                (replies, title, resize, clipboard_copy)
+                (replies, title, clipboard_copy)
             };
             for reply in replies {
                 let _ = read_input.send(reply);
             }
+            handle_for_read.mark_dirty();
             if let Some(title) = title {
                 let session_id = handle_for_read.session_id();
                 let window = window_for_pane(&state_for_read, &session_id, &pane_for_read);
@@ -2085,7 +2099,6 @@ fn spawn_process(
         }
     });
     let exit_core = Arc::clone(&handle.core);
-    let exit_dirty = Arc::clone(&handle.dirty);
     let exit_pane = id.clone();
     let exit_handle = Arc::clone(&handle);
     let exit_state = Arc::clone(state);
@@ -2098,8 +2111,8 @@ fn spawn_process(
             if matches!(core.status, PaneStatus::Running) {
                 core.status = PaneStatus::Exited(code);
             }
-            exit_dirty.fetch_add(1, Ordering::Relaxed);
         }
+        exit_handle.mark_dirty();
         let exit_session = exit_handle.session_id();
         let window = window_for_pane(&exit_state, &exit_session, &exit_pane);
         exit_state.event_for(
@@ -2620,6 +2633,7 @@ fn kill_sessions(state: &Arc<ServerState>, targets: &[String]) -> Result<()> {
             inner.remove_session(&id)
         };
         if removed.is_some() {
+            state.remove_snapshot_frame(&id);
             state.event_for(
                 "session_destroyed",
                 Some(&id),
@@ -3294,6 +3308,7 @@ fn move_pane(
         .ok_or_else(|| eyre!("moved pane is not placed in a window"))?;
     resize_window_panes(state, &target_session_id, &target_window_id);
     if source_empty && target_session_id != source_session_id {
+        state.remove_snapshot_frame(&source_session_id);
         state.event_for(
             "session_destroyed",
             Some(&source_session_id),
@@ -3547,6 +3562,7 @@ fn close_pane_by_id(state: &Arc<ServerState>, pane_id: &PaneId, explicit: bool) 
             close_session = session.windows.is_empty();
             if close_session {
                 inner.remove_session(&session_id);
+                state.remove_snapshot_frame(&session_id);
             }
         }
         let removed = inner.panes.remove(pane_id);
@@ -4716,6 +4732,51 @@ fn subscribe_events(
     Ok(())
 }
 
+type SnapshotCacheKey = (u64, WindowId, Vec<(PaneId, u64)>);
+
+enum SnapshotBuild {
+    Unchanged,
+    Snapshot(Snapshot),
+    CachedFrame(bytes::Bytes),
+}
+
+fn lookup_snapshot_frame(
+    state: &Arc<ServerState>,
+    session_id: &SessionId,
+    key: &SnapshotCacheKey,
+) -> Option<bytes::Bytes> {
+    let cache = state.snapshot_frames.lock().unwrap();
+    match cache.get(session_id) {
+        Some((cached_key, bytes)) if cached_key == key => Some(bytes.clone()),
+        _ => None,
+    }
+}
+
+fn cached_snapshot_frame(
+    state: &Arc<ServerState>,
+    session_id: &SessionId,
+    key: &SnapshotCacheKey,
+    snapshot: &Snapshot,
+) -> bytes::Bytes {
+    let mut cache = state.snapshot_frames.lock().unwrap();
+    if let Some((cached_key, bytes)) = cache.get(session_id)
+        && cached_key == key
+    {
+        return bytes.clone();
+    }
+    let bytes = encode_snapshot(snapshot);
+    cache.insert(session_id.clone(), (key.clone(), bytes.clone()));
+    bytes
+}
+
+fn snapshot_checkpoint(state: &Arc<ServerState>, session_id: &SessionId) -> Option<(u64, u64)> {
+    let revision = {
+        let inner = state.inner.read().unwrap();
+        inner.sessions.get(session_id)?.revision
+    };
+    Some((revision, state.snapshot_epoch.load(Ordering::SeqCst)))
+}
+
 pub async fn render_attached(
     state: Arc<ServerState>,
     session_id: SessionId,
@@ -4723,25 +4784,44 @@ pub async fn render_attached(
 ) {
     let mut interval = tokio::time::interval(std::time::Duration::from_millis(16));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut last = None;
+    let mut last: Option<SnapshotCacheKey> = None;
+    let mut last_checkpoint = None;
     loop {
         if outgoing.is_closed() {
             break;
         }
         interval.tick().await;
-        match build_snapshot(&state, &session_id, last) {
-            Some((version, Some(snapshot))) => {
-                last = Some(version);
+        let Some(checkpoint) = snapshot_checkpoint(&state, &session_id) else {
+            break;
+        };
+        if last_checkpoint == Some(checkpoint) {
+            continue;
+        }
+        match build_snapshot(&state, &session_id, last.as_ref()) {
+            Some((cache_key, SnapshotBuild::Snapshot(snapshot))) => {
                 let frame = Frame {
                     kind: wire::FRAME_SNAPSHOT,
-                    payload: encode_snapshot(&snapshot),
+                    payload: cached_snapshot_frame(&state, &session_id, &cache_key, &snapshot),
+                };
+                last = Some(cache_key);
+                last_checkpoint = Some(checkpoint);
+                if outgoing.try_send(frame).is_err() {
+                    tokio::time::sleep(std::time::Duration::from_millis(16)).await;
+                }
+            }
+            Some((cache_key, SnapshotBuild::CachedFrame(payload))) => {
+                last = Some(cache_key);
+                let frame = Frame {
+                    kind: wire::FRAME_SNAPSHOT,
+                    payload,
                 };
                 if outgoing.try_send(frame).is_err() {
                     tokio::time::sleep(std::time::Duration::from_millis(16)).await;
                 }
             }
-            Some((version, None)) => {
-                last = Some(version);
+            Some((cache_key, SnapshotBuild::Unchanged)) => {
+                last = Some(cache_key);
+                last_checkpoint = Some(checkpoint);
             }
             None => break,
         }
@@ -4751,9 +4831,9 @@ pub async fn render_attached(
 fn build_snapshot(
     state: &Arc<ServerState>,
     session_id: &SessionId,
-    unchanged_version: Option<u64>,
-) -> Option<(u64, Option<Snapshot>)> {
-    let (revision, dirty_version, session_label, window_label, focused, zoomed, area, pane_handles) = {
+    unchanged_key: Option<&SnapshotCacheKey>,
+) -> Option<(SnapshotCacheKey, SnapshotBuild)> {
+    let (revision, window_id, session_label, window_label, focused, zoomed, area, pane_handles) = {
         let inner = state.inner.read().unwrap();
         let session = inner.sessions.get(session_id)?;
         let window = session.windows.get(session.active_window)?;
@@ -4764,17 +4844,15 @@ fn build_snapshot(
             rows: session.rows,
         };
         let pane_rects = layout_rects(&window.layout, area);
-        let mut dirty_version = session.revision;
         let mut pane_handles = Vec::with_capacity(pane_rects.len());
         for (pane_id, rect) in pane_rects {
             let handle = inner.panes.get(&pane_id).cloned()?;
-            let pane_dirty = handle.dirty.load(Ordering::Relaxed);
-            dirty_version = dirty_version.wrapping_add(pane_dirty);
+            let pane_dirty = handle.dirty.load(Ordering::SeqCst);
             pane_handles.push((pane_id, rect, handle, pane_dirty));
         }
         (
             session.revision,
-            dirty_version,
+            window.id.clone(),
             session
                 .label
                 .clone()
@@ -4789,10 +4867,21 @@ fn build_snapshot(
             pane_handles,
         )
     };
-    let handles = pane_handles;
-    if unchanged_version == Some(dirty_version) {
-        return Some((dirty_version, None));
+    let cache_key = (
+        revision,
+        window_id,
+        pane_handles
+            .iter()
+            .map(|(pane_id, _, _, pane_dirty)| (pane_id.clone(), *pane_dirty))
+            .collect(),
+    );
+    if unchanged_key == Some(&cache_key) {
+        return Some((cache_key, SnapshotBuild::Unchanged));
     }
+    if let Some(bytes) = lookup_snapshot_frame(state, session_id, &cache_key) {
+        return Some((cache_key, SnapshotBuild::CachedFrame(bytes)));
+    }
+    let handles = pane_handles;
     let mut panes = Vec::with_capacity(handles.len());
     for (pane_id, mut rect, handle, pane_dirty) in handles {
         if zoomed.as_ref().is_some_and(|zoomed| *zoomed != pane_id) {
@@ -4834,8 +4923,8 @@ fn build_snapshot(
         });
     }
     Some((
-        dirty_version,
-        Some(Snapshot {
+        cache_key,
+        SnapshotBuild::Snapshot(Snapshot {
             revision,
             cols: area.cols,
             rows: area.rows,
@@ -4882,6 +4971,35 @@ mod tests {
         let first = first.recv().await.unwrap();
         let second = second.recv().await.unwrap();
         assert!(Arc::ptr_eq(&first, &second));
+    }
+
+    #[test]
+    fn snapshot_frames_are_shared_by_session_dirty_version() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = Arc::new(ServerState::new(
+            temp.path().to_path_buf(),
+            "test".into(),
+            "token".into(),
+            100,
+            chrono::Utc::now(),
+        ));
+        let session = SessionId::new();
+        let snapshot = Snapshot {
+            revision: 1,
+            cols: 80,
+            rows: 24,
+            session_label: "test".into(),
+            window_label: "main".into(),
+            panes: Vec::new(),
+        };
+        let first_key = (1, WindowId::new(), Vec::new());
+        let second_key = first_key.clone();
+        let first = cached_snapshot_frame(&state, &session, &first_key, &snapshot);
+        let second = cached_snapshot_frame(&state, &session, &second_key, &snapshot);
+        assert_eq!(first.as_ptr(), second.as_ptr());
+        let third_key = (2, WindowId::new(), Vec::new());
+        let third = cached_snapshot_frame(&state, &session, &third_key, &snapshot);
+        assert_ne!(first.as_ptr(), third.as_ptr());
     }
 
     #[test]
