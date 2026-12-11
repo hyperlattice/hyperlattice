@@ -54,11 +54,408 @@ impl ContextStore {
             .map_err(Into::into)
     }
 
+    pub fn entry_summary(
+        &self,
+        scope: ContextScope,
+        key: &str,
+    ) -> Result<Option<ContextEntrySummary>> {
+        validate_key(key)?;
+        self.connection
+            .prepare_cached(
+                "SELECT key, author_worker, version, updated_at
+                 FROM entries INDEXED BY entries_scope_summary
+                 WHERE scope = ?1 AND key = ?2",
+            )?
+            .query_row(params![scope.storage_key(), key], entry_summary_row)
+            .optional()
+            .map_err(Into::into)
+    }
+
     pub fn entries(&self, scope: ContextScope) -> Result<Vec<ContextEntry>> {
         self.fold_entries(scope, Vec::new(), |mut entries, entry| {
             entries.push(entry);
             entries
         })
+    }
+
+    pub fn entry_summaries(&self, scope: ContextScope) -> Result<Vec<ContextEntrySummary>> {
+        self.fold_entry_summaries(scope, Vec::new(), |mut entries, entry| {
+            entries.push(entry);
+            entries
+        })
+    }
+
+    pub fn fold_entry_summaries<T>(
+        &self,
+        scope: ContextScope,
+        init: T,
+        mut fold: impl FnMut(T, ContextEntrySummary) -> T,
+    ) -> Result<T> {
+        let mut statement = self.connection.prepare_cached(
+            "SELECT key, author_worker, version, updated_at
+             FROM entries INDEXED BY entries_scope_summary
+             WHERE scope = ?1 ORDER BY key",
+        )?;
+        let mut rows = statement.query(params![scope.storage_key()])?;
+        let mut acc = init;
+        while let Some(row) = rows.next()? {
+            acc = fold(acc, entry_summary_row(row)?);
+        }
+        Ok(acc)
+    }
+
+    pub(super) fn entry_page_projection<T>(
+        &self,
+        scope: ContextScope,
+        prefix: Option<&str>,
+        after: Option<&str>,
+        limit: usize,
+        columns: &str,
+        row_mapper: fn(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+    ) -> Result<Vec<T>> {
+        if limit == 0 {
+            return Err(invalid("entry page limit cannot be zero"));
+        }
+        let prefix = prefix.filter(|prefix| !prefix.is_empty());
+        let upper = prefix.and_then(prefix_successor);
+        let after_inside_prefix =
+            after.is_some_and(|after| prefix.is_some_and(|prefix| after >= prefix));
+        let mut sql = format!(
+            "SELECT {columns}
+             FROM entries INDEXED BY entries_scope_summary
+             WHERE scope = ?1"
+        );
+        let mut bindings = vec![rusqlite::types::Value::from(scope.storage_key())];
+        if let Some(prefix) = prefix.filter(|_| !after_inside_prefix) {
+            sql.push_str(&format!(" AND key >= ?{}", bindings.len() + 1));
+            bindings.push(prefix.to_owned().into());
+        }
+        if let Some(upper) = upper {
+            sql.push_str(&format!(" AND key < ?{}", bindings.len() + 1));
+            bindings.push(upper.into());
+        }
+        if let Some(after) = after {
+            sql.push_str(&format!(" AND key > ?{}", bindings.len() + 1));
+            bindings.push(after.to_owned().into());
+        }
+        sql.push_str(&format!(" ORDER BY key LIMIT ?{}", bindings.len() + 1));
+        bindings.push((limit as i64).into());
+        let mut statement = self.connection.prepare_cached(&sql)?;
+        let rows = statement.query_map(params_from_iter(bindings), row_mapper)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    pub fn entry_page(
+        &self,
+        scope: ContextScope,
+        prefix: Option<&str>,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ContextEntry>> {
+        self.entry_page_projection(
+            scope,
+            prefix,
+            after,
+            limit,
+            "key, value, author_worker, version, updated_at",
+            entry_row,
+        )
+    }
+
+    pub fn entry_summary_page(
+        &self,
+        scope: ContextScope,
+        prefix: Option<&str>,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ContextEntrySummary>> {
+        self.entry_page_projection(
+            scope,
+            prefix,
+            after,
+            limit,
+            "key, author_worker, version, updated_at",
+            entry_summary_row,
+        )
+    }
+
+    pub fn entry_summary_page_prefixes(
+        &self,
+        scope: ContextScope,
+        prefixes: &[String],
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ContextEntrySummary>> {
+        if limit == 0 {
+            return Err(invalid("entry page limit cannot be zero"));
+        }
+        let unique: std::collections::BTreeSet<&str> =
+            prefixes.iter().map(String::as_str).collect();
+        for prefix in unique.iter().filter(|prefix| !prefix.is_empty()) {
+            validate_key_prefix(prefix)?;
+        }
+        if unique.is_empty() {
+            return Ok(Vec::new());
+        }
+        if unique.iter().any(|prefix| prefix.is_empty()) {
+            return self.entry_summary_page(scope, None, after, limit);
+        }
+        let mut canonical = Vec::new();
+        'prefixes: for prefix in unique.iter().copied() {
+            for other in unique.iter().copied() {
+                if other.len() < prefix.len() && prefix.starts_with(other) {
+                    continue 'prefixes;
+                }
+            }
+            canonical.push(prefix);
+        }
+        if canonical.len() == 1 {
+            return self.entry_summary_page(scope, canonical.first().copied(), after, limit);
+        }
+        let _snapshot = ConsistentRead::begin(&self.connection)?;
+        let mut selected = Vec::new();
+        for prefix in canonical {
+            selected.extend(self.entry_summary_page(scope, Some(prefix), after, limit)?);
+            if selected.len() > limit {
+                selected.sort_unstable_by(|left, right| left.key.cmp(&right.key));
+                selected.truncate(limit);
+            }
+        }
+        selected.sort_unstable_by(|left, right| left.key.cmp(&right.key));
+        Ok(selected)
+    }
+
+    pub(super) fn entry_page_keys_and_prefixes_projection<T>(
+        &self,
+        scope: ContextScope,
+        selection: EntryPageSelection<'_>,
+        columns: &str,
+        row_mapper: fn(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+        key_of: impl Fn(&T) -> &str,
+    ) -> Result<Vec<T>> {
+        let EntryPageSelection {
+            keys,
+            prefixes,
+            after,
+            limit,
+        } = selection;
+        if limit == 0 {
+            return Err(invalid("entry page limit cannot be zero"));
+        }
+        let unique_keys: std::collections::BTreeSet<&str> =
+            keys.iter().map(String::as_str).collect();
+        let unique_prefixes: std::collections::BTreeSet<&str> =
+            prefixes.iter().map(String::as_str).collect();
+        for key in &unique_keys {
+            validate_key(key)?;
+        }
+        for prefix in unique_prefixes.iter().filter(|prefix| !prefix.is_empty()) {
+            validate_key_prefix(prefix)?;
+        }
+        if unique_keys.is_empty() && unique_prefixes.is_empty() {
+            return Ok(Vec::new());
+        }
+        if unique_prefixes.iter().any(|prefix| prefix.is_empty()) {
+            return self.entry_page_projection(scope, None, after, limit, columns, row_mapper);
+        }
+        let mut canonical = Vec::new();
+        'prefixes: for prefix in unique_prefixes.iter().copied() {
+            for other in unique_prefixes.iter().copied() {
+                if other.len() < prefix.len() && prefix.starts_with(other) {
+                    continue 'prefixes;
+                }
+            }
+            canonical.push(prefix);
+        }
+        let mut selected = Vec::new();
+        if !unique_keys.is_empty() {
+            let mut exact_statement = self.connection.prepare_cached(&format!(
+                "SELECT {columns}
+                 FROM entries INDEXED BY entries_scope_summary
+                 WHERE scope = ?1 AND key = ?2"
+            ))?;
+            for key in unique_keys {
+                if after.is_some_and(|after| key <= after) {
+                    continue;
+                }
+                if let Some(entry) = exact_statement
+                    .query_row(params![scope.storage_key(), key], row_mapper)
+                    .optional()?
+                {
+                    selected.push(entry);
+                }
+            }
+        }
+        for prefix in canonical {
+            selected.extend(self.entry_page_projection(
+                scope,
+                Some(prefix),
+                after,
+                limit,
+                columns,
+                row_mapper,
+            )?);
+            if selected.len() > limit {
+                selected.sort_unstable_by(|left, right| key_of(left).cmp(key_of(right)));
+                selected.dedup_by(|right, left| key_of(right) == key_of(left));
+                selected.truncate(limit);
+            }
+        }
+        selected.sort_unstable_by(|left, right| key_of(left).cmp(key_of(right)));
+        selected.dedup_by(|right, left| key_of(right) == key_of(left));
+        selected.truncate(limit);
+        Ok(selected)
+    }
+
+    pub fn entry_page_keys_and_prefixes(
+        &self,
+        scope: ContextScope,
+        keys: &[String],
+        prefixes: &[String],
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ContextEntry>> {
+        let _snapshot = ConsistentRead::begin(&self.connection)?;
+        let summaries = self.entry_page_keys_and_prefixes_projection(
+            scope,
+            EntryPageSelection {
+                keys,
+                prefixes,
+                after,
+                limit,
+            },
+            "key, author_worker, version, updated_at",
+            entry_summary_row,
+            |entry| entry.key.as_ref(),
+        )?;
+        if summaries.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut statement = self.connection.prepare_cached(
+            "SELECT key, value, author_worker, version, updated_at
+             FROM entries INDEXED BY entries_scope_summary
+             WHERE scope = ?1 AND key = ?2",
+        )?;
+        let mut entries = Vec::with_capacity(summaries.len());
+        for summary in summaries {
+            if let Some(entry) = statement
+                .query_row(
+                    params![scope.storage_key(), summary.key.as_ref()],
+                    entry_row,
+                )
+                .optional()?
+            {
+                entries.push(entry);
+            }
+        }
+        Ok(entries)
+    }
+
+    pub fn entry_page_prefixes(
+        &self,
+        scope: ContextScope,
+        prefixes: &[String],
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ContextEntry>> {
+        self.entry_page_keys_and_prefixes(scope, &[], prefixes, after, limit)
+    }
+
+    pub fn entry_summary_page_keys_and_prefixes(
+        &self,
+        scope: ContextScope,
+        keys: &[String],
+        prefixes: &[String],
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ContextEntrySummary>> {
+        let _snapshot = ConsistentRead::begin(&self.connection)?;
+        self.entry_page_keys_and_prefixes_projection(
+            scope,
+            EntryPageSelection {
+                keys,
+                prefixes,
+                after,
+                limit,
+            },
+            "key, author_worker, version, updated_at",
+            entry_summary_row,
+            |entry| entry.key.as_ref(),
+        )
+    }
+
+    pub fn count_entry_keys_and_prefixes(
+        &self,
+        scope: ContextScope,
+        keys: &[String],
+        prefixes: &[String],
+    ) -> Result<u64> {
+        let unique_keys: std::collections::BTreeSet<&str> =
+            keys.iter().map(String::as_str).collect();
+        let unique_prefixes: std::collections::BTreeSet<&str> =
+            prefixes.iter().map(String::as_str).collect();
+        for key in &unique_keys {
+            validate_key(key)?;
+        }
+        for prefix in unique_prefixes.iter().filter(|prefix| !prefix.is_empty()) {
+            validate_key_prefix(prefix)?;
+        }
+        if unique_keys.is_empty() && unique_prefixes.is_empty() {
+            return Ok(0);
+        }
+        if unique_prefixes.iter().any(|prefix| prefix.is_empty()) {
+            let count: i64 = self.connection.query_row(
+                "SELECT COUNT(*) FROM entries INDEXED BY entries_scope_summary WHERE scope = ?1",
+                params![scope.storage_key()],
+                |row| row.get(0),
+            )?;
+            return Ok(count as u64);
+        }
+        let mut canonical = Vec::new();
+        'prefixes: for prefix in unique_prefixes.iter().copied() {
+            for other in unique_prefixes.iter().copied() {
+                if other.len() < prefix.len() && prefix.starts_with(other) {
+                    continue 'prefixes;
+                }
+            }
+            canonical.push(prefix);
+        }
+        let _snapshot = ConsistentRead::begin(&self.connection)?;
+        let mut total = 0_u64;
+        let mut exact_statement = self.connection.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM entries INDEXED BY entries_scope_summary WHERE scope = ?1 AND key = ?2)",
+        )?;
+        for key in unique_keys {
+            if canonical.iter().any(|prefix| key.starts_with(prefix)) {
+                continue;
+            }
+            if exact_statement.query_row(params![scope.storage_key(), key], |row| {
+                row.get::<_, bool>(0)
+            })? {
+                total += 1;
+            }
+        }
+        drop(exact_statement);
+        for prefix in canonical {
+            let upper = prefix_successor(prefix);
+            let mut sql = String::from(
+                "SELECT COUNT(*) FROM entries INDEXED BY entries_scope_summary
+                 WHERE scope = ?1 AND key >= ?2",
+            );
+            let mut bindings = vec![
+                rusqlite::types::Value::from(scope.storage_key()),
+                rusqlite::types::Value::from(prefix.to_owned()),
+            ];
+            if let Some(upper) = upper {
+                sql.push_str(&format!(" AND key < ?{}", bindings.len() + 1));
+                bindings.push(upper.into());
+            }
+            let mut statement = self.connection.prepare_cached(&sql)?;
+            let count: i64 = statement.query_row(params_from_iter(bindings), |row| row.get(0))?;
+            total += count as u64;
+        }
+        Ok(total)
     }
 
     pub fn fold_entry_keys<T>(

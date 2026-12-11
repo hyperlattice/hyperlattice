@@ -134,6 +134,8 @@ pub enum ContextCommand {
         scope: ContextScopeArgs,
         #[arg(long, help = "Print machine-readable JSON")]
         json: bool,
+        #[arg(long, help = "Print key metadata without loading the value")]
+        metadata: bool,
     },
     #[command(about = "List shared context keys")]
     List {
@@ -141,6 +143,25 @@ pub enum ContextCommand {
         scope: ContextScopeArgs,
         #[arg(long, help = "Print newline-delimited JSON")]
         json: bool,
+        #[arg(
+            long,
+            requires = "json",
+            help = "Include full entry values in JSON output"
+        )]
+        values: bool,
+        #[arg(long, help = "Only list this exact key; repeat for multiple keys")]
+        key: Vec<String>,
+        #[arg(
+            long,
+            help = "Only list keys with this prefix; repeat for multiple prefixes"
+        )]
+        prefix: Vec<String>,
+        #[arg(long, help = "Resume listing after this key")]
+        after: Option<String>,
+        #[arg(long, help = "Maximum entries to print")]
+        limit: Option<usize>,
+        #[arg(long, help = "Print only the number of matching entries")]
+        count: bool,
     },
     #[command(about = "Print shared context statistics")]
     Stats {
@@ -304,6 +325,23 @@ fn json_terminal_safe(value: &impl serde::Serialize) -> Result<String> {
     Ok(safe)
 }
 
+fn write_json_entry(
+    result: std::io::Result<()>,
+    entry: &impl serde::Serialize,
+) -> std::io::Result<()> {
+    result.and_then(|()| {
+        let stdout = std::io::stdout();
+        let mut out = stdout.lock();
+        out.write_all(
+            json_terminal_safe(entry)
+                .map_err(std::io::Error::other)?
+                .as_bytes(),
+        )?;
+        out.write_all(b"\n")?;
+        out.flush()
+    })
+}
+
 fn print_json_line(value: &impl serde::Serialize) -> Result<()> {
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
@@ -331,8 +369,24 @@ pub fn run(data_dir: PathBuf, command: ContextCommand) -> Result<()> {
             worker_id,
             json,
         } => commands::set(&mut store, key, value, scope, worker, worker_id, json),
-        ContextCommand::Get { key, scope, json } => commands::get(&mut store, key, scope, json),
-        ContextCommand::List { scope, json } => commands::list(&mut store, scope, json),
+        ContextCommand::Get {
+            key,
+            scope,
+            json,
+            metadata,
+        } => commands::get(&mut store, key, scope, json, metadata),
+        ContextCommand::List {
+            scope,
+            json,
+            values,
+            key,
+            prefix,
+            after,
+            limit,
+            count,
+        } => commands::list(
+            &mut store, scope, json, values, key, prefix, after, limit, count,
+        ),
         ContextCommand::Stats { scope, json } => commands::stats(&mut store, scope, json),
         ContextCommand::Handoff {
             scope,

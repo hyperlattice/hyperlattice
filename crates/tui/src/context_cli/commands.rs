@@ -85,8 +85,26 @@ pub(super) fn get(
     key: String,
     scope: ContextScopeArgs,
     json: bool,
+    metadata: bool,
 ) -> Result<()> {
     let scope = scope.resolve()?;
+    if metadata {
+        let entry = store
+            .entry_summary(scope, &key)
+            .map_err(|error| eyre!("{error}"))?
+            .ok_or_else(|| eyre!("no context entry named {key}"))?;
+        if json {
+            print_json_line(&entry)?;
+        } else {
+            writeln!(
+                std::io::stdout().lock(),
+                "{}\tv{}",
+                entry.key,
+                entry.version
+            )?;
+        }
+        return Ok(());
+    }
     let entry = store
         .entry(scope, &key)
         .map_err(|error| eyre!("{error}"))?
@@ -100,24 +118,105 @@ pub(super) fn get(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn list(store: &mut ContextStore, scope: ContextScopeArgs, json: bool) -> Result<()> {
+pub(super) fn list(
+    store: &mut ContextStore,
+    scope: ContextScopeArgs,
+    json: bool,
+    values: bool,
+    key: Vec<String>,
+    prefix: Vec<String>,
+    after: Option<String>,
+    limit: Option<usize>,
+    count: bool,
+) -> Result<()> {
     let scope = scope.resolve()?;
-    if json {
-        let written = store
-            .fold_entries(scope, Ok(()), |result: std::io::Result<()>, entry| {
-                result.and_then(|()| {
-                    let stdout = std::io::stdout();
-                    let mut out = stdout.lock();
-                    out.write_all(
-                        json_terminal_safe(&entry)
-                            .map_err(std::io::Error::other)?
-                            .as_bytes(),
-                    )?;
-                    out.write_all(b"\n")?;
-                    out.flush()
-                })
-            })
+    if count {
+        if values || after.is_some() || limit.is_some() {
+            bail!("--count cannot be combined with --values, --after, or --limit");
+        }
+        let all = [String::new()];
+        let prefixes = if key.is_empty() && prefix.is_empty() {
+            &all[..]
+        } else {
+            &prefix[..]
+        };
+        let count = store
+            .count_entry_keys_and_prefixes(scope, &key, prefixes)
             .map_err(|error| eyre!("{error}"))?;
+        if json {
+            print_json_line(&serde_json::json!({ "count": count }))?;
+        } else {
+            println!("{count}");
+        }
+        return Ok(());
+    }
+    let paged = !key.is_empty() || !prefix.is_empty() || after.is_some() || limit.is_some();
+    if paged {
+        let limit = limit.unwrap_or(100);
+        if values {
+            let entries = if key.is_empty() && prefix.is_empty() {
+                store
+                    .entry_page(scope, None, after.as_deref(), limit)
+                    .map_err(|error| eyre!("{error}"))?
+            } else if key.is_empty() {
+                store
+                    .entry_page_prefixes(scope, &prefix, after.as_deref(), limit)
+                    .map_err(|error| eyre!("{error}"))?
+            } else {
+                store
+                    .entry_page_keys_and_prefixes(scope, &key, &prefix, after.as_deref(), limit)
+                    .map_err(|error| eyre!("{error}"))?
+            };
+            for entry in entries {
+                print_json_line(&entry)?;
+            }
+        } else {
+            let entries = if key.is_empty() && prefix.is_empty() {
+                store
+                    .entry_summary_page(scope, None, after.as_deref(), limit)
+                    .map_err(|error| eyre!("{error}"))?
+            } else if key.is_empty() {
+                store
+                    .entry_summary_page_prefixes(scope, &prefix, after.as_deref(), limit)
+                    .map_err(|error| eyre!("{error}"))?
+            } else {
+                store
+                    .entry_summary_page_keys_and_prefixes(
+                        scope,
+                        &key,
+                        &prefix,
+                        after.as_deref(),
+                        limit,
+                    )
+                    .map_err(|error| eyre!("{error}"))?
+            };
+            for entry in entries {
+                if json {
+                    print_json_line(&entry)?;
+                } else {
+                    writeln!(
+                        std::io::stdout().lock(),
+                        "{}\tv{}",
+                        entry.key,
+                        entry.version
+                    )?;
+                }
+            }
+        }
+    } else if json {
+        let written = if values {
+            store
+                .fold_entries(scope, Ok(()), |result, entry| {
+                    write_json_entry(result, &entry)
+                })
+                .map_err(|error| eyre!("{error}"))?
+        } else {
+            store
+                .fold_entry_summaries(scope, Ok(()), |result, entry| {
+                    write_json_entry(result, &entry)
+                })
+                .map_err(|error| eyre!("{error}"))?
+        };
         written?;
     } else {
         let written = store

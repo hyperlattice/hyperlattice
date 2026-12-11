@@ -94,6 +94,8 @@ impl ContextStore {
             ) STRICT;
             CREATE INDEX IF NOT EXISTS entries_key_versions
                 ON entries(scope, key, version);
+            CREATE INDEX IF NOT EXISTS entries_scope_summary
+                ON entries(scope, key, author_worker, version, updated_at);
             CREATE INDEX IF NOT EXISTS context_events_scope_id
                 ON context_events(scope, id);
             CREATE INDEX IF NOT EXISTS handoffs_scope_count
