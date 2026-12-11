@@ -13,8 +13,7 @@ pub(super) const TITLE: &str = "Accounts & usage";
 const CARD_WIDTH: u16 = 88;
 const LABEL_WIDTH: usize = 8;
 const RESET_WIDTH: usize = 17;
-const HINT: &str =
-    "A add  ·  Enter reconnect  ·  X sign out  ·  D remove  ·  R refresh  ·  Esc close";
+const HINT: &str = "A add  ·  Enter select  ·  X sign out  ·  D remove  ·  R refresh  ·  Esc close";
 
 pub(super) struct Row {
     item: Option<usize>,
@@ -64,11 +63,12 @@ pub(super) fn hit(
     cursor: usize,
     model: &Model,
     theme: &Theme,
+    show_remaining: bool,
     area: Rect,
     column: u16,
     row: u16,
 ) -> Option<Option<usize>> {
-    let rows = rows(model, theme, width(area));
+    let rows = rows(model, theme, width(area), show_remaining);
     let card = card(area, rows.len());
     if !ui::contains(card, column, row) {
         return None;
@@ -121,11 +121,23 @@ fn status(model: &Model, account: &Account, theme: &Theme) -> Span<'static> {
     }
 }
 
-fn window_line(model: &Model, window: &UsageWindow, theme: &Theme, width: usize) -> Line<'static> {
-    let fixed = LABEL_WIDTH + 2 + 4;
+fn window_line(
+    model: &Model,
+    window: &UsageWindow,
+    theme: &Theme,
+    width: usize,
+    show_remaining: bool,
+) -> Line<'static> {
+    let (display_pct, suffix) = ui::usage_display(window.used_pct, show_remaining);
+    let fixed = LABEL_WIDTH + 2 + 4 + 1 + suffix.len();
     let with_reset = width >= fixed + 3 + RESET_WIDTH + 12;
     let bar = width.saturating_sub(fixed + if with_reset { 3 + RESET_WIDTH } else { 0 });
-    let [filled, track] = ui::meter(window.used_pct, u16::try_from(bar).unwrap_or(0), theme);
+    let [filled, track] = ui::meter_with_role(
+        display_pct,
+        u16::try_from(bar).unwrap_or(0),
+        theme,
+        ui::usage_role(window.used_pct),
+    );
     let mut spans = vec![
         Span::styled(
             format!("{:<LABEL_WIDTH$}", ui::window_name(&window.label)),
@@ -134,7 +146,7 @@ fn window_line(model: &Model, window: &UsageWindow, theme: &Theme, width: usize)
         filled,
         track,
         Span::styled(
-            format!("  {:>3.0}%", window.used_pct),
+            format!("  {:>3.0}% {suffix}", display_pct),
             theme.fg(ui::usage_role(window.used_pct)),
         ),
     ];
@@ -158,8 +170,13 @@ fn spend_spans(spend: TokenSpend, theme: &Theme) -> Vec<Span<'static>> {
     ]
 }
 
-pub(super) fn rows(model: &Model, theme: &Theme, width: usize) -> Vec<Row> {
+pub(super) fn rows(model: &Model, theme: &Theme, width: usize, show_remaining: bool) -> Vec<Row> {
     let row = |item, line| Row { item, line };
+    let usage_mode = if show_remaining {
+        "showing remaining allowance"
+    } else {
+        "showing consumed quota"
+    };
     let mut rows = vec![
         row(
             Some(0),
@@ -169,6 +186,13 @@ pub(super) fn rows(model: &Model, theme: &Theme, width: usize) -> Vec<Row> {
                     "   ·   sign in to another Codex, Claude, Devin or Cursor account",
                     theme.fg(Role::TextFaint),
                 ),
+            ]),
+        ),
+        row(
+            Some(1),
+            Line::from(vec![
+                Span::styled("Usage bars", theme.fg(Role::Accent)),
+                Span::styled(format!("   ·   {usage_mode}"), theme.fg(Role::TextFaint)),
             ]),
         ),
         row(None, Line::default()),
@@ -205,7 +229,7 @@ pub(super) fn rows(model: &Model, theme: &Theme, width: usize) -> Vec<Row> {
             ));
         }
         rows.push(row(
-            Some(index + 1),
+            Some(index + 2),
             spread(name, status(model, account, theme), width),
         ));
         for window in model
@@ -214,7 +238,10 @@ pub(super) fn rows(model: &Model, theme: &Theme, width: usize) -> Vec<Row> {
             .into_iter()
             .flat_map(UsageState::windows)
         {
-            rows.push(row(None, window_line(model, window, theme, width)));
+            rows.push(row(
+                None,
+                window_line(model, window, theme, width, show_remaining),
+            ));
         }
         let mut spans = vec![label("Tokens")];
         match model.spend.get(&account.id) {
@@ -228,9 +255,9 @@ pub(super) fn rows(model: &Model, theme: &Theme, width: usize) -> Vec<Row> {
     rows
 }
 
-pub(super) fn view(cursor: usize, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
+pub(super) fn view(cursor: usize, show_remaining: bool, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
     let width = width(area);
-    let rows = rows(cx.model, cx.theme, width);
+    let rows = rows(cx.model, cx.theme, width, show_remaining);
     let Some(inner) = ui::panel(card(area, rows.len()), buf, TITLE, cx.theme) else {
         return;
     };
