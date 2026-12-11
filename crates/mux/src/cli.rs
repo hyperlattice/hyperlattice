@@ -842,8 +842,14 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand, connection: ConnectionA
             let error = command.exec();
             return Err(error.into());
         }
-        return run_server_with_node_and_event_journal(root, scrollback, listen, node, event_journal)
-            .await;
+        return run_server_with_node_and_event_journal(
+            root,
+            scrollback,
+            listen,
+            node,
+            event_journal,
+        )
+        .await;
     }
     if let MuxCommand::Server {
         command:

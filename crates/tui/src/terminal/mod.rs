@@ -1451,7 +1451,14 @@ fn command(state: &mut State, command: &Command, cx: &UpdateCx) -> Vec<Action> {
                 .and_then(|c| c.split_whitespace().next())
                 .map(str::to_owned)
                 .or_else(|| host.clone());
-            open_shell_pane(state, cx, host, requirements, label, cmd.into_iter().collect());
+            open_shell_pane(
+                state,
+                cx,
+                host,
+                requirements,
+                label,
+                cmd.into_iter().collect(),
+            );
             actions.push(Action::Effect(Effect::SavePrefs));
         }
         "terminal.focusPane" => {

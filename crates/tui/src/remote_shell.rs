@@ -476,8 +476,7 @@ async fn probe_auto_host(
     host: crate::hosts::RemoteHost,
     requirements: Vec<String>,
 ) -> AutoProbeOutcome {
-    let client =
-        tokio::time::timeout(Duration::from_secs(4), connect_host_shared(&host)).await;
+    let client = tokio::time::timeout(Duration::from_secs(4), connect_host_shared(&host)).await;
     let Ok(Ok(client)) = client else {
         return AutoProbeOutcome::Unreachable;
     };
@@ -1328,8 +1327,7 @@ async fn remote_shell_task(
     };
     let mut ids: Option<(SessionId, hl_mux::model::PaneId)> = None;
     let mut resume_output_offset = None;
-    let attach_mode =
-        matches!(&host, ShellHost::Remote(name) if split_attach_host(name).is_some());
+    let attach_mode = matches!(&host, ShellHost::Remote(name) if split_attach_host(name).is_some());
     let mut reconnect_delay = Duration::from_millis(100);
     let mut initial_connect_delay = Duration::from_millis(500);
     let mut reported_error = false;

@@ -76,12 +76,7 @@ pub async fn attach_reconnecting(
     attach_inner(client, session, Some(reconnect)).await
 }
 
-async fn attach_request(
-    client: &MuxClient,
-    session: &str,
-    cols: u16,
-    rows: u16,
-) -> Result<String> {
+async fn attach_request(client: &MuxClient, session: &str, cols: u16, rows: u16) -> Result<String> {
     let response = client
         .request(Request::Attach {
             session: session.to_owned(),
