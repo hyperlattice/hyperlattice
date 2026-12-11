@@ -377,34 +377,7 @@ async fn watch_remote(
                         if chunk.pane != pane_id {
                             continue;
                         }
-                        let Some(mut bytes) = chunk.bytes() else {
-                            if chunk.offset.is_some() {
-                                let Some(resynced) = resync_remote(
-                                    pane,
-                                    connection,
-                                    &mut outputs,
-                                    &pane_id,
-                                    &actions,
-                                    &flow,
-                                    expected_output_offset,
-                                )
-                                .await
-                                else {
-                                    return WatchOutcome::Disconnected;
-                                };
-                                expected_output_offset = Some(resynced.output_offset);
-                                *latest_output_offset = expected_output_offset;
-                                if resynced.end_of_stream {
-                                    return finish_remote_end(pane, &connection.client, connection, &actions)
-                                        .await;
-                                }
-                            }
-                            continue;
-                        };
-                        let end_of_stream = bytes.is_empty();
-                        if std::env::var_os("HL_DEBUG_REMOTE").is_some() {
-                            eprintln!("chunk offset={:?} len={} expected={:?}", chunk.offset, bytes.len(), expected_output_offset);
-                        }
+                        let end_of_stream = chunk.is_empty();
                         if let Some(offset) = chunk.offset {
                             if Some(offset) > expected_output_offset {
                                 if std::env::var_os("HL_DEBUG_REMOTE").is_some() {
@@ -430,20 +403,53 @@ async fn watch_remote(
                                         .await;
                                 }
                             }
-                            if !end_of_stream && let Some(expected) = expected_output_offset {
-                                if offset > expected {
+                            if !end_of_stream
+                                && let Some(expected) = expected_output_offset
+                                && offset.saturating_add(chunk.len() as u64) <= expected
+                            {
+                                continue;
+                            }
+                        }
+                        let Some(mut bytes) = chunk.bytes() else {
+                            if chunk.offset.is_some() {
+                                let Some(resynced) = resync_remote(
+                                    pane,
+                                    connection,
+                                    &mut outputs,
+                                    &pane_id,
+                                    &actions,
+                                    &flow,
+                                    expected_output_offset,
+                                )
+                                .await
+                                else {
+                                    return WatchOutcome::Disconnected;
+                                };
+                                expected_output_offset = Some(resynced.output_offset);
+                                *latest_output_offset = expected_output_offset;
+                                if resynced.end_of_stream {
+                                    return finish_remote_end(pane, &connection.client, connection, &actions)
+                                        .await;
+                                }
+                            }
+                            continue;
+                        };
+                        if let Some(offset) = chunk.offset
+                            && !end_of_stream
+                            && let Some(expected) = expected_output_offset
+                        {
+                            if offset > expected {
+                                continue;
+                            }
+                            if offset < expected {
+                                let overlap = usize::try_from(expected - offset).unwrap_or(usize::MAX);
+                                if overlap >= bytes.len() {
                                     continue;
                                 }
-                                if offset < expected {
-                                    let overlap = usize::try_from(expected - offset).unwrap_or(usize::MAX);
-                                    if overlap >= bytes.len() {
-                                        continue;
-                                    }
-                                    bytes = bytes.slice(overlap..);
-                                }
-                                expected_output_offset = Some(expected.max(offset) + bytes.len() as u64);
-                                *latest_output_offset = expected_output_offset;
+                                bytes = bytes.slice(overlap..);
                             }
+                            expected_output_offset = Some(expected.max(offset) + bytes.len() as u64);
+                            *latest_output_offset = expected_output_offset;
                         }
                         if end_of_stream {
                             if std::env::var_os("HL_DEBUG_REMOTE").is_some() {

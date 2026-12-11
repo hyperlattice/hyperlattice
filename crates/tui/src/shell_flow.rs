@@ -3,6 +3,7 @@ use std::sync::{Condvar, Mutex};
 
 pub(crate) const SHELL_OUTPUT_CREDIT: usize = 256 * 1024;
 pub(crate) const IO_CHUNK_BYTES: usize = 32 * 1024;
+const OUTPUT_BUFFER_KEEP: usize = 4;
 
 struct ShellFlowState {
     credit: usize,
@@ -73,7 +74,7 @@ impl ShellFlow {
         let mut state = self.state.lock().unwrap();
         state.credit = (state.credit + bytes.len()).min(SHELL_OUTPUT_CREDIT);
         if bytes.len() == IO_CHUNK_BYTES
-            && state.buffers.len() < SHELL_OUTPUT_CREDIT / IO_CHUNK_BYTES
+            && state.buffers.len() < OUTPUT_BUFFER_KEEP
             && let Ok(reclaimed) = bytes.try_into_mut()
         {
             state.buffers.push(reclaimed);

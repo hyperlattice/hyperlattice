@@ -1455,7 +1455,7 @@ struct OutputSubscriber {
     v2: bool,
 }
 
-const OUTPUT_JOURNAL_BYTES: usize = 128 * 1024;
+const OUTPUT_JOURNAL_BYTES: usize = 64 * 1024;
 const OUTPUT_JOURNAL_MAX_CATCHUP_BYTES: u64 = 1024 * 1024;
 const OUTPUT_INCREMENTAL_COMPARE_BYTES: usize = 32 * 1024;
 
@@ -1600,8 +1600,8 @@ const OUTPUT_COMPRESSION_MIN_BYTES: usize = 64;
 const OUTPUT_ZSTD_MIN_BYTES: usize = 4096;
 const OUTPUT_ZSTD_COMPRESSION_LEVEL: i32 = 1;
 
-const OUTPUT_COMPRESSION_POOL_WORKERS: usize = 8;
-const OUTPUT_COMPRESSION_SCRATCH_KEEP_BYTES: usize = 256 * 1024;
+const OUTPUT_COMPRESSION_POOL_WORKERS: usize = 4;
+const OUTPUT_COMPRESSION_SCRATCH_KEEP_BYTES: usize = 80 * 1024;
 
 struct OutputLz4Worker {
     table: lz4_flex::block::CompressTable,
@@ -3398,6 +3398,13 @@ async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result
         match frame.kind {
             wire::FRAME_REQUEST => {
                 let envelope: RequestEnvelope = frame.parse_json()?;
+                if matches!(envelope.op, Request::Ping) {
+                    let response = ResponseEnvelope::ok(envelope.request_id, Response::Pong);
+                    if let Ok(frame) = Frame::json(wire::FRAME_RESPONSE, &response) {
+                        let _ = control_outgoing.send(frame).await;
+                    }
+                    continue;
+                }
                 let state = Arc::clone(&state);
                 let bulk_outgoing = bulk_outgoing.clone();
                 let control_outgoing = control_outgoing.clone();
