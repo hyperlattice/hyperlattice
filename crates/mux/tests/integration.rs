@@ -3658,6 +3658,7 @@ async fn stream_pane_resynchronizes_existing_output_then_streams_live_bytes() {
         .request(Request::StreamPane {
             pane: pane.to_string(),
             session: Some(created.session_id.to_string()),
+            compressed: false,
         })
         .await
         .unwrap()
@@ -3672,6 +3673,30 @@ async fn stream_pane_resynchronizes_existing_output_then_streams_live_bytes() {
     assert!(
         String::from_utf8_lossy(&baseline).contains("baseline-output"),
         "stream baseline missing prior output"
+    );
+
+    let Response::Capture(compressed_baseline) = client
+        .request(Request::StreamPane {
+            pane: pane.to_string(),
+            session: Some(created.session_id.to_string()),
+            compressed: true,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert!(compressed_baseline.compressed);
+    let compressed_bytes = base64::Engine::decode(
+        &base64::engine::general_purpose::STANDARD,
+        &compressed_baseline.bytes_base64,
+    )
+    .unwrap();
+    let compressed_baseline =
+        lz4_flex::block::decompress_size_prepended(&compressed_bytes).unwrap();
+    assert!(
+        String::from_utf8_lossy(&compressed_baseline).contains("baseline-output"),
+        "compressed stream baseline missing prior output"
     );
 
     client
@@ -3722,6 +3747,7 @@ async fn compressible_streamed_output_uses_lz4_frames_without_reordering() {
     let mut streamed = Vec::new();
     let mut wire_bytes = 0usize;
     let mut compressed_frames = 0usize;
+    let mut next_offset = 0u64;
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         assert!(
@@ -3735,9 +3761,13 @@ async fn compressible_streamed_output_uses_lz4_frames_without_reordering() {
         if chunk.pane != pane {
             continue;
         }
+        let offset = chunk.offset.expect("sequenced output chunk");
         if chunk.bytes.is_empty() {
+            assert_eq!(offset, next_offset, "EOF offset skipped output");
             break;
         }
+        assert_eq!(offset, next_offset, "stream output offset gap");
+        next_offset += chunk.bytes.len() as u64;
         wire_bytes += chunk.wire_bytes;
         compressed_frames += usize::from(chunk.compressed);
         streamed.extend_from_slice(&chunk.bytes);
@@ -3750,5 +3780,53 @@ async fn compressible_streamed_output_uses_lz4_frames_without_reordering() {
         "compressed wire bytes {} did not shrink output {}",
         wire_bytes,
         streamed.len()
+    );
+}
+
+#[tokio::test]
+async fn congested_sequenced_output_drops_with_visible_offsets_but_eof_survives() {
+    let (_temp, client) = server_client().await;
+    let mut outputs = client.outputs();
+    let mut spawn = shell_spawn();
+    spawn.argv = vec![
+        "python3".into(),
+        "-c".into(),
+        "import sys;sys.stdout.write('congested mux stream output line \\n'*32768)".into(),
+    ];
+    spawn.keep_open = true;
+    spawn.stream_output = true;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("stream-congestion".into()),
+            window_label: None,
+            spawn,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let pane = created.pane_ids[0].to_string();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let mut chunks = Vec::new();
+    while let Ok(Some(chunk)) =
+        tokio::time::timeout(Duration::from_millis(100), outputs.recv()).await
+    {
+        if chunk.pane == pane {
+            chunks.push(chunk);
+        }
+    }
+    assert!(chunks.len() >= 2, "missing congested output chunks");
+    let first = &chunks[0];
+    assert_eq!(first.offset, Some(0));
+    let first_end = first.bytes.len() as u64;
+    let last = chunks.last().unwrap();
+    assert!(last.bytes.is_empty(), "final chunk should be reliable EOF");
+    assert!(
+        last.offset.unwrap() > first_end,
+        "congestion did not produce a visible sequence gap: first_end={first_end} eof={:?} chunks={}",
+        last.offset,
+        chunks.len()
     );
 }

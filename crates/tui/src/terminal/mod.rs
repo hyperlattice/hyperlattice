@@ -85,7 +85,7 @@ pub enum Operation {
     },
     Acknowledge {
         pane: PaneId,
-        bytes: Vec<u8>,
+        bytes: bytes::Bytes,
     },
     Close(PaneId),
 }
@@ -223,7 +223,7 @@ pub enum Msg {
     },
     Output {
         pane: PaneId,
-        bytes: Vec<u8>,
+        bytes: bytes::Bytes,
         len: usize,
     },
     Resync {
@@ -2413,14 +2413,14 @@ mod tests {
             Action::Terminal(Msg::Output {
                 pane,
                 len: bytes.len(),
-                bytes: bytes.to_vec(),
+                bytes: bytes.to_vec().into(),
             })
         };
         assert_eq!(
             update(&mut state, output(b"abc\x1b[6")),
             vec![Effect::Terminal(Operation::Acknowledge {
                 pane,
-                bytes: b"abc\x1b[6".to_vec(),
+                bytes: b"abc\x1b[6".to_vec().into(),
             })]
         );
         assert_eq!(
@@ -2428,7 +2428,7 @@ mod tests {
             vec![
                 Effect::Terminal(Operation::Acknowledge {
                     pane,
-                    bytes: b"n".to_vec(),
+                    bytes: b"n".to_vec().into(),
                 }),
                 Effect::Terminal(Operation::Write {
                     pane,
@@ -2506,7 +2506,7 @@ mod tests {
             Action::Terminal(Msg::Output {
                 pane,
                 len: 15,
-                bytes: b"finished output".to_vec(),
+                bytes: b"finished output".to_vec().into(),
             }),
         );
         let before = state.terminal.tabs[state.terminal.tab].panes[0]
@@ -2553,7 +2553,7 @@ mod tests {
             Action::Terminal(Msg::Output {
                 pane,
                 len: output.len(),
-                bytes: output.into_bytes(),
+                bytes: output.into_bytes().into(),
             }),
         );
         let offset = |state: &crate::app::AppState| {
@@ -2592,7 +2592,7 @@ mod tests {
             Action::Terminal(Msg::Output {
                 pane,
                 len: 8,
-                bytes: b"\x1b[?1049h".to_vec(),
+                bytes: b"\x1b[?1049h".to_vec().into(),
             }),
         );
         assert_eq!(
@@ -2620,7 +2620,7 @@ mod tests {
             Action::Terminal(Msg::Output {
                 pane,
                 len: output.len(),
-                bytes: output.into_bytes(),
+                bytes: output.into_bytes().into(),
             }),
         );
         update(
@@ -2657,7 +2657,7 @@ mod tests {
             Action::Terminal(Msg::Output {
                 pane,
                 len: output.len(),
-                bytes: output.into_bytes(),
+                bytes: output.into_bytes().into(),
             }),
         );
         update(
@@ -2827,7 +2827,7 @@ mod tests {
             Action::Terminal(Msg::Output {
                 pane,
                 len: 7,
-                bytes: b"copy me".to_vec(),
+                bytes: b"copy me".to_vec().into(),
             }),
         );
         let effects = update(
@@ -2873,7 +2873,7 @@ mod tests {
             Action::Terminal(Msg::Output {
                 pane,
                 len: output.len(),
-                bytes: output.into_bytes(),
+                bytes: output.into_bytes().into(),
             }),
         );
         let effects = update(
@@ -2913,7 +2913,7 @@ mod tests {
             Action::Terminal(Msg::Output {
                 pane,
                 len: 8,
-                bytes: b"clear me".to_vec(),
+                bytes: b"clear me".to_vec().into(),
             }),
         );
         let cursor_before = state.terminal.tabs[state.terminal.tab]
@@ -2955,7 +2955,7 @@ mod tests {
             Action::Terminal(Msg::Output {
                 pane,
                 len: modes.len(),
-                bytes: modes,
+                bytes: modes.into(),
             }),
         );
         update(
@@ -2991,7 +2991,7 @@ mod tests {
             Action::Terminal(Msg::Output {
                 pane,
                 len: 7,
-                bytes: b"keep me".to_vec(),
+                bytes: b"keep me".to_vec().into(),
             }),
         );
         update(
@@ -3031,7 +3031,7 @@ mod tests {
             Action::Terminal(Msg::Output {
                 pane,
                 len: 9 + wrapped.len(),
-                bytes: format!("copy me\r\n{wrapped}").into_bytes(),
+                bytes: format!("copy me\r\n{wrapped}").into_bytes().into(),
             }),
         );
         let effects = update(

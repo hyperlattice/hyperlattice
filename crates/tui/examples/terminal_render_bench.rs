@@ -46,7 +46,7 @@ fn main() {
             Action::Terminal(Msg::Output {
                 pane,
                 len: chunk.len(),
-                bytes: chunk.to_vec(),
+                bytes: chunk.to_vec().into(),
             }),
         );
     }

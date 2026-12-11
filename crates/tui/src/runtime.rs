@@ -1069,15 +1069,16 @@ fn open_shell(
     std::thread::spawn(move || {
         loop {
             let mut bytes = reading.buffer();
-            let Ok(count) = reader.read(&mut bytes) else {
+            let Ok(count) = reader.read(&mut bytes[..]) else {
                 break;
             };
+            let len = bytes.len();
             if count == 0
-                || !reading.take(bytes.len())
+                || !reading.take(len)
                 || output
                     .send(Action::Terminal(shell::Msg::Output {
                         pane,
-                        bytes,
+                        bytes: bytes.freeze(),
                         len: count,
                     }))
                     .is_err()
@@ -3505,7 +3506,7 @@ mod tests {
         });
         std::thread::sleep(std::time::Duration::from_millis(25));
         assert!(waiting.try_recv().is_err());
-        flow.finish(vec![0; IO_CHUNK_BYTES]);
+        flow.finish(vec![0; IO_CHUNK_BYTES].into());
         waiting
             .recv_timeout(std::time::Duration::from_secs(2))
             .unwrap();

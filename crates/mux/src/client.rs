@@ -24,11 +24,13 @@ struct Transport {
 
 const OUTPUT_QUEUE_FRAMES: usize = 8;
 
+#[derive(Clone)]
 pub struct OutputChunk {
     pub pane: String,
     pub bytes: Bytes,
     pub wire_bytes: usize,
     pub compressed: bool,
+    pub offset: Option<u64>,
 }
 
 struct OutputHub {
@@ -61,15 +63,17 @@ impl OutputHub {
         }
         let mut failed = false;
         for sender in senders {
-            failed |= sender
-                .send(OutputChunk {
-                    pane: chunk.pane.clone(),
-                    bytes: chunk.bytes.clone(),
-                    wire_bytes: chunk.wire_bytes,
-                    compressed: chunk.compressed,
-                })
-                .await
-                .is_err();
+            if chunk.offset.is_some() && !chunk.bytes.is_empty() {
+                failed |= sender.try_send(chunk.clone()).is_err();
+            } else if chunk.offset.is_some() {
+                let sender = sender.clone();
+                let chunk = chunk.clone();
+                tokio::spawn(async move {
+                    let _ = sender.send(chunk).await;
+                });
+            } else {
+                failed |= sender.send(chunk.clone()).await.is_err();
+            }
         }
         if failed {
             self.subscribers
@@ -154,7 +158,10 @@ impl MuxClient {
                     token: token.to_owned(),
                     protocol: crate::model::PROTOCOL_VERSION,
                     client: "hyperlattice-cli".into(),
-                    capabilities: vec![wire::CAPABILITY_OUTPUT_LZ4.into()],
+                    capabilities: vec![
+                        wire::CAPABILITY_OUTPUT_LZ4.into(),
+                        wire::CAPABILITY_OUTPUT_V2.into(),
+                    ],
                 },
             )?,
         )
@@ -173,81 +180,126 @@ impl MuxClient {
         let read_events = events.clone();
         let read_outputs = Arc::clone(&outputs);
         let read_snapshots = snapshots.clone();
-        let read_task = tokio::spawn(async move {
-            loop {
-                let frame = match wire::read_frame(&mut reader).await {
-                    Ok(Some(frame)) => frame,
-                    _ => break,
-                };
-                match frame.kind {
-                    wire::FRAME_RESPONSE => {
-                        if let Ok(envelope) = frame.parse_json::<ResponseEnvelope>() {
-                            let sender = read_pending.lock().unwrap().remove(&envelope.request_id);
-                            if let Some(sender) = sender {
-                                let result = match (envelope.response, envelope.error) {
-                                    (Some(response), _) => Ok(response),
-                                    (_, Some(error)) => Err(error),
-                                    _ => Err("empty mux response".into()),
-                                };
-                                let _ = sender.send(result);
+        let read_task =
+            tokio::spawn(async move {
+                loop {
+                    let frame = match wire::read_frame(&mut reader).await {
+                        Ok(Some(frame)) => frame,
+                        _ => break,
+                    };
+                    match frame.kind {
+                        wire::FRAME_RESPONSE => {
+                            if let Ok(envelope) = frame.parse_json::<ResponseEnvelope>() {
+                                let sender =
+                                    read_pending.lock().unwrap().remove(&envelope.request_id);
+                                if let Some(sender) = sender {
+                                    let result = match (envelope.response, envelope.error) {
+                                        (Some(response), _) => Ok(response),
+                                        (_, Some(error)) => Err(error),
+                                        _ => Err("empty mux response".into()),
+                                    };
+                                    let _ = sender.send(result);
+                                }
                             }
                         }
-                    }
-                    wire::FRAME_EVENT => {
-                        if let Ok(event) = frame.parse_json::<Event>() {
-                            let _ = read_events.send(event);
+                        wire::FRAME_EVENT => {
+                            if let Ok(event) = frame.parse_json::<Event>() {
+                                let _ = read_events.send(event);
+                            }
                         }
-                    }
-                    wire::FRAME_SNAPSHOT => {
-                        read_snapshots.send_replace(Some(frame.payload));
-                    }
-                    wire::FRAME_OUTPUT => {
-                        if let Some((pane, bytes)) = wire::decode_output(&frame.payload) {
-                            read_outputs
-                                .send(OutputChunk {
-                                    pane: pane.to_owned(),
-                                    bytes,
-                                    wire_bytes: frame.payload.len() + 5,
-                                    compressed: false,
-                                })
-                                .await;
+                        wire::FRAME_SNAPSHOT => {
+                            read_snapshots.send_replace(Some(frame.payload));
                         }
-                    }
-                    wire::FRAME_OUTPUT_LZ4 => {
-                        let Some(uncompressed_bytes) = frame
-                            .payload
-                            .get(..4)
-                            .map(|prefix| u32::from_le_bytes(prefix.try_into().unwrap()) as usize)
-                        else {
-                            continue;
-                        };
-                        if uncompressed_bytes > wire::MAX_FRAME {
-                            continue;
-                        }
-                        if let Ok(decompressed) =
-                            lz4_flex::block::decompress_size_prepended(&frame.payload)
-                        {
-                            let decompressed = Bytes::from(decompressed);
-                            if let Some((pane, bytes)) = wire::decode_output(&decompressed) {
+                        wire::FRAME_OUTPUT => {
+                            if let Some((pane, bytes)) = wire::decode_output(&frame.payload) {
                                 read_outputs
                                     .send(OutputChunk {
                                         pane: pane.to_owned(),
                                         bytes,
                                         wire_bytes: frame.payload.len() + 5,
-                                        compressed: true,
+                                        compressed: false,
+                                        offset: None,
                                     })
                                     .await;
                             }
                         }
+                        wire::FRAME_OUTPUT_LZ4 => {
+                            let Some(uncompressed_bytes) = frame.payload.get(..4).map(|prefix| {
+                                u32::from_le_bytes(prefix.try_into().unwrap()) as usize
+                            }) else {
+                                continue;
+                            };
+                            if uncompressed_bytes > wire::MAX_FRAME {
+                                continue;
+                            }
+                            if let Ok(decompressed) =
+                                lz4_flex::block::decompress_size_prepended(&frame.payload)
+                            {
+                                let decompressed = Bytes::from(decompressed);
+                                if let Some((pane, bytes)) = wire::decode_output(&decompressed) {
+                                    read_outputs
+                                        .send(OutputChunk {
+                                            pane: pane.to_owned(),
+                                            bytes,
+                                            wire_bytes: frame.payload.len() + 5,
+                                            compressed: true,
+                                            offset: None,
+                                        })
+                                        .await;
+                                }
+                            }
+                        }
+                        wire::FRAME_OUTPUT_V2 => {
+                            if let Some((pane, offset, bytes)) =
+                                wire::decode_output_seq(&frame.payload)
+                            {
+                                read_outputs
+                                    .send(OutputChunk {
+                                        pane: pane.to_owned(),
+                                        bytes,
+                                        wire_bytes: frame.payload.len() + 5,
+                                        compressed: false,
+                                        offset: Some(offset),
+                                    })
+                                    .await;
+                            }
+                        }
+                        wire::FRAME_OUTPUT_V2_LZ4 => {
+                            let Some(uncompressed_bytes) = frame.payload.get(..4).map(|prefix| {
+                                u32::from_le_bytes(prefix.try_into().unwrap()) as usize
+                            }) else {
+                                continue;
+                            };
+                            if uncompressed_bytes > wire::MAX_FRAME {
+                                continue;
+                            }
+                            if let Ok(decompressed) =
+                                lz4_flex::block::decompress_size_prepended(&frame.payload)
+                            {
+                                let decompressed = Bytes::from(decompressed);
+                                if let Some((pane, offset, bytes)) =
+                                    wire::decode_output_seq(&decompressed)
+                                {
+                                    read_outputs
+                                        .send(OutputChunk {
+                                            pane: pane.to_owned(),
+                                            bytes,
+                                            wire_bytes: frame.payload.len() + 5,
+                                            compressed: true,
+                                            offset: Some(offset),
+                                        })
+                                        .await;
+                                }
+                            }
+                        }
+                        _ => {}
                     }
-                    _ => {}
                 }
-            }
-            for (_, sender) in read_pending.lock().unwrap().drain() {
-                let _ = sender.send(Err("mux server disconnected".into()));
-            }
-            let _ = read_events.send(Event::new("mux_disconnected"));
-        });
+                for (_, sender) in read_pending.lock().unwrap().drain() {
+                    let _ = sender.send(Err("mux server disconnected".into()));
+                }
+                let _ = read_events.send(Event::new("mux_disconnected"));
+            });
         Ok(Self {
             writer: tokio::sync::Mutex::new(writer),
             _transport_child: _child,

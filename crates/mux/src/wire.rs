@@ -16,8 +16,11 @@ pub const FRAME_EVENT: u8 = 8;
 pub const FRAME_DETACH: u8 = 9;
 pub const FRAME_OUTPUT: u8 = 10;
 pub const FRAME_OUTPUT_LZ4: u8 = 11;
+pub const FRAME_OUTPUT_V2: u8 = 12;
+pub const FRAME_OUTPUT_V2_LZ4: u8 = 13;
 
 pub const CAPABILITY_OUTPUT_LZ4: &str = "output-lz4";
+pub const CAPABILITY_OUTPUT_V2: &str = "output-v2";
 
 pub const MAX_FRAME: usize = 96 * 1024 * 1024;
 pub const MAX_CLIPBOARD_BYTES: usize = 8 * 1024 * 1024;
@@ -53,6 +56,8 @@ pub struct Hello {
 pub struct HelloOk {
     pub protocol: u16,
     pub server: String,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -243,6 +248,8 @@ pub enum Request {
     StreamPane {
         pane: String,
         session: Option<String>,
+        #[serde(default)]
+        compressed: bool,
     },
     SetClipboard {
         selection: String,
@@ -323,6 +330,10 @@ pub struct CaptureResult {
     pub revision: String,
     #[serde(default)]
     pub unchanged: bool,
+    #[serde(default)]
+    pub output_offset: Option<u64>,
+    #[serde(default)]
+    pub compressed: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -562,6 +573,30 @@ pub fn encode_output(pane: &PaneId, bytes: &[u8]) -> Bytes {
 
 pub fn decode_output(payload: &Bytes) -> Option<(&str, Bytes)> {
     decode_input(payload)
+}
+
+pub fn encode_output_seq(pane: &PaneId, offset: u64, bytes: &[u8]) -> Bytes {
+    let id = pane.as_str().as_bytes();
+    let mut out = Vec::with_capacity(10 + id.len() + bytes.len());
+    out.extend_from_slice(&(id.len() as u16).to_le_bytes());
+    out.extend_from_slice(id);
+    out.extend_from_slice(&offset.to_le_bytes());
+    out.extend_from_slice(bytes);
+    Bytes::from(out)
+}
+
+pub fn decode_output_seq(payload: &Bytes) -> Option<(&str, u64, Bytes)> {
+    if payload.len() < 10 {
+        return None;
+    }
+    let len = usize::from(u16::from_le_bytes([payload[0], payload[1]]));
+    if payload.len() < 10 + len {
+        return None;
+    }
+    let id = std::str::from_utf8(&payload[2..2 + len]).ok()?;
+    let offset_start = 2 + len;
+    let offset = u64::from_le_bytes(payload[offset_start..offset_start + 8].try_into().ok()?);
+    Some((id, offset, payload.slice(offset_start + 8..)))
 }
 
 pub fn encode_event(event: &Event) -> std::io::Result<Frame> {

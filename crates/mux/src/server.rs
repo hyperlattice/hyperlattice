@@ -874,6 +874,7 @@ const OUTPUT_BATCH_IDLE: std::time::Duration = std::time::Duration::from_micros(
 
 struct OutputBatchState {
     pending: Vec<u8>,
+    pending_offset: Option<u64>,
     last_write: Option<std::time::Instant>,
     closed: bool,
 }
@@ -888,6 +889,7 @@ impl OutputBatch {
         Self {
             state: Mutex::new(OutputBatchState {
                 pending: Vec::new(),
+                pending_offset: None,
                 last_write: None,
                 closed: false,
             }),
@@ -898,8 +900,10 @@ impl OutputBatch {
 
 #[derive(Clone)]
 struct OutputSubscriber {
+    id: String,
     sender: mpsc::Sender<Frame>,
     lz4: bool,
+    v2: bool,
 }
 
 struct PaneHandle {
@@ -923,6 +927,19 @@ struct PaneHandle {
     output_lock: Mutex<()>,
     output_subscribers: Mutex<Vec<OutputSubscriber>>,
     output_batch: Arc<OutputBatch>,
+    output_offset: AtomicU64,
+}
+
+fn compressed_output_frame(kind: u8, payload: &Bytes, fallback: &Frame) -> Frame {
+    let compressed = lz4_flex::block::compress_prepend_size(payload);
+    if compressed.len() < payload.len() {
+        Frame {
+            kind,
+            payload: Bytes::from(compressed),
+        }
+    } else {
+        fallback.clone()
+    }
 }
 
 impl PaneHandle {
@@ -963,36 +980,48 @@ impl PaneHandle {
     }
 
     fn queue_output_locked(&self, bytes: &[u8]) {
+        let offset = self
+            .output_offset
+            .fetch_add(bytes.len() as u64, Ordering::SeqCst);
         let mut publish = None;
         let first_chunk;
         {
             let mut batch = self.output_batch.state.lock().unwrap();
             first_chunk = batch.pending.is_empty();
+            if first_chunk {
+                batch.pending_offset = Some(offset);
+            }
+            batch.last_write = Some(std::time::Instant::now());
             if first_chunk && bytes.len() >= OUTPUT_BATCH_BYTES {
-                publish = Some(bytes.to_vec());
+                publish = Some((offset, bytes.to_vec()));
             } else {
                 batch.pending.extend_from_slice(bytes);
-                batch.last_write = Some(std::time::Instant::now());
                 if batch.pending.len() >= OUTPUT_BATCH_BYTES {
-                    publish = Some(std::mem::take(&mut batch.pending));
+                    let pending_offset = batch.pending_offset.take().unwrap_or(offset);
+                    publish = Some((pending_offset, std::mem::take(&mut batch.pending)));
                 }
             }
         }
         if first_chunk {
             self.output_batch.available.notify_one();
         }
-        if let Some(bytes) = publish {
-            self.publish_output_locked(&bytes);
+        if let Some((offset, bytes)) = publish {
+            self.publish_output_locked(&bytes, offset);
         }
     }
 
     fn flush_output_batch_locked(&self) {
         let pending = {
             let mut batch = self.output_batch.state.lock().unwrap();
-            std::mem::take(&mut batch.pending)
+            batch
+                .pending_offset
+                .take()
+                .map(|offset| (offset, std::mem::take(&mut batch.pending)))
         };
-        if !pending.is_empty() {
-            self.publish_output_locked(&pending);
+        if let Some((offset, pending)) = pending
+            && !pending.is_empty()
+        {
+            self.publish_output_locked(&pending, offset);
         }
     }
 
@@ -1003,44 +1032,63 @@ impl PaneHandle {
 
     fn subscribe_output(&self, outgoing: OutputSubscriber) {
         let mut subscribers = self.output_subscribers.lock().unwrap();
-        subscribers.retain(|subscriber| !subscriber.sender.is_closed());
+        subscribers
+            .retain(|subscriber| !subscriber.sender.is_closed() && subscriber.id != outgoing.id);
         subscribers.push(outgoing);
     }
 
     /// Sends terminal output to subscribers. Callers must hold `output_lock` so
     /// stream resynchronization cannot interleave a baseline with live output.
-    fn publish_output_locked(&self, bytes: &[u8]) {
+    fn publish_output_locked(&self, bytes: &[u8], offset: u64) {
         let mut subscribers = self.output_subscribers.lock().unwrap();
         subscribers.retain(|subscriber| !subscriber.sender.is_closed());
         if subscribers.is_empty() {
             return;
         }
-        let payload = wire::encode_output(&self.id, bytes);
-        let raw_frame = Frame {
+        let legacy_payload = wire::encode_output(&self.id, bytes);
+        let legacy_frame = Frame {
             kind: wire::FRAME_OUTPUT,
-            payload: payload.clone(),
+            payload: legacy_payload.clone(),
         };
-        let compressed_frame = (!bytes.is_empty()
-            && subscribers.iter().any(|subscriber| subscriber.lz4))
-        .then(|| {
-            let compressed = lz4_flex::block::compress_prepend_size(&payload);
-            (compressed.len() < payload.len()).then(|| Frame {
-                kind: wire::FRAME_OUTPUT_LZ4,
-                payload: Bytes::from(compressed),
-            })
-        })
-        .flatten();
+        let sequenced_payload = wire::encode_output_seq(&self.id, offset, bytes);
+        let sequenced_frame = Frame {
+            kind: wire::FRAME_OUTPUT_V2,
+            payload: sequenced_payload.clone(),
+        };
+        let compressible = !bytes.is_empty() && subscribers.iter().any(|subscriber| subscriber.lz4);
+        let legacy_compressed = compressible.then(|| {
+            compressed_output_frame(wire::FRAME_OUTPUT_LZ4, &legacy_payload, &legacy_frame)
+        });
+        let sequenced_compressed = compressible.then(|| {
+            compressed_output_frame(
+                wire::FRAME_OUTPUT_V2_LZ4,
+                &sequenced_payload,
+                &sequenced_frame,
+            )
+        });
         let senders = subscribers.clone();
         drop(subscribers);
         for subscriber in senders {
-            let frame = if subscriber.lz4 {
-                compressed_frame
+            let frame = if subscriber.v2 {
+                if subscriber.lz4 {
+                    sequenced_compressed
+                        .clone()
+                        .unwrap_or_else(|| sequenced_frame.clone())
+                } else {
+                    sequenced_frame.clone()
+                }
+            } else if subscriber.lz4 {
+                legacy_compressed
                     .clone()
-                    .unwrap_or_else(|| raw_frame.clone())
+                    .unwrap_or_else(|| legacy_frame.clone())
             } else {
-                raw_frame.clone()
+                legacy_frame.clone()
             };
-            let _ = subscriber.sender.blocking_send(frame);
+            if subscriber.v2 && !bytes.is_empty() {
+                let _ = subscriber.sender.try_send(frame);
+            } else {
+                let _ = subscriber.sender.blocking_send(frame);
+            }
         }
         self.output_subscribers
             .lock()
@@ -2159,6 +2207,10 @@ async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result
         .capabilities
         .iter()
         .any(|capability| capability == wire::CAPABILITY_OUTPUT_LZ4);
+    let output_v2 = hello
+        .capabilities
+        .iter()
+        .any(|capability| capability == wire::CAPABILITY_OUTPUT_V2);
     let client_id = uuid::Uuid::new_v4().to_string();
     state.event_for(
         "client_connected",
@@ -2172,6 +2224,10 @@ async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result
         &wire::HelloOk {
             protocol: crate::model::PROTOCOL_VERSION,
             server: env!("CARGO_PKG_VERSION").into(),
+            capabilities: vec![
+                wire::CAPABILITY_OUTPUT_LZ4.into(),
+                wire::CAPABILITY_OUTPUT_V2.into(),
+            ],
         },
     )?;
     wire::write_frame(&mut writer, &ok).await?;
@@ -2191,12 +2247,15 @@ async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result
                 let envelope: RequestEnvelope = frame.parse_json()?;
                 let state = Arc::clone(&state);
                 let outgoing = outgoing.clone();
+                let client_id = client_id.clone();
                 tokio::spawn(async move {
                     let response = match handle_request(
                         state,
                         envelope.op,
                         outgoing.clone(),
                         output_lz4,
+                        output_v2,
+                        client_id.clone(),
                     )
                     .await
                     {
@@ -2277,6 +2336,8 @@ async fn handle_request(
     op: Request,
     outgoing: mpsc::Sender<Frame>,
     output_lz4: bool,
+    output_v2: bool,
+    client_id: String,
 ) -> Result<Response> {
     let updates_session_store = request_updates_session_store(&op);
     let response = handle_request_inner(Arc::clone(&state), op, outgoing, output_lz4).await;
@@ -2293,8 +2354,10 @@ async fn handle_request_inner(
     output_lz4: bool,
 ) -> Result<Response> {
     let output_subscriber = || OutputSubscriber {
+        id: client_id.clone(),
         sender: outgoing.clone(),
         lz4: output_lz4,
+        v2: output_v2,
     };
     match op {
         Request::Ping => Ok(Response::Pong),
@@ -2553,10 +2616,18 @@ async fn handle_request_inner(
             subscribe_events(state, session, pane, window, all, kinds, outgoing)?;
             Ok(Response::EventsSubscribed)
         }
-        Request::StreamPane { pane, session } => {
-            stream_pane(&state, &pane, session.as_deref(), output_subscriber())
-                .map(Response::Capture)
-        }
+        Request::StreamPane {
+            pane,
+            session,
+            compressed,
+        } => stream_pane(
+            &state,
+            &pane,
+            session.as_deref(),
+            output_subscriber(),
+            compressed,
+        )
+        .map(Response::Capture),
         Request::AutomationAdd {
             name,
             event,
@@ -2809,6 +2880,7 @@ fn spawn_process_with_id(
         output_lock: Mutex::new(()),
         output_subscribers: Mutex::new(stream_output.into_iter().collect()),
         output_batch: Arc::new(OutputBatch::new()),
+        output_offset: AtomicU64::new(0),
     });
     let weak_for_flush = Arc::downgrade(&handle);
     std::thread::spawn(move || {
@@ -2841,7 +2913,7 @@ fn spawn_process_with_id(
             handle.flush_output_batch_locked();
             let closed = batch.state.lock().unwrap().closed;
             if closed {
-                handle.publish_output_locked(&[]);
+                handle.publish_output_locked(&[], handle.output_offset.load(Ordering::SeqCst));
                 drop(output_guard);
                 break;
             }
@@ -4511,6 +4583,7 @@ fn stream_pane(
     pane_target: &str,
     session_target: Option<&str>,
     outgoing: OutputSubscriber,
+    compress: bool,
 ) -> Result<wire::CaptureResult> {
     let pane = resolve_pane(state, Some(pane_target), session_target)?;
     let output_guard = pane.output_lock.lock().unwrap();
@@ -4518,6 +4591,11 @@ fn stream_pane(
     pane.subscribe_output(outgoing);
     let core = pane.core.lock().unwrap();
     let bytes = capture_vt_limited(core.parser.screen(), false, false, None);
+    let compressed_bytes = compress.then(|| lz4_flex::block::compress_prepend_size(&bytes));
+    let (bytes, compressed) = match compressed_bytes {
+        Some(compressed_bytes) if compressed_bytes.len() < bytes.len() => (compressed_bytes, true),
+        _ => (bytes, false),
+    };
     drop(output_guard);
     Ok(wire::CaptureResult {
         pane: pane.id.clone(),
@@ -4525,6 +4603,8 @@ fn stream_pane(
         status: core.status.clone(),
         revision: format!("stream:{}:{}", pane.id, pane.dirty.load(Ordering::Relaxed)),
         unchanged: false,
+        output_offset: Some(core.output_bytes),
+        compressed,
     })
 }
 
@@ -4584,6 +4664,8 @@ fn capture(
         status: core.status.clone(),
         revision,
         unchanged,
+        output_offset: Some(core.output_bytes),
+        compressed: false,
     })
 }
 
