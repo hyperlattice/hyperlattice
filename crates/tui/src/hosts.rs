@@ -878,11 +878,15 @@ fn print_host_sessions(reports: &[HostSessionsReport], json: bool) -> Result<()>
                 "{}\t{}\t{}\t{}\t{}\t{}\t{}",
                 host,
                 node,
-                session.id,
+                session.id.short(),
                 session.label.as_deref().unwrap_or("-"),
                 session.windows,
                 session.panes,
-                format_args!("hyperlattice hosts attach {} {}", report.name, session.id),
+                format_args!(
+                    "hyperlattice hosts attach {} {}",
+                    report.name,
+                    session.id.short()
+                ),
             );
         }
         if let Some(error) = &report.error {

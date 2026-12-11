@@ -4579,8 +4579,8 @@ async fn delta_attach_snapshots_track_new_output() {
     let Response::Attach(_) = client
         .request(Request::Attach {
             session: created.session_id.to_string(),
-            rows: 24,
-            cols: 80,
+            rows: 25,
+            cols: 81,
         })
         .await
         .unwrap()
