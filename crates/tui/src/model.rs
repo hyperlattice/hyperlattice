@@ -616,6 +616,16 @@ impl Model {
                     if let Some(existing) = self.transcripts.get_mut(&session) {
                         let pending = self.pending_history_events.entry(session).or_default();
                         for event in events {
+                            let needs_dedup = pending.front().is_some()
+                                || self
+                                    .deferred_history_events
+                                    .get(&session)
+                                    .and_then(VecDeque::front)
+                                    .is_some();
+                            if !needs_dedup {
+                                existing.apply_owned(event);
+                                continue;
+                            }
                             let fingerprint = history_event_fingerprint(&event);
                             let pending_matches =
                                 pending.front().map(PendingHistoryEvent::fingerprint)
