@@ -19,6 +19,7 @@ const PING_MAX_TIMEOUT: Duration = Duration::from_secs(15);
 const RESYNC_TIMEOUT: Duration = Duration::from_secs(10);
 const INPUT_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const RESYNC_PENDING_WIRE_BYTES: usize = 128 * 1024;
+const ACTIVE_OUTPUT_PING_INTERVAL: Duration = Duration::from_secs(5);
 
 fn adaptive_ping_timeout(round_trip: Duration) -> Duration {
     (round_trip * 3 + Duration::from_secs(1)).clamp(PING_MIN_TIMEOUT, PING_MAX_TIMEOUT)
@@ -387,13 +388,13 @@ async fn watch_remote(
     *latest_output_offset = initial_output_offset;
     let mut ping_round_trip = Duration::from_secs(2);
     let mut last_latency_ms = None;
-    let ping_delay = tokio::time::sleep(adaptive_ping_interval(ping_round_trip));
+    let ping_delay = tokio::time::sleep(Duration::from_secs(1));
     tokio::pin!(ping_delay);
     loop {
         tokio::select! {
             output = outputs.recv() => {
                 ping_delay.as_mut().reset(
-                    tokio::time::Instant::now() + adaptive_ping_interval(ping_round_trip),
+                    tokio::time::Instant::now() + ACTIVE_OUTPUT_PING_INTERVAL,
                 );
                 match output {
                     Some(chunk) => {
