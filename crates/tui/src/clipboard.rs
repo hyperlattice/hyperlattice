@@ -1,5 +1,5 @@
 use chrono::{DateTime, Utc};
-use hl_core::Attachment;
+use hl_core::{Attachment, fold_search_text};
 use image::{ColorType, ImageEncoder, codecs::png::PngEncoder};
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Write};
@@ -11,6 +11,7 @@ const SSH: &str = "ssh";
 pub const HISTORY_LIMIT: usize = 200;
 pub const MAX_HISTORY_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_HISTORY_ENTRY_BYTES: usize = 1024 * 1024;
+pub const LARGE_PASTE_BYTES: usize = 32 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Clip {
@@ -27,6 +28,32 @@ pub struct ClipboardEntry {
 
 pub fn history_path(data: &Path) -> PathBuf {
     data.join("clipboard-history.jsonl")
+}
+
+pub fn store_paste(data: &Path, text: &str) -> Result<PathBuf, String> {
+    let dir = data.join("paste-attachments");
+    std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+    let path = dir.join(format!("paste-{}.txt", uuid::Uuid::new_v4()));
+    write_private_file(&path, text)?;
+    Ok(path)
+}
+
+#[cfg(unix)]
+fn write_private_file(path: &Path, text: &str) -> Result<(), String> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .and_then(|mut file| file.write_all(text.as_bytes()))
+        .map_err(|error| error.to_string())
+}
+
+#[cfg(not(unix))]
+fn write_private_file(path: &Path, text: &str) -> Result<(), String> {
+    std::fs::write(path, text).map_err(|error| error.to_string())
 }
 
 pub fn single_line(text: &str) -> String {
@@ -299,11 +326,11 @@ pub fn remove_index(data: &Path, index: usize) -> Result<Option<ClipboardEntry>,
 }
 
 pub fn remove_matching(data: &Path, search: &str) -> Result<Option<ClipboardEntry>, String> {
-    let needle = search.to_lowercase();
+    let needle = fold_search_text(search);
     let mut entries = load_history(&history_path(data));
     let Some(index) = entries
         .iter()
-        .rposition(|entry| entry.text.to_lowercase().contains(&needle))
+        .rposition(|entry| fold_search_text(&entry.text).contains(&needle))
     else {
         return Ok(None);
     };
@@ -329,10 +356,10 @@ pub struct WatchReport {
 }
 
 pub fn clipboard_text_excluded(text: &str, exclusions: &[String]) -> bool {
-    let text = text.to_lowercase();
+    let text = fold_search_text(text);
     exclusions
         .iter()
-        .any(|exclusion| text.contains(&exclusion.to_lowercase()))
+        .any(|exclusion| text.contains(&fold_search_text(exclusion)))
 }
 
 pub fn parse_age(value: &str) -> Result<chrono::Duration, String> {
@@ -717,6 +744,36 @@ mod tests {
             .find(|entry| entry.id == "target")
             .expect("original target entry should be retained");
         assert_eq!(target_entry.text, target);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stored_pastes_are_private_to_the_owner() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = store_paste(dir.path(), "sensitive paste").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "sensitive paste");
+        assert_eq!(
+            std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    #[test]
+    fn accent_and_curly_apostrophe_search_matches_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        write_history(
+            &history_path(&data),
+            &[ClipboardEntry {
+                id: "accented".into(),
+                created_at: Utc::now(),
+                text: "Créer l’atelier".into(),
+            }],
+        )
+        .unwrap();
+        assert!(remove_matching(&data, "creer l'atelier").unwrap().is_some());
     }
 
     #[test]

@@ -1,10 +1,10 @@
 use super::script::{after_permission, turn_events};
 use chrono::{DateTime, Duration, Utc};
 use hl_core::{
-    Account, AccountId, AgentEvent, Capabilities, EngineEvent, Identity, McpServerStatus, McpState,
-    ModeInfo, ModelInfo, Profile, Project, ProjectId, ProviderId, SessionConfig, SessionId,
-    SessionMeta, SessionStatus, SlashCommand, Snapshot, StopReason, TokenSpend, TokenUsage,
-    UsageState, UsageWindow,
+    Account, AccountId, AccountSlot, AgentEvent, Capabilities, EngineEvent, Identity,
+    McpServerStatus, McpState, ModeInfo, ModelInfo, Profile, Project, ProjectId, ProviderId,
+    SessionConfig, SessionId, SessionMeta, SessionStatus, SlashCommand, Snapshot, StopReason,
+    TokenSpend, TokenUsage, UsageState, UsageWindow,
 };
 use std::path::PathBuf;
 
@@ -19,10 +19,10 @@ pub struct Fixture {
     pub streaming: SessionId,
 }
 
-const CLAUDE_MAIN: AccountId = AccountId::from_u128(0xA1);
-const CODEX_WORK: AccountId = AccountId::from_u128(0xA2);
-const CODEX_PERSONAL: AccountId = AccountId::from_u128(0xA3);
-const DEVIN_TEAM_A: AccountId = AccountId::from_u128(0xA4);
+const CLAUDE_MAIN: AccountId = AccountSlot::ClaudeMain.id();
+const CODEX_WORK: AccountId = AccountSlot::CodexMain.id();
+const CODEX_PERSONAL: AccountId = AccountSlot::CodexAlt.id();
+const DEVIN_TEAM_A: AccountId = AccountSlot::DevinMain.id();
 
 const API: ProjectId = ProjectId::from_u128(0xB1);
 const HYPERLATTICE: ProjectId = ProjectId::from_u128(0xB2);
@@ -71,7 +71,11 @@ impl Fixture {
         events.extend(
             self.histories
                 .into_iter()
-                .map(|(session, events)| EngineEvent::History { session, events }),
+                .map(|(session, events)| EngineEvent::History {
+                    session,
+                    events,
+                    complete: true,
+                }),
         );
         events.extend(
             self.statuses

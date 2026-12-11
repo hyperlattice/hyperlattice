@@ -36,7 +36,13 @@ pub(super) fn migrate_context_schema(connection: &mut Connection) -> Result<()> 
     migrate_step_a981f196(&transaction, version)?;
     migrate_step_15fd2911(&transaction, version)?;
     migrate_step_90045424(&transaction, version)?;
-    migrate_step_80766327(&transaction, version)?;
+    if table_exists(&transaction, "handoffs")? {
+        transaction.execute_batch(
+            "DROP INDEX IF EXISTS handoffs_scope_preamble;
+             CREATE INDEX handoffs_scope_preamble
+                ON handoffs(scope, updated_at DESC, worker, worker_label, verification_status, summary_preview);",
+        )?;
+    }
     transaction.pragma_update(None, "user_version", 3)?;
     transaction.commit()?;
     Ok(())
@@ -69,9 +75,6 @@ fn migrate_step_11ee5e66(transaction: &Transaction<'_>, version: i64) -> Result<
         };
         for (scope, worker, worker_label) in workers {
             let canonical = worker.parse::<uuid::Uuid>().is_ok();
-            if canonical && !worker_label.is_empty() {
-                continue;
-            }
             let label = if worker_label.is_empty() {
                 worker.clone()
             } else {
@@ -119,15 +122,12 @@ fn migrate_step_a981f196(transaction: &Transaction<'_>, version: i64) -> Result<
             rows.collect::<std::result::Result<_, _>>()?
         };
         for (scope, worker, worker_label, worktree) in workers {
-            let canonical = worker.parse::<uuid::Uuid>().is_ok();
-            if canonical && !worker_label.is_empty() {
-                continue;
-            }
             if worktree.is_none() {
                 return Err(invalid(
                     "cannot migrate ownership row without a worktree path to the canonical schema",
                 ));
             }
+            let canonical = worker.parse::<uuid::Uuid>().is_ok();
             let label = if worker_label.is_empty() {
                 worker.clone()
             } else {
@@ -199,14 +199,6 @@ fn migrate_step_90045424(transaction: &Transaction<'_>, version: i64) -> Result<
                 params![id, worker_id],
             )?;
         }
-    }
-    Ok(())
-}
-
-#[allow(unused_variables)]
-fn migrate_step_80766327(transaction: &Transaction<'_>, version: i64) -> Result<()> {
-    if version < 3 && table_exists(transaction, "handoffs")? {
-        transaction.execute_batch("DROP INDEX IF EXISTS handoffs_scope_preamble;")?;
     }
     Ok(())
 }
