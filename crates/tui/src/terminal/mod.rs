@@ -248,6 +248,10 @@ pub enum Msg {
         pane: PaneId,
         label: String,
     },
+    Host {
+        pane: PaneId,
+        host: String,
+    },
     Exited(PaneId, Option<u32>),
     Drained(PaneId),
     Bind {
@@ -1838,6 +1842,13 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 && !label.trim().is_empty()
             {
                 pane.label = Some(label);
+            }
+        }
+        Msg::Host { pane, host } => {
+            if let Some(pane) = state.by_id(pane)
+                && !host.trim().is_empty()
+            {
+                pane.host = Some(host);
             }
         }
         Msg::Exited(pane, status) => {
@@ -3494,6 +3505,36 @@ old-two
         let rendered = render(&state);
         assert!(rendered.contains("[builder]"), "{rendered}");
         assert!(rendered.contains("connecting"), "{rendered}");
+    }
+
+    #[test]
+    fn auto_selected_remote_host_updates_the_host_badge() {
+        let mut state = booted(160, 34);
+        let effects = update(
+            &mut state,
+            Action::Command(crate::commands::Command::with_arg(
+                "terminal.spawn",
+                "--node auto echo hi",
+            )),
+        );
+        let pane = effects
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::Terminal(Operation::Spawn { pane, .. }) => Some(*pane),
+                _ => None,
+            })
+            .expect("shell spawn");
+        assert!(render(&state).contains("[auto]"));
+        update(
+            &mut state,
+            Action::Terminal(Msg::Host {
+                pane,
+                host: "local".into(),
+            }),
+        );
+        let rendered = render(&state);
+        assert!(rendered.contains("[local]"), "{rendered}");
+        assert!(!rendered.contains("[auto]"), "{rendered}");
     }
 
     #[test]

@@ -357,15 +357,25 @@ async fn select_auto_host(paths: &Paths) -> eyre::Result<String> {
             "`--node auto` needs at least one registered host; run `hyperlattice hosts add <name> ssh://...`"
         );
     }
-    let probes = futures_util::future::join_all(
-        hosts
-            .into_values()
-            .map(|host| probe_auto_host(host.name.clone(), host.endpoint.clone())),
-    )
-    .await
-    .into_iter()
-    .flatten()
-    .collect();
+    use futures_util::StreamExt as _;
+    use futures_util::stream::FuturesUnordered;
+
+    let mut pending: FuturesUnordered<_> = hosts
+        .into_values()
+        .map(|host| probe_auto_host(host.name.clone(), host.endpoint.clone()))
+        .collect();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let mut probes = Vec::new();
+    while !pending.is_empty() {
+        let Ok(probe) = tokio::time::timeout_at(deadline, pending.next()).await else {
+            break;
+        };
+        match probe {
+            Some(Some(probe)) => probes.push(probe),
+            Some(None) => {}
+            None => break,
+        }
+    }
     best_auto_host(probes).ok_or_else(|| {
         eyre::eyre!("`--node auto` could not reach any registered host; run `hyperlattice hosts status <name>`")
     })
@@ -856,6 +866,10 @@ async fn remote_shell_task(
     let host = if host == "auto" {
         match select_auto_host(&paths).await {
             Ok(selected) => {
+                let _ = actions.send(Action::Terminal(shell::Msg::Host {
+                    pane,
+                    host: selected.clone(),
+                }));
                 let _ = actions.send(Action::Notify(hl_core::Notice {
                     level: hl_core::NoticeLevel::Info,
                     text: format!("Auto-selected remote host '{selected}'."),

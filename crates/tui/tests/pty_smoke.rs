@@ -715,7 +715,7 @@ fn remote_mux_shell_streams_output_in_the_split_screen() {
 
     let result = (|| {
         screen.wait_for("≡  Workspace")?;
-        screen.send(b"/spawn --node local echo REMOTE_PANE_OK\r");
+        screen.send(b"/spawn --node auto echo REMOTE_PANE_OK\r");
         screen.wait_for("[local]")?;
         screen.wait_for("REMOTE_PANE_OK")?;
         screen.wait_until("the remote connection becomes live", |text| {
