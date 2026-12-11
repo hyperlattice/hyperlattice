@@ -1,6 +1,6 @@
 use hl_engine::cloud::{
-    CloudSessionDirectory, CloudWorkerCache, DevinMessage, DevinSessionStatus, MessagePageMetadata,
-    MessagePageParser, MessageTail, Page, WorkerStatusSnapshot,
+    CloudSessionDirectory, CloudWorkerCache, CloudWorkerCacheSet, DevinMessage, DevinSessionStatus,
+    MessagePageMetadata, MessagePageParser, MessageTail, Page, WorkerStatusSnapshot,
 };
 use std::fs::{self, File};
 use std::hint::black_box;
@@ -45,6 +45,8 @@ fn main() {
         ),
         "stream-naive" => stream_naive(),
         "stream-optimized" => stream_optimized(),
+        "cache-lookup-naive" => cache_lookup(false),
+        "cache-lookup-optimized" => cache_lookup(true),
         "sessions-generate" => sessions_generate(
             args.get(2)
                 .map(PathBuf::from)
@@ -75,7 +77,7 @@ fn main() {
         ),
         _ => {
             eprintln!(
-                "usage: cloud_sync_bench generate <dir> | naive <full.json> [rounds] | naive-value <full.json> [rounds] | optimized <dir> [rounds] | optimized-steady <dir> [rounds] | stream-naive | stream-optimized | sessions-generate <dir> | sessions-naive <dir> [rounds] | sessions-optimized <dir> [rounds] | sessions-optimized-steady <dir> [rounds]"
+                "usage: cloud_sync_bench generate <dir> | naive <full.json> [rounds] | naive-value <full.json> [rounds] | optimized <dir> [rounds] | optimized-steady <dir> [rounds] | stream-naive | stream-optimized | cache-lookup-naive | cache-lookup-optimized | sessions-generate <dir> | sessions-naive <dir> [rounds] | sessions-optimized <dir> [rounds] | sessions-optimized-steady <dir> [rounds]"
             );
             std::process::exit(2);
         }
@@ -241,6 +243,36 @@ fn stream_shape() -> (usize, usize, usize) {
         usize_env("HL_STREAM_BENCH_CHUNKS", 4),
         usize_env("HL_STREAM_BENCH_CHUNK_LEN", 64),
     )
+}
+
+fn cache_lookup(indexed: bool) -> Result<(), String> {
+    let workers = usize_env("HL_CACHE_BENCH_WORKERS", 20_000);
+    let rounds = usize_env("HL_CACHE_BENCH_ROUNDS", 10_000);
+    let mut caches = CloudWorkerCacheSet::default();
+    for index in 0..workers {
+        caches.ensure(&format!("devin-{index}"));
+    }
+    let needle = format!("devin-{}", workers - 1);
+    let start = Instant::now();
+    let mut found = 0usize;
+    for _ in 0..rounds {
+        let hit = if indexed {
+            caches.get(&needle).is_some()
+        } else {
+            caches
+                .workers()
+                .iter()
+                .find(|(session_id, _)| session_id.as_ref() == needle)
+                .is_some()
+        };
+        found += usize::from(hit);
+    }
+    black_box(found);
+    println!(
+        "cache_lookup indexed={indexed} workers={workers} rounds={rounds} found={found} elapsed_ms={:.3}",
+        start.elapsed().as_secs_f64() * 1000.0
+    );
+    Ok(())
 }
 
 fn stream_naive() -> Result<(), String> {
