@@ -289,6 +289,7 @@ fn history_durable(event: &AgentEvent) -> bool {
 
 const TEXT_FINGERPRINT_SEED: u64 = 0x7465_7874_646c_7431;
 const THOUGHT_FINGERPRINT_SEED: u64 = 0x7468_6f75_6768_7431;
+const TOOL_FINGERPRINT_SEED: u64 = 0x7468_6f6f_6c63_6c31;
 
 #[derive(Clone)]
 enum PendingHistoryEvent {
@@ -347,6 +348,9 @@ fn history_event_fingerprint(event: &AgentEvent) -> u64 {
     match event {
         AgentEvent::TextDelta(text) => text_fingerprint(text, false).digest(),
         AgentEvent::ThoughtDelta(text) => text_fingerprint(text, true).digest(),
+        AgentEvent::ToolCall(call) => {
+            xxhash_rust::xxh64::xxh64(call.id.0.as_bytes(), TOOL_FINGERPRINT_SEED)
+        }
         _ => bincode::serialize(event)
             .map(|bytes| xxhash_rust::xxh3::xxh3_64(&bytes))
             .unwrap_or_default(),
@@ -2123,6 +2127,81 @@ mod tests {
         };
         assert_eq!(count("live"), 1);
         assert_eq!(count("new"), 1);
+    }
+
+    #[test]
+    fn history_delta_matches_live_tool_calls_the_journal_marks_completed() {
+        use hl_core::{ToolCall, ToolCallId, ToolKind, ToolStatus};
+        let id = SessionId::from_u128(1);
+        let mut model = Model::new(Utc::now());
+        model.apply(EngineEvent::History {
+            session: id,
+            events: vec![AgentEvent::UserMessage("old".into())],
+            complete: false,
+            base_seq: 0,
+            next_seq: 1,
+            cursor_hash: 11,
+            reset: true,
+            speculative_tail: false,
+            has_more: false,
+        });
+        let call = |status| {
+            AgentEvent::ToolCall(ToolCall {
+                id: ToolCallId::new("call-1"),
+                kind: ToolKind::Execute,
+                title: "run".into(),
+                status,
+                content: Vec::new(),
+            })
+        };
+        for event in [
+            call(ToolStatus::InProgress),
+            AgentEvent::TextDelta("one".into()),
+            AgentEvent::ToolCall(ToolCall {
+                id: ToolCallId::new("call-2"),
+                kind: ToolKind::Execute,
+                title: "run".into(),
+                status: ToolStatus::InProgress,
+                content: Vec::new(),
+            }),
+            AgentEvent::TextDelta("two".into()),
+        ] {
+            model.apply(EngineEvent::Agent {
+                session: id,
+                event,
+            });
+        }
+        model.apply(EngineEvent::History {
+            session: id,
+            events: vec![
+                call(ToolStatus::Completed),
+                AgentEvent::TextDelta("one".into()),
+                AgentEvent::ToolCall(ToolCall {
+                    id: ToolCallId::new("call-2"),
+                    kind: ToolKind::Execute,
+                    title: "run".into(),
+                    status: ToolStatus::Completed,
+                    content: Vec::new(),
+                }),
+                AgentEvent::TextDelta("two".into()),
+            ],
+            complete: false,
+            base_seq: 1,
+            next_seq: 5,
+            cursor_hash: 55,
+            reset: false,
+            speculative_tail: false,
+            has_more: false,
+        });
+        let assistant: Vec<_> = model.transcripts[&id]
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                crate::transcript::Item::Assistant(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(assistant, ["one", "two"]);
     }
 
     #[test]
