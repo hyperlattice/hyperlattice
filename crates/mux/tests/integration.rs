@@ -105,6 +105,169 @@ async fn direct_input_frames_reach_panes() {
 }
 
 #[tokio::test]
+async fn conditional_session_inspection_skips_unchanged_payloads() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("conditional-inspection".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let pane = created.pane_ids[0].clone();
+
+    let Response::ServerStatus(status) = client.request(Request::ServerStatus).await.unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert!(
+        status
+            .capabilities
+            .iter()
+            .any(|capability| capability == "conditional_session_inspection")
+    );
+
+    let Response::SessionInspection(first) = client
+        .request(Request::InspectSession {
+            target: session.clone(),
+            since_revision: Some(0),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert!(!first.unchanged);
+    assert!(first.inspection.is_some());
+
+    let Response::SessionInspection(unchanged) = client
+        .request(Request::InspectSession {
+            target: session.clone(),
+            since_revision: Some(first.revision),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert!(unchanged.unchanged);
+    assert!(unchanged.inspection.is_none());
+    assert_eq!(unchanged.revision, first.revision);
+
+    client
+        .request(Request::SetPaneInputLock {
+            pane: Some(pane.to_string()),
+            session: Some(session.clone()),
+            locked: true,
+        })
+        .await
+        .unwrap();
+    let Response::SessionInspection(changed) = client
+        .request(Request::InspectSession {
+            target: session,
+            since_revision: Some(first.revision),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert!(!changed.unchanged);
+    let inspection = changed.inspection.unwrap();
+    assert!(inspection.panes[0].input_locked);
+    assert_ne!(changed.revision, first.revision);
+}
+
+#[tokio::test]
+async fn conditional_session_lists_skip_unchanged_payloads() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("conditional-session-list".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+
+    let Response::ServerStatus(status) = client.request(Request::ServerStatus).await.unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert!(
+        status
+            .capabilities
+            .iter()
+            .any(|capability| capability == "conditional_session_lists")
+    );
+
+    let Response::SessionList(first) = client
+        .request(Request::ListSessionsConditional { since_revision: 0 })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert!(!first.unchanged);
+    assert_eq!(first.sessions.len(), 1);
+
+    client
+        .request(Request::AttachResize {
+            session: session.clone(),
+            rows: 30,
+            cols: 100,
+        })
+        .await
+        .unwrap();
+    let Response::SessionList(unchanged) = client
+        .request(Request::ListSessionsConditional {
+            since_revision: first.revision,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert!(unchanged.unchanged);
+    assert!(unchanged.sessions.is_empty());
+    assert_eq!(unchanged.revision, first.revision);
+
+    client
+        .request(Request::Rename {
+            target: session,
+            session: None,
+            kind: Some("session".into()),
+            label: Some("renamed-session".into()),
+        })
+        .await
+        .unwrap();
+    let Response::SessionList(changed) = client
+        .request(Request::ListSessionsConditional {
+            since_revision: first.revision,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert!(!changed.unchanged);
+    assert_eq!(
+        changed.sessions[0].label.as_deref(),
+        Some("renamed-session")
+    );
+    assert_ne!(changed.revision, first.revision);
+}
+
+#[tokio::test]
 async fn conditional_window_lists_skip_unchanged_payloads() {
     let (_temp, client) = server_client().await;
     let Response::CreatedSession(created) = client
@@ -1028,6 +1191,100 @@ async fn configured_listener_accepts_remote_style_clients() {
 }
 
 #[tokio::test]
+async fn conditional_clipboard_polling_skips_unchanged_payloads() {
+    let (_temp, client) = server_client().await;
+    let Response::ServerStatus(status) = client.request(Request::ServerStatus).await.unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert!(
+        status
+            .capabilities
+            .iter()
+            .any(|capability| capability == "conditional_clipboard")
+    );
+
+    let Response::ClipboardPoll(empty) = client
+        .request(Request::GetClipboard {
+            selection: Some("c".into()),
+            since_revision: Some(0),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert!(!empty.unchanged);
+    assert!(empty.contents.is_none());
+
+    let Response::ClipboardPoll(unchanged_empty) = client
+        .request(Request::GetClipboard {
+            selection: Some("c".into()),
+            since_revision: Some(empty.revision),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert!(unchanged_empty.unchanged);
+    assert!(unchanged_empty.contents.is_none());
+    assert_eq!(unchanged_empty.revision, empty.revision);
+
+    let bytes = vec![b'x'; 4096];
+    client
+        .request(Request::SetClipboard {
+            selection: "c".into(),
+            data_base64: base64::engine::general_purpose::STANDARD.encode(&bytes),
+        })
+        .await
+        .unwrap();
+    let Response::ClipboardPoll(full) = client
+        .request(Request::GetClipboard {
+            selection: Some("c".into()),
+            since_revision: Some(empty.revision),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert!(!full.unchanged);
+    let contents = full.contents.unwrap();
+    assert_eq!(contents.byte_len, bytes.len());
+    assert_ne!(full.revision, empty.revision);
+
+    let Response::ClipboardPoll(unchanged_full) = client
+        .request(Request::GetClipboard {
+            selection: Some("c".into()),
+            since_revision: Some(full.revision),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert!(unchanged_full.unchanged);
+    assert!(unchanged_full.contents.is_none());
+    assert_eq!(unchanged_full.revision, full.revision);
+
+    client.request(Request::ClearClipboard).await.unwrap();
+    let Response::ClipboardPoll(cleared) = client
+        .request(Request::GetClipboard {
+            selection: Some("c".into()),
+            since_revision: Some(full.revision),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert!(!cleared.unchanged);
+    assert!(cleared.contents.is_none());
+    assert_ne!(cleared.revision, full.revision);
+}
+
+#[tokio::test]
 async fn shared_clipboard_copy_paste_and_clear() {
     let (_temp, client) = server_client().await;
     client
@@ -1042,6 +1299,7 @@ async fn shared_clipboard_copy_paste_and_clear() {
         .unwrap();
     let Response::Clipboard(contents) = client
         .request(Request::GetClipboard {
+            since_revision: None,
             selection: Some("p".into()),
         })
         .await
@@ -1061,7 +1319,10 @@ async fn shared_clipboard_copy_paste_and_clear() {
     client.request(Request::ClearClipboard).await.unwrap();
     assert!(
         client
-            .request(Request::GetClipboard { selection: None })
+            .request(Request::GetClipboard {
+                since_revision: None,
+                selection: None
+            })
             .await
             .is_err()
     );
@@ -1097,6 +1358,7 @@ async fn osc52_copies_into_the_shared_clipboard() {
     loop {
         if let Ok(Response::Clipboard(contents)) = client
             .request(Request::GetClipboard {
+                since_revision: None,
                 selection: Some("c".into()),
             })
             .await
@@ -1112,6 +1374,131 @@ async fn osc52_copies_into_the_shared_clipboard() {
         assert!(Instant::now() < deadline, "OSC 52 copy did not arrive");
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
+}
+
+#[tokio::test]
+async fn conditional_pane_inspection_skips_unchanged_payloads() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: None,
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response")
+    };
+    let pane = created.pane_ids[0].to_string();
+    let session = created.session_id.to_string();
+    let Response::PaneInspection(first) = client
+        .request(Request::InspectPane {
+            target: pane.clone(),
+            session: Some(session.clone()),
+            since_revision: Some(0),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response")
+    };
+    assert!(!first.unchanged);
+    assert!(first.pane.is_some());
+    let Response::PaneInspection(unchanged) = client
+        .request(Request::InspectPane {
+            target: pane.clone(),
+            session: Some(session.clone()),
+            since_revision: Some(first.revision),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response")
+    };
+    assert!(unchanged.unchanged);
+    assert!(unchanged.pane.is_none());
+    client
+        .request(Request::SetPaneInputLock {
+            pane: Some(pane.clone()),
+            session: Some(session.clone()),
+            locked: true,
+        })
+        .await
+        .unwrap();
+    let Response::PaneInspection(changed) = client
+        .request(Request::InspectPane {
+            target: pane,
+            session: Some(session),
+            since_revision: Some(first.revision),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response")
+    };
+    assert!(!changed.unchanged);
+    assert!(changed.pane.unwrap().input_locked);
+    assert_ne!(changed.revision, first.revision);
+}
+
+#[tokio::test]
+async fn conditional_automation_lists_skip_unchanged_payloads() {
+    let (_temp, client) = server_client().await;
+    let Response::ServerStatus(status) = client.request(Request::ServerStatus).await.unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert!(
+        status
+            .capabilities
+            .iter()
+            .any(|capability| capability == "conditional_automation_lists")
+    );
+    let Response::AutomationList(first) = client
+        .request(Request::AutomationListConditional { since_revision: 0 })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert!(!first.unchanged);
+    assert!(first.automations.is_empty());
+    let Response::AutomationList(unchanged) = client
+        .request(Request::AutomationListConditional {
+            since_revision: first.revision,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert!(unchanged.unchanged);
+    assert!(unchanged.automations.is_empty());
+    assert_eq!(unchanged.revision, first.revision);
+
+    client
+        .request(Request::AutomationAdd {
+            name: "conditional-automation".into(),
+            event: "pane_created".into(),
+            session: None,
+            once: true,
+            command: vec!["/bin/true".into()],
+        })
+        .await
+        .unwrap();
+    let Response::AutomationList(changed) = client
+        .request(Request::AutomationListConditional {
+            since_revision: first.revision,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert!(!changed.unchanged);
+    assert_eq!(changed.automations.len(), 1);
+    assert_ne!(changed.revision, first.revision);
 }
 
 #[tokio::test]
@@ -1326,6 +1713,7 @@ async fn sessions_restore_layout_and_commands_after_server_restart() {
     };
     let Response::Session(inspection) = restarted
         .request(Request::InspectSession {
+            since_revision: None,
             target: "restore-me".into(),
         })
         .await
@@ -1430,6 +1818,7 @@ async fn restore_keeps_active_window_when_earlier_windows_are_pruned() {
     };
     let Response::Session(inspection) = restarted
         .request(Request::InspectSession {
+            since_revision: None,
             target: "active-window-restore".into(),
         })
         .await
@@ -1715,6 +2104,7 @@ async fn indexed_pane_targets_resolve_and_follow_renames() {
     for target in [pane.short().to_owned(), prefix, "lblsix".into()] {
         let Response::Pane(inspected) = client
             .request(Request::InspectPane {
+                since_revision: None,
                 target,
                 session: Some(session.clone()),
             })
@@ -1747,6 +2137,7 @@ async fn indexed_pane_targets_resolve_and_follow_renames() {
         .unwrap();
     let Response::Pane(by_suffix) = client
         .request(Request::InspectPane {
+            since_revision: None,
             target: suffix,
             session: Some(session.clone()),
         })
@@ -1759,6 +2150,7 @@ async fn indexed_pane_targets_resolve_and_follow_renames() {
     assert!(
         client
             .request(Request::InspectPane {
+                since_revision: None,
                 target: "lblsix".into(),
                 session: Some(session.clone()),
             })
@@ -1767,6 +2159,7 @@ async fn indexed_pane_targets_resolve_and_follow_renames() {
     );
     let Response::Pane(inspected) = client
         .request(Request::InspectPane {
+            since_revision: None,
             target: "newlbl".into(),
             session: Some(session),
         })
@@ -1801,7 +2194,10 @@ async fn indexed_session_targets_resolve_and_follow_renames() {
         .collect::<String>();
     for target in [session.short().to_owned(), prefix, "sesses".into()] {
         let Response::Session(inspected) = client
-            .request(Request::InspectSession { target })
+            .request(Request::InspectSession {
+                since_revision: None,
+                target,
+            })
             .await
             .unwrap()
         else {
@@ -1830,7 +2226,10 @@ async fn indexed_session_targets_resolve_and_follow_renames() {
         .await
         .unwrap();
     let Response::Session(by_suffix) = client
-        .request(Request::InspectSession { target: suffix })
+        .request(Request::InspectSession {
+            since_revision: None,
+            target: suffix,
+        })
         .await
         .unwrap()
     else {
@@ -1840,6 +2239,7 @@ async fn indexed_session_targets_resolve_and_follow_renames() {
     assert!(
         client
             .request(Request::InspectSession {
+                since_revision: None,
                 target: "sesses".into(),
             })
             .await
@@ -1847,6 +2247,7 @@ async fn indexed_session_targets_resolve_and_follow_renames() {
     );
     let Response::Session(inspected) = client
         .request(Request::InspectSession {
+            since_revision: None,
             target: "newses".into(),
         })
         .await
@@ -2134,6 +2535,7 @@ async fn swap_panes_exchanges_layout_positions() {
     async fn pane_cols(client: &MuxClient, pane: &str) -> u16 {
         let Response::Pane(info) = client
             .request(Request::InspectPane {
+                since_revision: None,
                 target: pane.into(),
                 session: None,
             })
@@ -2494,6 +2896,7 @@ async fn windows_reorder_without_losing_active_window() {
     }
     let Response::Session(before) = client
         .request(Request::InspectSession {
+            since_revision: None,
             target: session.clone(),
         })
         .await
@@ -2513,6 +2916,7 @@ async fn windows_reorder_without_losing_active_window() {
         .unwrap();
     let Response::Session(after) = client
         .request(Request::InspectSession {
+            since_revision: None,
             target: session.clone(),
         })
         .await
@@ -3368,6 +3772,7 @@ async fn osc_program_status_drives_structured_pane_activity() {
     let inspect = async |client: &MuxClient| {
         let Response::Pane(pane) = client
             .request(Request::InspectPane {
+                since_revision: None,
                 target: pane.to_string(),
                 session: Some(session.clone()),
             })

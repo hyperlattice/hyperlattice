@@ -52,6 +52,12 @@ pub enum MuxCommand {
     #[command(about = "Inspect a multiplexor session's windows and panes")]
     Inspect {
         session: String,
+        #[arg(
+            long,
+            requires = "json",
+            help = "Return only changes after this inspection revision"
+        )]
+        since_revision: Option<u64>,
         #[arg(long)]
         json: bool,
     },
@@ -59,6 +65,12 @@ pub enum MuxCommand {
     Ls {
         #[arg(long)]
         json: bool,
+        #[arg(
+            long,
+            requires = "json",
+            help = "Return only changes after this session-list revision"
+        )]
+        since_revision: Option<u64>,
         #[arg(long, short)]
         quiet: bool,
         #[arg(long, default_value_t = true, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
@@ -177,6 +189,12 @@ pub enum MuxCommand {
         session: Option<String>,
         #[arg(long, help = "Type the clipboard into the target pane")]
         send: bool,
+        #[arg(
+            long,
+            requires = "json",
+            help = "Return only changes after this clipboard revision"
+        )]
+        since_revision: Option<u64>,
         #[arg(long)]
         json: bool,
     },
@@ -459,6 +477,12 @@ pub enum AutomationCommand {
     },
     #[command(visible_alias = "list", about = "List server-side automations")]
     Ls {
+        #[arg(
+            long,
+            requires = "json",
+            help = "Return only changes after this automation-list revision"
+        )]
+        since_revision: Option<u64>,
         #[arg(long)]
         json: bool,
     },
@@ -542,6 +566,12 @@ pub enum PaneCommand {
         target: String,
         #[arg(long, short)]
         session: Option<String>,
+        #[arg(
+            long,
+            requires = "json",
+            help = "Return only changes after this pane revision"
+        )]
+        since_revision: Option<u64>,
         #[arg(long)]
         json: bool,
     },
@@ -705,11 +735,38 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand, connection: ConnectionA
                 println!("{}", created.session_id);
             }
         }
-        MuxCommand::Inspect { session, json } => {
-            let Response::Session(inspection) = client
-                .request(Request::InspectSession { target: session })
-                .await?
-            else {
+        MuxCommand::Inspect {
+            session,
+            since_revision,
+            json,
+        } => {
+            if since_revision.is_some() {
+                let Response::ServerStatus(status) = client.request(Request::ServerStatus).await?
+                else {
+                    bail!("unexpected mux response");
+                };
+                if !status
+                    .capabilities
+                    .iter()
+                    .any(|capability| capability == "conditional_session_inspection")
+                {
+                    bail!("mux server does not support revisioned session inspection");
+                }
+            }
+            let response = client
+                .request(Request::InspectSession {
+                    target: session,
+                    since_revision,
+                })
+                .await?;
+            if since_revision.is_some() {
+                let Response::SessionInspection(result) = response else {
+                    bail!("unexpected mux response");
+                };
+                println!("{}", serde_json::to_string_pretty(&result)?);
+                return Ok(());
+            }
+            let Response::Session(inspection) = response else {
                 bail!("unexpected mux response");
             };
             if json {
@@ -739,7 +796,33 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand, connection: ConnectionA
                 }
             }
         }
-        MuxCommand::Ls { json, quiet, short } => {
+        MuxCommand::Ls {
+            json,
+            since_revision,
+            quiet,
+            short,
+        } => {
+            if let Some(since_revision) = since_revision {
+                let Response::ServerStatus(status) = client.request(Request::ServerStatus).await?
+                else {
+                    bail!("unexpected mux response");
+                };
+                if !status
+                    .capabilities
+                    .iter()
+                    .any(|capability| capability == "conditional_session_lists")
+                {
+                    bail!("mux server does not support revisioned session lists");
+                }
+                let Response::SessionList(result) = client
+                    .request(Request::ListSessionsConditional { since_revision })
+                    .await?
+                else {
+                    bail!("unexpected mux response");
+                };
+                println!("{}", serde_json::to_string_pretty(&result)?);
+                return Ok(());
+            }
             let Response::Sessions(mut sessions) = client.request(Request::ListSessions).await?
             else {
                 bail!("unexpected mux response");
@@ -938,14 +1021,36 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand, connection: ConnectionA
             block,
             session,
             send,
+            since_revision,
             json,
         } => {
-            let Response::Clipboard(contents) = client
+            if since_revision.is_some() {
+                let Response::ServerStatus(status) = client.request(Request::ServerStatus).await?
+                else {
+                    bail!("unexpected mux response");
+                };
+                if !status
+                    .capabilities
+                    .iter()
+                    .any(|capability| capability == "conditional_clipboard")
+                {
+                    bail!("mux server does not support revisioned clipboard polling");
+                }
+            }
+            let response = client
                 .request(Request::GetClipboard {
                     selection: Some(selection),
+                    since_revision,
                 })
-                .await?
-            else {
+                .await?;
+            if since_revision.is_some() {
+                let Response::ClipboardPoll(result) = response else {
+                    bail!("unexpected mux response");
+                };
+                println!("{}", serde_json::to_string(&result)?);
+                return Ok(());
+            }
+            let Response::Clipboard(contents) = response else {
                 bail!("unexpected mux response");
             };
             if json {
@@ -1404,6 +1509,7 @@ async fn input(
             .request(Request::InspectPane {
                 target: pane,
                 session,
+                since_revision: None,
             })
             .await?
         else {
@@ -1529,7 +1635,31 @@ async fn automation_command(client: &Arc<MuxClient>, command: AutomationCommand)
             };
             println!("{}", automation.id);
         }
-        AutomationCommand::Ls { json } => {
+        AutomationCommand::Ls {
+            since_revision,
+            json,
+        } => {
+            if let Some(since_revision) = since_revision {
+                let Response::ServerStatus(status) = client.request(Request::ServerStatus).await?
+                else {
+                    bail!("unexpected mux response");
+                };
+                if !status
+                    .capabilities
+                    .iter()
+                    .any(|capability| capability == "conditional_automation_lists")
+                {
+                    bail!("mux server does not support revisioned automation lists");
+                }
+                let Response::AutomationList(result) = client
+                    .request(Request::AutomationListConditional { since_revision })
+                    .await?
+                else {
+                    bail!("unexpected mux response");
+                };
+                println!("{}", serde_json::to_string_pretty(&result)?);
+                return Ok(());
+            }
             let Response::Automations(mut automations) =
                 client.request(Request::AutomationList).await?
             else {
@@ -1635,6 +1765,7 @@ async fn window_command(client: &Arc<MuxClient>, command: WindowCommand) -> Resu
             let Response::Session(inspection) = client
                 .request(Request::InspectSession {
                     target: target_session,
+                    since_revision: None,
                 })
                 .await?
             else {
@@ -1754,12 +1885,37 @@ async fn pane_command(client: &Arc<MuxClient>, command: PaneCommand) -> Result<(
         PaneCommand::Inspect {
             target,
             session,
+            since_revision,
             json,
         } => {
-            let Response::Pane(pane) = client
-                .request(Request::InspectPane { target, session })
-                .await?
-            else {
+            if since_revision.is_some() {
+                let Response::ServerStatus(status) = client.request(Request::ServerStatus).await?
+                else {
+                    bail!("unexpected mux response");
+                };
+                if !status
+                    .capabilities
+                    .iter()
+                    .any(|capability| capability == "conditional_pane_inspection")
+                {
+                    bail!("mux server does not support revisioned pane inspection");
+                }
+            }
+            let response = client
+                .request(Request::InspectPane {
+                    target,
+                    session,
+                    since_revision,
+                })
+                .await?;
+            if since_revision.is_some() {
+                let Response::PaneInspection(result) = response else {
+                    bail!("unexpected mux response");
+                };
+                println!("{}", serde_json::to_string_pretty(&result)?);
+                return Ok(());
+            }
+            let Response::Pane(pane) = response else {
                 bail!("unexpected mux response");
             };
             if json {

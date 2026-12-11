@@ -64,6 +64,7 @@ async fn main() {
     loop {
         let Response::Pane(info) = client
             .request(Request::InspectPane {
+                since_revision: None,
                 target: pane.to_string(),
                 session: Some(session.clone()),
             })
@@ -119,6 +120,7 @@ async fn main() {
     for _ in 0..rounds {
         let Response::Pane(info) = client
             .request(Request::InspectPane {
+                since_revision: None,
                 target: pane.to_string(),
                 session: Some(session.clone()),
             })
