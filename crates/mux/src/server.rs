@@ -7727,6 +7727,7 @@ struct CaptureOptions {
     zstd: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn stream_pane(
     state: &Arc<ServerState>,
     pane_target: &str,
@@ -10084,7 +10085,8 @@ mod tests {
     fn compressible_output_frames_use_zstd_with_large_savings() {
         let pane = PaneId::new();
         let bytes = vec![b'x'; 4096];
-        let frame = compressed_output_v2_frame(&pane, 7, &bytes, OutputCompression::Zstd).unwrap();
+        let frame =
+            compressed_output_seq_frame(&pane, 7, &bytes, OutputCompression::Zstd, false).unwrap();
         assert_eq!(frame.kind, wire::FRAME_OUTPUT_V2_ZSTD);
         let (id, offset, compressed) = wire::decode_output_seq(&frame.payload).unwrap();
         assert_eq!(id, pane.as_str());
@@ -10092,7 +10094,10 @@ mod tests {
         assert!(compressed.len() * 100 < bytes.len());
         let decoded = wire::decode_zstd_frame(&compressed, wire::MAX_OUTPUT_ZSTD_BYTES).unwrap();
         assert_eq!(decoded, bytes);
-        assert!(compressed_output_v2_frame(&pane, 7, b"small", OutputCompression::Zstd).is_none());
+        assert!(
+            compressed_output_seq_frame(&pane, 7, b"small", OutputCompression::Zstd, false)
+                .is_none()
+        );
     }
 
     #[test]
@@ -10605,11 +10610,16 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let state = std::sync::Arc::new(ServerState::new_with_event_journal(
             temp.path().to_path_buf(),
-            "tcp://127.0.0.1:1".into(),
-            "token".into(),
-            100,
-            chrono::Utc::now(),
-            Duration::from_millis(30_000),
+            ServerStateOptions {
+                endpoint: "tcp://127.0.0.1:1".into(),
+                token: "token".into(),
+                scrollback: 100,
+                started: chrono::Utc::now(),
+                node: NodeInfo::new("test"),
+                tailscale_auth: false,
+                resize_policy: ResizePolicy::ActiveClient,
+                idle_timeout: Duration::from_millis(30_000),
+            },
             crate::journal::EventJournalOptions::default(),
         ));
         let (outgoing, mut incoming) = mpsc::channel(8192);
@@ -10677,9 +10687,14 @@ mod tests {
     #[test]
     fn repetitive_output_frames_compress_past_one_hundred_x() {
         let payload = b"hyperlattice worker output line\n".repeat(2_048);
-        let frame =
-            compressed_output_v2_frame(&PaneId::new(), 0, &payload, OutputCompression::Zstd)
-                .expect("frame compresses");
+        let frame = compressed_output_seq_frame(
+            &PaneId::new(),
+            0,
+            &payload,
+            OutputCompression::Zstd,
+            false,
+        )
+        .expect("frame compresses");
         let (_, _, compressed) =
             crate::wire::decode_output_seq(&frame.payload).expect("output frame");
         assert!(

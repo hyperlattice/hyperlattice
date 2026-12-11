@@ -835,6 +835,7 @@ pub struct RenameResult {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[allow(clippy::large_enum_variant)]
 pub enum Response {
     Pong,
     ServerStatus(ServerStatus),
