@@ -2,6 +2,7 @@ use crate::EngineHandle;
 use crate::live::{self, LiveOptions};
 use eyre::{Context as _, Result, bail, eyre};
 use hl_core::{EngineCommand, EngineEvent, NodeId, Notice, NoticeLevel};
+use hl_transport::{Transport, open_transport, ssh_command, ssh_remote_address};
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -12,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::net::tcp::OwnedWriteHalf;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, broadcast, mpsc};
 use uuid::Uuid;
@@ -858,8 +859,69 @@ pub async fn run_daemon(
     result
 }
 
-fn tcp_address(endpoint: &str) -> &str {
-    endpoint.strip_prefix("tcp://").unwrap_or(endpoint)
+fn default_ssh_remote() -> String {
+    format!("127.0.0.1:{DEFAULT_REMOTE_ENGINE_PORT}")
+}
+
+fn configure_ssh_stdio(command: &mut tokio::process::Command) {
+    command
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+}
+
+pub async fn discover_ssh_token(endpoint: &str) -> Result<String> {
+    let mut command = ssh_command(endpoint, &default_ssh_remote())?;
+    command.arg(
+        "hyp=$(command -v hyperlattice 2>/dev/null || printf '%s' \"$HOME/.local/bin/hyperlattice\"); \
+         if [ -x \"$hyp\" ]; then \"$hyp\" daemon connect-info --json 2>/dev/null && exit 0; fi; \
+         if [ -n \"$XDG_DATA_HOME\" ]; then cat \"$XDG_DATA_HOME/hyperlattice/daemon/daemon.json\" 2>/dev/null; \
+         else cat \"$HOME/.local/share/hyperlattice/daemon/daemon.json\" 2>/dev/null; fi",
+    );
+    configure_ssh_stdio(&mut command);
+    command.stdout(std::process::Stdio::piped());
+    let output = tokio::time::timeout(CONNECT_TIMEOUT, command.output()).await??;
+    if !output.status.success() {
+        bail!("could not discover the remote Hyperlattice daemon token");
+    }
+    let file: DaemonFile = serde_json::from_slice(&output.stdout)?;
+    Ok(file.token)
+}
+
+async fn start_ssh_daemon(endpoint: &str) -> Result<()> {
+    let mut command = ssh_command(endpoint, &default_ssh_remote())?;
+    let remote = ssh_remote_address(endpoint, &default_ssh_remote())?;
+    let port = remote
+        .rsplit_once(':')
+        .map(|(_, port)| port)
+        .unwrap_or("7412");
+    command.arg(format!(
+        "hyp=$(command -v hyperlattice 2>/dev/null || printf '%s' \"$HOME/.local/bin/hyperlattice\"); \
+         \"$hyp\" daemon start --host 127.0.0.1 --port {port} >/dev/null 2>&1"
+    ));
+    configure_ssh_stdio(&mut command);
+    let status = tokio::time::timeout(Duration::from_secs(12), command.status()).await??;
+    if !status.success() {
+        bail!("could not start the remote Hyperlattice daemon over SSH");
+    }
+    Ok(())
+}
+
+pub async fn ensure_ssh_daemon(endpoint: &str) -> Result<String> {
+    if let Ok(token) = discover_ssh_token(endpoint).await
+        && ping_remote(endpoint, &token).await.is_ok()
+    {
+        return Ok(token);
+    }
+    start_ssh_daemon(endpoint).await?;
+    for _ in 0..30 {
+        if let Ok(token) = discover_ssh_token(endpoint).await
+            && ping_remote(endpoint, &token).await.is_ok()
+        {
+            return Ok(token);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    bail!("remote Hyperlattice daemon started but its token was not readable")
 }
 
 async fn connect_and_hello(
@@ -868,10 +930,10 @@ async fn connect_and_hello(
     client: &str,
     client_id: &str,
     after_seq: Option<u64>,
-) -> Result<(TcpStream, EngineServerFrame)> {
+) -> Result<(Transport, EngineServerFrame)> {
+    let default_remote = default_ssh_remote();
     let mut stream =
-        tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(tcp_address(endpoint))).await??;
-    stream.set_nodelay(true)?;
+        tokio::time::timeout(CONNECT_TIMEOUT, open_transport(endpoint, &default_remote)).await??;
     write_frame(
         &mut stream,
         &EngineClientFrame::Hello {
@@ -942,7 +1004,7 @@ pub fn connect_remote(options: RemoteClientOptions) -> EngineHandle {
 }
 
 async fn read_connection(
-    mut reader: OwnedReadHalf,
+    mut reader: Box<dyn AsyncRead + Unpin + Send>,
     sender: mpsc::UnboundedSender<ConnectionMessage>,
 ) {
     loop {
@@ -1032,7 +1094,9 @@ async fn remote_client_loop(
             _ => (NodeId::from_u128(0), "remote".to_owned()),
         };
         was_connected = true;
-        let (reader, writer) = stream.into_split();
+        let (reader, writer) = tokio::io::split(stream);
+        let reader: Box<dyn AsyncRead + Unpin + Send> = Box::new(reader);
+        let writer: Box<dyn AsyncWrite + Unpin + Send> = Box::new(writer);
         let (connection_sender, mut connection_inbox) = mpsc::unbounded_channel();
         tokio::spawn(read_connection(reader, connection_sender.clone()));
         let (outgoing_commands, outgoing_receiver) = mpsc::unbounded_channel();
@@ -1068,16 +1132,15 @@ async fn remote_client_loop(
     }
 }
 
-async fn write_command(
-    writer: &mut OwnedWriteHalf,
-    id: u64,
-    command: &EngineCommand,
-) -> Result<()> {
+async fn write_command<W>(writer: &mut W, id: u64, command: &EngineCommand) -> Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
     write_frame(writer, &EngineClientFrameRef::Command { id, command }).await
 }
 
 async fn write_command_queue(
-    mut writer: OwnedWriteHalf,
+    mut writer: Box<dyn AsyncWrite + Unpin + Send>,
     mut outgoing: mpsc::UnboundedReceiver<(u64, Arc<EngineCommand>)>,
     connection_sender: mpsc::UnboundedSender<ConnectionMessage>,
 ) {

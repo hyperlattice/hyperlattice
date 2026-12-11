@@ -1171,6 +1171,7 @@ dependencies = [
  "form_urlencoded",
  "futures-util",
  "hl-core",
+ "hl-transport",
  "lz4_flex",
  "memchr",
  "open",
@@ -1213,6 +1214,14 @@ dependencies = [
  "unicode-width",
  "uuid",
  "vt100",
+]
+
+[[package]]
+name = "hl-transport"
+version = "0.1.0"
+dependencies = [
+ "eyre",
+ "tokio",
 ]
 
 [[package]]

@@ -18,6 +18,7 @@ eyre.workspace = true
 form_urlencoded.workspace = true
 futures-util.workspace = true
 hl-core.workspace = true
+hl-transport.workspace = true
 lz4_flex.workspace = true
 memchr.workspace = true
 open.workspace = true

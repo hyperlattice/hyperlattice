@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/core", "crates/engine", "crates/mux", "crates/tui"]
+members = ["crates/core", "crates/engine", "crates/mux", "crates/transport", "crates/tui"]
 
 [workspace.package]
 version = "0.1.0"
@@ -19,6 +19,7 @@ hashbrown = "0.17"
 hl-core = { path = "crates/core" }
 hl-engine = { path = "crates/engine" }
 hl-mux = { path = "crates/mux" }
+hl-transport = { path = "crates/transport" }
 
 agent-client-protocol = { version = "5.6", features = ["unstable_protocol_v2", "unstable_session_status"] }
 arboard = "3.7"

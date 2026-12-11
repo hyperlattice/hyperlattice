@@ -755,18 +755,23 @@ async fn run_cli(mut args: Args) -> Result<()> {
         && std::env::var_os("HYPERLATTICE_HOME").is_none();
     let explicit_config_path = args.config_dir.is_some() || args.home.is_some();
     let explicit_data_path = args.data_dir.is_some() || args.home.is_some();
-    if matches!(
-        args.command,
+    let daemon_connect_node = match &args.command {
         Some(CliCommand::Daemon {
-            command: DaemonCommand::Connect
-        })
-    ) {
+            command: DaemonCommand::Connect { node },
+        }) => Some(node.clone()),
+        _ => None,
+    };
+    if let Some(node) = daemon_connect_node {
         let paths = Paths::resolve(
             args.config_dir.clone(),
             args.data_dir.clone(),
             args.home.clone(),
         )?;
-        args.engine_server = Some(daemon::connect_or_start(&paths, adopt_defaults).await?);
+        args.engine_server = Some(if let Some(node) = node {
+            daemon::remote_node_endpoint(&paths, &node)
+        } else {
+            daemon::connect_or_start(&paths, adopt_defaults).await?
+        });
         args.command = None;
     }
     let live_engine = matches!(args.engine, EngineKind::Live) && args.engine_server.is_none();
@@ -2701,13 +2706,21 @@ async fn run_cli(mut args: Args) -> Result<()> {
         if !matches!(args.engine, EngineKind::Live) {
             bail!("--engine-server requires the live engine");
         }
-        let token = args
+        let token = match args
             .engine_token
             .or_else(|| std::env::var("HYPERLATTICE_ENGINE_TOKEN").ok())
             .or_else(|| daemon::token_for_endpoint(&paths, &endpoint))
-            .ok_or_else(|| {
-                eyre!("--engine-server requires --engine-token or HYPERLATTICE_ENGINE_TOKEN")
-            })?;
+        {
+            Some(token) => token,
+            None if endpoint.starts_with("ssh://") => {
+                hl_engine::remote::ensure_ssh_daemon(&endpoint).await?
+            }
+            None => {
+                return Err(eyre!(
+                    "--engine-server requires --engine-token or HYPERLATTICE_ENGINE_TOKEN"
+                ));
+            }
+        };
         Some(hl_engine::remote::connect_remote(
             hl_engine::remote::RemoteClientOptions {
                 endpoint,

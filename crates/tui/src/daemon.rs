@@ -1,3 +1,4 @@
+use crate::hosts;
 use crate::paths::Paths;
 use clap::Subcommand;
 use eyre::{Result, bail};
@@ -40,8 +41,11 @@ pub enum DaemonCommand {
         #[arg(long)]
         json: bool,
     },
-    #[command(about = "Connect to the local daemon, starting it if needed")]
-    Connect,
+    #[command(about = "Connect to a local or remote daemon, starting it if needed")]
+    Connect {
+        #[arg(long, value_name = "HOST")]
+        node: Option<String>,
+    },
     #[command(about = "Stop the distributed Hyperlattice daemon")]
     Stop,
 }
@@ -133,6 +137,18 @@ fn start_detached(
         .stdout(std::process::Stdio::from(log))
         .stderr(std::process::Stdio::from(err));
     Ok(command.spawn()?.id())
+}
+
+pub fn remote_node_endpoint(paths: &Paths, node: &str) -> String {
+    if node.starts_with("ssh://") {
+        return node.to_owned();
+    }
+    let endpoint = hosts::resolve(paths, node).unwrap_or_else(|_| format!("ssh://{node}"));
+    let Some(rest) = endpoint.strip_prefix("ssh://") else {
+        return endpoint;
+    };
+    let target = rest.split_once('/').map_or(rest, |(target, _)| target);
+    format!("ssh://{target}")
 }
 
 pub async fn connect_or_start(paths: &Paths, adopt: bool) -> Result<String> {
@@ -249,8 +265,12 @@ pub async fn run(paths: &Paths, adopt: bool, command: DaemonCommand) -> Result<(
             }
             Ok(())
         }
-        DaemonCommand::Connect => {
-            let endpoint = connect_or_start(paths, adopt).await?;
+        DaemonCommand::Connect { node } => {
+            let endpoint = if let Some(node) = node {
+                remote_node_endpoint(paths, &node)
+            } else {
+                connect_or_start(paths, adopt).await?
+            };
             println!("{endpoint}");
             Ok(())
         }
@@ -266,6 +286,34 @@ pub async fn run(paths: &Paths, adopt: bool, command: DaemonCommand) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_node_endpoint_accepts_bare_and_registered_ssh_hosts() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = crate::paths::Paths {
+            config: temp.path().join("config"),
+            data: temp.path().join("data"),
+        };
+        std::fs::create_dir_all(&paths.config).unwrap();
+        assert_eq!(remote_node_endpoint(&paths, "builder"), "ssh://builder");
+        std::fs::write(
+            paths.config.join("hosts.json"),
+            serde_json::to_string_pretty(&vec![hosts::RemoteHost {
+                name: "builder".into(),
+                endpoint: "ssh://user@example.com/127.0.0.1:7411".into(),
+            }])
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            remote_node_endpoint(&paths, "builder"),
+            "ssh://user@example.com"
+        );
+        assert_eq!(
+            remote_node_endpoint(&paths, "ssh://user@example.com/127.0.0.1:9999"),
+            "ssh://user@example.com/127.0.0.1:9999"
+        );
+    }
 
     #[test]
     fn daemon_command_help_names_are_stable() {
