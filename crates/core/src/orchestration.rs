@@ -683,6 +683,14 @@ pub struct SharedContext {
 }
 
 impl SharedContext {
+    pub fn snapshot(&self) -> SharedContextSnapshot {
+        SharedContextSnapshot::new(self.clone())
+    }
+
+    pub fn into_snapshot(self) -> SharedContextSnapshot {
+        SharedContextSnapshot::new(self)
+    }
+
     pub fn entry(&self, key: &str) -> Option<&ContextEntry> {
         self.entries.iter().find(|entry| entry.key.as_ref() == key)
     }
@@ -695,6 +703,164 @@ impl SharedContext {
 
     pub fn ownership(&self, worker: WorkerId) -> Option<&OwnershipRecord> {
         self.ownership.iter().find(|record| record.worker == worker)
+    }
+}
+
+#[derive(Debug)]
+struct SharedContextSnapshotInner {
+    context: SharedContext,
+    entry_order: OnceLock<Box<[usize]>>,
+    handoff_order: OnceLock<Box<[usize]>>,
+    ownership_order: OnceLock<Box<[usize]>>,
+    serialized_json: OnceLock<SharedText>,
+}
+
+/// Cheaply cloneable immutable shared-context snapshot for fan-out to workers.
+///
+/// Lookup indexes are built lazily and shared by every clone of the snapshot.
+#[derive(Clone, Debug)]
+pub struct SharedContextSnapshot(Arc<SharedContextSnapshotInner>);
+
+impl SharedContextSnapshot {
+    pub fn new(context: SharedContext) -> Self {
+        Self(Arc::new(SharedContextSnapshotInner {
+            context,
+            entry_order: OnceLock::new(),
+            handoff_order: OnceLock::new(),
+            ownership_order: OnceLock::new(),
+            serialized_json: OnceLock::new(),
+        }))
+    }
+
+    fn entry_order(&self) -> &[usize] {
+        self.0.entry_order.get_or_init(|| {
+            sorted_entry_order(&self.0.context.entries, |left, right| {
+                left.key.as_ref().cmp(right.key.as_ref())
+            })
+        })
+    }
+
+    fn handoff_order(&self) -> &[usize] {
+        self.0.handoff_order.get_or_init(|| {
+            sorted_entry_order(&self.0.context.handoffs, |left, right| {
+                left.worker.cmp(&right.worker)
+            })
+        })
+    }
+
+    fn ownership_order(&self) -> &[usize] {
+        self.0.ownership_order.get_or_init(|| {
+            sorted_entry_order(&self.0.context.ownership, |left, right| {
+                left.worker.cmp(&right.worker)
+            })
+        })
+    }
+
+    /// Returns the canonical JSON encoding, serialized lazily once and shared by
+    /// every clone of this immutable snapshot.
+    pub fn serialized_json(&self) -> SharedText {
+        self.0
+            .serialized_json
+            .get_or_init(|| {
+                Arc::from(
+                    serde_json::to_string(&self.0.context)
+                        .expect("shared context should serialize as JSON"),
+                )
+            })
+            .clone()
+    }
+
+    pub fn entry(&self, key: &str) -> Option<&ContextEntry> {
+        let entries = &self.0.context.entries;
+        let order = self.entry_order();
+        let position = order
+            .binary_search_by(|index| entries[*index].key.as_ref().cmp(key))
+            .ok()?;
+        Some(&entries[order[position]])
+    }
+
+    pub fn handoff(&self, worker: WorkerId) -> Option<&HandoffRecord> {
+        let handoffs = &self.0.context.handoffs;
+        let order = self.handoff_order();
+        let position = order
+            .binary_search_by(|index| handoffs[*index].worker.cmp(&worker))
+            .ok()?;
+        Some(&handoffs[order[position]])
+    }
+
+    pub fn ownership(&self, worker: WorkerId) -> Option<&OwnershipRecord> {
+        let ownership = &self.0.context.ownership;
+        let order = self.ownership_order();
+        let position = order
+            .binary_search_by(|index| ownership[*index].worker.cmp(&worker))
+            .ok()?;
+        Some(&ownership[order[position]])
+    }
+}
+
+fn sorted_entry_order<T>(
+    entries: &[T],
+    compare: impl Fn(&T, &T) -> std::cmp::Ordering,
+) -> Box<[usize]> {
+    let mut order: Vec<usize> = (0..entries.len()).collect();
+    order.sort_by(|left, right| compare(&entries[*left], &entries[*right]));
+    order.dedup_by(|right, left| {
+        compare(&entries[*left], &entries[*right]) == std::cmp::Ordering::Equal
+    });
+    order.into_boxed_slice()
+}
+
+impl Default for SharedContextSnapshot {
+    fn default() -> Self {
+        Self::new(SharedContext::default())
+    }
+}
+
+impl PartialEq for SharedContextSnapshot {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.context == other.0.context
+    }
+}
+
+impl Serialize for SharedContextSnapshot {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        self.0.context.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for SharedContextSnapshot {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        SharedContext::deserialize(deserializer).map(Self::new)
+    }
+}
+
+impl JsonSchema for SharedContextSnapshot {
+    fn schema_name() -> Cow<'static, str> {
+        Cow::Borrowed("SharedContextSnapshot")
+    }
+
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        SharedContext::json_schema(generator)
+    }
+}
+
+impl Deref for SharedContextSnapshot {
+    type Target = SharedContext;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0.context
+    }
+}
+
+impl From<SharedContext> for SharedContextSnapshot {
+    fn from(context: SharedContext) -> Self {
+        Self::new(context)
     }
 }
 
@@ -950,6 +1116,137 @@ mod tests {
         let json = serde_json::to_string(&context).unwrap();
         let decoded: SharedContext = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded, context);
+    }
+
+    #[test]
+    fn context_snapshot_clones_share_the_same_allocation() {
+        let context = SharedContext {
+            entries: vec![ContextEntry {
+                key: Arc::from("decision"),
+                value: Arc::from("use compact schema"),
+                author_worker: None,
+                version: 7,
+                updated_at: Utc::now(),
+            }],
+            ..SharedContext::default()
+        };
+        let snapshot = context.into_snapshot();
+        let cloned = snapshot.clone();
+        assert!(Arc::ptr_eq(&snapshot.0, &cloned.0));
+        assert!(size_of::<SharedContextSnapshot>() <= 16);
+        assert_eq!(snapshot.entry("decision").unwrap().version, 7);
+    }
+
+    #[test]
+    fn context_snapshot_indexes_unsorted_lookups() {
+        let now = Utc::now();
+        let worker_a = WorkerId::from_u128(20);
+        let worker_b = WorkerId::from_u128(10);
+        let context = SharedContext {
+            entries: ["zeta", "alpha", "middle"]
+                .into_iter()
+                .enumerate()
+                .map(|(index, key)| ContextEntry {
+                    key: Arc::from(key),
+                    value: Arc::from(format!("value-{index}")),
+                    author_worker: None,
+                    version: index as u64,
+                    updated_at: now,
+                })
+                .collect(),
+            handoffs: [worker_a, worker_b]
+                .into_iter()
+                .map(|worker| HandoffRecord {
+                    worker,
+                    summary: Arc::from("summary"),
+                    changed_files: Vec::new(),
+                    branch: None,
+                    verification_status: VerificationStatus::Unknown,
+                    open_questions: Vec::new(),
+                    updated_at: now,
+                })
+                .collect(),
+            ownership: [worker_a, worker_b]
+                .into_iter()
+                .map(|worker| OwnershipRecord {
+                    worker,
+                    label: WorkerLabel::new(format!("worker-{worker}")),
+                    worktree: PathBuf::new(),
+                    branch: None,
+                    globs: Vec::new(),
+                })
+                .collect(),
+            ..SharedContext::default()
+        };
+        let snapshot = context.into_snapshot();
+        assert_eq!(snapshot.entry("alpha").unwrap().value.as_ref(), "value-1");
+        assert_eq!(snapshot.entry("zeta").unwrap().value.as_ref(), "value-0");
+        assert!(snapshot.entry("missing").is_none());
+        assert_eq!(snapshot.handoff(worker_b).unwrap().worker, worker_b);
+        assert_eq!(snapshot.ownership(worker_a).unwrap().worker, worker_a);
+    }
+
+    #[test]
+    fn context_snapshot_duplicate_lookups_match_direct_context_order() {
+        let now = Utc::now();
+        let worker = WorkerId::from_u128(10);
+        let entry = |version| ContextEntry {
+            key: Arc::from("decision"),
+            value: Arc::from(format!("value-{version}")),
+            author_worker: None,
+            version,
+            updated_at: now,
+        };
+        let handoff = |summary: &str| HandoffRecord {
+            worker,
+            summary: Arc::from(summary),
+            changed_files: Vec::new(),
+            branch: None,
+            verification_status: VerificationStatus::Unknown,
+            open_questions: Vec::new(),
+            updated_at: now,
+        };
+        let ownership = |label: &str| OwnershipRecord {
+            worker,
+            label: WorkerLabel::new(label),
+            worktree: PathBuf::new(),
+            branch: None,
+            globs: Vec::new(),
+        };
+        let context = SharedContext {
+            entries: vec![entry(7), entry(8)],
+            handoffs: vec![handoff("first"), handoff("second")],
+            ownership: vec![ownership("first"), ownership("second")],
+            ..SharedContext::default()
+        };
+        let snapshot = context.clone().into_snapshot();
+        assert_eq!(
+            snapshot.entry("decision").unwrap().version,
+            context.entry("decision").unwrap().version
+        );
+        assert_eq!(
+            snapshot.handoff(worker).unwrap().summary,
+            context.handoff(worker).unwrap().summary
+        );
+        assert_eq!(
+            snapshot.ownership(worker).unwrap().label,
+            context.ownership(worker).unwrap().label
+        );
+    }
+
+    #[test]
+    fn context_snapshot_json_round_trips_as_context() {
+        let snapshot = SharedContext {
+            run: Some(OrchestrationRunId::from_u128(1)),
+            ..SharedContext::default()
+        }
+        .into_snapshot();
+        let json = serde_json::to_string(&snapshot).unwrap();
+        let cached = snapshot.serialized_json();
+        assert_eq!(cached.as_ref(), json);
+        assert!(Arc::ptr_eq(&cached, &snapshot.clone().serialized_json()));
+        let decoded: SharedContextSnapshot = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, snapshot);
     }
 
     #[test]

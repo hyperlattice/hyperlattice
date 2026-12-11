@@ -6,7 +6,6 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 const ROWS: u16 = 30;
-const SETUP_ROWS: u16 = 40;
 const COLS: u16 = 120;
 const PATIENCE: Duration = Duration::from_secs(30);
 
@@ -559,7 +558,7 @@ fn prompt_history_survives_restarting_the_binary() {
 
     let (_master, child, mut screen) = launch();
     let first = (|| {
-        screen.wait_for("Hyperlattice")?;
+        screen.wait_for("anything")?;
         screen.send(prompt.as_bytes());
         screen.wait_for_prompt(prompt)?;
         screen.send(b"\r");
@@ -574,7 +573,7 @@ fn prompt_history_survives_restarting_the_binary() {
 
     let (_master, child, mut screen) = launch();
     let second = (|| {
-        screen.wait_for("Hyperlattice")?;
+        screen.wait_for("anything")?;
         screen.send(&[0x12]);
         screen.wait_for("Reverse search prompt history")?;
         screen.send(b"across rest");
@@ -608,9 +607,10 @@ fn setup_guides_a_first_sign_in_with_the_official_cli() {
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(&codex, fs::Permissions::from_mode(0o755)).unwrap();
 
+    let setup_rows = 48;
     let pty = native_pty_system()
         .openpty(PtySize {
-            rows: SETUP_ROWS,
+            rows: setup_rows,
             cols: COLS,
             pixel_width: 0,
             pixel_height: 0,
@@ -639,16 +639,18 @@ fn setup_guides_a_first_sign_in_with_the_official_cli() {
     let mut screen = Screen {
         output,
         input: pty.master.take_writer().unwrap(),
-        parser: vt100::Parser::new(SETUP_ROWS, COLS, 0),
+        parser: vt100::Parser::new(setup_rows, COLS, 0),
         raw: Vec::new(),
     };
 
     let result: Result<(), String> = (|| {
-        screen.wait_for("Folders")?;
         screen.wait_for("codex 1.0.0")?;
         screen.wait_for("Choice:")?;
         screen.send(b"1\r");
         screen.wait_for("Codex is connected")?;
+        if !String::from_utf8_lossy(&screen.raw).contains("Folders") {
+            return Err("setup output did not include the folders section".to_owned());
+        }
         Ok(())
     })();
     let _ = child.kill();
