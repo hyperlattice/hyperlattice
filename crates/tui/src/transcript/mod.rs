@@ -597,9 +597,9 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
         let mut lines = Vec::new();
         lines.push(
             serde_json::json!({
-                "type": "session",
-                "title": title,
                 "cwd": cwd.map(|path| path.to_string_lossy()),
+                "title": title,
+                "type": "session",
             })
             .to_string(),
         );
@@ -618,11 +618,11 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
                     local_only,
                     verification,
                 } => serde_json::json!({
-                    "role": "shell",
                     "command": command,
-                    "output": output,
                     "exit_code": exit_code,
                     "local_only": local_only,
+                    "output": output,
+                    "role": "shell",
                     "verification": verification,
                 }),
                 Item::Compacted {
@@ -630,10 +630,10 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
                     before_tokens,
                     after_tokens,
                 } => serde_json::json!({
+                    "after_tokens": after_tokens,
+                    "before_tokens": before_tokens,
                     "role": "compacted",
                     "summary": summary,
-                    "before_tokens": before_tokens,
-                    "after_tokens": after_tokens,
                 }),
                 Item::StatusNote(note) => serde_json::json!({ "role": "note", "text": note }),
                 _ => continue,

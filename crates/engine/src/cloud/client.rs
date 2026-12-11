@@ -11,6 +11,7 @@ use std::time::Duration;
 
 pub const DEFAULT_API_BASE: &str = "https://api.devin.ai";
 const MESSAGE_PAGE_SIZE: u32 = 200;
+const MAX_SESSION_OBJECT_BYTES: usize = 256 * 1024;
 
 #[derive(Clone)]
 pub struct DevinCloudApi {
@@ -130,13 +131,18 @@ impl DevinCloudApi {
         &self,
         query: &SessionsQuery,
     ) -> Result<Page<DevinSession>, CloudError> {
+        self.request_json("GET", &self.sessions_page_url(query), None)
+            .await
+    }
+
+    fn sessions_page_url(&self, query: &SessionsQuery) -> String {
         let mut url = self.sessions_url();
         let encoded = encode_sessions_query(query);
         if !encoded.is_empty() {
             url.push('?');
             url.push_str(&encoded);
         }
-        self.request_json("GET", &url, None).await
+        url
     }
 
     pub async fn send_message(
@@ -271,17 +277,21 @@ impl DevinCloudApi {
         let mut page_query = query;
         loop {
             page_query.after = after.clone();
-            let page = self.list_sessions(&page_query).await?;
+            let page = self
+                .stream_sessions_page(&page_query, &mut |session| {
+                    highest_updated_at = Some(
+                        highest_updated_at.map_or(session.updated_at, |current: i64| {
+                            current.max(session.updated_at)
+                        }),
+                    );
+                    visit(session);
+                })
+                .await?;
             stats.pages = stats.pages.saturating_add(1);
-            stats.sessions = stats.sessions.saturating_add(page.items.len());
-            for session in page.items {
-                highest_updated_at = Some(
-                    highest_updated_at.map_or(session.updated_at, |current: i64| {
-                        current.max(session.updated_at)
-                    }),
-                );
-                visit(session);
-            }
+            stats.sessions = stats.sessions.saturating_add(page.items_seen);
+            stats.oversized_sessions = stats
+                .oversized_sessions
+                .saturating_add(page.oversized_items);
             if page.has_next_page {
                 after = page.end_cursor;
                 if after.is_none() {
@@ -307,7 +317,7 @@ impl DevinCloudApi {
         &self,
         workers: I,
         max_in_flight: usize,
-    ) -> Vec<(String, Result<WorkerPollOutcome, CloudError>)>
+    ) -> Vec<(S, Result<WorkerPollOutcome, CloudError>)>
     where
         I: IntoIterator<Item = (S, &'a mut CloudWorkerCache)>,
         S: AsRef<str>,
@@ -315,12 +325,9 @@ impl DevinCloudApi {
         use futures_util::StreamExt as _;
 
         futures_util::stream::iter(workers)
-            .map(|(session_id, cache)| {
-                let session_id = session_id.as_ref().to_owned();
-                async move {
-                    let outcome = self.poll_worker_tail(&session_id, cache).await;
-                    (session_id, outcome)
-                }
+            .map(|(session_id, cache)| async move {
+                let outcome = self.poll_worker_tail(session_id.as_ref(), cache).await;
+                (session_id, outcome)
             })
             .buffer_unordered(max_in_flight.max(1))
             .collect()
@@ -358,6 +365,7 @@ impl DevinCloudApi {
         }
 
         let mut pages = 0usize;
+        let mut oversized_items = 0usize;
         let mut after = cache.message_cursor().map(str::to_owned);
         loop {
             let page_start = after.clone();
@@ -365,6 +373,7 @@ impl DevinCloudApi {
                 .stream_messages_page(session_id, page_start.as_deref(), cache.tail_mut())
                 .await?;
             pages = pages.saturating_add(1);
+            oversized_items = oversized_items.saturating_add(page.oversized_items);
             if page.has_next_page {
                 after = page.end_cursor.clone();
                 if after.is_none() {
@@ -381,6 +390,7 @@ impl DevinCloudApi {
         Ok(WorkerPollOutcome::Updated {
             snapshot,
             pages,
+            oversized_items,
             tail: cache.tail().stats(),
         })
     }
@@ -391,7 +401,7 @@ impl DevinCloudApi {
         &self,
         workers: I,
         max_in_flight: usize,
-    ) -> Vec<(String, Result<WorkerPollOutcome, CloudError>)>
+    ) -> Vec<(S, Result<WorkerPollOutcome, CloudError>)>
     where
         I: IntoIterator<Item = (S, WorkerStatusSnapshot, &'a mut CloudWorkerCache)>,
         S: AsRef<str>,
@@ -399,18 +409,56 @@ impl DevinCloudApi {
         use futures_util::StreamExt as _;
 
         futures_util::stream::iter(workers)
-            .map(|(session_id, snapshot, cache)| {
-                let session_id = session_id.as_ref().to_owned();
-                async move {
-                    let outcome = self
-                        .sync_worker_tail_snapshot(&session_id, snapshot, cache)
-                        .await;
-                    (session_id, outcome)
-                }
+            .map(|(session_id, snapshot, cache)| async move {
+                let outcome = self
+                    .sync_worker_tail_snapshot(session_id.as_ref(), snapshot, cache)
+                    .await;
+                (session_id, outcome)
             })
             .buffer_unordered(max_in_flight.max(1))
             .collect()
             .await
+    }
+
+    /// Streams one session-directory page directly into the incremental item
+    /// parser. Sessions are projected and passed to `visit` one object at a
+    /// time; neither the raw page nor the page's item vector is materialized.
+    async fn stream_sessions_page<F>(
+        &self,
+        query: &SessionsQuery,
+        visit: &mut F,
+    ) -> Result<MessagePageMetadata, CloudError>
+    where
+        F: FnMut(DevinSession),
+    {
+        use futures_util::StreamExt as _;
+
+        let response = self
+            .request("GET", &self.sessions_page_url(query), None)?
+            .send()
+            .await
+            .map_err(|_| CloudError::Transport("could not reach the Devin API"))?;
+        let status = response.status().as_u16();
+        if status != 200 {
+            let error_preview = response_bytes_bounded(response, 4096)
+                .await
+                .unwrap_or_default();
+            return Err(api_error(status, &error_preview));
+        }
+
+        let mut parser = MessagePageParser::with_item_limit(MAX_SESSION_OBJECT_BYTES);
+        let mut stream = response.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk
+                .map_err(|_| CloudError::Transport("could not read the Devin API response"))?;
+            parser.feed_items(&chunk, &mut |item| {
+                let session: DevinSession = sonic_rs::from_slice(item)
+                    .map_err(|error| format!("invalid session object: {error}"))?;
+                visit(session);
+                Ok(())
+            })?;
+        }
+        Ok(parser.finish()?)
     }
 
     /// Streams one message page directly into the incremental parser. Only the
@@ -506,6 +554,7 @@ impl DevinCloudApi {
 pub struct SessionsSyncStats {
     pub pages: usize,
     pub sessions: usize,
+    pub oversized_sessions: usize,
     pub initial: bool,
 }
 
@@ -517,17 +566,49 @@ pub enum WorkerPollOutcome {
     Updated {
         snapshot: WorkerStatusSnapshot,
         pages: usize,
+        oversized_items: usize,
         tail: super::tail::TailStats,
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CloudStreamPromptState {
+    Unconfirmed,
+    Accepted,
+    Rejected,
+}
+
+impl std::fmt::Display for CloudStreamPromptState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unconfirmed => write!(f, "unconfirmed"),
+            Self::Accepted => write!(f, "accepted"),
+            Self::Rejected => write!(f, "rejected"),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CloudStreamSession {
+    pub prompt_index: usize,
+    pub session_id: String,
+    pub prompt_state: CloudStreamPromptState,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum CloudError {
     InvalidConfiguration(&'static str),
     InvalidRequest(&'static str),
     Transport(&'static str),
     InvalidResponse(&'static str),
-    Api { status: u16, message: String },
+    Stream {
+        message: String,
+        started_sessions: Vec<CloudStreamSession>,
+    },
+    Api {
+        status: u16,
+        message: String,
+    },
     MessageParse(String),
 }
 
@@ -540,6 +621,23 @@ impl fmt::Display for CloudError {
             Self::InvalidRequest(message) => write!(f, "invalid Devin Cloud request: {message}"),
             Self::Transport(message) => write!(f, "Devin Cloud transport failed: {message}"),
             Self::InvalidResponse(message) => write!(f, "invalid Devin Cloud response: {message}"),
+            Self::Stream {
+                message,
+                started_sessions,
+            } => {
+                write!(f, "Devin Cloud stream failed: {message}")?;
+                if !started_sessions.is_empty() {
+                    write!(f, "; started prompt indexes/session ids:")?;
+                    for session in started_sessions {
+                        write!(
+                            f,
+                            " {}/{}(prompt_state={})",
+                            session.prompt_index, session.session_id, session.prompt_state
+                        )?;
+                    }
+                }
+                Ok(())
+            }
             Self::Api { status, message } => {
                 write!(f, "Devin API returned HTTP {status}: {message}")
             }
