@@ -608,8 +608,7 @@ async fn connect_remote(
         ShellHost::Remote(host) => match hosts::resolve(paths, host) {
             Ok(endpoint) => connect_ssh_shared(&endpoint).await?,
             Err(host_error) => {
-                let Some((unified, fallback)) =
-                    crate::daemon::peer_mux_endpoints(paths, host)
+                let Some((unified, fallback)) = crate::daemon::peer_mux_endpoints(paths, host)
                 else {
                     return Err(host_error);
                 };
