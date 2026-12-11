@@ -37,7 +37,7 @@ const LOAD_TAIL_MIN_BYTES: u64 = 64 * 1024;
 const LOAD_TAIL_RECORDS: usize = MAX_EVENTS + MAX_EVENTS / 2;
 const MAX_HISTORY_LINE_BYTES: usize = 16 * 1024 * 1024;
 #[cfg(not(test))]
-const TAIL_CHUNK: usize = 256 * 1024;
+const TAIL_CHUNK: usize = 64 * 1024;
 #[cfg(test)]
 const TAIL_CHUNK: usize = 64;
 
@@ -1956,11 +1956,15 @@ impl<'de> Visitor<'de> for OutputTextVisitor {
                 other => other["text"].as_str().map(str::to_owned),
             };
             if let Some(part) = part {
-                if !first {
-                    text.push('\n');
+                if first && text.is_empty() {
+                    text = part;
+                } else {
+                    if !first {
+                        text.push('\n');
+                    }
+                    text.push_str(&part);
                 }
                 first = false;
-                text.push_str(&part);
             }
         }
         Ok(OutputText(clip_owned(text, MAX_OUTPUT)))

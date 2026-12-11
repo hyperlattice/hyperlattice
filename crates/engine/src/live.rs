@@ -1785,9 +1785,13 @@ impl Live {
         if prompt_commands {
             self.emit_prompt_commands(session);
         }
-        let generation = self.history_generation.entry(session).or_insert(0);
-        *generation += 1;
-        let generation = *generation;
+        let generation = if after.is_some() {
+            *self.history_generation.entry(session).or_insert(0)
+        } else {
+            let generation = self.history_generation.entry(session).or_insert(0);
+            *generation += 1;
+            *generation
+        };
         match self
             .sessions
             .get(&session)
@@ -3586,6 +3590,37 @@ mod tests {
     }
 
     #[test]
+    fn cursor_history_jobs_do_not_cancel_each_other() {
+        let (_data, mut live, mut events, _notices) =
+            test_live(mock_connector(Vec::new(), |_, _| async move {}));
+        let session = SessionId::from_u128(1);
+        live.history_generation.insert(session, 1);
+        for text in ["first chunk", "second chunk"] {
+            live.complete(Job::History(
+                session,
+                1,
+                Ok(history::HistoryPage {
+                    base_seq: 0,
+                    events: vec![AgentEvent::UserMessage(text.into())],
+                    next_seq: 1,
+                    cursor_hash: 1,
+                    reset: false,
+                    speculative_tail: false,
+                    has_more: false,
+                }),
+                false,
+            ));
+        }
+        for expected in ["first chunk", "second chunk"] {
+            assert!(matches!(
+                events.try_recv(),
+                Ok(EngineEvent::History { events, .. })
+                    if events == vec![AgentEvent::UserMessage(expected.into())]
+            ));
+        }
+    }
+
+    #[test]
     fn failed_history_jobs_emit_a_terminal_history_error() {
         let (_data, mut live, mut events, _notices) =
             test_live(mock_connector(Vec::new(), |_, _| async move {}));
@@ -3671,6 +3706,7 @@ mod tests {
         );
 
         live.handle(EngineCommand::LoadHistory { session });
+        let base_generation = live.history_generation[&session];
         while let Some(job) = live.tasks.join_next().await {
             live.complete(job.unwrap());
         }
@@ -3723,6 +3759,7 @@ mod tests {
             tool_content: true,
             complete: false,
         });
+        assert_eq!(live.history_generation[&session], base_generation);
         while let Some(job) = live.tasks.join_next().await {
             live.complete(job.unwrap());
         }
@@ -3765,6 +3802,7 @@ mod tests {
             tool_content: true,
             complete: false,
         });
+        assert_eq!(live.history_generation[&session], base_generation);
         while let Some(job) = live.tasks.join_next().await {
             live.complete(job.unwrap());
         }

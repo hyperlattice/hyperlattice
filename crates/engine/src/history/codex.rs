@@ -516,11 +516,15 @@ impl<'de> Visitor<'de> for ContentVisitor {
         while let Some(part) = seq.next_element::<Part>()? {
             content.attachment |= part.attachment;
             if let Some(text) = part.text {
-                if !first {
-                    content.text.push('\n');
+                if first && content.text.is_empty() {
+                    content.text = text;
+                } else {
+                    if !first {
+                        content.text.push('\n');
+                    }
+                    content.text.push_str(&text);
                 }
                 first = false;
-                content.text.push_str(&text);
             }
         }
         Ok(content)

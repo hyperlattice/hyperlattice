@@ -1,7 +1,7 @@
 use hl_core::HistoryCursor;
 use hl_engine::history::{
     Source, ensure_history_tail_page, load, load_cached_forward_page, load_cached_page,
-    load_cached_range_page,
+    load_cached_range_page, load_complete,
 };
 use stats_alloc::{INSTRUMENTED_SYSTEM, Region};
 use std::fmt::Write as _;
@@ -161,7 +161,7 @@ fn main() {
     drop(catchup);
     let started = Instant::now();
     let region = Region::new(GLOBAL);
-    let catchup_page = load_cached_forward_page(&source, &cache, true, cursor, 600).unwrap();
+    let catchup_page = load_cached_forward_page(&source, &cache, true, cursor, 300).unwrap();
     let catchup_allocated = region.change().bytes_allocated;
     println!(
         "catchup events={} has_more={} elapsed_ms={:.3} allocated_mib={:.2}",
@@ -193,8 +193,8 @@ fn main() {
         &cache,
         true,
         cursor,
-        cursor.seq.saturating_sub(600),
-        600,
+        cursor.seq.saturating_sub(300),
+        300,
     )
     .unwrap();
     let backward_allocated = region.change().bytes_allocated;
@@ -213,6 +213,18 @@ fn main() {
     println!(
         "full_reload events={} elapsed_ms={:.3} allocated_mib={:.2} peak_rss_mib={:.1}",
         full.events.len(),
+        started.elapsed().as_secs_f64() * 1000.0,
+        allocated as f64 / (1024.0 * 1024.0),
+        peak_rss_kib() as f64 / 1024.0
+    );
+
+    let started = Instant::now();
+    let region = Region::new(GLOBAL);
+    let source_full = load_complete(&source, true).unwrap();
+    let allocated = region.change().bytes_allocated;
+    println!(
+        "full_source_parse events={} elapsed_ms={:.3} allocated_mib={:.2} peak_rss_mib={:.1}",
+        source_full.len(),
         started.elapsed().as_secs_f64() * 1000.0,
         allocated as f64 / (1024.0 * 1024.0),
         peak_rss_kib() as f64 / 1024.0
