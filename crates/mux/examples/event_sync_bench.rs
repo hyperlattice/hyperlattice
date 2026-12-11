@@ -1,0 +1,89 @@
+use hl_mux::journal::{EVENT_JOURNAL_CAPACITY, EventJournal};
+use hl_mux::model::Event;
+use hl_mux::wire::encode_event;
+use stats_alloc::{INSTRUMENTED_SYSTEM, Region};
+use std::hint::black_box;
+use std::time::Instant;
+
+#[global_allocator]
+static GLOBAL: &stats_alloc::StatsAlloc<std::alloc::System> = &INSTRUMENTED_SYSTEM;
+
+fn live_bytes(region: &Region<'_, std::alloc::System>) -> usize {
+    let stats = region.change();
+    stats.bytes_allocated - stats.bytes_deallocated
+}
+
+fn event(index: usize) -> Event {
+    let mut event = Event::new("pane_output");
+    event.sequence = index as u64 + 1;
+    event.data = serde_json::json!({"text": "x".repeat(96), "sequence": index});
+    event
+}
+
+fn main() {
+    let retained = EVENT_JOURNAL_CAPACITY;
+    let total_events = retained * 100;
+    let replay_events = 10_usize;
+    let rounds = 1_000_usize;
+
+    let unbounded_live = {
+        let region = Region::new(GLOBAL);
+        let mut entries = Vec::with_capacity(total_events);
+        for index in 0..total_events {
+            let event = event(index);
+            let frame = encode_event(&event).unwrap();
+            entries.push((event, frame));
+        }
+        black_box(&entries);
+        live_bytes(&region)
+    };
+
+    let journal_region = Region::new(GLOBAL);
+    let mut journal = EventJournal::in_memory();
+    for index in 0..total_events {
+        journal.publish(event(index)).unwrap();
+    }
+    let bounded_live = live_bytes(&journal_region);
+    let latest = journal.latest_sequence();
+    let cursor = latest - replay_events as u64;
+
+    let full_history: Vec<Event> = (total_events - retained..total_events).map(event).collect();
+
+    let start = Instant::now();
+    let mut full_bytes = 0_usize;
+    for _ in 0..rounds {
+        full_bytes = 0;
+        for event in black_box(&full_history) {
+            full_bytes += encode_event(black_box(event)).unwrap().payload.len();
+        }
+    }
+    let full_time = start.elapsed() / rounds as u32;
+
+    let start = Instant::now();
+    let mut delta_bytes = 0_usize;
+    let mut delta_count = 0_usize;
+    for _ in 0..rounds {
+        let sync = journal.sync_after(black_box(cursor));
+        delta_count = sync.entries.len();
+        delta_bytes = sync
+            .entries
+            .iter()
+            .map(|entry| entry.frame.payload.len())
+            .sum();
+        black_box(sync);
+    }
+    let delta_time = start.elapsed() / rounds as u32;
+    assert_eq!(delta_count, replay_events);
+
+    println!(
+        "event_sync_replay: retained={retained} replayed={delta_count} full={full_time:?} delta={delta_time:?} speedup={:.1}x full_bytes={full_bytes} delta_bytes={delta_bytes} payload_reduction={:.1}x",
+        full_time.as_secs_f64() / delta_time.as_secs_f64(),
+        full_bytes as f64 / delta_bytes as f64,
+    );
+    println!(
+        "event_journal_memory: events={total_events} unbounded_live={unbounded_live}B bounded_live={bounded_live}B reduction={:.1}x retained_events={} retained_bytes={}B",
+        unbounded_live as f64 / bounded_live as f64,
+        journal.retained_events(),
+        journal.retained_bytes(),
+    );
+}

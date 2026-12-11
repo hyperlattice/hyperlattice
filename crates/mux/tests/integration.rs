@@ -2336,6 +2336,7 @@ async fn event_subscriptions_filter_event_kinds() {
             window: None,
             all: false,
             kinds: vec!["pane_exit*".into()],
+            since_seq: None,
         })
         .await
         .unwrap();
@@ -2501,6 +2502,7 @@ async fn event_subscription_rejects_unknown_sessions() {
                 window: None,
                 all: false,
                 kinds: Vec::new(),
+                since_seq: None,
             })
             .await
             .is_err()
@@ -2530,6 +2532,7 @@ async fn pane_exit_events_include_window_and_status() {
             window: None,
             all: false,
             kinds: Vec::new(),
+            since_seq: None,
         })
         .await
         .unwrap();
@@ -2582,6 +2585,7 @@ async fn window_event_filters_resolve_positions_and_include_pane_events() {
             window: Some("1".into()),
             all: false,
             kinds: vec!["pane_input_locked".into()],
+            since_seq: None,
         })
         .await
         .unwrap();
@@ -2651,6 +2655,7 @@ async fn event_subscriptions_filter_panes_on_the_server() {
             window: None,
             all: false,
             kinds: vec!["pane_exited".into()],
+            since_seq: None,
         })
         .await
         .unwrap();
@@ -2751,6 +2756,7 @@ async fn closing_last_pane_emits_window_closed() {
             window: None,
             all: false,
             kinds: Vec::new(),
+            since_seq: None,
         })
         .await
         .unwrap();
@@ -3253,5 +3259,231 @@ async fn capture_lines_returns_only_the_tail() {
         }
         assert!(Instant::now() < deadline, "missing tail output: {text}");
         tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn event_subscription_replays_journal_after_sequence() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("journal-replay".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let mut events = client.events();
+    client
+        .request(Request::SubscribeEvents {
+            session: Some(session),
+            pane: None,
+            window: None,
+            all: false,
+            kinds: vec!["pane_created".into()],
+            since_seq: Some(0),
+        })
+        .await
+        .unwrap();
+
+    let mut replayed_sequence = None;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        assert!(Instant::now() < deadline, "missing journal replay");
+        let event = tokio::time::timeout(Duration::from_millis(250), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if event.kind == "pane_created" {
+            assert_eq!(event.pane, Some(created.pane_ids[0].clone()));
+            assert!(event.sequence > 0);
+            replayed_sequence = Some(event.sequence);
+        } else if event.kind == "sync_caught_up" {
+            assert_eq!(event.data["replayed"], serde_json::json!(1));
+            assert_eq!(event.data["reset"], serde_json::json!(false));
+            break;
+        }
+    }
+
+    let Response::CreatedPane(split) = client
+        .request(Request::CreatePane {
+            session: Some(created.session_id.to_string()),
+            window: None,
+            anchor: None,
+            direction: Some(hl_mux::model::SplitDirection::Right),
+            ratio: 50,
+            new_window: false,
+            focus: true,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        assert!(Instant::now() < deadline, "missing live event after replay");
+        let event = tokio::time::timeout(Duration::from_millis(250), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if event.kind == "pane_created" && event.pane.as_ref() == split.pane_ids.first() {
+            assert!(event.sequence > replayed_sequence.unwrap());
+            break;
+        }
+        if event.kind == "pane_created" {
+            assert_ne!(event.sequence, replayed_sequence.unwrap());
+        }
+    }
+}
+
+#[tokio::test]
+async fn event_subscription_uses_cursor_for_delta_replay() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("journal-cursor".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let Response::ServerStatus(status) = client.request(Request::ServerStatus).await.unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let cursor = status.event_journal.unwrap().latest_sequence;
+    client
+        .request(Request::Rename {
+            target: session.clone(),
+            session: None,
+            kind: Some("session".into()),
+            label: Some("renamed-after-cursor".into()),
+        })
+        .await
+        .unwrap();
+
+    let mut events = client.events();
+    client
+        .request(Request::SubscribeEvents {
+            session: Some(session),
+            pane: None,
+            window: None,
+            all: false,
+            kinds: vec!["session_created".into(), "session_renamed".into()],
+            since_seq: Some(cursor),
+        })
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut renamed_sequence = None;
+    loop {
+        assert!(Instant::now() < deadline, "missing cursor replay");
+        let event = tokio::time::timeout(Duration::from_millis(250), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(event.kind, "session_created");
+        if event.kind == "session_renamed" {
+            assert!(event.sequence > cursor);
+            renamed_sequence = Some(event.sequence);
+        } else if event.kind == "sync_caught_up" {
+            assert_eq!(event.data["replayed"], serde_json::json!(1));
+            assert_eq!(event.data["oldest_sequence"], serde_json::json!(1));
+            assert!(renamed_sequence.is_some());
+            break;
+        }
+    }
+}
+
+#[tokio::test]
+async fn event_journal_survives_server_restart() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().to_path_buf();
+    let server = tokio::spawn(run_server(root.clone(), 100));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let client = loop {
+        if let Ok(client) = MuxClient::connect_root(&root, false).await {
+            break client;
+        }
+        assert!(Instant::now() < deadline, "server did not start");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("journal-restart".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let Response::ServerStatus(status) = client.request(Request::ServerStatus).await.unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let latest_before_restart = status.event_journal.unwrap().latest_sequence;
+    client.request(Request::ServerStop).await.unwrap();
+    drop(client);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while hl_mux::server::read_server_file(&root).is_some() {
+        assert!(Instant::now() < deadline, "server did not stop");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    server.abort();
+
+    tokio::spawn(run_server(root.clone(), 100));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let client = loop {
+        if let Ok(client) = MuxClient::connect_root(&root, false).await {
+            break client;
+        }
+        assert!(Instant::now() < deadline, "server did not restart");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    let Response::ServerStatus(status) = client.request(Request::ServerStatus).await.unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let journal = status.event_journal.unwrap();
+    assert!(journal.durable);
+    assert!(journal.latest_sequence >= latest_before_restart);
+    assert!(journal.retained_events > 0);
+
+    let mut events = client.events();
+    client
+        .request(Request::SubscribeEvents {
+            session: None,
+            pane: None,
+            window: None,
+            all: true,
+            kinds: vec!["session_created".into()],
+            since_seq: Some(0),
+        })
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        assert!(Instant::now() < deadline, "missing replay after restart");
+        let event = tokio::time::timeout(Duration::from_millis(250), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if event.kind == "session_created" {
+            assert_eq!(event.session, Some(created.session_id.clone()));
+            assert!(event.sequence <= latest_before_restart);
+            break;
+        }
     }
 }

@@ -223,6 +223,12 @@ pub enum MuxCommand {
             help = "Event kind or prefix* to include; repeatable"
         )]
         kinds: Vec<String>,
+        #[arg(
+            long,
+            value_name = "SEQ",
+            help = "Replay journal events after this sequence before streaming live events"
+        )]
+        since_seq: Option<u64>,
         #[arg(long)]
         json: bool,
     },
@@ -242,6 +248,12 @@ pub enum MuxCommand {
         window: Option<String>,
         #[arg(long)]
         all: bool,
+        #[arg(
+            long,
+            value_name = "SEQ",
+            help = "Replay journal events after this sequence while waiting"
+        )]
+        since_seq: Option<u64>,
         #[arg(
             long,
             value_name = "DURATION",
@@ -1004,49 +1016,27 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand, connection: ConnectionA
             window,
             all,
             kinds,
+            since_seq,
             json,
         } => {
-            client
-                .request(Request::SubscribeEvents {
+            if since_seq.is_some() {
+                require_capability(&client, "event_sync").await?;
+            }
+            run_events_command(
+                &root,
+                &connection,
+                Arc::clone(&client),
+                EventsCommandOptions {
                     session,
-                    pane: pane.clone(),
-                    window: window.clone(),
+                    pane,
+                    window,
                     all,
                     kinds,
-                })
-                .await?;
-            let mut events = client.events();
-            loop {
-                let event = match events.recv().await {
-                    Ok(event) => event,
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                };
-                if event.kind == "mux_disconnected" {
-                    bail!("mux server disconnected");
-                }
-                if !event_id_matches(event.pane.as_ref().map(|id| id.as_str()), pane.as_ref())
-                    || !event_id_matches(
-                        event.window.as_ref().map(|id| id.as_str()),
-                        window.as_ref(),
-                    )
-                {
-                    continue;
-                }
-                if json {
-                    println!("{}", serde_json::to_string(&event)?);
-                } else {
-                    println!(
-                        "{}  {}  {}  {}",
-                        event.at.format("%H:%M:%S"),
-                        event.kind,
-                        event.pane.as_ref().map(|id| id.short()).unwrap_or("-"),
-                        event.session.as_ref().map(|id| id.short()).unwrap_or("-")
-                    );
-                }
-                use std::io::Write as _;
-                let _ = std::io::stdout().flush();
-            }
+                    since_seq,
+                    json,
+                },
+            )
+            .await?;
         }
         MuxCommand::WaitEvent {
             kind,
@@ -1054,55 +1044,67 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand, connection: ConnectionA
             pane,
             window,
             all,
+            since_seq,
             timeout,
             json,
         } => {
+            if since_seq.is_some() {
+                require_capability(&client, "event_sync").await?;
+            }
             let timeout_ms = timeout.as_deref().map(parse_duration_ms).transpose()?;
-            client
-                .request(Request::SubscribeEvents {
-                    session,
-                    pane: pane.clone(),
-                    window: window.clone(),
-                    all,
-                    kinds: vec![kind.clone()],
-                })
-                .await?;
-            let mut events = client.events();
+            let options = EventsCommandOptions {
+                session,
+                pane,
+                window,
+                all,
+                kinds: vec![kind.clone()],
+                since_seq,
+                json,
+            };
+            let mut cursor = since_seq;
+            let mut _client = Arc::clone(&client);
+            let mut events = subscribe_event_stream(&_client, &options, cursor).await?;
             let wait = async {
                 loop {
                     let event = match events.recv().await {
+                        Ok(event) if event.kind == "mux_disconnected" => {
+                            let reconnected =
+                                reconnect_event_stream(&root, &connection, &options, cursor)
+                                    .await?;
+                            _client = reconnected.0;
+                            events = reconnected.1;
+                            continue;
+                        }
                         Ok(event) => event,
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                            bail!("mux event stream closed")
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_))
+                        | Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                            let reconnected =
+                                reconnect_event_stream(&root, &connection, &options, cursor)
+                                    .await?;
+                            _client = reconnected.0;
+                            events = reconnected.1;
+                            continue;
                         }
                     };
-                    if event.kind == "mux_disconnected" {
-                        bail!("mux server disconnected");
+                    if event.sequence != 0 {
+                        cursor = Some(event.sequence);
+                    }
+                    if event.kind == "sync_reset" {
+                        bail!("mux event journal no longer retains the requested cursor");
                     }
                     if event.kind != kind
                         || !event_id_matches(
                             event.pane.as_ref().map(|id| id.as_str()),
-                            pane.as_ref(),
+                            options.pane.as_ref(),
                         )
                         || !event_id_matches(
                             event.window.as_ref().map(|id| id.as_str()),
-                            window.as_ref(),
+                            options.window.as_ref(),
                         )
                     {
                         continue;
                     }
-                    if json {
-                        println!("{}", serde_json::to_string(&event)?);
-                    } else {
-                        println!(
-                            "{}  {}  {}  {}",
-                            event.at.format("%H:%M:%S"),
-                            event.kind,
-                            event.pane.as_ref().map(|id| id.short()).unwrap_or("-"),
-                            event.session.as_ref().map(|id| id.short()).unwrap_or("-")
-                        );
-                    }
+                    print_mux_event(&event, json)?;
                     return Ok(true);
                 }
             };
@@ -1466,6 +1468,158 @@ fn key_bytes(key: &str) -> Option<Vec<u8>> {
 
 fn event_id_matches(id: Option<&str>, target: Option<&String>) -> bool {
     target.is_none_or(|target| id.is_some_and(|id| id == target || id.ends_with(target.as_str())))
+}
+
+struct EventsCommandOptions {
+    session: Option<String>,
+    pane: Option<String>,
+    window: Option<String>,
+    all: bool,
+    kinds: Vec<String>,
+    since_seq: Option<u64>,
+    json: bool,
+}
+
+fn sync_notice(kind: &str, data: serde_json::Value) -> crate::model::Event {
+    let mut event = crate::model::Event::new(kind);
+    event.data = data;
+    event
+}
+
+async fn subscribe_event_stream(
+    client: &MuxClient,
+    options: &EventsCommandOptions,
+    cursor: Option<u64>,
+) -> Result<tokio::sync::broadcast::Receiver<crate::model::Event>> {
+    let events = client.events();
+    client
+        .request(Request::SubscribeEvents {
+            session: options.session.clone(),
+            pane: options.pane.clone(),
+            window: options.window.clone(),
+            all: options.all,
+            kinds: options.kinds.clone(),
+            since_seq: cursor,
+        })
+        .await?;
+    Ok(events)
+}
+
+async fn reconnect_event_stream(
+    root: &Path,
+    connection: &ConnectionArgs,
+    options: &EventsCommandOptions,
+    cursor: Option<u64>,
+) -> Result<(
+    Arc<MuxClient>,
+    tokio::sync::broadcast::Receiver<crate::model::Event>,
+)> {
+    let mut backoff = std::time::Duration::from_millis(100);
+    loop {
+        if connection.server.is_none() && read_server_file(root).is_none() {
+            return Err(eyre!("mux server stopped"));
+        }
+        match connect_mux(root, false, connection).await {
+            Ok(reconnected) => {
+                let client = Arc::new(reconnected);
+                let events = subscribe_event_stream(&client, options, cursor).await?;
+                return Ok((client, events));
+            }
+            Err(_) => {
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(std::time::Duration::from_secs(2));
+            }
+        }
+    }
+}
+
+async fn run_events_command(
+    root: &Path,
+    connection: &ConnectionArgs,
+    initial_client: Arc<MuxClient>,
+    options: EventsCommandOptions,
+) -> Result<()> {
+    let mut _client = initial_client;
+    let mut cursor = options.since_seq;
+    let mut events = subscribe_event_stream(&_client, &options, cursor).await?;
+    loop {
+        let interruption = loop {
+            let event = match events.recv().await {
+                Ok(event) => event,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => break "lagged",
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break "disconnected",
+            };
+            if event.kind == "mux_disconnected" {
+                break "disconnected";
+            }
+            if event.sequence != 0 {
+                cursor = Some(event.sequence);
+            }
+            if !event.kind.starts_with("sync_")
+                && (!event_id_matches(
+                    event.pane.as_ref().map(|id| id.as_str()),
+                    options.pane.as_ref(),
+                ) || !event_id_matches(
+                    event.window.as_ref().map(|id| id.as_str()),
+                    options.window.as_ref(),
+                ))
+            {
+                continue;
+            }
+            print_mux_event(&event, options.json)?;
+        };
+        print_mux_event(
+            &sync_notice(
+                "sync_reconnecting",
+                json!({
+                    "cursor": cursor,
+                    "reason": interruption,
+                }),
+            ),
+            options.json,
+        )?;
+        let reconnected = reconnect_event_stream(root, connection, &options, cursor).await?;
+        _client = reconnected.0;
+        events = reconnected.1;
+        print_mux_event(
+            &sync_notice(
+                "sync_reconnected",
+                json!({
+                    "cursor": cursor,
+                }),
+            ),
+            options.json,
+        )?;
+    }
+}
+
+fn print_mux_event(event: &crate::model::Event, json: bool) -> Result<()> {
+    if json {
+        println!("{}", serde_json::to_string(event)?);
+    } else {
+        let sequence = if event.sequence == 0 {
+            "-".to_string()
+        } else {
+            event.sequence.to_string()
+        };
+        let detail = if event.kind.starts_with("sync_") {
+            format!("  {}", serde_json::to_string(&event.data)?)
+        } else {
+            String::new()
+        };
+        println!(
+            "{}  seq={}  {}  {}  {}{}",
+            event.at.format("%H:%M:%S"),
+            sequence,
+            event.kind,
+            event.pane.as_ref().map(|id| id.short()).unwrap_or("-"),
+            event.session.as_ref().map(|id| id.short()).unwrap_or("-"),
+            detail
+        );
+    }
+    use std::io::Write as _;
+    std::io::stdout().flush()?;
+    Ok(())
 }
 
 fn parse_duration_ms(value: &str) -> Result<u64> {
@@ -1879,6 +2033,18 @@ async fn server_command(
                         println!("panes: {}", status.panes);
                         if let Some(bytes) = status.memory_bytes {
                             println!("memory: {:.1} MiB", bytes as f64 / 1024.0 / 1024.0);
+                        }
+                        if let Some(journal) = status.event_journal {
+                            println!(
+                                "event-journal: seq {}..{} ({} events, {:.1} MiB{}, cap {} events/{:.1} MiB)",
+                                journal.oldest_sequence,
+                                journal.latest_sequence,
+                                journal.retained_events,
+                                journal.retained_bytes as f64 / 1024.0 / 1024.0,
+                                if journal.durable { ", durable" } else { "" },
+                                journal.capacity_events,
+                                journal.capacity_bytes as f64 / 1024.0 / 1024.0,
+                            );
                         }
                     }
                 }

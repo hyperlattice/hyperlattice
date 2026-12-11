@@ -233,6 +233,8 @@ pub enum Request {
         window: Option<String>,
         all: bool,
         kinds: Vec<String>,
+        #[serde(default)]
+        since_seq: Option<u64>,
     },
     SetClipboard {
         selection: String,
@@ -387,6 +389,17 @@ pub struct PaneListResult {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EventJournalStatus {
+    pub oldest_sequence: u64,
+    pub latest_sequence: u64,
+    pub retained_events: usize,
+    pub retained_bytes: usize,
+    pub capacity_events: usize,
+    pub capacity_bytes: usize,
+    pub durable: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ServerStatus {
     pub version: String,
     #[serde(default)]
@@ -397,6 +410,8 @@ pub struct ServerStatus {
     pub panes: usize,
     pub memory_bytes: Option<u64>,
     pub started: chrono::DateTime<chrono::Utc>,
+    #[serde(default)]
+    pub event_journal: Option<EventJournalStatus>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

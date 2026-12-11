@@ -1,3 +1,4 @@
+use crate::journal::{EventJournal, EventJournalEntry, journal_file};
 use crate::model::{
     CaptureFormat, DEFAULT_COLS, DEFAULT_ROWS, Event, Layout, PaneId, PaneInfo, PaneStatus, Rect,
     SessionId, SessionInfo, SessionInspection, SplitAxis, SplitDirection, WindowId, WindowInfo,
@@ -8,9 +9,9 @@ use crate::render::{
     encode_snapshot, pane_rows,
 };
 use crate::wire::{
-    self, AttachAccept, ClipboardContents, CreatedPane, CreatedSession, Frame, MAX_CLIPBOARD_BYTES,
-    PaneCwdResult, PaneListResult, RenameResult, Request, RequestEnvelope, Response,
-    ResponseEnvelope, ServerStatus, WaitResult, WindowListResult,
+    self, AttachAccept, ClipboardContents, CreatedPane, CreatedSession, EventJournalStatus, Frame,
+    MAX_CLIPBOARD_BYTES, PaneCwdResult, PaneListResult, RenameResult, Request, RequestEnvelope,
+    Response, ResponseEnvelope, ServerStatus, WaitResult, WindowListResult,
 };
 use base64::Engine as _;
 use eyre::{Context as _, Result, bail, eyre};
@@ -95,6 +96,7 @@ pub async fn run_server_with_listen(
     tokio::spawn(async move {
         shutdown.notified().await;
         accept_state.persist_automations();
+        accept_state.event_journal.lock().unwrap().flush();
         let _ = std::fs::remove_file(server_file(&root));
         drop(accept_state);
     });
@@ -1063,7 +1065,7 @@ pub struct ServerState {
     scrollback: usize,
     started: chrono::DateTime<chrono::Utc>,
     clipboard: SharedClipboard,
-    event_frames: Mutex<HashMap<u64, Frame>>,
+    event_journal: Mutex<EventJournal>,
     snapshot_epoch: Arc<AtomicU64>,
     snapshot_frames: Mutex<HashMap<SessionId, (SnapshotCacheKey, bytes::Bytes)>>,
     completion_waiters: Mutex<CompletionWaiters>,
@@ -1122,7 +1124,7 @@ impl ServerState {
         let (events, _) = broadcast::channel(1024);
         let automations = load_automations(&root);
         Self {
-            root,
+            root: root.clone(),
             inner: RwLock::new(Inner {
                 sessions: HashMap::new(),
                 session_target_index: SessionTargetIndex::default(),
@@ -1141,7 +1143,7 @@ impl ServerState {
             scrollback,
             started,
             clipboard: Arc::new(RwLock::new(None)),
-            event_frames: Mutex::new(HashMap::new()),
+            event_journal: Mutex::new(EventJournal::open(&journal_file(&root))),
             snapshot_epoch: Arc::new(AtomicU64::new(1)),
             snapshot_frames: Mutex::new(HashMap::new()),
             completion_waiters: Mutex::new(CompletionWaiters::default()),
@@ -1167,15 +1169,13 @@ impl ServerState {
         event.window = window.cloned();
         event.pane = pane.cloned();
         event.data = data;
-        if self.events.receiver_count() > 0
-            && let Ok(frame) = wire::encode_event(&event)
-        {
-            let mut cache = self.event_frames.lock().unwrap();
-            if cache.len() >= 128 {
-                cache.clear();
+        let event = {
+            let mut journal = self.event_journal.lock().unwrap();
+            match journal.publish(event) {
+                Ok((event, _frame)) => event,
+                Err(_) => return,
             }
-            cache.insert(event.sequence, frame);
-        }
+        };
         let event = Arc::new(event);
         let _ = self.events.send(Arc::clone(&event));
         self.notify_completion_waiters(&event);
@@ -1407,12 +1407,15 @@ impl ServerState {
 
     fn status(&self) -> ServerStatus {
         let inner = self.inner.read().unwrap();
+        let journal = self.event_journal.lock().unwrap();
         ServerStatus {
             version: env!("CARGO_PKG_VERSION").into(),
             capabilities: vec![
                 "pane_scrollback".into(),
                 "conditional_capture".into(),
                 "tail_capture".into(),
+                "event_journal".into(),
+                "event_sync".into(),
             ],
             pid: std::process::id(),
             endpoint: self.endpoint.clone(),
@@ -1420,6 +1423,15 @@ impl ServerState {
             panes: inner.panes.len(),
             memory_bytes: rss_bytes(),
             started: self.started,
+            event_journal: Some(EventJournalStatus {
+                oldest_sequence: journal.oldest_sequence(),
+                latest_sequence: journal.latest_sequence(),
+                retained_events: journal.retained_events(),
+                retained_bytes: journal.retained_bytes(),
+                capacity_events: journal.capacity_events(),
+                capacity_bytes: journal.capacity_bytes(),
+                durable: journal.durable(),
+            }),
         }
     }
 }
@@ -1805,8 +1817,20 @@ async fn handle_request(
             window,
             all,
             kinds,
+            since_seq,
         } => {
-            subscribe_events(state, session, pane, window, all, kinds, outgoing)?;
+            subscribe_events(
+                state,
+                EventSubscriptionSpec {
+                    session,
+                    pane,
+                    window,
+                    all,
+                    kinds,
+                    since_seq,
+                },
+                outgoing,
+            )?;
             Ok(Response::EventsSubscribed)
         }
         Request::AutomationAdd {
@@ -4641,27 +4665,139 @@ fn resolve_event_window(
 }
 
 fn cached_event_frame(state: &Arc<ServerState>, event: &Event) -> std::io::Result<Frame> {
-    let mut cache = state.event_frames.lock().unwrap();
-    if let Some(frame) = cache.get(&event.sequence) {
-        return Ok(frame.clone());
+    let cached = state
+        .event_journal
+        .lock()
+        .unwrap()
+        .frame_for_sequence(event.sequence);
+    if let Some(frame) = cached {
+        return Ok(frame);
     }
-    let frame = wire::encode_event(event)?;
-    if cache.len() >= 128 {
-        cache.clear();
-    }
-    cache.insert(event.sequence, frame.clone());
-    Ok(frame)
+    wire::encode_event(event)
 }
 
-fn subscribe_events(
-    state: Arc<ServerState>,
+struct EventSubscriptionFilter {
+    session: Option<SessionId>,
+    pane: Option<PaneId>,
+    window: Option<WindowId>,
+    all: bool,
+    kinds: Vec<String>,
+}
+
+impl EventSubscriptionFilter {
+    fn matches_event(&self, state: &Arc<ServerState>, event: &Event) -> bool {
+        self.matches_parts(
+            state,
+            &event.kind,
+            event.session.as_ref(),
+            event.window.as_ref(),
+            event.pane.as_ref(),
+        )
+    }
+
+    fn includes_journal_entry(&self, entry: &EventJournalEntry) -> bool {
+        if !self.all && entry.kind.starts_with("client_") {
+            return false;
+        }
+        if !event_kind_matches(&self.kinds, &entry.kind) {
+            return false;
+        }
+        if self
+            .session
+            .as_ref()
+            .is_some_and(|selected| entry.session.as_ref() != Some(selected))
+        {
+            return false;
+        }
+        if self
+            .pane
+            .as_ref()
+            .is_some_and(|selected| entry.pane.as_ref() != Some(selected))
+        {
+            return false;
+        }
+        if let Some(selected_window) = self.window.as_ref() {
+            match entry.window.as_ref() {
+                Some(actual) => return actual == selected_window,
+                None => return entry.session.is_some() && entry.pane.is_some(),
+            }
+        }
+        true
+    }
+
+    fn matches_parts(
+        &self,
+        state: &Arc<ServerState>,
+        kind: &str,
+        session: Option<&SessionId>,
+        window: Option<&WindowId>,
+        pane: Option<&PaneId>,
+    ) -> bool {
+        if !self.all && kind.starts_with("client_") {
+            return false;
+        }
+        if !event_kind_matches(&self.kinds, kind) {
+            return false;
+        }
+        if self
+            .session
+            .as_ref()
+            .is_some_and(|selected| session != Some(selected))
+        {
+            return false;
+        }
+        if self
+            .pane
+            .as_ref()
+            .is_some_and(|selected| pane != Some(selected))
+        {
+            return false;
+        }
+        if let Some(selected_window) = self.window.as_ref() {
+            let matches_window = match window {
+                Some(actual) => actual == selected_window,
+                None => match (session, pane) {
+                    (Some(session), Some(pane)) => window_for_pane(state, session, pane)
+                        .is_some_and(|actual| actual == *selected_window),
+                    _ => false,
+                },
+            };
+            if !matches_window {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+fn sync_control_frame(kind: &str, data: serde_json::Value) -> std::io::Result<Frame> {
+    let mut event = Event::new(kind);
+    event.data = data;
+    wire::encode_event(&event)
+}
+
+struct EventSubscriptionSpec {
     session: Option<String>,
     pane: Option<String>,
     window: Option<String>,
     all: bool,
     kinds: Vec<String>,
+    since_seq: Option<u64>,
+}
+
+fn subscribe_events(
+    state: Arc<ServerState>,
+    spec: EventSubscriptionSpec,
     outgoing: mpsc::Sender<Frame>,
 ) -> Result<()> {
+    let EventSubscriptionSpec {
+        session,
+        pane,
+        window,
+        all,
+        kinds,
+        since_seq,
+    } = spec;
     let session_filter = session
         .map(|target| resolve_session(&state, Some(&target)))
         .transpose()?;
@@ -4678,54 +4814,149 @@ fn subscribe_events(
     let window_filter = window
         .map(|target| resolve_event_window(&state, session_filter.as_ref(), &target))
         .transpose()?;
+    let filter = EventSubscriptionFilter {
+        session: session_filter,
+        pane: pane_filter,
+        window: window_filter,
+        all,
+        kinds,
+    };
     let mut events = state.events.subscribe();
+    let initial_sync = since_seq.map(|after| {
+        let sync = state
+            .event_journal
+            .lock()
+            .unwrap()
+            .sync_after_filtered(after, |entry| filter.includes_journal_entry(entry));
+        (after, sync)
+    });
     tokio::spawn(async move {
+        let mut last_sequence = 0_u64;
+        let mut dedupe_live = false;
+        if let Some((after, sync)) = initial_sync {
+            if sync.reset {
+                let Ok(frame) = sync_control_frame(
+                    "sync_reset",
+                    serde_json::json!({
+                        "requested_after_seq": after,
+                        "oldest_sequence": sync.oldest_sequence,
+                        "latest_sequence": sync.latest_sequence,
+                    }),
+                ) else {
+                    return;
+                };
+                if outgoing.send(frame).await.is_err() {
+                    return;
+                }
+            }
+            let mut replayed = 0_usize;
+            for entry in &sync.entries {
+                if !filter.matches_parts(
+                    &state,
+                    &entry.kind,
+                    entry.session.as_ref(),
+                    entry.window.as_ref(),
+                    entry.pane.as_ref(),
+                ) {
+                    continue;
+                }
+                if outgoing.send(entry.frame.clone()).await.is_err() {
+                    return;
+                }
+                replayed += 1;
+            }
+            last_sequence = sync.latest_sequence;
+            dedupe_live = true;
+            let Ok(frame) = sync_control_frame(
+                "sync_caught_up",
+                serde_json::json!({
+                    "requested_after_seq": after,
+                    "replayed": replayed,
+                    "oldest_sequence": sync.oldest_sequence,
+                    "latest_sequence": sync.latest_sequence,
+                    "reset": sync.reset,
+                }),
+            ) else {
+                return;
+            };
+            if outgoing.send(frame).await.is_err() {
+                return;
+            }
+        }
         loop {
             tokio::select! {
                 _ = outgoing.closed() => break,
                 event = events.recv() => match event {
-                Ok(event) => {
-                    if !all && event.kind.starts_with("client_") {
-                        continue;
-                    }
-                    if !event_kind_matches(&kinds, &event.kind) {
-                        continue;
-                    }
-                    if session_filter
-                        .as_ref()
-                        .is_some_and(|session| event.session.as_ref() != Some(session))
-                    {
-                        continue;
-                    }
-                    if pane_filter
-                        .as_ref()
-                        .is_some_and(|pane| event.pane.as_ref() != Some(pane))
-                    {
-                        continue;
-                    }
-                    if let Some(window) = window_filter.as_ref() {
-                        let event_window = event.window.clone().or_else(|| {
-                            match (event.session.as_ref(), event.pane.as_ref()) {
-                                (Some(session), Some(pane)) => {
-                                    window_for_pane(&state, session, pane)
-                                }
-                                _ => None,
-                            }
-                        });
-                        if event_window.as_ref() != Some(window) {
+                    Ok(event) => {
+                        if dedupe_live && event.sequence != 0 && event.sequence <= last_sequence {
                             continue;
                         }
+                        if event.sequence != 0 {
+                            last_sequence = last_sequence.max(event.sequence);
+                        }
+                        if !filter.matches_event(&state, &event) {
+                            continue;
+                        }
+                        let Ok(frame) = cached_event_frame(&state, &event) else {
+                            continue;
+                        };
+                        if outgoing.send(frame).await.is_err() {
+                            break;
+                        }
                     }
-                    let Ok(frame) = cached_event_frame(&state, &event) else {
-                        continue;
-                    };
-                    if outgoing.try_send(frame).is_err() {
-                        break;
+                    Err(broadcast::error::RecvError::Closed) => break,
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        let lagged_after = last_sequence;
+                        let sync = state
+                            .event_journal
+                            .lock()
+                            .unwrap()
+                            .sync_after_filtered(lagged_after, |entry| {
+                                filter.includes_journal_entry(entry)
+                            });
+                        last_sequence = sync.latest_sequence;
+                        if sync.reset
+                            && let Ok(frame) = sync_control_frame(
+                                "sync_reset",
+                                serde_json::json!({
+                                    "requested_after_seq": lagged_after,
+                                    "oldest_sequence": sync.oldest_sequence,
+                                    "latest_sequence": sync.latest_sequence,
+                                }),
+                            )
+                            && outgoing.send(frame).await.is_err()
+                        {
+                            return;
+                        }
+                        let mut recovered = 0_usize;
+                        for entry in &sync.entries {
+                            if !filter.matches_parts(
+                                &state,
+                                &entry.kind,
+                                entry.session.as_ref(),
+                                entry.window.as_ref(),
+                                entry.pane.as_ref(),
+                            ) {
+                                continue;
+                            }
+                            if outgoing.send(entry.frame.clone()).await.is_err() {
+                                return;
+                            }
+                            recovered += 1;
+                        }
+                        if recovered > 0
+                            && let Ok(frame) = sync_control_frame(
+                                "sync_recovered",
+                                serde_json::json!({
+                                    "recovered": recovered,
+                                    "latest_sequence": sync.latest_sequence,
+                                }),
+                            )
+                        {
+                            let _ = outgoing.send(frame).await;
+                        }
                     }
                 }
-                Err(broadcast::error::RecvError::Closed) => break,
-                Err(broadcast::error::RecvError::Lagged(_)) => {}
-            }
             }
         }
     });
@@ -5405,7 +5636,19 @@ mod tests {
         ));
         let before = state.events.receiver_count();
         let (outgoing, incoming) = mpsc::channel(1);
-        subscribe_events(state.clone(), None, None, None, false, Vec::new(), outgoing).unwrap();
+        subscribe_events(
+            state.clone(),
+            EventSubscriptionSpec {
+                session: None,
+                pane: None,
+                window: None,
+                all: false,
+                kinds: Vec::new(),
+                since_seq: None,
+            },
+            outgoing,
+        )
+        .unwrap();
         assert_eq!(state.events.receiver_count(), before + 1);
 
         drop(incoming);
