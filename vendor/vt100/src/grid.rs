@@ -135,6 +135,18 @@ impl Grid {
         self.size
     }
 
+    fn archive_resized_row(&mut self, mut row: crate::row::Row) {
+        if self.scrollback_len == 0 {
+            return;
+        }
+        row.compress();
+        if let Some(archived) = row.repeated_plain_archive() {
+            self.push_compressed_scrollback(archived);
+        } else {
+            self.push_compressed_scrollback(crate::row::Row::archive_uncompressed(row));
+        }
+    }
+
     pub fn set_size(&mut self, size: Size) {
         if size.cols != self.size.cols {
             for row in &mut self.rows {
@@ -144,6 +156,25 @@ impl Grid {
 
         if self.scroll_bottom == self.size.rows - 1 {
             self.scroll_bottom = size.rows - 1;
+        }
+
+        let mut archived_rows = 0;
+        while self.rows.len() > usize::from(size.rows) {
+            let Some(row) = self.rows.pop_front() else {
+                break;
+            };
+            self.archive_resized_row(row);
+            archived_rows += 1;
+        }
+        if archived_rows > 0 {
+            let archived_rows_u16 = archived_rows.min(usize::from(u16::MAX)) as u16;
+            self.pos.row = self.pos.row.saturating_sub(archived_rows_u16);
+            self.saved_pos.row = self.saved_pos.row.saturating_sub(archived_rows_u16);
+            if self.scrollback_offset > 0 {
+                self.scrollback_offset = self
+                    .scrollback_row_count
+                    .min(self.scrollback_offset + archived_rows);
+            }
         }
 
         self.size = size;
@@ -285,6 +316,12 @@ impl Grid {
 
     pub fn scrollback_row_iter(&self) -> impl Iterator<Item = &crate::row::Row> {
         self.scrollback.iter().flat_map(|row| {
+            std::iter::repeat(row).take(row.scrollback_run_len())
+        })
+    }
+
+    pub fn scrollback_row_iter_rev(&self) -> impl Iterator<Item = &crate::row::Row> {
+        self.scrollback.iter().rev().flat_map(|row| {
             std::iter::repeat(row).take(row.scrollback_run_len())
         })
     }
