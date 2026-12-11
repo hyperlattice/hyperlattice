@@ -32,6 +32,7 @@ pub const FRAME_OUTPUT_V3_ZSTD: u8 = 23;
 pub const FRAME_INPUT_V2: u8 = 24;
 pub const FRAME_INPUT_ACK: u8 = 25;
 pub const FRAME_INPUT_V2_LZ4: u8 = 26;
+pub const FRAME_EVENT_BATCH_ZSTD: u8 = 27;
 
 pub const CAPABILITY_SNAPSHOT_LZ4: &str = "snapshot-lz4";
 pub const CAPABILITY_SNAPSHOT_ZSTD: &str = "snapshot-zstd";
@@ -44,6 +45,7 @@ pub const CAPABILITY_OUTPUT_V2: &str = "output-v2";
 pub const CAPABILITY_OUTPUT_V3: &str = "output-v3";
 pub const CAPABILITY_INPUT_V2: &str = "input-v2";
 pub const CAPABILITY_INPUT_LZ4: &str = "input-lz4";
+pub const CAPABILITY_EVENT_BATCH_ZSTD: &str = "event-batch-zstd";
 
 pub const MAX_FRAME: usize = 96 * 1024 * 1024;
 pub const MAX_OUTPUT_V2_UNCOMPRESSED: usize = 1024 * 1024;
@@ -311,6 +313,8 @@ pub enum Request {
         window: Option<String>,
         all: bool,
         kinds: Vec<String>,
+        #[serde(default)]
+        since_seq: Option<u64>,
     },
     StreamPane {
         pane: String,
@@ -640,6 +644,29 @@ pub struct PaneListResult {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EventJournalStatus {
+    pub oldest_sequence: u64,
+    pub latest_sequence: u64,
+    pub retained_events: usize,
+    pub retained_bytes: usize,
+    pub capacity_events: usize,
+    pub capacity_bytes: usize,
+    pub durable: bool,
+    #[serde(default)]
+    pub published_events: u64,
+    #[serde(default)]
+    pub evicted_events: u64,
+    #[serde(default)]
+    pub sync_requests: u64,
+    #[serde(default)]
+    pub sync_resets: u64,
+    #[serde(default)]
+    pub compactions: u64,
+    #[serde(default)]
+    pub durable_write_errors: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ServerStatus {
     pub version: String,
     #[serde(default)]
@@ -656,6 +683,8 @@ pub struct ServerStatus {
     pub active_panes: Option<usize>,
     pub memory_bytes: Option<u64>,
     pub started: chrono::DateTime<chrono::Utc>,
+    #[serde(default)]
+    pub event_journal: Option<EventJournalStatus>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -721,8 +750,20 @@ pub struct Frame {
 
 impl Frame {
     pub fn json(kind: u8, value: &impl Serialize) -> std::io::Result<Self> {
-        let payload = serde_json::to_vec(value)
+        Self::json_impl(kind, value, false)
+    }
+
+    fn json_compact(kind: u8, value: &impl Serialize) -> std::io::Result<Self> {
+        Self::json_impl(kind, value, true)
+    }
+
+    fn json_impl(kind: u8, value: &impl Serialize, compact: bool) -> std::io::Result<Self> {
+        let mut payload = Vec::with_capacity(256);
+        serde_json::to_writer(&mut payload, value)
             .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+        if compact {
+            payload.shrink_to_fit();
+        }
         Ok(Self {
             kind,
             payload: Bytes::from(payload),
@@ -776,12 +817,22 @@ pub async fn write_frame<W>(writer: &mut W, frame: &Frame) -> std::io::Result<()
 where
     W: AsyncWrite + Unpin + ?Sized,
 {
-    let len = u32::try_from(frame.payload.len() + 1)
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "frame too large"))?;
-    let mut header = [0_u8; 5];
-    header[..4].copy_from_slice(&len.to_le_bytes());
-    header[4] = frame.kind;
-    write_two_parts(writer, &header, &frame.payload).await?;
+    write_frames(writer, std::slice::from_ref(frame)).await
+}
+
+pub async fn write_frames<W>(writer: &mut W, frames: &[Frame]) -> std::io::Result<()>
+where
+    W: AsyncWrite + Unpin + ?Sized,
+{
+    for frame in frames {
+        let len = u32::try_from(frame.payload.len() + 1).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "frame too large")
+        })?;
+        let mut header = [0_u8; 5];
+        header[..4].copy_from_slice(&len.to_le_bytes());
+        header[4] = frame.kind;
+        write_two_parts(writer, &header, &frame.payload).await?;
+    }
     writer.flush().await
 }
 
@@ -929,12 +980,144 @@ pub fn decode_output_stream(payload: &Bytes) -> Option<(u64, u64, Bytes)> {
 }
 
 pub fn encode_event(event: &Event) -> std::io::Result<Frame> {
-    Frame::json(FRAME_EVENT, event)
+    Frame::json_compact(FRAME_EVENT, event)
+}
+
+const MAX_EVENT_BATCH_BYTES: usize = 32 * 1024 * 1024;
+const MAX_EVENT_BATCH_FRAMES: usize = 1024;
+
+pub fn encode_event_batch_zstd_with(
+    compressor: &mut zstd::bulk::Compressor<'static>,
+    frames: &[Frame],
+) -> std::io::Result<Frame> {
+    if frames.len() > u32::MAX as usize {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "event batch too large",
+        ));
+    }
+    let mut batch = Vec::with_capacity(
+        4 + frames.len() * 4
+            + frames
+                .iter()
+                .map(|frame| frame.payload.len())
+                .sum::<usize>(),
+    );
+    batch.extend_from_slice(&(frames.len() as u32).to_le_bytes());
+    for frame in frames {
+        if frame.kind != FRAME_EVENT {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "event batch contains a non-event frame",
+            ));
+        }
+        let len = u32::try_from(frame.payload.len()).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "event frame too large")
+        })?;
+        batch.extend_from_slice(&len.to_le_bytes());
+        batch.extend_from_slice(&frame.payload);
+    }
+    let mut payload = compressor
+        .compress(&batch)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+    payload.shrink_to_fit();
+    Ok(Frame {
+        kind: FRAME_EVENT_BATCH_ZSTD,
+        payload: Bytes::from(payload),
+    })
+}
+
+pub fn encode_event_batch_zstd(frames: &[Frame]) -> std::io::Result<Frame> {
+    let mut compressor = zstd::bulk::Compressor::new(1)?;
+    encode_event_batch_zstd_with(&mut compressor, frames)
+}
+
+pub fn decode_event_batch_zstd(encoded: &[u8]) -> Option<Vec<Frame>> {
+    decode_event_batch_zstd_with(&mut zstd::bulk::Decompressor::new().ok()?, encoded)
+}
+
+pub fn decode_event_batch_zstd_with(
+    decompressor: &mut zstd::bulk::Decompressor<'_>,
+    encoded: &[u8],
+) -> Option<Vec<Frame>> {
+    let decoded = decode_zstd_frame_with(decompressor, encoded, MAX_EVENT_BATCH_BYTES)?;
+    let bytes = Bytes::from(decoded);
+    let mut position = 0_usize;
+    let count = read_u32(&bytes, &mut position)? as usize;
+    if count > MAX_EVENT_BATCH_FRAMES {
+        return None;
+    }
+    let mut frames = Vec::with_capacity(count);
+    for _ in 0..count {
+        let len = read_u32(&bytes, &mut position)? as usize;
+        let end = position.checked_add(len)?;
+        if end > bytes.len() {
+            return None;
+        }
+        frames.push(Frame {
+            kind: FRAME_EVENT,
+            payload: bytes.slice(position..end),
+        });
+        position = end;
+    }
+    if position != bytes.len() {
+        return None;
+    }
+    Some(frames)
+}
+
+fn read_u32(bytes: &[u8], position: &mut usize) -> Option<u32> {
+    let end = position.checked_add(4)?;
+    let bytes = bytes.get(*position..end)?;
+    *position = end;
+    Some(u32::from_le_bytes(bytes.try_into().ok()?))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compressed_event_batches_roundtrip_without_payload_copies() {
+        let first = Frame::json(FRAME_EVENT, &serde_json::json!({"n": 1})).unwrap();
+        let second = Frame::json(FRAME_EVENT, &serde_json::json!({"n": 2})).unwrap();
+        let batch = encode_event_batch_zstd(&[first, second]).unwrap();
+        let decoded = decode_event_batch_zstd(&batch.payload).unwrap();
+        assert_eq!(decoded.len(), 2);
+        assert_eq!(
+            decoded[0].payload,
+            serde_json::to_vec(&serde_json::json!({"n": 1})).unwrap()
+        );
+        assert_eq!(
+            decoded[1].payload,
+            serde_json::to_vec(&serde_json::json!({"n": 2})).unwrap()
+        );
+    }
+
+    #[test]
+    fn compressed_event_batches_reject_excessive_frame_counts() {
+        let payload = zstd::bulk::compress(&1_025_u32.to_le_bytes(), 1).unwrap();
+        assert!(decode_event_batch_zstd(&payload).is_none());
+    }
+
+    #[tokio::test]
+    async fn batched_frames_preserve_wire_order() {
+        let first = Frame::json(FRAME_EVENT, &serde_json::json!({"n": 1})).unwrap();
+        let second = Frame::json(FRAME_EVENT, &serde_json::json!({"n": 2})).unwrap();
+        let mut output = Vec::new();
+        write_frames(&mut output, &[first, second]).await.unwrap();
+        let mut input = output.as_slice();
+        let first = read_frame(&mut input).await.unwrap().unwrap();
+        let second = read_frame(&mut input).await.unwrap().unwrap();
+        assert_eq!(
+            first.payload,
+            serde_json::to_vec(&serde_json::json!({"n": 1})).unwrap()
+        );
+        assert_eq!(
+            second.payload,
+            serde_json::to_vec(&serde_json::json!({"n": 2})).unwrap()
+        );
+    }
 
     #[test]
     fn hello_capabilities_are_optional_for_older_clients() {

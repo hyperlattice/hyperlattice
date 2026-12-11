@@ -1281,6 +1281,7 @@ mod tests {
             active_panes: Some(0),
             memory_bytes: None,
             started: chrono::Utc::now(),
+            event_journal: None,
         };
         assert!(dynamic_requirements_match(
             &status,

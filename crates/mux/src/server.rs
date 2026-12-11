@@ -1,3 +1,4 @@
+use crate::journal::{EventJournal, EventJournalEntry, EventJournalOptions, journal_file};
 use crate::model::{
     CaptureFormat, CommandSpec, DEFAULT_COLS, DEFAULT_ROWS, Event, Layout, PaneActivityInfo,
     PaneId, PaneInfo, PaneStatus, Rect, SessionId, SessionInfo, SessionInspection, SplitAxis,
@@ -9,10 +10,10 @@ use crate::render::{
     encode_snapshot_delta, pane_rows, snapshot_zstd_compressor,
 };
 use crate::wire::{
-    self, AttachAccept, ClipboardContents, CreatedPane, CreatedSession, Frame, MAX_CLIPBOARD_BYTES,
-    PaneCwdResult, PaneListResult, RenameResult, Request, RequestEnvelope, Response,
-    ResponseEnvelope, ServerStatus, SessionInspectionResult, SessionListResult, WaitResult,
-    WindowListResult,
+    self, AttachAccept, ClipboardContents, CreatedPane, CreatedSession, EventJournalStatus, Frame,
+    MAX_CLIPBOARD_BYTES, PaneCwdResult, PaneListResult, RenameResult, Request, RequestEnvelope,
+    Response, ResponseEnvelope, ServerStatus, SessionInspectionResult, SessionListResult,
+    WaitResult, WindowListResult,
 };
 use base64::Engine as _;
 use bytes::Bytes;
@@ -261,6 +262,53 @@ pub async fn run_server_with_idle_timeout(
     listen: ListenOptions,
     idle_timeout: Duration,
 ) -> Result<()> {
+    run_server_inner(
+        root,
+        scrollback,
+        listen,
+        idle_timeout,
+        EventJournalOptions::default(),
+    )
+    .await
+}
+
+pub async fn run_server_with_event_journal(
+    root: PathBuf,
+    scrollback: usize,
+    listen: ListenOptions,
+    event_journal: EventJournalOptions,
+) -> Result<()> {
+    event_journal.validate().map_err(|error| eyre!(error))?;
+    detach_from_spawning_session();
+    run_server_inner(
+        root,
+        scrollback,
+        listen,
+        configured_idle_timeout(),
+        event_journal,
+    )
+    .await
+}
+
+#[doc(hidden)]
+pub async fn run_server_with_idle_timeout_and_event_journal(
+    root: PathBuf,
+    scrollback: usize,
+    listen: ListenOptions,
+    idle_timeout: Duration,
+    event_journal: EventJournalOptions,
+) -> Result<()> {
+    event_journal.validate().map_err(|error| eyre!(error))?;
+    run_server_inner(root, scrollback, listen, idle_timeout, event_journal).await
+}
+
+async fn run_server_inner(
+    root: PathBuf,
+    scrollback: usize,
+    listen: ListenOptions,
+    idle_timeout: Duration,
+    event_journal: EventJournalOptions,
+) -> Result<()> {
     std::fs::create_dir_all(&root)
         .with_context(|| format!("could not create {}", root.display()))?;
     let listener = TcpListener::bind((listen.host, listen.port)).await?;
@@ -272,13 +320,14 @@ pub async fn run_server_with_idle_timeout(
         version: env!("CARGO_PKG_VERSION").into(),
         started: chrono::Utc::now(),
     };
-    let state = Arc::new(ServerState::new(
+    let state = Arc::new(ServerState::new_with_event_journal(
         root.clone(),
         endpoint,
         file.token.clone(),
         scrollback,
         file.started,
         idle_timeout,
+        event_journal,
     ));
     restore_sessions(&state);
     spawn_session_store_worker(Arc::clone(&state));
@@ -375,6 +424,23 @@ pub async fn start_detached(root: &Path) -> Result<u32> {
 }
 
 pub async fn start_detached_with_listen(root: &Path, listen: ListenOptions) -> Result<u32> {
+    start_detached_inner(root, listen, None).await
+}
+
+pub async fn start_detached_with_event_journal(
+    root: &Path,
+    listen: ListenOptions,
+    event_journal: EventJournalOptions,
+) -> Result<u32> {
+    event_journal.validate().map_err(|error| eyre!(error))?;
+    start_detached_inner(root, listen, Some(event_journal)).await
+}
+
+async fn start_detached_inner(
+    root: &Path,
+    listen: ListenOptions,
+    event_journal: Option<EventJournalOptions>,
+) -> Result<u32> {
     std::fs::create_dir_all(root)?;
     let exe = server_executable();
     let log = std::fs::OpenOptions::new()
@@ -398,6 +464,13 @@ pub async fn start_detached_with_listen(root: &Path, listen: ListenOptions) -> R
         .arg(listen.host.to_string())
         .arg("--port")
         .arg(listen.port.to_string());
+    if let Some(event_journal) = event_journal {
+        command
+            .arg("--event-journal-events")
+            .arg(event_journal.capacity_events.to_string())
+            .arg("--event-journal-bytes")
+            .arg(event_journal.capacity_bytes.to_string());
+    }
     command
         .env("HYPERLATTICE_MUX_DETACHED", "1")
         .stdin(std::process::Stdio::null())
@@ -2383,12 +2456,19 @@ impl Inner {
     }
 }
 
+struct AttachmentSize {
+    session: SessionId,
+    client: String,
+    rows: u16,
+    cols: u16,
+}
+
 pub struct ServerState {
     root: PathBuf,
     inner: RwLock<Inner>,
     automations: Arc<RwLock<BTreeMap<String, crate::wire::AutomationInfo>>>,
     automation_inflight: Arc<AtomicUsize>,
-    events: broadcast::Sender<Arc<Event>>,
+    events: broadcast::Sender<(Arc<Event>, Frame)>,
     shutdown: Arc<Notify>,
     endpoint: String,
     token: String,
@@ -2398,13 +2478,15 @@ pub struct ServerState {
     persisted_revisions: Mutex<HashMap<SessionId, u64>>,
     persist_lock: Mutex<()>,
     persist_notify: Notify,
-    event_frames: Mutex<HashMap<u64, Frame>>,
+    event_journal: Mutex<EventJournal>,
     idle_timeout: Duration,
     idle_schedule: IdleSchedule,
     snapshot_epoch: Arc<AtomicU64>,
     snapshot_frames: Mutex<HashMap<SessionId, (SnapshotCacheKey, bytes::Bytes)>>,
     completion_waiters: Mutex<CompletionWaiters>,
     next_completion_waiter: AtomicU64,
+    attachments: Mutex<BTreeMap<u64, AttachmentSize>>,
+    next_attachment: AtomicU64,
     runtime: Option<tokio::runtime::Handle>,
 }
 
@@ -2611,18 +2693,19 @@ fn configured_idle_timeout() -> Duration {
 }
 
 impl ServerState {
-    fn new(
+    fn new_with_event_journal(
         root: PathBuf,
         endpoint: String,
         token: String,
         scrollback: usize,
         started: chrono::DateTime<chrono::Utc>,
         idle_timeout: Duration,
+        event_journal_options: EventJournalOptions,
     ) -> Self {
         let (events, _) = broadcast::channel(1024);
         let automations = load_automations(&root);
         Self {
-            root,
+            root: root.clone(),
             inner: RwLock::new(Inner {
                 sessions: HashMap::new(),
                 session_target_index: SessionTargetIndex::default(),
@@ -2645,13 +2728,18 @@ impl ServerState {
             persisted_revisions: Mutex::new(HashMap::new()),
             persist_lock: Mutex::new(()),
             persist_notify: Notify::new(),
-            event_frames: Mutex::new(HashMap::new()),
+            event_journal: Mutex::new(EventJournal::open_with_options(
+                &journal_file(&root),
+                event_journal_options,
+            )),
             idle_schedule: IdleSchedule::default(),
             idle_timeout,
             snapshot_epoch: Arc::new(AtomicU64::new(1)),
             snapshot_frames: Mutex::new(HashMap::new()),
             completion_waiters: Mutex::new(CompletionWaiters::default()),
             next_completion_waiter: AtomicU64::new(1),
+            attachments: Mutex::new(BTreeMap::new()),
+            next_attachment: AtomicU64::new(1),
             runtime: tokio::runtime::Handle::try_current().ok(),
         }
     }
@@ -2741,17 +2829,15 @@ impl ServerState {
         event.window = window.cloned();
         event.pane = pane.cloned();
         event.data = data;
-        if self.events.receiver_count() > 0
-            && let Ok(frame) = wire::encode_event(&event)
-        {
-            let mut cache = self.event_frames.lock().unwrap();
-            if cache.len() >= 128 {
-                cache.clear();
+        let (event, frame) = {
+            let mut journal = self.event_journal.lock().unwrap();
+            match journal.publish(event) {
+                Ok((event, frame)) => (event, frame),
+                Err(_) => return,
             }
-            cache.insert(event.sequence, frame);
-        }
+        };
         let event = Arc::new(event);
-        let _ = self.events.send(Arc::clone(&event));
+        let _ = self.events.send((Arc::clone(&event), frame));
         self.notify_completion_waiters(&event);
         self.run_automations(&event);
     }
@@ -3003,6 +3089,7 @@ impl ServerState {
 
     fn status(&self) -> ServerStatus {
         let inner = self.inner.read().unwrap();
+        let journal = self.event_journal.lock().unwrap();
         ServerStatus {
             version: env!("CARGO_PKG_VERSION").into(),
             capabilities: vec![
@@ -3010,6 +3097,8 @@ impl ServerState {
                 "conditional_capture".into(),
                 "tail_capture".into(),
                 "session_restore".into(),
+                "event_journal".into(),
+                "event_sync".into(),
                 "conditional_session_lists".into(),
                 "conditional_session_inspection".into(),
                 "conditional_clipboard".into(),
@@ -3022,6 +3111,7 @@ impl ServerState {
                 wire::CAPABILITY_SNAPSHOT_ZSTD.into(),
                 wire::CAPABILITY_SNAPSHOT_DELTA.into(),
                 wire::CAPABILITY_CAPTURE_ZSTD.into(),
+                wire::CAPABILITY_EVENT_BATCH_ZSTD.into(),
             ],
             pid: std::process::id(),
             endpoint: self.endpoint.clone(),
@@ -3043,6 +3133,21 @@ impl ServerState {
             ),
             memory_bytes: rss_bytes(),
             started: self.started,
+            event_journal: Some(EventJournalStatus {
+                oldest_sequence: journal.oldest_sequence(),
+                latest_sequence: journal.latest_sequence(),
+                retained_events: journal.retained_events(),
+                retained_bytes: journal.retained_bytes(),
+                capacity_events: journal.capacity_events(),
+                capacity_bytes: journal.capacity_bytes(),
+                durable: journal.durable(),
+                published_events: journal.published_events(),
+                evicted_events: journal.evicted_events(),
+                sync_requests: journal.sync_requests(),
+                sync_resets: journal.sync_resets(),
+                compactions: journal.compactions(),
+                durable_write_errors: journal.durable_write_errors(),
+            }),
         }
     }
 }
@@ -3378,6 +3483,57 @@ fn rss_bytes() -> Option<u64> {
     }
 }
 
+#[derive(Clone, Copy)]
+struct ClientCapabilities {
+    output_lz4: bool,
+    output_zstd: bool,
+    output_v2: bool,
+    output_v3: bool,
+    snapshot_lz4: bool,
+    snapshot_zstd: bool,
+    snapshot_delta: bool,
+    capture_zstd: bool,
+    capture_binary: bool,
+    event_batch_zstd: bool,
+}
+
+impl ClientCapabilities {
+    fn new(capabilities: &[String]) -> Self {
+        Self {
+            output_lz4: capabilities
+                .iter()
+                .any(|capability| capability == wire::CAPABILITY_OUTPUT_LZ4),
+            output_zstd: capabilities
+                .iter()
+                .any(|capability| capability == wire::CAPABILITY_OUTPUT_ZSTD),
+            output_v2: capabilities
+                .iter()
+                .any(|capability| capability == wire::CAPABILITY_OUTPUT_V2),
+            output_v3: capabilities
+                .iter()
+                .any(|capability| capability == wire::CAPABILITY_OUTPUT_V3),
+            snapshot_lz4: capabilities
+                .iter()
+                .any(|capability| capability == wire::CAPABILITY_SNAPSHOT_LZ4),
+            snapshot_zstd: capabilities
+                .iter()
+                .any(|capability| capability == wire::CAPABILITY_SNAPSHOT_ZSTD),
+            snapshot_delta: capabilities
+                .iter()
+                .any(|capability| capability == wire::CAPABILITY_SNAPSHOT_DELTA),
+            capture_zstd: capabilities
+                .iter()
+                .any(|capability| capability == wire::CAPABILITY_CAPTURE_ZSTD),
+            capture_binary: capabilities
+                .iter()
+                .any(|capability| capability == wire::CAPABILITY_CAPTURE_BINARY),
+            event_batch_zstd: capabilities
+                .iter()
+                .any(|capability| capability == wire::CAPABILITY_EVENT_BATCH_ZSTD),
+        }
+    }
+}
+
 async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result<()> {
     stream.set_nodelay(true)?;
     let (mut reader, mut writer) = tokio::io::split(stream);
@@ -3399,44 +3555,7 @@ async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result
     if hello.protocol != crate::model::PROTOCOL_VERSION {
         bail!("unsupported mux protocol {}", hello.protocol);
     }
-    let capabilities = ClientCapabilities {
-        output_lz4: hello
-            .capabilities
-            .iter()
-            .any(|capability| capability == wire::CAPABILITY_OUTPUT_LZ4),
-        output_zstd: hello
-            .capabilities
-            .iter()
-            .any(|capability| capability == wire::CAPABILITY_OUTPUT_ZSTD),
-        output_v2: hello
-            .capabilities
-            .iter()
-            .any(|capability| capability == wire::CAPABILITY_OUTPUT_V2),
-        output_v3: hello
-            .capabilities
-            .iter()
-            .any(|capability| capability == wire::CAPABILITY_OUTPUT_V3),
-        snapshot_lz4: hello
-            .capabilities
-            .iter()
-            .any(|capability| capability == wire::CAPABILITY_SNAPSHOT_LZ4),
-        snapshot_zstd: hello
-            .capabilities
-            .iter()
-            .any(|capability| capability == wire::CAPABILITY_SNAPSHOT_ZSTD),
-        snapshot_delta: hello
-            .capabilities
-            .iter()
-            .any(|capability| capability == wire::CAPABILITY_SNAPSHOT_DELTA),
-        capture_zstd: hello
-            .capabilities
-            .iter()
-            .any(|capability| capability == wire::CAPABILITY_CAPTURE_ZSTD),
-        capture_binary: hello
-            .capabilities
-            .iter()
-            .any(|capability| capability == wire::CAPABILITY_CAPTURE_BINARY),
-    };
+    let capabilities = ClientCapabilities::new(&hello.capabilities);
     let client_id = uuid::Uuid::new_v4().to_string();
     state.event_for(
         "client_connected",
@@ -3462,6 +3581,7 @@ async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result
                 wire::CAPABILITY_OUTPUT_V3.into(),
                 wire::CAPABILITY_INPUT_V2.into(),
                 wire::CAPABILITY_INPUT_LZ4.into(),
+                wire::CAPABILITY_EVENT_BATCH_ZSTD.into(),
             ],
         },
     )?;
@@ -3471,6 +3591,9 @@ async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result
     let (control_outgoing, mut control_rx) = mpsc::channel::<Frame>(32);
     let (bulk_outgoing, mut bulk_rx) = mpsc::channel::<Frame>(16);
     let writer_task = tokio::spawn(async move {
+        const FRAME_WRITE_BATCH: usize = 64;
+        let mut writer = tokio::io::BufWriter::with_capacity(16 * 1024, writer);
+        let mut batch = Vec::with_capacity(FRAME_WRITE_BATCH);
         loop {
             let frame = tokio::select! {
                 biased;
@@ -3480,7 +3603,15 @@ async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result
             let Some(frame) = frame else {
                 break;
             };
-            if wire::write_frame(&mut writer, &frame).await.is_err() {
+            batch.clear();
+            batch.push(frame);
+            while batch.len() < FRAME_WRITE_BATCH {
+                match control_rx.try_recv().or_else(|_| bulk_rx.try_recv()) {
+                    Ok(frame) => batch.push(frame),
+                    Err(_) => break,
+                }
+            }
+            if wire::write_frames(&mut writer, &batch).await.is_err() {
                 break;
             }
         }
@@ -3629,19 +3760,6 @@ fn request_updates_session_store(op: &Request) -> bool {
             | Request::AttachResize { .. }
             | Request::Rename { .. }
     )
-}
-
-#[derive(Clone, Copy)]
-struct ClientCapabilities {
-    output_lz4: bool,
-    output_zstd: bool,
-    output_v2: bool,
-    output_v3: bool,
-    snapshot_lz4: bool,
-    snapshot_zstd: bool,
-    snapshot_delta: bool,
-    capture_zstd: bool,
-    capture_binary: bool,
 }
 
 const BINARY_CAPTURE_MIN_BYTES: usize = 1024;
@@ -3928,10 +4046,11 @@ async fn handle_request_inner(
             rows,
             cols,
         } => {
-            let accepted = attach(&state, &session, rows, cols)?;
+            let (accepted, attachment_id) = attach(&state, &session, rows, cols, &client_id)?;
             tokio::spawn(render_attached(
                 Arc::clone(&state),
                 accepted.session.clone(),
+                attachment_id,
                 outgoing,
                 capabilities.snapshot_lz4,
                 capabilities.snapshot_zstd,
@@ -3944,12 +4063,7 @@ async fn handle_request_inner(
             rows,
             cols,
         } => {
-            apply_window_size(
-                &state,
-                &resolve_session(&state, Some(&session))?,
-                rows,
-                cols,
-            )?;
+            resize_attachment(&state, &session, &client_id, rows, cols)?;
             Ok(Response::Done)
         }
         Request::Wait {
@@ -3972,8 +4086,21 @@ async fn handle_request_inner(
             window,
             all,
             kinds,
+            since_seq,
         } => {
-            subscribe_events(state, session, pane, window, all, kinds, outgoing)?;
+            subscribe_events(
+                state,
+                EventSubscriptionSpec {
+                    session,
+                    pane,
+                    window,
+                    all,
+                    kinds,
+                    since_seq,
+                    event_batch_zstd: capabilities.event_batch_zstd,
+                },
+                outgoing,
+            )?;
             Ok(Response::EventsSubscribed)
         }
         Request::StreamPane {
@@ -6809,22 +6936,117 @@ fn resize_window_panes(state: &Arc<ServerState>, session_id: &SessionId, window_
     }
 }
 
-fn attach(state: &Arc<ServerState>, target: &str, rows: u16, cols: u16) -> Result<AttachAccept> {
+fn active_attachment_size(
+    attachments: &BTreeMap<u64, AttachmentSize>,
+    session: &SessionId,
+) -> Option<(u16, u16)> {
+    attachments
+        .iter()
+        .rfind(|(_, attachment)| attachment.session == *session)
+        .map(|(_, attachment)| (attachment.rows, attachment.cols))
+}
+
+fn apply_active_attachment_size(
+    state: &Arc<ServerState>,
+    session: &SessionId,
+    attachments: &BTreeMap<u64, AttachmentSize>,
+) -> Result<()> {
+    if let Some((rows, cols)) = active_attachment_size(attachments, session) {
+        apply_window_size(state, session, rows, cols)?;
+    }
+    Ok(())
+}
+
+fn register_attachment(
+    state: &Arc<ServerState>,
+    session: SessionId,
+    client: &str,
+    rows: u16,
+    cols: u16,
+) -> Result<u64> {
+    let id = state.next_attachment.fetch_add(1, Ordering::Relaxed);
+    let mut attachments = state.attachments.lock().unwrap();
+    attachments.insert(
+        id,
+        AttachmentSize {
+            session: session.clone(),
+            client: client.to_owned(),
+            rows,
+            cols,
+        },
+    );
+    if let Err(error) = apply_active_attachment_size(state, &session, &attachments) {
+        attachments.remove(&id);
+        return Err(error);
+    }
+    Ok(id)
+}
+
+fn unregister_attachment(state: &Arc<ServerState>, id: u64) {
+    let mut attachments = state.attachments.lock().unwrap();
+    let Some(removed) = attachments.remove(&id) else {
+        return;
+    };
+    if let Err(error) = apply_active_attachment_size(state, &removed.session, &attachments) {
+        tracingless_eprintln(format_args!(
+            "could not restore mux attach size after detach: {error}\n"
+        ));
+    }
+}
+
+fn resize_attachment(
+    state: &Arc<ServerState>,
+    target: &str,
+    client: &str,
+    rows: u16,
+    cols: u16,
+) -> Result<()> {
+    let session = resolve_session(state, Some(target))?;
+    let mut attachments = state.attachments.lock().unwrap();
+    let updated = if let Some((_, attachment)) = attachments
+        .iter_mut()
+        .rfind(|(_, attachment)| attachment.session == session && attachment.client == client)
+    {
+        attachment.rows = rows;
+        attachment.cols = cols;
+        true
+    } else {
+        false
+    };
+    if updated {
+        apply_active_attachment_size(state, &session, &attachments)
+    } else {
+        // Older clients and automation callers use AttachResize as a direct
+        // session resize without holding an interactive attachment.
+        apply_window_size(state, &session, rows, cols)
+    }
+}
+
+fn attach(
+    state: &Arc<ServerState>,
+    target: &str,
+    rows: u16,
+    cols: u16,
+    client: &str,
+) -> Result<(AttachAccept, u64)> {
     let session_id = resolve_session(state, Some(target))?;
-    apply_window_size(state, &session_id, rows, cols)?;
+    let attachment_id = register_attachment(state, session_id.clone(), client, rows, cols)?;
     let inner = state.inner.read().unwrap();
     let session = inner
         .sessions
         .get(&session_id)
         .ok_or_else(|| eyre!("session not found"))?;
-    Ok(AttachAccept {
-        session: session_id,
-        window: session
-            .windows
-            .get(session.active_window)
-            .map(|window| window.id.clone()),
-        revision: session.revision,
-    })
+    Ok((
+        AttachAccept {
+            session: session_id,
+            window: session
+                .windows
+                .get(session.active_window)
+                .map(|window| window.id.clone()),
+            revision: session.revision,
+        },
+        attachment_id,
+    ))
 }
 
 fn apply_window_size(
@@ -7374,28 +7596,218 @@ fn resolve_event_window(
     Err(eyre!("window not found: {target}"))
 }
 
-fn cached_event_frame(state: &Arc<ServerState>, event: &Event) -> std::io::Result<Frame> {
-    let mut cache = state.event_frames.lock().unwrap();
-    if let Some(frame) = cache.get(&event.sequence) {
-        return Ok(frame.clone());
-    }
-    let frame = wire::encode_event(event)?;
-    if cache.len() >= 128 {
-        cache.clear();
-    }
-    cache.insert(event.sequence, frame.clone());
-    Ok(frame)
+struct EventSubscriptionFilter {
+    session: Option<SessionId>,
+    pane: Option<PaneId>,
+    window: Option<WindowId>,
+    all: bool,
+    kinds: Vec<String>,
 }
 
-fn subscribe_events(
-    state: Arc<ServerState>,
+impl EventSubscriptionFilter {
+    fn matches_event(&self, state: &Arc<ServerState>, event: &Event) -> bool {
+        self.matches_parts(
+            state,
+            &event.kind,
+            event.session.as_ref(),
+            event.window.as_ref(),
+            event.pane.as_ref(),
+        )
+    }
+
+    fn includes_journal_entry(&self, entry: &EventJournalEntry) -> bool {
+        if !self.all && entry.kind.starts_with("client_") {
+            return false;
+        }
+        if !event_kind_matches(&self.kinds, &entry.kind) {
+            return false;
+        }
+        if self
+            .session
+            .as_ref()
+            .is_some_and(|selected| entry.session.as_deref() != Some(selected))
+        {
+            return false;
+        }
+        if self
+            .pane
+            .as_ref()
+            .is_some_and(|selected| entry.pane.as_deref() != Some(selected))
+        {
+            return false;
+        }
+        if let Some(selected_window) = self.window.as_ref() {
+            match entry.window.as_ref() {
+                Some(actual) => return actual.as_ref() == selected_window,
+                None => return entry.session.is_some() && entry.pane.is_some(),
+            }
+        }
+        true
+    }
+
+    fn matches_parts(
+        &self,
+        state: &Arc<ServerState>,
+        kind: &str,
+        session: Option<&SessionId>,
+        window: Option<&WindowId>,
+        pane: Option<&PaneId>,
+    ) -> bool {
+        if !self.all && kind.starts_with("client_") {
+            return false;
+        }
+        if !event_kind_matches(&self.kinds, kind) {
+            return false;
+        }
+        if self
+            .session
+            .as_ref()
+            .is_some_and(|selected| session != Some(selected))
+        {
+            return false;
+        }
+        if self
+            .pane
+            .as_ref()
+            .is_some_and(|selected| pane != Some(selected))
+        {
+            return false;
+        }
+        if let Some(selected_window) = self.window.as_ref() {
+            let matches_window = match window {
+                Some(actual) => actual == selected_window,
+                None => match (session, pane) {
+                    (Some(session), Some(pane)) => window_for_pane(state, session, pane)
+                        .is_some_and(|actual| actual == *selected_window),
+                    _ => false,
+                },
+            };
+            if !matches_window {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+fn sync_control_frame(kind: &str, data: serde_json::Value) -> std::io::Result<Frame> {
+    let mut event = Event::new(kind);
+    event.data = data;
+    wire::encode_event(&event)
+}
+
+struct EventSubscriptionSpec {
     session: Option<String>,
     pane: Option<String>,
     window: Option<String>,
     all: bool,
     kinds: Vec<String>,
+    since_seq: Option<u64>,
+    event_batch_zstd: bool,
+}
+
+const EVENT_REPLAY_BATCH_SIZE: usize = 256;
+const EVENT_REPLAY_BATCH_BYTES: usize = 256 * 1024;
+
+async fn flush_event_replay_batch(
+    outgoing: &mpsc::Sender<Frame>,
+    batch: &mut Vec<Frame>,
+    compressed: bool,
+    compressor: &mut Option<zstd::bulk::Compressor<'static>>,
+) -> bool {
+    if batch.is_empty() {
+        return true;
+    }
+    let frames = std::mem::take(batch);
+    if compressed && frames.len() > 1 {
+        if compressor.is_none() {
+            *compressor = zstd::bulk::Compressor::new(1).ok();
+        }
+        let raw_bytes: usize = frames.iter().map(|frame| frame.payload.len() + 5).sum();
+        let encoded = compressor
+            .as_mut()
+            .and_then(|compressor| wire::encode_event_batch_zstd_with(compressor, &frames).ok());
+        match encoded {
+            Some(frame) if frame.payload.len() + 5 < raw_bytes => {
+                return outgoing.send(frame).await.is_ok();
+            }
+            _ => {
+                batch.extend(frames);
+            }
+        }
+    } else {
+        batch.extend(frames);
+    }
+    for frame in batch.drain(..) {
+        if outgoing.send(frame).await.is_err() {
+            return false;
+        }
+    }
+    true
+}
+
+async fn replay_journal_entries(
+    state: &Arc<ServerState>,
+    filter: &EventSubscriptionFilter,
+    entries: &[EventJournalEntry],
+    outgoing: &mpsc::Sender<Frame>,
+    compressed: bool,
+) -> Option<usize> {
+    let mut replayed = 0_usize;
+    let mut batch = Vec::new();
+    let mut batch_bytes = 0_usize;
+    let mut compressor = None;
+    for entry in entries {
+        if !filter.matches_parts(
+            state,
+            &entry.kind,
+            entry.session.as_deref(),
+            entry.window.as_deref(),
+            entry.pane.as_deref(),
+        ) {
+            continue;
+        }
+        replayed += 1;
+        if compressed {
+            let frame_bytes = entry.frame.payload.len() + 4;
+            if (!batch.is_empty() && batch_bytes + frame_bytes > EVENT_REPLAY_BATCH_BYTES)
+                || batch.len() == EVENT_REPLAY_BATCH_SIZE
+            {
+                if !flush_event_replay_batch(outgoing, &mut batch, compressed, &mut compressor)
+                    .await
+                {
+                    return None;
+                }
+                batch_bytes = 0;
+            }
+            batch_bytes += frame_bytes;
+            batch.push(entry.frame.clone());
+        } else if outgoing.send(entry.frame.clone()).await.is_err() {
+            return None;
+        }
+    }
+    if compressed
+        && !flush_event_replay_batch(outgoing, &mut batch, compressed, &mut compressor).await
+    {
+        return None;
+    }
+    Some(replayed)
+}
+
+fn subscribe_events(
+    state: Arc<ServerState>,
+    spec: EventSubscriptionSpec,
     outgoing: mpsc::Sender<Frame>,
 ) -> Result<()> {
+    let EventSubscriptionSpec {
+        session,
+        pane,
+        window,
+        all,
+        kinds,
+        since_seq,
+        event_batch_zstd,
+    } = spec;
     let session_filter = session
         .map(|target| resolve_session(&state, Some(&target)))
         .transpose()?;
@@ -7412,54 +7824,129 @@ fn subscribe_events(
     let window_filter = window
         .map(|target| resolve_event_window(&state, session_filter.as_ref(), &target))
         .transpose()?;
+    let filter = EventSubscriptionFilter {
+        session: session_filter,
+        pane: pane_filter,
+        window: window_filter,
+        all,
+        kinds,
+    };
     let mut events = state.events.subscribe();
+    let initial_sync = since_seq.map(|after| {
+        let sync = state
+            .event_journal
+            .lock()
+            .unwrap()
+            .sync_after_filtered(after, |entry| filter.includes_journal_entry(entry));
+        (after, sync)
+    });
     tokio::spawn(async move {
+        let mut last_sequence = 0_u64;
+        let mut dedupe_live = false;
+        if let Some((after, sync)) = initial_sync {
+            if sync.reset {
+                let Ok(frame) = sync_control_frame(
+                    "sync_reset",
+                    serde_json::json!({
+                        "requested_after_seq": after,
+                        "oldest_sequence": sync.oldest_sequence,
+                        "latest_sequence": sync.latest_sequence,
+                    }),
+                ) else {
+                    return;
+                };
+                if outgoing.send(frame).await.is_err() {
+                    return;
+                }
+            }
+            let Some(replayed) =
+                replay_journal_entries(&state, &filter, &sync.entries, &outgoing, event_batch_zstd)
+                    .await
+            else {
+                return;
+            };
+            last_sequence = sync.latest_sequence;
+            dedupe_live = true;
+            let Ok(frame) = sync_control_frame(
+                "sync_caught_up",
+                serde_json::json!({
+                    "requested_after_seq": after,
+                    "replayed": replayed,
+                    "oldest_sequence": sync.oldest_sequence,
+                    "latest_sequence": sync.latest_sequence,
+                    "reset": sync.reset,
+                }),
+            ) else {
+                return;
+            };
+            if outgoing.send(frame).await.is_err() {
+                return;
+            }
+        }
         loop {
             tokio::select! {
                 _ = outgoing.closed() => break,
                 event = events.recv() => match event {
-                Ok(event) => {
-                    if !all && event.kind.starts_with("client_") {
-                        continue;
-                    }
-                    if !event_kind_matches(&kinds, &event.kind) {
-                        continue;
-                    }
-                    if session_filter
-                        .as_ref()
-                        .is_some_and(|session| event.session.as_ref() != Some(session))
-                    {
-                        continue;
-                    }
-                    if pane_filter
-                        .as_ref()
-                        .is_some_and(|pane| event.pane.as_ref() != Some(pane))
-                    {
-                        continue;
-                    }
-                    if let Some(window) = window_filter.as_ref() {
-                        let event_window = event.window.clone().or_else(|| {
-                            match (event.session.as_ref(), event.pane.as_ref()) {
-                                (Some(session), Some(pane)) => {
-                                    window_for_pane(&state, session, pane)
-                                }
-                                _ => None,
-                            }
-                        });
-                        if event_window.as_ref() != Some(window) {
+                    Ok((event, frame)) => {
+                        if dedupe_live && event.sequence != 0 && event.sequence <= last_sequence {
                             continue;
                         }
+                        if event.sequence != 0 {
+                            last_sequence = last_sequence.max(event.sequence);
+                        }
+                        if !filter.matches_event(&state, &event) {
+                            continue;
+                        }
+                        if outgoing.send(frame).await.is_err() {
+                            break;
+                        }
                     }
-                    let Ok(frame) = cached_event_frame(&state, &event) else {
-                        continue;
-                    };
-                    if outgoing.try_send(frame).is_err() {
-                        break;
+                    Err(broadcast::error::RecvError::Closed) => break,
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        let lagged_after = last_sequence;
+                        let sync = state
+                            .event_journal
+                            .lock()
+                            .unwrap()
+                            .sync_after_filtered(lagged_after, |entry| {
+                                filter.includes_journal_entry(entry)
+                            });
+                        last_sequence = sync.latest_sequence;
+                        if sync.reset
+                            && let Ok(frame) = sync_control_frame(
+                                "sync_reset",
+                                serde_json::json!({
+                                    "requested_after_seq": lagged_after,
+                                    "oldest_sequence": sync.oldest_sequence,
+                                    "latest_sequence": sync.latest_sequence,
+                                }),
+                            )
+                            && outgoing.send(frame).await.is_err()
+                        {
+                            return;
+                        }
+                        let Some(recovered) = replay_journal_entries(
+                            &state,
+                            &filter,
+                            &sync.entries,
+                            &outgoing,
+                            event_batch_zstd,
+                        )
+                        .await
+                        else {
+                            return;
+                        };
+                        if let Ok(frame) = sync_control_frame(
+                            "sync_recovered",
+                            serde_json::json!({
+                                "recovered": recovered,
+                                "latest_sequence": sync.latest_sequence,
+                            }),
+                        ) {
+                            let _ = outgoing.send(frame).await;
+                        }
                     }
                 }
-                Err(broadcast::error::RecvError::Closed) => break,
-                Err(broadcast::error::RecvError::Lagged(_)) => {}
-            }
             }
         }
     });
@@ -7512,6 +7999,28 @@ fn snapshot_checkpoint(state: &Arc<ServerState>, session_id: &SessionId) -> Opti
 }
 
 pub async fn render_attached(
+    state: Arc<ServerState>,
+    session_id: SessionId,
+    attachment_id: u64,
+    outgoing: mpsc::Sender<Frame>,
+    snapshot_lz4: bool,
+    snapshot_zstd: bool,
+    snapshot_delta: bool,
+) {
+    let cleanup_state = Arc::clone(&state);
+    render_attached_inner(
+        state,
+        session_id,
+        outgoing,
+        snapshot_lz4,
+        snapshot_zstd,
+        snapshot_delta,
+    )
+    .await;
+    unregister_attachment(&cleanup_state, attachment_id);
+}
+
+async fn render_attached_inner(
     state: Arc<ServerState>,
     session_id: SessionId,
     outgoing: mpsc::Sender<Frame>,
@@ -7793,32 +8302,41 @@ mod tests {
     #[tokio::test]
     async fn event_broadcasts_share_one_event_allocation() {
         let temp = tempfile::tempdir().unwrap();
-        let state = Arc::new(ServerState::new(
+        let state = Arc::new(ServerState::new_with_event_journal(
             temp.path().to_path_buf(),
             "test".into(),
             "token".into(),
             100,
             chrono::Utc::now(),
             Duration::from_millis(30_000),
+            crate::journal::EventJournalOptions::default(),
         ));
         let mut first = state.events.subscribe();
         let mut second = state.events.subscribe();
         state.event_for("test_event", None, None, None, serde_json::Value::Null);
         let first = first.recv().await.unwrap();
         let second = second.recv().await.unwrap();
-        assert!(Arc::ptr_eq(&first, &second));
+        assert!(Arc::ptr_eq(&first.0, &second.0));
+        let journaled = state
+            .event_journal
+            .lock()
+            .unwrap()
+            .frame_for_sequence(1)
+            .unwrap();
+        assert_eq!(first.1.payload, journaled.payload);
     }
 
     #[test]
     fn snapshot_frames_are_shared_by_session_dirty_version() {
         let temp = tempfile::tempdir().unwrap();
-        let state = Arc::new(ServerState::new(
+        let state = Arc::new(ServerState::new_with_event_journal(
             temp.path().to_path_buf(),
             "test".into(),
             "token".into(),
             100,
             chrono::Utc::now(),
             Duration::from_millis(30_000),
+            crate::journal::EventJournalOptions::default(),
         ));
         let session = SessionId::new();
         let snapshot = Snapshot {
@@ -8522,13 +9040,14 @@ mod tests {
     #[test]
     fn numeric_window_short_ids_resolve_before_positions() {
         let temp = tempfile::tempdir().unwrap();
-        let state = std::sync::Arc::new(ServerState::new(
+        let state = std::sync::Arc::new(ServerState::new_with_event_journal(
             temp.path().to_path_buf(),
             "tcp://127.0.0.1:1".into(),
             "token".into(),
             100,
             chrono::Utc::now(),
             Duration::from_millis(30_000),
+            crate::journal::EventJournalOptions::default(),
         ));
         let pane: PaneId = "pane:test".parse().unwrap();
         let window: WindowId = "window:00000000-0000-0000-0000-000000123456"
@@ -8580,17 +9099,31 @@ mod tests {
     #[tokio::test]
     async fn subscriptions_stop_when_client_channel_closes() {
         let temp = tempfile::tempdir().unwrap();
-        let state = std::sync::Arc::new(ServerState::new(
+        let state = std::sync::Arc::new(ServerState::new_with_event_journal(
             temp.path().to_path_buf(),
             "tcp://127.0.0.1:1".into(),
             "token".into(),
             100,
             chrono::Utc::now(),
             Duration::from_millis(30_000),
+            crate::journal::EventJournalOptions::default(),
         ));
         let before = state.events.receiver_count();
         let (outgoing, incoming) = mpsc::channel(1);
-        subscribe_events(state.clone(), None, None, None, false, Vec::new(), outgoing).unwrap();
+        subscribe_events(
+            state.clone(),
+            EventSubscriptionSpec {
+                session: None,
+                pane: None,
+                window: None,
+                all: false,
+                kinds: Vec::new(),
+                since_seq: None,
+                event_batch_zstd: false,
+            },
+            outgoing,
+        )
+        .unwrap();
         assert_eq!(state.events.receiver_count(), before + 1);
 
         drop(incoming);
