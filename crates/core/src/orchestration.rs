@@ -666,6 +666,15 @@ pub struct ContextEntry {
     pub updated_at: DateTime<Utc>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ContextEntrySummary {
+    pub key: SharedText,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_worker: Option<WorkerId>,
+    pub version: u64,
+    pub updated_at: DateTime<Utc>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SharedContext {
     #[serde(default, skip_serializing_if = "Option::is_none")]

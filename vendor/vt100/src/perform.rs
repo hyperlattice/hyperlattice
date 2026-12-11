@@ -46,10 +46,8 @@ impl<CB: crate::callbacks::Callbacks> WrappedScreen<CB> {
 
 impl<CB: crate::callbacks::Callbacks> vte::Perform for WrappedScreen<CB> {
     fn print_ascii(&mut self, text: &str) {
-        if self.printable.len() + text.len() > self.printable.capacity() {
-            self.flush_printable();
-        }
-        self.printable.extend_from_slice(text.as_bytes());
+        self.flush_printable();
+        self.screen.text_ascii_batch(text.as_bytes());
     }
 
     fn print_ascii_large(&mut self, text: &str) {
@@ -115,7 +113,10 @@ impl<CB: crate::callbacks::Callbacks> vte::Perform for WrappedScreen<CB> {
                     self.screen.lf();
                 }
                 b'M' => self.screen.ri(),
-                b'c' => self.screen.ris(),
+                b'c' => {
+                    self.screen.ris();
+                    self.callbacks.full_reset(&mut self.screen);
+                }
                 b'g' => self.callbacks.visual_bell(&mut self.screen),
                 _ => {
                     self.callbacks.unhandled_escape(

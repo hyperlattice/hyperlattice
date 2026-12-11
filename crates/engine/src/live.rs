@@ -152,7 +152,7 @@ struct Swap {
 enum Job {
     Reading(AccountId, u64, Result<Reading, Failure>),
     Login(AccountId, bool, Result<(), &'static str>),
-    History(SessionId, u64, Result<Vec<AgentEvent>, String>),
+    History(SessionId, u64, Result<Vec<AgentEvent>, String>, bool),
     HistoryBatchComplete,
     HistoryCounts(Vec<(SessionId, Result<usize, String>)>),
     PromptCommands(SessionId, Vec<PromptCommand>),
@@ -1034,6 +1034,27 @@ impl Live {
                     format!("Working directory changed to {}.", cwd.display()),
                 );
             }
+            EngineCommand::MoveSession { session, project } => {
+                let Some(root) = self
+                    .projects
+                    .get(&project)
+                    .map(|project| project.root.clone())
+                else {
+                    return self.notice(NoticeLevel::Warning, "The project no longer exists.");
+                };
+                self.close_agent(session);
+                self.update(session, |meta| {
+                    meta.project = project;
+                    meta.cwd = root.clone();
+                    meta.branch = None;
+                    meta.worktree = false;
+                });
+                self.emit_prompt_commands(session);
+                self.notice(
+                    NoticeLevel::Info,
+                    format!("Chat moved to {}.", root.display()),
+                );
+            }
             EngineCommand::SwitchAccount { session, account } => {
                 if self.provider_of(account).is_none() {
                     return self.notice(NoticeLevel::Warning, "That account is unavailable.");
@@ -1160,6 +1181,7 @@ impl Live {
                 self.emit(EngineEvent::History {
                     session: id,
                     events,
+                    complete: true,
                 });
             }
             EngineCommand::AddAccount {
@@ -1263,6 +1285,19 @@ impl Live {
             }
             EngineCommand::RefreshPromptCommands { session } => self.emit_prompt_commands(session),
             EngineCommand::LoadHistory { session } => self.load_history(session, None),
+            EngineCommand::LoadHistoryComplete { session } => {
+                self.load_history_inner(
+                    session,
+                    HistoryLoadOptions {
+                        truncate_turn: None,
+                        query: None,
+                        cache_events: true,
+                        tool_content: true,
+                        prompt_commands: false,
+                        complete: true,
+                    },
+                );
+            }
             EngineCommand::LoadHistoryUncached {
                 session,
                 tool_content,
@@ -1729,12 +1764,13 @@ impl Live {
                             .map(|turn| history::truncate(&events, turn))
                             .unwrap_or(events)
                     });
-                    Job::History(session, generation, result)
+                    Job::History(session, generation, result, complete)
                 });
             }
             Some((None, _)) => self.emit(EngineEvent::History {
                 session,
                 events: Vec::new(),
+                complete: true,
             }),
             None => {}
         }
@@ -1771,7 +1807,11 @@ impl Live {
                                 .unwrap_or(events)
                         });
                         let event = match result {
-                            Ok(events) => EngineEvent::History { session, events },
+                            Ok(events) => EngineEvent::History {
+                                session,
+                                events,
+                                complete: true,
+                            },
                             Err(error) => EngineEvent::HistoryError { session, error },
                         };
                         let _ = events.send(event);
@@ -2684,12 +2724,16 @@ impl Live {
                     }
                 }
             }
-            Job::History(session, generation, result) => {
+            Job::History(session, generation, result, complete) => {
                 if self.history_generation.get(&session).copied() != Some(generation) {
                     return;
                 }
                 match result {
-                    Ok(events) => self.emit(EngineEvent::History { session, events }),
+                    Ok(events) => self.emit(EngineEvent::History {
+                        session,
+                        events,
+                        complete,
+                    }),
                     Err(error) => {
                         self.emit(EngineEvent::HistoryError {
                             session,
@@ -3309,6 +3353,7 @@ mod tests {
             session,
             1,
             Ok(vec![AgentEvent::UserMessage("stale".into())]),
+            false,
         ));
         assert!(events.try_recv().is_err());
 
@@ -3316,10 +3361,11 @@ mod tests {
             session,
             2,
             Ok(vec![AgentEvent::UserMessage("fresh".into())]),
+            false,
         ));
         assert!(matches!(
             events.try_recv(),
-            Ok(EngineEvent::History { session: got, events: items })
+            Ok(EngineEvent::History { session: got, events: items, .. })
                 if got == session && items == vec![AgentEvent::UserMessage("fresh".into())]
         ));
     }
@@ -3330,11 +3376,64 @@ mod tests {
             test_live(mock_connector(Vec::new(), |_, _| async move {}));
         let session = SessionId::from_u128(1);
         live.history_generation.insert(session, 1);
-        live.complete(Job::History(session, 1, Err("read failed".into())));
+        live.complete(Job::History(session, 1, Err("read failed".into()), false));
         assert!(matches!(
             events.try_recv(),
             Ok(EngineEvent::HistoryError { session: got, error })
                 if got == session && error == "read failed"
+        ));
+    }
+
+    #[tokio::test]
+    async fn moving_a_session_switches_it_to_the_project_workspace() {
+        let (_data, mut live, mut events, _notices) =
+            test_live(mock_connector(Vec::new(), |_, _| async move {}));
+        let account = AccountSlot::CodexMain.id();
+        let session = SessionId::random();
+        let original = tempfile::tempdir().unwrap();
+        let target = tempfile::tempdir().unwrap();
+        let project = ProjectId::random();
+        live.projects.insert(
+            project,
+            Project {
+                id: project,
+                root: target.path().to_owned(),
+                name: "target".into(),
+            },
+        );
+        live.sessions.insert(
+            session,
+            Entry {
+                meta: SessionMeta {
+                    id: session,
+                    account,
+                    project: ProjectId::random(),
+                    title: "Move me".into(),
+                    cwd: original.path().to_owned(),
+                    branch: Some("worktree-branch".into()),
+                    updated_at: Utc::now(),
+                    archived: false,
+                    worktree: true,
+                    parent: None,
+                },
+                account,
+                native: None,
+                source: None,
+                fork: None,
+                history_cutoff: None,
+            },
+        );
+
+        live.handle(EngineCommand::MoveSession { session, project });
+
+        assert!(matches!(
+            events.try_recv(),
+            Ok(EngineEvent::SessionUpserted(meta))
+                if meta.id == session
+                    && meta.project == project
+                    && meta.cwd == target.path()
+                    && meta.branch.is_none()
+                    && !meta.worktree
         ));
     }
 

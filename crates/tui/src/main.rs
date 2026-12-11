@@ -7,10 +7,13 @@ use hl_core::{
 };
 use hl_engine::accounts;
 use hl_engine::fake::{self, FakeOptions};
+use hl_engine::history;
 use hl_engine::live::{self, LiveOptions};
 use hyperlattice::automation::{self, AutomationCommand};
 use hyperlattice::clipboard::{self, ClipboardEntry};
+use hyperlattice::context_cli::ContextCommand;
 use hyperlattice::headless::{self, Permission as ExecPermission};
+use hyperlattice::hosts;
 use hyperlattice::orchestrate::{OrchestrateCommand, OrchestrateContext};
 use hyperlattice::paths::{Launch, Paths, launch_dir};
 use hyperlattice::settings_transfer;
@@ -34,6 +37,13 @@ fn terminal_safe(text: &str) -> String {
             }
         })
         .collect()
+}
+
+fn project_id_matches(project: &hl_core::Project, wanted: &str) -> bool {
+    project.id.to_string().eq_ignore_ascii_case(wanted)
+        || history::legacy_project_id(&project.root)
+            .to_string()
+            .eq_ignore_ascii_case(wanted)
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -98,6 +108,11 @@ enum CliCommand {
         #[command(subcommand)]
         command: hl_mux::cli::MuxCommand,
     },
+    #[command(about = "Manage named remote mux hosts")]
+    Hosts {
+        #[command(subcommand)]
+        command: hosts::HostsCommand,
+    },
     #[command(about = "Coordinate multiple agent workers")]
     Orchestrate {
         #[command(subcommand)]
@@ -109,6 +124,11 @@ enum CliCommand {
         shell: clap_complete::Shell,
         #[arg(long, help = "Install completions for bash, fish, or zsh")]
         install: bool,
+    },
+    #[command(about = "Read and write shared orchestration context")]
+    Context {
+        #[command(subcommand)]
+        command: ContextCommand,
     },
     #[command(about = "Manage shared clipboard history", visible_alias = "clip")]
     Clipboard {
@@ -725,10 +745,17 @@ async fn run_cli(args: Args) -> Result<()> {
     match args.command {
         Some(CliCommand::Mux {
             command,
-            connection,
+            mut connection,
         }) => {
             let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
+            if let Some(host) = connection.host.take() {
+                connection.server = Some(hosts::resolve(&paths, &host)?);
+            }
             return hl_mux::cli::run_mux(paths.data.join("mux"), command, connection).await;
+        }
+        Some(CliCommand::Hosts { command }) => {
+            let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
+            return hosts::run(&paths, command).await;
         }
         Some(CliCommand::Orchestrate { command }) => {
             let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
@@ -772,6 +799,10 @@ async fn run_cli(args: Args) -> Result<()> {
                 )?;
             }
             return Ok(());
+        }
+        Some(CliCommand::Context { command }) => {
+            let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
+            return hyperlattice::context_cli::run(paths.data, command);
         }
         Some(CliCommand::Clipboard { command }) => {
             let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
@@ -885,12 +916,14 @@ async fn run_cli(args: Args) -> Result<()> {
                 .as_deref()
                 .and_then(|requested| std::fs::canonicalize(requested).ok());
             let project_matches = |project: &hl_core::Project, wanted: &str| {
-                project.id.to_string().eq_ignore_ascii_case(wanted)
+                project_id_matches(project, wanted)
                     || project.name.eq_ignore_ascii_case(wanted)
                     || wanted_project_path.as_ref().is_some_and(|path| {
-                        std::fs::canonicalize(&project.root)
-                            .unwrap_or_else(|_| project.root.clone())
-                            == *path
+                        hl_core::paths::equivalent(
+                            &std::fs::canonicalize(&project.root)
+                                .unwrap_or_else(|_| project.root.clone()),
+                            path,
+                        )
                     })
             };
             if let Some(wanted) = &wanted_project
@@ -991,7 +1024,9 @@ async fn run_cli(args: Args) -> Result<()> {
                     })?;
                     while !pending.is_empty() {
                         match timeout(Duration::from_secs(30), engine.events.recv()).await {
-                            Ok(Some(EngineEvent::History { session, events })) => {
+                            Ok(Some(EngineEvent::History {
+                                session, events, ..
+                            })) => {
                                 pending.remove(&session);
                                 let title_match =
                                     sessions.iter().find(|meta| meta.id == session).is_some_and(
@@ -1140,12 +1175,14 @@ async fn run_cli(args: Args) -> Result<()> {
                 .as_deref()
                 .and_then(|requested| std::fs::canonicalize(requested).ok());
             let project_matches = |project: &hl_core::Project, wanted: &str| {
-                project.id.to_string().eq_ignore_ascii_case(wanted)
+                project_id_matches(project, wanted)
                     || project.name.eq_ignore_ascii_case(wanted)
                     || wanted_project_path.as_ref().is_some_and(|path| {
-                        std::fs::canonicalize(&project.root)
-                            .unwrap_or_else(|_| project.root.clone())
-                            == *path
+                        hl_core::paths::equivalent(
+                            &std::fs::canonicalize(&project.root)
+                                .unwrap_or_else(|_| project.root.clone()),
+                            path,
+                        )
                     })
             };
             if let Some(wanted) = &wanted_project
@@ -2027,9 +2064,9 @@ async fn run_cli(args: Args) -> Result<()> {
                         .projects
                         .iter()
                         .filter(|project| {
-                            project.id.to_string().eq_ignore_ascii_case(wanted)
+                            project_id_matches(project, wanted)
                                 || project.name.eq_ignore_ascii_case(wanted)
-                                || project.root == wanted_path
+                                || hl_core::paths::equivalent(&project.root, &wanted_path)
                         })
                         .map(|project| project.id)
                         .collect()
@@ -2125,7 +2162,9 @@ async fn run_cli(args: Args) -> Result<()> {
             }
             while !pending.is_empty() {
                 match timeout(Duration::from_secs(30), engine.events.recv()).await {
-                    Ok(Some(EngineEvent::History { session, events })) => {
+                    Ok(Some(EngineEvent::History {
+                        session, events, ..
+                    })) => {
                         let Some(meta) = pending.remove(&session) else {
                             continue;
                         };
@@ -2319,6 +2358,7 @@ async fn run_cli(args: Args) -> Result<()> {
                         Ok(Some(EngineEvent::History {
                             session: id,
                             events,
+                            ..
                         })) if id == meta.id => break events,
                         Ok(Some(EngineEvent::HistoryError { session: id, error }))
                             if id == meta.id =>
@@ -2694,7 +2734,7 @@ fn snippet_at(text: &str, query: &str) -> Option<String> {
 
 fn session_search_cache_key(query: &str, sessions: &[&SessionMeta], engine: EngineKind) -> String {
     let mut hash = Sha256::new();
-    hash.update(b"hyperlattice-session-search-v2\0");
+    hash.update(b"hyperlattice-session-search-v3\0");
     hash.update(match engine {
         EngineKind::Live => b"live\0".as_slice(),
         EngineKind::Fake => b"fake\0".as_slice(),
@@ -3667,10 +3707,27 @@ fn run_cursor_cli_login(no_open_browser: bool) -> Result<()> {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn project_selectors_accept_legacy_unicode_ids() {
+        let root = PathBuf::from("/tmp/e\u{301}");
+        let project = hl_core::Project {
+            id: history::project_id(&root),
+            root: root.clone(),
+            name: "project".into(),
+        };
+        assert!(project_id_matches(
+            &project,
+            &history::legacy_project_id(&root).to_string()
+        ));
+        assert!(project_id_matches(&project, &project.id.to_string()));
+    }
+
     #[test]
     fn transcript_search_normalizes_unicode_case_on_both_sides() {
         let event = hl_core::AgentEvent::UserMessage("une école publique".into());
         assert!(hl_core::event_matches_search(&event, "ÉCOLE"));
+        assert!(hl_core::event_matches_search(&event, "ecole"));
     }
 
     #[test]
@@ -3699,6 +3756,10 @@ mod tests {
         );
         assert_eq!(
             snippet_at("aller au CAFÉ maintenant", "café").as_deref(),
+            Some("aller au CAFÉ maintenant")
+        );
+        assert_eq!(
+            snippet_at("aller au CAFÉ maintenant", "cafe").as_deref(),
             Some("aller au CAFÉ maintenant")
         );
         assert_eq!(

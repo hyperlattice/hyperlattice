@@ -1,7 +1,9 @@
 use crate::model::{PaneId, PaneStatus, Rect};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
+use std::collections::HashMap;
 
 pub const SNAPSHOT_MAGIC: &[u8; 4] = b"HMX1";
+pub const SNAPSHOT_DELTA_MAGIC: &[u8; 4] = b"HMD1";
 
 #[derive(Clone, Debug)]
 pub struct SnapshotPane {
@@ -26,6 +28,76 @@ pub struct Snapshot {
     pub panes: Vec<SnapshotPane>,
 }
 
+pub fn compress_encoded_snapshot(encoded: &[u8]) -> Bytes {
+    Bytes::from(lz4_flex::block::compress_prepend_size(encoded))
+}
+
+pub fn decode_snapshot_lz4(encoded: &[u8]) -> Option<Bytes> {
+    let (size, _) = lz4_flex::block::uncompressed_size(encoded).ok()?;
+    if size > crate::wire::MAX_FRAME {
+        return None;
+    }
+    lz4_flex::block::decompress_size_prepended(encoded)
+        .ok()
+        .map(Bytes::from)
+}
+
+pub fn snapshot_zstd_compressor() -> Option<zstd::bulk::Compressor<'static>> {
+    let mut compressor = zstd::bulk::Compressor::new(1).ok()?;
+    compressor
+        .set_parameter(zstd::zstd_safe::CParameter::WindowLog(
+            crate::wire::ZSTD_WINDOW_LOG,
+        ))
+        .ok()?;
+    Some(compressor)
+}
+
+pub fn compress_encoded_snapshot_zstd_with(
+    compressor: &mut zstd::bulk::Compressor<'static>,
+    encoded: &[u8],
+) -> Option<Bytes> {
+    let mut compressed = Vec::with_capacity(encoded.len().saturating_sub(1));
+    compressor
+        .compress_to_buffer(encoded, &mut compressed)
+        .ok()?;
+    Some(Bytes::from(compressed))
+}
+
+pub fn compress_encoded_snapshot_zstd(encoded: &[u8]) -> Option<Bytes> {
+    compress_encoded_snapshot_zstd_with(&mut snapshot_zstd_compressor()?, encoded)
+}
+
+pub fn decode_snapshot_zstd_with(
+    decompressor: &mut zstd::bulk::Decompressor<'_>,
+    encoded: &[u8],
+) -> Option<Bytes> {
+    crate::wire::decode_zstd_frame_with(decompressor, encoded, crate::wire::MAX_FRAME)
+        .map(Bytes::from)
+}
+
+pub fn decode_snapshot_zstd(encoded: &[u8]) -> Option<Bytes> {
+    crate::wire::decode_zstd_frame(encoded, crate::wire::MAX_FRAME).map(Bytes::from)
+}
+
+fn put_status(out: &mut BytesMut, status: &PaneStatus) {
+    out.put_u8(match status {
+        PaneStatus::Running => 0,
+        PaneStatus::Exited(_) => 1,
+        PaneStatus::Closed => 2,
+    });
+}
+
+fn take_status(data: &mut &[u8]) -> Option<PaneStatus> {
+    if data.remaining() < 1 {
+        return None;
+    }
+    Some(match data.get_u8() {
+        0 => PaneStatus::Running,
+        1 => PaneStatus::Exited(0),
+        _ => PaneStatus::Closed,
+    })
+}
+
 pub fn encode_snapshot(snapshot: &Snapshot) -> Bytes {
     let mut out = BytesMut::new();
     out.extend_from_slice(SNAPSHOT_MAGIC);
@@ -42,11 +114,7 @@ pub fn encode_snapshot(snapshot: &Snapshot) -> Bytes {
         out.put_u16_le(pane.rect.cols);
         out.put_u16_le(pane.rect.rows);
         out.put_u8(u8::from(pane.focused));
-        out.put_u8(match pane.status {
-            PaneStatus::Running => 0,
-            PaneStatus::Exited(_) => 1,
-            PaneStatus::Closed => 2,
-        });
+        put_status(&mut out, &pane.status);
         out.put_u16_le(pane.cursor_row);
         out.put_u16_le(pane.cursor_col);
         out.put_u8(u8::from(pane.cursor_visible));
@@ -75,6 +143,143 @@ fn take_string(data: &mut &[u8]) -> Option<String> {
     }
     let bytes = data.copy_to_bytes(len);
     String::from_utf8(bytes.to_vec()).ok()
+}
+
+fn snapshot_structure_matches(previous: &Snapshot, current: &Snapshot) -> bool {
+    previous.cols == current.cols
+        && previous.rows == current.rows
+        && previous.session_label == current.session_label
+        && previous.window_label == current.window_label
+        && previous.panes.len() == current.panes.len()
+        && previous
+            .panes
+            .iter()
+            .zip(&current.panes)
+            .all(|(previous, current)| {
+                previous.id == current.id
+                    && previous.rect == current.rect
+                    && previous.rows.len() == current.rows.len()
+            })
+}
+
+pub fn encode_snapshot_delta(previous: &Snapshot, current: &Snapshot) -> Option<Bytes> {
+    if !snapshot_structure_matches(previous, current) {
+        return None;
+    }
+    let mut out = BytesMut::new();
+    out.extend_from_slice(SNAPSHOT_DELTA_MAGIC);
+    out.put_u64_le(previous.revision);
+    out.put_u64_le(current.revision);
+    out.put_u16_le(current.panes.len() as u16);
+    for (previous_pane, current_pane) in previous.panes.iter().zip(&current.panes) {
+        let previous_positions: HashMap<&[u8], usize> = previous_pane
+            .rows
+            .iter()
+            .enumerate()
+            .map(|(index, row)| (row.as_ref(), index))
+            .collect();
+        put_string(&mut out, current_pane.id.as_str());
+        out.put_u8(u8::from(current_pane.focused));
+        put_status(&mut out, &current_pane.status);
+        out.put_u16_le(current_pane.cursor_row);
+        out.put_u16_le(current_pane.cursor_col);
+        out.put_u8(u8::from(current_pane.cursor_visible));
+        out.put_u8(u8::from(current_pane.input_locked));
+        out.put_u16_le(current_pane.rows.len() as u16);
+        for (row_index, row) in current_pane.rows.iter().enumerate() {
+            if previous_pane.rows[row_index] == *row {
+                out.put_u8(0);
+            } else if let Some(copy_from) = previous_positions.get(row.as_ref()) {
+                out.put_u8(1);
+                out.put_u16_le(*copy_from as u16);
+            } else {
+                out.put_u8(2);
+                out.put_u32_le(row.len() as u32);
+                out.extend_from_slice(row);
+            }
+        }
+    }
+    Some(out.freeze())
+}
+
+pub fn apply_snapshot_delta(previous: &Snapshot, mut bytes: &[u8]) -> Option<Snapshot> {
+    if bytes.remaining() < 4 || &bytes[..4] != SNAPSHOT_DELTA_MAGIC {
+        return None;
+    }
+    bytes.advance(4);
+    if bytes.remaining() < 18 {
+        return None;
+    }
+    let base_revision = bytes.get_u64_le();
+    if base_revision != previous.revision {
+        return None;
+    }
+    let revision = bytes.get_u64_le();
+    let pane_count = usize::from(bytes.get_u16_le());
+    if pane_count != previous.panes.len() {
+        return None;
+    }
+    let mut next = previous.clone();
+    next.revision = revision;
+    for pane_index in 0..pane_count {
+        let id: crate::model::PaneId = take_string(&mut bytes)?.parse().ok()?;
+        if id != next.panes.get(pane_index)?.id {
+            return None;
+        }
+        if bytes.remaining() < 10 {
+            return None;
+        }
+        let focused = bytes.get_u8() != 0;
+        let status = take_status(&mut bytes)?;
+        let cursor_row = bytes.get_u16_le();
+        let cursor_col = bytes.get_u16_le();
+        let cursor_visible = bytes.get_u8() != 0;
+        let input_locked = bytes.get_u8() != 0;
+        if bytes.remaining() < 2 {
+            return None;
+        }
+        let row_count = usize::from(bytes.get_u16_le());
+        let pane = next.panes.get_mut(pane_index)?;
+        if row_count != pane.rows.len() {
+            return None;
+        }
+        let old_rows = pane.rows.clone();
+        let mut rows = Vec::with_capacity(row_count);
+        for row_index in 0..row_count {
+            if bytes.remaining() < 1 {
+                return None;
+            }
+            match bytes.get_u8() {
+                0 => rows.push(old_rows[row_index].clone()),
+                1 => {
+                    if bytes.remaining() < 2 {
+                        return None;
+                    }
+                    let copy_from = usize::from(bytes.get_u16_le());
+                    rows.push(old_rows.get(copy_from)?.clone());
+                }
+                2 => {
+                    if bytes.remaining() < 4 {
+                        return None;
+                    }
+                    let len = bytes.get_u32_le() as usize;
+                    if bytes.remaining() < len {
+                        return None;
+                    }
+                    rows.push(bytes.copy_to_bytes(len));
+                }
+                _ => return None,
+            }
+        }
+        pane.focused = focused;
+        pane.status = status;
+        pane.cursor_row = cursor_row;
+        pane.cursor_col = cursor_col;
+        pane.cursor_visible = cursor_visible;
+        pane.input_locked = input_locked;
+        pane.rows = rows;
+    }
+    Some(next)
 }
 
 pub fn decode_snapshot(mut bytes: &[u8]) -> Option<Snapshot> {
@@ -107,11 +312,7 @@ pub fn decode_snapshot(mut bytes: &[u8]) -> Option<Snapshot> {
             rows: bytes.get_u16_le(),
         };
         let focused = bytes.get_u8() != 0;
-        let status = match bytes.get_u8() {
-            0 => PaneStatus::Running,
-            1 => PaneStatus::Exited(0),
-            _ => PaneStatus::Closed,
-        };
+        let status = take_status(&mut bytes)?;
         let cursor_row = bytes.get_u16_le();
         let cursor_col = bytes.get_u16_le();
         let cursor_visible = bytes.get_u8() != 0;
@@ -695,6 +896,102 @@ mod tests {
     }
 
     #[test]
+    fn compressed_snapshot_roundtrip() {
+        let pane = SnapshotPane {
+            id: PaneId::new(),
+            rect: Rect {
+                x: 0,
+                y: 0,
+                cols: 80,
+                rows: 24,
+            },
+            focused: true,
+            status: PaneStatus::Running,
+            cursor_row: 0,
+            cursor_col: 0,
+            cursor_visible: true,
+            input_locked: false,
+            rows: vec![Bytes::from_static(b"terminal output")],
+        };
+        let snapshot = Snapshot {
+            revision: 3,
+            cols: 80,
+            rows: 24,
+            session_label: "session".into(),
+            window_label: "window".into(),
+            panes: vec![pane],
+        };
+        let encoded = encode_snapshot(&snapshot);
+        let compressed = compress_encoded_snapshot(&encoded);
+        assert_eq!(decode_snapshot_lz4(&compressed), Some(encoded.clone()));
+        let zstd_input = vec![b'x'; 32_768];
+        let compressed = compress_encoded_snapshot_zstd(&zstd_input).unwrap();
+        assert_eq!(
+            decode_snapshot_zstd(&compressed),
+            Some(Bytes::from(zstd_input))
+        );
+    }
+
+    fn delta_test_snapshot(revision: u64, rows: &[&'static [u8]], cursor_col: u16) -> Snapshot {
+        Snapshot {
+            revision,
+            cols: 80,
+            rows: 24,
+            session_label: "session".into(),
+            window_label: "window".into(),
+            panes: vec![SnapshotPane {
+                id: "pane-test".parse().unwrap(),
+                rect: Rect {
+                    x: 0,
+                    y: 0,
+                    cols: 80,
+                    rows: 24,
+                },
+                focused: true,
+                status: PaneStatus::Running,
+                cursor_row: 0,
+                cursor_col,
+                cursor_visible: true,
+                input_locked: false,
+                rows: rows.iter().map(|row| Bytes::from_static(row)).collect(),
+            }],
+        }
+    }
+
+    #[test]
+    fn snapshot_delta_roundtrip_reuses_scrolled_rows() {
+        let previous = delta_test_snapshot(7, &[b"one", b"two", b"three"], 0);
+        let current = delta_test_snapshot(8, &[b"two", b"three", b"four"], 4);
+        let delta = encode_snapshot_delta(&previous, &current).unwrap();
+        assert!(delta.len() < encode_snapshot(&current).len());
+        let decoded = apply_snapshot_delta(&previous, &delta).unwrap();
+        assert_eq!(encode_snapshot(&decoded), encode_snapshot(&current));
+    }
+
+    #[test]
+    fn snapshot_delta_rejects_truncated_frames_without_panicking() {
+        let previous = delta_test_snapshot(7, &[b"one", b"two", b"three"], 0);
+        let current = delta_test_snapshot(8, &[b"two", b"three", b"four"], 4);
+        let delta = encode_snapshot_delta(&previous, &current).unwrap();
+        for len in 0..delta.len() {
+            assert!(apply_snapshot_delta(&previous, &delta[..len]).is_none());
+        }
+    }
+
+    #[test]
+    fn snapshot_delta_rejects_structural_changes_and_wrong_base() {
+        let previous = delta_test_snapshot(7, &[b"one"], 0);
+        let mut current = delta_test_snapshot(8, &[b"one"], 0);
+        current.panes[0].rect.cols = 40;
+        assert!(encode_snapshot_delta(&previous, &current).is_none());
+
+        let current = delta_test_snapshot(8, &[b"two"], 0);
+        let delta = encode_snapshot_delta(&previous, &current).unwrap();
+        let wrong_base = delta_test_snapshot(6, &[b"one"], 0);
+        assert!(apply_snapshot_delta(&wrong_base, &delta).is_none());
+    }
+
+    #[test]
     fn snapshot_roundtrip() {
         let pane = SnapshotPane {
             id: PaneId::new(),
@@ -794,6 +1091,25 @@ mod tests {
         assert!(text.contains("one"));
         assert!(text.contains("five"));
         assert!(text.find("one").unwrap() < text.find("five").unwrap());
+    }
+
+    #[test]
+    fn capture_unwraps_softwrapped_scrollback_without_stale_cells() {
+        let alphabet = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+        let total = 32 * 1024;
+        let bytes: Vec<u8> = (0..total)
+            .map(|index| alphabet[index % alphabet.len()])
+            .collect();
+        let mut parser = vt100::Parser::new(24, 80, 128);
+        for chunk in bytes.chunks(8192) {
+            parser.process(chunk);
+        }
+        let expected = String::from_utf8(bytes).unwrap();
+        let captured = capture_text(parser.screen(), false, true);
+        let captured = captured.trim_end_matches('\n');
+        let tail = &expected[expected.len() - captured.len()..];
+        assert_eq!(captured, tail);
+        assert!(captured.len() < 128 * 80 + 24 * 80);
     }
 
     #[test]

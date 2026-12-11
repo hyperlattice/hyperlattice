@@ -1,7 +1,8 @@
 use hl_engine::cloud::{
-    CloudSessionDirectory, CloudWorkerCache, CloudWorkerCacheSet, CreateSessionRequest,
-    DevinCloudApi, DevinCloudBackend, DevinSessionStatus, DevinSessionStatusDetail, MessageTail,
-    SessionsQuery, SessionsSyncState, WorkerPollOutcome, WorkerStatusSnapshot,
+    CloudFleetDriver, CloudSessionDirectory, CloudWorkerCache, CloudWorkerCacheSet,
+    CreateSessionRequest, DevinCloudApi, DevinCloudBackend, DevinSessionStatus,
+    DevinSessionStatusDetail, MessageTail, SessionsQuery, SessionsSyncState, WorkerPollOutcome,
+    WorkerStatusSnapshot,
 };
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -235,6 +236,77 @@ async fn api_client_constructs_and_executes_session_requests() {
         serde_json::from_str::<serde_json::Value>(&requests[2].body).unwrap()["message"],
         "continue"
     );
+}
+
+#[tokio::test]
+async fn api_client_executes_archive_and_tag_lifecycle_requests() {
+    let archived = session_json(20).replace("\"is_archived\":false", "\"is_archived\":true");
+    let (base, requests, server) = start_server(vec![
+        Route {
+            method: "POST",
+            path: "/v3/organizations/org-test/sessions/devin-one/archive".into(),
+            status: 200,
+            body: archived,
+        },
+        Route {
+            method: "POST",
+            path: "/v3/organizations/org-test/sessions/devin-one/unarchive".into(),
+            status: 200,
+            body: session_json(21),
+        },
+        Route {
+            method: "POST",
+            path: "/v3/organizations/org-test/sessions/devin-one/tags".into(),
+            status: 200,
+            body: r#"{"tags":["orchestrator","run-1"]}"#.to_owned(),
+        },
+        Route {
+            method: "PUT",
+            path: "/v3/organizations/org-test/sessions/devin-one/tags".into(),
+            status: 200,
+            body: r#"{"tags":["run-2"]}"#.to_owned(),
+        },
+    ])
+    .await;
+    let client = DevinCloudApi::with_base_url(base, "org-test", "test-token").unwrap();
+
+    assert!(
+        client
+            .archive_session("devin-one")
+            .await
+            .unwrap()
+            .is_archived
+    );
+    assert!(
+        !client
+            .unarchive_session("devin-one")
+            .await
+            .unwrap()
+            .is_archived
+    );
+    assert_eq!(
+        client
+            .append_session_tags(
+                "devin-one",
+                &["orchestrator".to_owned(), "run-1".to_owned()]
+            )
+            .await
+            .unwrap(),
+        ["orchestrator", "run-1"]
+    );
+    assert_eq!(
+        client
+            .replace_session_tags("devin-one", &["run-2".to_owned()])
+            .await
+            .unwrap(),
+        ["run-2"]
+    );
+
+    let failures = server.await.unwrap();
+    assert!(failures.is_empty(), "{failures:?}");
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests[2].body, r#"{"tags":["orchestrator","run-1"]}"#);
+    assert_eq!(requests[3].body, r#"{"tags":["run-2"]}"#);
 }
 
 #[tokio::test]
@@ -473,6 +545,42 @@ async fn worker_polling_deduplicates_incremental_pages_and_skips_unchanged_statu
 }
 
 #[tokio::test]
+async fn session_directory_streaming_bounds_and_reports_oversized_sessions() {
+    let huge_title = "x".repeat(300 * 1024);
+    let huge = listed_session_json("devin-huge", 100).replacen(
+        "\"status\":\"running\"",
+        &format!("\"title\":\"{huge_title}\",\"status\":\"running\""),
+        1,
+    );
+    let page = format!(
+        r#"{{"items":[{},{}],"has_next_page":false,"end_cursor":null}}"#,
+        huge,
+        listed_session_json("devin-small", 101)
+    );
+    let sessions_path = "/v3/organizations/org-test/sessions?first=200";
+    let (base, _requests, server) = start_server(vec![Route {
+        method: "GET",
+        path: sessions_path.into(),
+        status: 200,
+        body: page,
+    }])
+    .await;
+    let client = DevinCloudApi::with_base_url(base, "org-test", "test-token").unwrap();
+    let mut state = SessionsSyncState::default();
+    let mut seen = Vec::new();
+    let stats = client
+        .scan_changed_sessions(&SessionsQuery::default(), &mut state, |session| {
+            seen.push(session.session_id);
+        })
+        .await
+        .unwrap();
+    assert_eq!(stats.sessions, 2);
+    assert_eq!(stats.oversized_sessions, 1);
+    assert_eq!(seen, ["devin-small"]);
+    assert!(server.await.unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn fleet_sync_uses_directory_snapshots_without_per_worker_status_requests() {
     let sessions_path = "/v3/organizations/org-test/sessions?first=200&is_archived=false";
     let first_page = format!(
@@ -564,7 +672,7 @@ async fn fleet_sync_uses_directory_snapshots_without_per_worker_status_requests(
         .unwrap();
     assert_eq!(second.directory.sessions, 1);
     assert_eq!(second.transcripts.len(), 1);
-    assert_eq!(second.transcripts[0].0, "devin-one");
+    assert_eq!(&*second.transcripts[0].0, "devin-one");
     let cache = caches.get("devin-one").unwrap();
     let ids: Vec<_> = cache
         .tail()
@@ -595,6 +703,52 @@ async fn fleet_sync_uses_directory_snapshots_without_per_worker_status_requests(
             .count(),
         1
     );
+}
+
+#[tokio::test]
+async fn transcript_sync_bounds_and_reports_oversized_message_objects() {
+    let huge_message = "x".repeat(128 * 1024);
+    let page = format!(
+        r#"{{"items":[{{"event_id":"huge","source":"devin","message":"{huge_message}","created_at":1}},{}],"has_next_page":false,"end_cursor":null}}"#,
+        message("small", 2)
+    );
+    let session_path = "/v3/organizations/org-test/sessions/devin-one";
+    let message_path = "/v3/organizations/org-test/sessions/devin-one/messages?first=200";
+    let (base, _requests, server) = start_server(vec![
+        Route {
+            method: "GET",
+            path: session_path.into(),
+            status: 200,
+            body: session_json(10),
+        },
+        Route {
+            method: "GET",
+            path: message_path.into(),
+            status: 200,
+            body: page,
+        },
+    ])
+    .await;
+    let client = DevinCloudApi::with_base_url(base, "org-test", "test-token").unwrap();
+    let mut cache = CloudWorkerCache::default();
+    let outcome = client
+        .poll_worker_tail("devin-one", &mut cache)
+        .await
+        .unwrap();
+    assert!(matches!(
+        outcome,
+        WorkerPollOutcome::Updated {
+            oversized_items: 1,
+            ..
+        }
+    ));
+    let ids: Vec<_> = cache
+        .tail()
+        .messages()
+        .map(|message| message.event_id.as_str())
+        .collect();
+    assert_eq!(ids, ["small"]);
+    assert!(server.await.unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -776,6 +930,146 @@ async fn fleet_sync_evicts_archived_workers_without_transcript_requests() {
     assert_eq!(requests.len(), 3);
     assert!(requests[0].path.contains("is_archived=false"));
     assert!(!requests[2].path.contains("is_archived="));
+}
+
+#[tokio::test]
+async fn fleet_driver_tracks_spawned_workers_before_directory_indexing() {
+    let sessions_path = "/v3/organizations/org-test/sessions";
+    let initial_scan_path = "/v3/organizations/org-test/sessions?first=200&is_archived=false";
+    let message_path = "/v3/organizations/org-test/sessions/devin-one/messages?first=200";
+    let empty_page = r#"{"items":[],"has_next_page":false,"end_cursor":null}"#.to_owned();
+    let messages = format!(
+        r#"{{"items":[{}],"has_next_page":false,"end_cursor":null,"total":null}}"#,
+        message("e1", 1)
+    );
+    let (base, _requests, server) = start_server(vec![
+        Route {
+            method: "POST",
+            path: sessions_path.into(),
+            status: 200,
+            body: session_json(100),
+        },
+        Route {
+            method: "GET",
+            path: initial_scan_path.into(),
+            status: 200,
+            body: empty_page,
+        },
+        Route {
+            method: "GET",
+            path: message_path.into(),
+            status: 200,
+            body: messages,
+        },
+    ])
+    .await;
+    let client = DevinCloudApi::with_base_url(base, "org-test", "test-token").unwrap();
+    let backend = DevinCloudBackend::new(Some(client), Default::default());
+    let mut driver = CloudFleetDriver::new(backend, SessionsQuery::default()).with_max_in_flight(1);
+
+    let spawn = driver.spawn_prompt("fix the flaky test").await.unwrap();
+    assert_eq!(spawn.session_id(), Some("devin-one"));
+    assert_eq!(driver.workers().count(), 1);
+    assert_eq!(
+        driver
+            .cache("devin-one")
+            .and_then(|cache| cache.status())
+            .map(|snapshot| snapshot.updated_at),
+        Some(100)
+    );
+
+    let sync = driver.sync().await.unwrap();
+    assert_eq!(sync.transcripts.len(), 1);
+    assert!(matches!(
+        sync.transcripts[0].1,
+        Ok(WorkerPollOutcome::Updated { .. })
+    ));
+    assert_eq!(
+        driver.cache("devin-one").unwrap().tail().len(),
+        1,
+        "spawned worker transcript should sync even before directory indexing"
+    );
+    let failures = server.await.unwrap();
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[tokio::test]
+async fn fleet_driver_configured_api_spawn_updates_projection() {
+    let sessions_path = "/v3/organizations/org-test/sessions";
+    let (base, requests, server) = start_server(vec![Route {
+        method: "POST",
+        path: sessions_path.into(),
+        status: 200,
+        body: session_json(100),
+    }])
+    .await;
+    let client = DevinCloudApi::with_base_url(base, "org-test", "test-token").unwrap();
+    let backend = DevinCloudBackend::new(Some(client), Default::default());
+    let mut driver = CloudFleetDriver::new(backend, SessionsQuery::default());
+    let mut request = CreateSessionRequest::new("fix the flaky test");
+    request.title = Some("flaky test".into());
+    request.tags = Some(vec!["orchestrated".into()]);
+    request.max_acu_limit = Some(25);
+
+    let session = driver.spawn_api_request(&request).await.unwrap();
+    assert_eq!(session.session_id, "devin-one");
+    assert_eq!(driver.workers().count(), 1);
+    assert!(driver.cache("devin-one").is_some());
+    let body = requests.lock().unwrap()[0].body.clone();
+    assert!(body.contains("\"title\":\"flaky test\""));
+    assert!(body.contains("\"max_acu_limit\":25"));
+    let failures = server.await.unwrap();
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn fleet_driver_reconciles_after_interactive_attach_exits() {
+    use hl_engine::cloud::DevinCloudCli;
+    use std::os::unix::fs::PermissionsExt;
+    let directory = tempfile::tempdir().unwrap();
+    let program = directory.path().join("mock-devin");
+    std::fs::write(&program, "#!/bin/sh\nexit 0\n").unwrap();
+    let mut permissions = std::fs::metadata(&program).unwrap().permissions();
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(&program, permissions).unwrap();
+
+    let initial_scan_path = "/v3/organizations/org-test/sessions?first=200&is_archived=false";
+    let message_path = "/v3/organizations/org-test/sessions/devin-one/messages?first=200";
+    let directory_page = format!(
+        r#"{{"items":[{}],"has_next_page":false,"end_cursor":null}}"#,
+        listed_session_json("devin-one", 100)
+    );
+    let messages = format!(
+        r#"{{"items":[{}],"has_next_page":false,"end_cursor":null,"total":null}}"#,
+        message("e1", 1)
+    );
+    let (base, _requests, server) = start_server(vec![
+        Route {
+            method: "GET",
+            path: initial_scan_path.into(),
+            status: 200,
+            body: directory_page,
+        },
+        Route {
+            method: "GET",
+            path: message_path.into(),
+            status: 200,
+            body: messages,
+        },
+    ])
+    .await;
+    let client = DevinCloudApi::with_base_url(base, "org-test", "test-token").unwrap();
+    let cli = DevinCloudCli::new(&program);
+    let backend = DevinCloudBackend::new(Some(client), cli);
+    let mut driver = CloudFleetDriver::new(backend, SessionsQuery::default());
+
+    let outcome = driver.attach_worker("devin-one").await.unwrap();
+    assert!(outcome.success);
+    assert_eq!(outcome.exit_code, Some(0));
+    assert_eq!(driver.cache("devin-one").unwrap().tail().len(), 1);
+    let failures = server.await.unwrap();
+    assert!(failures.is_empty(), "{failures:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

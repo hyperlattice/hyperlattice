@@ -1,6 +1,6 @@
 use hl_engine::cloud::{
-    CloudSessionDirectory, CloudWorkerCache, DevinMessage, DevinSessionStatus, MessagePageMetadata,
-    MessagePageParser, MessageTail, Page, WorkerStatusSnapshot,
+    CloudSessionDirectory, CloudWorkerCache, CloudWorkerCacheSet, DevinMessage, DevinSessionStatus,
+    MessagePageMetadata, MessagePageParser, MessageTail, Page, WorkerStatusSnapshot,
 };
 use std::fs::{self, File};
 use std::hint::black_box;
@@ -43,6 +43,10 @@ fn main() {
                 .unwrap_or(100),
             true,
         ),
+        "stream-naive" => stream_naive(),
+        "stream-optimized" => stream_optimized(),
+        "cache-lookup-naive" => cache_lookup(false),
+        "cache-lookup-optimized" => cache_lookup(true),
         "sessions-generate" => sessions_generate(
             args.get(2)
                 .map(PathBuf::from)
@@ -73,7 +77,7 @@ fn main() {
         ),
         _ => {
             eprintln!(
-                "usage: cloud_sync_bench generate <dir> | naive <full.json> [rounds] | naive-value <full.json> [rounds] | optimized <dir> [rounds] | optimized-steady <dir> [rounds] | sessions-generate <dir> | sessions-naive <dir> [rounds] | sessions-optimized <dir> [rounds] | sessions-optimized-steady <dir> [rounds]"
+                "usage: cloud_sync_bench generate <dir> | naive <full.json> [rounds] | naive-value <full.json> [rounds] | optimized <dir> [rounds] | optimized-steady <dir> [rounds] | stream-naive | stream-optimized | cache-lookup-naive | cache-lookup-optimized | sessions-generate <dir> | sessions-naive <dir> [rounds] | sessions-optimized <dir> [rounds] | sessions-optimized-steady <dir> [rounds]"
             );
             std::process::exit(2);
         }
@@ -225,6 +229,97 @@ fn optimized(dir: &Path, rounds: usize, steady_state: bool) -> Result<(), String
         "optimized mode={} rounds={rounds} backfill_messages={} incremental_bytes={incremental_bytes} kept_messages={} kept_bytes={} duplicates={} elapsed_ms={:.3}",
         if steady_state { "steady" } else { "active" },
         metadata.items_seen,
+        stats.kept_messages,
+        stats.kept_bytes,
+        stats.duplicate_messages,
+        start.elapsed().as_secs_f64() * 1000.0
+    );
+    Ok(())
+}
+
+fn stream_shape() -> (usize, usize, usize) {
+    (
+        usize_env("HL_STREAM_BENCH_MESSAGES", 1_000_000),
+        usize_env("HL_STREAM_BENCH_CHUNKS", 4),
+        usize_env("HL_STREAM_BENCH_CHUNK_LEN", 64),
+    )
+}
+
+fn cache_lookup(indexed: bool) -> Result<(), String> {
+    let workers = usize_env("HL_CACHE_BENCH_WORKERS", 20_000);
+    let rounds = usize_env("HL_CACHE_BENCH_ROUNDS", 10_000);
+    let mut caches = CloudWorkerCacheSet::default();
+    for index in 0..workers {
+        caches.ensure(&format!("devin-{index}"));
+    }
+    let needle = format!("devin-{}", workers - 1);
+    let start = Instant::now();
+    let mut found = 0usize;
+    for _ in 0..rounds {
+        let hit = if indexed {
+            caches.get(&needle).is_some()
+        } else {
+            caches
+                .workers()
+                .iter()
+                .find(|(session_id, _)| session_id.as_ref() == needle)
+                .is_some()
+        };
+        found += usize::from(hit);
+    }
+    black_box(found);
+    println!(
+        "cache_lookup indexed={indexed} workers={workers} rounds={rounds} found={found} elapsed_ms={:.3}",
+        start.elapsed().as_secs_f64() * 1000.0
+    );
+    Ok(())
+}
+
+fn stream_naive() -> Result<(), String> {
+    let start = Instant::now();
+    let (messages, chunks, chunk_len) = stream_shape();
+    let chunk = "x".repeat(chunk_len);
+    let mut retained = std::collections::HashMap::<String, String>::new();
+    for message in 0..messages {
+        let event_id = format!("acp:devin-bench:agent-message:message-{message}");
+        for _ in 0..chunks {
+            if let Some(text) = retained.get_mut(&event_id) {
+                text.push_str(&chunk);
+            } else {
+                retained.insert(event_id.clone(), chunk.clone());
+            }
+        }
+    }
+    let retained_bytes = retained
+        .iter()
+        .map(|(event_id, text)| event_id.len() + text.len())
+        .sum::<usize>();
+    let checksum = retained.len() ^ retained_bytes;
+    black_box((&retained, checksum));
+    println!(
+        "stream_naive messages={messages} chunks_per_message={chunks} chunk_len={chunk_len} retained_messages={} retained_bytes={retained_bytes} checksum={checksum} elapsed_ms={:.3}",
+        retained.len(),
+        start.elapsed().as_secs_f64() * 1000.0
+    );
+    Ok(())
+}
+
+fn stream_optimized() -> Result<(), String> {
+    let start = Instant::now();
+    let (messages, chunks, chunk_len) = stream_shape();
+    let chunk = "x".repeat(chunk_len);
+    let mut tail = MessageTail::new(128, 128 * 1024);
+    for message in 0..messages {
+        let event_id = format!("acp:devin-bench:agent-message:message-{message}");
+        for _ in 0..chunks {
+            tail.append_live(&event_id, hl_engine::cloud::MessageSource::Devin, &chunk, 0);
+        }
+    }
+    let stats = tail.stats();
+    let checksum = stats.kept_messages ^ stats.kept_bytes ^ stats.duplicate_messages;
+    black_box((&tail, checksum));
+    println!(
+        "stream_optimized messages={messages} chunks_per_message={chunks} chunk_len={chunk_len} retained_messages={} retained_bytes={} duplicates={} checksum={checksum} elapsed_ms={:.3}",
         stats.kept_messages,
         stats.kept_bytes,
         stats.duplicate_messages,

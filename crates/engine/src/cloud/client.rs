@@ -8,17 +8,18 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use std::fmt;
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 pub const DEFAULT_API_BASE: &str = "https://api.devin.ai";
 const MESSAGE_PAGE_SIZE: u32 = 200;
+const MAX_SESSION_OBJECT_BYTES: usize = 256 * 1024;
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct DevinCloudApi {
     base_url: String,
     org_id: String,
     token: String,
     timeout: Duration,
+    http: reqwest::Client,
 }
 
 impl fmt::Debug for DevinCloudApi {
@@ -59,11 +60,18 @@ impl DevinCloudApi {
         if token.trim().is_empty() {
             return Err(CloudError::InvalidConfiguration("Devin API token is empty"));
         }
+        let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|_| {
+                CloudError::InvalidConfiguration("could not initialize the Devin API transport")
+            })?;
         Ok(Self {
             base_url,
             org_id,
             token,
             timeout: Duration::from_secs(60),
+            http,
         })
     }
 
@@ -123,13 +131,18 @@ impl DevinCloudApi {
         &self,
         query: &SessionsQuery,
     ) -> Result<Page<DevinSession>, CloudError> {
+        self.request_json("GET", &self.sessions_page_url(query), None)
+            .await
+    }
+
+    fn sessions_page_url(&self, query: &SessionsQuery) -> String {
         let mut url = self.sessions_url();
         let encoded = encode_sessions_query(query);
         if !encoded.is_empty() {
             url.push('?');
             url.push_str(&encoded);
         }
-        self.request_json("GET", &url, None).await
+        url
     }
 
     pub async fn send_message(
@@ -150,6 +163,58 @@ impl DevinCloudApi {
     pub async fn terminate_session(&self, session_id: &str) -> Result<DevinSession, CloudError> {
         self.request_json("DELETE", &self.session_url(session_id), None)
             .await
+    }
+
+    pub async fn archive_session(&self, session_id: &str) -> Result<DevinSession, CloudError> {
+        let url = format!("{}/archive", self.session_url(session_id));
+        self.request_json("POST", &url, None).await
+    }
+
+    pub async fn unarchive_session(&self, session_id: &str) -> Result<DevinSession, CloudError> {
+        let url = format!("{}/unarchive", self.session_url(session_id));
+        self.request_json("POST", &url, None).await
+    }
+
+    pub async fn append_session_tags(
+        &self,
+        session_id: &str,
+        tags: &[String],
+    ) -> Result<Vec<String>, CloudError> {
+        self.update_session_tags("POST", session_id, tags).await
+    }
+
+    pub async fn replace_session_tags(
+        &self,
+        session_id: &str,
+        tags: &[String],
+    ) -> Result<Vec<String>, CloudError> {
+        self.update_session_tags("PUT", session_id, tags).await
+    }
+
+    async fn update_session_tags(
+        &self,
+        method: &str,
+        session_id: &str,
+        tags: &[String],
+    ) -> Result<Vec<String>, CloudError> {
+        if tags.len() > 50 {
+            return Err(CloudError::InvalidRequest(
+                "Devin sessions accept at most 50 tags",
+            ));
+        }
+        #[derive(serde::Serialize)]
+        struct TagsRequest<'a> {
+            tags: &'a [String],
+        }
+        #[derive(Deserialize)]
+        struct TagsResponse {
+            tags: Vec<String>,
+        }
+        let body = serde_json::to_vec(&TagsRequest { tags })
+            .map_err(|_| CloudError::InvalidRequest("could not encode session tags"))?;
+        let url = format!("{}/tags", self.session_url(session_id));
+        let response: TagsResponse = self.request_json(method, &url, Some(body)).await?;
+        Ok(response.tags)
     }
 
     pub async fn list_messages_page(
@@ -212,17 +277,21 @@ impl DevinCloudApi {
         let mut page_query = query;
         loop {
             page_query.after = after.clone();
-            let page = self.list_sessions(&page_query).await?;
+            let page = self
+                .stream_sessions_page(&page_query, &mut |session| {
+                    highest_updated_at = Some(
+                        highest_updated_at.map_or(session.updated_at, |current: i64| {
+                            current.max(session.updated_at)
+                        }),
+                    );
+                    visit(session);
+                })
+                .await?;
             stats.pages = stats.pages.saturating_add(1);
-            stats.sessions = stats.sessions.saturating_add(page.items.len());
-            for session in page.items {
-                highest_updated_at = Some(
-                    highest_updated_at.map_or(session.updated_at, |current: i64| {
-                        current.max(session.updated_at)
-                    }),
-                );
-                visit(session);
-            }
+            stats.sessions = stats.sessions.saturating_add(page.items_seen);
+            stats.oversized_sessions = stats
+                .oversized_sessions
+                .saturating_add(page.oversized_items);
             if page.has_next_page {
                 after = page.end_cursor;
                 if after.is_none() {
@@ -248,7 +317,7 @@ impl DevinCloudApi {
         &self,
         workers: I,
         max_in_flight: usize,
-    ) -> Vec<(String, Result<WorkerPollOutcome, CloudError>)>
+    ) -> Vec<(S, Result<WorkerPollOutcome, CloudError>)>
     where
         I: IntoIterator<Item = (S, &'a mut CloudWorkerCache)>,
         S: AsRef<str>,
@@ -256,12 +325,9 @@ impl DevinCloudApi {
         use futures_util::StreamExt as _;
 
         futures_util::stream::iter(workers)
-            .map(|(session_id, cache)| {
-                let session_id = session_id.as_ref().to_owned();
-                async move {
-                    let outcome = self.poll_worker_tail(&session_id, cache).await;
-                    (session_id, outcome)
-                }
+            .map(|(session_id, cache)| async move {
+                let outcome = self.poll_worker_tail(session_id.as_ref(), cache).await;
+                (session_id, outcome)
             })
             .buffer_unordered(max_in_flight.max(1))
             .collect()
@@ -299,6 +365,7 @@ impl DevinCloudApi {
         }
 
         let mut pages = 0usize;
+        let mut oversized_items = 0usize;
         let mut after = cache.message_cursor().map(str::to_owned);
         loop {
             let page_start = after.clone();
@@ -306,6 +373,7 @@ impl DevinCloudApi {
                 .stream_messages_page(session_id, page_start.as_deref(), cache.tail_mut())
                 .await?;
             pages = pages.saturating_add(1);
+            oversized_items = oversized_items.saturating_add(page.oversized_items);
             if page.has_next_page {
                 after = page.end_cursor.clone();
                 if after.is_none() {
@@ -322,6 +390,7 @@ impl DevinCloudApi {
         Ok(WorkerPollOutcome::Updated {
             snapshot,
             pages,
+            oversized_items,
             tail: cache.tail().stats(),
         })
     }
@@ -332,7 +401,7 @@ impl DevinCloudApi {
         &self,
         workers: I,
         max_in_flight: usize,
-    ) -> Vec<(String, Result<WorkerPollOutcome, CloudError>)>
+    ) -> Vec<(S, Result<WorkerPollOutcome, CloudError>)>
     where
         I: IntoIterator<Item = (S, WorkerStatusSnapshot, &'a mut CloudWorkerCache)>,
         S: AsRef<str>,
@@ -340,105 +409,89 @@ impl DevinCloudApi {
         use futures_util::StreamExt as _;
 
         futures_util::stream::iter(workers)
-            .map(|(session_id, snapshot, cache)| {
-                let session_id = session_id.as_ref().to_owned();
-                async move {
-                    let outcome = self
-                        .sync_worker_tail_snapshot(&session_id, snapshot, cache)
-                        .await;
-                    (session_id, outcome)
-                }
+            .map(|(session_id, snapshot, cache)| async move {
+                let outcome = self
+                    .sync_worker_tail_snapshot(session_id.as_ref(), snapshot, cache)
+                    .await;
+                (session_id, outcome)
             })
             .buffer_unordered(max_in_flight.max(1))
             .collect()
             .await
     }
 
-    /// Streams one message page directly from curl's stdout into the incremental
-    /// parser. Only the trailing HTTP status and the current JSON object are
-    /// held in memory; the response body itself is never materialized.
+    /// Streams one session-directory page directly into the incremental item
+    /// parser. Sessions are projected and passed to `visit` one object at a
+    /// time; neither the raw page nor the page's item vector is materialized.
+    async fn stream_sessions_page<F>(
+        &self,
+        query: &SessionsQuery,
+        visit: &mut F,
+    ) -> Result<MessagePageMetadata, CloudError>
+    where
+        F: FnMut(DevinSession),
+    {
+        use futures_util::StreamExt as _;
+
+        let response = self
+            .request("GET", &self.sessions_page_url(query), None)?
+            .send()
+            .await
+            .map_err(|_| CloudError::Transport("could not reach the Devin API"))?;
+        let status = response.status().as_u16();
+        if status != 200 {
+            let error_preview = response_bytes_bounded(response, 4096)
+                .await
+                .unwrap_or_default();
+            return Err(api_error(status, &error_preview));
+        }
+
+        let mut parser = MessagePageParser::with_item_limit(MAX_SESSION_OBJECT_BYTES);
+        let mut stream = response.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk
+                .map_err(|_| CloudError::Transport("could not read the Devin API response"))?;
+            parser.feed_items(&chunk, &mut |item| {
+                let session: DevinSession = sonic_rs::from_slice(item)
+                    .map_err(|error| format!("invalid session object: {error}"))?;
+                visit(session);
+                Ok(())
+            })?;
+        }
+        Ok(parser.finish()?)
+    }
+
+    /// Streams one message page directly into the incremental parser. Only the
+    /// current network chunk and JSON object are held in memory; the response
+    /// body itself is never materialized.
     pub async fn stream_messages_page(
         &self,
         session_id: &str,
         after: Option<&str>,
         tail: &mut MessageTail,
     ) -> Result<MessagePageMetadata, CloudError> {
+        use futures_util::StreamExt as _;
+
         let url = self.messages_url(session_id, after);
-        let authorization = format!("Authorization: Bearer {}\n", self.token);
-        let timeout = self.timeout.as_secs().max(1).to_string();
-        let protocol = if self.base_url.starts_with("https://") {
-            "=https"
-        } else {
-            "=http,https"
-        };
-        let mut child = crate::process::command(if cfg!(windows) { "curl.exe" } else { "curl" })
-            .args([
-                "--disable",
-                "--silent",
-                "--proto",
-                protocol,
-                "--max-time",
-                &timeout,
-                "--header",
-                "Accept: application/json",
-                "--header",
-                "@-",
-                "--write-out",
-                "\n%{http_code}",
-                &url,
-            ])
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|_| CloudError::Transport("could not start curl for the Devin API"))?;
-        let mut stdin = child.stdin.take().ok_or(CloudError::Transport(
-            "could not write the Devin API authorization",
-        ))?;
-        stdin
-            .write_all(authorization.as_bytes())
+        let response = self
+            .request("GET", &url, None)?
+            .send()
             .await
-            .map_err(|_| CloudError::Transport("could not write the Devin API authorization"))?;
-        drop(stdin);
-        let mut stdout = child.stdout.take().ok_or(CloudError::Transport(
-            "could not read the Devin API response",
-        ))?;
-        let mut parser = MessagePageParser::new();
-        let mut held = Vec::with_capacity(4096);
-        let mut error_preview = Vec::with_capacity(4096);
-        let mut chunk = [0u8; 16 * 1024];
-        loop {
-            let read = stdout
-                .read(&mut chunk)
-                .await
-                .map_err(|_| CloudError::Transport("could not read the Devin API response"))?;
-            if read == 0 {
-                break;
-            }
-            held.extend_from_slice(&chunk[..read]);
-            if error_preview.len() < 4096 {
-                let room = 4096 - error_preview.len();
-                error_preview.extend_from_slice(&chunk[..read.min(room)]);
-            }
-            if held.len() > 4 {
-                let split = held.len() - 4;
-                parser.feed(&held[..split], tail)?;
-                held.drain(..split);
-            }
-        }
-        let exit = child
-            .wait()
-            .await
-            .map_err(|_| CloudError::Transport("could not wait for the Devin API request"))?;
-        if !exit.success() {
-            return Err(CloudError::Transport("curl could not reach the Devin API"));
-        }
-        let status = parse_status_suffix(&held).ok_or(CloudError::InvalidResponse(
-            "missing Devin API status suffix",
-        ))?;
+            .map_err(|_| CloudError::Transport("could not reach the Devin API"))?;
+        let status = response.status().as_u16();
         if status != 200 {
+            let error_preview = response_bytes_bounded(response, 4096)
+                .await
+                .unwrap_or_default();
             return Err(api_error(status, &error_preview));
+        }
+
+        let mut parser = MessagePageParser::new();
+        let mut stream = response.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk
+                .map_err(|_| CloudError::Transport("could not read the Devin API response"))?;
+            parser.feed(&chunk, tail)?;
         }
         Ok(parser.finish()?)
     }
@@ -457,95 +510,43 @@ impl DevinCloudApi {
             .map_err(|_| CloudError::InvalidResponse("invalid Devin API JSON"))
     }
 
+    fn request(
+        &self,
+        method: &str,
+        url: &str,
+        body: Option<Vec<u8>>,
+    ) -> Result<reqwest::RequestBuilder, CloudError> {
+        let method = reqwest::Method::from_bytes(method.as_bytes())
+            .map_err(|_| CloudError::InvalidRequest("unsupported Devin API method"))?;
+        let request = self
+            .http
+            .request(method, url)
+            .bearer_auth(&self.token)
+            .header(reqwest::header::ACCEPT, "application/json")
+            .timeout(self.timeout);
+        Ok(if let Some(body) = body {
+            request
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(body)
+        } else {
+            request
+        })
+    }
+
     async fn request_bytes(
         &self,
         method: &str,
         url: &str,
         body: Option<Vec<u8>>,
     ) -> Result<(u16, Vec<u8>), CloudError> {
-        let authorization = format!("Authorization: Bearer {}\n", self.token);
-        let timeout = self.timeout.as_secs().max(1).to_string();
-        let protocol = if self.base_url.starts_with("https://") {
-            "=https"
-        } else {
-            "=http,https"
-        };
-        let mut command = crate::process::command(if cfg!(windows) { "curl.exe" } else { "curl" });
-        command
-            .args([
-                "--disable",
-                "--silent",
-                "--proto",
-                protocol,
-                "--max-time",
-                &timeout,
-                "--max-filesize",
-                "16777216",
-                "--header",
-                "Accept: application/json",
-                "--header",
-                "@-",
-                "--write-out",
-                "\n%{http_code}",
-                "--request",
-                method,
-                url,
-            ])
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .kill_on_drop(true);
-        let body_file = if let Some(body) = body {
-            use std::io::Write as _;
-            let mut file = tempfile::NamedTempFile::new()
-                .map_err(|_| CloudError::Transport("could not buffer the Devin API request"))?;
-            file.write_all(&body)
-                .map_err(|_| CloudError::Transport("could not buffer the Devin API request"))?;
-            command
-                .args([
-                    "--header",
-                    "Content-Type: application/json",
-                    "--data-binary",
-                ])
-                .arg(format!("@{}", file.path().display()));
-            Some(file)
-        } else {
-            None
-        };
-        command.stdin(std::process::Stdio::piped());
-        let mut child = command
-            .spawn()
-            .map_err(|_| CloudError::Transport("could not start curl for the Devin API"))?;
-        let mut stdin = child.stdin.take().ok_or(CloudError::Transport(
-            "could not write the Devin API authorization",
-        ))?;
-        stdin
-            .write_all(authorization.as_bytes())
+        let response = self
+            .request(method, url, body)?
+            .send()
             .await
-            .map_err(|_| CloudError::Transport("could not write the Devin API authorization"))?;
-        drop(stdin);
-        let output = child
-            .wait_with_output()
-            .await
-            .map_err(|_| CloudError::Transport("could not read the Devin API response"))?;
-        if !output.status.success() {
-            return Err(CloudError::Transport("curl could not reach the Devin API"));
-        }
-        let split = output
-            .stdout
-            .iter()
-            .rposition(|byte| *byte == b'\n')
-            .ok_or(CloudError::InvalidResponse(
-                "missing Devin API status suffix",
-            ))?;
-        let (body, status) = output.stdout.split_at(split);
-        let status = std::str::from_utf8(&status[1..])
-            .ok()
-            .and_then(|status| status.trim().parse::<u16>().ok())
-            .ok_or(CloudError::InvalidResponse(
-                "invalid Devin API status suffix",
-            ))?;
-        drop(body_file);
-        Ok((status, body.to_vec()))
+            .map_err(|_| CloudError::Transport("could not reach the Devin API"))?;
+        let status = response.status().as_u16();
+        let bytes = response_bytes_bounded(response, 16 * 1024 * 1024).await?;
+        Ok((status, bytes))
     }
 }
 
@@ -553,6 +554,7 @@ impl DevinCloudApi {
 pub struct SessionsSyncStats {
     pub pages: usize,
     pub sessions: usize,
+    pub oversized_sessions: usize,
     pub initial: bool,
 }
 
@@ -564,17 +566,49 @@ pub enum WorkerPollOutcome {
     Updated {
         snapshot: WorkerStatusSnapshot,
         pages: usize,
+        oversized_items: usize,
         tail: super::tail::TailStats,
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CloudStreamPromptState {
+    Unconfirmed,
+    Accepted,
+    Rejected,
+}
+
+impl std::fmt::Display for CloudStreamPromptState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unconfirmed => write!(f, "unconfirmed"),
+            Self::Accepted => write!(f, "accepted"),
+            Self::Rejected => write!(f, "rejected"),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CloudStreamSession {
+    pub prompt_index: usize,
+    pub session_id: String,
+    pub prompt_state: CloudStreamPromptState,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum CloudError {
     InvalidConfiguration(&'static str),
     InvalidRequest(&'static str),
     Transport(&'static str),
     InvalidResponse(&'static str),
-    Api { status: u16, message: String },
+    Stream {
+        message: String,
+        started_sessions: Vec<CloudStreamSession>,
+    },
+    Api {
+        status: u16,
+        message: String,
+    },
     MessageParse(String),
 }
 
@@ -587,6 +621,23 @@ impl fmt::Display for CloudError {
             Self::InvalidRequest(message) => write!(f, "invalid Devin Cloud request: {message}"),
             Self::Transport(message) => write!(f, "Devin Cloud transport failed: {message}"),
             Self::InvalidResponse(message) => write!(f, "invalid Devin Cloud response: {message}"),
+            Self::Stream {
+                message,
+                started_sessions,
+            } => {
+                write!(f, "Devin Cloud stream failed: {message}")?;
+                if !started_sessions.is_empty() {
+                    write!(f, "; started prompt indexes/session ids:")?;
+                    for session in started_sessions {
+                        write!(
+                            f,
+                            " {}/{}(prompt_state={})",
+                            session.prompt_index, session.session_id, session.prompt_state
+                        )?;
+                    }
+                }
+                Ok(())
+            }
             Self::Api { status, message } => {
                 write!(f, "Devin API returned HTTP {status}: {message}")
             }
@@ -601,6 +652,27 @@ impl From<super::tail::MessageParseError> for CloudError {
     fn from(error: super::tail::MessageParseError) -> Self {
         Self::MessageParse(error.to_string())
     }
+}
+
+async fn response_bytes_bounded(
+    response: reqwest::Response,
+    limit: usize,
+) -> Result<Vec<u8>, CloudError> {
+    use futures_util::StreamExt as _;
+
+    let mut bytes = Vec::new();
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk =
+            chunk.map_err(|_| CloudError::Transport("could not read the Devin API response"))?;
+        if bytes.len().saturating_add(chunk.len()) > limit {
+            return Err(CloudError::InvalidResponse(
+                "Devin API response exceeded the size limit",
+            ));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
 }
 
 #[derive(Deserialize)]
@@ -645,13 +717,6 @@ fn is_loopback_http_url(base_url: &str) -> bool {
         authority.split(':').next().unwrap_or_default()
     };
     host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost") || host == "::1"
-}
-
-fn parse_status_suffix(bytes: &[u8]) -> Option<u16> {
-    if bytes.len() != 4 || bytes[0] != b'\n' {
-        return None;
-    }
-    std::str::from_utf8(&bytes[1..]).ok()?.parse().ok()
 }
 
 fn path_segment(value: &str) -> String {
@@ -761,12 +826,5 @@ mod tests {
         assert!(encoded.contains("tags=one"));
         assert!(encoded.contains("tags=two"));
         assert!(encoded.contains("session_ids=devin-abc"));
-    }
-
-    #[test]
-    fn parses_write_out_status_suffix() {
-        assert_eq!(parse_status_suffix(b"\n200"), Some(200));
-        assert_eq!(parse_status_suffix(b"\n429"), Some(429));
-        assert_eq!(parse_status_suffix(b"x\n200"), None);
     }
 }

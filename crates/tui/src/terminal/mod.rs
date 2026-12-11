@@ -50,6 +50,15 @@ pub enum PaneKind {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PaneConnection {
+    Local,
+    Connecting,
+    Live,
+    Reconnecting,
+    Syncing,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PaneView {
     pub id: PaneId,
     pub kind: PaneKind,
@@ -62,6 +71,7 @@ pub enum Operation {
     Spawn {
         pane: PaneId,
         cwd: Option<PathBuf>,
+        host: Option<String>,
         rows: u16,
         cols: u16,
     },
@@ -76,7 +86,7 @@ pub enum Operation {
     },
     Acknowledge {
         pane: PaneId,
-        bytes: Vec<u8>,
+        bytes: bytes::Bytes,
     },
     Close(PaneId),
 }
@@ -106,6 +116,9 @@ struct Pane {
     session: Option<SessionId>,
     label: Option<String>,
     cwd: Option<PathBuf>,
+    host: Option<String>,
+    connection: PaneConnection,
+    scrollback: usize,
     parser: Option<vt100::Parser<Replies>>,
     ended: bool,
     pending_input: Vec<String>,
@@ -162,6 +175,9 @@ impl State {
             session: None,
             label: None,
             cwd: cx.model.active_session().map(|session| session.cwd.clone()),
+            host: None,
+            connection: PaneConnection::Local,
+            scrollback: SCROLLBACK,
             parser: None,
             ended: false,
             pending_input: Vec::new(),
@@ -208,8 +224,16 @@ pub enum Msg {
     },
     Output {
         pane: PaneId,
-        bytes: Vec<u8>,
+        bytes: bytes::Bytes,
         len: usize,
+    },
+    Resync {
+        pane: PaneId,
+        bytes: Vec<u8>,
+    },
+    Connection {
+        pane: PaneId,
+        connection: PaneConnection,
     },
     Exited(PaneId, Option<u32>),
     Drained(PaneId),
@@ -584,10 +608,9 @@ fn sync_layout(
         let Some(pane) = tab.panes.get_mut(pane_index) else {
             continue;
         };
+        pane.scrollback = scrollback_for_panes(pane_count);
         if let Some(parser) = &mut pane.parser {
-            parser
-                .screen_mut()
-                .set_scrollback_len(scrollback_for_panes(pane_count));
+            parser.screen_mut().set_scrollback_len(pane.scrollback);
         }
         let content = pane_content(pane.kind, pane_count, zoomed, place);
         if content.is_empty() || pane.kind == PaneKind::Chat {
@@ -607,12 +630,13 @@ fn sync_layout(
             pane.parser = Some(vt100::Parser::new_with_callbacks(
                 rows,
                 cols,
-                scrollback_for_panes(pane_count),
+                pane.scrollback,
                 Replies::default(),
             ));
             actions.push(effect(Operation::Spawn {
                 pane: pane.id,
                 cwd: pane.cwd.clone(),
+                host: pane.host.clone(),
                 rows,
                 cols,
             }));
@@ -779,8 +803,36 @@ fn search_scrollback(parser: &mut vt100::Parser<Replies>, query: &str) -> bool {
 
 fn terminal_hint() -> Action {
     Action::StatusNote(
-        "/spawn opens a shell or agent pane; /orchestrate controls worker panes".into(),
+        "/spawn [--node host] opens a shell or agent pane; /orchestrate controls worker panes"
+            .into(),
     )
+}
+
+fn parse_spawn_target(arg: Option<&str>) -> Result<(Option<String>, Option<String>), String> {
+    let Some(mut rest) = arg.map(str::trim).filter(|arg| !arg.is_empty()) else {
+        return Ok((None, None));
+    };
+    let mut host = None;
+    if let Some(after) = rest.strip_prefix("--node=") {
+        let end = after.find(char::is_whitespace).unwrap_or(after.len());
+        let name = &after[..end];
+        if name.is_empty() {
+            return Err("--node needs a host name".into());
+        }
+        host = Some(name.to_owned());
+        rest = after[end..].trim_start();
+    } else if rest == "--node" || rest.starts_with("--node ") || rest.starts_with("--node\t") {
+        rest = rest[6..].trim_start();
+        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        let name = &rest[..end];
+        if name.is_empty() {
+            return Err("--node needs a host name".into());
+        }
+        host = Some(name.to_owned());
+        rest = rest[end..].trim_start();
+    }
+    let command = (!rest.is_empty()).then(|| rest.to_owned());
+    Ok((host, command))
 }
 
 fn close_pane_at(
@@ -1076,20 +1128,30 @@ fn command(state: &mut State, command: &Command, cx: &UpdateCx) -> Vec<Action> {
             })];
         }
         "terminal.spawn" => {
-            let cmd = command
-                .arg
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned);
+            let (host, cmd) = match parse_spawn_target(command.arg.as_deref()) {
+                Ok(parsed) => parsed,
+                Err(error) => {
+                    return vec![Action::Notify(Notice {
+                        level: NoticeLevel::Warning,
+                        text: error,
+                    })];
+                }
+            };
             let label = cmd
                 .as_deref()
                 .and_then(|c| c.split_whitespace().next())
-                .map(str::to_owned);
+                .map(str::to_owned)
+                .or_else(|| host.clone());
             state.open = true;
             if state.tabs.is_empty() {
                 let mut pane = state.pane(cx, PaneKind::Shell);
                 pane.label = label;
+                pane.host = host.clone();
+                pane.connection = if host.is_some() {
+                    PaneConnection::Connecting
+                } else {
+                    PaneConnection::Local
+                };
                 pane.pending_input = cmd.into_iter().collect();
                 state.tab = 0;
                 state.tabs.push(Tab {
@@ -1103,6 +1165,12 @@ fn command(state: &mut State, command: &Command, cx: &UpdateCx) -> Vec<Action> {
                 let area = estimated_terminal_area(state, cx);
                 let mut pane = state.pane(cx, PaneKind::Shell);
                 pane.label = label;
+                pane.host = host.clone();
+                pane.connection = if host.is_some() {
+                    PaneConnection::Connecting
+                } else {
+                    PaneConnection::Local
+                };
                 pane.pending_input = cmd.into_iter().collect();
                 let tab = &mut state.tabs[state.tab];
                 tab.panes.push(pane);
@@ -1240,8 +1308,17 @@ fn command(state: &mut State, command: &Command, cx: &UpdateCx) -> Vec<Action> {
                 && fits(tab)
             {
                 let cwd = tab.panes[tab.active].cwd.clone();
+                let host = (kind == PaneKind::Shell)
+                    .then(|| tab.panes[tab.active].host.clone())
+                    .flatten();
                 let mut pane = state.pane(cx, kind);
                 pane.cwd = cwd;
+                pane.host = host;
+                pane.connection = if pane.host.is_some() {
+                    PaneConnection::Connecting
+                } else {
+                    PaneConnection::Local
+                };
                 let tab = &mut state.tabs[state.tab];
                 tab.splits.split(tab.panes[tab.active].id, pane.id, axis);
                 tab.active += 1;
@@ -1672,6 +1749,28 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 return actions;
             }
         }
+        Msg::Resync { pane, bytes } => {
+            if let Some(pane) = state.by_id(pane) {
+                let (rows, cols) = pane
+                    .parser
+                    .as_ref()
+                    .map(|parser| parser.screen().size())
+                    .unwrap_or((24, 80));
+                let mut parser = vt100::Parser::new_with_callbacks(
+                    rows,
+                    cols,
+                    pane.scrollback,
+                    Replies::default(),
+                );
+                parser.process(&bytes);
+                pane.parser = Some(parser);
+            }
+        }
+        Msg::Connection { pane, connection } => {
+            if let Some(pane) = state.by_id(pane) {
+                pane.connection = connection;
+            }
+        }
         Msg::Exited(pane, status) => {
             let visible = state.open
                 && state
@@ -2056,8 +2155,18 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
         ""
     };
     let active_label = pane_name(shell, cx);
+    let host = shell
+        .host
+        .as_ref()
+        .map_or_else(String::new, |host| format!(" [{host}]"));
+    let connection = match shell.connection {
+        PaneConnection::Connecting => " · connecting…",
+        PaneConnection::Reconnecting => " · reconnecting…",
+        PaneConnection::Syncing => " · resyncing…",
+        PaneConnection::Live | PaneConnection::Local => "",
+    };
     let title = format!(
-        " Terminal {}/{}{zoom}{sync}{orchestrator}{status} · {active_label} · {} pane(s) ",
+        " Terminal {}/{}{zoom}{sync}{orchestrator}{status} · {active_label}{host}{connection} · {} pane(s) ",
         state.tab + 1,
         state.tabs.len(),
         tab.panes.len()
@@ -2156,6 +2265,16 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
                 "○"
             };
             let name = pane_name(pane, cx);
+            let host_note = pane
+                .host
+                .as_ref()
+                .map_or_else(String::new, |host| format!(" [{host}]"));
+            let connection_note = match pane.connection {
+                PaneConnection::Connecting => " · connecting…",
+                PaneConnection::Reconnecting => " · reconnecting…",
+                PaneConnection::Syncing => " · resyncing…",
+                PaneConnection::Live | PaneConnection::Local => "",
+            };
             let ended_note = if pane.ended { " · exited" } else { "" };
             let sync_note = if tab.orchestrator == Some(pane.id) {
                 " · orchestrator"
@@ -2168,6 +2287,11 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
                 theme.pair(Role::SelectionFg, Role::SelectionBg)
             } else if pane.ended {
                 theme.pair(Role::Error, Role::HeaderBg)
+            } else if matches!(
+                pane.connection,
+                PaneConnection::Connecting | PaneConnection::Reconnecting | PaneConnection::Syncing
+            ) {
+                theme.pair(Role::Warning, Role::HeaderBg)
             } else {
                 theme.pair(Role::TextMuted, Role::HeaderBg)
             };
@@ -2176,7 +2300,10 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
             buf.set_stringn(
                 rect.x,
                 rect.y,
-                format!(" {mark} [{}] {name}{ended_note}{sync_note}", pane_index + 1),
+                format!(
+                    " {mark} [{}] {name}{host_note}{connection_note}{ended_note}{sync_note}",
+                    pane_index + 1
+                ),
                 usize::from(rect.width),
                 bar_style,
             );
@@ -2199,7 +2326,10 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Msg, Operation, PaneId, PaneKind, Replies, search_scrollback};
+    use super::{
+        Msg, Operation, PaneConnection, PaneId, PaneKind, Replies, parse_spawn_target,
+        search_scrollback,
+    };
     use crate::app::{Action, Effect, update};
     use crate::testing::{booted, press, render, type_text};
     use hl_core::EngineCommand;
@@ -2286,14 +2416,14 @@ mod tests {
             Action::Terminal(Msg::Output {
                 pane,
                 len: bytes.len(),
-                bytes: bytes.to_vec(),
+                bytes: bytes.to_vec().into(),
             })
         };
         assert_eq!(
             update(&mut state, output(b"abc\x1b[6")),
             vec![Effect::Terminal(Operation::Acknowledge {
                 pane,
-                bytes: b"abc\x1b[6".to_vec(),
+                bytes: b"abc\x1b[6".to_vec().into(),
             })]
         );
         assert_eq!(
@@ -2301,7 +2431,7 @@ mod tests {
             vec![
                 Effect::Terminal(Operation::Acknowledge {
                     pane,
-                    bytes: b"n".to_vec(),
+                    bytes: b"n".to_vec().into(),
                 }),
                 Effect::Terminal(Operation::Write {
                     pane,
@@ -2379,7 +2509,7 @@ mod tests {
             Action::Terminal(Msg::Output {
                 pane,
                 len: 15,
-                bytes: b"finished output".to_vec(),
+                bytes: b"finished output".to_vec().into(),
             }),
         );
         let before = state.terminal.tabs[state.terminal.tab].panes[0]
@@ -2426,7 +2556,7 @@ mod tests {
             Action::Terminal(Msg::Output {
                 pane,
                 len: output.len(),
-                bytes: output.into_bytes(),
+                bytes: output.into_bytes().into(),
             }),
         );
         let offset = |state: &crate::app::AppState| {
@@ -2465,7 +2595,7 @@ mod tests {
             Action::Terminal(Msg::Output {
                 pane,
                 len: 8,
-                bytes: b"\x1b[?1049h".to_vec(),
+                bytes: b"\x1b[?1049h".to_vec().into(),
             }),
         );
         assert_eq!(
@@ -2493,7 +2623,7 @@ mod tests {
             Action::Terminal(Msg::Output {
                 pane,
                 len: output.len(),
-                bytes: output.into_bytes(),
+                bytes: output.into_bytes().into(),
             }),
         );
         update(
@@ -2530,7 +2660,7 @@ mod tests {
             Action::Terminal(Msg::Output {
                 pane,
                 len: output.len(),
-                bytes: output.into_bytes(),
+                bytes: output.into_bytes().into(),
             }),
         );
         update(
@@ -2700,7 +2830,7 @@ mod tests {
             Action::Terminal(Msg::Output {
                 pane,
                 len: 7,
-                bytes: b"copy me".to_vec(),
+                bytes: b"copy me".to_vec().into(),
             }),
         );
         let effects = update(
@@ -2746,7 +2876,7 @@ mod tests {
             Action::Terminal(Msg::Output {
                 pane,
                 len: output.len(),
-                bytes: output.into_bytes(),
+                bytes: output.into_bytes().into(),
             }),
         );
         let effects = update(
@@ -2786,7 +2916,7 @@ mod tests {
             Action::Terminal(Msg::Output {
                 pane,
                 len: 8,
-                bytes: b"clear me".to_vec(),
+                bytes: b"clear me".to_vec().into(),
             }),
         );
         let cursor_before = state.terminal.tabs[state.terminal.tab]
@@ -2828,7 +2958,7 @@ mod tests {
             Action::Terminal(Msg::Output {
                 pane,
                 len: modes.len(),
-                bytes: modes,
+                bytes: modes.into(),
             }),
         );
         update(
@@ -2864,7 +2994,7 @@ mod tests {
             Action::Terminal(Msg::Output {
                 pane,
                 len: 7,
-                bytes: b"keep me".to_vec(),
+                bytes: b"keep me".to_vec().into(),
             }),
         );
         update(
@@ -2904,7 +3034,7 @@ mod tests {
             Action::Terminal(Msg::Output {
                 pane,
                 len: 9 + wrapped.len(),
-                bytes: format!("copy me\r\n{wrapped}").into_bytes(),
+                bytes: format!("copy me\r\n{wrapped}").into_bytes().into(),
             }),
         );
         let effects = update(
@@ -3176,6 +3306,102 @@ mod tests {
     }
 
     #[test]
+    fn spawn_target_parses_remote_node_and_command() {
+        assert_eq!(
+            parse_spawn_target(Some("--node builder htop -s cpu")).unwrap(),
+            (Some("builder".into()), Some("htop -s cpu".into()))
+        );
+        assert_eq!(
+            parse_spawn_target(Some("--node=builder")).unwrap(),
+            (Some("builder".into()), None)
+        );
+        assert_eq!(parse_spawn_target(None).unwrap(), (None, None));
+        assert!(parse_spawn_target(Some("--node")).is_err());
+    }
+
+    #[test]
+    fn remote_spawn_carries_host_command_and_connection_badge() {
+        let mut state = booted(160, 34);
+        let effects = update(
+            &mut state,
+            Action::Command(crate::commands::Command::with_arg(
+                "terminal.spawn",
+                "--node builder echo hi",
+            )),
+        );
+        let spawn = effects.iter().find_map(|effect| match effect {
+            Effect::Terminal(Operation::Spawn { pane, host, .. }) => Some((*pane, host.clone())),
+            _ => None,
+        });
+        assert_eq!(
+            spawn.map(|(_, host)| host),
+            Some(Some("builder".to_owned())),
+            "{effects:?}"
+        );
+        assert!(
+            writes(&effects)
+                .iter()
+                .any(|(_, bytes)| bytes == b"echo hi\r"),
+            "{effects:?}"
+        );
+        let rendered = render(&state);
+        assert!(rendered.contains("[builder]"), "{rendered}");
+        assert!(rendered.contains("connecting"), "{rendered}");
+    }
+
+    #[test]
+    fn resyncing_remote_shell_state_is_visible() {
+        let mut state = booted(160, 34);
+        let effects = update(
+            &mut state,
+            Action::Command(crate::commands::Command::with_arg(
+                "terminal.spawn",
+                "--node builder",
+            )),
+        );
+        let pane = effects
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::Terminal(Operation::Spawn { pane, .. }) => Some(*pane),
+                _ => None,
+            })
+            .expect("remote shell spawn");
+        update(
+            &mut state,
+            Action::Terminal(Msg::Connection {
+                pane,
+                connection: PaneConnection::Syncing,
+            }),
+        );
+        let rendered = render(&state);
+        assert!(rendered.contains("resyncing"), "{rendered}");
+    }
+
+    #[test]
+    fn splitting_a_remote_shell_inherits_its_host() {
+        let mut state = booted(160, 34);
+        update(
+            &mut state,
+            Action::Command(crate::commands::Command::with_arg(
+                "terminal.spawn",
+                "--node builder",
+            )),
+        );
+        let effects = update(
+            &mut state,
+            Action::Command(crate::commands::Command::new("terminal.splitShell")),
+        );
+        let hosts: Vec<_> = effects
+            .iter()
+            .filter_map(|effect| match effect {
+                Effect::Terminal(Operation::Spawn { host, .. }) => Some(host.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(hosts, vec![Some("builder".to_owned())], "{effects:?}");
+    }
+
+    #[test]
     fn spawn_is_not_capped_by_the_visible_grid_capacity() {
         let mut state = booted(100, 30);
         for _ in 0..30 {
@@ -3414,6 +3640,9 @@ mod tests {
                 label: None,
                 cwd: None,
                 parser: None,
+                host: None,
+                connection: PaneConnection::Local,
+                scrollback: 0,
                 ended: false,
                 pending_input: Vec::new(),
                 search_query: None,

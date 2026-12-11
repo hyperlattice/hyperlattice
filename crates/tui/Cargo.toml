@@ -11,6 +11,7 @@ workspace = true
 [dependencies]
 arboard.workspace = true
 base64.workspace = true
+bytes = "1"
 chrono.workspace = true
 clap.workspace = true
 clap_complete.workspace = true
@@ -23,6 +24,7 @@ hl-core.workspace = true
 hl-engine.workspace = true
 hl-mux.workspace = true
 image.workspace = true
+lz4_flex.workspace = true
 memchr.workspace = true
 nucleo-matcher.workspace = true
 notify.workspace = true

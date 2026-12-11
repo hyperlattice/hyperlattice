@@ -46,6 +46,10 @@ pub enum EngineCommand {
         session: SessionId,
         cwd: PathBuf,
     },
+    MoveSession {
+        session: SessionId,
+        project: ProjectId,
+    },
     SwitchAccount {
         session: SessionId,
         account: AccountId,
@@ -161,6 +165,9 @@ pub enum EngineCommand {
         session: SessionId,
     },
     LoadHistory {
+        session: SessionId,
+    },
+    LoadHistoryComplete {
         session: SessionId,
     },
     LoadHistoryUncached {
@@ -290,6 +297,8 @@ pub enum EngineEvent {
     History {
         session: SessionId,
         events: Vec<AgentEvent>,
+        #[serde(default)]
+        complete: bool,
     },
     HistoryError {
         session: SessionId,

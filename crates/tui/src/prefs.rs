@@ -23,6 +23,16 @@ pub struct CommandUse {
     pub count: u32,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkVisibility {
+    #[default]
+    ShowAll,
+    HideSuccessful,
+    HideAll,
+    Zen,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SnoozeAttention {
@@ -56,6 +66,23 @@ pub struct SnoozedSession {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StashedImage {
+    pub mime: String,
+    pub file: PathBuf,
+    pub size_bytes: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PromptStashEntry {
+    pub text: String,
+    pub files: Vec<PathBuf>,
+    pub images: Vec<StashedImage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Template {
     pub name: String,
     pub text: String,
@@ -66,8 +93,11 @@ pub struct Template {
 pub struct Prefs {
     pub sidebar_open: bool,
     pub chat_open: bool,
+    pub status_title: bool,
     pub side_chat_width: Option<u16>,
     pub collapsed_projects: Vec<ProjectId>,
+    pub pinned_projects: Vec<ProjectId>,
+    pub archived_projects: Vec<ProjectId>,
     pub pinned_sessions: Vec<SessionId>,
     pub snoozed_sessions: BTreeMap<SessionId, SnoozedSession>,
     pub sidebar_by_account: bool,
@@ -78,6 +108,7 @@ pub struct Prefs {
     pub vim_mode: bool,
     pub show_thinking: bool,
     pub verbose_transcript: bool,
+    pub work_visibility: WorkVisibility,
     pub raw_output: bool,
     pub usage_show_remaining: bool,
     pub auto_verify: Vec<PathBuf>,
@@ -87,6 +118,7 @@ pub struct Prefs {
     pub save_prompt_history: bool,
     pub palette_recent: Vec<CommandUse>,
     pub templates: Vec<Template>,
+    pub prompt_stash: Vec<PromptStashEntry>,
     pub session_tags: BTreeMap<SessionId, Vec<String>>,
     pub session_notes: BTreeMap<SessionId, String>,
 }
@@ -96,8 +128,11 @@ impl Default for Prefs {
         Self {
             sidebar_open: false,
             chat_open: true,
+            status_title: false,
             side_chat_width: None,
             collapsed_projects: Vec::new(),
+            pinned_projects: Vec::new(),
+            archived_projects: Vec::new(),
             pinned_sessions: Vec::new(),
             snoozed_sessions: BTreeMap::new(),
             sidebar_by_account: false,
@@ -108,6 +143,7 @@ impl Default for Prefs {
             vim_mode: false,
             show_thinking: true,
             verbose_transcript: false,
+            work_visibility: WorkVisibility::ShowAll,
             raw_output: false,
             usage_show_remaining: false,
             auto_verify: Vec::new(),
@@ -117,6 +153,7 @@ impl Default for Prefs {
             save_prompt_history: true,
             palette_recent: Vec::new(),
             templates: Vec::new(),
+            prompt_stash: Vec::new(),
             session_tags: BTreeMap::new(),
             session_notes: BTreeMap::new(),
         }
@@ -171,8 +208,11 @@ mod tests {
         let prefs = Prefs {
             sidebar_open: false,
             chat_open: false,
+            status_title: true,
             side_chat_width: Some(64),
             collapsed_projects: vec![ProjectId::from_u128(7)],
+            pinned_projects: vec![ProjectId::from_u128(8)],
+            archived_projects: vec![ProjectId::from_u128(12)],
             pinned_sessions: vec![SessionId::from_u128(11)],
             snoozed_sessions: BTreeMap::from([
                 (
@@ -206,6 +246,7 @@ mod tests {
             vim_mode: true,
             show_thinking: false,
             verbose_transcript: true,
+            work_visibility: WorkVisibility::HideSuccessful,
             raw_output: true,
             usage_show_remaining: true,
             auto_verify: vec![PathBuf::from("/project")],
@@ -236,6 +277,16 @@ mod tests {
                     text: "Plan first, then implement.".into(),
                 },
             ],
+            prompt_stash: vec![PromptStashEntry {
+                text: "finish the migration".into(),
+                files: vec![PathBuf::from("/tmp/schema.sql")],
+                images: vec![StashedImage {
+                    mime: "image/png".into(),
+                    file: PathBuf::from("prompt-stash-images/abc.png"),
+                    size_bytes: 3,
+                }],
+                original: None,
+            }],
             session_tags: BTreeMap::from([(
                 SessionId::from_u128(11),
                 vec!["bug".into(), "urgent".into()],
@@ -281,5 +332,17 @@ mod tests {
         std::fs::write(&path, "sidebar_open = [").unwrap();
         assert_eq!(Prefs::load(&path), Prefs::default());
         std::fs::remove_file(&path).unwrap();
+    }
+    #[test]
+    fn prompt_stash_entries_default_missing_attachment_fields() {
+        let entry: PromptStashEntry = toml::from_str(
+            r#"
+                text = "older format"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(entry.text, "older format");
+        assert!(entry.files.is_empty());
+        assert!(entry.images.is_empty());
     }
 }

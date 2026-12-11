@@ -1238,7 +1238,12 @@ impl Row {
         match &self.storage {
             RowStorage::Fresh(_) => {}
             RowStorage::Plain(bytes) => {
-                let mut end = bytes.len().min(width);
+                let logical_len = if self.dirty {
+                    usize::from(self.fresh_len).min(bytes.len())
+                } else {
+                    bytes.len()
+                };
+                let mut end = logical_len.min(width);
                 while end > 0 && bytes[end - 1] == 0 {
                     end -= 1;
                 }
@@ -1331,7 +1336,10 @@ impl Row {
         };
         if let Some(bytes) = plain_bytes {
             let start_index = usize::from(start);
-            let end_index = start_index.saturating_add(usize::from(width)).min(bytes.len());
+            let logical_len = plain_logical_len(bytes, self.dirty, self.fresh_len);
+            let end_index = start_index
+                .saturating_add(usize::from(width))
+                .min(logical_len);
             let mut wrote = false;
             if start_index < end_index {
                 let range = &bytes[start_index..end_index];

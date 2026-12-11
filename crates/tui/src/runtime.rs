@@ -6,6 +6,8 @@ use crate::paths::Launch;
 use crate::paths::Paths;
 use crate::prefs::Prefs;
 use crate::prompt_history;
+use crate::remote_shell::{RemoteShell, open_remote_shell};
+use crate::shell_flow::{IO_CHUNK_BYTES, ShellFlow};
 use crate::theme::{ColorDepth, Theme};
 use crate::{
     composer, inspector, notices, review, settings, sidebar, terminal as shell, transcript,
@@ -38,11 +40,13 @@ use std::io::{self, BufRead, Read, Stdout, Write, stdout};
 #[cfg(unix)]
 use std::os::fd::AsFd;
 #[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -56,12 +60,114 @@ const MAX_BATCH: usize = 512;
 const FRAME_INTERVAL: Duration = Duration::from_millis(33);
 const INLINE_SHELL_TIMEOUT: Duration = Duration::from_secs(30);
 const INLINE_SHELL_OUTPUT_LIMIT: usize = 64 * 1024;
-const SHELL_OUTPUT_CREDIT: usize = 256 * 1024;
-const IO_CHUNK_BYTES: usize = 32 * 1024;
 const VERIFICATION_SHELL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 static KEYBOARD_ENHANCED: AtomicBool = AtomicBool::new(false);
 static TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+fn valid_prompt_stash_blob_path(relative: &Path) -> bool {
+    !relative.is_absolute()
+        && relative.parent() == Some(Path::new("prompt-stash-images"))
+        && relative
+            .components()
+            .all(|component| matches!(component, std::path::Component::Normal(_)))
+}
+
+fn prompt_stash_blob_digest_matches(relative: &Path, bytes: &[u8]) -> bool {
+    relative
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .is_some_and(|stem| stem == composer::hex_digest(bytes))
+}
+
+fn write_prompt_stash_blobs(
+    blobs: &HashMap<PathBuf, Vec<u8>>,
+    data: &Path,
+) -> Result<Vec<PathBuf>, String> {
+    let mut persisted = Vec::new();
+    for (relative, bytes) in blobs {
+        if !valid_prompt_stash_blob_path(relative)
+            || !prompt_stash_blob_digest_matches(relative, bytes)
+        {
+            return Err(format!(
+                "Stashed image path {} is not safe",
+                relative.display()
+            ));
+        }
+        let path = data.join(relative);
+        let existing_matches = std::fs::metadata(&path)
+            .map(|metadata| metadata.len() == bytes.len() as u64)
+            .unwrap_or(false)
+            && std::fs::read(&path)
+                .map(|existing| existing.as_slice() == bytes.as_slice())
+                .unwrap_or(false);
+        if existing_matches {
+            persisted.push(relative.clone());
+            continue;
+        }
+        let parent = path
+            .parent()
+            .ok_or_else(|| "Stashed image path has no parent".to_owned())?;
+        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        #[cfg(unix)]
+        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
+            .map_err(|error| error.to_string())?;
+        let mut temporary =
+            tempfile::NamedTempFile::new_in(parent).map_err(|error| error.to_string())?;
+        temporary
+            .write_all(bytes)
+            .and_then(|()| temporary.as_file().sync_all())
+            .map_err(|error| error.to_string())?;
+        temporary
+            .persist(&path)
+            .map_err(|error| error.error.to_string())?;
+        persisted.push(relative.clone());
+    }
+    Ok(persisted)
+}
+
+fn read_prompt_stash_image(root: &Path, image: &crate::prefs::StashedImage) -> Option<Vec<u8>> {
+    if !valid_prompt_stash_blob_path(&image.file) {
+        return None;
+    }
+    let data = std::fs::read(root.join(&image.file)).ok()?;
+    if data.len() as u64 == image.size_bytes && prompt_stash_blob_digest_matches(&image.file, &data)
+    {
+        Some(data)
+    } else {
+        None
+    }
+}
+
+fn prune_prompt_stash_images(prefs: &Prefs, data: &Path) -> Result<(), String> {
+    let keep: std::collections::HashSet<PathBuf> = prefs
+        .prompt_stash
+        .iter()
+        .flat_map(|entry| entry.images.iter())
+        .map(|image| image.file.clone())
+        .collect();
+    let directory = data.join("prompt-stash-images");
+    let entries = match std::fs::read_dir(&directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.to_string()),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|error| error.to_string())?;
+        if !entry
+            .file_type()
+            .map_err(|error| error.to_string())?
+            .is_file()
+        {
+            continue;
+        }
+        let relative = PathBuf::from("prompt-stash-images").join(entry.file_name());
+        if !keep.contains(&relative) {
+            std::fs::remove_file(entry.path()).map_err(|error| error.to_string())?;
+        }
+    }
+    Ok(())
+}
 
 pub(crate) fn enter_terminal() -> io::Result<Terminal<BatchBackend<Stdout>>> {
     enter_modes()?;
@@ -97,6 +203,7 @@ pub fn restore_terminal() {
     }
     let _ = execute!(stdout(), DisableBracketedPaste);
     let _ = execute!(stdout(), DisableMouseCapture);
+    let _ = execute!(stdout(), SetTitle("Hyperlattice"));
     let _ = execute!(stdout(), LeaveAlternateScreen);
     let _ = execute!(stdout(), Show);
     let _ = disable_raw_mode();
@@ -267,8 +374,74 @@ fn apply_action(state: &mut AppState, action: Action, effects: &mut Vec<Effect>)
     needed
 }
 
+fn write_large_paste(data_dir: &Path, text: &str) -> io::Result<PathBuf> {
+    let root = data_dir.join("pasted-text");
+    std::fs::create_dir_all(&root)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))?;
+    }
+    let name = format!(
+        "paste-{}-{}.txt",
+        Utc::now().format("%Y%m%d%H%M%S"),
+        uuid::Uuid::new_v4().simple()
+    );
+    let path = root.join(name);
+    let mut file = tempfile::NamedTempFile::new_in(&root)?;
+    file.write_all(text.as_bytes())?;
+    file.persist(&path).map_err(|error| error.error)?;
+    Ok(path)
+}
+
+pub fn prepare_large_paste(
+    state: &AppState,
+    action: Action,
+    paths: &Paths,
+    actions: &ActionSender,
+) -> Action {
+    if let Action::InlineClipboard(clip) = action {
+        return match clip {
+            clipboard::Clip::Text(text) => Action::Paste(text),
+            clipboard::Clip::Image(attachment) => {
+                Action::Clipboard(clipboard::Clip::Image(attachment))
+            }
+        };
+    }
+    let (text, inline_action) = match action {
+        Action::Paste(text) => (text, false),
+        Action::Clipboard(clipboard::Clip::Text(text)) => (text, true),
+        other => return other,
+    };
+    if text.len() < composer::LARGE_PASTE_BYTES || !app::paste_targets_composer(state) {
+        return if inline_action {
+            Action::Clipboard(clipboard::Clip::Text(text))
+        } else {
+            Action::Paste(text)
+        };
+    }
+    match write_large_paste(&paths.data, &text) {
+        Ok(path) => Action::Composer(composer::Msg::LargePaste {
+            path,
+            bytes: text.len(),
+        }),
+        Err(error) => {
+            let _ = actions.send(Action::Notify(Notice {
+                level: NoticeLevel::Warning,
+                text: format!(
+                    "Could not attach the large paste, so it was inserted inline: {error}"
+                ),
+            }));
+            Action::PasteInline(text)
+        }
+    }
+}
+
 fn input_driven(action: &Action) -> bool {
-    matches!(action, Action::Key(_) | Action::Mouse(_) | Action::Paste(_))
+    matches!(
+        action,
+        Action::Key(_) | Action::Mouse(_) | Action::Paste(_) | Action::PasteInline(_)
+    )
 }
 
 fn needs_redraw(state: &AppState, action: &Action) -> bool {
@@ -293,6 +466,7 @@ async fn event_loop(
     } = channels;
     let mut shells = HashMap::<shell::PaneId, ShellProcess>::new();
     let mut redraw = true;
+    let mut last_title = "Hyperlattice".to_owned();
     let mut last_draw = None::<Instant>;
     let mut pending = VecDeque::new();
     let mut immediate_redraw = false;
@@ -329,6 +503,11 @@ async fn event_loop(
         immediate_redraw = false;
         if draw_now {
             last_draw = Some(Instant::now());
+            let title = app::window_title(state);
+            if title != last_title {
+                execute!(stdout(), SetTitle(title.as_str()))?;
+                last_title = title;
+            }
             terminal.draw(|frame| app::view(state, frame))?;
             redraw = false;
         }
@@ -343,6 +522,7 @@ async fn event_loop(
         };
         let input_action = input_driven(&action);
         retire_shell_action(&mut shells, &action);
+        let action = prepare_large_paste(state, action, paths, actions);
         let needed = apply_action(state, action, &mut effects);
         redraw |= needed;
         immediate_redraw |= needed && input_action;
@@ -351,6 +531,7 @@ async fn event_loop(
                 Ok(action) => {
                     let input_action = input_driven(&action);
                     retire_shell_action(&mut shells, &action);
+                    let action = prepare_large_paste(state, action, paths, actions);
                     let needed = apply_action(state, action, &mut effects);
                     redraw |= needed;
                     immediate_redraw |= needed && input_action;
@@ -399,13 +580,16 @@ async fn event_loop(
                 }
                 Effect::Launch(launch) => {
                     let result = hand_off(terminal, input, &launch).await;
+                    last_title = "Hyperlattice".to_owned();
                     let _ = engine.send(EngineCommand::LaunchEnded {
                         id: launch.id,
                         success: matches!(result, Ok(true)),
                     });
                     result.err()
                 }
-                Effect::Terminal(operation) => shell_operation(&mut shells, actions, operation),
+                Effect::Terminal(operation) => {
+                    shell_operation(&mut shells, actions, paths, operation)
+                }
                 Effect::Review(request) => {
                     let actions = actions.clone();
                     tokio::task::spawn_blocking(move || {
@@ -482,7 +666,9 @@ async fn event_loop(
                     None
                 }
                 Effect::EditInExternalEditor { initial } => {
-                    match edit_in_external_editor(terminal, input, &initial).await {
+                    let result = edit_in_external_editor(terminal, input, &initial).await;
+                    last_title = "Hyperlattice".to_owned();
+                    match result {
                         Ok(Some(text)) => {
                             let _ =
                                 actions.send(Action::Composer(composer::Msg::ExternalEdited(text)));
@@ -590,13 +776,26 @@ async fn event_loop(
                     });
                     None
                 }
-                Effect::ReadClipboard => match clipboard::read() {
-                    Ok(clip) => {
-                        let _ = actions.send(Action::Clipboard(clip));
-                        None
+                Effect::ReadClipboard | Effect::ReadClipboardInline => {
+                    let inline = matches!(effect, Effect::ReadClipboardInline);
+                    match clipboard::read() {
+                        Ok(clip) => {
+                            let action = if inline {
+                                Action::InlineClipboard(clip)
+                            } else {
+                                Action::Clipboard(clip)
+                            };
+                            let _ = actions.send(action);
+                            None
+                        }
+                        Err(error) => Some(error),
                     }
-                    Err(error) => Some(error),
-                },
+                }
+                Effect::PasteClipboardText(text) => {
+                    let action = prepare_large_paste(state, Action::Paste(text), paths, actions);
+                    let _ = actions.send(action);
+                    None
+                }
                 Effect::LoadTheme(name) => {
                     let (theme, warnings) = Theme::load(&paths.config, Some(&name));
                     if theme.name.as_ref() == name {
@@ -665,11 +864,52 @@ async fn event_loop(
                 Effect::ClearPromptHistory => prompt_history::clear(&paths.prompt_history())
                     .err()
                     .map(|error| format!("Could not clear prompt history: {error}")),
-                Effect::SavePrefs => state
-                    .prefs()
-                    .save(&paths.prefs())
-                    .err()
-                    .map(|error| format!("Could not save preferences: {error}")),
+                Effect::ReadPromptStashImages(entry) => {
+                    let root = paths.data.clone();
+                    let actions = actions.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let mut images = Vec::new();
+                        let mut missing = 0;
+                        for image in &entry.images {
+                            match read_prompt_stash_image(&root, image) {
+                                Some(data) => images.push(hl_core::Attachment::Image {
+                                    mime: image.mime.clone(),
+                                    data,
+                                }),
+                                None => missing += 1,
+                            }
+                        }
+                        let _ = actions.send(Action::Composer(composer::Msg::StashRestoreReady {
+                            entry,
+                            images,
+                            missing,
+                        }));
+                    });
+                    None
+                }
+                Effect::PrunePromptStashImages => {
+                    prune_prompt_stash_images(&state.prefs(), &paths.data)
+                        .err()
+                        .map(|error| format!("Could not clean up stashed images: {error}"))
+                }
+                Effect::SavePrefs => {
+                    let write_result = write_prompt_stash_blobs(
+                        composer::prompt_stash_blobs(&state.composer),
+                        &paths.data,
+                    );
+                    match write_result {
+                        Err(error) => Some(format!("Could not save stashed images: {error}")),
+                        Ok(persisted) => {
+                            let result = state.prefs().save(&paths.prefs());
+                            if result.is_ok() {
+                                composer::clear_prompt_stash_blobs(&mut state.composer, &persisted);
+                            }
+                            result
+                                .err()
+                                .map(|error| format!("Could not save preferences: {error}"))
+                        }
+                    }
+                }
                 Effect::ReadProviderVersions => {
                     for provider in ProviderId::ALL {
                         let actions = actions.clone();
@@ -721,71 +961,6 @@ async fn event_loop(
     }
 }
 
-struct ShellFlowState {
-    credit: usize,
-    closed: bool,
-    buffers: Vec<Vec<u8>>,
-}
-
-struct ShellFlow {
-    state: Mutex<ShellFlowState>,
-    available: Condvar,
-}
-
-impl ShellFlow {
-    fn new() -> Self {
-        Self {
-            state: Mutex::new(ShellFlowState {
-                credit: SHELL_OUTPUT_CREDIT,
-                closed: false,
-                buffers: Vec::new(),
-            }),
-            available: Condvar::new(),
-        }
-    }
-
-    fn take(&self, bytes: usize) -> bool {
-        let mut state = self.state.lock().unwrap();
-        while state.credit < bytes && !state.closed {
-            state = self.available.wait(state).unwrap();
-        }
-        if state.closed {
-            return false;
-        }
-        state.credit -= bytes;
-        true
-    }
-
-    fn buffer(&self) -> Vec<u8> {
-        self.state
-            .lock()
-            .unwrap()
-            .buffers
-            .pop()
-            .unwrap_or_else(|| vec![0; IO_CHUNK_BYTES])
-    }
-
-    fn finish(&self, bytes: Vec<u8>) {
-        let mut state = self.state.lock().unwrap();
-        state.credit = (state.credit + bytes.len()).min(SHELL_OUTPUT_CREDIT);
-        if bytes.len() == IO_CHUNK_BYTES
-            && bytes.capacity() >= IO_CHUNK_BYTES
-            && state.buffers.len() < SHELL_OUTPUT_CREDIT / IO_CHUNK_BYTES
-        {
-            state.buffers.push(bytes);
-        }
-        drop(state);
-        self.available.notify_all();
-    }
-
-    fn close(&self) {
-        let mut state = self.state.lock().unwrap();
-        state.closed = true;
-        drop(state);
-        self.available.notify_all();
-    }
-}
-
 const SHELL_INPUT_QUEUE_CHUNKS: usize = 64;
 const SHELL_INPUT_CHUNK_BYTES: usize = 16 * 1024;
 
@@ -794,6 +969,7 @@ struct ShellProcess {
     input_queued: Arc<std::sync::atomic::AtomicUsize>,
     killer: Option<Box<dyn ChildKiller + Send + Sync>>,
     master: Option<Box<dyn MasterPty + Send>>,
+    remote: Option<RemoteShell>,
     flow: Arc<ShellFlow>,
     exited: bool,
     drained: bool,
@@ -802,6 +978,9 @@ struct ShellProcess {
 impl Drop for ShellProcess {
     fn drop(&mut self) {
         self.flow.close();
+        if let Some(remote) = &mut self.remote {
+            remote.close();
+        }
         if let Some(killer) = &mut self.killer {
             let _ = killer.kill();
         }
@@ -890,15 +1069,16 @@ fn open_shell(
     std::thread::spawn(move || {
         loop {
             let mut bytes = reading.buffer();
-            let Ok(count) = reader.read(&mut bytes) else {
+            let Ok(count) = reader.read(&mut bytes[..]) else {
                 break;
             };
+            let len = bytes.len();
             if count == 0
-                || !reading.take(bytes.len())
+                || !reading.take(len)
                 || output
                     .send(Action::Terminal(shell::Msg::Output {
                         pane,
-                        bytes,
+                        bytes: bytes.freeze(),
                         len: count,
                     }))
                     .is_err()
@@ -936,6 +1116,7 @@ fn open_shell(
         input_queued,
         killer: Some(killer),
         master: Some(pty.master),
+        remote: None,
         flow,
         exited: false,
         drained: false,
@@ -945,6 +1126,7 @@ fn open_shell(
 fn shell_operation(
     shells: &mut HashMap<shell::PaneId, ShellProcess>,
     actions: &ActionSender,
+    paths: &Paths,
     operation: shell::Operation,
 ) -> Option<String> {
     match operation {
@@ -953,21 +1135,61 @@ fn shell_operation(
             cwd,
             rows,
             cols,
-        } => match open_shell(pane, cwd.as_deref(), pty_size(rows, cols), actions) {
-            Ok(process) => {
-                shells.insert(pane, process);
-                None
+            host,
+        } => {
+            if let Some(host) = host {
+                let flow = Arc::new(ShellFlow::new());
+                let remote = open_remote_shell(
+                    pane,
+                    host,
+                    cwd,
+                    rows,
+                    cols,
+                    actions.clone(),
+                    paths.clone(),
+                    SHELL_INPUT_QUEUE_CHUNKS,
+                    Arc::clone(&flow),
+                );
+                let input = remote.input.clone();
+                let input_queued = Arc::clone(&remote.input_queued);
+                shells.insert(
+                    pane,
+                    ShellProcess {
+                        input,
+                        input_queued,
+                        killer: None,
+                        master: None,
+                        remote: Some(remote),
+                        flow,
+                        exited: false,
+                        drained: false,
+                    },
+                );
+                return None;
             }
-            Err(err) => {
-                let _ = actions.send(Action::Terminal(shell::Msg::Exited(pane, None)));
-                Some(format!("Could not start a shell: {err}"))
+            match open_shell(pane, cwd.as_deref(), pty_size(rows, cols), actions) {
+                Ok(process) => {
+                    shells.insert(pane, process);
+                    None
+                }
+                Err(err) => {
+                    let _ = actions.send(Action::Terminal(shell::Msg::Exited(pane, None)));
+                    Some(format!("Could not start a shell: {err}"))
+                }
             }
-        },
-        shell::Operation::Resize { pane, rows, cols } => shells
-            .get(&pane)
-            .and_then(|shell| shell.master.as_ref())
-            .and_then(|master| master.resize(pty_size(rows, cols)).err())
-            .map(|err| format!("Could not resize the shell: {err}")),
+        }
+        shell::Operation::Resize { pane, rows, cols } => {
+            let shell = shells.get(&pane)?;
+            if let Some(remote) = &shell.remote {
+                remote.resize(rows, cols);
+                return None;
+            }
+            shell
+                .master
+                .as_ref()
+                .and_then(|master| master.resize(pty_size(rows, cols)).err())
+                .map(|err| format!("Could not resize the shell: {err}"))
+        }
         shell::Operation::Write { pane, bytes } => {
             if bytes.is_empty() {
                 return None;
@@ -2732,6 +2954,7 @@ fn discover_scripts(cwd: Option<&Path>) -> Vec<inspector::ScriptEntry> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::shell_flow::SHELL_OUTPUT_CREDIT;
     use crate::testing;
     use chrono::Duration;
 
@@ -2759,6 +2982,95 @@ mod tests {
         assert!(read_import_file(&path, 2).is_err());
         std::fs::write(&path, [0xff]).unwrap();
         assert!(read_import_file(&path, 3).is_err());
+    }
+
+    #[test]
+    fn large_paste_preparation_writes_exact_private_text_and_attaches_it() {
+        let state = testing::booted(80, 24);
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config: dir.path().join("config"),
+            data: dir.path().join("data"),
+        };
+        let (actions, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let text = format!("{}\r\naccented café end", "x".repeat(32 * 1024));
+        let action = prepare_large_paste(&state, Action::Paste(text.clone()), &paths, &actions);
+        let Action::Composer(composer::Msg::LargePaste { path, bytes }) = action else {
+            panic!("large paste becomes an attachment");
+        };
+        assert_eq!(bytes, text.len());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            assert_eq!(
+                std::fs::metadata(path.parent().unwrap())
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o700
+            );
+        }
+    }
+
+    #[test]
+    fn inline_paste_preparation_bypasses_the_file_attachment() {
+        let mut state = testing::booted(80, 24);
+        assert_eq!(
+            app::update(
+                &mut state,
+                Action::Command(crate::commands::Command::new("composer.pasteInline")),
+            ),
+            vec![Effect::ReadClipboardInline]
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config: dir.path().join("config"),
+            data: dir.path().join("data"),
+        };
+        let (actions, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let text = "x".repeat(32 * 1024);
+        let action = prepare_large_paste(
+            &state,
+            Action::InlineClipboard(clipboard::Clip::Text(text.clone())),
+            &paths,
+            &actions,
+        );
+        assert!(matches!(action, Action::Paste(pasted) if pasted == text));
+        assert!(!paths.data.join("pasted-text").exists());
+    }
+
+    #[test]
+    fn a_failed_large_paste_write_falls_back_inline_without_retrying_the_write() {
+        let state = testing::booted(80, 24);
+        let dir = tempfile::tempdir().unwrap();
+        let blocker = dir.path().join("data");
+        std::fs::write(&blocker, "not a directory").unwrap();
+        let paths = Paths {
+            config: dir.path().join("config"),
+            data: blocker,
+        };
+        let (actions, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let text = "x".repeat(32 * 1024);
+        let action = prepare_large_paste(&state, Action::Paste(text.clone()), &paths, &actions);
+        assert!(matches!(action, Action::PasteInline(ref pasted) if *pasted == text));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Action::Notify(Notice {
+                level: NoticeLevel::Warning,
+                ..
+            }))
+        ));
+        assert!(rx.try_recv().is_err());
+
+        let reprocessed = prepare_large_paste(&state, action, &paths, &actions);
+        assert!(matches!(reprocessed, Action::PasteInline(pasted) if pasted == text));
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]
@@ -3123,6 +3435,7 @@ mod tests {
             input_queued: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             killer: None,
             master: None,
+            remote: None,
             flow: Arc::new(ShellFlow::new()),
             exited: false,
             drained: false,
@@ -3135,10 +3448,16 @@ mod tests {
         let (pane, mut shells, receiver) = test_shell_process();
         let (actions, _inbox) = mpsc::unbounded_channel();
         let input = vec![b'x'; 4 * SHELL_INPUT_CHUNK_BYTES + 17];
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config: dir.path().join("config"),
+            data: dir.path().join("data"),
+        };
         assert_eq!(
             shell_operation(
                 &mut shells,
                 &actions,
+                &paths,
                 shell::Operation::Write {
                     pane,
                     bytes: input.clone(),
@@ -3158,10 +3477,16 @@ mod tests {
         let (pane, mut shells, receiver) = test_shell_process();
         let (actions, _inbox) = mpsc::unbounded_channel();
         let input = vec![b'x'; SHELL_INPUT_QUEUE_CHUNKS * SHELL_INPUT_CHUNK_BYTES + 1];
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config: dir.path().join("config"),
+            data: dir.path().join("data"),
+        };
         assert_eq!(
             shell_operation(
                 &mut shells,
                 &actions,
+                &paths,
                 shell::Operation::Write { pane, bytes: input }
             ),
             Some(format!("Shell {} input queue is full", pane.number()))
@@ -3181,7 +3506,7 @@ mod tests {
         });
         std::thread::sleep(std::time::Duration::from_millis(25));
         assert!(waiting.try_recv().is_err());
-        flow.finish(vec![0; IO_CHUNK_BYTES]);
+        flow.finish(vec![0; IO_CHUNK_BYTES].into());
         waiting
             .recv_timeout(std::time::Duration::from_secs(2))
             .unwrap();
@@ -3411,5 +3736,111 @@ mod attention_alert_tests {
         assert!(bytes.starts_with(b"\x07"));
         assert!(bytes.windows(5).any(|window| window == b"\x1b]777"));
         assert!(!bytes.windows(4).any(|window| window == b"\x1b]9;"));
+    }
+}
+
+#[cfg(test)]
+mod prompt_stash_blob_tests {
+    use super::*;
+    use crate::prefs::PromptStashEntry;
+    use crate::prefs::StashedImage;
+
+    #[test]
+    fn prompt_stash_blobs_are_written_content_addressed_and_reused() {
+        let directory = tempfile::tempdir().unwrap();
+        let bytes = vec![1, 2, 3];
+        let relative = PathBuf::from("prompt-stash-images")
+            .join(format!("{}.png", composer::hex_digest(&bytes)));
+        let mut blobs = HashMap::new();
+        blobs.insert(relative.clone(), bytes);
+        let persisted = write_prompt_stash_blobs(&blobs, directory.path()).unwrap();
+        assert_eq!(persisted, vec![relative.clone()]);
+        assert_eq!(
+            std::fs::read(directory.path().join(&relative)).unwrap(),
+            [1, 2, 3]
+        );
+        assert_eq!(
+            write_prompt_stash_blobs(&blobs, directory.path()).unwrap(),
+            vec![relative]
+        );
+    }
+
+    #[test]
+    fn prompt_stash_blob_paths_reject_traversal() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut blobs = HashMap::new();
+        for path in [
+            "../escape.png",
+            "other.txt",
+            "prompt-stash-images/nested/blob.png",
+        ] {
+            blobs.clear();
+            blobs.insert(PathBuf::from(path), vec![1]);
+            assert!(write_prompt_stash_blobs(&blobs, directory.path()).is_err());
+        }
+    }
+
+    #[test]
+    fn corrupt_prompt_stash_blobs_are_rewritten_and_not_read() {
+        let directory = tempfile::tempdir().unwrap();
+        let bytes = vec![1, 2, 3];
+        let relative = PathBuf::from("prompt-stash-images")
+            .join(format!("{}.png", composer::hex_digest(&bytes)));
+        let mut blobs = HashMap::new();
+        blobs.insert(relative.clone(), bytes.clone());
+        write_prompt_stash_blobs(&blobs, directory.path()).unwrap();
+
+        std::fs::write(directory.path().join(&relative), [0, 0, 0]).unwrap();
+        write_prompt_stash_blobs(&blobs, directory.path()).unwrap();
+        assert_eq!(
+            std::fs::read(directory.path().join(&relative)).unwrap(),
+            bytes
+        );
+
+        let image = StashedImage {
+            mime: "image/png".into(),
+            file: relative,
+            size_bytes: bytes.len() as u64,
+        };
+        assert_eq!(
+            read_prompt_stash_image(directory.path(), &image),
+            Some(bytes)
+        );
+        std::fs::write(directory.path().join(&image.file), [0, 0, 0]).unwrap();
+        assert_eq!(read_prompt_stash_image(directory.path(), &image), None);
+    }
+
+    #[test]
+    fn prompt_stash_reads_reject_paths_outside_the_blob_directory() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join("other.bin"), [1]).unwrap();
+        let image = StashedImage {
+            mime: "image/png".into(),
+            file: PathBuf::from("other.bin"),
+            size_bytes: 1,
+        };
+        assert_eq!(read_prompt_stash_image(directory.path(), &image), None);
+    }
+
+    #[test]
+    fn pruning_removes_only_unreferenced_prompt_stash_images() {
+        let directory = tempfile::tempdir().unwrap();
+        let image_dir = directory.path().join("prompt-stash-images");
+        std::fs::create_dir_all(&image_dir).unwrap();
+        std::fs::write(image_dir.join("keep.png"), [1]).unwrap();
+        std::fs::write(image_dir.join("orphan.png"), [2]).unwrap();
+        let mut prefs = Prefs::default();
+        prefs.prompt_stash.push(PromptStashEntry {
+            text: "image".into(),
+            images: vec![StashedImage {
+                mime: "image/png".into(),
+                file: PathBuf::from("prompt-stash-images/keep.png"),
+                size_bytes: 1,
+            }],
+            ..PromptStashEntry::default()
+        });
+        prune_prompt_stash_images(&prefs, directory.path()).unwrap();
+        assert!(image_dir.join("keep.png").exists());
+        assert!(!image_dir.join("orphan.png").exists());
     }
 }

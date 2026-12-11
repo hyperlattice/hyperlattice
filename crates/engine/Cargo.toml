@@ -9,6 +9,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+agent-client-protocol.workspace = true
 base64.workspace = true
 bincode.workspace = true
 chrono.workspace = true
@@ -19,6 +20,7 @@ hl-core.workspace = true
 memchr.workspace = true
 open.workspace = true
 rayon.workspace = true
+reqwest.workspace = true
 rusqlite.workspace = true
 rustix.workspace = true
 serde.workspace = true
@@ -27,6 +29,7 @@ sha2.workspace = true
 sonic-rs.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
+tokio-tungstenite.workspace = true
 toml.workspace = true
 uuid.workspace = true
 

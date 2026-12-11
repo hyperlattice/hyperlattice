@@ -311,6 +311,7 @@ mod tests {
     use super::process::{HeadlessLine, apply_headless_line};
     use super::*;
     use hl_core::AgentEvent;
+    #[cfg(unix)]
     use std::time::Duration;
 
     #[test]

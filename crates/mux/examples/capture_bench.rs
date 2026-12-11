@@ -1,4 +1,3 @@
-use base64::Engine as _;
 use hl_mux::client::MuxClient;
 use hl_mux::model::CaptureFormat;
 use hl_mux::server::run_server;
@@ -10,12 +9,16 @@ fn shell_spawn(scrollback: usize) -> SpawnRequest {
         argv: vec!["/bin/bash".into()],
         cwd: None,
         keep_open: false,
+        resume: false,
         shell: None,
         shell_none: true,
         interactive: false,
         env: Vec::new(),
         label: None,
         scrollback: Some(scrollback),
+        rows: None,
+        cols: None,
+        stream_output: false,
     }
 }
 
@@ -117,10 +120,8 @@ async fn main() {
     for _ in 0..rounds {
         for pane in &pane_ids {
             let capture = capture(&client, pane, &session, None).await;
-            let decoded = base64::engine::general_purpose::STANDARD
-                .decode(&capture.bytes_base64)
-                .unwrap();
-            full_memory += capture.bytes_base64.len() + decoded.len();
+            let decoded = capture.decode_bytes().unwrap();
+            full_memory += capture.transport_len() + decoded.len();
             std::hint::black_box(decoded);
         }
     }
