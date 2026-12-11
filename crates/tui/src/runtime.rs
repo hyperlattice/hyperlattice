@@ -445,6 +445,19 @@ fn input_driven(action: &Action) -> bool {
     )
 }
 
+/// Small terminal writes are almost always echo or prompt updates that
+/// follow a keystroke; rendering them immediately instead of waiting for
+/// the next frame interval measurably lowers input latency. Large writes
+/// (flood output, full-screen repaints) stay frame-capped so bulk output
+/// cannot starve the loop with render work.
+fn echo_driven(action: &Action) -> bool {
+    const ECHO_BYTES: usize = 256;
+    matches!(
+        action,
+        Action::Terminal(shell::Msg::Output { len, .. }) if *len <= ECHO_BYTES
+    )
+}
+
 fn needs_redraw(state: &AppState, action: &Action) -> bool {
     match action {
         Action::Tick(now) => tick_needs_redraw(state, *now),
@@ -530,20 +543,22 @@ async fn event_loop(
             action
         };
         let input_action = input_driven(&action);
+        let echo_action = echo_driven(&action);
         retire_shell_action(&mut shells, &action);
         let action = prepare_large_paste(state, action, paths, actions);
         let needed = apply_action(state, action, &mut effects);
         redraw |= needed;
-        immediate_redraw |= needed && input_action;
+        immediate_redraw |= needed && (input_action || echo_action);
         for _ in 0..MAX_BATCH {
             match inbox.try_recv() {
                 Ok(action) => {
                     let input_action = input_driven(&action);
+                    let echo_action = echo_driven(&action);
                     retire_shell_action(&mut shells, &action);
                     let action = prepare_large_paste(state, action, paths, actions);
                     let needed = apply_action(state, action, &mut effects);
                     redraw |= needed;
-                    immediate_redraw |= needed && input_action;
+                    immediate_redraw |= needed && (input_action || echo_action);
                 }
                 Err(_) => break,
             }
