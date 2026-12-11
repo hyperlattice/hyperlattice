@@ -3,7 +3,8 @@ use crate::agent::{
     AgentEvent, McpServerStatus, PlanDecision, RevertScope, ReviewTarget, SessionGoal, TokenUsage,
 };
 use crate::capabilities::Capabilities;
-use crate::ids::{AccountId, ProjectId, RequestId, SessionId};
+use crate::distributed::{NodeCapabilities, NodeLoad, NodeSessionSummary};
+use crate::ids::{AccountId, NodeId, ProjectId, RequestId, SessionId};
 use crate::orchestration::ContextUpdate;
 use crate::session::{Project, SessionConfig, SessionMeta, SessionStatus};
 use crate::usage::{TokenSpend, UsageState};
@@ -64,6 +65,14 @@ pub enum EngineCommand {
         title: String,
         cwd: PathBuf,
         events: Vec<AgentEvent>,
+        #[serde(default)]
+        native_id: Option<String>,
+        #[serde(default)]
+        resume_context: bool,
+    },
+    HandoffSession {
+        session: SessionId,
+        node: String,
     },
     RevertSession {
         session: SessionId,
@@ -380,6 +389,21 @@ pub enum EngineEvent {
     TokenSpendComplete,
     ContextUpdated(ContextUpdate),
     Notice(Notice),
+    RemoteNode {
+        node: NodeId,
+        name: String,
+        connected: bool,
+    },
+    PeerNode {
+        node: NodeId,
+        name: String,
+        connected: bool,
+        sessions: Vec<NodeSessionSummary>,
+        #[serde(default)]
+        capabilities: Option<NodeCapabilities>,
+        #[serde(default)]
+        load: Option<NodeLoad>,
+    },
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

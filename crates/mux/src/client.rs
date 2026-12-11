@@ -917,7 +917,10 @@ fn parse_ssh_endpoint(endpoint: &str) -> Result<(String, Option<String>, String)
         bail!("not an ssh endpoint");
     };
     let (target, path) = rest.split_once('/').unwrap_or((rest, ""));
-    if target.is_empty() || target.bytes().any(|byte| byte.is_ascii_whitespace()) {
+    if target.is_empty()
+        || target.starts_with('-')
+        || target.bytes().any(|byte| byte.is_ascii_whitespace())
+    {
         bail!("invalid ssh mux endpoint target");
     }
     let remote = if path.is_empty() {
@@ -946,7 +949,7 @@ fn parse_ssh_endpoint(endpoint: &str) -> Result<(String, Option<String>, String)
         .strip_prefix('[')
         .and_then(|host| host.strip_suffix(']'))
         .unwrap_or(host);
-    if host.is_empty() {
+    if host.is_empty() || host.starts_with('-') {
         bail!("invalid ssh mux endpoint host");
     }
     let target = match login {

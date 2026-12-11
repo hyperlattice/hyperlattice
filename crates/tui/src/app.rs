@@ -833,6 +833,7 @@ pub fn commands() -> Vec<CommandSpec> {
         ("session.pwd", "Session: show working directory"),
         ("session.cd", "Session: change working directory"),
         ("session.move", "Session: move to another project"),
+        ("session.handoff", "Session: hand off to a federated node"),
         (
             "session.init",
             "Session: initialize AGENTS.md / CLAUDE.md for this repo",
@@ -1436,6 +1437,8 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
                 title,
                 cwd,
                 events,
+                native_id: None,
+                resume_context: false,
             }));
             Vec::new()
         }
@@ -4106,6 +4109,103 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                     purpose: Purpose::MoveSession(session),
                 })]
             }),
+        "session.handoff" => command.target.or(state.model.active).map(|session| {
+            if composer::queued(&state.composer, session) > 0 {
+                return vec![notice(
+                    NoticeLevel::Warning,
+                    "Wait until queued prompts have been sent before handing off this session.",
+                )];
+            }
+            let Some(node) = command
+                .arg
+                .as_deref()
+                .map(str::trim)
+                .filter(|node| !node.is_empty())
+                .map(str::to_owned)
+            else {
+                let handoff_meta = state.model.session(session);
+                let provider = handoff_meta.and_then(|meta| {
+                    state
+                        .model
+                        .account(meta.account)
+                        .map(|account| account.provider.slug().to_owned())
+                });
+                let repository = handoff_meta.and_then(|meta| {
+                    state
+                        .model
+                        .project(meta.project)
+                        .map(|project| project.name.clone())
+                });
+                let mut items: Vec<_> = state
+                    .model
+                    .remote_peers
+                    .values()
+                    .filter(|peer| peer.connected)
+                    .map(|peer| {
+                        let mut detail = vec![format!("{} chats", peer.sessions.len())];
+                        if let Some(load) = &peer.load {
+                            if load.active_turns > 0 {
+                                detail.push(format!("{} active", load.active_turns));
+                            }
+                            if let Some(cpu) = load.cpu_load {
+                                detail.push(format!("{:.0}% cpu", cpu * 100.0));
+                            }
+                            if let Some(memory) = load.memory_available_bytes {
+                                detail.push(format!(
+                                    "{:.1} GiB free",
+                                    memory as f64 / 1024_f64.powi(3)
+                                ));
+                            }
+                        }
+                        match (&provider, &repository, &peer.capabilities) {
+                            (Some(provider), Some(repository), Some(capabilities)) => {
+                                let mut missing = Vec::new();
+                                if !capabilities.providers.contains(provider) {
+                                    missing.push(provider.as_str());
+                                }
+                                if !capabilities.repositories.contains(repository) {
+                                    missing.push(repository.as_str());
+                                }
+                                if missing.is_empty() {
+                                    detail.push("compatible".into());
+                                } else {
+                                    detail.push(format!("missing {}", missing.join("+")));
+                                }
+                            }
+                            (Some(_), Some(_), None) => detail.push("capabilities unknown".into()),
+                            _ => {}
+                        }
+                        picker::Item::new(peer.name.clone(), &peer.name).detail(detail.join(" · "))
+                    })
+                    .collect();
+                items.insert(
+                    0,
+                    picker::Item::new("auto", "auto")
+                        .detail("best compatible node with capacity"),
+                );
+                if items.len() == 1 {
+                    return vec![notice(
+                        NoticeLevel::Info,
+                        "Usage: /handoff <node>. No online federated nodes are visible yet.",
+                    )];
+                }
+                return vec![Action::OpenPicker(picker::Spec {
+                    title: "Hand off chat to node".into(),
+                    kind: picker::Kind::List(items),
+                    purpose: Purpose::HandoffSession(session),
+                })];
+            };
+            vec![
+                Action::Effect(Effect::Engine(EngineCommand::HandoffSession {
+                    session,
+                    node: node.clone(),
+                })),
+                notice(
+                    NoticeLevel::Info,
+                    format!("Requested handoff to federated node {node}."),
+                ),
+            ]
+        }),
         "session.copyPath" => target_session(state, &command)
             .and_then(|session| state.model.session(session))
             .map(|meta| {
@@ -4723,6 +4823,10 @@ fn on_picked(state: &mut AppState, purpose: Purpose, value: String) -> Vec<Actio
             .parse()
             .map(|project| engine(EngineCommand::MoveSession { session, project }))
             .unwrap_or_default(),
+        Purpose::HandoffSession(session) => engine(EngineCommand::HandoffSession {
+            session,
+            node: value,
+        }),
         Purpose::DeleteSession(session) if value == "delete" => {
             engine(EngineCommand::DeleteSession { session })
         }
@@ -7546,6 +7650,89 @@ mod tests {
         );
         assert_eq!(state.model.session(session).unwrap().project, project.id);
         assert_eq!(state.model.session(session).unwrap().cwd, project.root);
+    }
+
+    #[test]
+    fn handoff_dispatches_the_active_session_to_a_federated_node() {
+        let mut state = booted(120, 30);
+        let session = state.model.active.expect("active session");
+        type_text(&mut state, "/handoff mars");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::Engine(EngineCommand::HandoffSession {
+                session,
+                node: "mars".into(),
+            })],
+            "{}",
+            render(&state)
+        );
+    }
+
+    #[test]
+    fn handoff_auto_delegates_placement_to_the_daemon() {
+        let mut state = booted(120, 30);
+        let session = state.model.active.expect("active session");
+        type_text(&mut state, "/handoff auto");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::Engine(EngineCommand::HandoffSession {
+                session,
+                node: "auto".into(),
+            })],
+            "{}",
+            render(&state)
+        );
+    }
+
+    #[test]
+    fn handoff_without_a_node_opens_the_federated_node_picker() {
+        let mut state = booted(120, 30);
+        let session = state.model.active.expect("active session");
+        let meta = state.model.session(session).unwrap();
+        let provider = state
+            .model
+            .account(meta.account)
+            .unwrap()
+            .provider
+            .slug()
+            .to_owned();
+        let repository = state.model.project(meta.project).unwrap().name.clone();
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::PeerNode {
+                node: hl_core::NodeId::from_u128(90),
+                name: "mars".into(),
+                connected: true,
+                sessions: Vec::new(),
+                capabilities: Some(hl_core::NodeCapabilities {
+                    providers: vec![provider],
+                    repositories: vec![repository],
+                    ..hl_core::NodeCapabilities::default()
+                }),
+                load: Some(hl_core::NodeLoad {
+                    active_turns: 2,
+                    cpu_load: Some(0.5),
+                    memory_available_bytes: Some(8 * 1024_u64.pow(3)),
+                    ..hl_core::NodeLoad::default()
+                }),
+            }),
+        );
+        type_text(&mut state, "/handoff");
+        assert!(press(&mut state, "enter").is_empty());
+        let screen = render(&state);
+        assert!(screen.contains("Hand off chat to node"), "{screen}");
+        assert!(screen.contains("mars"), "{screen}");
+        assert!(screen.contains("2 active"), "{screen}");
+        assert!(screen.contains("8.0 GiB free"), "{screen}");
+        assert!(screen.contains("compatible"), "{screen}");
+        assert!(press(&mut state, "down").is_empty());
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::Engine(EngineCommand::HandoffSession {
+                session,
+                node: "mars".into(),
+            })]
+        );
     }
 
     #[test]

@@ -1168,9 +1168,12 @@ dependencies = [
  "bincode",
  "chrono",
  "dirs",
+ "eyre",
  "form_urlencoded",
  "futures-util",
  "hl-core",
+ "hl-transport",
+ "lz4_flex",
  "memchr",
  "open",
  "rayon",
@@ -1190,6 +1193,7 @@ dependencies = [
  "unicode-normalization",
  "uuid",
  "xxhash-rust",
+ "zstd",
 ]
 
 [[package]]
@@ -1217,6 +1221,14 @@ dependencies = [
  "uuid",
  "vt100",
  "zstd",
+]
+
+[[package]]
+name = "hl-transport"
+version = "0.1.0"
+dependencies = [
+ "eyre",
+ "tokio",
 ]
 
 [[package]]

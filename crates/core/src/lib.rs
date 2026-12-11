@@ -2,6 +2,7 @@ pub mod account;
 pub mod agent;
 pub mod capabilities;
 mod codec;
+pub mod distributed;
 pub mod ids;
 pub mod orchestration;
 pub mod orchestration_codec;
@@ -23,8 +24,13 @@ pub use agent::{
     fold_search_text, folded_search_range, original_span_for_folded_match,
 };
 pub use capabilities::{Capabilities, ModeInfo, ModelInfo, SlashCommand};
+pub use distributed::{
+    GlobalPaneId, GlobalSessionId, NodeCapabilities, NodeLoad, NodeSessionSummary, NodeStatus,
+    PlacementConstraints, PtyResizePolicy, place_node, placement_score,
+};
 pub use ids::{
-    AccountId, OrchestrationRunId, ProjectId, RequestId, SessionId, ToolCallId, WorkerId,
+    AccountId, NodeId, NodeName, OrchestrationRunId, ProjectId, RequestId, SessionId, ToolCallId,
+    WorkerId,
 };
 pub use orchestration::{
     CloudProvider, ContextEntry, ContextEntrySummary, ContextScope, ContextUpdate,

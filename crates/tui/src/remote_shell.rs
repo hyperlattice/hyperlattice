@@ -605,10 +605,29 @@ async fn connect_remote(
                     .await??,
             )
         }
-        ShellHost::Remote(host) => {
-            let endpoint = hosts::resolve(paths, host)?;
-            connect_ssh_shared(&endpoint).await?
-        }
+        ShellHost::Remote(host) => match hosts::resolve(paths, host) {
+            Ok(endpoint) => connect_ssh_shared(&endpoint).await?,
+            Err(host_error) => {
+                let Some((unified, fallback)) =
+                    crate::daemon::peer_mux_endpoints(paths, host)
+                else {
+                    return Err(host_error);
+                };
+                let probed = tokio::time::timeout(
+                    CONNECT_TIMEOUT,
+                    MuxClient::connect_ssh_existing(&unified),
+                )
+                .await;
+                match probed {
+                    Ok(Ok(client)) => Arc::new(client),
+                    _ if fallback.is_some() => {
+                        connect_ssh_shared(fallback.as_deref().unwrap_or_default()).await?
+                    }
+                    Ok(Err(error)) => return Err(error),
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        },
     };
     let outputs = client.outputs();
     let (rows, cols) = shared.size();
@@ -1300,6 +1319,7 @@ mod tests {
             endpoint: "ssh://builder.example.com".into(),
             tags: vec!["linux".into(), "gpu".into()],
             repos: vec!["hyperlattice".into()],
+            engine_endpoint: None,
         };
         assert!(static_requirements_match(
             &host,
@@ -1336,6 +1356,7 @@ mod tests {
             endpoint: "ssh://localhost/127.0.0.1:7411".into(),
             tags: vec!["linux".into()],
             repos: vec!["hyperlattice".into()],
+            engine_endpoint: None,
         }];
         std::fs::write(
             paths.config.join("hosts.json"),
@@ -1363,6 +1384,7 @@ mod tests {
             endpoint: "ssh://localhost/127.0.0.1:7411".into(),
             tags: vec!["linux".into()],
             repos: vec!["hyperlattice".into()],
+            engine_endpoint: None,
         }];
         std::fs::write(
             paths.config.join("hosts.json"),

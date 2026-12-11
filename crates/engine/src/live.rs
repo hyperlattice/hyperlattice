@@ -234,6 +234,7 @@ struct Live {
     steered: HashSet<SessionId>,
     reverting: HashMap<SessionId, PendingRevert>,
     superseded: HashMap<(AccountId, String), SessionId>,
+    resume_contexts: HashMap<SessionId, String>,
     agent_notices: mpsc::UnboundedSender<SessionNotice>,
     connector: Connector,
     ledger: std::sync::Arc<std::sync::Mutex<spend::Ledger>>,
@@ -243,6 +244,88 @@ struct Live {
     next_ticket: u64,
     signing_in: Option<AccountId>,
     events: mpsc::UnboundedSender<EngineEvent>,
+}
+
+fn prompt_with_handoff_context(context: &str, prompt: String) -> String {
+    format!(
+        "This chat was handed off from another machine. Use the compact transcript below as prior conversation context; do not repeat it unless asked.\n\n{context}\n\n---\n\nUser's first prompt after handoff:\n{prompt}"
+    )
+}
+
+const HANDOFF_CONTEXT_CHARS: usize = 12_000;
+
+fn truncate_chars(text: &str, limit: usize) -> String {
+    text.chars().take(limit).collect()
+}
+
+fn tail_chars(text: &str, limit: usize) -> String {
+    let chars = text.chars().count();
+    text.chars().skip(chars.saturating_sub(limit)).collect()
+}
+
+fn compact_handoff_context(events: &[AgentEvent]) -> Option<String> {
+    let mut text = String::new();
+    let mut assistant = String::new();
+    let flush_assistant = |text: &mut String, assistant: &mut String| {
+        let answer = assistant.trim();
+        if !answer.is_empty() {
+            text.push_str("Assistant: ");
+            text.push_str(answer);
+            text.push('\n');
+        }
+        assistant.clear();
+    };
+    for event in events {
+        match event {
+            AgentEvent::UserMessage(message) => {
+                flush_assistant(&mut text, &mut assistant);
+                text.push_str("User: ");
+                text.push_str(message.trim());
+                text.push('\n');
+            }
+            AgentEvent::TextItemStarted | AgentEvent::TurnEnded(_) => {
+                flush_assistant(&mut text, &mut assistant);
+            }
+            AgentEvent::TextDelta(delta) => assistant.push_str(delta),
+            AgentEvent::ToolCall(tool) => {
+                flush_assistant(&mut text, &mut assistant);
+                text.push_str("Tool: ");
+                text.push_str(tool.title.trim());
+                text.push('\n');
+            }
+            AgentEvent::ShellOutput { command, .. } => {
+                flush_assistant(&mut text, &mut assistant);
+                text.push_str("Shell: ");
+                text.push_str(command.trim());
+                text.push('\n');
+            }
+            AgentEvent::Compacted { summary, .. } => {
+                flush_assistant(&mut text, &mut assistant);
+                text.push_str("Compacted context: ");
+                text.push_str(summary.trim());
+                text.push('\n');
+            }
+            AgentEvent::Error(error) => {
+                flush_assistant(&mut text, &mut assistant);
+                text.push_str("Error: ");
+                text.push_str(&error.message);
+                text.push('\n');
+            }
+            _ => {}
+        }
+    }
+    flush_assistant(&mut text, &mut assistant);
+    let text_chars = text.chars().count();
+    let compact = if text_chars <= HANDOFF_CONTEXT_CHARS {
+        text
+    } else {
+        let head = truncate_chars(&text, 2_000);
+        let tail = tail_chars(&text, HANDOFF_CONTEXT_CHARS - 2_500);
+        let kept = head.chars().count() + tail.chars().count();
+        let omitted = text_chars.saturating_sub(kept);
+        format!("{head}\n[...{omitted} characters of earlier transcript omitted...]\n{tail}")
+    };
+    (!compact.trim().is_empty()).then_some(compact)
 }
 
 fn atomic_write_path(path: &Path) -> PathBuf {
@@ -544,6 +627,7 @@ async fn run(
         steered: HashSet::new(),
         reverting: HashMap::new(),
         superseded: HashMap::new(),
+        resume_contexts: HashMap::new(),
         agent_notices,
         connector,
         ledger: std::sync::Arc::new(std::sync::Mutex::new(spend::Ledger::load(
@@ -869,12 +953,20 @@ impl Live {
         if self.cleared_native.contains(&found.native_id) {
             return;
         }
+        let native_id = found.native_id.clone();
+        let account_slug = found.account.slug.clone();
         let (meta, new_project, changed) = self.insert(found, true);
         if new_project && let Some(project) = self.projects.get(&meta.project) {
             self.emit(EngineEvent::ProjectUpserted(project.clone()));
         }
         if changed {
+            let session = meta.id;
             self.emit(EngineEvent::SessionUpserted(meta.clone()));
+            self.emit(EngineEvent::SessionBound {
+                session,
+                native_id: native_id.clone(),
+                resume_session: history::session_id(&account_slug, &native_id),
+            });
         }
         self.warm_history_cursor(meta.id);
     }
@@ -1188,10 +1280,16 @@ impl Live {
                 title,
                 cwd,
                 events,
+                native_id,
+                resume_context,
             } => {
                 if self.profiles.get(account).is_none() {
                     return self.notice(NoticeLevel::Warning, "That account is unavailable.");
                 }
+                let imported_native = native_id.clone();
+                let imported_context = resume_context
+                    .then(|| compact_handoff_context(&events))
+                    .flatten();
                 let meta = SessionMeta {
                     id: SessionId::random(),
                     account,
@@ -1210,12 +1308,15 @@ impl Live {
                     Entry {
                         meta: meta.clone(),
                         account,
-                        native: None,
+                        native: native_id,
                         source: None,
                         fork: None,
                         history_cutoff: None,
                     },
                 );
+                if let Some(context) = imported_context {
+                    self.resume_contexts.insert(id, context);
+                }
                 self.emit(EngineEvent::SessionUpserted(meta));
                 self.emit_prompt_commands(id);
                 self.emit(EngineEvent::History {
@@ -1229,6 +1330,21 @@ impl Live {
                     speculative_tail: false,
                     has_more: false,
                 });
+                if let Some(native_id) = imported_native
+                    && let Some(record) = self.profiles.get(account)
+                {
+                    self.emit(EngineEvent::SessionBound {
+                        session: id,
+                        resume_session: history::session_id(&record.slug, &native_id),
+                        native_id,
+                    });
+                }
+            }
+            EngineCommand::HandoffSession { .. } => {
+                self.notice(
+                    NoticeLevel::Warning,
+                    "Session handoff requires a Hyperlattice distributed daemon.",
+                );
             }
             EngineCommand::AddAccount {
                 provider,
@@ -1311,6 +1427,7 @@ impl Live {
                     self.configs.remove(&session);
                     self.cursor_warm_pending.remove(&session);
                     self.cursor_warming.remove(&session);
+                    self.resume_contexts.remove(&session);
                     self.emit(EngineEvent::SessionRemoved(session));
                     if entry.native.is_some() {
                         self.notice(
@@ -2117,6 +2234,18 @@ impl Live {
         let cwd = entry.meta.cwd.clone();
         let native_id = entry.native.clone();
         let fork = entry.fork.clone();
+        let control = match control {
+            SessionControl::Prompt { text, attachments } => {
+                match self.resume_contexts.remove(&session) {
+                    Some(context) => SessionControl::Prompt {
+                        text: prompt_with_handoff_context(&context, text),
+                        attachments,
+                    },
+                    None => SessionControl::Prompt { text, attachments },
+                }
+            }
+            control => control,
+        };
         self.emit(EngineEvent::SessionUpserted(meta));
         self.emit(EngineEvent::SessionStatus {
             session,
@@ -3533,6 +3662,38 @@ mod tests {
     use super::*;
     use crate::agent::testing::mock_connector;
 
+    #[test]
+    fn handoff_context_is_compact_and_preserves_conversation_text() {
+        let events = vec![
+            AgentEvent::UserMessage("fix the distributed daemon".into()),
+            AgentEvent::TextItemStarted,
+            AgentEvent::TextDelta("I ".into()),
+            AgentEvent::TextDelta("found the regression".into()),
+            AgentEvent::ThoughtDelta("private reasoning".into()),
+            AgentEvent::Compacted {
+                summary: "earlier implementation decisions".into(),
+                before_tokens: None,
+                after_tokens: None,
+            },
+            AgentEvent::TurnEnded(hl_core::StopReason::EndTurn),
+        ];
+        let context = compact_handoff_context(&events).unwrap();
+        assert!(context.contains("User: fix the distributed daemon"));
+        assert!(context.contains("Assistant: I found the regression"));
+        assert!(!context.contains("private reasoning"));
+        assert!(context.contains("Compacted context: earlier implementation decisions"));
+
+        let long = vec![AgentEvent::UserMessage("é".repeat(20_000))];
+        let compact = compact_handoff_context(&long).unwrap();
+        assert!(compact.chars().count() <= HANDOFF_CONTEXT_CHARS + 128);
+        assert!(compact.contains("omitted"));
+
+        let prompt = prompt_with_handoff_context(&context, "continue".into());
+        assert!(prompt.contains("compact transcript"));
+        assert!(prompt.contains("Assistant: I found the regression"));
+        assert!(prompt.ends_with("User's first prompt after handoff:\ncontinue"));
+    }
+
     fn profiles() -> (tempfile::TempDir, Profiles) {
         let data = tempfile::tempdir().unwrap();
         let profiles = Profiles::load(data.path().to_owned(), false);
@@ -3576,6 +3737,7 @@ mod tests {
             steered: HashSet::new(),
             reverting: HashMap::new(),
             superseded: HashMap::new(),
+            resume_contexts: HashMap::new(),
             data: data.path().to_owned(),
             agent_notices,
             connector,

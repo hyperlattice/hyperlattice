@@ -684,6 +684,8 @@ impl World {
                 title,
                 cwd,
                 events,
+                native_id: _,
+                resume_context: _,
             } => {
                 let session = SessionMeta {
                     id: SessionId::random(),
@@ -702,6 +704,14 @@ impl World {
                 self.emit(EngineEvent::SessionUpserted(session.clone()));
                 self.emit_default_config(&session);
                 self.emit_history(session.id, events, true);
+            }
+            EngineCommand::HandoffSession { .. } => {
+                self.emit(EngineEvent::Notice(Notice {
+                    level: NoticeLevel::Warning,
+                    text:
+                        "Session handoff requires a Hyperlattice distributed daemon (demo engine)."
+                            .into(),
+                }));
             }
             EngineCommand::SignOut { .. } => {
                 self.emit(EngineEvent::Notice(Notice {
