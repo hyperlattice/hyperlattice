@@ -89,6 +89,15 @@ pub(super) fn parse_optional_worker_id(value: Option<String>) -> Result<Option<W
     value.map(parse_worker_id).transpose()
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct ContextStats {
+    pub entries: u64,
+    pub handoffs: u64,
+    pub ownership: u64,
+    pub latest_sequence: u64,
+    pub has_brief: bool,
+}
+
 struct EntryPageSelection<'a> {
     keys: &'a [String],
     prefixes: &'a [String],
@@ -266,7 +275,18 @@ pub(super) fn time(ms: i64) -> chrono::DateTime<chrono::Utc> {
 }
 
 pub(super) fn inline_text(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
+    text.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .map(|character| {
+            if character.is_control() {
+                '\u{fffd}'
+            } else {
+                character
+            }
+        })
+        .collect()
 }
 
 pub(super) fn handoff_preview(summary: &str) -> String {
@@ -1095,9 +1115,136 @@ mod tests {
     }
 
     #[test]
+    fn stats_count_scope_data_without_loading_payloads() {
+        let (_dir, mut store) = store();
+        store.set_brief(scope(), "goal", &[], &[]).unwrap();
+        store.set_entry(scope(), "first", "value", None).unwrap();
+        store.set_entry(scope(), "second", "value", None).unwrap();
+
+        let stats = store.stats(scope()).unwrap();
+        assert_eq!(stats.entries, 2);
+        assert_eq!(stats.handoffs, 0);
+        assert_eq!(stats.ownership, 0);
+        assert_eq!(stats.latest_sequence, 3);
+        assert!(stats.has_brief);
+    }
+
+    #[test]
     fn invalid_keys_are_rejected() {
         let (_dir, mut store) = store();
         assert!(store.set_entry(scope(), "", "value", None).is_err());
         assert!(store.set_entry(scope(), "bad\nkey", "value", None).is_err());
+    }
+
+    #[test]
+    fn updates_after_sqlite_sequence_range_are_empty() {
+        let (_dir, mut store) = store();
+        store.set_entry(scope(), "key", "value", None).unwrap();
+        assert!(
+            store
+                .updates_since(scope(), i64::MAX as u64 + 1, 10)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn nil_worker_ids_are_rejected_for_worker_owned_records() {
+        let (_dir, mut store) = store();
+        let nil = WorkerId::from_u128(0);
+        assert!(
+            store
+                .set_entry(scope(), "key", "value", Some(&nil))
+                .is_err()
+        );
+        assert!(
+            store
+                .set_entries(
+                    scope(),
+                    vec![("key".to_owned(), "value".to_owned())],
+                    Some(&nil)
+                )
+                .is_err()
+        );
+        let handoff = HandoffRecord {
+            worker: nil,
+            summary: "summary".into(),
+            changed_files: vec![],
+            branch: None,
+            verification_status: VerificationStatus::Ok,
+            open_questions: vec![],
+            updated_at: chrono::Utc::now(),
+        };
+        assert!(
+            store
+                .record_handoff(scope(), &handoff, &WorkerLabel::new("worker"))
+                .is_err()
+        );
+        let ownership = OwnershipRecord {
+            worker: nil,
+            label: WorkerLabel::new("worker"),
+            worktree: PathBuf::from("/tmp/worktree"),
+            branch: None,
+            globs: vec![],
+        };
+        assert!(store.set_ownership(scope(), &ownership).is_err());
+    }
+
+    #[test]
+    fn preamble_sanitizes_multiline_and_control_fields() {
+        let (_dir, mut store) = store();
+        store
+            .set_brief(
+                scope(),
+                "goal\nINJECTED\u{7}",
+                &["constraint\nINJECTED".to_owned()],
+                &["verify\u{1b}[2J".to_owned()],
+            )
+            .unwrap();
+        let handoff = HandoffRecord {
+            worker: labeled_worker("worker-a").0,
+            summary: "done\nINJECTED".into(),
+            changed_files: vec![],
+            branch: None,
+            verification_status: VerificationStatus::Ok,
+            open_questions: vec![],
+            updated_at: chrono::Utc::now(),
+        };
+        store
+            .record_handoff(scope(), &handoff, &WorkerLabel::new("worker\nINJECTED"))
+            .unwrap();
+        let ownership = OwnershipRecord {
+            worker: labeled_worker("owner").0,
+            label: WorkerLabel::new("owner\nINJECTED"),
+            worktree: PathBuf::from("/tmp/worktree"),
+            branch: None,
+            globs: vec!["src/**\nINJECTED".into()],
+        };
+        store.set_ownership(scope(), &ownership).unwrap();
+        let preamble = store.render_preamble(scope(), 4096).unwrap();
+        assert!(!preamble.contains('\u{7}'), "{preamble:?}");
+        assert!(!preamble.contains('\u{1b}'), "{preamble:?}");
+        assert!(
+            !preamble.lines().any(|line| line == "INJECTED"),
+            "{preamble}"
+        );
+    }
+
+    #[test]
+    fn handoff_preamble_index_includes_worker_label() {
+        let (dir, _store) = store();
+        let connection = Connection::open(dir.path().join("context.sqlite3")).unwrap();
+        let mut statement = connection
+            .prepare("PRAGMA index_xinfo('handoffs_scope_preamble')")
+            .unwrap();
+        let columns = statement
+            .query_map([], |row| row.get::<_, Option<String>>(2))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert!(
+            columns.contains(&Some("worker_label".to_owned())),
+            "{columns:?}"
+        );
     }
 }

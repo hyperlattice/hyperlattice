@@ -648,13 +648,13 @@ fn stop_process_tree(pid: u32) -> bool {
     }
     #[cfg(windows)]
     {
-        return std::process::Command::new("taskkill")
+        std::process::Command::new("taskkill")
             .args(["/PID", &pid.to_string(), "/T", "/F"])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status()
-            .is_ok_and(|status| status.success());
+            .is_ok_and(|status| status.success())
     }
     #[cfg(not(any(unix, windows)))]
     {

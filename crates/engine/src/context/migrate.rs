@@ -28,7 +28,7 @@ pub(super) fn table_has_column(connection: &Connection, table: &str, column: &st
 pub(super) fn migrate_context_schema(connection: &mut Connection) -> Result<()> {
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version: i64 = transaction.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    if version >= 2 {
+    if version >= 3 {
         transaction.commit()?;
         return Ok(());
     }
@@ -36,7 +36,14 @@ pub(super) fn migrate_context_schema(connection: &mut Connection) -> Result<()> 
     migrate_step_a981f196(&transaction, version)?;
     migrate_step_15fd2911(&transaction, version)?;
     migrate_step_90045424(&transaction, version)?;
-    transaction.pragma_update(None, "user_version", 2)?;
+    if table_exists(&transaction, "handoffs")? {
+        transaction.execute_batch(
+            "DROP INDEX IF EXISTS handoffs_scope_preamble;
+             CREATE INDEX handoffs_scope_preamble
+                ON handoffs(scope, updated_at DESC, worker, worker_label, verification_status, summary_preview);",
+        )?;
+    }
+    transaction.pragma_update(None, "user_version", 3)?;
     transaction.commit()?;
     Ok(())
 }

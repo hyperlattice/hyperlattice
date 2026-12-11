@@ -16,12 +16,15 @@ clap.workspace = true
 crossterm.workspace = true
 eyre.workspace = true
 futures-util.workspace = true
+hashbrown.workspace = true
 portable-pty.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+unicode-width.workspace = true
 uuid.workspace = true
 vt100.workspace = true
 
 [dev-dependencies]
+stats_alloc = "0.1"
 tempfile.workspace = true

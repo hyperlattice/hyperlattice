@@ -571,12 +571,44 @@ impl ContextStore {
         })
     }
 
+    pub fn stats(&self, scope: ContextScope) -> Result<ContextStats> {
+        let (entries, handoffs, ownership, latest_sequence, has_brief) =
+            self.connection.query_row(
+                "SELECT
+                (SELECT COUNT(*) FROM entries INDEXED BY entries_key_versions WHERE scope = ?1),
+                (SELECT COUNT(*) FROM handoffs INDEXED BY handoffs_scope_count WHERE scope = ?1),
+                (SELECT COUNT(*) FROM ownership INDEXED BY ownership_scope_count WHERE scope = ?1),
+                COALESCE((SELECT MAX(id) FROM context_events INDEXED BY context_events_scope_id WHERE scope = ?1), 0),
+                EXISTS(SELECT 1 FROM briefs WHERE scope = ?1)",
+                params![scope.storage_key()],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, bool>(4)?,
+                    ))
+                },
+            )?;
+        Ok(ContextStats {
+            entries: entries as u64,
+            handoffs: handoffs as u64,
+            ownership: ownership as u64,
+            latest_sequence: latest_sequence as u64,
+            has_brief,
+        })
+    }
+
     pub fn updates_since(
         &self,
         scope: ContextScope,
         after_sequence: u64,
         limit: usize,
     ) -> Result<Vec<ContextUpdate>> {
+        if after_sequence > i64::MAX as u64 {
+            return Ok(Vec::new());
+        }
         let mut statement = self.connection.prepare_cached(
             "SELECT id, kind, key, worker, updated_at
              FROM context_events
@@ -619,7 +651,7 @@ impl ContextStore {
         Ok(sequence.unwrap_or(0) as u64)
     }
 
-    pub(super) fn handoff_previews(
+    pub fn handoff_previews(
         &self,
         scope: ContextScope,
         limit: usize,
