@@ -1502,6 +1502,22 @@ struct OutputJournal {
     enabled: bool,
 }
 
+std::thread_local! {
+    static OUTPUT_ZSTD_DECOMPRESSOR: std::cell::RefCell<
+        Option<zstd::bulk::Decompressor<'static>>,
+    > = const { std::cell::RefCell::new(None) };
+}
+
+fn decode_output_journal_zstd(bytes: &[u8], len: usize) -> Option<Vec<u8>> {
+    OUTPUT_ZSTD_DECOMPRESSOR.with(|decompressor| {
+        let mut decompressor = decompressor.borrow_mut();
+        if decompressor.is_none() {
+            *decompressor = zstd::bulk::Decompressor::new().ok();
+        }
+        wire::decode_zstd_frame_with(decompressor.as_mut()?, bytes, len)
+    })
+}
+
 enum OutputJournalChunk {
     Raw(Bytes),
     Compressed { bytes: Bytes, len: usize },
@@ -1538,8 +1554,7 @@ impl OutputJournalChunk {
                 if skip >= *len {
                     return None;
                 }
-                zstd::bulk::decompress(bytes, *len)
-                    .ok()
+                decode_output_journal_zstd(bytes, *len)
                     .map(|decoded| Bytes::from(decoded).slice(skip..))
             }
         }
@@ -1876,6 +1891,7 @@ struct OutputBatchState {
 struct OutputBatch {
     state: Mutex<OutputBatchState>,
     available: Condvar,
+    flusher_started: AtomicBool,
 }
 
 impl OutputBatch {
@@ -1888,11 +1904,67 @@ impl OutputBatch {
                 closed: false,
             }),
             available: Condvar::new(),
+            flusher_started: AtomicBool::new(false),
         }
     }
 }
 
+fn ensure_output_flusher(handle: &Arc<PaneHandle>) {
+    if handle
+        .output_batch
+        .flusher_started
+        .swap(true, Ordering::SeqCst)
+    {
+        return;
+    }
+    let weak_for_flush = Arc::downgrade(handle);
+    std::thread::spawn(move || {
+        loop {
+            let Some(handle) = weak_for_flush.upgrade() else {
+                break;
+            };
+            let batch = Arc::clone(&handle.output_batch);
+            {
+                let mut state = batch.state.lock().unwrap();
+                while state.pending.is_empty() && !state.closed {
+                    state = batch.available.wait(state).unwrap();
+                }
+                while !state.closed {
+                    let Some(last_write) = state.last_write else {
+                        break;
+                    };
+                    let elapsed = last_write.elapsed();
+                    if elapsed >= OUTPUT_BATCH_IDLE {
+                        break;
+                    }
+                    let wait = batch
+                        .available
+                        .wait_timeout(state, OUTPUT_BATCH_IDLE - elapsed)
+                        .unwrap();
+                    state = wait.0;
+                }
+            }
+            let output_guard = handle.output_lock.lock().unwrap();
+            handle.flush_output_batch_locked();
+            let closed = batch.state.lock().unwrap().closed;
+            if closed {
+                handle.publish_output_locked(&[], handle.output_offset.load(Ordering::SeqCst));
+                drop(output_guard);
+                break;
+            }
+            drop(output_guard);
+        }
+    });
+}
+
 #[derive(Clone)]
+struct OutputSendTarget {
+    sender: mpsc::Sender<Frame>,
+    lz4: bool,
+    zstd: bool,
+    v2: bool,
+}
+
 struct OutputSubscriber {
     id: String,
     sender: mpsc::Sender<Frame>,
@@ -2101,6 +2173,11 @@ impl PaneHandle {
         let offset = self
             .output_offset
             .fetch_add(bytes.len() as u64, Ordering::SeqCst);
+        let output_needed = self.output_journal.lock().unwrap().enabled
+            || !self.output_subscribers.lock().unwrap().is_empty();
+        if !output_needed {
+            return;
+        }
         let mut publish_direct = false;
         let first_chunk;
         {
@@ -2296,7 +2373,15 @@ impl PaneHandle {
             kind: wire::FRAME_OUTPUT_V2,
             payload: wire::encode_output_seq(&self.id, offset, bytes),
         });
-        let senders = subscribers.clone();
+        let senders = subscribers
+            .iter()
+            .map(|subscriber| OutputSendTarget {
+                sender: subscriber.sender.clone(),
+                lz4: subscriber.lz4,
+                zstd: subscriber.zstd,
+                v2: subscriber.v2,
+            })
+            .collect::<Vec<_>>();
         drop(subscribers);
         for subscriber in senders {
             if subscriber.v2 && !bytes.is_empty() && subscriber.sender.capacity() == 0 {
@@ -4839,44 +4924,9 @@ fn spawn_process_with_id(
     if journal_output {
         handle.output_journal.lock().unwrap().enable(0);
     }
-    let weak_for_flush = Arc::downgrade(&handle);
-    std::thread::spawn(move || {
-        loop {
-            let Some(handle) = weak_for_flush.upgrade() else {
-                break;
-            };
-            let batch = Arc::clone(&handle.output_batch);
-            {
-                let mut state = batch.state.lock().unwrap();
-                while state.pending.is_empty() && !state.closed {
-                    state = batch.available.wait(state).unwrap();
-                }
-                while !state.closed {
-                    let Some(last_write) = state.last_write else {
-                        break;
-                    };
-                    let elapsed = last_write.elapsed();
-                    if elapsed >= OUTPUT_BATCH_IDLE {
-                        break;
-                    }
-                    let wait = batch
-                        .available
-                        .wait_timeout(state, OUTPUT_BATCH_IDLE - elapsed)
-                        .unwrap();
-                    state = wait.0;
-                }
-            }
-            let output_guard = handle.output_lock.lock().unwrap();
-            handle.flush_output_batch_locked();
-            let closed = batch.state.lock().unwrap().closed;
-            if closed {
-                handle.publish_output_locked(&[], handle.output_offset.load(Ordering::SeqCst));
-                drop(output_guard);
-                break;
-            }
-            drop(output_guard);
-        }
-    });
+    if journal_output {
+        ensure_output_flusher(&handle);
+    }
     state
         .idle_schedule
         .push(Instant::now() + state.idle_timeout, 0, handle.id.clone());
@@ -6806,6 +6856,7 @@ fn stream_pane(
     let resize = outgoing.rows.zip(outgoing.cols);
     let client_id = outgoing.id.clone();
     let pane = resolve_pane(state, Some(pane_target), session_target)?;
+    ensure_output_flusher(&pane);
     let output_guard = pane.output_lock.lock().unwrap();
     pane.flush_output_batch_locked();
     if let Some((rows, cols)) = resize {

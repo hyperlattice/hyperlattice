@@ -453,10 +453,11 @@ impl Serialize for CaptureResult {
 impl CaptureResult {
     pub fn transport_len(&self) -> usize {
         if self.binary {
-            self.binary_bytes
-                .as_ref()
-                .map(|bytes| bytes.len() + 13)
-                .unwrap_or(13)
+            let payload_len = self.binary_bytes.as_ref().map_or(0, |bytes| bytes.len());
+            if self.output_offset.is_some() && self.available_from.is_some() {
+                return payload_len + STREAM_RESPONSE_FIXED_LEN + self.pane.as_str().len() + 5;
+            }
+            payload_len + 13
         } else {
             self.bytes_base64.len()
         }
