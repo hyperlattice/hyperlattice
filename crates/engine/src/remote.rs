@@ -22,7 +22,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, Semaphore, broadcast, mpsc};
 use uuid::Uuid;
 
-pub const REMOTE_ENGINE_PROTOCOL: u16 = 6;
+pub const REMOTE_ENGINE_PROTOCOL: u16 = 7;
 pub const MAX_REMOTE_FRAME: usize = 96 * 1024 * 1024;
 pub const DEFAULT_REMOTE_ENGINE_PORT: u16 = 7412;
 pub const DEFAULT_MUX_PROXY_ADDRESS: &str = "127.0.0.1:7411";
@@ -1456,6 +1456,15 @@ fn append_hub_event(hub: &Hub, event: EngineEvent) {
     }
 }
 
+struct ObservedPeer {
+    node: NodeId,
+    node_name: String,
+    connected: bool,
+    sessions: Vec<NodeSessionSummary>,
+    capabilities: NodeCapabilities,
+    load: NodeLoad,
+}
+
 struct PeerProbe {
     node: Option<NodeId>,
     node_name: Option<String>,
@@ -1488,27 +1497,29 @@ fn record_peer_failure(
     hub: &Hub,
     peer: &DaemonPeer,
     status: Option<&PeerStatusWriter>,
-    current: &mut Option<(NodeId, String, bool, Vec<NodeSessionSummary>)>,
+    current: &mut Option<ObservedPeer>,
     error: String,
 ) {
-    if let Some((node, name, connected, _)) = current
-        && *connected
+    if let Some(observed) = current.as_mut()
+        && observed.connected
     {
         append_hub_event(
             hub,
             EngineEvent::PeerNode {
-                node: *node,
-                name: name.clone(),
+                node: observed.node,
+                name: observed.node_name.clone(),
                 connected: false,
                 sessions: Vec::new(),
+                capabilities: None,
+                load: None,
             },
         );
-        *connected = false;
+        observed.connected = false;
     }
     if let Some(status) = status {
         let (node, node_name) = current
             .as_ref()
-            .map(|(node, name, _, _)| (Some(*node), Some(name.clone())))
+            .map(|observed| (Some(observed.node), Some(observed.node_name.clone())))
             .unwrap_or((None, None));
         let previous = status.statuses.lock().unwrap().get(&peer.name).cloned();
         status.update(peer_status(
@@ -1534,7 +1545,7 @@ fn spawn_peer_watcher(
     status: Option<PeerStatusWriter>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let mut current: Option<(NodeId, String, bool, Vec<NodeSessionSummary>)> = None;
+        let mut current: Option<ObservedPeer> = None;
         loop {
             if hub.stopped.load(Ordering::Relaxed) {
                 return;
@@ -1548,14 +1559,14 @@ fn spawn_peer_watcher(
                     sessions,
                     ..
                 }) => {
-                    let changed = current.as_ref().is_none_or(
-                        |(old_node, old_name, connected, old_sessions)| {
-                            *old_node != node
-                                || old_name != &node_name
-                                || !connected
-                                || old_sessions != &sessions
-                        },
-                    );
+                    let changed = current.as_ref().is_none_or(|observed| {
+                        observed.node != node
+                            || observed.node_name != node_name
+                            || !observed.connected
+                            || observed.sessions != sessions
+                            || observed.capabilities != capabilities
+                            || !same_observed_load(&observed.load, &load)
+                    });
                     if changed {
                         append_hub_event(
                             &hub,
@@ -1564,10 +1575,19 @@ fn spawn_peer_watcher(
                                 name: node_name.clone(),
                                 connected: true,
                                 sessions: sessions.clone(),
+                                capabilities: Some(capabilities.clone()),
+                                load: Some(load.clone()),
                             },
                         );
                     }
-                    current = Some((node, node_name.clone(), true, sessions.clone()));
+                    current = Some(ObservedPeer {
+                        node,
+                        node_name: node_name.clone(),
+                        connected: true,
+                        sessions: sessions.clone(),
+                        capabilities: capabilities.clone(),
+                        load: load.clone(),
+                    });
                     if let Some(status) = &status {
                         status.update(peer_status(
                             &peer,
@@ -1598,9 +1618,7 @@ fn spawn_peer_watcher(
                     error.to_string(),
                 ),
             }
-            let reconnecting = current
-                .as_ref()
-                .is_none_or(|(_, _, connected, _)| !connected);
+            let reconnecting = current.as_ref().is_none_or(|observed| !observed.connected);
             let delay = if reconnecting { 3 } else { 10 };
             tokio::select! {
                 () = tokio::time::sleep(Duration::from_secs(delay)) => {}

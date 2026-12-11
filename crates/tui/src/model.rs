@@ -133,12 +133,14 @@ impl StatusMap {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct RemoteNode {
     pub node: NodeId,
     pub name: String,
     pub connected: bool,
     pub sessions: Vec<hl_core::NodeSessionSummary>,
+    pub capabilities: Option<hl_core::NodeCapabilities>,
+    pub load: Option<hl_core::NodeLoad>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -502,6 +504,8 @@ impl Model {
                     name,
                     connected,
                     sessions: Vec::new(),
+                    capabilities: None,
+                    load: None,
                 });
             }
             EngineEvent::PeerNode {
@@ -509,6 +513,8 @@ impl Model {
                 name,
                 connected,
                 sessions,
+                capabilities,
+                load,
             } => {
                 self.remote_peers.insert(
                     node,
@@ -517,6 +523,8 @@ impl Model {
                         name,
                         connected,
                         sessions,
+                        capabilities,
+                        load,
                     },
                 );
             }

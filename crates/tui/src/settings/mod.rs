@@ -230,13 +230,27 @@ fn node_rows(model: &Model) -> Vec<NodeRow> {
     }
     let mut rows = Vec::new();
     for peer in model.remote_peers.values() {
+        let mut parts = vec![
+            if peer.connected {
+                "online".into()
+            } else {
+                "offline".into()
+            },
+            format!("{} chats", peer.sessions.len()),
+        ];
+        if let Some(load) = &peer.load {
+            if load.active_turns > 0 {
+                parts.push(format!("{} active", load.active_turns));
+            }
+            if let Some(cpu) = load.cpu_load {
+                parts.push(format!("{:.0}% cpu", cpu * 100.0));
+            }
+            if let Some(memory) = load.memory_available_bytes {
+                parts.push(format!("{:.1} GiB free", memory as f64 / 1024_f64.powi(3)));
+            }
+        }
         rows.push(NodeRow {
-            line: format!(
-                "{}  ·  {}  ·  {} chats",
-                peer.name,
-                if peer.connected { "online" } else { "offline" },
-                peer.sessions.len()
-            ),
+            line: format!("{}  ·  {}", peer.name, parts.join("  ·  ")),
             peer: Some(peer.name.clone()),
             connected: peer.connected,
             session: None,
@@ -807,6 +821,14 @@ mod tests {
                     status: hl_core::SessionStatus::Running,
                     updated_at: chrono::Utc::now(),
                 }],
+                capabilities: None,
+                load: Some(hl_core::NodeLoad {
+                    active_turns: 2,
+                    sessions: 1,
+                    cpu_load: Some(0.5),
+                    memory_available_bytes: Some(8 * 1024 * 1024 * 1024),
+                    provider_headroom: Default::default(),
+                }),
             }),
         );
         update(
@@ -814,7 +836,11 @@ mod tests {
             Action::Command(Command::new("settings.openNodes")),
         );
         let screen = render(&state);
-        assert!(screen.contains("earth  ·  online  ·  1 chats"), "{screen}");
+        assert!(
+            screen
+                .contains("earth  ·  online  ·  1 chats  ·  2 active  ·  50% cpu  ·  8.0 GiB free"),
+            "{screen}"
+        );
         assert!(
             screen.contains("running  hyperlattice  —  distributed shell"),
             "{screen}"

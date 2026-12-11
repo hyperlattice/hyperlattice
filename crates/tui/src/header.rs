@@ -361,6 +361,8 @@ mod tests {
                 name: "earth".into(),
                 connected: true,
                 sessions: vec![summary(1), summary(2), summary(3)],
+                capabilities: None,
+                load: None,
             }),
         );
         update(
@@ -370,6 +372,8 @@ mod tests {
                 name: "mars".into(),
                 connected: false,
                 sessions: vec![],
+                capabilities: None,
+                load: None,
             }),
         );
         let header = render(&state).lines().next().unwrap().to_owned();
