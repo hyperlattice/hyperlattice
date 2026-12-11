@@ -6,7 +6,7 @@ use crate::paths::Launch;
 use crate::paths::Paths;
 use crate::prefs::Prefs;
 use crate::prompt_history;
-use crate::remote_shell::{RemoteShell, open_remote_shell};
+use crate::remote_shell::{RemoteShell, ShellHost, open_remote_shell};
 use crate::shell_flow::{IO_CHUNK_BYTES, ShellFlow};
 use crate::theme::{ColorDepth, Theme};
 use crate::{
@@ -1018,6 +1018,10 @@ fn pty_size(rows: u16, cols: u16) -> PtySize {
     }
 }
 
+fn direct_local_shell() -> bool {
+    std::env::var_os("HYPERLATTICE_TUI_DIRECT_SHELL").is_some_and(|value| !value.is_empty())
+}
+
 fn interactive_shell_args(shell: &Path) -> &'static [&'static str] {
     let name = shell.file_name();
     if !cfg!(windows) && name.is_some_and(|name| name == "zsh") {
@@ -1136,7 +1140,12 @@ fn shell_operation(
             cols,
             host,
         } => {
-            if let Some(host) = host {
+            let mux_host = match host {
+                Some(host) => Some(ShellHost::Remote(host)),
+                None if direct_local_shell() => None,
+                None => Some(ShellHost::Local),
+            };
+            if let Some(host) = mux_host {
                 let flow = Arc::new(ShellFlow::new());
                 let remote = open_remote_shell(
                     pane,

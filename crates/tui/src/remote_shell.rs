@@ -12,6 +12,21 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 use tokio::sync::{broadcast, mpsc};
 
+#[derive(Clone)]
+pub(crate) enum ShellHost {
+    Local,
+    Remote(String),
+}
+
+impl ShellHost {
+    fn describe(&self) -> String {
+        match self {
+            ShellHost::Local => "local mux".to_owned(),
+            ShellHost::Remote(host) => host.clone(),
+        }
+    }
+}
+
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
 const PING_INTERVAL: Duration = Duration::from_secs(5);
 const PING_TIMEOUT: Duration = Duration::from_millis(1500);
@@ -155,7 +170,7 @@ impl RemoteShell {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn open_remote_shell(
     pane: shell::PaneId,
-    host: String,
+    host: ShellHost,
     cwd: Option<PathBuf>,
     rows: u16,
     cols: u16,
@@ -210,7 +225,7 @@ enum WatchOutcome {
 }
 
 async fn connect_remote(
-    host: &str,
+    host: &ShellHost,
     cwd: Option<&PathBuf>,
     ids: Option<&(SessionId, hl_mux::model::PaneId)>,
     shared: &Arc<RemoteShared>,
@@ -222,9 +237,21 @@ async fn connect_remote(
     Option<Vec<u8>>,
     Option<i32>,
 )> {
-    let endpoint = hosts::resolve(paths, host)?;
-    let client =
-        Arc::new(tokio::time::timeout(CONNECT_TIMEOUT, MuxClient::connect_ssh(&endpoint)).await??);
+    let client = match host {
+        ShellHost::Local => {
+            let root = paths.data.join("mux");
+            Arc::new(
+                tokio::time::timeout(CONNECT_TIMEOUT, MuxClient::connect_root(&root, true))
+                    .await??,
+            )
+        }
+        ShellHost::Remote(host) => {
+            let endpoint = hosts::resolve(paths, host)?;
+            Arc::new(
+                tokio::time::timeout(CONNECT_TIMEOUT, MuxClient::connect_ssh(&endpoint)).await??,
+            )
+        }
+    };
     let outputs = client.outputs();
     let (rows, cols) = shared.size();
     if let Some((session, pane)) = ids {
@@ -260,10 +287,14 @@ async fn connect_remote(
         return Ok((client, outputs, connection, Some(bytes), status));
     }
 
+    let host_label = match host {
+        ShellHost::Local => "local".to_owned(),
+        ShellHost::Remote(host) => host.clone(),
+    };
     let Response::CreatedSession(created) = client
         .request(Request::NewSession {
-            label: Some(format!("hyperlattice-remote-{host}")),
-            window_label: Some(host.to_owned()),
+            label: Some(format!("hyperlattice-shell-{host_label}")),
+            window_label: Some(host_label.clone()),
             spawn: SpawnRequest {
                 argv: Vec::new(),
                 cwd: cwd.map(|path| path.display().to_string()),
@@ -272,7 +303,7 @@ async fn connect_remote(
                 shell_none: false,
                 interactive: false,
                 env: Vec::new(),
-                label: Some(host.to_owned()),
+                label: Some(host_label.clone()),
                 scrollback: None,
                 rows: Some(rows),
                 cols: Some(cols),
@@ -390,7 +421,7 @@ async fn inspect_exit_status(
 
 async fn remote_shell_task(
     pane: shell::PaneId,
-    host: String,
+    host: ShellHost,
     cwd: Option<PathBuf>,
     actions: ActionSender,
     paths: Paths,
@@ -420,7 +451,7 @@ async fn remote_shell_task(
                 if ids.is_none() && !reported_error {
                     let _ = actions.send(Action::Notify(hl_core::Notice {
                         level: hl_core::NoticeLevel::Warning,
-                        text: format!("Could not open remote shell on {host}: {error}"),
+                        text: format!("Could not open shell on {}: {error}", host.describe()),
                     }));
                     reported_error = true;
                 }
