@@ -1460,6 +1460,7 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
             let forward_session = match &effect {
                 Effect::Engine(
                     EngineCommand::LoadHistory { session }
+                    | EngineCommand::LoadHistoryComplete { session }
                     | EngineCommand::SyncFrom { session, .. },
                 ) => Some(*session),
                 _ => None,
@@ -1805,9 +1806,13 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
         }
         EngineEvent::SessionCleared { session } => {
             state.context_alerts.remove(session);
+            state.history_complete.remove(session);
+            state.history_loading.remove(session);
         }
         EngineEvent::SessionRemoved(session) => {
             state.context_alerts.remove(session);
+            state.history_complete.remove(session);
+            state.history_loading.remove(session);
             if !state.model.session_tags(*session).is_empty()
                 || state.model.session_note(*session).is_some()
             {
@@ -5324,6 +5329,15 @@ mod tests {
         update(
             &mut state,
             Action::Effect(Effect::Engine(EngineCommand::LoadHistory { session })),
+        );
+        assert!(state.model.forward_syncing(session));
+
+        let mut state = booted(100, 30);
+        update(
+            &mut state,
+            Action::Effect(Effect::Engine(EngineCommand::LoadHistoryComplete {
+                session,
+            })),
         );
         assert!(state.model.forward_syncing(session));
     }
