@@ -1040,27 +1040,37 @@ struct RemoteServerExtras {
     mux_proxy: MuxProxyMode,
 }
 
-fn discover_mux_proxy_endpoint(daemon_root: Option<&Path>) -> String {
-    let endpoint = daemon_root
+struct MuxProxyTarget {
+    endpoint: String,
+    token: Option<String>,
+}
+
+fn discover_mux_proxy_target(daemon_root: Option<&Path>) -> MuxProxyTarget {
+    let file = daemon_root
         .and_then(Path::parent)
         .map(|data| data.join("mux").join("server.json"))
         .and_then(|path| std::fs::read(path).ok())
-        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-        .and_then(|file| {
-            file.get("endpoint")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_owned)
-        })
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+    let endpoint = file
+        .as_ref()
+        .and_then(|file| file.get("endpoint"))
+        .and_then(serde_json::Value::as_str)
         .map(|endpoint| {
             endpoint
                 .strip_prefix("tcp://")
-                .unwrap_or(&endpoint)
+                .unwrap_or(endpoint)
                 .to_owned()
         })
         .filter(|endpoint| {
             !endpoint.is_empty() && !endpoint.bytes().any(|byte| byte.is_ascii_whitespace())
-        });
-    endpoint.unwrap_or_else(|| DEFAULT_MUX_PROXY_ADDRESS.to_owned())
+        })
+        .unwrap_or_else(|| DEFAULT_MUX_PROXY_ADDRESS.to_owned());
+    let token = file
+        .as_ref()
+        .and_then(|file| file.get("token"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    MuxProxyTarget { endpoint, token }
 }
 
 pub async fn serve_remote_engine(
@@ -1163,9 +1173,12 @@ async fn serve_remote_engine_inner(
                 let mux_proxy = match &extras_mux_proxy {
                     MuxProxyMode::Disabled => None,
                     MuxProxyMode::Auto => {
-                        Some(discover_mux_proxy_endpoint(mux_proxy_root.as_deref()))
+                        Some(discover_mux_proxy_target(mux_proxy_root.as_deref()))
                     }
-                    MuxProxyMode::Fixed(endpoint) => Some(endpoint.clone()),
+                    MuxProxyMode::Fixed(endpoint) => Some(MuxProxyTarget {
+                        endpoint: endpoint.clone(),
+                        token: None,
+                    }),
                 };
                 tokio::spawn(async move {
                     let result = async {
@@ -1177,7 +1190,13 @@ async fn serve_remote_engine_inner(
                         if first.kind == MUX_FRAME_HELLO
                             && let Some(mux_endpoint) = mux_proxy
                         {
-                            return proxy_mux_connection(stream, first.wire, mux_endpoint).await;
+                            return proxy_mux_connection(
+                                stream,
+                                first.wire,
+                                mux_endpoint,
+                                &hub.token,
+                            )
+                            .await;
                         }
                         stream.set_nodelay(true)?;
                         let (reader, writer) = stream.into_split();
@@ -1557,12 +1576,58 @@ where
     })
 }
 
+fn rewrite_mux_hello_token(
+    first_frame: &[u8],
+    daemon_token: &str,
+    mux_token: Option<&str>,
+) -> Vec<u8> {
+    let Some(mux_token) = mux_token else {
+        return first_frame.to_vec();
+    };
+    if mux_token == daemon_token || first_frame.len() < 5 {
+        return first_frame.to_vec();
+    }
+    let length = u32::from_le_bytes(first_frame[..4].try_into().unwrap_or_default()) as usize;
+    if length == 0 || first_frame.len() != length + 4 || first_frame[4] != MUX_FRAME_HELLO {
+        return first_frame.to_vec();
+    }
+    let json = &first_frame[5..];
+    let Ok(mut hello) = serde_json::from_slice::<serde_json::Value>(json) else {
+        return first_frame.to_vec();
+    };
+    let Some(object) = hello.as_object_mut() else {
+        return first_frame.to_vec();
+    };
+    if object.get("token").and_then(serde_json::Value::as_str) != Some(daemon_token) {
+        return first_frame.to_vec();
+    }
+    object.insert(
+        "token".to_owned(),
+        serde_json::Value::String(mux_token.to_owned()),
+    );
+    let Ok(json) = serde_json::to_vec(&hello) else {
+        return first_frame.to_vec();
+    };
+    let length = json.len() + 1;
+    if length > FIRST_FRAME_LIMIT {
+        return first_frame.to_vec();
+    }
+    let mut rewritten = Vec::with_capacity(4 + length);
+    rewritten.extend_from_slice(&(length as u32).to_le_bytes());
+    rewritten.push(MUX_FRAME_HELLO);
+    rewritten.extend_from_slice(&json);
+    rewritten
+}
+
 async fn proxy_mux_connection(
     mut client: TcpStream,
     first_frame: Vec<u8>,
-    mux_endpoint: String,
+    target: MuxProxyTarget,
+    daemon_token: &str,
 ) -> Result<()> {
-    let mut mux = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(mux_endpoint)).await??;
+    let first_frame = rewrite_mux_hello_token(&first_frame, daemon_token, target.token.as_deref());
+    let mut mux =
+        tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(target.endpoint)).await??;
     mux.set_nodelay(true)?;
     mux.write_all(&first_frame).await?;
     tokio::io::copy_bidirectional(&mut client, &mut mux).await?;
@@ -1899,7 +1964,7 @@ pub async fn run_daemon(
     result
 }
 
-fn default_ssh_remote() -> String {
+pub fn default_ssh_remote() -> String {
     format!("127.0.0.1:{DEFAULT_REMOTE_ENGINE_PORT}")
 }
 
@@ -2613,14 +2678,16 @@ mod tests {
         std::fs::create_dir_all(&mux).unwrap();
         std::fs::write(
             mux.join("server.json"),
-            r#"{"endpoint":"tcp://127.0.0.1:39111"}"#,
+            r#"{"endpoint":"tcp://127.0.0.1:39111","token":"mux-token"}"#,
         )
         .unwrap();
+        let discovered = discover_mux_proxy_target(Some(&daemon));
+        assert_eq!(discovered.endpoint, "127.0.0.1:39111");
+        assert_eq!(discovered.token.as_deref(), Some("mux-token"));
         assert_eq!(
-            discover_mux_proxy_endpoint(Some(&daemon)),
-            "127.0.0.1:39111"
+            discover_mux_proxy_target(None).endpoint,
+            DEFAULT_MUX_PROXY_ADDRESS
         );
-        assert_eq!(discover_mux_proxy_endpoint(None), DEFAULT_MUX_PROXY_ADDRESS);
     }
 
     #[test]
@@ -2651,9 +2718,20 @@ mod tests {
             let mut payload = vec![0_u8; length];
             stream.read_exact(&mut payload).await.unwrap();
             assert_eq!(payload[0], MUX_FRAME_HELLO);
-            assert!(payload.windows(5).any(|window| window == b"token"));
+            assert!(payload.windows(9).any(|window| window == b"mux-token"));
+            assert!(!payload.windows(12).any(|window| window == b"daemon-token"));
             stream.write_all(b"pong").await.unwrap();
         });
+
+        let temp = tempfile::tempdir().unwrap();
+        let mux_root = temp.path().join("mux");
+        std::fs::create_dir_all(&mux_root).unwrap();
+        std::fs::create_dir_all(temp.path().join("daemon")).unwrap();
+        std::fs::write(
+            mux_root.join("server.json"),
+            format!(r#"{{"endpoint":"tcp://{mux_endpoint}","token":"mux-token"}}"#),
+        )
+        .unwrap();
 
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
             .await
@@ -2663,7 +2741,7 @@ mod tests {
         let (_engine_outbox, engine_events) = mpsc::unbounded_channel();
         let server = tokio::spawn(serve_remote_engine_inner(
             listener,
-            "token".into(),
+            "daemon-token".into(),
             NodeId::from_u128(15),
             "test-node".into(),
             EngineHandle {
@@ -2671,14 +2749,15 @@ mod tests {
                 events: engine_events,
             },
             RemoteServerExtras {
-                mux_proxy: MuxProxyMode::Fixed(mux_endpoint),
+                journal_path: Some(temp.path().join("daemon").join("events.journal")),
+                mux_proxy: MuxProxyMode::Auto,
                 ..RemoteServerExtras::default()
             },
         ));
         tokio::task::yield_now().await;
 
         let mut client = TcpStream::connect(endpoint).await.unwrap();
-        let hello = br#"{"token":"token","protocol":1,"client":"test"}"#;
+        let hello = br#"{"token":"daemon-token","protocol":1,"client":"test"}"#;
         client
             .write_all(&(hello.len() as u32 + 1).to_le_bytes())
             .await

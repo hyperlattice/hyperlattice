@@ -430,6 +430,29 @@ fn load_peers(paths: &Paths) -> Vec<DaemonPeer> {
     remote::read_daemon_peers(&daemon_root(paths))
 }
 
+pub fn peer_mux_endpoints(paths: &Paths, name: &str) -> Option<(String, Option<String>)> {
+    let endpoint = load_peers(paths)
+        .into_iter()
+        .find(|peer| peer.name == name)?
+        .endpoint;
+    let rest = endpoint.strip_prefix("ssh://")?;
+    let path = rest
+        .split_once('/')
+        .map(|(_, path)| path.trim_start_matches('/'));
+    let has_explicit_remote = path.is_some_and(|path| !path.is_empty());
+    let unified = if has_explicit_remote {
+        endpoint.clone()
+    } else {
+        format!(
+            "{}/{}",
+            endpoint.trim_end_matches('/'),
+            remote::default_ssh_remote()
+        )
+    };
+    let fallback = (!has_explicit_remote).then_some(endpoint);
+    Some((unified, fallback))
+}
+
 fn save_peers(paths: &Paths, peers: &[DaemonPeer]) -> Result<()> {
     std::fs::create_dir_all(daemon_root(paths))?;
     remote::write_daemon_peers(&daemon_root(paths), peers)
@@ -819,6 +842,54 @@ pub async fn run(paths: &Paths, adopt: bool, command: DaemonCommand) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn daemon_peers_provide_unified_mux_endpoints() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = crate::paths::Paths {
+            config: temp.path().join("config"),
+            data: temp.path().join("data"),
+        };
+        remote::write_daemon_peers(
+            &paths.data.join("daemon"),
+            &[remote::DaemonPeer {
+                name: "builder".into(),
+                endpoint: "ssh://builder".into(),
+                token: "token".into(),
+            }],
+        )
+        .unwrap();
+        assert_eq!(
+            peer_mux_endpoints(&paths, "builder"),
+            Some((
+                "ssh://builder/127.0.0.1:7412".to_owned(),
+                Some("ssh://builder".to_owned())
+            ))
+        );
+        remote::write_daemon_peers(
+            &paths.data.join("daemon"),
+            &[remote::DaemonPeer {
+                name: "builder".into(),
+                endpoint: "ssh://builder/10.0.0.2:9999".into(),
+                token: "token".into(),
+            }],
+        )
+        .unwrap();
+        assert_eq!(
+            peer_mux_endpoints(&paths, "builder"),
+            Some(("ssh://builder/10.0.0.2:9999".to_owned(), None))
+        );
+        remote::write_daemon_peers(
+            &paths.data.join("daemon"),
+            &[remote::DaemonPeer {
+                name: "builder".into(),
+                endpoint: "tcp://builder:7412".into(),
+                token: "token".into(),
+            }],
+        )
+        .unwrap();
+        assert_eq!(peer_mux_endpoints(&paths, "builder"), None);
+    }
 
     #[test]
     fn remote_node_endpoint_accepts_bare_and_registered_ssh_hosts() {

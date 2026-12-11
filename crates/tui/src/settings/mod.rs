@@ -5,7 +5,7 @@ use crate::commands::{Command, CommandSpec};
 use crate::picker::{Kind, Purpose, Spec};
 use crate::prefs::Prefs;
 use crate::{model::Model, theme::Role, ui};
-use hl_core::{AccountId, EngineCommand, ProviderId};
+use hl_core::{AccountId, EngineCommand, Notice, NoticeLevel, ProviderId};
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Margin, Rect};
@@ -125,6 +125,14 @@ fn show(state: &mut State, page: Page, cx: &UpdateCx) -> Vec<Action> {
     Vec::new()
 }
 
+fn node_connect_command(peer: &str, session: Option<hl_core::SessionId>) -> String {
+    let mut command = format!("hyperlattice daemon connect --node {peer}");
+    if let Some(session) = session {
+        command.push_str(&format!(" --session {session}"));
+    }
+    command
+}
+
 fn select(state: &mut State, cx: &UpdateCx) -> Vec<Action> {
     match state.open {
         Some(Page::Accounts) => {
@@ -180,31 +188,74 @@ fn select(state: &mut State, cx: &UpdateCx) -> Vec<Action> {
             }
             Vec::new()
         }
+        Some(Page::Nodes) => {
+            let rows = node_rows(cx.model);
+            let Some(row) = rows.get(state.cursor) else {
+                return Vec::new();
+            };
+            let Some(peer) = &row.peer else {
+                return Vec::new();
+            };
+            if !row.connected {
+                return vec![Action::Notify(Notice {
+                    level: NoticeLevel::Warning,
+                    text: format!("{peer} is offline"),
+                })];
+            }
+            state.open = None;
+            vec![Action::Effect(Effect::RunInTerminal {
+                cwd: None,
+                command: node_connect_command(peer, row.session),
+            })]
+        }
         _ => Vec::new(),
     }
 }
 
-fn node_lines(model: &Model) -> Vec<String> {
+struct NodeRow {
+    line: String,
+    peer: Option<String>,
+    connected: bool,
+    session: Option<hl_core::SessionId>,
+}
+
+fn node_rows(model: &Model) -> Vec<NodeRow> {
     if model.remote_peers.is_empty() {
-        return vec!["No federated peers".into()];
+        return vec![NodeRow {
+            line: "No federated peers".into(),
+            peer: None,
+            connected: false,
+            session: None,
+        }];
     }
-    let mut lines = Vec::new();
+    let mut rows = Vec::new();
     for peer in model.remote_peers.values() {
-        lines.push(format!(
-            "{}  ·  {}  ·  {} chats",
-            peer.name,
-            if peer.connected { "online" } else { "offline" },
-            peer.sessions.len()
-        ));
+        rows.push(NodeRow {
+            line: format!(
+                "{}  ·  {}  ·  {} chats",
+                peer.name,
+                if peer.connected { "online" } else { "offline" },
+                peer.sessions.len()
+            ),
+            peer: Some(peer.name.clone()),
+            connected: peer.connected,
+            session: None,
+        });
         for session in &peer.sessions {
             let status = format!("{:?}", session.status).to_lowercase();
-            lines.push(format!(
-                "  {status}  {}  —  {}",
-                session.project_name, session.title
-            ));
+            rows.push(NodeRow {
+                line: format!("  {status}  {}  —  {}", session.project_name, session.title),
+                peer: Some(peer.name.clone()),
+                connected: peer.connected,
+                session: Some(session.session),
+            });
         }
     }
-    lines
+    rows
+}
+
+fn node_lines(model: &Model) -> Vec<String> {
+    node_rows(model).into_iter().map(|row| row.line).collect()
 }
 
 fn count(page: Page, cx: &UpdateCx) -> usize {
@@ -456,8 +507,10 @@ pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
 
 #[cfg(test)]
 mod tests {
+    use super::node_connect_command;
     use crate::app::{Action, Effect, update};
     use crate::commands::Command;
+    use crate::terminal::Operation;
     use crate::testing::{booted, press, render};
     use hl_core::{AccountSlot, EngineCommand, LoginMethod, Profile, UsageState};
 
@@ -765,6 +818,17 @@ mod tests {
         assert!(
             screen.contains("running  hyperlattice  —  distributed shell"),
             "{screen}"
+        );
+        press(&mut state, "down");
+        let effects = press(&mut state, "enter");
+        assert!(effects.iter().any(|effect| matches!(
+            effect,
+            Effect::Terminal(Operation::Write { bytes, .. })
+                if String::from_utf8_lossy(bytes).contains("hyperlattice daemon connect --node earth --session 00000000-0000-0000-0000-000000000002")
+        )));
+        assert_eq!(
+            node_connect_command("earth", Some(hl_core::SessionId::from_u128(2))),
+            "hyperlattice daemon connect --node earth --session 00000000-0000-0000-0000-000000000002"
         );
     }
 }

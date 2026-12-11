@@ -223,9 +223,31 @@ async fn connect_remote(
     Option<Vec<u8>>,
     Option<i32>,
 )> {
-    let endpoint = hosts::resolve(paths, host)?;
-    let client =
-        Arc::new(tokio::time::timeout(CONNECT_TIMEOUT, MuxClient::connect_ssh(&endpoint)).await??);
+    let client = match hosts::resolve(paths, host) {
+        Ok(endpoint) => Arc::new(
+            tokio::time::timeout(CONNECT_TIMEOUT, MuxClient::connect_ssh(&endpoint)).await??,
+        ),
+        Err(host_error) => {
+            let Some((unified, fallback)) = crate::daemon::peer_mux_endpoints(paths, host) else {
+                return Err(host_error);
+            };
+            let probed =
+                tokio::time::timeout(CONNECT_TIMEOUT, MuxClient::connect_ssh_existing(&unified))
+                    .await;
+            match probed {
+                Ok(Ok(client)) => Arc::new(client),
+                _ if fallback.is_some() => Arc::new(
+                    tokio::time::timeout(
+                        CONNECT_TIMEOUT,
+                        MuxClient::connect_ssh(fallback.as_deref().unwrap_or_default()),
+                    )
+                    .await??,
+                ),
+                Ok(Err(error)) => return Err(error),
+                Err(error) => return Err(error.into()),
+            }
+        }
+    };
     let outputs = client.outputs();
     let (rows, cols) = shared.size();
     if let Some((session, pane)) = ids {

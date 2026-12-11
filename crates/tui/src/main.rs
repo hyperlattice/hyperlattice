@@ -405,6 +405,10 @@ enum CliCommand {
         output_last_message: Option<PathBuf>,
         #[arg(long, help = "Print newline-delimited JSON events")]
         json: bool,
+        #[arg(long, value_name = "HOST", help = "Run on a federated daemon node")]
+        node: Option<String>,
+        #[command(flatten)]
+        placement: daemon::PlacementOptions,
         #[arg(long, help = "Attach an image to the prompt")]
         image: Vec<PathBuf>,
         #[arg(long, help = "Attach a file to the prompt")]
@@ -562,6 +566,33 @@ fn is_broken_pipe(error: &eyre::Report) -> bool {
         cause
             .downcast_ref::<std::io::Error>()
             .is_some_and(|error| error.kind() == std::io::ErrorKind::BrokenPipe)
+    })
+}
+
+async fn remote_client_options(
+    paths: &Paths,
+    endpoint: String,
+    token_override: Option<String>,
+    client: String,
+) -> Result<hl_engine::remote::RemoteClientOptions> {
+    let token = match token_override
+        .or_else(|| std::env::var("HYPERLATTICE_ENGINE_TOKEN").ok())
+        .or_else(|| daemon::token_for_endpoint(paths, &endpoint))
+    {
+        Some(token) => token,
+        None if endpoint.starts_with("ssh://") => {
+            hl_engine::remote::ensure_ssh_daemon(&endpoint).await?
+        }
+        None => {
+            return Err(eyre!(
+                "remote engine requires --engine-token or HYPERLATTICE_ENGINE_TOKEN"
+            ));
+        }
+    };
+    Ok(hl_engine::remote::RemoteClientOptions {
+        endpoint,
+        token,
+        client,
     })
 }
 
@@ -2541,6 +2572,8 @@ async fn run_cli(mut args: Args) -> Result<()> {
             timeout,
             output_last_message,
             json,
+            node,
+            placement,
             image,
             file,
         }) => {
@@ -2602,19 +2635,60 @@ async fn run_cli(mut args: Args) -> Result<()> {
                 Err(report) => return Err(report),
             };
             let scan_history = !sessions.is_empty() || last || fork.is_some();
-            let spawn_engine = || match args.engine {
-                EngineKind::Live => live::spawn(LiveOptions {
-                    data: paths.data.clone(),
-                    adopt: adopt_defaults,
-                    workspace: Some(cwd.clone()),
-                    scan_history,
-                    startup_usage: false,
-                    startup_spend: false,
-                }),
-                EngineKind::Fake => fake::spawn(FakeOptions {
-                    fixture_root: Some(cwd.clone()),
-                    ..FakeOptions::default()
-                }),
+            let engine_server = match node.as_deref() {
+                Some(_) if args.engine_server.is_some() => {
+                    bail!("--node cannot be used with --engine-server")
+                }
+                Some("auto") => Some(
+                    daemon::choose_node_endpoint(&paths, adopt_defaults, &placement)
+                        .await?
+                        .endpoint,
+                ),
+                Some(node) if placement.is_default() => {
+                    Some(daemon::remote_node_endpoint(&paths, node))
+                }
+                Some(_) => bail!("placement constraints require --node auto"),
+                None if !placement.is_default() => Some(
+                    daemon::choose_node_endpoint(&paths, adopt_defaults, &placement)
+                        .await?
+                        .endpoint,
+                ),
+                None => args.engine_server.clone(),
+            };
+            let remote_engine = if let Some(endpoint) = engine_server {
+                if !matches!(args.engine, EngineKind::Live) {
+                    bail!("remote execution requires the live engine");
+                }
+                Some(
+                    remote_client_options(
+                        &paths,
+                        endpoint,
+                        args.engine_token.clone(),
+                        "hyperlattice-exec".into(),
+                    )
+                    .await?,
+                )
+            } else {
+                None
+            };
+            let spawn_engine = || {
+                if let Some(options) = remote_engine.clone() {
+                    return hl_engine::remote::connect_remote(options);
+                }
+                match args.engine {
+                    EngineKind::Live => live::spawn(LiveOptions {
+                        data: paths.data.clone(),
+                        adopt: adopt_defaults,
+                        workspace: Some(cwd.clone()),
+                        scan_history,
+                        startup_usage: false,
+                        startup_spend: false,
+                    }),
+                    EngineKind::Fake => fake::spawn(FakeOptions {
+                        fixture_root: Some(cwd.clone()),
+                        ..FakeOptions::default()
+                    }),
+                }
             };
             let options_for = |session| headless::ExecOptions {
                 cwd: cwd.clone(),
@@ -2719,27 +2793,14 @@ async fn run_cli(mut args: Args) -> Result<()> {
         if !matches!(args.engine, EngineKind::Live) {
             bail!("--engine-server requires the live engine");
         }
-        let token = match args
-            .engine_token
-            .or_else(|| std::env::var("HYPERLATTICE_ENGINE_TOKEN").ok())
-            .or_else(|| daemon::token_for_endpoint(&paths, &endpoint))
-        {
-            Some(token) => token,
-            None if endpoint.starts_with("ssh://") => {
-                hl_engine::remote::ensure_ssh_daemon(&endpoint).await?
-            }
-            None => {
-                return Err(eyre!(
-                    "--engine-server requires --engine-token or HYPERLATTICE_ENGINE_TOKEN"
-                ));
-            }
-        };
         Some(hl_engine::remote::connect_remote(
-            hl_engine::remote::RemoteClientOptions {
+            remote_client_options(
+                &paths,
                 endpoint,
-                token,
-                client: "hyperlattice-tui".into(),
-            },
+                args.engine_token,
+                "hyperlattice-tui".into(),
+            )
+            .await?,
         ))
     } else {
         None
