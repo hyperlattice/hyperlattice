@@ -2635,9 +2635,13 @@ async fn handle_request_inner(
             subscribe_events(state, session, pane, window, all, kinds, outgoing)?;
             Ok(Response::EventsSubscribed)
         }
-        Request::StreamPane { pane, session } => {
-            stream_pane(&state, &pane, session.as_deref(), outgoing).map(Response::Capture)
-        }
+        Request::StreamPane {
+            pane,
+            session,
+            rows,
+            cols,
+        } => stream_pane(&state, &pane, session.as_deref(), rows.zip(cols), outgoing)
+            .map(Response::Capture),
         Request::AutomationAdd {
             name,
             event,
@@ -4552,9 +4556,13 @@ fn stream_pane(
     state: &Arc<ServerState>,
     pane_target: &str,
     session_target: Option<&str>,
+    resize: Option<(u16, u16)>,
     outgoing: mpsc::Sender<Frame>,
 ) -> Result<wire::CaptureResult> {
     let pane = resolve_pane(state, Some(pane_target), session_target)?;
+    if let Some((rows, cols)) = resize {
+        pane.resize(rows, cols)?;
+    }
     let output_guard = pane.output_lock.lock().unwrap();
     pane.subscribe_output(outgoing);
     let core = pane.core.lock().unwrap();

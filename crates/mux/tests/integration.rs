@@ -3708,12 +3708,25 @@ async fn stream_pane_resynchronizes_existing_output_then_streams_live_bytes() {
         .request(Request::StreamPane {
             pane: pane.to_string(),
             session: Some(created.session_id.to_string()),
+            rows: Some(31),
+            cols: Some(97),
         })
         .await
         .unwrap()
     else {
         panic!("unexpected response");
     };
+    let Response::Pane(info) = client
+        .request(Request::InspectPane {
+            target: pane.to_string(),
+            session: Some(created.session_id.to_string()),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert_eq!((info.rows, info.cols), (31, 97));
     let baseline = base64::Engine::decode(
         &base64::engine::general_purpose::STANDARD,
         &baseline.bytes_base64,

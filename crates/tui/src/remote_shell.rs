@@ -234,18 +234,12 @@ async fn connect_remote(
     let outputs = client.outputs();
     let (rows, cols) = shared.size();
     if let Some((session, pane)) = ids {
-        client
-            .request(Request::ResizePane {
-                pane: pane.to_string(),
-                session: Some(session.to_string()),
-                rows,
-                cols,
-            })
-            .await?;
         let Response::Capture(baseline) = client
             .request(Request::StreamPane {
                 pane: pane.to_string(),
                 session: Some(session.to_string()),
+                rows: Some(rows),
+                cols: Some(cols),
             })
             .await?
         else {

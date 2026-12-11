@@ -5,6 +5,7 @@ use hl_mux::client::MuxClient;
 use hl_mux::server::{ListenOptions, NodeOptions};
 use hl_mux::wire::{Request, Response, ServerStatus};
 use serde::Serialize;
+use std::io::{Read as _, Seek as _, SeekFrom};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
@@ -52,6 +53,18 @@ pub enum DaemonCommand {
     },
     #[command(about = "Show local daemon and node status")]
     Status {
+        #[arg(long)]
+        json: bool,
+    },
+    #[command(about = "Print recent daemon log output")]
+    Logs {
+        #[arg(long, default_value_t = 80, help = "Number of recent lines to print")]
+        lines: usize,
+        #[arg(long, help = "Read the launchd stderr log instead of stdout")]
+        error: bool,
+    },
+    #[command(about = "Diagnose daemon identity, permissions, and launchd state")]
+    Doctor {
         #[arg(long)]
         json: bool,
     },
@@ -359,6 +372,278 @@ async fn status(paths: &Paths, json: bool) -> Result<()> {
     Ok(())
 }
 
+fn tail_text(path: &Path, lines: usize) -> Result<String> {
+    const MAX_TAIL_READ: u64 = 256 * 1024;
+    let mut file =
+        std::fs::File::open(path).with_context(|| format!("could not open {}", path.display()))?;
+    let len = file.metadata()?.len();
+    let start = len.saturating_sub(MAX_TAIL_READ);
+    file.seek(SeekFrom::Start(start))?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    let text = String::from_utf8_lossy(&bytes);
+    let mut rows: Vec<&str> = text.lines().collect();
+    if start != 0 && !rows.is_empty() {
+        rows.remove(0);
+    }
+    let rows = rows
+        .into_iter()
+        .rev()
+        .take(lines.clamp(1, 10_000))
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect::<Vec<_>>();
+    Ok(rows.join("\n"))
+}
+
+fn logs(paths: &Paths, lines: usize, error: bool) -> Result<()> {
+    let name = if error {
+        "daemon.error.log"
+    } else {
+        "daemon.log"
+    };
+    let path = paths.data.join(name);
+    if !path.exists() {
+        bail!(
+            "{} does not exist; launchd writes it after `hyperlattice daemon start`",
+            path.display()
+        );
+    }
+    println!("==> {} <==", path.display());
+    let text = tail_text(&path, lines)?;
+    if !text.is_empty() {
+        println!("{text}");
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct DoctorCheck {
+    name: String,
+    status: String,
+    detail: String,
+}
+
+impl DoctorCheck {
+    fn new(name: impl Into<String>, status: &str, detail: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            status: status.into(),
+            detail: detail.into(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct DoctorReport {
+    ok: bool,
+    warnings: usize,
+    failures: usize,
+    checks: Vec<DoctorCheck>,
+}
+
+fn private_file_check(root: &Path, file: &str) -> DoctorCheck {
+    let path = root.join(file);
+    if !path.exists() {
+        return DoctorCheck::new(
+            format!("{file} permissions"),
+            "warn",
+            format!("{} does not exist", path.display()),
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = path
+            .metadata()
+            .map(|metadata| metadata.permissions().mode())
+            .unwrap_or(0o777);
+        if mode & 0o077 == 0 {
+            return DoctorCheck::new(
+                format!("{file} permissions"),
+                "pass",
+                format!("{} is owner-only", path.display()),
+            );
+        }
+        DoctorCheck::new(
+            format!("{file} permissions"),
+            "fail",
+            format!(
+                "{} is mode {:o}; expected owner-only",
+                path.display(),
+                mode & 0o777
+            ),
+        )
+    }
+    #[cfg(not(unix))]
+    DoctorCheck::new(
+        format!("{file} permissions"),
+        "warn",
+        "permission inspection is unavailable on this platform",
+    )
+}
+
+fn endpoint_check(endpoint: &str) -> DoctorCheck {
+    let loopback = endpoint.starts_with("tcp://127.")
+        || endpoint.starts_with("tcp://localhost")
+        || endpoint.starts_with("tcp://[::1]");
+    if loopback {
+        DoctorCheck::new(
+            "network exposure",
+            "pass",
+            format!("{endpoint} is loopback-only"),
+        )
+    } else {
+        DoctorCheck::new(
+            "network exposure",
+            "warn",
+            format!(
+                "{endpoint} may be reachable remotely; mux TCP is authenticated but not encrypted"
+            ),
+        )
+    }
+}
+
+async fn query_server_status(paths: &Paths) -> Option<ServerStatus> {
+    let client = MuxClient::connect_root(&paths.data.join("mux"), false)
+        .await
+        .ok()?;
+    match client.request(Request::ServerStatus).await.ok()? {
+        Response::ServerStatus(status) => Some(status),
+        _ => None,
+    }
+}
+
+async fn doctor(paths: &Paths, json: bool) -> Result<()> {
+    let root = paths.data.join("mux");
+    let mut checks = vec![DoctorCheck::new(
+        "platform",
+        "pass",
+        format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH),
+    )];
+
+    let node_path = hl_mux::server::node_file(&root);
+    if node_path.exists()
+        && std::fs::read(&node_path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<hl_mux::model::NodeInfo>(&bytes).ok())
+            .is_some()
+    {
+        checks.push(DoctorCheck::new(
+            "node identity",
+            "pass",
+            format!("{} is present and valid", node_path.display()),
+        ));
+    } else {
+        checks.push(DoctorCheck::new(
+            "node identity",
+            "fail",
+            format!("{} is missing or invalid", node_path.display()),
+        ));
+    }
+    checks.push(private_file_check(&root, "node.json"));
+    checks.push(private_file_check(&root, "server.json"));
+
+    if let Some(server) = query_server_status(paths).await {
+        checks.push(DoctorCheck::new(
+            "server",
+            "pass",
+            format!("online at {} with pid {}", server.endpoint, server.pid),
+        ));
+        checks.push(endpoint_check(&server.endpoint));
+        if let Some(node) = &server.node {
+            checks.push(DoctorCheck::new(
+                "node advertisement",
+                "pass",
+                format!(
+                    "{} ({}) on {} {}",
+                    node.name,
+                    node.id.short(),
+                    node.os,
+                    node.arch
+                ),
+            ));
+        } else {
+            checks.push(DoctorCheck::new(
+                "node advertisement",
+                "fail",
+                "server status did not include node identity",
+            ));
+        }
+        if server.memory_bytes.is_some() {
+            checks.push(DoctorCheck::new(
+                "memory reporting",
+                "pass",
+                "server reports resident memory",
+            ));
+        } else {
+            checks.push(DoctorCheck::new(
+                "memory reporting",
+                "warn",
+                "server does not report resident memory on this platform",
+            ));
+        }
+    } else {
+        checks.push(DoctorCheck::new(
+            "server",
+            "fail",
+            "mux server is offline or did not answer ServerStatus",
+        ));
+    }
+
+    if cfg!(target_os = "macos") {
+        let installed = launchd_agent_path().ok().is_some_and(|path| path.exists());
+        let loaded = launchd_loaded();
+        match (installed, loaded) {
+            (true, true) => checks.push(DoctorCheck::new(
+                "launchd",
+                "pass",
+                format!("{LAUNCHD_LABEL} is installed and running"),
+            )),
+            (false, false) => checks.push(DoctorCheck::new(
+                "launchd",
+                "warn",
+                "launchd agent is not installed; foreground/manual daemon mode is active or the daemon is stopped",
+            )),
+            (true, false) => checks.push(DoctorCheck::new(
+                "launchd",
+                "warn",
+                "launchd agent is installed but not currently loaded",
+            )),
+            (false, true) => checks.push(DoctorCheck::new(
+                "launchd",
+                "warn",
+                "launchd service is loaded but its plist file is missing",
+            )),
+        }
+    }
+
+    let failures = checks.iter().filter(|check| check.status == "fail").count();
+    let warnings = checks.iter().filter(|check| check.status == "warn").count();
+    let report = DoctorReport {
+        ok: failures == 0,
+        warnings,
+        failures,
+        checks,
+    };
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        for check in &report.checks {
+            println!("[{}] {}: {}", check.status, check.name, check.detail);
+        }
+        println!(
+            "doctor: {} failure(s), {} warning(s)",
+            report.failures, report.warnings
+        );
+    }
+    if !report.ok {
+        bail!("daemon doctor found {} failure(s)", report.failures);
+    }
+    Ok(())
+}
+
 async fn wait_for_server(root: &std::path::Path) -> Result<()> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
@@ -443,6 +728,8 @@ pub async fn run(paths: &Paths, command: DaemonCommand) -> Result<()> {
             start(paths, &args).await
         }
         DaemonCommand::Status { json } => status(paths, json).await,
+        DaemonCommand::Logs { lines, error } => logs(paths, lines, error),
+        DaemonCommand::Doctor { json } => doctor(paths, json).await,
         DaemonCommand::Uninstall => {
             #[cfg(target_os = "macos")]
             {
@@ -498,5 +785,18 @@ mod tests {
     #[test]
     fn xml_escapes_all_plist_metacharacters() {
         assert_eq!(xml_escape("<&>\"'"), "&lt;&amp;&gt;&quot;&apos;");
+    }
+
+    #[test]
+    fn log_tail_is_bounded_and_preserves_recent_line_order() {
+        let temporary = tempfile::tempdir().unwrap();
+        let path = temporary.path().join("daemon.log");
+        let input = (0..5000)
+            .map(|line| format!("line-{line}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(&path, input).unwrap();
+        let tail = tail_text(&path, 3).unwrap();
+        assert_eq!(tail, "line-4997\nline-4998\nline-4999");
     }
 }

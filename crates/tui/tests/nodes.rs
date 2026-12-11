@@ -97,6 +97,31 @@ fn nodes_and_daemon_status_report_the_local_node() {
     let public: serde_json::Value = serde_json::from_slice(&list.stdout).unwrap();
     assert_eq!(public[0]["token_configured"], true);
 
+    let doctor = hyperlattice(home.path(), &["daemon", "doctor", "--json"]);
+    assert!(
+        doctor.status.success(),
+        "daemon doctor failed: {}",
+        String::from_utf8_lossy(&doctor.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&doctor.stdout).unwrap();
+    assert_eq!(report["ok"], true);
+    assert_eq!(report["failures"], 0);
+    assert!(
+        report["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|check| check["name"] == "node advertisement" && check["status"] == "pass")
+    );
+
+    std::fs::write(home.path().join("daemon.log"), "one\ntwo\nthree\n").unwrap();
+    let logs = hyperlattice(home.path(), &["daemon", "logs", "--lines", "2"]);
+    assert!(logs.status.success());
+    let text = String::from_utf8_lossy(&logs.stdout);
+    assert!(text.contains("two"));
+    assert!(text.contains("three"));
+    assert!(!text.contains("one"));
+
     daemon.kill().unwrap();
     let _ = daemon.wait();
 

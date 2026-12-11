@@ -238,6 +238,10 @@ pub enum Request {
     StreamPane {
         pane: String,
         session: Option<String>,
+        #[serde(default)]
+        rows: Option<u16>,
+        #[serde(default)]
+        cols: Option<u16>,
     },
     SetClipboard {
         selection: String,
