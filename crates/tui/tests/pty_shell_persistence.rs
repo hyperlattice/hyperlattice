@@ -1,0 +1,183 @@
+//! Shell panes live in the local mux daemon: quitting the TUI detaches them
+//! and restarting reattaches the same shell with its scrollback intact.
+use portable_pty::{CommandBuilder, PtySize, native_pty_system};
+use std::fs;
+use std::io::{Read, Write};
+use std::path::Path;
+use std::sync::mpsc::{self, Receiver};
+use std::time::{Duration, Instant};
+
+const ROWS: u16 = 30;
+const COLS: u16 = 120;
+const PATIENCE: Duration = Duration::from_secs(30);
+
+struct Screen {
+    output: Receiver<Vec<u8>>,
+    input: Box<dyn Write + Send>,
+    parser: vt100::Parser,
+}
+
+impl Screen {
+    fn wait_for(&mut self, needle: &str) -> Result<(), String> {
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            let text = self.parser.screen().contents();
+            if text.contains(needle) {
+                return Ok(());
+            }
+            if Instant::now() > deadline {
+                return Err(format!(
+                    "\"{needle}\" never appeared. The screen shows:\n{text}"
+                ));
+            }
+            if let Ok(bytes) = self.output.recv_timeout(Duration::from_millis(50)) {
+                if bytes.windows(4).any(|window| window == b"\x1b[6n") {
+                    self.input.write_all(b"\x1b[1;1R").unwrap();
+                }
+                self.parser.process(&bytes);
+            }
+        }
+    }
+
+    fn send(&mut self, bytes: &[u8]) {
+        self.input.write_all(bytes).unwrap();
+        self.input.flush().unwrap();
+    }
+}
+
+struct Boot {
+    child: Box<dyn portable_pty::Child + Send + Sync>,
+    screen: Screen,
+    master: Box<dyn portable_pty::MasterPty + Send>,
+}
+
+fn boot(home: &Path) -> Boot {
+    let config = home.join("config");
+    let data = home.join("data");
+    let workspace = home.join("workspace");
+    fs::create_dir_all(&config).unwrap();
+    fs::create_dir_all(&data).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+    let pty = native_pty_system()
+        .openpty(PtySize {
+            rows: ROWS,
+            cols: COLS,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .expect("a pseudo terminal");
+    let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_hyperlattice"));
+    command.cwd(&workspace);
+    command.env("PROMPT", "HL_SHELL$G");
+    command.env("PS1", "HL_SHELL>");
+    #[cfg(not(windows))]
+    command.env("SHELL", "/bin/sh");
+    command.arg("--config-dir");
+    command.arg(config);
+    command.arg("--data-dir");
+    command.arg(data);
+    command.args(["--engine", "fake"]);
+    let child = pty.slave.spawn_command(command).expect("the binary starts");
+    drop(pty.slave);
+    let mut reader = pty.master.try_clone_reader().unwrap();
+    let (sender, output) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buffer = [0u8; 8192];
+        while let Ok(count) = reader.read(&mut buffer) {
+            if count == 0 || sender.send(buffer[..count].to_vec()).is_err() {
+                break;
+            }
+        }
+    });
+    let input = pty.master.take_writer().unwrap();
+    Boot {
+        child,
+        screen: Screen {
+            output,
+            input,
+            parser: vt100::Parser::new(ROWS, COLS, 0),
+        },
+        master: pty.master,
+    }
+}
+
+fn quit(mut boot: Boot) {
+    // Leave terminal focus so the command line receives the input.
+    boot.screen.send(b"\x14");
+    std::thread::sleep(Duration::from_millis(400));
+    boot.screen.send(b"/quit\r");
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        match boot.child.try_wait().unwrap() {
+            Some(_) => break,
+            None if Instant::now() > deadline => {
+                let _ = boot.child.kill();
+                panic!("the binary did not exit after /quit");
+            }
+            None => std::thread::sleep(Duration::from_millis(50)),
+        }
+    }
+    drop(boot.master);
+}
+
+fn shell_sessions(data: &Path) -> Vec<String> {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_hyperlattice"))
+        .arg("--data-dir")
+        .arg(data)
+        .args(["mux", "ls", "--json"])
+        .output()
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    json["sessions"]
+        .as_array()
+        .map(|sessions| {
+            sessions
+                .iter()
+                .filter(|session| session["label"].as_str() == Some("hyperlattice-shell-local"))
+                .map(|session| session["id"].as_str().unwrap().to_owned())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[test]
+fn local_shells_reattach_after_restarting_the_tui() {
+    let home = std::env::temp_dir().join(format!("hl-pty-persist-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&home).unwrap();
+    let data = home.join("data");
+
+    let mut first = boot(&home);
+    first.screen.wait_for("Hyperlattice").unwrap();
+    first.screen.send(b"\x14");
+    std::thread::sleep(Duration::from_millis(500));
+    first.screen.send(b"\x1b[100;7u");
+    first.screen.wait_for("HL_SHELL>").unwrap();
+    first.screen.send(b"echo PERSIST_$((40+2))\r");
+    first.screen.wait_for("PERSIST_42").unwrap();
+    quit(first);
+
+    let before = shell_sessions(&data);
+    assert_eq!(
+        before.len(),
+        1,
+        "the shell did not survive quitting the TUI"
+    );
+
+    let mut second = boot(&home);
+    second.screen.wait_for("Hyperlattice").unwrap();
+    second.screen.send(b"\x14");
+    std::thread::sleep(Duration::from_millis(500));
+    second.screen.send(b"\x1b[100;7u");
+    second
+        .screen
+        .wait_for("PERSIST_42")
+        .expect("the reattached shell did not resync its scrollback");
+    quit(second);
+
+    let after = shell_sessions(&data);
+    assert_eq!(
+        before, after,
+        "reattaching created a new daemon session instead of reusing the old one"
+    );
+    let _ = fs::remove_dir_all(&home);
+}

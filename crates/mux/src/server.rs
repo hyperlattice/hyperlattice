@@ -234,11 +234,22 @@ pub async fn run_server(root: PathBuf, scrollback: usize) -> Result<()> {
     run_server_with_listen(root, scrollback, ListenOptions::default()).await
 }
 
+fn detach_from_spawning_session() {
+    #[cfg(unix)]
+    if std::env::var_os("HYPERLATTICE_MUX_DETACHED").is_some() {
+        // Detached daemons must survive the terminal session that spawned
+        // them: without their own session they share the spawning process
+        // group and die when that terminal closes.
+        let _ = nix::unistd::setsid();
+    }
+}
+
 pub async fn run_server_with_listen(
     root: PathBuf,
     scrollback: usize,
     listen: ListenOptions,
 ) -> Result<()> {
+    detach_from_spawning_session();
     run_server_with_idle_timeout(root, scrollback, listen, configured_idle_timeout()).await
 }
 
@@ -387,6 +398,7 @@ pub async fn start_detached_with_listen(root: &Path, listen: ListenOptions) -> R
         .arg("--port")
         .arg(listen.port.to_string());
     command
+        .env("HYPERLATTICE_MUX_DETACHED", "1")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::from(log))
         .stderr(std::process::Stdio::from(err));
@@ -1470,6 +1482,7 @@ impl PaneHandle {
             command: self.argv.clone(),
             title: core.title.clone(),
             input_locked: self.input_locked.load(Ordering::Relaxed),
+            output_subscribers: self.subscriber_count(),
         }
     }
 
@@ -1502,6 +1515,12 @@ impl PaneHandle {
         input
             .try_send(bytes)
             .map_err(|_| eyre!("pane {} input queue is full or closed", self.id))
+    }
+
+    fn subscriber_count(&self) -> u32 {
+        let mut subscribers = self.output_subscribers.lock().unwrap();
+        subscribers.retain(|sender| !sender.is_closed());
+        u32::try_from(subscribers.len()).unwrap_or(u32::MAX)
     }
 
     fn subscribe_output(&self, outgoing: mpsc::Sender<Frame>) {

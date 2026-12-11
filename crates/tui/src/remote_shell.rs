@@ -292,7 +292,12 @@ async fn scan_reattach(
             if matches!(pane.status, PaneStatus::Running) {
                 live = true;
                 let claimed = claimed_local_panes().lock().unwrap().contains(&pane.id);
-                if found.is_none() && !claimed && pane.label.as_deref() == Some(wanted.as_str()) {
+                let watched = pane.output_subscribers > 0;
+                if found.is_none()
+                    && !claimed
+                    && !watched
+                    && pane.label.as_deref() == Some(wanted.as_str())
+                {
                     claimed_local_panes()
                         .lock()
                         .unwrap()
