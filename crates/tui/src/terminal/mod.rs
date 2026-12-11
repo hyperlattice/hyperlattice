@@ -904,6 +904,29 @@ fn search_result_action(found: bool, repeated: bool) -> Action {
     })
 }
 
+fn replacement_parser_preserving_scrollback(
+    existing: Option<&mut vt100::Parser<Replies>>,
+    rows: u16,
+    cols: u16,
+    scrollback: usize,
+) -> vt100::Parser<Replies> {
+    let preserved = existing
+        .filter(|_| scrollback > 0)
+        .map(|parser| copyable_text(parser, cols, true))
+        .unwrap_or_default();
+    let mut parser = vt100::Parser::new_with_callbacks(rows, cols, scrollback, Replies::default());
+    if !preserved.trim().is_empty() {
+        let mut bytes = preserved.replace('\n', "\r\n").into_bytes();
+        if !bytes.ends_with(b"\n") {
+            bytes.extend_from_slice(b"\r\n");
+        }
+        bytes.resize(bytes.len() + usize::from(rows) + 2, b'\n');
+        parser.process(&bytes);
+        parser.process(b"\x1b[H");
+    }
+    parser
+}
+
 fn copyable_text(
     parser: &mut vt100::Parser<Replies>,
     width: u16,
@@ -1771,11 +1794,11 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     .as_ref()
                     .map(|parser| parser.screen().size())
                     .unwrap_or((24, 80));
-                let mut parser = vt100::Parser::new_with_callbacks(
+                let mut parser = replacement_parser_preserving_scrollback(
+                    pane.parser.as_mut(),
                     rows,
                     cols,
                     pane.scrollback,
-                    Replies::default(),
                 );
                 parser.process(&bytes);
                 pane.parser = Some(parser);
@@ -1788,11 +1811,11 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     .as_ref()
                     .map(|parser| parser.screen().size())
                     .unwrap_or((24, 80));
-                pane.parser = Some(vt100::Parser::new_with_callbacks(
+                pane.parser = Some(replacement_parser_preserving_scrollback(
+                    pane.parser.as_mut(),
                     rows,
                     cols,
                     pane.scrollback,
-                    Replies::default(),
                 ));
             }
         }
@@ -2916,6 +2939,69 @@ mod tests {
             !effects
                 .iter()
                 .any(|effect| matches!(effect, Effect::CopyText(_))),
+            "{effects:?}"
+        );
+    }
+
+    #[test]
+    fn newline_overflow_moves_rows_into_scrollback() {
+        let mut parser = vt100::Parser::new(5, 20, 100);
+        parser.process(
+            b"old-one
+old-two
+",
+        );
+        parser.process(&[b'\n'; 8]);
+        let screen = parser.screen();
+        let rows: Vec<String> = (0..screen.scrollback_rows())
+            .filter_map(|row| {
+                let mut text = String::new();
+                screen.write_scrollback_row_contents(&mut text, row, 0, 20);
+                (!text.trim().is_empty()).then_some(text)
+            })
+            .collect();
+        assert!(rows.iter().any(|row| row.contains("old-one")), "{rows:?}");
+        assert!(rows.iter().any(|row| row.contains("old-two")), "{rows:?}");
+    }
+
+    #[test]
+    fn full_resync_preserves_previous_terminal_text_as_scrollback() {
+        let mut state = booted(100, 30);
+        let [Effect::Terminal(Operation::Spawn { pane, .. })] = press(&mut state, "ctrl+alt+d")[..]
+        else {
+            panic!("splitting with a shell did not spawn one");
+        };
+        let mut output = String::from("oldest-resync-row\r\n");
+        for index in 0..60 {
+            output.push_str(&format!("resync-filler{index}\r\n"));
+        }
+        update(
+            &mut state,
+            Action::Terminal(Msg::Output {
+                pane,
+                len: output.len(),
+                bytes: output.into_bytes().into(),
+            }),
+        );
+        update(
+            &mut state,
+            Action::Terminal(Msg::Resync {
+                pane,
+                bytes: b"new-baseline\r\n".to_vec(),
+            }),
+        );
+        let effects = update(
+            &mut state,
+            Action::Command(crate::commands::Command::new("terminal.copyAll")),
+        );
+        let all = effects.iter().find_map(|effect| match effect {
+            Effect::CopyText(text) => Some(text),
+            _ => None,
+        });
+        assert!(
+            all.is_some_and(
+                |text| text.contains("oldest-resync-row") && text.contains("new-baseline")
+            ),
             "{effects:?}"
         );
     }
