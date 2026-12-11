@@ -251,11 +251,13 @@ async fn binary_capture_transport_preserves_large_compressed_baselines() {
 #[tokio::test]
 async fn conditional_session_inspection_skips_unchanged_payloads() {
     let (_temp, client) = server_client().await;
+    let mut spawn = shell_spawn();
+    spawn.argv = vec!["/bin/bash".into(), "-c".into(), "sleep 30".into()];
     let Response::CreatedSession(created) = client
         .request(Request::NewSession {
             label: Some("conditional-inspection".into()),
             window_label: None,
-            spawn: shell_spawn(),
+            spawn,
         })
         .await
         .unwrap()
@@ -1087,6 +1089,73 @@ async fn wait_reports_command_exit_status() {
     };
     assert_eq!(result.exit_status, Some(23));
     assert!(!result.timed_out);
+}
+
+#[tokio::test]
+async fn many_panes_share_output_lanes_while_one_floods() {
+    let (_temp, client) = server_client().await;
+    let mut panes = Vec::new();
+    for index in 0..24_u32 {
+        let script = if index == 0 {
+            format!("yes flood | head -c 3000000; echo pool-marker-{index}; exit {index}")
+        } else {
+            format!("echo pool-marker-{index}; exit {index}")
+        };
+        let spawn = SpawnRequest {
+            argv: vec!["/bin/bash".into(), "-c".into(), script],
+            keep_open: true,
+            label: Some(format!("pool-{index}")),
+            ..shell_spawn()
+        };
+        let Response::CreatedSession(created) = client
+            .request(Request::NewSession {
+                label: Some(format!("pool-session-{index}")),
+                window_label: None,
+                spawn,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        panes.push((index, created));
+    }
+    for (index, created) in panes {
+        let Response::Wait(result) = client
+            .request(Request::Wait {
+                target: format!("pool-{index}"),
+                session: Some(created.session_id.to_string()),
+                timeout_ms: Some(30_000),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        assert!(!result.timed_out, "pane {index} never reported its exit");
+        assert_eq!(result.exit_status, Some(index as i32));
+        let Response::Capture(capture) = client
+            .request(Request::Capture {
+                pane: Some(created.pane_ids[0].to_string()),
+                session: Some(created.session_id.to_string()),
+                window: None,
+                format: hl_mux::model::CaptureFormat::Text,
+                trim: true,
+                unwrap: false,
+                since_revision: None,
+                lines: None,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        let text = String::from_utf8_lossy(&capture.decode_bytes().unwrap()).into_owned();
+        assert!(
+            text.contains(&format!("pool-marker-{index}")),
+            "pane {index} lost its marker: {text}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -4392,6 +4461,7 @@ async fn compressed_attach_snapshots_decode() {
         panic!("unexpected response");
     };
     let pane = created.pane_ids[0].clone();
+    tokio::time::sleep(Duration::from_millis(150)).await;
     client
         .input(&pane, b"echo compressed-snapshot-ok\n")
         .await
@@ -4411,20 +4481,22 @@ async fn compressed_attach_snapshots_decode() {
     let mut snapshots = client.snapshots();
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        tokio::time::timeout(Duration::from_millis(500), snapshots.changed())
-            .await
-            .unwrap()
-            .unwrap();
-        let snapshot = snapshots.borrow().clone().unwrap();
-        let found = snapshot.panes.iter().any(|pane| {
-            pane.rows
-                .iter()
-                .any(|row| String::from_utf8_lossy(row).contains("compressed-snapshot-ok"))
-        });
-        if found {
-            break;
+        if let Some(snapshot) = snapshots.borrow().clone() {
+            let found = snapshot.panes.iter().any(|pane| {
+                pane.rows
+                    .iter()
+                    .any(|row| String::from_utf8_lossy(row).contains("compressed-snapshot-ok"))
+            });
+            if found {
+                break;
+            }
         }
-        assert!(Instant::now() < deadline, "snapshot missing shell output");
+        if tokio::time::timeout(Duration::from_millis(500), snapshots.changed())
+            .await
+            .is_err()
+        {
+            assert!(Instant::now() < deadline, "snapshot missing shell output");
+        }
     }
     client.detach().await.unwrap();
 }

@@ -22,14 +22,14 @@ pub struct Params {
     current_subparams: u8,
 
     /// Total number of parameters and subparameters.
-    len: usize,
+    len: u8,
 }
 
 impl Params {
     /// Returns the number of parameters.
     #[inline]
     pub fn len(&self) -> usize {
-        self.len
+        usize::from(self.len)
     }
 
     /// Returns `true` if there are no parameters present.
@@ -47,7 +47,7 @@ impl Params {
     /// Returns `true` if there is no more space for additional parameters.
     #[inline]
     pub(crate) fn is_full(&self) -> bool {
-        self.len == MAX_PARAMS
+        usize::from(self.len) == MAX_PARAMS
     }
 
     /// Clear all parameters.
@@ -60,8 +60,8 @@ impl Params {
     /// Add an additional parameter.
     #[inline]
     pub(crate) fn push(&mut self, item: u16) {
-        self.subparams[self.len - self.current_subparams as usize] = self.current_subparams + 1;
-        self.params[self.len] = item;
+        self.subparams[usize::from(self.len - self.current_subparams)] = self.current_subparams + 1;
+        self.params[usize::from(self.len)] = item;
         self.current_subparams = 0;
         self.len += 1;
     }
@@ -69,8 +69,8 @@ impl Params {
     /// Add an additional subparameter to the current parameter.
     #[inline]
     pub(crate) fn extend(&mut self, item: u16) {
-        self.subparams[self.len - self.current_subparams as usize] = self.current_subparams + 1;
-        self.params[self.len] = item;
+        self.subparams[usize::from(self.len - self.current_subparams)] = self.current_subparams + 1;
+        self.params[usize::from(self.len)] = item;
         self.current_subparams += 1;
         self.len += 1;
     }
