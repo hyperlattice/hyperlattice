@@ -1191,7 +1191,7 @@ fn shell_operation(
                 if !selection.fresh {
                     let refresh_paths = paths.clone();
                     tokio::spawn(async move {
-                        let _ = crate::hosts::refresh_node_cache(&refresh_paths).await;
+                        let _ = crate::hosts::refresh_topology_caches(&refresh_paths).await;
                     });
                 }
                 if selection.constraint_missing {

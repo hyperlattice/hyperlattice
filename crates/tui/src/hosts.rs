@@ -1182,13 +1182,6 @@ pub(crate) async fn refresh_topology_caches(paths: &Paths) -> Result<()> {
     write_node_cache(paths, &nodes)
 }
 
-pub(crate) async fn refresh_node_cache(paths: &Paths) -> Result<()> {
-    static REFRESH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    let _guard = REFRESH_LOCK.lock().await;
-    let reports = probe_node_reports(paths, Duration::from_secs(1), 16, false).await?;
-    write_node_cache(paths, &reports)
-}
-
 pub async fn nodes(
     paths: &Paths,
     json: bool,
