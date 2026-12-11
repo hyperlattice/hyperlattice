@@ -5002,6 +5002,23 @@ async fn capture_lines_returns_only_the_tail() {
     }
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn local_mux_socket_is_owner_only_and_serves_clients() {
+    let (_temp, client) = server_client().await;
+    let socket = _temp.path().join("control.sock");
+    assert!(socket.exists(), "local control socket was not created");
+    use std::os::unix::fs::PermissionsExt as _;
+    assert_eq!(
+        socket.metadata().unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert!(matches!(
+        client.request(Request::Ping).await.unwrap(),
+        Response::Pong
+    ));
+}
+
 #[tokio::test]
 async fn stream_pane_exactly_resumes_missed_output_after_reconnect() {
     let (_temp, client) = server_client().await;
@@ -5038,7 +5055,10 @@ async fn stream_pane_exactly_resumes_missed_output_after_reconnect() {
     drop(first_stream);
 
     client
-        .input(&created.pane_ids[0], b"echo exact-resume-marker\n")
+        .input(
+            &created.pane_ids[0],
+            b"python3 -c \"print('exact'+'-resume-marker')\"\n",
+        )
         .await
         .unwrap();
     capture_contains(&client, &session, &pane, "exact-resume-marker").await;
@@ -5107,7 +5127,7 @@ async fn stream_pane_falls_back_to_baseline_when_replay_is_evicted() {
     client
         .input(
             &created.pane_ids[0],
-            b"python3 -c \"print('x'*90000);print('resume-evicted-end')\"\n",
+            b"python3 -c \"print('x'*90000);print('resume'+'-evicted-end')\"\n",
         )
         .await
         .unwrap();

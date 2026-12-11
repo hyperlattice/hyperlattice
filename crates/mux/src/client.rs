@@ -219,6 +219,26 @@ pub struct MuxClient {
     read_task: tokio::task::JoinHandle<()>,
 }
 
+#[cfg(unix)]
+async fn connect_local_unix(socket: &Path, token: &str) -> Result<MuxClient> {
+    let stream = tokio::time::timeout(
+        std::time::Duration::from_millis(500),
+        tokio::net::UnixStream::connect(socket),
+    )
+    .await??;
+    let (reader, writer) = tokio::io::split(stream);
+    let transport = Transport {
+        reader: Box::new(reader),
+        writer: Box::new(writer),
+        _child: None,
+    };
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        MuxClient::connect_transport(transport, token),
+    )
+    .await?
+}
+
 impl Drop for MuxClient {
     fn drop(&mut self) {
         self.read_task.abort();
@@ -231,6 +251,15 @@ impl MuxClient {
             ensure_server(root).await?;
         }
         let file = read_server_file(root).ok_or_else(|| eyre!("mux server is not running"))?;
+        #[cfg(unix)]
+        {
+            let socket = root.join("control.sock");
+            if socket.exists()
+                && let Ok(client) = connect_local_unix(&socket, &file.token).await
+            {
+                return Ok(client);
+            }
+        }
         Self::connect(&file.endpoint, &file.token).await
     }
 

@@ -27,6 +27,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
+use tokio::io::{AsyncRead, AsyncWrite};
+#[cfg(unix)]
+use tokio::net::UnixListener;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, broadcast, mpsc, oneshot};
 use uuid::Uuid;
@@ -455,6 +458,29 @@ async fn run_server_with_node_and_idle_timeout(
     let node = load_or_create_node(&root, node_options)?;
     let listener = TcpListener::bind((listen.host, listen.port)).await?;
     let endpoint = format!("tcp://{}", listener.local_addr()?);
+    #[cfg(unix)]
+    let unix_socket = root.join("control.sock");
+    #[cfg(unix)]
+    let unix_listener = {
+        if unix_socket.exists() {
+            let _ = std::fs::remove_file(&unix_socket);
+        }
+        match UnixListener::bind(&unix_socket) {
+            Ok(listener) => {
+                use std::os::unix::fs::PermissionsExt as _;
+                let _ =
+                    std::fs::set_permissions(&unix_socket, std::fs::Permissions::from_mode(0o600));
+                Some(listener)
+            }
+            Err(error) => {
+                tracingless_eprintln(format_args!(
+                    "mux Unix socket unavailable at {}: {error}\n",
+                    unix_socket.display()
+                ));
+                None
+            }
+        }
+    };
     let file = ServerFile {
         pid: std::process::id(),
         endpoint: endpoint.clone(),
@@ -486,16 +512,47 @@ async fn run_server_with_node_and_idle_timeout(
         shutdown.notified().await;
         accept_state.persist_automations();
         let _ = std::fs::remove_file(server_file(&shutdown_root));
+        #[cfg(unix)]
+        let _ = std::fs::remove_file(shutdown_root.join("control.sock"));
         drop(accept_state);
     });
     let tailscale_auth = listen.tailscale_auth;
     loop {
+        #[cfg(unix)]
+        if let Some(unix_listener) = unix_listener.as_ref() {
+            tokio::select! {
+                accepted = listener.accept() => {
+                    let (stream, peer_addr) = accepted?;
+                    stream.set_nodelay(true)?;
+                    let state = Arc::clone(&state);
+                    tokio::spawn(async move {
+                        if let Err(error) = handle_connection(stream, state, tailscale_auth, Some(peer_addr)).await {
+                            tracingless_eprintln(format_args!("mux client error: {error}\n"));
+                        }
+                    });
+                }
+                accepted = unix_listener.accept() => {
+                    let (stream, _) = accepted?;
+                    let state = Arc::clone(&state);
+                    tokio::spawn(async move {
+                        if let Err(error) = handle_connection(stream, state, tailscale_auth, None).await {
+                            tracingless_eprintln(format_args!("mux client error: {error}\n"));
+                        }
+                    });
+                }
+                () = state.shutdown.notified() => {
+                    break;
+                }
+            }
+            continue;
+        }
         tokio::select! {
             accepted = listener.accept() => {
-                let (stream, _) = accepted?;
+                let (stream, peer_addr) = accepted?;
+                stream.set_nodelay(true)?;
                 let state = Arc::clone(&state);
                 tokio::spawn(async move {
-                    if let Err(error) = handle_connection(stream, state, tailscale_auth).await {
+                    if let Err(error) = handle_connection(stream, state, tailscale_auth, Some(peer_addr)).await {
                         tracingless_eprintln(format_args!("mux client error: {error}\n"));
                     }
                 });
@@ -523,6 +580,8 @@ async fn run_server_with_node_and_idle_timeout(
         pane.close();
     }
     let _ = std::fs::remove_file(server_file(&root));
+    #[cfg(unix)]
+    let _ = std::fs::remove_file(root.join("control.sock"));
     Ok(())
 }
 
@@ -3753,13 +3812,15 @@ async fn tailscale_identity(state: &ServerState, ip: std::net::IpAddr) -> Result
     result.map_err(|error| eyre!(error))
 }
 
-async fn handle_connection(
-    stream: TcpStream,
+async fn handle_connection<T>(
+    stream: T,
     state: Arc<ServerState>,
     tailscale_auth: bool,
-) -> Result<()> {
-    stream.set_nodelay(true)?;
-    let peer_addr = stream.peer_addr().ok();
+    peer_addr: Option<SocketAddr>,
+) -> Result<()>
+where
+    T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let (mut reader, mut writer) = tokio::io::split(stream);
     const MAX_HELLO_FRAME: usize = 16 * 1024;
     let hello_frame = tokio::time::timeout(
@@ -3777,7 +3838,6 @@ async fn handle_connection(
     let mut tailscale_identity_value = None::<String>;
     if hello.token != state.token {
         let tailscale_peer = peer_addr
-            .as_ref()
             .map(|address| address.ip())
             .is_some_and(|ip| tailscale_auth && tailscale_mesh_ip(&ip));
         if !tailscale_peer {
