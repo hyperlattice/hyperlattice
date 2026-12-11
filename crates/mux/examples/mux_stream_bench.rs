@@ -5,14 +5,32 @@ use hl_mux::server::run_server;
 use hl_mux::wire::{Request, Response, SpawnRequest};
 use std::time::{Duration, Instant};
 
-fn output_spawn(scrollback: usize, lines: usize, burst: bool, stream_output: bool) -> SpawnRequest {
+fn output_spawn(
+    scrollback: usize,
+    lines: usize,
+    burst: bool,
+    stream_output: bool,
+    mixed: bool,
+) -> SpawnRequest {
+    let repetitive = "'streaming benchmark output line \\n'*{lines}";
+    let mixed_logs = "''.join('worker-%02d request id=%08x duration=%dms status=%s\\n' % (i%32,(i*1103515245+12345)&0xffffffff,8+i%97,'retry' if i%11==0 else 'ok') for i in range({lines}))";
+    let repetitive_loop =
+        "[print('streaming benchmark output line', flush=True) for _ in range({lines})]";
+    let mixed_loop = "[print('worker-%02d request id=%08x duration=%dms status=%s' % (i%32,(i*1103515245+12345)&0xffffffff,8+i%97,'retry' if i%11==0 else 'ok'), flush=True) for i in range({lines})]";
+    let output = match (burst, mixed) {
+        (true, false) => repetitive,
+        (true, true) => mixed_logs,
+        (false, false) => repetitive_loop,
+        (false, true) => mixed_loop,
+    }
+    .replace("{lines}", &lines.to_string());
     let script = if burst {
         format!(
-            "import sys,termios;fd=sys.stdin.fileno();attrs=termios.tcgetattr(fd);attrs[3]&=~termios.ECHO;termios.tcsetattr(fd,termios.TCSANOW,attrs);sys.stdout.write('READY\\n');sys.stdout.flush();sys.stdin.read(1);sys.stdout.write('streaming benchmark output line \\n'*{lines});sys.stdout.write('STREAM_BENCH' '_DONE\\n')"
+            "import sys,termios;fd=sys.stdin.fileno();attrs=termios.tcgetattr(fd);attrs[3]&=~termios.ECHO;termios.tcsetattr(fd,termios.TCSANOW,attrs);sys.stdout.write('READY\\n');sys.stdout.flush();sys.stdin.read(1);sys.stdout.write({output});sys.stdout.write('STREAM_BENCH' '_DONE\\n')"
         )
     } else {
         format!(
-            "import sys,termios;fd=sys.stdin.fileno();attrs=termios.tcgetattr(fd);attrs[3]&=~termios.ECHO;termios.tcsetattr(fd,termios.TCSANOW,attrs);sys.stdout.write('READY\\n');sys.stdout.flush();sys.stdin.read(1);[print('streaming benchmark output line', flush=True) for _ in range({lines})];print('STREAM_BENCH' '_DONE', flush=True)"
+            "import sys,termios;fd=sys.stdin.fileno();attrs=termios.tcgetattr(fd);attrs[3]&=~termios.ECHO;termios.tcsetattr(fd,termios.TCSANOW,attrs);sys.stdout.write('READY\\n');sys.stdout.flush();sys.stdin.read(1);{output};print('STREAM_BENCH' '_DONE', flush=True)"
         )
     };
     SpawnRequest {
@@ -83,9 +101,15 @@ struct Round {
     output_bytes: usize,
 }
 
-async fn streaming_round(client: &MuxClient, lines: usize, marker: &str, burst: bool) -> Round {
+async fn streaming_round(
+    client: &MuxClient,
+    lines: usize,
+    marker: &str,
+    burst: bool,
+    mixed: bool,
+) -> Round {
     let mut outputs = client.outputs();
-    let spawn = output_spawn(lines + 128, lines, burst, true);
+    let spawn = output_spawn(lines + 128, lines, burst, true, mixed);
     let (session, pane) = create_pane(client, "stream-bench", spawn).await;
     let pane_name = pane.to_string();
     let mut ready = Vec::new();
@@ -153,8 +177,9 @@ async fn polling_round(
     marker: &str,
     interval: Duration,
     burst: bool,
+    mixed: bool,
 ) -> Round {
-    let spawn = output_spawn(lines + 128, lines, burst, false);
+    let spawn = output_spawn(lines + 128, lines, burst, false, mixed);
     let (session, pane) = create_pane(client, "poll-bench", spawn).await;
     let mut revision = None;
     loop {
@@ -222,8 +247,9 @@ async fn stream_baseline_round(
     client: &MuxClient,
     lines: usize,
     marker: &str,
+    mixed: bool,
 ) -> (usize, usize, usize, usize) {
-    let spawn = output_spawn(lines + 128, lines, true, false);
+    let spawn = output_spawn(lines + 128, lines, true, false, mixed);
     let (session, pane) = create_pane(client, "baseline-bench", spawn).await;
     wait_for_capture_text(client, &pane, &session, "READY").await;
     client.input(&pane, b"x\n").await.unwrap();
@@ -249,12 +275,10 @@ async fn stream_baseline_round(
             .decode(&baseline.bytes_base64)
             .unwrap();
         if compressed {
-            assert_eq!(baseline.encoding.as_deref(), Some("lz4"));
+            assert!(matches!(baseline.encoding.as_deref(), Some("lz4" | "zstd")));
             compressed_wire = baseline.bytes_base64.len();
             compressed_bytes = encoded.len();
-            decompressed_bytes = lz4_flex::block::decompress_size_prepended(&encoded)
-                .unwrap()
-                .len();
+            decompressed_bytes = baseline.decode_bytes().unwrap().len();
         } else {
             assert!(baseline.encoding.is_none());
             widths.push(baseline.bytes_base64.len());
@@ -273,9 +297,13 @@ async fn stream_baseline_round(
     )
 }
 
-async fn congested_queue_round(client: &MuxClient, lines: usize) -> (usize, usize, usize) {
+async fn congested_queue_round(
+    client: &MuxClient,
+    lines: usize,
+    mixed: bool,
+) -> (usize, usize, usize) {
     let mut outputs = client.outputs();
-    let spawn = output_spawn(lines + 128, lines, true, true);
+    let spawn = output_spawn(lines + 128, lines, true, true, mixed);
     let (session, pane) = create_pane(client, "congestion-bench", spawn).await;
     let pane_name = pane.to_string();
     loop {
@@ -323,7 +351,9 @@ async fn main() {
         .nth(2)
         .and_then(|value| value.parse::<u64>().ok())
         .unwrap_or(16);
-    let burst = std::env::args().nth(3).is_some_and(|mode| mode == "burst");
+    let mode = std::env::args().nth(3).unwrap_or_default();
+    let burst = mode.contains("burst");
+    let mixed = mode.contains("mixed");
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().to_path_buf();
     tokio::spawn(run_server(root.clone(), lines + 256));
@@ -334,22 +364,27 @@ async fn main() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     };
     let marker = "STREAM_BENCH_DONE".to_owned();
-    let streamed = streaming_round(&client, lines, &marker, burst).await;
+    let streamed = streaming_round(&client, lines, &marker, burst, mixed).await;
     let polled = polling_round(
         &client,
         lines,
         &marker,
         Duration::from_millis(interval_ms),
         burst,
+        mixed,
     )
     .await;
     let (raw_baseline, compressed_baseline, compressed_bytes, decompressed_bytes) =
-        stream_baseline_round(&client, lines, &marker).await;
+        stream_baseline_round(&client, lines, &marker, mixed).await;
     let (congested_frames, congested_uncompressed, congested_wire) =
-        congested_queue_round(&client, lines * 4).await;
+        congested_queue_round(&client, lines * 4, mixed).await;
     println!(
         "lines={lines} poll-interval={interval_ms}ms mode={}",
-        if burst { "burst" } else { "loop" }
+        if mode.is_empty() {
+            "loop"
+        } else {
+            mode.as_str()
+        }
     );
     println!(
         "completion-latency stream={:?} poll={:?} speedup={:.1}x",

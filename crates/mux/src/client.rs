@@ -27,10 +27,37 @@ struct Transport {
 
 const OUTPUT_QUEUE_FRAMES: usize = 8;
 
+#[derive(Clone, Copy)]
+enum OutputCompression {
+    Lz4,
+    Zstd,
+}
+
+thread_local! {
+    static OUTPUT_ZSTD_DECOMPRESSOR: std::cell::RefCell<
+        Option<zstd::bulk::Decompressor<'static>>,
+    > = const { std::cell::RefCell::new(None) };
+}
+
+fn decode_output_zstd(compressed: &[u8]) -> Option<Vec<u8>> {
+    OUTPUT_ZSTD_DECOMPRESSOR.with(|decompressor| {
+        let mut decompressor = decompressor.borrow_mut();
+        if decompressor.is_none() {
+            *decompressor = zstd::bulk::Decompressor::new().ok();
+        }
+        wire::decode_zstd_frame_with(
+            decompressor.as_mut()?,
+            compressed,
+            wire::MAX_OUTPUT_V2_UNCOMPRESSED,
+        )
+    })
+}
+
 #[derive(Clone)]
 enum OutputData {
     Raw(Bytes),
     Compressed {
+        codec: OutputCompression,
         compressed: Bytes,
         decompressed: std::sync::Arc<std::sync::OnceLock<Option<Bytes>>>,
     },
@@ -66,6 +93,7 @@ impl OutputChunk {
 
     fn compressed(
         pane: &str,
+        codec: OutputCompression,
         compressed: Bytes,
         uncompressed_len: usize,
         wire_bytes: usize,
@@ -75,6 +103,7 @@ impl OutputChunk {
             pane: pane.to_owned(),
             uncompressed_len,
             data: OutputData::Compressed {
+                codec,
                 compressed,
                 decompressed: std::sync::Arc::new(std::sync::OnceLock::new()),
             },
@@ -93,19 +122,24 @@ impl OutputChunk {
     }
 
     pub fn bytes(&self) -> Option<Bytes> {
-        match &self.data {
+        let bytes = match &self.data {
             OutputData::Raw(bytes) => Some(bytes.clone()),
             OutputData::Compressed {
+                codec,
                 compressed,
                 decompressed,
             } => decompressed
-                .get_or_init(|| {
-                    lz4_flex::block::decompress_size_prepended(compressed)
-                        .ok()
-                        .map(Bytes::from)
+                .get_or_init(|| match codec {
+                    OutputCompression::Lz4 => {
+                        lz4_flex::block::decompress_size_prepended(compressed)
+                            .ok()
+                            .map(Bytes::from)
+                    }
+                    OutputCompression::Zstd => decode_output_zstd(compressed).map(Bytes::from),
                 })
                 .clone(),
-        }
+        }?;
+        (bytes.len() == self.uncompressed_len).then_some(bytes)
     }
 }
 
@@ -250,6 +284,7 @@ impl MuxClient {
                     client: "hyperlattice-cli".into(),
                     capabilities: vec![
                         wire::CAPABILITY_OUTPUT_LZ4.into(),
+                        wire::CAPABILITY_OUTPUT_ZSTD.into(),
                         wire::CAPABILITY_OUTPUT_V2.into(),
                         wire::CAPABILITY_SNAPSHOT_LZ4.into(),
                         wire::CAPABILITY_SNAPSHOT_ZSTD.into(),
@@ -430,8 +465,33 @@ impl MuxClient {
                             read_outputs
                                 .send(OutputChunk::compressed(
                                     pane,
+                                    OutputCompression::Lz4,
                                     compressed,
                                     uncompressed_bytes,
+                                    frame.payload.len() + 5,
+                                    Some(offset),
+                                ))
+                                .await;
+                        }
+                    }
+                    wire::FRAME_OUTPUT_V2_ZSTD => {
+                        if let Some((pane, offset, compressed)) =
+                            wire::decode_output_seq(&frame.payload)
+                        {
+                            let Ok(Some(uncompressed_bytes)) =
+                                zstd::zstd_safe::get_frame_content_size(&compressed)
+                            else {
+                                continue;
+                            };
+                            if uncompressed_bytes > wire::MAX_OUTPUT_V2_UNCOMPRESSED as u64 {
+                                continue;
+                            }
+                            read_outputs
+                                .send(OutputChunk::compressed(
+                                    pane,
+                                    OutputCompression::Zstd,
+                                    compressed,
+                                    uncompressed_bytes as usize,
                                     frame.payload.len() + 5,
                                     Some(offset),
                                 ))

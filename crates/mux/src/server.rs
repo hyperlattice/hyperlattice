@@ -1451,6 +1451,7 @@ struct OutputSubscriber {
     id: String,
     sender: mpsc::Sender<Frame>,
     lz4: bool,
+    zstd: bool,
     v2: bool,
 }
 
@@ -1482,6 +1483,7 @@ struct PaneHandle {
 }
 
 const OUTPUT_COMPRESSION_MIN_BYTES: usize = 64;
+const OUTPUT_ZSTD_MIN_BYTES: usize = 4096;
 
 std::thread_local! {
     static OUTPUT_COMPRESSOR: std::cell::RefCell<(
@@ -1510,6 +1512,40 @@ fn with_compressed_block<T>(bytes: &[u8], use_compressed: impl FnOnce(&[u8]) -> 
     })
 }
 
+std::thread_local! {
+    static OUTPUT_ZSTD_COMPRESSOR: std::cell::RefCell<(
+        Option<zstd::bulk::Compressor<'static>>,
+        Vec<u8>,
+    )> = const { std::cell::RefCell::new((None, Vec::new())) };
+}
+
+fn with_compressed_zstd_block<T>(
+    bytes: &[u8],
+    use_compressed: impl FnOnce(&[u8]) -> T,
+) -> Option<T> {
+    if bytes.len() < OUTPUT_COMPRESSION_MIN_BYTES {
+        return None;
+    }
+    OUTPUT_ZSTD_COMPRESSOR.with(|compressor_state| {
+        let mut compressor_state = compressor_state.borrow_mut();
+        let (compressor, scratch) = &mut *compressor_state;
+        if compressor.is_none() {
+            let mut new_compressor = zstd::bulk::Compressor::new(1).ok()?;
+            new_compressor
+                .set_parameter(zstd::zstd_safe::CParameter::WindowLog(16))
+                .ok()?;
+            *compressor = Some(new_compressor);
+        }
+        scratch.clear();
+        scratch.reserve(zstd::zstd_safe::compress_bound(bytes.len()));
+        compressor
+            .as_mut()?
+            .compress_to_buffer(bytes, scratch)
+            .ok()?;
+        (scratch.len() < bytes.len()).then(|| use_compressed(scratch))
+    })
+}
+
 fn compressed_output_frame(kind: u8, payload: &Bytes, fallback: &Frame) -> Frame {
     with_compressed_block(payload, |compressed| Frame {
         kind,
@@ -1518,14 +1554,31 @@ fn compressed_output_frame(kind: u8, payload: &Bytes, fallback: &Frame) -> Frame
     .unwrap_or_else(|| fallback.clone())
 }
 
-fn compressed_output_v2_frame(pane: &PaneId, offset: u64, bytes: &[u8]) -> Option<Frame> {
+#[derive(Clone, Copy)]
+enum OutputCompression {
+    Lz4,
+    Zstd,
+}
+
+fn compressed_output_v2_frame(
+    pane: &PaneId,
+    offset: u64,
+    bytes: &[u8],
+    codec: OutputCompression,
+) -> Option<Frame> {
     if bytes.is_empty() {
         return None;
     }
-    with_compressed_block(bytes, |compressed| Frame {
-        kind: wire::FRAME_OUTPUT_V2_LZ4,
-        payload: wire::encode_output_seq(pane, offset, compressed),
-    })
+    match codec {
+        OutputCompression::Lz4 => with_compressed_block(bytes, |compressed| Frame {
+            kind: wire::FRAME_OUTPUT_V2_LZ4,
+            payload: wire::encode_output_seq(pane, offset, compressed),
+        }),
+        OutputCompression::Zstd => with_compressed_zstd_block(bytes, |compressed| Frame {
+            kind: wire::FRAME_OUTPUT_V2_ZSTD,
+            payload: wire::encode_output_seq(pane, offset, compressed),
+        }),
+    }
 }
 
 impl PaneHandle {
@@ -1680,19 +1733,37 @@ impl PaneHandle {
             let frame = legacy_frame.as_ref().unwrap();
             compressed_output_frame(wire::FRAME_OUTPUT_LZ4, &frame.payload, frame)
         });
-        let sequenced_compressed = (has_sendable_v2
+        let prefer_zstd = bytes.len() >= OUTPUT_ZSTD_MIN_BYTES;
+        let sequenced_zstd = (has_sendable_v2
             && !bytes.is_empty()
-            && subscribers
-                .iter()
-                .any(|subscriber| subscriber.v2 && subscriber.lz4))
-        .then(|| compressed_output_v2_frame(&self.id, offset, bytes))
+            && subscribers.iter().any(|subscriber| {
+                subscriber.v2 && subscriber.zstd && (prefer_zstd || !subscriber.lz4)
+            }))
+        .then(|| compressed_output_v2_frame(&self.id, offset, bytes, OutputCompression::Zstd))
         .flatten();
-        let sequenced_frame = (has_sendable_v2
-            && (sequenced_compressed.is_none()
-                || subscribers
-                    .iter()
-                    .any(|subscriber| subscriber.v2 && !subscriber.lz4)))
-        .then(|| Frame {
+        let sequenced_lz4 = (has_sendable_v2
+            && !bytes.is_empty()
+            && subscribers.iter().any(|subscriber| {
+                subscriber.v2 && subscriber.lz4 && !(subscriber.zstd && prefer_zstd)
+            }))
+        .then(|| compressed_output_v2_frame(&self.id, offset, bytes, OutputCompression::Lz4))
+        .flatten();
+        let sequenced_frame_needed = has_sendable_v2
+            && subscribers.iter().any(|subscriber| {
+                if !subscriber.v2 {
+                    return false;
+                }
+                let use_zstd = subscriber.zstd && (prefer_zstd || !subscriber.lz4);
+                let use_lz4 = subscriber.lz4 && !use_zstd;
+                if use_zstd {
+                    sequenced_zstd.is_none()
+                } else if use_lz4 {
+                    sequenced_lz4.is_none()
+                } else {
+                    true
+                }
+            });
+        let sequenced_frame = sequenced_frame_needed.then(|| Frame {
             kind: wire::FRAME_OUTPUT_V2,
             payload: wire::encode_output_seq(&self.id, offset, bytes),
         });
@@ -1703,9 +1774,11 @@ impl PaneHandle {
                 continue;
             }
             let frame = if subscriber.v2 {
-                if subscriber.lz4
-                    && let Some(frame) = &sequenced_compressed
-                {
+                let use_zstd = subscriber.zstd && (prefer_zstd || !subscriber.lz4);
+                let use_lz4 = subscriber.lz4 && !use_zstd;
+                if use_zstd && let Some(frame) = &sequenced_zstd {
+                    frame.clone()
+                } else if use_lz4 && let Some(frame) = &sequenced_lz4 {
                     frame.clone()
                 } else if let Some(frame) = &sequenced_frame {
                     frame.clone()
@@ -3044,6 +3117,10 @@ async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result
             .capabilities
             .iter()
             .any(|capability| capability == wire::CAPABILITY_OUTPUT_LZ4),
+        output_zstd: hello
+            .capabilities
+            .iter()
+            .any(|capability| capability == wire::CAPABILITY_OUTPUT_ZSTD),
         output_v2: hello
             .capabilities
             .iter()
@@ -3084,6 +3161,7 @@ async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result
                 wire::CAPABILITY_SNAPSHOT_DELTA.into(),
                 wire::CAPABILITY_CAPTURE_ZSTD.into(),
                 wire::CAPABILITY_OUTPUT_LZ4.into(),
+                wire::CAPABILITY_OUTPUT_ZSTD.into(),
                 wire::CAPABILITY_OUTPUT_V2.into(),
             ],
         },
@@ -3191,6 +3269,7 @@ fn request_updates_session_store(op: &Request) -> bool {
 #[derive(Clone, Copy)]
 struct ClientCapabilities {
     output_lz4: bool,
+    output_zstd: bool,
     output_v2: bool,
     snapshot_lz4: bool,
     snapshot_zstd: bool,
@@ -3225,6 +3304,7 @@ async fn handle_request_inner(
         id: client_id.clone(),
         sender: outgoing.clone(),
         lz4: capabilities.output_lz4,
+        zstd: capabilities.output_zstd,
         v2: capabilities.output_v2,
     };
     match op {
@@ -3521,6 +3601,7 @@ async fn handle_request_inner(
             session.as_deref(),
             output_subscriber(),
             compressed,
+            capabilities.capture_zstd,
         )
         .map(Response::Capture),
         Request::AutomationAdd {
@@ -5835,6 +5916,7 @@ fn stream_pane(
     session_target: Option<&str>,
     outgoing: OutputSubscriber,
     compress: bool,
+    zstd: bool,
 ) -> Result<wire::CaptureResult> {
     let pane = resolve_pane(state, Some(pane_target), session_target)?;
     let output_guard = pane.output_lock.lock().unwrap();
@@ -5842,11 +5924,19 @@ fn stream_pane(
     pane.subscribe_output(outgoing);
     let core = pane.core.lock().unwrap();
     let bytes = capture_vt_limited(core.parser.screen(), false, false, None);
-    let compressed_bytes = compress
-        .then(|| with_compressed_block(&bytes, |compressed| compressed.to_vec()))
-        .flatten();
-    let (bytes, encoding) = match compressed_bytes {
-        Some(compressed_bytes) => (compressed_bytes, Some("lz4".into())),
+    let compressed = compress.then(|| {
+        if zstd
+            && bytes.len() >= OUTPUT_ZSTD_MIN_BYTES
+            && let Some(compressed) =
+                with_compressed_zstd_block(&bytes, |compressed| compressed.to_vec())
+        {
+            return Some((compressed, "zstd"));
+        }
+        with_compressed_block(&bytes, |compressed| compressed.to_vec())
+            .map(|compressed| (compressed, "lz4"))
+    });
+    let (bytes, encoding) = match compressed.flatten() {
+        Some((compressed_bytes, encoding)) => (compressed_bytes, Some(encoding.into())),
         _ => (bytes, None),
     };
     drop(output_guard);

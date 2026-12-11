@@ -4587,7 +4587,10 @@ async fn stream_pane_resynchronizes_existing_output_then_streams_live_bytes() {
     else {
         panic!("unexpected response");
     };
-    assert_eq!(compressed_baseline.encoding.as_deref(), Some("lz4"));
+    assert!(matches!(
+        compressed_baseline.encoding.as_deref(),
+        Some("lz4" | "zstd")
+    ));
     let compressed_baseline = compressed_baseline.decode_bytes().unwrap();
     assert!(
         String::from_utf8_lossy(&compressed_baseline).contains("baseline-output"),
@@ -4616,14 +4619,14 @@ async fn stream_pane_resynchronizes_existing_output_then_streams_live_bytes() {
 }
 
 #[tokio::test]
-async fn compressible_streamed_output_uses_lz4_frames_without_reordering() {
+async fn compressible_streamed_output_uses_compressed_frames_without_reordering() {
     let (_temp, client) = server_client().await;
     let mut outputs = client.outputs();
     let mut spawn = shell_spawn();
     spawn.argv = vec![
         "python3".into(),
         "-c".into(),
-        "import sys;sys.stdout.write('compressible mux stream line \\n'*2048);sys.stdout.write('COMPRESSED_STREAM_DONE\\n')".into(),
+        "import sys;sys.stdout.write('compressible mux stream line \\n'*1024);sys.stdout.write('COMPRESSED_STREAM_DONE\\n')".into(),
     ];
     spawn.keep_open = true;
     spawn.stream_output = true;

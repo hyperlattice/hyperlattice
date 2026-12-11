@@ -24,12 +24,14 @@ pub const FRAME_SNAPSHOT_DELTA_ZSTD: u8 = 15;
 pub const FRAME_OUTPUT_LZ4: u8 = 16;
 pub const FRAME_OUTPUT_V2: u8 = 17;
 pub const FRAME_OUTPUT_V2_LZ4: u8 = 18;
+pub const FRAME_OUTPUT_V2_ZSTD: u8 = 19;
 
 pub const CAPABILITY_SNAPSHOT_LZ4: &str = "snapshot-lz4";
 pub const CAPABILITY_SNAPSHOT_ZSTD: &str = "snapshot-zstd";
 pub const CAPABILITY_SNAPSHOT_DELTA: &str = "snapshot-delta";
 pub const CAPABILITY_CAPTURE_ZSTD: &str = "capture-zstd";
 pub const CAPABILITY_OUTPUT_LZ4: &str = "output-lz4";
+pub const CAPABILITY_OUTPUT_ZSTD: &str = "output-zstd";
 pub const CAPABILITY_OUTPUT_V2: &str = "output-v2";
 
 pub const MAX_FRAME: usize = 96 * 1024 * 1024;

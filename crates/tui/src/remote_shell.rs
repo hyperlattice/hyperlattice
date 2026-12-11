@@ -329,6 +329,12 @@ async fn watch_remote(
                             continue;
                         }
                         let Some(mut bytes) = chunk.bytes() else {
+                            if chunk.offset.is_some() {
+                                let Some(resynced) = resync_remote(pane, &client, connection, &actions).await else {
+                                    return WatchOutcome::Disconnected;
+                                };
+                                expected_output_offset = Some(resynced);
+                            }
                             continue;
                         };
                         let end_of_stream = bytes.is_empty();
