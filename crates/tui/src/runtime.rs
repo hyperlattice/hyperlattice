@@ -7,7 +7,9 @@ use crate::paths::Paths;
 use crate::prefs::Prefs;
 use crate::prompt_history;
 use crate::theme::{ColorDepth, Theme};
-use crate::{composer, inspector, notices, review, settings, terminal as shell, transcript};
+use crate::{
+    composer, inspector, notices, review, settings, sidebar, terminal as shell, transcript,
+};
 use chrono::Utc;
 use eyre::Result;
 use futures_util::StreamExt;
@@ -201,6 +203,7 @@ pub fn restore_terminal() {
     }
     let _ = execute!(stdout(), DisableBracketedPaste);
     let _ = execute!(stdout(), DisableMouseCapture);
+    let _ = execute!(stdout(), SetTitle("Hyperlattice"));
     let _ = execute!(stdout(), LeaveAlternateScreen);
     let _ = execute!(stdout(), Show);
     let _ = disable_raw_mode();
@@ -345,6 +348,10 @@ fn tick_needs_redraw(state: &AppState, now: chrono::DateTime<Utc>) -> bool {
     if now.timestamp() / 60 != state.model.now.timestamp() / 60 {
         return true;
     }
+    let soon = now + chrono::Duration::milliseconds(TICK.as_millis() as i64);
+    if sidebar::earliest_snooze_deadline(&state.sidebar).is_some_and(|deadline| deadline <= soon) {
+        return true;
+    }
     let frame = |at: chrono::DateTime<Utc>| {
         at.timestamp_millis()
             .div_euclid(transcript::THINKING_FRAME_MS)
@@ -367,8 +374,74 @@ fn apply_action(state: &mut AppState, action: Action, effects: &mut Vec<Effect>)
     needed
 }
 
+fn write_large_paste(data_dir: &Path, text: &str) -> io::Result<PathBuf> {
+    let root = data_dir.join("pasted-text");
+    std::fs::create_dir_all(&root)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))?;
+    }
+    let name = format!(
+        "paste-{}-{}.txt",
+        Utc::now().format("%Y%m%d%H%M%S"),
+        uuid::Uuid::new_v4().simple()
+    );
+    let path = root.join(name);
+    let mut file = tempfile::NamedTempFile::new_in(&root)?;
+    file.write_all(text.as_bytes())?;
+    file.persist(&path).map_err(|error| error.error)?;
+    Ok(path)
+}
+
+pub fn prepare_large_paste(
+    state: &AppState,
+    action: Action,
+    paths: &Paths,
+    actions: &ActionSender,
+) -> Action {
+    if let Action::InlineClipboard(clip) = action {
+        return match clip {
+            clipboard::Clip::Text(text) => Action::Paste(text),
+            clipboard::Clip::Image(attachment) => {
+                Action::Clipboard(clipboard::Clip::Image(attachment))
+            }
+        };
+    }
+    let (text, inline_action) = match action {
+        Action::Paste(text) => (text, false),
+        Action::Clipboard(clipboard::Clip::Text(text)) => (text, true),
+        other => return other,
+    };
+    if text.len() < composer::LARGE_PASTE_BYTES || !app::paste_targets_composer(state) {
+        return if inline_action {
+            Action::Clipboard(clipboard::Clip::Text(text))
+        } else {
+            Action::Paste(text)
+        };
+    }
+    match write_large_paste(&paths.data, &text) {
+        Ok(path) => Action::Composer(composer::Msg::LargePaste {
+            path,
+            bytes: text.len(),
+        }),
+        Err(error) => {
+            let _ = actions.send(Action::Notify(Notice {
+                level: NoticeLevel::Warning,
+                text: format!(
+                    "Could not attach the large paste, so it was inserted inline: {error}"
+                ),
+            }));
+            Action::PasteInline(text)
+        }
+    }
+}
+
 fn input_driven(action: &Action) -> bool {
-    matches!(action, Action::Key(_) | Action::Mouse(_) | Action::Paste(_))
+    matches!(
+        action,
+        Action::Key(_) | Action::Mouse(_) | Action::Paste(_) | Action::PasteInline(_)
+    )
 }
 
 fn needs_redraw(state: &AppState, action: &Action) -> bool {
@@ -393,6 +466,7 @@ async fn event_loop(
     } = channels;
     let mut shells = HashMap::<shell::PaneId, ShellProcess>::new();
     let mut redraw = true;
+    let mut last_title = "Hyperlattice".to_owned();
     let mut last_draw = None::<Instant>;
     let mut pending = VecDeque::new();
     let mut immediate_redraw = false;
@@ -429,6 +503,11 @@ async fn event_loop(
         immediate_redraw = false;
         if draw_now {
             last_draw = Some(Instant::now());
+            let title = app::window_title(state);
+            if title != last_title {
+                execute!(stdout(), SetTitle(title.as_str()))?;
+                last_title = title;
+            }
             terminal.draw(|frame| app::view(state, frame))?;
             redraw = false;
         }
@@ -443,6 +522,7 @@ async fn event_loop(
         };
         let input_action = input_driven(&action);
         retire_shell_action(&mut shells, &action);
+        let action = prepare_large_paste(state, action, paths, actions);
         let needed = apply_action(state, action, &mut effects);
         redraw |= needed;
         immediate_redraw |= needed && input_action;
@@ -451,6 +531,7 @@ async fn event_loop(
                 Ok(action) => {
                     let input_action = input_driven(&action);
                     retire_shell_action(&mut shells, &action);
+                    let action = prepare_large_paste(state, action, paths, actions);
                     let needed = apply_action(state, action, &mut effects);
                     redraw |= needed;
                     immediate_redraw |= needed && input_action;
@@ -473,8 +554,33 @@ async fn event_loop(
                     let _ = engine.send(command);
                     None
                 }
+                Effect::CreateScratchSession { account } => {
+                    let scratch = paths.data.join("scratch");
+                    let id = uuid::Uuid::new_v4().simple().to_string();
+                    let name = format!("{}-{}", Utc::now().format("%Y%m%d-%H%M%S"), &id[..8]);
+                    let cwd = scratch.join(name);
+                    match std::fs::create_dir_all(&cwd) {
+                        Ok(()) => {
+                            let project = hl_engine::history::project_id(&scratch);
+                            let _ = engine.send(EngineCommand::AddProject {
+                                root: scratch.clone(),
+                            });
+                            let _ = engine.send(EngineCommand::CreateSessionIn {
+                                account,
+                                project,
+                                cwd,
+                            });
+                            None
+                        }
+                        Err(error) => Some(format!(
+                            "Could not create scratch folder {}: {error}",
+                            cwd.display()
+                        )),
+                    }
+                }
                 Effect::Launch(launch) => {
                     let result = hand_off(terminal, input, &launch).await;
+                    last_title = "Hyperlattice".to_owned();
                     let _ = engine.send(EngineCommand::LaunchEnded {
                         id: launch.id,
                         success: matches!(result, Ok(true)),
@@ -558,7 +664,9 @@ async fn event_loop(
                     None
                 }
                 Effect::EditInExternalEditor { initial } => {
-                    match edit_in_external_editor(terminal, input, &initial).await {
+                    let result = edit_in_external_editor(terminal, input, &initial).await;
+                    last_title = "Hyperlattice".to_owned();
+                    match result {
                         Ok(Some(text)) => {
                             let _ =
                                 actions.send(Action::Composer(composer::Msg::ExternalEdited(text)));
@@ -666,13 +774,26 @@ async fn event_loop(
                     });
                     None
                 }
-                Effect::ReadClipboard => match clipboard::read() {
-                    Ok(clip) => {
-                        let _ = actions.send(Action::Clipboard(clip));
-                        None
+                Effect::ReadClipboard | Effect::ReadClipboardInline => {
+                    let inline = matches!(effect, Effect::ReadClipboardInline);
+                    match clipboard::read() {
+                        Ok(clip) => {
+                            let action = if inline {
+                                Action::InlineClipboard(clip)
+                            } else {
+                                Action::Clipboard(clip)
+                            };
+                            let _ = actions.send(action);
+                            None
+                        }
+                        Err(error) => Some(error),
                     }
-                    Err(error) => Some(error),
-                },
+                }
+                Effect::PasteClipboardText(text) => {
+                    let action = prepare_large_paste(state, Action::Paste(text), paths, actions);
+                    let _ = actions.send(action);
+                    None
+                }
                 Effect::LoadTheme(name) => {
                     let (theme, warnings) = Theme::load(&paths.config, Some(&name));
                     if theme.name.as_ref() == name {
@@ -703,6 +824,20 @@ async fn event_loop(
                         };
                         let _ =
                             actions.send(Action::Composer(composer::Msg::Files { session, paths }));
+                    });
+                    None
+                }
+                Effect::ValidateAttachmentPaths { session, paths } => {
+                    let actions = actions.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let (existing, missing): (Vec<_>, Vec<_>) =
+                            paths.into_iter().partition(|path| path.exists());
+                        let _ =
+                            actions.send(Action::Composer(composer::Msg::ValidatedAttachments {
+                                session,
+                                existing,
+                                missing,
+                            }));
                     });
                     None
                 }
@@ -942,6 +1077,17 @@ fn pty_size(rows: u16, cols: u16) -> PtySize {
     }
 }
 
+fn interactive_shell_args(shell: &Path) -> &'static [&'static str] {
+    let name = shell.file_name();
+    if !cfg!(windows) && name.is_some_and(|name| name == "zsh") {
+        return &["-o", "nopromptsp"];
+    }
+    if cfg!(target_os = "macos") && name.is_some_and(|name| name == "bash") {
+        return &["-l"];
+    }
+    &[]
+}
+
 fn open_shell(
     pane: shell::PaneId,
     cwd: Option<&Path>,
@@ -961,7 +1107,10 @@ fn open_shell(
     let program = std::env::var_os(shell_env)
         .filter(|program| !program.is_empty())
         .unwrap_or_else(|| fallback.into());
-    let mut command = CommandBuilder::new(program);
+    let mut command = CommandBuilder::new(&program);
+    for arg in interactive_shell_args(Path::new(&program)) {
+        command.arg(arg);
+    }
     command.env("TERM", "xterm-256color");
     if let Some(cwd) = cwd {
         command.cwd(cwd);
@@ -1219,7 +1368,7 @@ async fn version(provider: ProviderId) -> String {
 }
 
 fn git_command(cwd: &Path) -> std::process::Command {
-    let mut command = std::process::Command::new("git");
+    let mut command = hl_engine::process::git_command();
     command.current_dir(cwd).args([
         "--no-pager",
         "--no-optional-locks",
@@ -1516,7 +1665,7 @@ fn git_patch(cwd: &Path, file: &review::Change) -> Result<String, String> {
 }
 
 fn git_project_files(cwd: &Path, limit: usize) -> Option<Vec<String>> {
-    let mut child = std::process::Command::new("git")
+    let mut child = hl_engine::process::git_command()
         .args([
             "ls-files",
             "--cached",
@@ -2851,6 +3000,95 @@ mod tests {
     }
 
     #[test]
+    fn large_paste_preparation_writes_exact_private_text_and_attaches_it() {
+        let state = testing::booted(80, 24);
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config: dir.path().join("config"),
+            data: dir.path().join("data"),
+        };
+        let (actions, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let text = format!("{}\r\naccented café end", "x".repeat(32 * 1024));
+        let action = prepare_large_paste(&state, Action::Paste(text.clone()), &paths, &actions);
+        let Action::Composer(composer::Msg::LargePaste { path, bytes }) = action else {
+            panic!("large paste becomes an attachment");
+        };
+        assert_eq!(bytes, text.len());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            assert_eq!(
+                std::fs::metadata(path.parent().unwrap())
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o700
+            );
+        }
+    }
+
+    #[test]
+    fn inline_paste_preparation_bypasses_the_file_attachment() {
+        let mut state = testing::booted(80, 24);
+        assert_eq!(
+            app::update(
+                &mut state,
+                Action::Command(crate::commands::Command::new("composer.pasteInline")),
+            ),
+            vec![Effect::ReadClipboardInline]
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config: dir.path().join("config"),
+            data: dir.path().join("data"),
+        };
+        let (actions, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let text = "x".repeat(32 * 1024);
+        let action = prepare_large_paste(
+            &state,
+            Action::InlineClipboard(clipboard::Clip::Text(text.clone())),
+            &paths,
+            &actions,
+        );
+        assert!(matches!(action, Action::Paste(pasted) if pasted == text));
+        assert!(!paths.data.join("pasted-text").exists());
+    }
+
+    #[test]
+    fn a_failed_large_paste_write_falls_back_inline_without_retrying_the_write() {
+        let state = testing::booted(80, 24);
+        let dir = tempfile::tempdir().unwrap();
+        let blocker = dir.path().join("data");
+        std::fs::write(&blocker, "not a directory").unwrap();
+        let paths = Paths {
+            config: dir.path().join("config"),
+            data: blocker,
+        };
+        let (actions, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let text = "x".repeat(32 * 1024);
+        let action = prepare_large_paste(&state, Action::Paste(text.clone()), &paths, &actions);
+        assert!(matches!(action, Action::PasteInline(ref pasted) if *pasted == text));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Action::Notify(Notice {
+                level: NoticeLevel::Warning,
+                ..
+            }))
+        ));
+        assert!(rx.try_recv().is_err());
+
+        let reprocessed = prepare_large_paste(&state, action, &paths, &actions);
+        assert!(matches!(reprocessed, Action::PasteInline(pasted) if pasted == text));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
     fn idle_ticks_within_the_same_minute_do_not_redraw() {
         let mut state = testing::booted(80, 24);
         state.model.status.set_all(hl_core::SessionStatus::Idle);
@@ -2863,6 +3101,25 @@ mod tests {
         assert!(needs_redraw(
             &state,
             &Action::Tick(now + Duration::minutes(1))
+        ));
+    }
+
+    #[test]
+    fn imminent_snooze_deadlines_make_idle_ticks_significant() {
+        let mut state = testing::booted(80, 24);
+        state.model.status.set_all(hl_core::SessionStatus::Idle);
+        let now = testing::now();
+        state.model.now = now;
+        let session = state.model.active.unwrap();
+        sidebar::snooze(
+            &mut state.sidebar,
+            &state.model,
+            session,
+            Some(now + Duration::milliseconds(300)),
+        );
+        assert!(needs_redraw(
+            &state,
+            &Action::Tick(now + Duration::milliseconds(100))
         ));
     }
 
@@ -3158,6 +3415,27 @@ mod tests {
         let file = create_prompt_file("secret draft").unwrap();
         let mode = std::fs::metadata(&file).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600, "{mode:o}");
+    }
+
+    #[test]
+    fn interactive_shell_args_match_the_shell_platform_behavior() {
+        assert_eq!(
+            interactive_shell_args(Path::new("/bin/zsh")),
+            if cfg!(windows) {
+                &[][..]
+            } else {
+                &["-o", "nopromptsp"][..]
+            }
+        );
+        assert_eq!(
+            interactive_shell_args(Path::new("/bin/bash")),
+            if cfg!(target_os = "macos") {
+                &["-l"][..]
+            } else {
+                &[][..]
+            }
+        );
+        assert!(interactive_shell_args(Path::new("/bin/sh")).is_empty());
     }
 
     fn test_shell_process() -> (
