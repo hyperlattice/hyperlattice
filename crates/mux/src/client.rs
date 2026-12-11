@@ -22,10 +22,17 @@ struct Transport {
     _child: Option<tokio::process::Child>,
 }
 
-const OUTPUT_QUEUE_FRAMES: usize = 16;
+const OUTPUT_QUEUE_FRAMES: usize = 8;
+
+pub struct OutputChunk {
+    pub pane: String,
+    pub bytes: Bytes,
+    pub wire_bytes: usize,
+    pub compressed: bool,
+}
 
 struct OutputHub {
-    subscribers: Mutex<Vec<mpsc::Sender<(String, Bytes)>>>,
+    subscribers: Mutex<Vec<mpsc::Sender<OutputChunk>>>,
 }
 
 impl OutputHub {
@@ -35,7 +42,7 @@ impl OutputHub {
         }
     }
 
-    fn subscribe(&self) -> mpsc::Receiver<(String, Bytes)> {
+    fn subscribe(&self) -> mpsc::Receiver<OutputChunk> {
         let (sender, receiver) = mpsc::channel(OUTPUT_QUEUE_FRAMES);
         let mut subscribers = self.subscribers.lock().unwrap();
         subscribers.retain(|sender| !sender.is_closed());
@@ -43,7 +50,7 @@ impl OutputHub {
         receiver
     }
 
-    async fn send(&self, pane: &str, bytes: Bytes) {
+    async fn send(&self, chunk: OutputChunk) {
         let senders = {
             let mut subscribers = self.subscribers.lock().unwrap();
             subscribers.retain(|sender| !sender.is_closed());
@@ -54,7 +61,15 @@ impl OutputHub {
         }
         let mut failed = false;
         for sender in senders {
-            failed |= sender.send((pane.to_owned(), bytes.clone())).await.is_err();
+            failed |= sender
+                .send(OutputChunk {
+                    pane: chunk.pane.clone(),
+                    bytes: chunk.bytes.clone(),
+                    wire_bytes: chunk.wire_bytes,
+                    compressed: chunk.compressed,
+                })
+                .await
+                .is_err();
         }
         if failed {
             self.subscribers
@@ -139,6 +154,7 @@ impl MuxClient {
                     token: token.to_owned(),
                     protocol: crate::model::PROTOCOL_VERSION,
                     client: "hyperlattice-cli".into(),
+                    capabilities: vec![wire::CAPABILITY_OUTPUT_LZ4.into()],
                 },
             )?,
         )
@@ -187,7 +203,41 @@ impl MuxClient {
                     }
                     wire::FRAME_OUTPUT => {
                         if let Some((pane, bytes)) = wire::decode_output(&frame.payload) {
-                            read_outputs.send(pane, bytes).await;
+                            read_outputs
+                                .send(OutputChunk {
+                                    pane: pane.to_owned(),
+                                    bytes,
+                                    wire_bytes: frame.payload.len() + 5,
+                                    compressed: false,
+                                })
+                                .await;
+                        }
+                    }
+                    wire::FRAME_OUTPUT_LZ4 => {
+                        let Some(uncompressed_bytes) = frame
+                            .payload
+                            .get(..4)
+                            .map(|prefix| u32::from_le_bytes(prefix.try_into().unwrap()) as usize)
+                        else {
+                            continue;
+                        };
+                        if uncompressed_bytes > wire::MAX_FRAME {
+                            continue;
+                        }
+                        if let Ok(decompressed) =
+                            lz4_flex::block::decompress_size_prepended(&frame.payload)
+                        {
+                            let decompressed = Bytes::from(decompressed);
+                            if let Some((pane, bytes)) = wire::decode_output(&decompressed) {
+                                read_outputs
+                                    .send(OutputChunk {
+                                        pane: pane.to_owned(),
+                                        bytes,
+                                        wire_bytes: frame.payload.len() + 5,
+                                        compressed: true,
+                                    })
+                                    .await;
+                            }
                         }
                     }
                     _ => {}
@@ -260,7 +310,7 @@ impl MuxClient {
         self.events.subscribe()
     }
 
-    pub fn outputs(&self) -> mpsc::Receiver<(String, Bytes)> {
+    pub fn outputs(&self) -> mpsc::Receiver<OutputChunk> {
         self.outputs.subscribe()
     }
 

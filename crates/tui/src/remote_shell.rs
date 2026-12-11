@@ -4,7 +4,7 @@ use crate::paths::Paths;
 use crate::shell_flow::ShellFlow;
 use crate::terminal as shell;
 use base64::Engine as _;
-use hl_mux::client::MuxClient;
+use hl_mux::client::{MuxClient, OutputChunk};
 use hl_mux::model::{PaneStatus, SessionId};
 use hl_mux::wire::{Request, Response, SpawnRequest};
 use std::path::PathBuf;
@@ -218,7 +218,7 @@ async fn connect_remote(
     paths: &Paths,
 ) -> eyre::Result<(
     Arc<MuxClient>,
-    mpsc::Receiver<(String, bytes::Bytes)>,
+    mpsc::Receiver<OutputChunk>,
     RemoteConnection,
     Option<Vec<u8>>,
     Option<i32>,
@@ -300,7 +300,7 @@ async fn watch_remote(
     pane: shell::PaneId,
     client: Arc<MuxClient>,
     connection: &RemoteConnection,
-    mut outputs: mpsc::Receiver<(String, bytes::Bytes)>,
+    mut outputs: mpsc::Receiver<OutputChunk>,
     actions: ActionSender,
     flow: Arc<ShellFlow>,
 ) -> WatchOutcome {
@@ -312,10 +312,11 @@ async fn watch_remote(
         tokio::select! {
             output = outputs.recv() => {
                 match output {
-                    Some((id, bytes)) => {
-                        if id != pane_id {
+                    Some(chunk) => {
+                        if chunk.pane != pane_id {
                             continue;
                         }
+                        let bytes = chunk.bytes;
                         if bytes.is_empty() {
                             let status = inspect_exit_status(&client, connection).await;
                             let _ = actions.send(Action::Terminal(shell::Msg::Exited(pane, status)));

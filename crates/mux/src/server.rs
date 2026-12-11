@@ -13,6 +13,7 @@ use crate::wire::{
     ResponseEnvelope, ServerStatus, WaitResult, WindowListResult,
 };
 use base64::Engine as _;
+use bytes::Bytes;
 use eyre::{Context as _, Result, bail, eyre};
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use serde::{Deserialize, Serialize};
@@ -21,7 +22,7 @@ use std::io::{Read as _, Write as _};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, broadcast, mpsc, oneshot};
 use uuid::Uuid;
@@ -868,6 +869,39 @@ struct PaneCore {
     formatted_rows: Option<(u64, u16, u16, Vec<bytes::Bytes>)>,
 }
 
+const OUTPUT_BATCH_BYTES: usize = 32 * 1024;
+const OUTPUT_BATCH_IDLE: std::time::Duration = std::time::Duration::from_micros(250);
+
+struct OutputBatchState {
+    pending: Vec<u8>,
+    last_write: Option<std::time::Instant>,
+    closed: bool,
+}
+
+struct OutputBatch {
+    state: Mutex<OutputBatchState>,
+    available: Condvar,
+}
+
+impl OutputBatch {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(OutputBatchState {
+                pending: Vec::new(),
+                last_write: None,
+                closed: false,
+            }),
+            available: Condvar::new(),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct OutputSubscriber {
+    sender: mpsc::Sender<Frame>,
+    lz4: bool,
+}
+
 struct PaneHandle {
     id: PaneId,
     session: RwLock<SessionId>,
@@ -887,7 +921,8 @@ struct PaneHandle {
     dirty: Arc<AtomicU64>,
     snapshot_epoch: Arc<AtomicU64>,
     output_lock: Mutex<()>,
-    output_subscribers: Mutex<Vec<mpsc::Sender<Frame>>>,
+    output_subscribers: Mutex<Vec<OutputSubscriber>>,
+    output_batch: Arc<OutputBatch>,
 }
 
 impl PaneHandle {
@@ -927,9 +962,48 @@ impl PaneHandle {
             .map_err(|_| eyre!("pane {} input queue is full or closed", self.id))
     }
 
-    fn subscribe_output(&self, outgoing: mpsc::Sender<Frame>) {
+    fn queue_output_locked(&self, bytes: &[u8]) {
+        let mut publish = None;
+        let first_chunk;
+        {
+            let mut batch = self.output_batch.state.lock().unwrap();
+            first_chunk = batch.pending.is_empty();
+            if first_chunk && bytes.len() >= OUTPUT_BATCH_BYTES {
+                publish = Some(bytes.to_vec());
+            } else {
+                batch.pending.extend_from_slice(bytes);
+                batch.last_write = Some(std::time::Instant::now());
+                if batch.pending.len() >= OUTPUT_BATCH_BYTES {
+                    publish = Some(std::mem::take(&mut batch.pending));
+                }
+            }
+        }
+        if first_chunk {
+            self.output_batch.available.notify_one();
+        }
+        if let Some(bytes) = publish {
+            self.publish_output_locked(&bytes);
+        }
+    }
+
+    fn flush_output_batch_locked(&self) {
+        let pending = {
+            let mut batch = self.output_batch.state.lock().unwrap();
+            std::mem::take(&mut batch.pending)
+        };
+        if !pending.is_empty() {
+            self.publish_output_locked(&pending);
+        }
+    }
+
+    fn close_output_batch_locked(&self) {
+        self.output_batch.state.lock().unwrap().closed = true;
+        self.output_batch.available.notify_one();
+    }
+
+    fn subscribe_output(&self, outgoing: OutputSubscriber) {
         let mut subscribers = self.output_subscribers.lock().unwrap();
-        subscribers.retain(|sender| !sender.is_closed());
+        subscribers.retain(|subscriber| !subscriber.sender.is_closed());
         subscribers.push(outgoing);
     }
 
@@ -937,23 +1011,41 @@ impl PaneHandle {
     /// stream resynchronization cannot interleave a baseline with live output.
     fn publish_output_locked(&self, bytes: &[u8]) {
         let mut subscribers = self.output_subscribers.lock().unwrap();
-        subscribers.retain(|sender| !sender.is_closed());
+        subscribers.retain(|subscriber| !subscriber.sender.is_closed());
         if subscribers.is_empty() {
             return;
         }
-        let frame = Frame {
+        let payload = wire::encode_output(&self.id, bytes);
+        let raw_frame = Frame {
             kind: wire::FRAME_OUTPUT,
-            payload: wire::encode_output(&self.id, bytes),
+            payload: payload.clone(),
         };
+        let compressed_frame = (!bytes.is_empty()
+            && subscribers.iter().any(|subscriber| subscriber.lz4))
+        .then(|| {
+            let compressed = lz4_flex::block::compress_prepend_size(&payload);
+            (compressed.len() < payload.len()).then(|| Frame {
+                kind: wire::FRAME_OUTPUT_LZ4,
+                payload: Bytes::from(compressed),
+            })
+        })
+        .flatten();
         let senders = subscribers.clone();
         drop(subscribers);
-        for sender in senders {
-            let _ = sender.blocking_send(frame.clone());
+        for subscriber in senders {
+            let frame = if subscriber.lz4 {
+                compressed_frame
+                    .clone()
+                    .unwrap_or_else(|| raw_frame.clone())
+            } else {
+                raw_frame.clone()
+            };
+            let _ = subscriber.sender.blocking_send(frame);
         }
         self.output_subscribers
             .lock()
             .unwrap()
-            .retain(|sender| !sender.is_closed());
+            .retain(|subscriber| !subscriber.sender.is_closed());
     }
 
     fn mark_dirty(&self) {
@@ -2063,6 +2155,10 @@ async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result
     if hello.protocol != crate::model::PROTOCOL_VERSION {
         bail!("unsupported mux protocol {}", hello.protocol);
     }
+    let output_lz4 = hello
+        .capabilities
+        .iter()
+        .any(|capability| capability == wire::CAPABILITY_OUTPUT_LZ4);
     let client_id = uuid::Uuid::new_v4().to_string();
     state.event_for(
         "client_connected",
@@ -2080,7 +2176,7 @@ async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result
     )?;
     wire::write_frame(&mut writer, &ok).await?;
 
-    let (outgoing, mut outgoing_rx) = mpsc::channel::<Frame>(256);
+    let (outgoing, mut outgoing_rx) = mpsc::channel::<Frame>(64);
     let writer_task = tokio::spawn(async move {
         while let Some(frame) = outgoing_rx.recv().await {
             if wire::write_frame(&mut writer, &frame).await.is_err() {
@@ -2096,7 +2192,13 @@ async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result
                 let state = Arc::clone(&state);
                 let outgoing = outgoing.clone();
                 tokio::spawn(async move {
-                    let response = match handle_request(state, envelope.op, outgoing.clone()).await
+                    let response = match handle_request(
+                        state,
+                        envelope.op,
+                        outgoing.clone(),
+                        output_lz4,
+                    )
+                    .await
                     {
                         Ok(response) => ResponseEnvelope::ok(envelope.request_id, response),
                         Err(error) => {
@@ -2174,9 +2276,10 @@ async fn handle_request(
     state: Arc<ServerState>,
     op: Request,
     outgoing: mpsc::Sender<Frame>,
+    output_lz4: bool,
 ) -> Result<Response> {
     let updates_session_store = request_updates_session_store(&op);
-    let response = handle_request_inner(Arc::clone(&state), op, outgoing).await;
+    let response = handle_request_inner(Arc::clone(&state), op, outgoing, output_lz4).await;
     if updates_session_store && response.is_ok() {
         state.note_persistent_mutation();
     }
@@ -2187,7 +2290,12 @@ async fn handle_request_inner(
     state: Arc<ServerState>,
     op: Request,
     outgoing: mpsc::Sender<Frame>,
+    output_lz4: bool,
 ) -> Result<Response> {
+    let output_subscriber = || OutputSubscriber {
+        sender: outgoing.clone(),
+        lz4: output_lz4,
+    };
     match op {
         Request::Ping => Ok(Response::Pong),
         Request::ServerStatus => Ok(Response::ServerStatus(state.status())),
@@ -2202,7 +2310,7 @@ async fn handle_request_inner(
             window_label,
             spawn,
         } => {
-            let stream_output = spawn.stream_output.then(|| outgoing.clone());
+            let stream_output = spawn.stream_output.then(&output_subscriber);
             new_session(&state, label, window_label, spawn, stream_output)
                 .map(Response::CreatedSession)
         }
@@ -2224,7 +2332,7 @@ async fn handle_request_inner(
             focus,
             spawn,
         } => {
-            let stream_output = spawn.stream_output.then(|| outgoing.clone());
+            let stream_output = spawn.stream_output.then(&output_subscriber);
             create_pane(
                 &state,
                 session,
@@ -2446,7 +2554,8 @@ async fn handle_request_inner(
             Ok(Response::EventsSubscribed)
         }
         Request::StreamPane { pane, session } => {
-            stream_pane(&state, &pane, session.as_deref(), outgoing).map(Response::Capture)
+            stream_pane(&state, &pane, session.as_deref(), output_subscriber())
+                .map(Response::Capture)
         }
         Request::AutomationAdd {
             name,
@@ -2601,7 +2710,7 @@ fn spawn_process(
     spawn: &crate::wire::SpawnRequest,
     rows: u16,
     cols: u16,
-    stream_output: Option<mpsc::Sender<Frame>>,
+    stream_output: Option<OutputSubscriber>,
 ) -> Result<Arc<PaneHandle>> {
     spawn_process_with_id(
         state,
@@ -2699,6 +2808,45 @@ fn spawn_process_with_id(
         snapshot_epoch: Arc::clone(&state.snapshot_epoch),
         output_lock: Mutex::new(()),
         output_subscribers: Mutex::new(stream_output.into_iter().collect()),
+        output_batch: Arc::new(OutputBatch::new()),
+    });
+    let weak_for_flush = Arc::downgrade(&handle);
+    std::thread::spawn(move || {
+        loop {
+            let Some(handle) = weak_for_flush.upgrade() else {
+                break;
+            };
+            let batch = Arc::clone(&handle.output_batch);
+            {
+                let mut state = batch.state.lock().unwrap();
+                while state.pending.is_empty() && !state.closed {
+                    state = batch.available.wait(state).unwrap();
+                }
+                while !state.closed {
+                    let Some(last_write) = state.last_write else {
+                        break;
+                    };
+                    let elapsed = last_write.elapsed();
+                    if elapsed >= OUTPUT_BATCH_IDLE {
+                        break;
+                    }
+                    let wait = batch
+                        .available
+                        .wait_timeout(state, OUTPUT_BATCH_IDLE - elapsed)
+                        .unwrap();
+                    state = wait.0;
+                }
+            }
+            let output_guard = handle.output_lock.lock().unwrap();
+            handle.flush_output_batch_locked();
+            let closed = batch.state.lock().unwrap().closed;
+            if closed {
+                handle.publish_output_locked(&[]);
+                drop(output_guard);
+                break;
+            }
+            drop(output_guard);
+        }
     });
     let read_core = Arc::clone(&handle.core);
     let read_input = input.clone();
@@ -2737,7 +2885,7 @@ fn spawn_process_with_id(
                 }
                 (replies, title, clipboard_copy)
             };
-            handle_for_read.publish_output_locked(&bytes[..count]);
+            handle_for_read.queue_output_locked(&bytes[..count]);
             drop(output_guard);
             for reply in replies {
                 let _ = read_input.send(reply);
@@ -2767,7 +2915,7 @@ fn spawn_process_with_id(
             }
         }
         let output_guard = handle_for_read.output_lock.lock().unwrap();
-        handle_for_read.publish_output_locked(&[]);
+        handle_for_read.close_output_batch_locked();
         drop(output_guard);
     });
     let exit_core = Arc::clone(&handle.core);
@@ -2884,7 +3032,7 @@ fn new_session(
     label: Option<String>,
     window_label: Option<String>,
     spawn: crate::wire::SpawnRequest,
-    stream_output: Option<mpsc::Sender<Frame>>,
+    stream_output: Option<OutputSubscriber>,
 ) -> Result<CreatedSession> {
     let session_id = SessionId::new();
     let window_id = WindowId::new();
@@ -3339,7 +3487,7 @@ fn create_pane(
     new_window: bool,
     focus: bool,
     spawn: crate::wire::SpawnRequest,
-    stream_output: Option<mpsc::Sender<Frame>>,
+    stream_output: Option<OutputSubscriber>,
 ) -> Result<CreatedPane> {
     if !(1..=99).contains(&ratio) {
         bail!("--ratio must be between 1 and 99");
@@ -4362,10 +4510,11 @@ fn stream_pane(
     state: &Arc<ServerState>,
     pane_target: &str,
     session_target: Option<&str>,
-    outgoing: mpsc::Sender<Frame>,
+    outgoing: OutputSubscriber,
 ) -> Result<wire::CaptureResult> {
     let pane = resolve_pane(state, Some(pane_target), session_target)?;
     let output_guard = pane.output_lock.lock().unwrap();
+    pane.flush_output_batch_locked();
     pane.subscribe_output(outgoing);
     let core = pane.core.lock().unwrap();
     let bytes = capture_vt_limited(core.parser.screen(), false, false, None);

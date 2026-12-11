@@ -1201,6 +1201,7 @@ dependencies = [
  "eyre",
  "futures-util",
  "hashbrown 0.17.2",
+ "lz4_flex",
  "portable-pty",
  "serde",
  "serde_json",

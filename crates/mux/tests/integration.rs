@@ -3585,17 +3585,17 @@ async fn streamed_output_arrives_as_ordered_binary_frames() {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         assert!(Instant::now() < deadline, "stream did not finish");
-        let (id, bytes) = tokio::time::timeout(Duration::from_secs(1), outputs.recv())
+        let chunk = tokio::time::timeout(Duration::from_secs(1), outputs.recv())
             .await
             .unwrap()
             .unwrap();
-        if id != pane {
+        if chunk.pane != pane {
             continue;
         }
-        if bytes.is_empty() {
+        if chunk.bytes.is_empty() {
             break;
         }
-        streamed.extend_from_slice(&bytes);
+        streamed.extend_from_slice(&chunk.bytes);
     }
     let text = String::from_utf8_lossy(&streamed);
     let one = text.find("stream-one").unwrap();
@@ -3682,15 +3682,73 @@ async fn stream_pane_resynchronizes_existing_output_then_streams_live_bytes() {
     let mut streamed = Vec::new();
     loop {
         assert!(Instant::now() < deadline, "missing live streamed output");
-        let (id, bytes) = tokio::time::timeout(Duration::from_secs(1), outputs.recv())
+        let chunk = tokio::time::timeout(Duration::from_secs(1), outputs.recv())
             .await
             .unwrap()
             .unwrap();
-        if id == pane.to_string() && !bytes.is_empty() {
-            streamed.extend_from_slice(&bytes);
+        if chunk.pane == pane.to_string() && !chunk.bytes.is_empty() {
+            streamed.extend_from_slice(&chunk.bytes);
             if String::from_utf8_lossy(&streamed).contains("live-stream-output") {
                 break;
             }
         }
     }
+}
+
+#[tokio::test]
+async fn compressible_streamed_output_uses_lz4_frames_without_reordering() {
+    let (_temp, client) = server_client().await;
+    let mut outputs = client.outputs();
+    let mut spawn = shell_spawn();
+    spawn.argv = vec![
+        "python3".into(),
+        "-c".into(),
+        "import sys;sys.stdout.write('compressible mux stream line \\n'*2048);sys.stdout.write('COMPRESSED_STREAM_DONE\\n')".into(),
+    ];
+    spawn.keep_open = true;
+    spawn.stream_output = true;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("stream-compressed".into()),
+            window_label: None,
+            spawn,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let pane = created.pane_ids[0].to_string();
+    let mut streamed = Vec::new();
+    let mut wire_bytes = 0usize;
+    let mut compressed_frames = 0usize;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "compressed stream did not finish"
+        );
+        let chunk = tokio::time::timeout(Duration::from_secs(1), outputs.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if chunk.pane != pane {
+            continue;
+        }
+        if chunk.bytes.is_empty() {
+            break;
+        }
+        wire_bytes += chunk.wire_bytes;
+        compressed_frames += usize::from(chunk.compressed);
+        streamed.extend_from_slice(&chunk.bytes);
+    }
+    let text = String::from_utf8_lossy(&streamed);
+    assert!(text.contains("COMPRESSED_STREAM_DONE"));
+    assert!(compressed_frames > 0, "compressible output stayed raw");
+    assert!(
+        wire_bytes * 10 < streamed.len(),
+        "compressed wire bytes {} did not shrink output {}",
+        wire_bytes,
+        streamed.len()
+    );
 }
