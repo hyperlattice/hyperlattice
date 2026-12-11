@@ -1344,7 +1344,14 @@ fn journal_cache_path(source: &Source, cache_dir: &Path, tool_content: bool) -> 
     Some(cache_dir.join(event_cache_key(kind, path, tool_content)))
 }
 
-fn lock_journal(cache: &Path) -> Option<std::fs::File> {
+fn lock_journal(cache: &Path) -> Option<(std::fs::File, std::sync::MutexGuard<'static, ()>)> {
+    static LOCKS: Mutex<BTreeMap<PathBuf, &'static Mutex<()>>> = Mutex::new(BTreeMap::new());
+    let local = *LOCKS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .entry(cache.to_owned())
+        .or_insert_with(|| Box::leak(Box::new(Mutex::new(()))));
+    let guard = local.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     std::fs::create_dir_all(cache).ok()?;
     let file = std::fs::OpenOptions::new()
         .read(true)
@@ -1355,7 +1362,7 @@ fn lock_journal(cache: &Path) -> Option<std::fs::File> {
         .ok()?;
     #[cfg(unix)]
     rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive).ok()?;
-    Some(file)
+    Some((file, guard))
 }
 
 fn ensure_journal(
@@ -3770,6 +3777,26 @@ mod tests {
         drop(file);
         let second = load_cached_page(&source, &cache_dir, true, None).unwrap();
         assert_eq!(second.events, load_complete(&source, true).unwrap());
+    }
+
+    #[test]
+    fn journal_lock_excludes_other_threads_on_the_same_cache() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cache");
+        let held = lock_journal(&cache).unwrap();
+        let entered = AtomicBool::new(false);
+        thread::scope(|scope| {
+            let waiter = scope.spawn(|| {
+                let _lock = lock_journal(&cache).unwrap();
+                entered.store(true, Ordering::SeqCst);
+            });
+            thread::sleep(std::time::Duration::from_millis(100));
+            assert!(!entered.load(Ordering::SeqCst));
+            drop(held);
+            waiter.join().unwrap();
+        });
+        assert!(entered.load(Ordering::SeqCst));
     }
 
     #[test]
