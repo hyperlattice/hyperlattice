@@ -4712,7 +4712,7 @@ async fn event_subscription_replay_preserves_compressed_batch_order() {
         panic!("unexpected response");
     };
     let session = created.session_id.to_string();
-    for index in 0..80 {
+    for index in 0..300 {
         client
             .request(Request::Rename {
                 target: session.clone(),
@@ -4725,6 +4725,26 @@ async fn event_subscription_replay_preserves_compressed_batch_order() {
     }
 
     let mut events = client.events();
+    let collector = tokio::spawn(async move {
+        let mut labels = Vec::new();
+        let mut previous_sequence = 0;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            assert!(Instant::now() < deadline, "missing compressed replay");
+            let event = tokio::time::timeout(Duration::from_millis(250), events.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if event.kind == "session_renamed" {
+                assert!(event.sequence > previous_sequence);
+                previous_sequence = event.sequence;
+                labels.push(event.data["label"].as_str().unwrap().to_owned());
+            } else if event.kind == "sync_caught_up" {
+                assert_eq!(event.data["replayed"], serde_json::json!(300));
+                return labels;
+            }
+        }
+    });
     client
         .request(Request::SubscribeEvents {
             session: Some(session),
@@ -4736,27 +4756,10 @@ async fn event_subscription_replay_preserves_compressed_batch_order() {
         })
         .await
         .unwrap();
-    let mut labels = Vec::new();
-    let mut previous_sequence = 0;
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        assert!(Instant::now() < deadline, "missing compressed replay");
-        let event = tokio::time::timeout(Duration::from_millis(250), events.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        if event.kind == "session_renamed" {
-            assert!(event.sequence > previous_sequence);
-            previous_sequence = event.sequence;
-            labels.push(event.data["label"].as_str().unwrap().to_owned());
-        } else if event.kind == "sync_caught_up" {
-            assert_eq!(event.data["replayed"], serde_json::json!(80));
-            break;
-        }
-    }
-    assert_eq!(labels.len(), 80);
+    let labels = collector.await.unwrap();
+    assert_eq!(labels.len(), 300);
     assert_eq!(labels[0], "compressed-replay-00");
-    assert_eq!(labels[79], "compressed-replay-79");
+    assert_eq!(labels[299], "compressed-replay-299");
 }
 
 #[tokio::test]

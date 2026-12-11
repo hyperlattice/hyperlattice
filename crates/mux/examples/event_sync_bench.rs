@@ -23,6 +23,51 @@ fn event(index: usize, session: &SessionId, window: &WindowId, panes: &[PaneId])
     event
 }
 
+fn measure_replay_batches(
+    frames: &[hl_mux::wire::Frame],
+    batch_events: usize,
+    batch_bytes: usize,
+    rounds: u32,
+) -> (usize, usize, std::time::Duration) {
+    let mut chunks = Vec::new();
+    let mut chunk = Vec::new();
+    let mut chunk_bytes = 0_usize;
+    for frame in frames {
+        let frame_bytes = frame.payload.len() + 4;
+        if (!chunk.is_empty() && chunk_bytes + frame_bytes > batch_bytes)
+            || chunk.len() == batch_events
+        {
+            chunks.push(std::mem::take(&mut chunk));
+            chunk_bytes = 0;
+        }
+        chunk_bytes += frame_bytes;
+        chunk.push(frame.clone());
+    }
+    if !chunk.is_empty() {
+        chunks.push(chunk);
+    }
+    let start = Instant::now();
+    let mut compressed_bytes = 0_usize;
+    let mut compressed_frames = 0_usize;
+    for _ in 0..rounds {
+        compressed_bytes = 0;
+        compressed_frames = 0;
+        let mut compressor = zstd::bulk::Compressor::new(1).unwrap();
+        for chunk in black_box(&chunks) {
+            let compressed =
+                encode_event_batch_zstd_with(&mut compressor, black_box(chunk)).unwrap();
+            compressed_frames += 1;
+            compressed_bytes += compressed.payload.len() + 5;
+            black_box(compressed);
+        }
+    }
+    (
+        compressed_frames,
+        compressed_bytes,
+        start.elapsed() / rounds,
+    )
+}
+
 fn main() {
     let retained = EVENT_JOURNAL_CAPACITY;
     let total_events = retained * 100;
@@ -159,4 +204,29 @@ fn main() {
         compressed.payload.len() + 5,
         raw_batch_bytes as f64 / (compressed.payload.len() + 5) as f64,
     );
+
+    let replay_frames: Vec<_> = journal
+        .sync_after(0)
+        .entries
+        .iter()
+        .map(|entry| entry.frame.clone())
+        .collect();
+    let replay_raw_bytes: usize = replay_frames
+        .iter()
+        .map(|frame| frame.payload.len() + 5)
+        .sum();
+    for (events, bytes) in [
+        (64_usize, 64 * 1024_usize),
+        (128, 128 * 1024),
+        (256, 256 * 1024),
+        (512, 512 * 1024),
+        (1024, 1024 * 1024),
+    ] {
+        let (compressed_frames, compressed_bytes, encode_time) =
+            measure_replay_batches(&replay_frames, events, bytes, 100);
+        println!(
+            "event_replay_batching: events={events} byte_cap={bytes} frames={compressed_frames} raw_bytes={replay_raw_bytes} compressed_bytes={compressed_bytes} payload_reduction={:.1}x encode={encode_time:?}",
+            replay_raw_bytes as f64 / compressed_bytes as f64,
+        );
+    }
 }

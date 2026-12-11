@@ -358,9 +358,12 @@ impl MuxClient {
                         if let Some(frames) = zstd_decompressor.as_mut().and_then(|decompressor| {
                             wire::decode_event_batch_zstd_with(decompressor, &frame.payload)
                         }) {
-                            for frame in frames {
+                            for (index, frame) in frames.into_iter().enumerate() {
                                 if let Ok(event) = frame.parse_json::<Event>() {
                                     let _ = read_events.send(event);
+                                }
+                                if index % 32 == 31 {
+                                    tokio::task::yield_now().await;
                                 }
                             }
                         }

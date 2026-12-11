@@ -7206,8 +7206,8 @@ struct EventSubscriptionSpec {
     event_batch_zstd: bool,
 }
 
-const EVENT_REPLAY_BATCH_SIZE: usize = 64;
-const EVENT_REPLAY_BATCH_BYTES: usize = 64 * 1024;
+const EVENT_REPLAY_BATCH_SIZE: usize = 256;
+const EVENT_REPLAY_BATCH_BYTES: usize = 256 * 1024;
 
 async fn flush_event_replay_batch(
     outgoing: &mpsc::Sender<Frame>,
