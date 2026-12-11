@@ -1171,6 +1171,15 @@ fn shell_operation(
                         "No fresh online node advertises tag `{tag}`; run `hyperlattice nodes` and retry"
                     ));
                 }
+                if selection.host.is_none()
+                    && !selection.fresh
+                    && crate::hosts::has_registered_hosts(paths)
+                {
+                    let _ = actions.send(Action::Notify(hl_core::Notice {
+                        level: hl_core::NoticeLevel::Hint,
+                        text: "Auto placement used the local node because remote node cache is stale; a background refresh is running".into(),
+                    }));
+                }
                 host = selection.host;
                 let _ = actions.send(Action::Terminal(shell::Msg::HostResolved {
                     pane,
