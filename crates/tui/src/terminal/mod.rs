@@ -2302,10 +2302,15 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
         ""
     };
     let active_label = pane_name(shell, cx);
-    let host = shell
-        .host
-        .as_ref()
-        .map_or_else(String::new, |host| format!(" [{host}]"));
+    let show_local_host = tab.panes.iter().any(|pane| pane.host.is_some());
+    let host = shell.host.as_ref().map_or_else(
+        || {
+            show_local_host
+                .then(|| " [local]".to_owned())
+                .unwrap_or_default()
+        },
+        |host| format!(" [{host}]"),
+    );
     let connection = match shell.connection {
         PaneConnection::Connecting => " · connecting…",
         PaneConnection::Reconnecting => " · reconnecting…",
@@ -2417,10 +2422,14 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
                 "○"
             };
             let name = pane_name(pane, cx);
-            let host_note = pane
-                .host
-                .as_ref()
-                .map_or_else(String::new, |host| format!(" [{host}]"));
+            let host_note = pane.host.as_ref().map_or_else(
+                || {
+                    show_local_host
+                        .then(|| " [local]".to_owned())
+                        .unwrap_or_default()
+                },
+                |host| format!(" [{host}]"),
+            );
             let connection_note = match pane.connection {
                 PaneConnection::Connecting => " · connecting…",
                 PaneConnection::Reconnecting => " · reconnecting…",
@@ -3714,6 +3723,39 @@ old-two
         );
         let rendered = render(&state);
         assert!(rendered.contains("resyncing"), "{rendered}");
+    }
+
+    #[test]
+    fn mixed_grids_distinguish_local_and_remote_host_badges() {
+        let mut state = booted(160, 34);
+        update(
+            &mut state,
+            Action::Command(crate::commands::Command::new("terminal.spawn")),
+        );
+        update(
+            &mut state,
+            Action::Command(crate::commands::Command::with_arg(
+                "terminal.spawn",
+                "--node builder",
+            )),
+        );
+        let rendered = render(&state);
+        assert!(rendered.contains("[local]"), "{rendered}");
+        assert!(rendered.contains("[builder]"), "{rendered}");
+    }
+
+    #[test]
+    fn local_only_grids_do_not_waste_header_space_on_host_badges() {
+        let mut state = booted(160, 34);
+        update(
+            &mut state,
+            Action::Command(crate::commands::Command::new("terminal.spawn")),
+        );
+        update(
+            &mut state,
+            Action::Command(crate::commands::Command::new("terminal.spawn")),
+        );
+        assert!(!render(&state).contains("[local]"));
     }
 
     #[test]
