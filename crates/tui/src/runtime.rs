@@ -1136,13 +1136,28 @@ fn shell_operation(
             host,
         } => {
             let mut host = host;
-            if host.as_deref() == Some("auto") {
-                let selection = crate::hosts::select_auto_node(paths);
+            let auto_constraint = match host.as_deref() {
+                Some("auto") => Some(None),
+                Some(value) => value
+                    .strip_prefix("auto:")
+                    .filter(|tag| !tag.is_empty())
+                    .map(|tag| Some(tag.to_owned())),
+                None => None,
+            };
+            if let Some(required_tag) = auto_constraint {
+                let selection = crate::hosts::select_auto_node(paths, required_tag.as_deref());
                 if !selection.fresh {
                     let refresh_paths = paths.clone();
                     tokio::spawn(async move {
                         let _ = crate::hosts::refresh_node_cache(&refresh_paths).await;
                     });
+                }
+                if selection.constraint_missing {
+                    let tag = required_tag.unwrap_or_default();
+                    let _ = actions.send(Action::Terminal(shell::Msg::Exited(pane, None)));
+                    return Some(format!(
+                        "No fresh online node advertises tag `{tag}`; run `hyperlattice nodes` and retry"
+                    ));
                 }
                 host = selection.host;
                 let _ = actions.send(Action::Terminal(shell::Msg::HostResolved {

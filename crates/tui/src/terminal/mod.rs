@@ -822,6 +822,9 @@ fn parse_spawn_target(arg: Option<&str>) -> Result<(Option<String>, Option<Strin
         if name.is_empty() {
             return Err("--node needs a host name".into());
         }
+        if name == "auto:" {
+            return Err("--node auto tag cannot be empty".into());
+        }
         host = Some(name.to_owned());
         rest = after[end..].trim_start();
     } else if rest == "--node" || rest.starts_with("--node ") || rest.starts_with("--node\t") {
@@ -830,6 +833,9 @@ fn parse_spawn_target(arg: Option<&str>) -> Result<(Option<String>, Option<Strin
         let name = &rest[..end];
         if name.is_empty() {
             return Err("--node needs a host name".into());
+        }
+        if name == "auto:" {
+            return Err("--node auto tag cannot be empty".into());
         }
         host = Some(name.to_owned());
         rest = rest[end..].trim_start();
@@ -3328,6 +3334,11 @@ mod tests {
             parse_spawn_target(Some("--node auto")).unwrap(),
             (Some("auto".into()), None)
         );
+        assert_eq!(
+            parse_spawn_target(Some("--node auto:gpu")).unwrap(),
+            (Some("auto:gpu".into()), None)
+        );
+        assert!(parse_spawn_target(Some("--node auto:")).is_err());
         assert_eq!(parse_spawn_target(None).unwrap(), (None, None));
         assert!(parse_spawn_target(Some("--node")).is_err());
     }

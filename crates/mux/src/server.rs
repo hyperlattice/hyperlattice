@@ -368,6 +368,9 @@ pub fn load_or_create_node(root: &Path, options: NodeOptions) -> Result<NodeInfo
     }
     node.os = std::env::consts::OS.into();
     node.arch = std::env::consts::ARCH.into();
+    let mut capability_tags = vec![node.os.clone(), node.arch.clone()];
+    capability_tags.extend(node.tags.iter().cloned());
+    node.tags = normalize_tags(&capability_tags);
     if node != original || !path.exists() {
         write_json_owner_only(&path, &node)?;
     }
@@ -3121,9 +3124,18 @@ impl ClientCapabilities {
 
 fn tailscale_mesh_ip(ip: &std::net::IpAddr) -> bool {
     match ip {
-        std::net::IpAddr::V4(ip) => ip.octets()[0] == 100 && (ip.octets()[1] & 0xc0) == 64,
-        std::net::IpAddr::V6(ip) => ip.segments()[..3] == [0xfd7a, 0x115c, 0xa1e0],
+        std::net::IpAddr::V4(ip) => tailscale_mesh_ipv4(ip),
+        std::net::IpAddr::V6(ip) => {
+            ip.to_ipv4_mapped()
+                .as_ref()
+                .is_some_and(tailscale_mesh_ipv4)
+                || ip.segments()[..3] == [0xfd7a, 0x115c, 0xa1e0]
+        }
     }
+}
+
+fn tailscale_mesh_ipv4(ip: &std::net::Ipv4Addr) -> bool {
+    ip.octets()[0] == 100 && (ip.octets()[1] & 0xc0) == 64
 }
 
 fn parse_tailscale_whois(bytes: &[u8]) -> Option<String> {
@@ -3143,8 +3155,27 @@ fn parse_tailscale_whois(bytes: &[u8]) -> Option<String> {
         .map(str::to_owned)
 }
 
+fn tailscale_binary() -> PathBuf {
+    for candidate in [
+        "/opt/homebrew/bin/tailscale",
+        "/usr/local/bin/tailscale",
+        "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+    ] {
+        let path = PathBuf::from(candidate);
+        if path.exists() {
+            return path;
+        }
+    }
+    "tailscale".into()
+}
+
 async fn tailscale_whois(ip: std::net::IpAddr) -> Result<String> {
-    let query = tokio::process::Command::new("tailscale")
+    static WHOIS_PERMITS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+    let _permit = WHOIS_PERMITS
+        .acquire()
+        .await
+        .map_err(|_| eyre!("tailscale whois concurrency limiter closed"))?;
+    let query = tokio::process::Command::new(tailscale_binary())
         .args(["whois", "--json", &ip.to_string()])
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
@@ -8218,6 +8249,8 @@ mod tests {
         assert!(!tailscale_mesh_ip(&"100.63.255.255".parse().unwrap()));
         assert!(!tailscale_mesh_ip(&"100.128.0.1".parse().unwrap()));
         assert!(!tailscale_mesh_ip(&"127.0.0.1".parse().unwrap()));
+        assert!(tailscale_mesh_ip(&"::ffff:100.64.0.2".parse().unwrap()));
+        assert!(!tailscale_mesh_ip(&"::ffff:100.128.0.1".parse().unwrap()));
         assert!(tailscale_mesh_ip(&"fd7a:115c:a1e0::1".parse().unwrap()));
         assert!(!tailscale_mesh_ip(&"fd7a:115c:a1e1::1".parse().unwrap()));
     }

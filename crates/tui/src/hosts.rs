@@ -16,6 +16,8 @@ pub struct RemoteHost {
     pub endpoint: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tailscale: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -570,6 +572,7 @@ pub struct AutoNodeSelection {
     pub host: Option<String>,
     pub node: String,
     pub fresh: bool,
+    pub constraint_missing: bool,
 }
 
 const AUTO_NODE_CACHE_MAX_AGE_SECONDS: i64 = 300;
@@ -579,10 +582,11 @@ fn local_auto_node(fresh: bool) -> AutoNodeSelection {
         host: None,
         node: "local".into(),
         fresh,
+        constraint_missing: false,
     }
 }
 
-pub fn select_auto_node(paths: &Paths) -> AutoNodeSelection {
+pub fn select_auto_node(paths: &Paths, required_tag: Option<&str>) -> AutoNodeSelection {
     let Ok(bytes) = std::fs::read(node_cache_file(paths)) else {
         return local_auto_node(false);
     };
@@ -593,6 +597,14 @@ pub fn select_auto_node(paths: &Paths) -> AutoNodeSelection {
     let best = reports
         .iter()
         .filter(|report| report.online)
+        .filter(|report| {
+            required_tag.is_none_or(|tag| {
+                report
+                    .node
+                    .as_ref()
+                    .is_some_and(|node| node.tags.iter().any(|node_tag| node_tag == tag))
+            })
+        })
         .filter(|report| {
             report.probed_at.is_some_and(|probed_at| {
                 (now - probed_at).num_seconds() <= AUTO_NODE_CACHE_MAX_AGE_SECONDS
@@ -606,7 +618,11 @@ pub fn select_auto_node(paths: &Paths) -> AutoNodeSelection {
             )
         });
     best.map_or_else(
-        || local_auto_node(false),
+        || {
+            let mut selection = local_auto_node(false);
+            selection.constraint_missing = required_tag.is_some();
+            selection
+        },
         |report| AutoNodeSelection {
             host: (report.name != "local").then(|| report.name.clone()),
             node: report
@@ -615,6 +631,7 @@ pub fn select_auto_node(paths: &Paths) -> AutoNodeSelection {
                 .map(|node| node.name.clone())
                 .unwrap_or_else(|| report.name.clone()),
             fresh: true,
+            constraint_missing: false,
         },
     )
 }
@@ -719,6 +736,7 @@ pub async fn run(paths: &Paths, command: HostsCommand) -> Result<()> {
                     name: name.clone(),
                     endpoint,
                     token: token.filter(|token| !token.is_empty()),
+                    tailscale,
                 },
             );
             save(paths, &hosts)?;
@@ -735,14 +753,24 @@ pub async fn run(paths: &Paths, command: HostsCommand) -> Result<()> {
                             "endpoint": host.endpoint,
                             "transport": if host.endpoint.starts_with("ssh://") { "ssh" } else { "tcp" },
                             "token_configured": host.token.is_some(),
+                            "tailscale_auth": host.tailscale,
                         })
                     })
                     .collect();
                 println!("{}", serde_json::to_string_pretty(&public)?);
             } else {
-                println!("NAME\tENDPOINT");
+                println!("NAME\tENDPOINT\tAUTH");
                 for host in hosts {
-                    println!("{}\t{}", host.name, host.endpoint);
+                    let auth = if host.endpoint.starts_with("ssh://") {
+                        "ssh"
+                    } else if host.token.is_some() {
+                        "token"
+                    } else if host.tailscale {
+                        "tailscale"
+                    } else {
+                        "unconfigured"
+                    };
+                    println!("{}\t{}\t{}", host.name, host.endpoint, auth);
                 }
             }
         }
@@ -790,6 +818,7 @@ mod tests {
                 name: "builder".into(),
                 endpoint: "ssh://builder@example.com/127.0.0.1:7411".into(),
                 token: None,
+                tailscale: false,
             },
         );
         hosts.insert(
@@ -798,6 +827,7 @@ mod tests {
                 name: "tailscale-builder".into(),
                 endpoint: "tcp://100.64.0.2:7411".into(),
                 token: Some("secret-token".into()),
+                tailscale: false,
             },
         );
         save(&paths, &hosts).unwrap();
@@ -897,6 +927,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(resolve(&paths, "tailscale-peer").unwrap().token, None,);
+        assert!(resolve(&paths, "tailscale-peer").unwrap().tailscale);
         run(
             &paths,
             HostsCommand::Remove {
@@ -951,11 +982,27 @@ mod tests {
     }
 
     fn cached_report(name: &str, panes: usize, memory_bytes: u64, age_seconds: i64) -> NodeReport {
+        cached_report_with_tags(name, panes, memory_bytes, age_seconds, &[])
+    }
+
+    fn cached_report_with_tags(
+        name: &str,
+        panes: usize,
+        memory_bytes: u64,
+        age_seconds: i64,
+        tags: &[&str],
+    ) -> NodeReport {
         NodeReport {
             name: name.into(),
             endpoint: format!("tcp://{name}:7411"),
             online: true,
-            node: None,
+            node: Some(hl_mux::model::NodeInfo {
+                id: hl_mux::model::NodeId::new(),
+                name: name.into(),
+                os: "macos".into(),
+                arch: "arm64".into(),
+                tags: tags.iter().map(|tag| (*tag).to_owned()).collect(),
+            }),
             sessions: Some(1),
             panes: Some(panes),
             memory_bytes: Some(memory_bytes),
@@ -983,7 +1030,7 @@ mod tests {
             serde_json::to_vec(&reports).unwrap(),
         )
         .unwrap();
-        let selection = select_auto_node(&paths);
+        let selection = select_auto_node(&paths, None);
         assert_eq!(selection.host.as_deref(), Some("builder"));
         assert!(selection.fresh);
     }
@@ -1005,7 +1052,7 @@ mod tests {
             serde_json::to_vec(&reports).unwrap(),
         )
         .unwrap();
-        assert_eq!(select_auto_node(&paths).host, None);
+        assert_eq!(select_auto_node(&paths, None).host, None);
 
         let reports = vec![cached_report("builder", 0, 10_000_000, 3600)];
         std::fs::write(
@@ -1013,8 +1060,34 @@ mod tests {
             serde_json::to_vec(&reports).unwrap(),
         )
         .unwrap();
-        let selection = select_auto_node(&paths);
+        let selection = select_auto_node(&paths, None);
         assert_eq!(selection.host, None);
         assert!(!selection.fresh);
+    }
+
+    #[test]
+    fn auto_node_constraints_select_matching_capability_tags() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config: temp.path().join("config"),
+            data: temp.path().join("data"),
+        };
+        std::fs::create_dir_all(&paths.data).unwrap();
+        let reports = vec![
+            cached_report_with_tags("local", 0, 20_000_000, 5, &["macos"]),
+            cached_report_with_tags("builder", 1, 30_000_000, 5, &["gpu", "linux"]),
+        ];
+        std::fs::write(
+            paths.data.join("node-cache.json"),
+            serde_json::to_vec(&reports).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            select_auto_node(&paths, Some("gpu")).host.as_deref(),
+            Some("builder")
+        );
+        assert_eq!(select_auto_node(&paths, Some("macos")).host, None);
+        let missing = select_auto_node(&paths, Some("windows"));
+        assert!(missing.constraint_missing);
     }
 }

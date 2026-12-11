@@ -1230,7 +1230,13 @@ async fn server_status_reports_stable_node_identity_and_tags() {
     assert_eq!(node.name, "test-mac");
     assert_eq!(node.os, std::env::consts::OS);
     assert_eq!(node.arch, std::env::consts::ARCH);
-    assert_eq!(node.tags, vec!["heavy", "macos"]);
+    let mut expected_tags = vec![
+        std::env::consts::ARCH.to_owned(),
+        "heavy".into(),
+        "macos".into(),
+    ];
+    expected_tags.sort();
+    assert_eq!(node.tags, expected_tags);
     assert!(
         status
             .capabilities
@@ -1248,7 +1254,7 @@ async fn server_status_reports_stable_node_identity_and_tags() {
     .unwrap();
     assert_eq!(reloaded.id, node.id);
     assert_eq!(reloaded.name, "test-mac");
-    assert_eq!(reloaded.tags, vec!["heavy", "macos"]);
+    assert_eq!(reloaded.tags, expected_tags);
 }
 
 #[tokio::test]

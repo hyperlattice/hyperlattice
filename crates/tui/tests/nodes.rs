@@ -96,6 +96,7 @@ fn nodes_and_daemon_status_report_the_local_node() {
     assert!(!String::from_utf8_lossy(&list.stdout).contains(token));
     let public: serde_json::Value = serde_json::from_slice(&list.stdout).unwrap();
     assert_eq!(public[0]["token_configured"], true);
+    assert_eq!(public[0]["tailscale_auth"], false);
 
     let doctor = hyperlattice(home.path(), &["daemon", "doctor", "--json"]);
     assert!(
