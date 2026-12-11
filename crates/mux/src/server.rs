@@ -235,11 +235,22 @@ pub async fn run_server(root: PathBuf, scrollback: usize) -> Result<()> {
     run_server_with_listen(root, scrollback, ListenOptions::default()).await
 }
 
+fn detach_from_spawning_session() {
+    #[cfg(unix)]
+    if std::env::var_os("HYPERLATTICE_MUX_DETACHED").is_some() {
+        // Detached daemons must survive the terminal session that spawned
+        // them: without their own session they share the spawning process
+        // group and die when that terminal closes.
+        let _ = nix::unistd::setsid();
+    }
+}
+
 pub async fn run_server_with_listen(
     root: PathBuf,
     scrollback: usize,
     listen: ListenOptions,
 ) -> Result<()> {
+    detach_from_spawning_session();
     run_server_with_idle_timeout(root, scrollback, listen, configured_idle_timeout()).await
 }
 
@@ -359,11 +370,11 @@ pub fn server_executable_is_companion() -> bool {
         .is_some_and(|current| current != server_executable())
 }
 
-pub async fn start_detached(root: &Path) -> Result<()> {
+pub async fn start_detached(root: &Path) -> Result<u32> {
     start_detached_with_listen(root, ListenOptions::default()).await
 }
 
-pub async fn start_detached_with_listen(root: &Path, listen: ListenOptions) -> Result<()> {
+pub async fn start_detached_with_listen(root: &Path, listen: ListenOptions) -> Result<u32> {
     std::fs::create_dir_all(root)?;
     let exe = server_executable();
     let log = std::fs::OpenOptions::new()
@@ -388,12 +399,12 @@ pub async fn start_detached_with_listen(root: &Path, listen: ListenOptions) -> R
         .arg("--port")
         .arg(listen.port.to_string());
     command
+        .env("HYPERLATTICE_MUX_DETACHED", "1")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::from(log))
         .stderr(std::process::Stdio::from(err));
     let child = command.spawn()?;
-    eprintln!("started mux server pid {}", child.id());
-    Ok(())
+    Ok(child.id())
 }
 
 #[derive(Clone)]
@@ -1610,6 +1621,7 @@ impl PaneHandle {
             command: self.argv.clone(),
             title: core.title.clone(),
             input_locked: self.input_locked.load(Ordering::Relaxed),
+            output_subscribers: self.subscriber_count(),
         }
     }
 
@@ -1695,6 +1707,12 @@ impl PaneHandle {
     fn close_output_batch_locked(&self) {
         self.output_batch.state.lock().unwrap().closed = true;
         self.output_batch.available.notify_one();
+    }
+
+    fn subscriber_count(&self) -> u32 {
+        let mut subscribers = self.output_subscribers.lock().unwrap();
+        subscribers.retain(|subscriber| !subscriber.sender.is_closed());
+        u32::try_from(subscribers.len()).unwrap_or(u32::MAX)
     }
 
     fn subscribe_output(&self, outgoing: OutputSubscriber) {
@@ -4043,7 +4061,7 @@ fn spawn_process_with_id(
     let handle_for_read = Arc::clone(&handle);
     let state_for_read = Arc::clone(state);
     std::thread::spawn(move || {
-        let mut bytes = vec![0_u8; 32 * 1024];
+        let mut bytes = vec![0_u8; 256 * 1024];
         loop {
             let count = match reader.read(&mut bytes) {
                 Ok(0) | Err(_) => break,

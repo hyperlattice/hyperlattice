@@ -681,7 +681,8 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand, connection: ConnectionA
         command: ServerCommand::Start { host, port },
     } = command
     {
-        start_detached_with_listen(&root, ListenOptions { host, port }).await?;
+        let pid = start_detached_with_listen(&root, ListenOptions { host, port }).await?;
+        eprintln!("started mux server pid {pid}");
         return Ok(());
     }
     let autostart = !matches!(

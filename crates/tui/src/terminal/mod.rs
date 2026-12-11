@@ -41,6 +41,7 @@ pub struct ShellTask {
     pub id: u64,
     pub label: String,
     pub ended: bool,
+    pub cwd: Option<std::path::PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -127,9 +128,16 @@ struct Pane {
 }
 
 #[derive(Default)]
-struct Replies(Vec<u8>);
+struct Replies {
+    bytes: Vec<u8>,
+    title: Option<Vec<u8>>,
+}
 
 impl vt100::Callbacks for Replies {
+    fn set_window_title(&mut self, _: &mut vt100::Screen, title: &[u8]) {
+        self.title = Some(title.to_vec());
+    }
+
     fn unhandled_csi(
         &mut self,
         screen: &mut vt100::Screen,
@@ -140,10 +148,10 @@ impl vt100::Callbacks for Replies {
     ) {
         if first.is_none() && second.is_none() && final_char == 'n' {
             match params {
-                [[5]] => self.0.extend_from_slice(b"\x1b[0n"),
+                [[5]] => self.bytes.extend_from_slice(b"\x1b[0n"),
                 [[6]] => {
                     let (row, column) = screen.cursor_position();
-                    self.0
+                    self.bytes
                         .extend_from_slice(format!("\x1b[{};{}R", row + 1, column + 1).as_bytes());
                 }
                 _ => {}
@@ -361,6 +369,7 @@ pub fn shell_tasks(state: &State) -> Vec<ShellTask> {
                 .clone()
                 .unwrap_or_else(|| format!("Shell {}", pane.id.number())),
             ended: pane.ended,
+            cwd: pane.cwd.clone(),
         })
         .collect()
 }
@@ -1738,7 +1747,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             if let Some(parser) = state.by_id(pane).and_then(|pane| pane.parser.as_mut()) {
                 let consumed = len.min(bytes.len());
                 parser.process(&bytes[..consumed]);
-                let replies = std::mem::take(&mut parser.callbacks_mut().0);
+                let replies = std::mem::take(&mut parser.callbacks_mut().bytes);
                 let mut actions = vec![effect(Operation::Acknowledge { pane, bytes })];
                 if !replies.is_empty() {
                     actions.push(effect(Operation::Write {
@@ -2030,10 +2039,16 @@ fn key_bytes(key: KeyEvent, application_cursor: bool) -> Option<Vec<u8>> {
 
 fn pane_name(pane: &Pane, cx: &ViewCx) -> String {
     match pane.kind {
-        PaneKind::Shell => pane
-            .label
-            .clone()
-            .unwrap_or_else(|| format!("Shell {}", pane.id.0)),
+        PaneKind::Shell => pane.label.clone().unwrap_or_else(|| {
+            pane.parser
+                .as_ref()
+                .and_then(|parser| parser.callbacks().title.as_deref())
+                .and_then(|title| {
+                    let title = String::from_utf8_lossy(title).trim().to_owned();
+                    (!title.is_empty()).then_some(title)
+                })
+                .unwrap_or_else(|| format!("Shell {}", pane.id.0))
+        }),
         PaneKind::Chat => {
             let session = pane.session.and_then(|id| cx.model.session(id));
             let title = session.map_or_else(|| "New chat".to_owned(), |s| s.title.clone());

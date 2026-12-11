@@ -572,6 +572,9 @@ pub struct PaneInfo {
     pub command: Vec<String>,
     pub title: Option<String>,
     pub input_locked: bool,
+    /// Number of live stream subscriptions on this pane.
+    #[serde(default)]
+    pub output_subscribers: u32,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -753,6 +756,7 @@ mod tests {
             command: Vec::new(),
             title: None,
             input_locked: false,
+            output_subscribers: 0,
         };
         let mut value = serde_json::to_value(&pane).unwrap();
         value.as_object_mut().unwrap().remove("activity");
