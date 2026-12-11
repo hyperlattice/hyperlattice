@@ -1453,6 +1453,9 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
             if let Some(session) = history_session {
                 state.history_loading.insert(session);
             }
+            if let Effect::Engine(EngineCommand::SyncFrom { session, .. }) = &effect {
+                state.model.begin_forward_sync(*session);
+            }
             if matches!(effect, Effect::SavePrefs) {
                 let mut prefs = Prefs::default();
                 composer::write_prefs(&state.composer, &mut prefs);
