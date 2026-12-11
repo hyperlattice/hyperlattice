@@ -317,12 +317,16 @@ where
     Ok(())
 }
 
-fn decompress_frame_payload(compression: u32, mut payload: Vec<u8>) -> Result<Vec<u8>> {
+fn decompress_frame_payload_with_limit(
+    compression: u32,
+    mut payload: Vec<u8>,
+    limit: usize,
+) -> Result<Vec<u8>> {
     match compression {
         0 => {}
         FRAME_COMPRESSED_LZ4 => {
             payload = lz4_flex::block::decompress_size_prepended(&payload)?;
-            if payload.len() > MAX_REMOTE_FRAME {
+            if payload.len() > limit {
                 bail!("decompressed remote engine frame is too large");
             }
         }
@@ -331,7 +335,7 @@ fn decompress_frame_payload(compression: u32, mut payload: Vec<u8>) -> Result<Ve
                 bail!("compressed remote engine frame is truncated");
             }
             let decompressed_len = u32::from_le_bytes(payload[..4].try_into()?) as usize;
-            if decompressed_len > MAX_REMOTE_FRAME {
+            if decompressed_len > limit {
                 bail!("decompressed remote engine frame is too large");
             }
             payload = zstd::bulk::decompress(&payload[4..], decompressed_len)?;
@@ -339,6 +343,27 @@ fn decompress_frame_payload(compression: u32, mut payload: Vec<u8>) -> Result<Ve
         _ => bail!("remote engine frame uses an unknown compression format"),
     }
     Ok(payload)
+}
+
+fn decompress_frame_payload(compression: u32, payload: Vec<u8>) -> Result<Vec<u8>> {
+    decompress_frame_payload_with_limit(compression, payload, MAX_REMOTE_FRAME)
+}
+
+fn decode_encoded_frame<T>(wire: &[u8]) -> Result<T>
+where
+    T: for<'de> Deserialize<'de>,
+{
+    if wire.len() < 4 {
+        bail!("encoded remote engine frame is truncated");
+    }
+    let header = u32::from_le_bytes(wire[..4].try_into()?);
+    let compression = header & FRAME_FLAGS;
+    let length = (header & !FRAME_FLAGS) as usize;
+    if wire.len() != length + 4 {
+        bail!("encoded remote engine frame length does not match its payload");
+    }
+    let payload = decompress_frame_payload(compression, wire[4..].to_vec())?;
+    decode_frame(&payload)
 }
 
 async fn read_frame<R>(reader: &mut R) -> Result<Option<Vec<u8>>>
@@ -614,6 +639,20 @@ impl Journal {
             .cloned()
     }
 
+    fn starts_with_snapshot(&self) -> bool {
+        self.entries.front().is_some_and(|entry| {
+            decode_encoded_frame::<EngineServerFrame>(&entry.frame).is_ok_and(|frame| {
+                matches!(
+                    frame,
+                    EngineServerFrame::Event {
+                        event: EngineEvent::Snapshot(_),
+                        ..
+                    }
+                )
+            })
+        })
+    }
+
     fn replay(&self, after_seq: Option<u64>) -> Vec<Arc<JournalEntry>> {
         let Some(after_seq) = after_seq else {
             return self.entries.iter().cloned().collect();
@@ -838,9 +877,12 @@ struct Hub {
     session_status: RwLock<HashMap<SessionId, SessionStatus>>,
     sessions: RwLock<HashSet<SessionId>>,
     session_meta: RwLock<HashMap<SessionId, SessionMeta>>,
-    accounts: RwLock<HashMap<AccountId, String>>,
+    accounts: RwLock<HashMap<AccountId, hl_core::Account>>,
+    account_capabilities: RwLock<HashMap<AccountId, hl_core::Capabilities>>,
     usage: RwLock<HashMap<AccountId, UsageState>>,
-    projects: RwLock<HashMap<ProjectId, String>>,
+    projects: RwLock<HashMap<ProjectId, hl_core::Project>>,
+    workspace: RwLock<Option<ProjectId>>,
+    snapshot_ready: AtomicBool,
     shutdown: Notify,
     stopped: AtomicBool,
 }
@@ -859,25 +901,30 @@ impl Hub {
                 *self.accounts.write().unwrap() = snapshot
                     .accounts
                     .iter()
-                    .map(|account| (account.id, account.provider.slug().to_owned()))
+                    .map(|account| (account.id, account.clone()))
                     .collect();
+                *self.account_capabilities.write().unwrap() =
+                    snapshot.capabilities.iter().cloned().collect();
                 *self.projects.write().unwrap() = snapshot
                     .projects
                     .iter()
-                    .map(|project| (project.id, project.name.clone()))
+                    .map(|project| (project.id, project.clone()))
                     .collect();
                 *self.usage.write().unwrap() = snapshot.usage.iter().cloned().collect();
+                *self.workspace.write().unwrap() = snapshot.workspace;
+                self.snapshot_ready.store(true, Ordering::Relaxed);
                 self.refresh_capabilities();
             }
             EngineEvent::AccountUpserted(account) => {
                 self.accounts
                     .write()
                     .unwrap()
-                    .insert(account.id, account.provider.slug().to_owned());
+                    .insert(account.id, account.clone());
                 self.refresh_capabilities();
             }
             EngineEvent::AccountRemoved(account) => {
                 self.accounts.write().unwrap().remove(account);
+                self.account_capabilities.write().unwrap().remove(account);
                 self.usage.write().unwrap().remove(account);
                 self.refresh_capabilities();
             }
@@ -885,12 +932,21 @@ impl Hub {
                 self.projects
                     .write()
                     .unwrap()
-                    .insert(project.id, project.name.clone());
+                    .insert(project.id, project.clone());
                 self.refresh_capabilities();
             }
             EngineEvent::ProjectRemoved(project) => {
                 self.projects.write().unwrap().remove(project);
                 self.refresh_capabilities();
+            }
+            EngineEvent::Capabilities {
+                account,
+                capabilities,
+            } => {
+                self.account_capabilities
+                    .write()
+                    .unwrap()
+                    .insert(*account, capabilities.clone());
             }
             EngineEvent::Usage { account, state } => {
                 self.usage.write().unwrap().insert(*account, state.clone());
@@ -951,7 +1007,7 @@ impl Hub {
                 project: session.project,
                 project_name: projects
                     .get(&session.project)
-                    .cloned()
+                    .map(|project| project.name.clone())
                     .unwrap_or_else(|| "unknown".into()),
                 title: session.title.clone(),
                 status: statuses
@@ -973,12 +1029,18 @@ impl Hub {
             .read()
             .unwrap()
             .values()
-            .filter(|provider| installed.contains(*provider))
-            .cloned()
+            .filter(|account| installed.contains(account.provider.slug()))
+            .map(|account| account.provider.slug().to_owned())
             .collect();
         providers.sort();
         providers.dedup();
-        let mut repositories: Vec<_> = self.projects.read().unwrap().values().cloned().collect();
+        let mut repositories: Vec<_> = self
+            .projects
+            .read()
+            .unwrap()
+            .values()
+            .map(|project| project.name.clone())
+            .collect();
         repositories.sort();
         repositories.dedup();
         let mut capabilities = self.capabilities.write().unwrap();
@@ -1002,8 +1064,9 @@ impl Hub {
         let accounts = self.accounts.read().unwrap().clone();
         let usage = self.usage.read().unwrap().clone();
         let mut provider_headroom = std::collections::BTreeMap::new();
-        for (account, provider) in accounts {
-            let headroom = usage.get(&account).map(usage_headroom).unwrap_or(0.0);
+        for account in accounts.into_values() {
+            let provider = account.provider.slug().to_owned();
+            let headroom = usage.get(&account.id).map(usage_headroom).unwrap_or(0.0);
             provider_headroom
                 .entry(provider)
                 .and_modify(|existing: &mut f32| *existing = existing.max(headroom))
@@ -1018,9 +1081,92 @@ impl Hub {
         }
     }
 
-    fn replay(&self, after_seq: Option<u64>) -> (u64, Vec<Arc<JournalEntry>>) {
+    fn snapshot(&self) -> hl_core::Snapshot {
+        let mut accounts: Vec<_> = self.accounts.read().unwrap().values().cloned().collect();
+        accounts.sort_by_key(|account| account.id);
+        let mut projects: Vec<_> = self.projects.read().unwrap().values().cloned().collect();
+        projects.sort_by_key(|project| project.id);
+        let mut sessions: Vec<_> = self
+            .session_meta
+            .read()
+            .unwrap()
+            .values()
+            .cloned()
+            .collect();
+        sessions.sort_by_key(|session| session.id);
+        let mut usage: Vec<_> = self
+            .usage
+            .read()
+            .unwrap()
+            .iter()
+            .map(|(account, state)| (*account, state.clone()))
+            .collect();
+        usage.sort_by_key(|(account, _)| *account);
+        let mut capabilities: Vec<_> = self
+            .account_capabilities
+            .read()
+            .unwrap()
+            .iter()
+            .map(|(account, capabilities)| (*account, capabilities.clone()))
+            .collect();
+        capabilities.sort_by_key(|(account, _)| *account);
+        hl_core::Snapshot {
+            accounts,
+            projects,
+            sessions,
+            usage,
+            capabilities,
+            workspace: *self.workspace.read().unwrap(),
+        }
+    }
+
+    fn replay(&self, after_seq: Option<u64>) -> Result<(u64, Vec<Arc<JournalEntry>>)> {
         let journal = self.journal.read().unwrap();
-        (journal.latest_seq(), journal.replay(after_seq))
+        let mut replay = journal.replay(after_seq);
+        let missing_state_base = self.snapshot_ready.load(Ordering::Relaxed)
+            && match after_seq {
+                Some(after_seq) => journal
+                    .entries
+                    .front()
+                    .is_some_and(|first| first.seq > after_seq.saturating_add(1)),
+                None => !journal.entries.is_empty() && !journal.starts_with_snapshot(),
+            };
+        if missing_state_base {
+            let first_seq = after_seq.map_or(1, |after_seq| after_seq.saturating_add(1).max(1));
+            let mut recovery = vec![EngineEvent::Snapshot(self.snapshot())];
+            let mut statuses: Vec<_> = self
+                .session_status
+                .read()
+                .unwrap()
+                .iter()
+                .filter(|(_, status)| **status != SessionStatus::Idle)
+                .map(|(session, status)| (*session, *status))
+                .collect();
+            statuses.sort_by_key(|(session, _)| *session);
+            recovery.extend(
+                statuses
+                    .into_iter()
+                    .map(|(session, status)| EngineEvent::SessionStatus { session, status }),
+            );
+            let available = replay
+                .first()
+                .map(|first| first.seq.saturating_sub(first_seq) as usize)
+                .unwrap_or(1)
+                .max(1);
+            recovery.truncate(available);
+            let mut recovered = Vec::with_capacity(recovery.len());
+            for (offset, event) in recovery.into_iter().enumerate() {
+                let seq = first_seq.saturating_add(offset as u64);
+                let frame = Arc::new(encode_frame(&EngineServerFrameRef::Event {
+                    seq,
+                    event: &event,
+                })?);
+                recovered.push(Arc::new(JournalEntry { seq, frame }));
+            }
+            recovered.extend(replay);
+            replay = recovered;
+        }
+        Ok((journal.latest_seq(), replay))
     }
 }
 
@@ -1128,8 +1274,11 @@ async fn serve_remote_engine_inner(
         sessions: RwLock::new(HashSet::new()),
         session_meta: RwLock::new(HashMap::new()),
         accounts: RwLock::new(HashMap::new()),
+        account_capabilities: RwLock::new(HashMap::new()),
         usage: RwLock::new(HashMap::new()),
         projects: RwLock::new(HashMap::new()),
+        workspace: RwLock::new(None),
+        snapshot_ready: AtomicBool::new(false),
         shutdown: Notify::new(),
         stopped: AtomicBool::new(false),
     });
@@ -1561,8 +1710,11 @@ where
     let mut wire = Vec::with_capacity(4 + compressed_payload.len());
     wire.extend_from_slice(&header.to_le_bytes());
     wire.extend_from_slice(&compressed_payload);
-    let payload = decompress_frame_payload(compression, compressed_payload)
-        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string()))?;
+    let payload =
+        decompress_frame_payload_with_limit(compression, compressed_payload, FIRST_FRAME_LIMIT)
+            .map_err(|error| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string())
+            })?;
     if payload.is_empty() || payload.len() > FIRST_FRAME_LIMIT {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -1675,7 +1827,7 @@ async fn handle_client_with_first_payload(
     }
 
     let subscription = hub.broadcast.subscribe();
-    let (latest_seq, replay) = hub.replay(after_seq);
+    let (latest_seq, replay) = hub.replay(after_seq)?;
     let (control_sender, control_receiver) = mpsc::unbounded_channel();
     let (write_sender, write_receiver) = frame_queue(CLIENT_QUEUE_BYTES);
     tokio::spawn(async move {
@@ -2667,6 +2819,132 @@ mod tests {
         assert_eq!(journal.latest_seq(), 2);
         assert_eq!(journal.replay(None).len(), 1);
         assert_eq!(journal.replay(Some(1)).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn reconnect_after_journal_eviction_receives_a_synthesized_snapshot() {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let endpoint = format!("tcp://{}", listener.local_addr().unwrap());
+        let (server_commands, _engine_inbox) = mpsc::unbounded_channel();
+        let (engine_outbox, engine_events) = mpsc::unbounded_channel();
+        let server = tokio::spawn(serve_remote_engine(
+            listener,
+            "token".into(),
+            NodeId::from_u128(12),
+            "test-node".into(),
+            EngineHandle {
+                commands: server_commands,
+                events: engine_events,
+            },
+        ));
+        tokio::task::yield_now().await;
+        let project = hl_core::Project {
+            id: ProjectId::from_u128(46),
+            root: "/tmp/project".into(),
+            name: "website".into(),
+        };
+        let session = hl_core::SessionMeta {
+            id: SessionId::from_u128(47),
+            account: AccountId::from_u128(48),
+            project: project.id,
+            title: "recovered shell".into(),
+            cwd: "/tmp/project".into(),
+            branch: None,
+            updated_at: chrono::Utc::now(),
+            archived: false,
+            worktree: false,
+            parent: None,
+        };
+        engine_outbox
+            .send(EngineEvent::Snapshot(hl_core::Snapshot {
+                accounts: Vec::new(),
+                projects: vec![project.clone()],
+                sessions: vec![session.clone()],
+                usage: Vec::new(),
+                capabilities: Vec::new(),
+                workspace: Some(project.id),
+            }))
+            .unwrap();
+        engine_outbox
+            .send(EngineEvent::SessionStatus {
+                session: session.id,
+                status: SessionStatus::Running,
+            })
+            .unwrap();
+        for index in 0..4097 {
+            engine_outbox
+                .send(EngineEvent::Notice(Notice {
+                    level: NoticeLevel::Info,
+                    text: format!("event {index}"),
+                }))
+                .unwrap();
+        }
+        for _ in 0..100 {
+            if let Ok(EngineServerFrame::HelloOk { latest_seq, .. }) =
+                ping_remote(&endpoint, "token").await
+                && latest_seq >= 4099
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let mut stream = TcpStream::connect(endpoint.strip_prefix("tcp://").unwrap())
+            .await
+            .unwrap();
+        write_frame(
+            &mut stream,
+            &EngineClientFrame::Hello {
+                token: "token".into(),
+                protocol: REMOTE_ENGINE_PROTOCOL,
+                client: "test".into(),
+                client_id: "reconnect-after-eviction".into(),
+                after_seq: Some(1),
+            },
+        )
+        .await
+        .unwrap();
+        let hello = read_frame(&mut stream).await.unwrap().unwrap();
+        assert!(matches!(
+            decode_frame::<EngineServerFrame>(&hello).unwrap(),
+            EngineServerFrame::HelloOk { .. }
+        ));
+        let payload = read_frame(&mut stream).await.unwrap().unwrap();
+        let EngineServerFrame::Event { seq, event } =
+            decode_frame::<EngineServerFrame>(&payload).unwrap()
+        else {
+            panic!("expected a replayed event");
+        };
+        assert_eq!(seq, 2);
+        let EngineEvent::Snapshot(snapshot) = event else {
+            panic!("expected a synthesized snapshot after journal eviction");
+        };
+        assert_eq!(snapshot.projects, vec![project]);
+        assert_eq!(snapshot.sessions, vec![session]);
+        let payload = read_frame(&mut stream).await.unwrap().unwrap();
+        let EngineServerFrame::Event { seq, event } =
+            decode_frame::<EngineServerFrame>(&payload).unwrap()
+        else {
+            panic!("expected a synthesized status after the snapshot");
+        };
+        assert_eq!(seq, 3);
+        assert!(matches!(
+            event,
+            EngineEvent::SessionStatus {
+                status: SessionStatus::Running,
+                ..
+            }
+        ));
+        let payload = read_frame(&mut stream).await.unwrap().unwrap();
+        let EngineServerFrame::Event { seq, .. } =
+            decode_frame::<EngineServerFrame>(&payload).unwrap()
+        else {
+            panic!("expected the retained journal after the snapshot");
+        };
+        assert_eq!(seq, 4);
+        server.abort();
     }
 
     #[test]

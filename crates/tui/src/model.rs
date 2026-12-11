@@ -82,6 +82,11 @@ impl StatusMap {
         )
     }
 
+    pub fn clear(&mut self) {
+        self.values.clear();
+        self.waiting_or_failed.clear();
+    }
+
     pub fn insert(&mut self, session: SessionId, status: SessionStatus) -> Option<SessionStatus> {
         if Self::indexed(status) {
             self.waiting_or_failed.insert(session);
@@ -302,6 +307,7 @@ impl Model {
                     .collect();
                 self.capabilities = snapshot.capabilities.into_iter().collect();
                 self.workspace = snapshot.workspace;
+                self.status.clear();
                 self.snapshot_loaded = true;
                 self.session_order_revision += 1;
                 self.account_revision += 1;
@@ -1184,6 +1190,36 @@ mod tests {
             model.sessions_by_project_newest_first()[0].1[0].id,
             SessionId::from_u128(3)
         );
+    }
+
+    #[test]
+    fn snapshots_reset_session_statuses_before_replayed_updates() {
+        let project = project(1, "project");
+        let session = session(2, project.id, 0, false);
+        let snapshot = || {
+            EngineEvent::Snapshot(Snapshot {
+                accounts: Vec::new(),
+                projects: vec![project.clone()],
+                sessions: vec![session.clone()],
+                usage: Vec::new(),
+                capabilities: Vec::new(),
+                workspace: None,
+            })
+        };
+        let mut model = Model::new(Utc::now());
+        model.apply(snapshot());
+        model.apply(EngineEvent::SessionStatus {
+            session: session.id,
+            status: SessionStatus::Running,
+        });
+        assert_eq!(model.status_of(session.id), SessionStatus::Running);
+        model.apply(snapshot());
+        assert_eq!(model.status_of(session.id), SessionStatus::Idle);
+        model.apply(EngineEvent::SessionStatus {
+            session: session.id,
+            status: SessionStatus::Running,
+        });
+        assert_eq!(model.status_of(session.id), SessionStatus::Running);
     }
 
     #[test]

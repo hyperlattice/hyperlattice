@@ -165,7 +165,7 @@ hyperlattice orchestrate events --tail 20
 
 ## Distributed engine daemon
 
-Hyperlattice can run its live engine as a persistent daemon and serve multiple interactive clients over TCP or SSH. The daemon keeps a stable node identity and token in the data directory, persists a bounded engine-event journal with monotonic sequence numbers, compresses large frames, retransmits unacknowledged commands exactly once across reconnects, and replays only the events a client missed.
+Hyperlattice can run its live engine as a persistent daemon and serve multiple interactive clients over TCP or SSH. The daemon keeps a stable node identity and token in the data directory, persists a bounded engine-event journal with monotonic sequence numbers, compresses large frames, retransmits unacknowledged commands exactly once across reconnects, and replays only the events a client missed. If journal eviction removes part of the control-plane state base, the daemon synthesizes a fresh snapshot and active session statuses into the missing sequence positions before sending the retained journal.
 
 ```sh
 hyperlattice daemon start --host 127.0.0.1 --port 7412 --node-name earth --tag heavy
