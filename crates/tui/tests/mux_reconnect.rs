@@ -61,7 +61,12 @@ fn new_session(home: &std::path::Path, label: &str) {
 }
 
 fn cursor_value(path: &std::path::Path) -> Option<u64> {
-    std::fs::read_to_string(path).ok()?.trim().parse().ok()
+    std::fs::read_to_string(path)
+        .ok()?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()
 }
 
 struct AttachScreen {
