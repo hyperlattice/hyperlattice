@@ -266,14 +266,6 @@ async fn stream_existing_pane(
     Option<u64>,
     Option<i32>,
 )> {
-    client
-        .request(Request::ResizePane {
-            pane: pane.to_string(),
-            session: Some(session.to_string()),
-            rows,
-            cols,
-        })
-        .await?;
     let Response::Capture(baseline) = client
         .request(Request::StreamPane {
             pane: pane.to_string(),
@@ -347,6 +339,20 @@ async fn inspect_session_for_attach(
         }
         Err(error) => Err(error),
     }
+}
+
+fn canonical_mux_id(target: &str, prefix: &str) -> bool {
+    target
+        .strip_prefix(prefix)
+        .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
+}
+
+fn direct_attach_ids(session_target: &str) -> Option<(SessionId, PaneId)> {
+    let (session, pane) = session_target.split_once('/')?;
+    if !canonical_mux_id(session, "session:") || !canonical_mux_id(pane, "pane:") {
+        return None;
+    }
+    Some((session.parse().ok()?, pane.parse().ok()?))
 }
 
 fn select_attach_pane(
@@ -435,6 +441,11 @@ async fn connect_remote(
 
     if let Some(session_target) = attach_session {
         let session_target = session_target.to_owned();
+        if let Some((session, pane)) = direct_attach_ids(&session_target) {
+            let (connection, initial, output_offset, status) =
+                stream_existing_pane(&client, &session, &pane, rows, cols, after).await?;
+            return Ok((client, outputs, connection, initial, output_offset, status));
+        }
         let inspection_target = session_target.split('/').next().unwrap_or("");
         let inspection = inspect_session_for_attach(&client, inspection_target).await?;
         let pane = select_attach_pane(&inspection, &session_target)?;
@@ -891,6 +902,22 @@ mod tests {
                 .to_string()
                 .contains("invalid remote pane target")
         );
+    }
+
+    #[test]
+    fn direct_attach_ids_only_accept_full_session_and_pane_ids() {
+        let session = SessionId::new();
+        let pane = PaneId::new();
+        assert_eq!(
+            direct_attach_ids(&format!("{session}/{pane}")),
+            Some((session.clone(), pane.clone()))
+        );
+        assert_eq!(direct_attach_ids(&format!("{session}")), None);
+        assert_eq!(
+            direct_attach_ids(&format!("{}/{}", session.short(), pane.short())),
+            None
+        );
+        assert_eq!(direct_attach_ids(&format!("{session}/{pane}/extra")), None);
     }
 
     #[test]
