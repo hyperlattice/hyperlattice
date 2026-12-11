@@ -1,6 +1,6 @@
 use crate::model::{
-    CaptureFormat, CommandSpec, Event, LayoutPreset, PaneId, PaneInfo, SessionId, SessionInfo,
-    SessionInspection, SplitDirection, WindowId, WindowInfo, WindowLayoutPreset,
+    CaptureFormat, CommandSpec, Event, LayoutPreset, PaneActivityInfo, PaneId, PaneInfo, SessionId,
+    SessionInfo, SessionInspection, SplitDirection, WindowId, WindowInfo, WindowLayoutPreset,
 };
 use base64::Engine as _;
 use bytes::Bytes;
@@ -166,6 +166,9 @@ pub enum Request {
     },
     InspectPane {
         target: String,
+        session: Option<String>,
+    },
+    ListPaneActivities {
         session: Option<String>,
     },
     PaneCwd {
@@ -531,6 +534,7 @@ pub enum Response {
     Panes(Vec<PaneInfo>),
     PaneList(PaneListResult),
     Pane(PaneInfo),
+    PaneActivities(Vec<PaneActivityInfo>),
     PaneCwd(PaneCwdResult),
     Capture(CaptureResult),
     Clipboard(ClipboardContents),
@@ -551,8 +555,19 @@ pub struct Frame {
 
 impl Frame {
     pub fn json(kind: u8, value: &impl Serialize) -> std::io::Result<Self> {
-        let payload = serde_json::to_vec(value)
+        Self::json_impl(kind, value, false)
+    }
+
+    fn json_compact(kind: u8, value: &impl Serialize) -> std::io::Result<Self> {
+        Self::json_impl(kind, value, true)
+    }
+
+    fn json_impl(kind: u8, value: &impl Serialize, compact: bool) -> std::io::Result<Self> {
+        let mut payload = serde_json::to_vec(value)
             .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+        if compact {
+            payload.shrink_to_fit();
+        }
         Ok(Self {
             kind,
             payload: Bytes::from(payload),
@@ -569,11 +584,21 @@ pub async fn write_frame<W>(writer: &mut W, frame: &Frame) -> std::io::Result<()
 where
     W: AsyncWrite + Unpin + ?Sized,
 {
-    let len = u32::try_from(frame.payload.len() + 1)
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "frame too large"))?;
-    writer.write_all(&len.to_le_bytes()).await?;
-    writer.write_u8(frame.kind).await?;
-    writer.write_all(&frame.payload).await?;
+    write_frames(writer, std::slice::from_ref(frame)).await
+}
+
+pub async fn write_frames<W>(writer: &mut W, frames: &[Frame]) -> std::io::Result<()>
+where
+    W: AsyncWrite + Unpin + ?Sized,
+{
+    for frame in frames {
+        let len = u32::try_from(frame.payload.len() + 1).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "frame too large")
+        })?;
+        writer.write_all(&len.to_le_bytes()).await?;
+        writer.write_u8(frame.kind).await?;
+        writer.write_all(&frame.payload).await?;
+    }
     writer.flush().await
 }
 
@@ -643,12 +668,31 @@ pub fn decode_output(payload: &Bytes) -> Option<(&str, Bytes)> {
 }
 
 pub fn encode_event(event: &Event) -> std::io::Result<Frame> {
-    Frame::json(FRAME_EVENT, event)
+    Frame::json_compact(FRAME_EVENT, event)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn batched_frames_preserve_wire_order() {
+        let first = Frame::json(FRAME_EVENT, &serde_json::json!({"n": 1})).unwrap();
+        let second = Frame::json(FRAME_EVENT, &serde_json::json!({"n": 2})).unwrap();
+        let mut output = Vec::new();
+        write_frames(&mut output, &[first, second]).await.unwrap();
+        let mut input = output.as_slice();
+        let first = read_frame(&mut input).await.unwrap().unwrap();
+        let second = read_frame(&mut input).await.unwrap().unwrap();
+        assert_eq!(
+            first.payload,
+            serde_json::to_vec(&serde_json::json!({"n": 1})).unwrap()
+        );
+        assert_eq!(
+            second.payload,
+            serde_json::to_vec(&serde_json::json!({"n": 2})).unwrap()
+        );
+    }
 
     #[test]
     fn pane_list_revisions_serialize_as_exact_strings() {

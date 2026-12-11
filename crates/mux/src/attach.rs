@@ -53,6 +53,7 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
         bail!("unexpected mux attach response");
     };
     let _guard = TerminalGuard::enter()?;
+    let mut server_events = client.events();
     let mut snapshots = client.snapshots();
     let mut latest: Option<Snapshot> = None;
     // A fast server can publish the first frame before this receiver is
@@ -67,6 +68,13 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
     use futures_util::StreamExt as _;
     loop {
         tokio::select! {
+            mux_event = server_events.recv() => {
+                match mux_event {
+                    Ok(event) if event.kind == "mux_disconnected" => bail!("mux server disconnected"),
+                    Err(_) => bail!("mux server disconnected"),
+                    _ => {}
+                }
+            }
             changed = snapshots.changed() => {
                 if changed.is_err() {
                     break;

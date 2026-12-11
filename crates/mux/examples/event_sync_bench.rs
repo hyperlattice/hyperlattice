@@ -1,5 +1,5 @@
 use hl_mux::journal::{EVENT_JOURNAL_CAPACITY, EventJournal};
-use hl_mux::model::Event;
+use hl_mux::model::{Event, PaneId, SessionId, WindowId};
 use hl_mux::wire::encode_event;
 use stats_alloc::{INSTRUMENTED_SYSTEM, Region};
 use std::hint::black_box;
@@ -13,9 +13,12 @@ fn live_bytes(region: &Region<'_, std::alloc::System>) -> usize {
     stats.bytes_allocated - stats.bytes_deallocated
 }
 
-fn event(index: usize) -> Event {
-    let mut event = Event::new("pane_output");
+fn event(index: usize, session: &SessionId, window: &WindowId, panes: &[PaneId]) -> Event {
+    let mut event = Event::new("pane_activity_changed");
     event.sequence = index as u64 + 1;
+    event.session = Some(session.clone());
+    event.window = Some(window.clone());
+    event.pane = Some(panes[index % panes.len()].clone());
     event.data = serde_json::json!({"text": "x".repeat(96), "sequence": index});
     event
 }
@@ -26,11 +29,14 @@ fn main() {
     let replay_events = 10_usize;
     let rounds = 1_000_usize;
 
+    let session = SessionId::new();
+    let window = WindowId::new();
+    let panes: Vec<PaneId> = (0..8).map(|_| PaneId::new()).collect();
     let unbounded_live = {
         let region = Region::new(GLOBAL);
         let mut entries = Vec::with_capacity(total_events);
         for index in 0..total_events {
-            let event = event(index);
+            let event = event(index, &session, &window, &panes);
             let frame = encode_event(&event).unwrap();
             entries.push((event, frame));
         }
@@ -41,13 +47,17 @@ fn main() {
     let journal_region = Region::new(GLOBAL);
     let mut journal = EventJournal::in_memory();
     for index in 0..total_events {
-        journal.publish(event(index)).unwrap();
+        journal
+            .publish(event(index, &session, &window, &panes))
+            .unwrap();
     }
     let bounded_live = live_bytes(&journal_region);
     let latest = journal.latest_sequence();
     let cursor = latest - replay_events as u64;
 
-    let full_history: Vec<Event> = (total_events - retained..total_events).map(event).collect();
+    let full_history: Vec<Event> = (total_events - retained..total_events)
+        .map(|index| event(index, &session, &window, &panes))
+        .collect();
 
     let start = Instant::now();
     let mut full_bytes = 0_usize;

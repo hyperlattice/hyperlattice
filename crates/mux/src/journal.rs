@@ -1,7 +1,7 @@
 use crate::model::{Event, PaneId, SessionId, WindowId};
 use crate::wire::{self, Frame};
 use bytes::Bytes;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
@@ -16,40 +16,97 @@ const MIN_BYTE_RETAINED_EVENTS: usize = 32;
 pub struct EventJournalEntry {
     pub sequence: u64,
     pub kind: Arc<str>,
-    pub session: Option<SessionId>,
-    pub window: Option<WindowId>,
-    pub pane: Option<PaneId>,
+    pub session: Option<Arc<SessionId>>,
+    pub window: Option<Arc<WindowId>>,
+    pub pane: Option<Arc<PaneId>>,
     pub frame: Frame,
     memory_bytes: usize,
 }
 
-impl EventJournalEntry {
-    fn new(event: &Event, frame: Frame) -> Self {
-        let kind: Arc<str> = event.kind.as_str().into();
-        let memory_bytes = frame.payload.len()
-            + size_of::<Self>()
-            + kind.len()
-            + event
-                .session
-                .as_ref()
-                .map_or(0, |id| id.as_str().len() + size_of::<SessionId>())
-            + event
-                .window
-                .as_ref()
-                .map_or(0, |id| id.as_str().len() + size_of::<WindowId>())
-            + event
-                .pane
-                .as_ref()
-                .map_or(0, |id| id.as_str().len() + size_of::<PaneId>());
-        Self {
-            sequence: event.sequence,
-            kind,
-            session: event.session.clone(),
-            window: event.window.clone(),
-            pane: event.pane.clone(),
-            frame,
-            memory_bytes,
+trait InternedMemory {
+    fn interned_memory_bytes(&self) -> usize;
+}
+
+macro_rules! impl_id_interned_memory {
+    ($($ty:ty),* $(,)?) => {
+        $(
+            impl InternedMemory for $ty {
+                fn interned_memory_bytes(&self) -> usize {
+                    2 * size_of::<usize>() + size_of::<Self>() + self.as_str().len()
+                }
+            }
+        )*
+    };
+}
+
+impl_id_interned_memory!(SessionId, WindowId, PaneId);
+
+impl InternedMemory for str {
+    fn interned_memory_bytes(&self) -> usize {
+        3 * size_of::<usize>() + self.len()
+    }
+}
+
+#[derive(Debug, Default)]
+struct IdInterner<T> {
+    values: HashSet<Arc<T>>,
+    memory_bytes: usize,
+}
+
+impl<T> IdInterner<T>
+where
+    T: Clone + Eq + std::hash::Hash + InternedMemory,
+{
+    fn intern(&mut self, value: &T) -> (Arc<T>, usize) {
+        if let Some(existing) = self.values.get(value) {
+            return (Arc::clone(existing), 0);
         }
+        let value = Arc::new(value.clone());
+        let added = size_of::<Arc<T>>() + value.interned_memory_bytes();
+        self.values.insert(Arc::clone(&value));
+        self.memory_bytes += added;
+        (value, added)
+    }
+
+    fn prune(&mut self) -> usize {
+        let before = self.memory_bytes;
+        self.values.retain(|value| Arc::strong_count(value) > 1);
+        self.memory_bytes = self
+            .values
+            .iter()
+            .map(|value| size_of::<Arc<T>>() + value.interned_memory_bytes())
+            .sum();
+        before.saturating_sub(self.memory_bytes)
+    }
+}
+
+#[derive(Debug, Default)]
+struct KindInterner {
+    values: HashSet<Arc<str>>,
+    memory_bytes: usize,
+}
+
+impl KindInterner {
+    fn intern(&mut self, value: &str) -> (Arc<str>, usize) {
+        if let Some(existing) = self.values.get(value) {
+            return (Arc::clone(existing), 0);
+        }
+        let value: Arc<str> = value.into();
+        let added = size_of::<Arc<str>>() + value.interned_memory_bytes();
+        self.values.insert(Arc::clone(&value));
+        self.memory_bytes += added;
+        (value, added)
+    }
+
+    fn prune(&mut self) -> usize {
+        let before = self.memory_bytes;
+        self.values.retain(|value| Arc::strong_count(value) > 1);
+        self.memory_bytes = self
+            .values
+            .iter()
+            .map(|value| size_of::<Arc<str>>() + value.interned_memory_bytes())
+            .sum();
+        before.saturating_sub(self.memory_bytes)
     }
 }
 
@@ -73,6 +130,10 @@ pub struct EventJournal {
     retained_bytes: usize,
     capacity_events: usize,
     capacity_bytes: usize,
+    kinds: KindInterner,
+    sessions: IdInterner<SessionId>,
+    windows: IdInterner<WindowId>,
+    panes: IdInterner<PaneId>,
     path: Option<PathBuf>,
     storage: Option<JournalStorage>,
 }
@@ -96,11 +157,15 @@ impl EventJournal {
 
     fn new(capacity_events: usize, capacity_bytes: usize) -> Self {
         Self {
-            entries: VecDeque::new(),
+            entries: VecDeque::with_capacity(capacity_events),
             next_sequence: 1,
             retained_bytes: 0,
             capacity_events,
             capacity_bytes,
+            kinds: KindInterner::default(),
+            sessions: IdInterner::default(),
+            windows: IdInterner::default(),
+            panes: IdInterner::default(),
             path: None,
             storage: None,
         }
@@ -143,7 +208,8 @@ impl EventJournal {
                 continue;
             }
             self.next_sequence = self.next_sequence.max(event.sequence.saturating_add(1));
-            self.push_entry(EventJournalEntry::new(&event, frame));
+            let entry = self.entry_for(&event, frame);
+            self.push_entry(entry);
         }
     }
 
@@ -151,21 +217,68 @@ impl EventJournal {
         event.sequence = self.next_sequence;
         self.next_sequence = self.next_sequence.saturating_add(1);
         let frame = wire::encode_event(&event)?;
-        self.push_entry(EventJournalEntry::new(&event, frame.clone()));
+        let entry = self.entry_for(&event, frame.clone());
+        self.push_entry(entry);
         self.append_storage(&frame.payload);
         Ok((event, frame))
     }
 
+    fn entry_for(&mut self, event: &Event, frame: Frame) -> EventJournalEntry {
+        let memory_bytes =
+            frame.payload.len() + size_of::<EventJournalEntry>() + 3 * size_of::<usize>();
+        let (kind, kind_bytes) = self.kinds.intern(&event.kind);
+        let mut interned_bytes = kind_bytes;
+        let session = event.session.as_ref().map(|id| {
+            let (id, bytes) = self.sessions.intern(id);
+            interned_bytes += bytes;
+            id
+        });
+        let window = event.window.as_ref().map(|id| {
+            let (id, bytes) = self.windows.intern(id);
+            interned_bytes += bytes;
+            id
+        });
+        let pane = event.pane.as_ref().map(|id| {
+            let (id, bytes) = self.panes.intern(id);
+            interned_bytes += bytes;
+            id
+        });
+        self.retained_bytes += interned_bytes;
+        EventJournalEntry {
+            sequence: event.sequence,
+            kind,
+            session,
+            window,
+            pane,
+            frame,
+            memory_bytes,
+        }
+    }
+
     fn push_entry(&mut self, entry: EventJournalEntry) {
+        let mut evicted_any = false;
+        while !self.entries.is_empty() && self.entries.len() >= self.capacity_events {
+            if let Some(evicted) = self.entries.pop_front() {
+                self.retained_bytes = self.retained_bytes.saturating_sub(evicted.memory_bytes);
+                evicted_any = true;
+            }
+        }
         self.retained_bytes += entry.memory_bytes;
         self.entries.push_back(entry);
-        while self.entries.len() > self.capacity_events
-            || (self.entries.len() > MIN_BYTE_RETAINED_EVENTS
-                && self.retained_bytes > self.capacity_bytes)
+        while self.entries.len() > MIN_BYTE_RETAINED_EVENTS
+            && self.retained_bytes > self.capacity_bytes
         {
             if let Some(evicted) = self.entries.pop_front() {
                 self.retained_bytes = self.retained_bytes.saturating_sub(evicted.memory_bytes);
+                evicted_any = true;
             }
+        }
+        if evicted_any {
+            let reclaimed = self.kinds.prune()
+                + self.sessions.prune()
+                + self.windows.prune()
+                + self.panes.prune();
+            self.retained_bytes = self.retained_bytes.saturating_sub(reclaimed);
         }
     }
 
@@ -369,6 +482,30 @@ mod tests {
         assert!(sync.reset);
         assert_eq!(sync.oldest_sequence, 3);
         assert_eq!(sync.entries.len(), 2);
+    }
+
+    #[test]
+    fn journal_interns_repeated_event_metadata() {
+        let mut journal = EventJournal::in_memory();
+        let session = SessionId::new();
+        let pane = PaneId::new();
+        for _ in 0..2 {
+            let mut event = Event::new("pane_activity_changed");
+            event.session = Some(session.clone());
+            event.pane = Some(pane.clone());
+            journal.publish(event).unwrap();
+        }
+        let sync = journal.sync_after(0);
+        assert_eq!(sync.entries.len(), 2);
+        assert!(Arc::ptr_eq(&sync.entries[0].kind, &sync.entries[1].kind));
+        assert!(Arc::ptr_eq(
+            sync.entries[0].session.as_ref().unwrap(),
+            sync.entries[1].session.as_ref().unwrap()
+        ));
+        assert!(Arc::ptr_eq(
+            sync.entries[0].pane.as_ref().unwrap(),
+            sync.entries[1].pane.as_ref().unwrap()
+        ));
     }
 
     #[cfg(unix)]
