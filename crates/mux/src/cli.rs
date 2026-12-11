@@ -1214,6 +1214,8 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand, connection: ConnectionA
                     };
                     if event.sequence != 0 {
                         cursor = Some(event.sequence);
+                    } else if let Some(latest) = sync_latest_sequence(&event) {
+                        cursor = Some(latest);
                     }
                     if event.kind == "sync_reset" {
                         bail!("mux event journal no longer retains the requested cursor");
@@ -1643,6 +1645,13 @@ fn sync_notice(kind: &str, data: serde_json::Value) -> crate::model::Event {
     event
 }
 
+fn sync_latest_sequence(event: &crate::model::Event) -> Option<u64> {
+    if !matches!(event.kind.as_str(), "sync_caught_up" | "sync_recovered") {
+        return None;
+    }
+    event.data.get("latest_sequence")?.as_u64()
+}
+
 async fn subscribe_event_stream(
     client: &MuxClient,
     options: &EventsCommandOptions,
@@ -1711,6 +1720,8 @@ async fn run_events_command(
             }
             if event.sequence != 0 {
                 cursor = Some(event.sequence);
+            } else if let Some(latest) = sync_latest_sequence(&event) {
+                cursor = Some(latest);
             }
             if !event.kind.starts_with("sync_")
                 && (!event_id_matches(

@@ -2481,6 +2481,7 @@ impl ServerState {
                 wire::CAPABILITY_SNAPSHOT_ZSTD.into(),
                 wire::CAPABILITY_SNAPSHOT_DELTA.into(),
                 wire::CAPABILITY_CAPTURE_ZSTD.into(),
+                wire::CAPABILITY_EVENT_BATCH_ZSTD.into(),
             ],
             pid: std::process::id(),
             endpoint: self.endpoint.clone(),
@@ -2832,6 +2833,37 @@ fn rss_bytes() -> Option<u64> {
     }
 }
 
+#[derive(Clone, Copy)]
+struct ClientCapabilities {
+    snapshot_lz4: bool,
+    snapshot_zstd: bool,
+    snapshot_delta: bool,
+    capture_zstd: bool,
+    event_batch_zstd: bool,
+}
+
+impl ClientCapabilities {
+    fn new(capabilities: &[String]) -> Self {
+        Self {
+            snapshot_lz4: capabilities
+                .iter()
+                .any(|capability| capability == wire::CAPABILITY_SNAPSHOT_LZ4),
+            snapshot_zstd: capabilities
+                .iter()
+                .any(|capability| capability == wire::CAPABILITY_SNAPSHOT_ZSTD),
+            snapshot_delta: capabilities
+                .iter()
+                .any(|capability| capability == wire::CAPABILITY_SNAPSHOT_DELTA),
+            capture_zstd: capabilities
+                .iter()
+                .any(|capability| capability == wire::CAPABILITY_CAPTURE_ZSTD),
+            event_batch_zstd: capabilities
+                .iter()
+                .any(|capability| capability == wire::CAPABILITY_EVENT_BATCH_ZSTD),
+        }
+    }
+}
+
 async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result<()> {
     stream.set_nodelay(true)?;
     let (mut reader, mut writer) = tokio::io::split(stream);
@@ -2853,22 +2885,7 @@ async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result
     if hello.protocol != crate::model::PROTOCOL_VERSION {
         bail!("unsupported mux protocol {}", hello.protocol);
     }
-    let snapshot_lz4 = hello
-        .capabilities
-        .iter()
-        .any(|capability| capability == wire::CAPABILITY_SNAPSHOT_LZ4);
-    let snapshot_zstd = hello
-        .capabilities
-        .iter()
-        .any(|capability| capability == wire::CAPABILITY_SNAPSHOT_ZSTD);
-    let snapshot_delta = hello
-        .capabilities
-        .iter()
-        .any(|capability| capability == wire::CAPABILITY_SNAPSHOT_DELTA);
-    let capture_zstd = hello
-        .capabilities
-        .iter()
-        .any(|capability| capability == wire::CAPABILITY_CAPTURE_ZSTD);
+    let client_capabilities = ClientCapabilities::new(&hello.capabilities);
     let client_id = uuid::Uuid::new_v4().to_string();
     state.event_for(
         "client_connected",
@@ -2917,10 +2934,7 @@ async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result
                         state,
                         envelope.op,
                         outgoing.clone(),
-                        snapshot_lz4,
-                        snapshot_zstd,
-                        snapshot_delta,
-                        capture_zstd,
+                        client_capabilities,
                     )
                     .await
                     {
@@ -3000,22 +3014,11 @@ async fn handle_request(
     state: Arc<ServerState>,
     op: Request,
     outgoing: mpsc::Sender<Frame>,
-    snapshot_lz4: bool,
-    snapshot_zstd: bool,
-    snapshot_delta: bool,
-    capture_zstd: bool,
+    client_capabilities: ClientCapabilities,
 ) -> Result<Response> {
     let updates_session_store = request_updates_session_store(&op);
-    let response = handle_request_inner(
-        Arc::clone(&state),
-        op,
-        outgoing,
-        snapshot_lz4,
-        snapshot_zstd,
-        snapshot_delta,
-        capture_zstd,
-    )
-    .await;
+    let response =
+        handle_request_inner(Arc::clone(&state), op, outgoing, client_capabilities).await;
     if updates_session_store && response.is_ok() {
         state.note_persistent_mutation();
     }
@@ -3026,10 +3029,7 @@ async fn handle_request_inner(
     state: Arc<ServerState>,
     op: Request,
     outgoing: mpsc::Sender<Frame>,
-    snapshot_lz4: bool,
-    snapshot_zstd: bool,
-    snapshot_delta: bool,
-    capture_zstd: bool,
+    client_capabilities: ClientCapabilities,
 ) -> Result<Response> {
     match op {
         Request::Ping => Ok(Response::Pong),
@@ -3220,7 +3220,7 @@ async fn handle_request_inner(
                 unwrap,
                 since_revision,
                 lines,
-                zstd: capture_zstd,
+                zstd: client_capabilities.capture_zstd,
             },
         )
         .map(Response::Capture),
@@ -3272,9 +3272,9 @@ async fn handle_request_inner(
                 Arc::clone(&state),
                 accepted.session.clone(),
                 outgoing,
-                snapshot_lz4,
-                snapshot_zstd,
-                snapshot_delta,
+                client_capabilities.snapshot_lz4,
+                client_capabilities.snapshot_zstd,
+                client_capabilities.snapshot_delta,
             ));
             Ok(Response::Attach(accepted))
         }
@@ -3322,6 +3322,7 @@ async fn handle_request_inner(
                     all,
                     kinds,
                     since_seq,
+                    event_batch_zstd: client_capabilities.event_batch_zstd,
                 },
                 outgoing,
             )?;
@@ -6730,6 +6731,83 @@ struct EventSubscriptionSpec {
     all: bool,
     kinds: Vec<String>,
     since_seq: Option<u64>,
+    event_batch_zstd: bool,
+}
+
+const EVENT_REPLAY_BATCH_SIZE: usize = 64;
+const EVENT_REPLAY_BATCH_BYTES: usize = 64 * 1024;
+
+async fn flush_event_replay_batch(
+    outgoing: &mpsc::Sender<Frame>,
+    batch: &mut Vec<Frame>,
+    compressed: bool,
+) -> bool {
+    if batch.is_empty() {
+        return true;
+    }
+    let frames = std::mem::take(batch);
+    if compressed && frames.len() > 1 {
+        let raw_bytes: usize = frames.iter().map(|frame| frame.payload.len() + 5).sum();
+        match wire::encode_event_batch_zstd(&frames) {
+            Ok(frame) if frame.payload.len() + 5 < raw_bytes => {
+                return outgoing.send(frame).await.is_ok();
+            }
+            _ => {
+                batch.extend(frames);
+            }
+        }
+    } else {
+        batch.extend(frames);
+    }
+    for frame in batch.drain(..) {
+        if outgoing.send(frame).await.is_err() {
+            return false;
+        }
+    }
+    true
+}
+
+async fn replay_journal_entries(
+    state: &Arc<ServerState>,
+    filter: &EventSubscriptionFilter,
+    entries: &[EventJournalEntry],
+    outgoing: &mpsc::Sender<Frame>,
+    compressed: bool,
+) -> Option<usize> {
+    let mut replayed = 0_usize;
+    let mut batch = Vec::new();
+    let mut batch_bytes = 0_usize;
+    for entry in entries {
+        if !filter.matches_parts(
+            state,
+            &entry.kind,
+            entry.session.as_deref(),
+            entry.window.as_deref(),
+            entry.pane.as_deref(),
+        ) {
+            continue;
+        }
+        replayed += 1;
+        if compressed {
+            let frame_bytes = entry.frame.payload.len() + 4;
+            if (!batch.is_empty() && batch_bytes + frame_bytes > EVENT_REPLAY_BATCH_BYTES)
+                || batch.len() == EVENT_REPLAY_BATCH_SIZE
+            {
+                if !flush_event_replay_batch(outgoing, &mut batch, compressed).await {
+                    return None;
+                }
+                batch_bytes = 0;
+            }
+            batch_bytes += frame_bytes;
+            batch.push(entry.frame.clone());
+        } else if outgoing.send(entry.frame.clone()).await.is_err() {
+            return None;
+        }
+    }
+    if compressed && !flush_event_replay_batch(outgoing, &mut batch, compressed).await {
+        return None;
+    }
+    Some(replayed)
 }
 
 fn subscribe_events(
@@ -6744,6 +6822,7 @@ fn subscribe_events(
         all,
         kinds,
         since_seq,
+        event_batch_zstd,
     } = spec;
     let session_filter = session
         .map(|target| resolve_session(&state, Some(&target)))
@@ -6796,22 +6875,12 @@ fn subscribe_events(
                     return;
                 }
             }
-            let mut replayed = 0_usize;
-            for entry in &sync.entries {
-                if !filter.matches_parts(
-                    &state,
-                    &entry.kind,
-                    entry.session.as_deref(),
-                    entry.window.as_deref(),
-                    entry.pane.as_deref(),
-                ) {
-                    continue;
-                }
-                if outgoing.send(entry.frame.clone()).await.is_err() {
-                    return;
-                }
-                replayed += 1;
-            }
+            let Some(replayed) =
+                replay_journal_entries(&state, &filter, &sync.entries, &outgoing, event_batch_zstd)
+                    .await
+            else {
+                return;
+            };
             last_sequence = sync.latest_sequence;
             dedupe_live = true;
             let Ok(frame) = sync_control_frame(
@@ -6875,31 +6944,24 @@ fn subscribe_events(
                         {
                             return;
                         }
-                        let mut recovered = 0_usize;
-                        for entry in &sync.entries {
-                            if !filter.matches_parts(
-                                &state,
-                                &entry.kind,
-                                entry.session.as_deref(),
-                                entry.window.as_deref(),
-                                entry.pane.as_deref(),
-                            ) {
-                                continue;
-                            }
-                            if outgoing.send(entry.frame.clone()).await.is_err() {
-                                return;
-                            }
-                            recovered += 1;
-                        }
-                        if recovered > 0
-                            && let Ok(frame) = sync_control_frame(
-                                "sync_recovered",
-                                serde_json::json!({
-                                    "recovered": recovered,
-                                    "latest_sequence": sync.latest_sequence,
-                                }),
-                            )
-                        {
+                        let Some(recovered) = replay_journal_entries(
+                            &state,
+                            &filter,
+                            &sync.entries,
+                            &outgoing,
+                            event_batch_zstd,
+                        )
+                        .await
+                        else {
+                            return;
+                        };
+                        if let Ok(frame) = sync_control_frame(
+                            "sync_recovered",
+                            serde_json::json!({
+                                "recovered": recovered,
+                                "latest_sequence": sync.latest_sequence,
+                            }),
+                        ) {
                             let _ = outgoing.send(frame).await;
                         }
                     }
@@ -8009,6 +8071,7 @@ mod tests {
                 all: false,
                 kinds: Vec::new(),
                 since_seq: None,
+                event_batch_zstd: false,
             },
             outgoing,
         )

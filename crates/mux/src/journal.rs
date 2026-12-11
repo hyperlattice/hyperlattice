@@ -10,7 +10,7 @@ use std::sync::Arc;
 pub const EVENT_JOURNAL_CAPACITY: usize = 4096;
 pub const EVENT_JOURNAL_MEMORY_BYTES: usize = 16 * 1024 * 1024;
 const EVENT_JOURNAL_READ_BYTES: u64 = 32 * 1024 * 1024;
-const MIN_BYTE_RETAINED_EVENTS: usize = 32;
+const MIN_BYTE_RETAINED_EVENTS: usize = 1;
 
 #[derive(Clone, Debug)]
 pub struct EventJournalEntry {
@@ -388,15 +388,35 @@ impl EventJournal {
         let reset =
             after_sequence < oldest_sequence.saturating_sub(1) || after_sequence > latest_sequence;
         let mut entries = Vec::new();
-        for entry in self.entries.iter().rev() {
-            if entry.sequence <= after_sequence {
-                break;
-            }
-            if include(entry) {
-                entries.push(entry.clone());
+        let start_index = after_sequence
+            .saturating_add(1)
+            .saturating_sub(oldest_sequence) as usize;
+        if after_sequence < latest_sequence {
+            if start_index < self.entries.len()
+                && self
+                    .entries
+                    .get(start_index)
+                    .is_some_and(|entry| entry.sequence == after_sequence.saturating_add(1))
+            {
+                for index in start_index..self.entries.len() {
+                    if let Some(entry) = self.entries.get(index)
+                        && include(entry)
+                    {
+                        entries.push(entry.clone());
+                    }
+                }
+            } else {
+                for entry in self.entries.iter().rev() {
+                    if entry.sequence <= after_sequence {
+                        break;
+                    }
+                    if include(entry) {
+                        entries.push(entry.clone());
+                    }
+                }
+                entries.reverse();
             }
         }
-        entries.reverse();
         EventJournalSync {
             entries,
             oldest_sequence,
@@ -486,6 +506,18 @@ mod tests {
         assert!(sync.reset);
         assert_eq!(sync.oldest_sequence, 3);
         assert_eq!(sync.entries.len(), 2);
+    }
+
+    #[test]
+    fn journal_byte_cap_evicts_oversized_history() {
+        let mut journal = EventJournal::new(4096, 4096);
+        for index in 0..10 {
+            let mut event = Event::new("large");
+            event.data = serde_json::json!({"payload": "x".repeat(1024), "index": index});
+            journal.publish(event).unwrap();
+        }
+        assert!(journal.retained_events() < 10);
+        assert!(journal.retained_bytes() <= 4096);
     }
 
     #[test]

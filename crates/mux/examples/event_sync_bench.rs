@@ -1,6 +1,6 @@
 use hl_mux::journal::{EVENT_JOURNAL_CAPACITY, EventJournal};
 use hl_mux::model::{Event, PaneId, SessionId, WindowId};
-use hl_mux::wire::encode_event;
+use hl_mux::wire::{encode_event, encode_event_batch_zstd};
 use stats_alloc::{INSTRUMENTED_SYSTEM, Region};
 use std::hint::black_box;
 use std::time::Instant;
@@ -85,15 +85,42 @@ fn main() {
     let delta_time = start.elapsed() / rounds as u32;
     assert_eq!(delta_count, replay_events);
 
+    let compressed_delta = encode_event_batch_zstd(
+        &journal
+            .sync_after(cursor)
+            .entries
+            .iter()
+            .map(|entry| entry.frame.clone())
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
     println!(
-        "event_sync_replay: retained={retained} replayed={delta_count} full={full_time:?} delta={delta_time:?} speedup={:.1}x full_bytes={full_bytes} delta_bytes={delta_bytes} payload_reduction={:.1}x",
+        "event_sync_replay: retained={retained} replayed={delta_count} full={full_time:?} delta={delta_time:?} speedup={:.1}x full_bytes={full_bytes} delta_bytes={delta_bytes} compressed_delta_bytes={} payload_reduction={:.1}x compressed_payload_reduction={:.1}x",
         full_time.as_secs_f64() / delta_time.as_secs_f64(),
+        compressed_delta.payload.len() + 5,
         full_bytes as f64 / delta_bytes as f64,
+        full_bytes as f64 / (compressed_delta.payload.len() + 5) as f64,
     );
     println!(
         "event_journal_memory: events={total_events} unbounded_live={unbounded_live}B bounded_live={bounded_live}B reduction={:.1}x retained_events={} retained_bytes={}B",
         unbounded_live as f64 / bounded_live as f64,
         journal.retained_events(),
         journal.retained_bytes(),
+    );
+
+    let batch_events = 64_u64;
+    let batch_sync = journal.sync_after(latest - batch_events);
+    let frames: Vec<_> = batch_sync
+        .entries
+        .iter()
+        .map(|entry| entry.frame.clone())
+        .collect();
+    let raw_batch_bytes: usize = frames.iter().map(|frame| frame.payload.len() + 5).sum();
+    let compressed = encode_event_batch_zstd(&frames).unwrap();
+    println!(
+        "event_batch_zstd: events={} raw_bytes={raw_batch_bytes} compressed_bytes={} payload_reduction={:.1}x",
+        frames.len(),
+        compressed.payload.len() + 5,
+        raw_batch_bytes as f64 / (compressed.payload.len() + 5) as f64,
     );
 }

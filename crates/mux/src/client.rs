@@ -147,6 +147,7 @@ impl MuxClient {
                         wire::CAPABILITY_SNAPSHOT_ZSTD.into(),
                         wire::CAPABILITY_SNAPSHOT_DELTA.into(),
                         wire::CAPABILITY_CAPTURE_ZSTD.into(),
+                        wire::CAPABILITY_EVENT_BATCH_ZSTD.into(),
                     ],
                 },
             )?,
@@ -191,6 +192,20 @@ impl MuxClient {
                     wire::FRAME_EVENT => {
                         if let Ok(event) = frame.parse_json::<Event>() {
                             let _ = read_events.send(event);
+                        }
+                    }
+                    wire::FRAME_EVENT_BATCH_ZSTD => {
+                        if zstd_decompressor.is_none() {
+                            zstd_decompressor = zstd::bulk::Decompressor::new().ok();
+                        }
+                        if let Some(frames) = zstd_decompressor.as_mut().and_then(|decompressor| {
+                            wire::decode_event_batch_zstd_with(decompressor, &frame.payload)
+                        }) {
+                            for frame in frames {
+                                if let Ok(event) = frame.parse_json::<Event>() {
+                                    let _ = read_events.send(event);
+                                }
+                            }
                         }
                     }
                     wire::FRAME_SNAPSHOT => {

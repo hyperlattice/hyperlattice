@@ -21,11 +21,13 @@ pub const FRAME_SNAPSHOT_DELTA: u8 = 12;
 pub const FRAME_SNAPSHOT_DELTA_LZ4: u8 = 13;
 pub const FRAME_SNAPSHOT_ZSTD: u8 = 14;
 pub const FRAME_SNAPSHOT_DELTA_ZSTD: u8 = 15;
+pub const FRAME_EVENT_BATCH_ZSTD: u8 = 16;
 
 pub const CAPABILITY_SNAPSHOT_LZ4: &str = "snapshot-lz4";
 pub const CAPABILITY_SNAPSHOT_ZSTD: &str = "snapshot-zstd";
 pub const CAPABILITY_SNAPSHOT_DELTA: &str = "snapshot-delta";
 pub const CAPABILITY_CAPTURE_ZSTD: &str = "capture-zstd";
+pub const CAPABILITY_EVENT_BATCH_ZSTD: &str = "event-batch-zstd";
 
 pub const MAX_FRAME: usize = 96 * 1024 * 1024;
 pub const MAX_CLIPBOARD_BYTES: usize = 8 * 1024 * 1024;
@@ -646,7 +648,8 @@ impl Frame {
     }
 
     fn json_impl(kind: u8, value: &impl Serialize, compact: bool) -> std::io::Result<Self> {
-        let mut payload = serde_json::to_vec(value)
+        let mut payload = Vec::with_capacity(256);
+        serde_json::to_writer(&mut payload, value)
             .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
         if compact {
             payload.shrink_to_fit();
@@ -754,9 +757,102 @@ pub fn encode_event(event: &Event) -> std::io::Result<Frame> {
     Frame::json_compact(FRAME_EVENT, event)
 }
 
+const MAX_EVENT_BATCH_BYTES: usize = 32 * 1024 * 1024;
+
+pub fn encode_event_batch_zstd(frames: &[Frame]) -> std::io::Result<Frame> {
+    if frames.len() > u32::MAX as usize {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "event batch too large",
+        ));
+    }
+    let mut batch = Vec::with_capacity(
+        4 + frames.len() * 4
+            + frames
+                .iter()
+                .map(|frame| frame.payload.len())
+                .sum::<usize>(),
+    );
+    batch.extend_from_slice(&(frames.len() as u32).to_le_bytes());
+    for frame in frames {
+        if frame.kind != FRAME_EVENT {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "event batch contains a non-event frame",
+            ));
+        }
+        let len = u32::try_from(frame.payload.len()).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "event frame too large")
+        })?;
+        batch.extend_from_slice(&len.to_le_bytes());
+        batch.extend_from_slice(&frame.payload);
+    }
+    let payload = zstd::bulk::compress(&batch, 1)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+    Ok(Frame {
+        kind: FRAME_EVENT_BATCH_ZSTD,
+        payload: Bytes::from(payload),
+    })
+}
+
+pub fn decode_event_batch_zstd(encoded: &[u8]) -> Option<Vec<Frame>> {
+    decode_event_batch_zstd_with(&mut zstd::bulk::Decompressor::new().ok()?, encoded)
+}
+
+pub fn decode_event_batch_zstd_with(
+    decompressor: &mut zstd::bulk::Decompressor<'_>,
+    encoded: &[u8],
+) -> Option<Vec<Frame>> {
+    let decoded = decode_zstd_frame_with(decompressor, encoded, MAX_EVENT_BATCH_BYTES)?;
+    let bytes = Bytes::from(decoded);
+    let mut position = 0_usize;
+    let count = read_u32(&bytes, &mut position)? as usize;
+    let mut frames = Vec::with_capacity(count);
+    for _ in 0..count {
+        let len = read_u32(&bytes, &mut position)? as usize;
+        let end = position.checked_add(len)?;
+        if end > bytes.len() {
+            return None;
+        }
+        frames.push(Frame {
+            kind: FRAME_EVENT,
+            payload: bytes.slice(position..end),
+        });
+        position = end;
+    }
+    if position != bytes.len() {
+        return None;
+    }
+    Some(frames)
+}
+
+fn read_u32(bytes: &[u8], position: &mut usize) -> Option<u32> {
+    let end = position.checked_add(4)?;
+    let bytes = bytes.get(*position..end)?;
+    *position = end;
+    Some(u32::from_le_bytes(bytes.try_into().ok()?))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compressed_event_batches_roundtrip_without_payload_copies() {
+        let first = Frame::json(FRAME_EVENT, &serde_json::json!({"n": 1})).unwrap();
+        let second = Frame::json(FRAME_EVENT, &serde_json::json!({"n": 2})).unwrap();
+        let batch = encode_event_batch_zstd(&[first, second]).unwrap();
+        let decoded = decode_event_batch_zstd(&batch.payload).unwrap();
+        assert_eq!(decoded.len(), 2);
+        assert_eq!(
+            decoded[0].payload,
+            serde_json::to_vec(&serde_json::json!({"n": 1})).unwrap()
+        );
+        assert_eq!(
+            decoded[1].payload,
+            serde_json::to_vec(&serde_json::json!({"n": 2})).unwrap()
+        );
+    }
 
     #[tokio::test]
     async fn batched_frames_preserve_wire_order() {
