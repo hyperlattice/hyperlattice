@@ -134,6 +134,98 @@ mod write;
 #[allow(unused_imports)]
 use migrate::{table_exists, table_has_column};
 
+pub(super) fn replace_latest_event_projection(transaction: &Transaction<'_>) -> Result<()> {
+    transaction.execute("DELETE FROM context_latest_events", [])?;
+    transaction.execute(
+        "INSERT OR REPLACE INTO context_latest_events(scope, kind, subject_key, subject_worker, id)
+         SELECT scope, kind,
+                CASE WHEN kind = 'entry' THEN COALESCE(key, '') ELSE '' END,
+                CASE WHEN kind IN ('handoff', 'ownership') THEN COALESCE(worker, '') ELSE '' END,
+                MAX(id)
+         FROM context_events
+         GROUP BY scope, kind,
+                  CASE WHEN kind = 'entry' THEN COALESCE(key, '') ELSE '' END,
+                  CASE WHEN kind IN ('handoff', 'ownership') THEN COALESCE(worker, '') ELSE '' END",
+        [],
+    )?;
+    transaction.execute(
+        "INSERT OR REPLACE INTO context_migrations(name, applied_at) VALUES ('latest-events-v1', ?1)",
+        params![now_ms()],
+    )?;
+    Ok(())
+}
+
+pub(super) fn ensure_canonical_event_workers(connection: &mut Connection) -> Result<()> {
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let applied: Option<i64> = transaction
+        .query_row(
+            "SELECT applied_at FROM context_migrations WHERE name = 'canonical-event-workers-v1'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if applied.is_some() {
+        transaction.commit()?;
+        return Ok(());
+    }
+    let mut after_id = i64::MIN;
+    loop {
+        let events: Vec<(i64, String)> = {
+            let mut statement = transaction.prepare(
+                "SELECT id, worker FROM context_events
+                 WHERE worker IS NOT NULL AND id > ?1
+                 ORDER BY id
+                 LIMIT 8192",
+            )?;
+            let rows = statement.query_map(params![after_id], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })?;
+            rows.collect::<std::result::Result<_, _>>()?
+        };
+        let Some((last_id, _)) = events.last() else {
+            break;
+        };
+        after_id = *last_id;
+        for (id, worker) in events {
+            let Ok(parsed) = worker.parse::<uuid::Uuid>() else {
+                continue;
+            };
+            let canonical = parsed.to_string();
+            if canonical != worker {
+                transaction.execute(
+                    "UPDATE context_events SET worker = ?2 WHERE id = ?1",
+                    params![id, canonical],
+                )?;
+            }
+        }
+    }
+    replace_latest_event_projection(&transaction)?;
+    transaction.execute(
+        "INSERT INTO context_migrations(name, applied_at) VALUES ('canonical-event-workers-v1', ?1)",
+        params![now_ms()],
+    )?;
+    transaction.commit()?;
+    Ok(())
+}
+
+pub(super) fn ensure_latest_event_projection(connection: &mut Connection) -> Result<()> {
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let applied: Option<i64> = transaction
+        .query_row(
+            "SELECT applied_at FROM context_migrations WHERE name = 'latest-events-v1'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if applied.is_some() {
+        transaction.commit()?;
+        return Ok(());
+    }
+    replace_latest_event_projection(&transaction)?;
+    transaction.commit()?;
+    Ok(())
+}
+
 pub(super) fn ensure_private_file(path: &Path) -> Result<()> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true).write(true).create(true);
@@ -168,6 +260,19 @@ pub(super) fn invalid(message: impl Into<String>) -> ContextError {
     ContextError::InvalidInput(message.into())
 }
 
+pub(super) fn validate_worker_update_kind(kind: ContextUpdateKind) -> Result<()> {
+    if matches!(
+        kind,
+        ContextUpdateKind::Handoff | ContextUpdateKind::Ownership
+    ) {
+        Ok(())
+    } else {
+        Err(invalid(
+            "worker-filtered updates require the handoff or ownership kind",
+        ))
+    }
+}
+
 pub(super) fn validate_key(key: &str) -> Result<()> {
     if key.trim().is_empty() {
         return Err(invalid("context key cannot be empty"));
@@ -187,6 +292,50 @@ pub(super) fn validate_key_prefix(prefix: &str) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn prepare_event_inserter<'tx>(
+    transaction: &'tx Transaction<'_>,
+) -> Result<(
+    rusqlite::CachedStatement<'tx>,
+    rusqlite::CachedStatement<'tx>,
+)> {
+    Ok((
+        transaction.prepare_cached(
+            "INSERT INTO context_events(scope, kind, key, worker, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             RETURNING id",
+        )?,
+        transaction.prepare_cached(
+            "INSERT INTO context_latest_events(scope, kind, subject_key, subject_worker, id)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(scope, kind, subject_key, subject_worker) DO UPDATE SET
+                id = excluded.id
+             WHERE excluded.id > context_latest_events.id",
+        )?,
+    ))
+}
+
+pub(super) fn insert_prepared_event(
+    insert: &mut rusqlite::CachedStatement<'_>,
+    latest: &mut rusqlite::CachedStatement<'_>,
+    scope: &str,
+    kind: ContextUpdateKind,
+    key: Option<&str>,
+    worker: Option<&str>,
+    updated_at: i64,
+) -> Result<()> {
+    let kind_name = update_kind_name(kind);
+    let (subject_key, subject_worker) = match kind {
+        ContextUpdateKind::Entry => (key.unwrap_or(""), ""),
+        ContextUpdateKind::Handoff | ContextUpdateKind::Ownership => ("", worker.unwrap_or("")),
+        ContextUpdateKind::RunCreated | ContextUpdateKind::Brief => ("", ""),
+    };
+    let id = insert.query_row(params![scope, kind_name, key, worker, updated_at], |row| {
+        row.get::<_, i64>(0)
+    })?;
+    latest.execute(params![scope, kind_name, subject_key, subject_worker, id])?;
+    Ok(())
+}
+
 pub(super) fn insert_event(
     transaction: &Transaction<'_>,
     scope: &str,
@@ -195,19 +344,55 @@ pub(super) fn insert_event(
     worker: Option<&str>,
     updated_at: i64,
 ) -> Result<()> {
-    transaction
-        .prepare_cached(
-            "INSERT INTO context_events(scope, kind, key, worker, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-        )?
-        .execute(params![
-            scope,
-            update_kind_name(kind),
-            key,
-            worker,
-            updated_at
-        ])?;
-    Ok(())
+    let (mut insert, mut latest) = prepare_event_inserter(transaction)?;
+    insert_prepared_event(
+        &mut insert,
+        &mut latest,
+        scope,
+        kind,
+        key,
+        worker,
+        updated_at,
+    )
+}
+
+pub(super) fn update_prefix_successor(prefix: &str) -> Option<String> {
+    let mut chars: Vec<char> = prefix.chars().collect();
+    while let Some(last) = chars.pop() {
+        if last < '\u{10ffff}' {
+            let mut next = last as u32 + 1;
+            while (0xd800..=0xdfff).contains(&next) {
+                next += 1;
+            }
+            chars.push(char::from_u32(next)?);
+            return Some(chars.into_iter().collect());
+        }
+    }
+    None
+}
+
+type ContextUpdateRow = (i64, String, Option<String>, Option<String>, i64);
+
+pub(super) fn update_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ContextUpdateRow> {
+    Ok((
+        row.get::<_, i64>(0)?,
+        row.get::<_, String>(1)?,
+        row.get::<_, Option<String>>(2)?,
+        row.get::<_, Option<String>>(3)?,
+        row.get::<_, i64>(4)?,
+    ))
+}
+
+pub(super) fn decode_update(scope: ContextScope, row: ContextUpdateRow) -> Result<ContextUpdate> {
+    let (sequence, kind, key, worker, updated_at) = row;
+    Ok(ContextUpdate {
+        sequence: sequence as u64,
+        scope,
+        kind: parse_update_kind(&kind)?,
+        subject: key.map(|key| shared_text(&key)),
+        worker: parse_optional_worker_id(worker)?,
+        updated_at: time(updated_at),
+    })
 }
 
 pub(super) fn prefix_successor(prefix: &str) -> Option<String> {
@@ -1058,6 +1243,970 @@ mod tests {
             })
             .unwrap();
         assert_eq!(versions, vec![("a".to_owned(), 1), ("b".to_owned(), 1)]);
+    }
+
+    #[test]
+    fn batched_entries_update_the_latest_event_projection() {
+        let (_dir, mut store) = store();
+        store
+            .set_entries(
+                scope(),
+                vec![("alpha".to_owned(), "first".to_owned())],
+                None,
+            )
+            .unwrap();
+        store
+            .set_entries(
+                scope(),
+                vec![
+                    ("alpha".to_owned(), "second".to_owned()),
+                    ("beta".to_owned(), "value".to_owned()),
+                ],
+                None,
+            )
+            .unwrap();
+
+        assert_eq!(store.updates_since(scope(), 0, 10).unwrap().len(), 3);
+        let updates = store.coalesced_updates_since(scope(), 0, 10).unwrap();
+        assert_eq!(updates.len(), 2);
+        assert_eq!(updates[0].subject.as_deref(), Some("alpha"));
+        assert_eq!(updates[0].sequence, 2);
+        assert_eq!(updates[1].subject.as_deref(), Some("beta"));
+    }
+
+    #[test]
+    fn kind_filtered_updates_skip_other_events_and_resume() {
+        let (_dir, mut store) = store();
+        store.set_brief(scope(), "goal", &[], &[]).unwrap();
+        store.set_entry(scope(), "first", "value", None).unwrap();
+        store.set_entry(scope(), "second", "value", None).unwrap();
+
+        let entries = store
+            .updates_since_kind(scope(), ContextUpdateKind::Entry, 0, 1)
+            .unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].kind, ContextUpdateKind::Entry);
+        assert_eq!(entries[0].subject.as_deref(), Some("first"));
+
+        let entries = store
+            .updates_since_kind(scope(), ContextUpdateKind::Entry, entries[0].sequence, 10)
+            .unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].subject.as_deref(), Some("second"));
+    }
+
+    #[test]
+    fn coalesced_updates_return_only_latest_subject_events() {
+        let (_dir, mut store) = store();
+        store.set_brief(scope(), "goal", &[], &[]).unwrap();
+        let (worker, _) = labeled_worker("writer");
+        store.set_entry(scope(), "alpha", "first", None).unwrap();
+        store
+            .set_entry(scope(), "alpha", "second", Some(&worker))
+            .unwrap();
+        store.set_entry(scope(), "beta", "value", None).unwrap();
+
+        let updates = store.coalesced_updates_since(scope(), 0, 10).unwrap();
+        assert_eq!(updates.len(), 3);
+        assert_eq!(updates[1].subject.as_deref(), Some("alpha"));
+        assert_eq!(updates[2].subject.as_deref(), Some("beta"));
+        assert!(updates[1].sequence < updates[2].sequence);
+
+        let entries = store
+            .coalesced_updates_since_kind(scope(), ContextUpdateKind::Entry, 0, 10)
+            .unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].subject.as_deref(), Some("alpha"));
+        let after_alpha = entries[0].sequence;
+        let entries = store
+            .coalesced_updates_since_kind(scope(), ContextUpdateKind::Entry, after_alpha, 10)
+            .unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].subject.as_deref(), Some("beta"));
+    }
+
+    #[test]
+    fn latest_event_projection_is_backfilled_for_existing_databases() {
+        let (dir, mut store) = store();
+        let (worker, _) = labeled_worker("writer");
+        store.set_entry(scope(), "alpha", "first", None).unwrap();
+        store
+            .set_entry(scope(), "alpha", "second", Some(&worker))
+            .unwrap();
+        drop(store);
+        let connection = rusqlite::Connection::open(dir.path().join("context.sqlite3")).unwrap();
+        connection
+            .execute_batch(
+                "DELETE FROM context_latest_events;
+                 DELETE FROM context_migrations WHERE name = 'latest-events-v1';",
+            )
+            .unwrap();
+        drop(connection);
+
+        let store = ContextStore::open(dir.path()).unwrap();
+        let updates = store.coalesced_updates_since(scope(), 0, 10).unwrap();
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].subject.as_deref(), Some("alpha"));
+    }
+
+    #[test]
+    fn filtered_update_counts_match_scanned_updates() {
+        let (_dir, mut store) = store();
+        for (key, value) in [
+            ("alpha", "first"),
+            ("beta", "skip"),
+            ("alpha", "second"),
+            ("alpha-two", "value"),
+            (" plan", "value"),
+        ] {
+            store.set_entry(scope(), key, value, None).unwrap();
+        }
+        let keys = vec!["alpha".to_owned()];
+        let prefixes = vec!["alpha-t".to_owned()];
+
+        assert_eq!(
+            store
+                .count_entry_updates_since_keys_and_prefixes(scope(), &keys, &prefixes, 0)
+                .unwrap(),
+            3
+        );
+        assert_eq!(
+            store
+                .count_coalesced_entry_updates_since_keys_and_prefixes(
+                    scope(),
+                    &keys,
+                    &prefixes,
+                    0,
+                )
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            store
+                .count_entry_updates_since_keys_and_prefixes(
+                    scope(),
+                    &["alpha-two".to_owned()],
+                    &["alpha-t".to_owned()],
+                    0,
+                )
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            store
+                .count_entry_updates_since_keys_and_prefixes(scope(), &[], &[" ".to_owned()], 0)
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            store
+                .count_entry_updates_since_keys_and_prefixes(scope(), &[], &[String::new()], 0)
+                .unwrap(),
+            5
+        );
+        assert_eq!(
+            store
+                .count_entry_updates_since_keys_and_prefixes(scope(), &keys, &prefixes, 2)
+                .unwrap(),
+            2
+        );
+        assert!(
+            store
+                .count_entry_updates_since_keys_and_prefixes(
+                    scope(),
+                    &["bad\nkey".to_owned()],
+                    &[],
+                    0,
+                )
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn filtered_update_counts_cover_kind_and_worker_streams() {
+        let (_dir, mut store) = store();
+        store.set_brief(scope(), "goal", &[], &[]).unwrap();
+        store.set_entry(scope(), "key", "value", None).unwrap();
+        let (worker, label) = labeled_worker("worker-a");
+        for summary in ["first", "second"] {
+            let handoff = HandoffRecord {
+                worker,
+                summary: summary.into(),
+                changed_files: vec![],
+                branch: None,
+                verification_status: VerificationStatus::Ok,
+                open_questions: vec![],
+                updated_at: chrono::Utc::now(),
+            };
+            store.record_handoff(scope(), &handoff, &label).unwrap();
+        }
+
+        assert_eq!(store.count_updates_since(scope(), 0).unwrap(), 4);
+        assert_eq!(store.count_coalesced_updates_since(scope(), 0).unwrap(), 3);
+        assert_eq!(
+            store
+                .count_updates_since_kinds(
+                    scope(),
+                    &[ContextUpdateKind::Brief, ContextUpdateKind::Entry],
+                    0,
+                )
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            store
+                .count_updates_since_worker_kinds(
+                    scope(),
+                    &[ContextUpdateKind::Handoff],
+                    &[worker],
+                    0,
+                )
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            store
+                .count_coalesced_updates_since_worker_kinds(
+                    scope(),
+                    &[ContextUpdateKind::Handoff],
+                    &[worker],
+                    0,
+                )
+                .unwrap(),
+            1
+        );
+        assert!(
+            store
+                .count_updates_since_worker_kinds(
+                    scope(),
+                    &[ContextUpdateKind::Entry],
+                    &[worker],
+                    0,
+                )
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn multi_kind_updates_merge_requested_kinds() {
+        let (_dir, mut store) = store();
+        store.set_brief(scope(), "goal", &[], &[]).unwrap();
+        store.set_entry(scope(), "key", "value", None).unwrap();
+        let (worker, label) = labeled_worker("worker-a");
+        for summary in ["first", "second"] {
+            let handoff = HandoffRecord {
+                worker,
+                summary: summary.into(),
+                changed_files: vec![],
+                branch: None,
+                verification_status: VerificationStatus::Ok,
+                open_questions: vec![],
+                updated_at: chrono::Utc::now(),
+            };
+            store.record_handoff(scope(), &handoff, &label).unwrap();
+            if summary == "first" {
+                let ownership = OwnershipRecord {
+                    worker,
+                    label: label.clone(),
+                    worktree: PathBuf::from("/tmp/worktree"),
+                    branch: None,
+                    globs: vec![],
+                };
+                store.set_ownership(scope(), &ownership).unwrap();
+                store.set_entry(scope(), "other", "skip", None).unwrap();
+            }
+        }
+        let kinds = vec![
+            ContextUpdateKind::Ownership,
+            ContextUpdateKind::Handoff,
+            ContextUpdateKind::Ownership,
+        ];
+
+        let updates = store.updates_since_kinds(scope(), &kinds, 0, 10).unwrap();
+        assert_eq!(
+            updates
+                .iter()
+                .map(|update| update.sequence)
+                .collect::<Vec<_>>(),
+            vec![3, 4, 6]
+        );
+        let updates = store.updates_since_kinds(scope(), &kinds, 0, 2).unwrap();
+        assert_eq!(
+            updates
+                .iter()
+                .map(|update| update.sequence)
+                .collect::<Vec<_>>(),
+            vec![3, 4]
+        );
+        let updates = store
+            .coalesced_updates_since_kinds(scope(), &kinds, 0, 10)
+            .unwrap();
+        assert_eq!(
+            updates
+                .iter()
+                .map(|update| update.sequence)
+                .collect::<Vec<_>>(),
+            vec![4, 6]
+        );
+        assert!(
+            store
+                .updates_since_kinds(scope(), &[], 0, 10)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn worker_filtered_updates_match_handoff_and_ownership_subjects() {
+        let (_dir, mut store) = store();
+        let (worker_a, label_a) = labeled_worker("worker-a");
+        let (worker_b, label_b) = labeled_worker("worker-b");
+        for (worker, label, summary) in [
+            (worker_a, &label_a, "first a"),
+            (worker_b, &label_b, "first b"),
+            (worker_a, &label_a, "second a"),
+        ] {
+            let handoff = HandoffRecord {
+                worker,
+                summary: summary.into(),
+                changed_files: vec![],
+                branch: None,
+                verification_status: VerificationStatus::Ok,
+                open_questions: vec![],
+                updated_at: chrono::Utc::now(),
+            };
+            store.record_handoff(scope(), &handoff, label).unwrap();
+        }
+        for (worker, label) in [
+            (worker_a, &label_a),
+            (worker_b, &label_b),
+            (worker_a, &label_a),
+        ] {
+            let ownership = OwnershipRecord {
+                worker,
+                label: label.clone(),
+                worktree: PathBuf::from("/tmp/worktree"),
+                branch: None,
+                globs: vec![],
+            };
+            store.set_ownership(scope(), &ownership).unwrap();
+        }
+
+        let handoffs = store
+            .worker_updates_since(scope(), ContextUpdateKind::Handoff, worker_a, 0, 10)
+            .unwrap();
+        assert_eq!(
+            handoffs
+                .iter()
+                .map(|update| update.sequence)
+                .collect::<Vec<_>>(),
+            vec![1, 3]
+        );
+        assert!(
+            handoffs
+                .iter()
+                .all(|update| update.worker == Some(worker_a))
+        );
+        let handoffs = store
+            .coalesced_worker_updates_since(scope(), ContextUpdateKind::Handoff, worker_a, 0, 10)
+            .unwrap();
+        assert_eq!(handoffs.len(), 1);
+        assert_eq!(handoffs[0].sequence, 3);
+        let ownership = store
+            .worker_updates_since(scope(), ContextUpdateKind::Ownership, worker_a, 0, 10)
+            .unwrap();
+        assert_eq!(
+            ownership
+                .iter()
+                .map(|update| update.sequence)
+                .collect::<Vec<_>>(),
+            vec![4, 6]
+        );
+        let ownership = store
+            .coalesced_worker_updates_since(scope(), ContextUpdateKind::Ownership, worker_a, 0, 10)
+            .unwrap();
+        assert_eq!(ownership.len(), 1);
+        assert_eq!(ownership[0].sequence, 6);
+        assert!(
+            store
+                .worker_updates_since(scope(), ContextUpdateKind::Entry, worker_a, 0, 10)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn worker_filtered_updates_canonicalize_legacy_uppercase_event_workers() {
+        let (dir, store) = store();
+        drop(store);
+        let database = dir.path().join("context.sqlite3");
+        let connection = Connection::open(&database).unwrap();
+        let uppercase = uuid::Uuid::from_u128(0xab).to_string().to_uppercase();
+        connection
+            .execute(
+                "INSERT INTO context_events(scope, kind, key, worker, updated_at)
+                 VALUES (?1, 'handoff', NULL, ?2, 0)",
+                params![scope().storage_key(), uppercase],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "DELETE FROM context_migrations WHERE name = 'canonical-event-workers-v1'",
+                [],
+            )
+            .unwrap();
+        drop(connection);
+
+        let store = ContextStore::open_database(&database).unwrap();
+        let worker = WorkerId::from_u128(0xab);
+        let updates = store
+            .worker_updates_since(scope(), ContextUpdateKind::Handoff, worker, 0, 10)
+            .unwrap();
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].worker, Some(worker));
+        let updates = store
+            .coalesced_worker_updates_since(scope(), ContextUpdateKind::Handoff, worker, 0, 10)
+            .unwrap();
+        assert_eq!(updates.len(), 1);
+    }
+
+    #[test]
+    fn key_filtered_updates_use_exact_entry_subjects() {
+        let (_dir, mut store) = store();
+        store.set_entry(scope(), "alpha", "first", None).unwrap();
+        store.set_entry(scope(), "beta", "value", None).unwrap();
+        store.set_entry(scope(), "alpha", "second", None).unwrap();
+
+        let updates = store.entry_updates_since(scope(), "alpha", 0, 10).unwrap();
+        assert_eq!(updates.len(), 2);
+        assert_eq!(updates[0].sequence, 1);
+        assert_eq!(updates[1].sequence, 3);
+        assert!(
+            updates
+                .iter()
+                .all(|update| update.subject.as_deref() == Some("alpha"))
+        );
+
+        let updates = store.entry_updates_since(scope(), "alpha", 1, 10).unwrap();
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].sequence, 3);
+
+        let updates = store
+            .coalesced_entry_updates_since(scope(), "alpha", 0, 10)
+            .unwrap();
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].sequence, 3);
+        assert!(
+            store
+                .coalesced_entry_updates_since(scope(), "alpha", 3, 10)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn worker_kind_updates_merge_requested_matrix() {
+        let (_dir, mut store) = store();
+        let (worker_a, label_a) = labeled_worker("worker-a");
+        let (worker_b, label_b) = labeled_worker("worker-b");
+        let (worker_c, label_c) = labeled_worker("worker-c");
+        for (worker, label) in [
+            (worker_a, &label_a),
+            (worker_b, &label_b),
+            (worker_c, &label_c),
+        ] {
+            let ownership = OwnershipRecord {
+                worker,
+                label: label.clone(),
+                worktree: PathBuf::from("/tmp/worktree"),
+                branch: None,
+                globs: vec![],
+            };
+            store.set_ownership(scope(), &ownership).unwrap();
+            let handoff = HandoffRecord {
+                worker,
+                summary: "first".into(),
+                changed_files: vec![],
+                branch: None,
+                verification_status: VerificationStatus::Ok,
+                open_questions: vec![],
+                updated_at: chrono::Utc::now(),
+            };
+            store.record_handoff(scope(), &handoff, label).unwrap();
+        }
+        for (worker, label) in [(worker_a, &label_a), (worker_b, &label_b)] {
+            let ownership = OwnershipRecord {
+                worker,
+                label: label.clone(),
+                worktree: PathBuf::from("/tmp/worktree"),
+                branch: None,
+                globs: vec!["src/**".into()],
+            };
+            store.set_ownership(scope(), &ownership).unwrap();
+            let handoff = HandoffRecord {
+                worker,
+                summary: "second".into(),
+                changed_files: vec![],
+                branch: None,
+                verification_status: VerificationStatus::Ok,
+                open_questions: vec![],
+                updated_at: chrono::Utc::now(),
+            };
+            store.record_handoff(scope(), &handoff, label).unwrap();
+        }
+        let kinds = vec![
+            ContextUpdateKind::Ownership,
+            ContextUpdateKind::Handoff,
+            ContextUpdateKind::Ownership,
+        ];
+        let workers = vec![worker_a, worker_b, worker_a];
+
+        let updates = store
+            .updates_since_worker_kinds(scope(), &kinds, &workers, 0, 20)
+            .unwrap();
+        assert_eq!(
+            updates
+                .iter()
+                .map(|update| update.sequence)
+                .collect::<Vec<_>>(),
+            vec![1, 2, 3, 4, 7, 8, 9, 10]
+        );
+        assert!(
+            updates.iter().all(|update| {
+                update.worker == Some(worker_a) || update.worker == Some(worker_b)
+            })
+        );
+        let updates = store
+            .updates_since_worker_kinds(scope(), &kinds, &workers, 0, 4)
+            .unwrap();
+        assert_eq!(
+            updates
+                .iter()
+                .map(|update| update.sequence)
+                .collect::<Vec<_>>(),
+            vec![1, 2, 3, 4]
+        );
+        let updates = store
+            .coalesced_updates_since_worker_kinds(scope(), &kinds, &workers, 0, 20)
+            .unwrap();
+        assert_eq!(
+            updates
+                .iter()
+                .map(|update| update.sequence)
+                .collect::<Vec<_>>(),
+            vec![7, 8, 9, 10]
+        );
+        assert!(
+            store
+                .updates_since_worker_kinds(scope(), &[], &workers, 0, 10)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            store
+                .updates_since_worker_kinds(scope(), &[ContextUpdateKind::Entry], &workers, 0, 10)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn multi_worker_updates_merge_requested_workers() {
+        let (_dir, mut store) = store();
+        let (worker_a, label_a) = labeled_worker("worker-a");
+        let (worker_b, label_b) = labeled_worker("worker-b");
+        let (worker_c, label_c) = labeled_worker("worker-c");
+        for (worker, label) in [
+            (worker_a, &label_a),
+            (worker_b, &label_b),
+            (worker_c, &label_c),
+            (worker_a, &label_a),
+            (worker_b, &label_b),
+        ] {
+            let handoff = HandoffRecord {
+                worker,
+                summary: "update".into(),
+                changed_files: vec![],
+                branch: None,
+                verification_status: VerificationStatus::Ok,
+                open_questions: vec![],
+                updated_at: chrono::Utc::now(),
+            };
+            store.record_handoff(scope(), &handoff, label).unwrap();
+        }
+        let workers = vec![worker_a, worker_b, worker_a];
+
+        let updates = store
+            .updates_since_workers(scope(), ContextUpdateKind::Handoff, &workers, 0, 10)
+            .unwrap();
+        assert_eq!(
+            updates
+                .iter()
+                .map(|update| update.sequence)
+                .collect::<Vec<_>>(),
+            vec![1, 2, 4, 5]
+        );
+        assert!(
+            updates.iter().all(|update| {
+                update.worker == Some(worker_a) || update.worker == Some(worker_b)
+            })
+        );
+        let updates = store
+            .updates_since_workers(scope(), ContextUpdateKind::Handoff, &workers, 0, 3)
+            .unwrap();
+        assert_eq!(
+            updates
+                .iter()
+                .map(|update| update.sequence)
+                .collect::<Vec<_>>(),
+            vec![1, 2, 4]
+        );
+        let updates = store
+            .coalesced_updates_since_workers(scope(), ContextUpdateKind::Handoff, &workers, 0, 10)
+            .unwrap();
+        assert_eq!(
+            updates
+                .iter()
+                .map(|update| update.sequence)
+                .collect::<Vec<_>>(),
+            vec![4, 5]
+        );
+        assert!(
+            store
+                .updates_since_workers(scope(), ContextUpdateKind::Handoff, &[], 0, 10)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            store
+                .updates_since_workers(scope(), ContextUpdateKind::Entry, &workers, 0, 10)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn multi_prefix_filtered_updates_merge_without_duplicate_events() {
+        let (_dir, mut store) = store();
+        for (key, value) in [
+            ("alpha-one", "first"),
+            ("beta", "skip"),
+            ("alpha-two", "first"),
+            ("alpha-one", "second"),
+            ("alpha-two", "second"),
+        ] {
+            store.set_entry(scope(), key, value, None).unwrap();
+        }
+        let prefixes = vec!["alpha".to_owned(), "alpha-o".to_owned(), "alpha".to_owned()];
+
+        let updates = store
+            .entry_updates_since_prefixes(scope(), &prefixes, 0, 10)
+            .unwrap();
+        assert_eq!(
+            updates
+                .iter()
+                .map(|update| update.sequence)
+                .collect::<Vec<_>>(),
+            vec![1, 3, 4, 5]
+        );
+        assert!(updates.iter().all(|update| {
+            update
+                .subject
+                .as_deref()
+                .is_some_and(|key| key.starts_with("alpha"))
+        }));
+        let updates = store
+            .entry_updates_since_prefixes(scope(), &prefixes, 0, 3)
+            .unwrap();
+        assert_eq!(
+            updates
+                .iter()
+                .map(|update| update.sequence)
+                .collect::<Vec<_>>(),
+            vec![1, 3, 4]
+        );
+        let updates = store
+            .coalesced_entry_updates_since_prefixes(scope(), &prefixes, 0, 10)
+            .unwrap();
+        assert_eq!(
+            updates
+                .iter()
+                .map(|update| update.sequence)
+                .collect::<Vec<_>>(),
+            vec![4, 5]
+        );
+        assert!(
+            store
+                .entry_updates_since_prefixes(scope(), &[], 0, 10)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            store
+                .entry_updates_since_prefixes(scope(), &["bad\nkey".to_owned()], 0, 10)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn multi_prefix_filtered_updates_allow_whitespace_only_prefixes() {
+        let (_dir, mut store) = store();
+        store.set_entry(scope(), " plan", "value", None).unwrap();
+        store.set_entry(scope(), "alpha", "skip", None).unwrap();
+        let prefixes = vec![" ".to_owned(), "zz".to_owned()];
+
+        let updates = store
+            .entry_updates_since_prefixes(scope(), &prefixes, 0, 10)
+            .unwrap();
+        assert_eq!(
+            updates
+                .iter()
+                .map(|update| update.sequence)
+                .collect::<Vec<_>>(),
+            vec![1]
+        );
+    }
+
+    #[test]
+    fn key_and_prefix_updates_merge_union_without_duplicates() {
+        let (_dir, mut store) = store();
+        for (key, value) in [
+            ("manual", "first"),
+            ("beta", "skip"),
+            ("alpha-one", "first"),
+            ("alpha-two", "first"),
+            ("manual", "second"),
+            ("alpha-one", "second"),
+            (" plan", "value"),
+        ] {
+            store.set_entry(scope(), key, value, None).unwrap();
+        }
+        let keys = vec![
+            "manual".to_owned(),
+            "alpha-one".to_owned(),
+            "manual".to_owned(),
+        ];
+        let prefixes = vec!["alpha".to_owned(), "alpha".to_owned()];
+
+        let updates = store
+            .entry_updates_since_keys_and_prefixes(scope(), &keys, &prefixes, 0, 10)
+            .unwrap();
+        assert_eq!(
+            updates
+                .iter()
+                .map(|update| update.sequence)
+                .collect::<Vec<_>>(),
+            vec![1, 3, 4, 5, 6]
+        );
+        let updates = store
+            .entry_updates_since_keys_and_prefixes(scope(), &keys, &prefixes, 0, 4)
+            .unwrap();
+        assert_eq!(
+            updates
+                .iter()
+                .map(|update| update.sequence)
+                .collect::<Vec<_>>(),
+            vec![1, 3, 4, 5]
+        );
+        let updates = store
+            .coalesced_entry_updates_since_keys_and_prefixes(scope(), &keys, &prefixes, 0, 10)
+            .unwrap();
+        assert_eq!(
+            updates
+                .iter()
+                .map(|update| update.sequence)
+                .collect::<Vec<_>>(),
+            vec![4, 5, 6]
+        );
+        let all_entries = store
+            .entry_updates_since_keys_and_prefixes(scope(), &keys, &[String::new()], 0, 10)
+            .unwrap();
+        assert_eq!(all_entries.len(), 7);
+        assert!(
+            store
+                .entry_updates_since_keys_and_prefixes(scope(), &[], &[], 0, 10)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            store
+                .entry_updates_since_keys_and_prefixes(
+                    scope(),
+                    &["bad\nkey".to_owned()],
+                    &prefixes,
+                    0,
+                    10,
+                )
+                .is_err()
+        );
+
+        let whitespace = store
+            .entry_updates_since_keys_and_prefixes(scope(), &[], &[" ".to_owned()], 0, 10)
+            .unwrap();
+        assert_eq!(
+            whitespace
+                .iter()
+                .map(|update| update.sequence)
+                .collect::<Vec<_>>(),
+            vec![7]
+        );
+    }
+
+    #[test]
+    fn multi_key_filtered_updates_merge_requested_keys() {
+        let (_dir, mut store) = store();
+        for (key, value) in [
+            ("alpha", "first"),
+            ("beta", "first"),
+            ("gamma", "skip"),
+            ("alpha", "second"),
+            ("beta", "second"),
+        ] {
+            store.set_entry(scope(), key, value, None).unwrap();
+        }
+        let keys = vec!["alpha".to_owned(), "beta".to_owned(), "alpha".to_owned()];
+
+        let updates = store
+            .entry_updates_since_keys(scope(), &keys, 0, 10)
+            .unwrap();
+        assert_eq!(
+            updates
+                .iter()
+                .map(|update| update.sequence)
+                .collect::<Vec<_>>(),
+            vec![1, 2, 4, 5]
+        );
+        assert!(updates.iter().all(|update| {
+            update
+                .subject
+                .as_deref()
+                .is_some_and(|key| key == "alpha" || key == "beta")
+        }));
+        let updates = store
+            .entry_updates_since_keys(scope(), &keys, 0, 3)
+            .unwrap();
+        assert_eq!(
+            updates
+                .iter()
+                .map(|update| update.sequence)
+                .collect::<Vec<_>>(),
+            vec![1, 2, 4]
+        );
+        let updates = store
+            .coalesced_entry_updates_since_keys(scope(), &keys, 0, 10)
+            .unwrap();
+        assert_eq!(
+            updates
+                .iter()
+                .map(|update| update.sequence)
+                .collect::<Vec<_>>(),
+            vec![4, 5]
+        );
+        assert!(
+            store
+                .entry_updates_since_keys(scope(), &[], 0, 10)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn prefix_filtered_updates_match_entry_key_ranges() {
+        let (_dir, mut store) = store();
+        store.set_entry(scope(), "alpha", "first", None).unwrap();
+        store.set_entry(scope(), "beta", "value", None).unwrap();
+        store.set_entry(scope(), "alpha", "second", None).unwrap();
+        store.set_entry(scope(), "alphabet", "value", None).unwrap();
+
+        let updates = store
+            .entry_updates_since_prefix(scope(), "alpha", 0, 10)
+            .unwrap();
+        assert_eq!(updates.len(), 3);
+        assert_eq!(
+            updates
+                .iter()
+                .map(|update| update.sequence)
+                .collect::<Vec<_>>(),
+            vec![1, 3, 4]
+        );
+        assert!(updates.iter().all(|update| {
+            update
+                .subject
+                .as_deref()
+                .is_some_and(|key| key.starts_with("alpha"))
+        }));
+
+        let updates = store
+            .coalesced_entry_updates_since_prefix(scope(), "alpha", 0, 10)
+            .unwrap();
+        assert_eq!(updates.len(), 2);
+        assert_eq!(updates[0].subject.as_deref(), Some("alpha"));
+        assert_eq!(updates[0].sequence, 3);
+        assert_eq!(updates[1].subject.as_deref(), Some("alphabet"));
+
+        let updates = store
+            .entry_updates_since_prefix(scope(), "", 0, 10)
+            .unwrap();
+        assert_eq!(updates.len(), 4);
+    }
+
+    #[test]
+    fn prefix_filtered_updates_allow_whitespace_only_prefixes() {
+        let (_dir, mut store) = store();
+        store.set_entry(scope(), " plan", "value", None).unwrap();
+        store.set_entry(scope(), "alpha", "skip", None).unwrap();
+
+        let updates = store
+            .entry_updates_since_prefix(scope(), " ", 0, 10)
+            .unwrap();
+        assert_eq!(
+            updates
+                .iter()
+                .map(|update| update.sequence)
+                .collect::<Vec<_>>(),
+            vec![1]
+        );
+        assert!(
+            store
+                .entry_updates_since_prefix(scope(), "bad\nprefix", 0, 10)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn prefix_filtered_updates_merge_key_streams_by_sequence() {
+        let (_dir, mut store) = store();
+        for index in 0..12 {
+            let key = if index % 2 == 0 { "aa" } else { "ab" };
+            store
+                .set_entry(scope(), key, &index.to_string(), None)
+                .unwrap();
+        }
+
+        let updates = store
+            .entry_updates_since_prefix(scope(), "a", 0, 4)
+            .unwrap();
+        assert_eq!(
+            updates
+                .iter()
+                .map(|update| update.sequence)
+                .collect::<Vec<_>>(),
+            vec![1, 2, 3, 4]
+        );
+        let updates = store
+            .entry_updates_since_prefix(scope(), "a", 4, 4)
+            .unwrap();
+        assert_eq!(
+            updates
+                .iter()
+                .map(|update| update.sequence)
+                .collect::<Vec<_>>(),
+            vec![5, 6, 7, 8]
+        );
+    }
+
+    #[test]
+    fn update_prefix_successor_bounds_unicode_prefixes() {
+        assert_eq!(update_prefix_successor("alpha"), Some("alphb".to_owned()));
+        assert_eq!(update_prefix_successor("a\u{10ffff}"), Some("b".to_owned()));
+        assert_eq!(update_prefix_successor("\u{10ffff}"), None);
     }
 
     #[test]

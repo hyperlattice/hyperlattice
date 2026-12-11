@@ -92,6 +92,18 @@ impl ContextStore {
                 worker TEXT,
                 updated_at INTEGER NOT NULL
             ) STRICT;
+            CREATE TABLE IF NOT EXISTS context_migrations (
+                name TEXT PRIMARY KEY,
+                applied_at INTEGER NOT NULL
+            ) STRICT;
+            CREATE TABLE IF NOT EXISTS context_latest_events (
+                scope TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                subject_key TEXT NOT NULL,
+                subject_worker TEXT NOT NULL,
+                id INTEGER NOT NULL,
+                PRIMARY KEY(scope, kind, subject_key, subject_worker)
+            ) STRICT, WITHOUT ROWID;
             CREATE INDEX IF NOT EXISTS entries_key_versions
                 ON entries(scope, key, version);
             CREATE INDEX IF NOT EXISTS entries_scope_summary
@@ -101,9 +113,21 @@ impl ContextStore {
             CREATE INDEX IF NOT EXISTS handoffs_scope_count
                 ON handoffs(scope);
             CREATE INDEX IF NOT EXISTS ownership_scope_count
-                ON ownership(scope);",
+                ON ownership(scope);
+            CREATE INDEX IF NOT EXISTS context_events_scope_kind_id
+                ON context_events(scope, kind, id);
+            CREATE INDEX IF NOT EXISTS context_events_scope_key_id
+                ON context_events(scope, key, id);
+            CREATE INDEX IF NOT EXISTS context_events_scope_worker_id
+                ON context_events(scope, worker, kind, id);
+            CREATE INDEX IF NOT EXISTS context_latest_events_scope_id
+                ON context_latest_events(scope, id);
+            CREATE INDEX IF NOT EXISTS context_latest_events_scope_kind_id
+                ON context_latest_events(scope, kind, id);",
         )?;
         migrate_context_schema(&mut connection)?;
+        ensure_canonical_event_workers(&mut connection)?;
+        ensure_latest_event_projection(&mut connection)?;
         connection.execute_batch(
             "CREATE INDEX IF NOT EXISTS handoffs_scope_preamble
                 ON handoffs(scope, updated_at DESC, worker, worker_label, verification_status, summary_preview);",
@@ -283,14 +307,19 @@ impl ContextStore {
                     version = entries.version + 1,
                     updated_at = excluded.updated_at",
             )?;
-            let mut event = transaction.prepare(
-                "INSERT INTO context_events(scope, kind, key, worker, updated_at)
-                 VALUES (?1, 'entry', ?2, ?3, ?4)",
-            )?;
+            let (mut insert, mut latest) = prepare_event_inserter(&transaction)?;
             for (key, value) in entries {
                 validate_key(&key)?;
-                upsert.execute(params![scope_key, key, value, author, now])?;
-                event.execute(params![scope_key, key, author, now])?;
+                upsert.execute(params![scope_key, key, value, author.as_deref(), now])?;
+                insert_prepared_event(
+                    &mut insert,
+                    &mut latest,
+                    &scope_key,
+                    ContextUpdateKind::Entry,
+                    Some(&key),
+                    author.as_deref(),
+                    now,
+                )?;
                 count += 1;
             }
         }
