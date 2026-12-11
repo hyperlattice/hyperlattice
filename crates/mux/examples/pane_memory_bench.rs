@@ -88,7 +88,9 @@ async fn main() {
     };
     let session = created.session_id.to_string();
     tokio::time::sleep(Duration::from_millis(200)).await;
-    let before = process_memory(server.id());
+    let before = server_memory(&client).await;
+    let before_threads = process_threads();
+    let heap_region = Region::new(GLOBAL_ALLOCATOR);
     for _ in 1..panes {
         let Response::CreatedPane(_) = client
             .request(Request::CreatePane {
