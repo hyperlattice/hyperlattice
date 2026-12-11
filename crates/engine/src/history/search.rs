@@ -1,7 +1,11 @@
 use super::{FileFingerprint, Found, MAX_HISTORY_LINE_BYTES, Source, claude, codex, cursor, devin};
 use chrono::{DateTime, Utc};
-use hl_core::{AgentEvent, HistorySearchHit, SessionId, ToolContent};
+use hl_core::{
+    AgentEvent, HistorySearchHit, SessionId, ToolContent, fold_search_text,
+    original_span_for_folded_match,
+};
 use rayon::prelude::*;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hasher};
 use std::io::{Read, Seek, SeekFrom};
@@ -455,55 +459,65 @@ enum Requirement {
 struct Matcher {
     requirements: Vec<Requirement>,
     exact_unquoted: Option<String>,
-    ascii: bool,
+}
+
+struct IndexedText<'a> {
+    text: Cow<'a, str>,
+    original: &'a str,
+    direct: bool,
+}
+
+fn indexed_text<'a>(original: &'a str, ascii_folded: &'a str) -> IndexedText<'a> {
+    if original.is_ascii() {
+        IndexedText {
+            text: Cow::Borrowed(ascii_folded),
+            original,
+            direct: true,
+        }
+    } else {
+        IndexedText {
+            text: Cow::Owned(fold_search_text(original)),
+            original,
+            direct: false,
+        }
+    }
+}
+
+fn snippet_at(indexed: &IndexedText<'_>, at: usize, end: usize) -> String {
+    let (start, stop) = if indexed.direct {
+        (at, end)
+    } else {
+        original_span_for_folded_match(indexed.original, at, end).unwrap_or((at, end))
+    };
+    make_snippet(indexed.original, start, stop.saturating_sub(start))
 }
 
 impl Matcher {
     fn new(query: &str) -> Self {
         let requirements = parse_requirements(query);
-        let ascii = requirements.iter().all(|requirement| match requirement {
-            Requirement::Term(term) => term.is_ascii(),
-            Requirement::Phrase(words) => words.iter().all(|word| word.is_ascii()),
-        });
         let exact_unquoted = (requirements.len() > 1
             && requirements
                 .iter()
                 .all(|requirement| matches!(requirement, Requirement::Term(_))))
-        .then(|| query.trim().to_lowercase());
+        .then(|| fold_search_text(query.trim()));
         Self {
             requirements,
             exact_unquoted,
-            ascii,
         }
     }
 
     fn hit(&self, doc: &Doc) -> Option<SearchHit> {
-        let title;
-        let title_text = if self.ascii {
-            doc.title_folded.as_str()
-        } else {
-            title = doc.title.to_lowercase();
-            title.as_str()
-        };
+        let title = indexed_text(&doc.title, &doc.title_folded);
+        let title_text = title.text.as_ref();
         let title_match = self
             .requirements
             .iter()
             .all(|requirement| find_requirement(title_text, requirement).is_some());
 
-        let committed_lowered;
-        let pending_lowered;
-        let committed_folded = if self.ascii {
-            doc.committed.folded.as_str()
-        } else {
-            committed_lowered = doc.committed.original.to_lowercase();
-            committed_lowered.as_str()
-        };
-        let pending_folded = if self.ascii {
-            doc.pending.folded.as_str()
-        } else {
-            pending_lowered = doc.pending.original.to_lowercase();
-            pending_lowered.as_str()
-        };
+        let committed = indexed_text(&doc.committed.original, &doc.committed.folded);
+        let pending = indexed_text(&doc.pending.original, &doc.pending.folded);
+        let committed_folded = committed.text.as_ref();
+        let pending_folded = pending.text.as_ref();
 
         let mut snippet = None;
         let mut committed_spans = self.exact_unquoted.is_some().then(Vec::new);
@@ -522,19 +536,9 @@ impl Matcher {
             }
             if snippet.is_none() {
                 if let Some((at, end)) = committed_hit {
-                    let source = if self.ascii {
-                        doc.committed.original.as_str()
-                    } else {
-                        committed_folded
-                    };
-                    snippet = Some(make_snippet(source, at, end - at));
+                    snippet = Some(snippet_at(&committed, at, end));
                 } else if let Some((at, end)) = pending_hit {
-                    let source = if self.ascii {
-                        doc.pending.original.as_str()
-                    } else {
-                        pending_folded
-                    };
-                    snippet = Some(make_snippet(source, at, end - at));
+                    snippet = Some(snippet_at(&pending, at, end));
                 }
             }
         }
@@ -564,14 +568,9 @@ impl Matcher {
                         .map(|at| (at, at + exact.len(), false))
                 })
                 .flatten();
-            if let Some((at, end, committed)) = committed_exact.or(pending_exact) {
-                let source = match (committed, self.ascii) {
-                    (true, true) => doc.committed.original.as_str(),
-                    (false, true) => doc.pending.original.as_str(),
-                    (true, false) => committed_folded,
-                    (false, false) => pending_folded,
-                };
-                snippet = Some(make_snippet(source, at, end - at));
+            if let Some((at, end, from_committed)) = committed_exact.or(pending_exact) {
+                let indexed = if from_committed { &committed } else { &pending };
+                snippet = Some(snippet_at(indexed, at, end));
             }
         }
         (title_match || snippet.is_some()).then(|| SearchHit {
@@ -616,7 +615,7 @@ fn parse_requirements(query: &str) -> Vec<Requirement> {
 }
 
 fn push_term(current: &mut String, requirements: &mut Vec<Requirement>) {
-    let term = current.trim().to_lowercase();
+    let term = fold_search_text(current.trim());
     if !term.is_empty() {
         requirements.push(Requirement::Term(term));
     }
@@ -626,7 +625,7 @@ fn push_term(current: &mut String, requirements: &mut Vec<Requirement>) {
 fn finish_phrase(current: &mut String, requirements: &mut Vec<Requirement>) {
     let words: Vec<String> = current
         .split_whitespace()
-        .map(str::to_lowercase)
+        .map(fold_search_text)
         .filter(|word| !word.is_empty())
         .collect();
     if !words.is_empty() {
@@ -1133,7 +1132,11 @@ mod tests {
         assert_eq!(hits.len(), 2);
         assert!(hits[0].title_match);
         assert_eq!(hits[0].title, "ÜBERPRÜFE café title");
-        assert_eq!(hits[1].snippet.as_deref(), Some("überprüfe den café"));
+        assert_eq!(hits[1].snippet.as_deref(), Some("Überprüfe den Café"));
         assert_eq!(index.search("CAFÉ", 1).len(), 1);
+        let unaccented = index.search("uberprufe", 10);
+        assert_eq!(unaccented.len(), 2);
+        assert!(unaccented[0].title_match);
+        assert_eq!(index.search("cafe\u{301}", 10).len(), 2);
     }
 }

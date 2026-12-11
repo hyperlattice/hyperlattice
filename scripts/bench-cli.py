@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Reproducible batch-mode benchmark for Hyperlattice CLI binaries.
 
-Requires Linux with /usr/bin/time. The generated corpus is deterministic: same
+Supports macOS and Linux /usr/bin/time. The generated corpus is deterministic: same
 file bytes, sizes, and modification times for every run.
 """
 
@@ -13,6 +13,7 @@ import shutil
 import statistics
 import subprocess
 import sys
+import platform
 import time
 from pathlib import Path
 
@@ -272,8 +273,20 @@ def clear_derived(home):
         shutil.rmtree(home / name, ignore_errors=True)
 
 
-def sorted_hash(data):
-    return hashlib.sha256(b"\n".join(sorted(data.splitlines()))).hexdigest()
+def parse_duration(text):
+    try:
+        return float(text)
+    except ValueError:
+        return float(text.replace(",", "."))
+
+
+def output_hash(data):
+    # Session rows are a set: historical versions did not define ordering for equal
+    # timestamps, so compare canonical row contents rather than incidental row order.
+    lines = data.splitlines(keepends=True)
+    if lines and all(line.lstrip().startswith(b"{") for line in lines):
+        data = b"".join(sorted(lines))
+    return hashlib.sha256(data).hexdigest()
 
 
 def tree_hash(root):
@@ -285,22 +298,39 @@ def tree_hash(root):
 
 def run(binary, home, args):
     stderr = home.parent / "benchmark.stderr"
+    command = ["/usr/bin/time"]
+    if platform.system() == "Darwin":
+        command.append("-l")
+    elif platform.system() == "Linux":
+        command.extend(["-f", "elapsed=%e maxrss_kb=%M"])
+    command.extend([str(binary), "--home", str(home)] + args)
     with stderr.open("wb") as errors:
         start = time.perf_counter()
-        proc = subprocess.run(
-            ["/usr/bin/time", "-f", "elapsed=%e maxrss_kb=%M", str(binary), "--home", str(home)]
-            + args,
-            stdout=subprocess.PIPE,
-            stderr=errors,
-        )
+        proc = subprocess.run(command, stdout=subprocess.PIPE, stderr=errors)
         wall = time.perf_counter() - start
     text = stderr.read_text(errors="replace")
-    values = dict(token.split("=", 1) for token in text.split() if "=" in token)
+    maxrss = 0
+    peak_footprint = 0
+    real = None
+    if platform.system() == "Darwin":
+        for line in text.splitlines():
+            parts = line.split()
+            if len(parts) >= 2 and parts[1] == "real":
+                real = parse_duration(parts[0])
+            if "maximum resident set size" in line:
+                maxrss = int(parts[0]) // 1024
+            elif "peak memory footprint" in line:
+                peak_footprint = int(parts[0]) // 1024
+    else:
+        values = dict(token.split("=", 1) for token in text.split() if "=" in token)
+        real = parse_duration(values.get("elapsed", "nan"))
+        maxrss = int(values.get("maxrss_kb", "0"))
     return {
         "exit": proc.returncode,
         "wall_s": wall,
-        "elapsed_s": float(values.get("elapsed", "nan")),
-        "maxrss_kb": int(values.get("maxrss_kb", "0")),
+        "elapsed_s": real if real is not None else wall,
+        "maxrss_kb": maxrss,
+        "peak_footprint_kb": peak_footprint,
         "stdout": proc.stdout,
     }
 
@@ -317,11 +347,12 @@ def sequence(binary, home, export_dir):
             "wall_s": result["wall_s"],
             "elapsed_s": result["elapsed_s"],
             "maxrss_kb": result["maxrss_kb"],
+            "peak_footprint_kb": result["peak_footprint_kb"],
         }
         if export:
             row["output_sha256"] = tree_hash(export_dir)
         else:
-            row["output_sha256"] = sorted_hash(result["stdout"])
+            row["output_sha256"] = output_hash(result["stdout"])
         rows.append(row)
 
     clear_derived(home)
@@ -355,6 +386,14 @@ def sequence(binary, home, export_dir):
     shutil.rmtree(export_dir, ignore_errors=True)
     add("export-jsonl-warm", ["export-all", str(export_dir), "--format", "jsonl", "--jobs", "8"], True)
     return rows
+
+
+def file_sha256(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def median(rows, key):
@@ -410,6 +449,10 @@ def main():
             "label": label,
             "baseline_wall_ms": median(base, "wall_s") * 1000,
             "candidate_wall_ms": median(cand, "wall_s") * 1000,
+            "baseline_wall_min_ms": min(row["wall_s"] for row in base) * 1000,
+            "baseline_wall_max_ms": max(row["wall_s"] for row in base) * 1000,
+            "candidate_wall_min_ms": min(row["wall_s"] for row in cand) * 1000,
+            "candidate_wall_max_ms": max(row["wall_s"] for row in cand) * 1000,
             "wall_speedup": median(base, "wall_s") / median(cand, "wall_s"),
             "baseline_maxrss_kb": median(base, "maxrss_kb"),
             "candidate_maxrss_kb": median(cand, "maxrss_kb"),
@@ -417,13 +460,27 @@ def main():
             "baseline_output_sha256": base[0]["output_sha256"],
             "candidate_output_sha256": cand[0]["output_sha256"],
         }
-        item["output_match"] = item["baseline_output_sha256"] == item["candidate_output_sha256"]
+        item["output_match"] = (
+            len({row["output_sha256"] for row in base}) == 1
+            and len({row["output_sha256"] for row in cand}) == 1
+            and item["baseline_output_sha256"] == item["candidate_output_sha256"]
+        )
         if not item["output_match"]:
             mismatches.append(label)
         summary.append(item)
 
     report = {
         "manifest": manifest,
+        "binaries": {
+            name: {"path": str(path), "sha256": file_sha256(path)}
+            for name, path in binaries.items()
+        },
+        "machine": {
+            "platform": platform.platform(),
+            "python": platform.python_version(),
+            "cores": os.cpu_count(),
+            "loadavg_end": list(os.getloadavg()) if hasattr(os, "getloadavg") else None,
+        },
         "settings": {
             "rounds": args.rounds,
             "sessions": args.sessions,
