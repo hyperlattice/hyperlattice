@@ -20,6 +20,11 @@ fn note_stream_position(position: &AtomicU64, offset: u64) {
     position.fetch_max(offset, Ordering::Relaxed);
 }
 
+fn remote_target_missing(error: &eyre::Report) -> bool {
+    let text = error.to_string();
+    text.contains("pane not found") || text.contains("session not found")
+}
+
 #[derive(Clone)]
 struct RemoteConnection {
     client: Arc<MuxClient>,
@@ -555,6 +560,16 @@ async fn remote_shell_task(
             match established {
                 Ok(established) => established,
                 Err(error) => {
+                    if ids.is_some() && remote_target_missing(&error) {
+                        let _ = actions.send(Action::Notify(hl_core::Notice {
+                            level: hl_core::NoticeLevel::Warning,
+                            text: format!(
+                                "Remote pane on {host} no longer exists; the remote mux may have restarted"
+                            ),
+                        }));
+                        let _ = actions.send(Action::Terminal(shell::Msg::Exited(pane, None)));
+                        break;
+                    }
                     if ids.is_none() && !reported_error {
                         let _ = actions.send(Action::Notify(hl_core::Notice {
                             level: hl_core::NoticeLevel::Warning,
@@ -634,6 +649,17 @@ mod tests {
     use super::*;
     use hl_mux::server::run_server;
     use hl_mux::wire::SpawnRequest;
+
+    #[test]
+    fn recognizes_missing_remote_session_or_pane_errors() {
+        assert!(remote_target_missing(&eyre::eyre!("pane not found: p-1")));
+        assert!(remote_target_missing(&eyre::eyre!(
+            "session not found: s-1"
+        )));
+        assert!(!remote_target_missing(&eyre::eyre!(
+            "mux server disconnected"
+        )));
+    }
 
     #[tokio::test]
     async fn unregistered_remote_host_exits_instead_of_retrying_forever() {
