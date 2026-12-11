@@ -25,6 +25,7 @@ use uuid::Uuid;
 pub const REMOTE_ENGINE_PROTOCOL: u16 = 6;
 pub const MAX_REMOTE_FRAME: usize = 96 * 1024 * 1024;
 pub const DEFAULT_REMOTE_ENGINE_PORT: u16 = 7412;
+pub const DEFAULT_MUX_PROXY_ADDRESS: &str = "127.0.0.1:7411";
 const FRAME_COMPRESSED_LZ4: u32 = 1 << 31;
 const FRAME_COMPRESSED_ZSTD: u32 = 1 << 30;
 const FRAME_FLAGS: u32 = FRAME_COMPRESSED_LZ4 | FRAME_COMPRESSED_ZSTD;
@@ -42,6 +43,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(4);
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(12);
 const MAX_BACKOFF: Duration = Duration::from_secs(5);
+const FIRST_FRAME_LIMIT: usize = 16 * 1024;
+const MUX_FRAME_HELLO: u8 = 1;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum EngineClientFrame {
@@ -314,25 +317,7 @@ where
     Ok(())
 }
 
-async fn read_frame<R>(reader: &mut R) -> Result<Option<Vec<u8>>>
-where
-    R: AsyncRead + Unpin,
-{
-    let mut length = [0_u8; 4];
-    if let Err(error) = reader.read_exact(&mut length).await {
-        if error.kind() == std::io::ErrorKind::UnexpectedEof {
-            return Ok(None);
-        }
-        return Err(error.into());
-    }
-    let header = u32::from_le_bytes(length);
-    let compression = header & FRAME_FLAGS;
-    let length = (header & !FRAME_FLAGS) as usize;
-    if length > MAX_REMOTE_FRAME {
-        bail!("remote engine frame is too large");
-    }
-    let mut payload = vec![0_u8; length];
-    reader.read_exact(&mut payload).await?;
+fn decompress_frame_payload(compression: u32, mut payload: Vec<u8>) -> Result<Vec<u8>> {
     match compression {
         0 => {}
         FRAME_COMPRESSED_LZ4 => {
@@ -353,7 +338,29 @@ where
         }
         _ => bail!("remote engine frame uses an unknown compression format"),
     }
-    Ok(Some(payload))
+    Ok(payload)
+}
+
+async fn read_frame<R>(reader: &mut R) -> Result<Option<Vec<u8>>>
+where
+    R: AsyncRead + Unpin,
+{
+    let mut length = [0_u8; 4];
+    if let Err(error) = reader.read_exact(&mut length).await {
+        if error.kind() == std::io::ErrorKind::UnexpectedEof {
+            return Ok(None);
+        }
+        return Err(error.into());
+    }
+    let header = u32::from_le_bytes(length);
+    let compression = header & FRAME_FLAGS;
+    let length = (header & !FRAME_FLAGS) as usize;
+    if length > MAX_REMOTE_FRAME {
+        bail!("remote engine frame is too large");
+    }
+    let mut payload = vec![0_u8; length];
+    reader.read_exact(&mut payload).await?;
+    Ok(Some(decompress_frame_payload(compression, payload)?))
 }
 
 fn decode_frame<T>(payload: &[u8]) -> Result<T>
@@ -1017,11 +1024,43 @@ impl Hub {
     }
 }
 
+#[derive(Clone, Default)]
+enum MuxProxyMode {
+    #[default]
+    Disabled,
+    Auto,
+    Fixed(String),
+}
+
 #[derive(Default)]
 struct RemoteServerExtras {
     journal_path: Option<PathBuf>,
     peers: Vec<DaemonPeer>,
     node_tags: Vec<String>,
+    mux_proxy: MuxProxyMode,
+}
+
+fn discover_mux_proxy_endpoint(daemon_root: Option<&Path>) -> String {
+    let endpoint = daemon_root
+        .and_then(Path::parent)
+        .map(|data| data.join("mux").join("server.json"))
+        .and_then(|path| std::fs::read(path).ok())
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .and_then(|file| {
+            file.get("endpoint")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        })
+        .map(|endpoint| {
+            endpoint
+                .strip_prefix("tcp://")
+                .unwrap_or(&endpoint)
+                .to_owned()
+        })
+        .filter(|endpoint| {
+            !endpoint.is_empty() && !endpoint.bytes().any(|byte| byte.is_ascii_whitespace())
+        });
+    endpoint.unwrap_or_else(|| DEFAULT_MUX_PROXY_ADDRESS.to_owned())
 }
 
 pub async fn serve_remote_engine(
@@ -1114,14 +1153,41 @@ async fn serve_remote_engine_inner(
         }
     });
     spawn_peer_manager(&hub, extras.peers, peers_root.as_deref());
+    let extras_mux_proxy = extras.mux_proxy;
+    let mux_proxy_root = peers_root.clone();
     loop {
         tokio::select! {
             accepted = listener.accept() => {
-                let (stream, _) = accepted?;
+                let (mut stream, _) = accepted?;
                 let hub = Arc::clone(&hub);
+                let mux_proxy = match &extras_mux_proxy {
+                    MuxProxyMode::Disabled => None,
+                    MuxProxyMode::Auto => {
+                        Some(discover_mux_proxy_endpoint(mux_proxy_root.as_deref()))
+                    }
+                    MuxProxyMode::Fixed(endpoint) => Some(endpoint.clone()),
+                };
                 tokio::spawn(async move {
-                    if let Err(error) = handle_client(stream, hub).await {
-                        eprintln!("remote engine client error: {error}");
+                    let result = async {
+                        let first = tokio::time::timeout(
+                            CONNECT_TIMEOUT,
+                            read_multiplexed_first_frame(&mut stream),
+                        )
+                        .await??;
+                        if first.kind == MUX_FRAME_HELLO
+                            && let Some(mux_endpoint) = mux_proxy
+                        {
+                            return proxy_mux_connection(stream, first.wire, mux_endpoint).await;
+                        }
+                        stream.set_nodelay(true)?;
+                        let (reader, writer) = stream.into_split();
+                        handle_client_with_first_payload(reader, writer, hub, first.payload).await
+                    }
+                    .await;
+                    if let Err(error) = result
+                        && !is_expected_disconnect(&error)
+                    {
+                        eprintln!("remote daemon client error: {error}");
                     }
                 });
             }
@@ -1450,13 +1516,65 @@ fn is_expected_disconnect(error: &eyre::Error) -> bool {
     })
 }
 
-async fn handle_client(stream: TcpStream, hub: Arc<Hub>) -> Result<()> {
-    stream.set_nodelay(true)?;
-    let (mut reader, mut writer) = stream.into_split();
-    let Some(payload) = tokio::time::timeout(CONNECT_TIMEOUT, read_frame(&mut reader)).await??
-    else {
-        bail!("remote engine client closed during handshake");
-    };
+struct MultiplexedFirstFrame {
+    wire: Vec<u8>,
+    payload: Vec<u8>,
+    kind: u8,
+}
+
+async fn read_multiplexed_first_frame<R>(reader: &mut R) -> std::io::Result<MultiplexedFirstFrame>
+where
+    R: AsyncRead + Unpin + ?Sized,
+{
+    let mut header = [0_u8; 4];
+    reader.read_exact(&mut header).await?;
+    let header = u32::from_le_bytes(header);
+    let compression = header & FRAME_FLAGS;
+    let length = (header & !FRAME_FLAGS) as usize;
+    if length == 0 || length > FIRST_FRAME_LIMIT {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "invalid first multiplexed frame length",
+        ));
+    }
+    let mut compressed_payload = vec![0_u8; length];
+    reader.read_exact(&mut compressed_payload).await?;
+    let mut wire = Vec::with_capacity(4 + compressed_payload.len());
+    wire.extend_from_slice(&header.to_le_bytes());
+    wire.extend_from_slice(&compressed_payload);
+    let payload = decompress_frame_payload(compression, compressed_payload)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string()))?;
+    if payload.is_empty() || payload.len() > FIRST_FRAME_LIMIT {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "invalid first multiplexed frame payload",
+        ));
+    }
+    Ok(MultiplexedFirstFrame {
+        wire,
+        kind: payload[0],
+        payload,
+    })
+}
+
+async fn proxy_mux_connection(
+    mut client: TcpStream,
+    first_frame: Vec<u8>,
+    mux_endpoint: String,
+) -> Result<()> {
+    let mut mux = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(mux_endpoint)).await??;
+    mux.set_nodelay(true)?;
+    mux.write_all(&first_frame).await?;
+    tokio::io::copy_bidirectional(&mut client, &mut mux).await?;
+    Ok(())
+}
+
+async fn handle_client_with_first_payload(
+    mut reader: tokio::net::tcp::OwnedReadHalf,
+    mut writer: OwnedWriteHalf,
+    hub: Arc<Hub>,
+    payload: Vec<u8>,
+) -> Result<()> {
     let hello: EngineClientFrame = decode_frame(&payload)?;
     let EngineClientFrame::Hello {
         token,
@@ -1735,6 +1853,7 @@ pub async fn run_daemon(
     live_options: LiveOptions,
     node_name: Option<String>,
     node_tags: Vec<String>,
+    mux_proxy: Option<String>,
 ) -> Result<()> {
     std::fs::create_dir_all(&root)
         .with_context(|| format!("could not create {}", root.display()))?;
@@ -1771,6 +1890,7 @@ pub async fn run_daemon(
             journal_path: Some(root.join("events.journal")),
             peers: read_daemon_peers(&root),
             node_tags,
+            mux_proxy: mux_proxy.map_or(MuxProxyMode::Auto, MuxProxyMode::Fixed),
         },
     )
     .await;
@@ -2482,6 +2602,135 @@ mod tests {
         assert_eq!(journal.latest_seq(), 2);
         assert_eq!(journal.replay(None).len(), 1);
         assert_eq!(journal.replay(Some(1)).len(), 1);
+    }
+
+    #[test]
+    fn mux_proxy_discovers_the_local_mux_server_endpoint() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path();
+        let daemon = data.join("daemon");
+        let mux = data.join("mux");
+        std::fs::create_dir_all(&mux).unwrap();
+        std::fs::write(
+            mux.join("server.json"),
+            r#"{"endpoint":"tcp://127.0.0.1:39111"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            discover_mux_proxy_endpoint(Some(&daemon)),
+            "127.0.0.1:39111"
+        );
+        assert_eq!(discover_mux_proxy_endpoint(None), DEFAULT_MUX_PROXY_ADDRESS);
+    }
+
+    #[test]
+    fn engine_and_mux_first_frames_are_distinguishable() {
+        let hello = EngineClientFrame::Hello {
+            token: "token".into(),
+            protocol: REMOTE_ENGINE_PROTOCOL,
+            client: "test".into(),
+            client_id: "client".into(),
+            after_seq: None,
+        };
+        let encoded = encode_frame(&hello).unwrap();
+        assert_eq!(encoded[4], 0);
+        assert_ne!(encoded[4], MUX_FRAME_HELLO);
+    }
+
+    #[tokio::test]
+    async fn unified_endpoint_proxies_mux_connections() {
+        let mux_listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let mux_endpoint = mux_listener.local_addr().unwrap().to_string();
+        let mux = tokio::spawn(async move {
+            let (mut stream, _) = mux_listener.accept().await.unwrap();
+            let mut length = [0_u8; 4];
+            stream.read_exact(&mut length).await.unwrap();
+            let length = u32::from_le_bytes(length) as usize;
+            let mut payload = vec![0_u8; length];
+            stream.read_exact(&mut payload).await.unwrap();
+            assert_eq!(payload[0], MUX_FRAME_HELLO);
+            assert!(payload.windows(5).any(|window| window == b"token"));
+            stream.write_all(b"pong").await.unwrap();
+        });
+
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let endpoint = listener.local_addr().unwrap();
+        let (server_commands, _engine_inbox) = mpsc::unbounded_channel();
+        let (_engine_outbox, engine_events) = mpsc::unbounded_channel();
+        let server = tokio::spawn(serve_remote_engine_inner(
+            listener,
+            "token".into(),
+            NodeId::from_u128(15),
+            "test-node".into(),
+            EngineHandle {
+                commands: server_commands,
+                events: engine_events,
+            },
+            RemoteServerExtras {
+                mux_proxy: MuxProxyMode::Fixed(mux_endpoint),
+                ..RemoteServerExtras::default()
+            },
+        ));
+        tokio::task::yield_now().await;
+
+        let mut client = TcpStream::connect(endpoint).await.unwrap();
+        let hello = br#"{"token":"token","protocol":1,"client":"test"}"#;
+        client
+            .write_all(&(hello.len() as u32 + 1).to_le_bytes())
+            .await
+            .unwrap();
+        client.write_u8(MUX_FRAME_HELLO).await.unwrap();
+        client.write_all(hello).await.unwrap();
+        let mut response = [0_u8; 4];
+        client.read_exact(&mut response).await.unwrap();
+        assert_eq!(&response, b"pong");
+
+        mux.await.unwrap();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn unified_endpoint_accepts_compressed_engine_hello() {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let endpoint = listener.local_addr().unwrap();
+        let (server_commands, _engine_inbox) = mpsc::unbounded_channel();
+        let (_engine_outbox, engine_events) = mpsc::unbounded_channel();
+        let server = tokio::spawn(serve_remote_engine(
+            listener,
+            "token".into(),
+            NodeId::from_u128(16),
+            "test-node".into(),
+            EngineHandle {
+                commands: server_commands,
+                events: engine_events,
+            },
+        ));
+        tokio::task::yield_now().await;
+
+        let hello = EngineClientFrame::Hello {
+            token: "token".into(),
+            protocol: REMOTE_ENGINE_PROTOCOL,
+            client: "x".repeat(4096),
+            client_id: "client".into(),
+            after_seq: None,
+        };
+        let encoded = encode_frame(&hello).unwrap();
+        assert_ne!(
+            u32::from_le_bytes(encoded[..4].try_into().unwrap()) & FRAME_FLAGS,
+            0
+        );
+        let mut client = TcpStream::connect(endpoint).await.unwrap();
+        client.write_all(&encoded).await.unwrap();
+        let response = read_frame(&mut client).await.unwrap().unwrap();
+        let response: EngineServerFrame = decode_frame(&response).unwrap();
+        assert!(matches!(response, EngineServerFrame::HelloOk { .. }));
+        server.abort();
     }
 
     #[tokio::test]

@@ -90,6 +90,8 @@ pub enum DaemonCommand {
         node_name: Option<String>,
         #[arg(long = "tag")]
         tags: Vec<String>,
+        #[arg(long, help = "Mux endpoint proxied through this daemon's unified port")]
+        mux_proxy: Option<String>,
         #[arg(long, hide = true)]
         adopt: bool,
     },
@@ -103,6 +105,8 @@ pub enum DaemonCommand {
         node_name: Option<String>,
         #[arg(long = "tag")]
         tags: Vec<String>,
+        #[arg(long, help = "Mux endpoint proxied through this daemon's unified port")]
+        mux_proxy: Option<String>,
     },
     #[command(about = "Check the distributed Hyperlattice daemon")]
     Status {
@@ -209,6 +213,7 @@ fn start_detached(
     port: u16,
     node_name: Option<&str>,
     tags: &[String],
+    mux_proxy: Option<&str>,
     adopt: bool,
 ) -> Result<u32> {
     let root = daemon_root(paths);
@@ -235,6 +240,9 @@ fn start_detached(
     }
     for tag in tags {
         command.arg("--tag").arg(tag);
+    }
+    if let Some(mux_proxy) = mux_proxy {
+        command.arg("--mux-proxy").arg(mux_proxy);
     }
     if adopt {
         command.arg("--adopt");
@@ -404,6 +412,7 @@ pub async fn connect_or_start(paths: &Paths, adopt: bool) -> Result<String> {
         remote::DEFAULT_REMOTE_ENGINE_PORT,
         None,
         &[],
+        None,
         adopt,
     )?;
     Ok(wait_for_daemon(paths, pid).await?.endpoint)
@@ -626,6 +635,7 @@ pub async fn run(paths: &Paths, adopt: bool, command: DaemonCommand) -> Result<(
             port,
             node_name,
             tags,
+            mux_proxy,
             adopt: adopt_flag,
         } => {
             println!(
@@ -643,6 +653,7 @@ pub async fn run(paths: &Paths, adopt: bool, command: DaemonCommand) -> Result<(
                 live_options(paths, adopt || adopt_flag),
                 node_name,
                 tags,
+                mux_proxy,
             )
             .await
         }
@@ -651,6 +662,7 @@ pub async fn run(paths: &Paths, adopt: bool, command: DaemonCommand) -> Result<(
             port,
             node_name,
             tags,
+            mux_proxy,
         } => {
             if let Ok(file) = read_file(paths)
                 && remote::ping_remote(&file.endpoint, &file.token)
@@ -663,7 +675,15 @@ pub async fn run(paths: &Paths, adopt: bool, command: DaemonCommand) -> Result<(
                 );
                 return Ok(());
             }
-            let pid = start_detached(paths, host, port, node_name.as_deref(), &tags, adopt)?;
+            let pid = start_detached(
+                paths,
+                host,
+                port,
+                node_name.as_deref(),
+                &tags,
+                mux_proxy.as_deref(),
+                adopt,
+            )?;
             let file = wait_for_daemon(paths, pid).await?;
             println!(
                 "started Hyperlattice daemon pid {} on {} (node {})",
