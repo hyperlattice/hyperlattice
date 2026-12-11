@@ -40,6 +40,7 @@ pub enum Action {
     Key(KeyEvent),
     Mouse(MouseEvent),
     Paste(String),
+    PasteInline(String),
     Resize(u16, u16),
     Tick(DateTime<Utc>),
     Engine(EngineEvent),
@@ -62,6 +63,10 @@ pub enum Action {
     Retarget(Option<terminal::PaneId>),
     SelectSession(SessionId),
     StatusNote(String),
+    StartChat {
+        text: String,
+        attachments: Vec<Attachment>,
+    },
     SubmitPrompt {
         session: SessionId,
         text: String,
@@ -111,6 +116,7 @@ pub enum Action {
     },
     Notify(Notice),
     Clipboard(Clip),
+    InlineClipboard(Clip),
     ClipboardHistoryLoaded(Vec<ClipboardEntry>),
     ThemeLoaded {
         name: String,
@@ -175,6 +181,8 @@ pub enum Effect {
     Quit,
     CopyText(String),
     ReadClipboard,
+    ReadClipboardInline,
+    PasteClipboardText(String),
     LoadClipboardHistory,
     SavePrefs,
     LoadPromptHistory,
@@ -292,6 +300,12 @@ struct PendingGlobalSearch {
 }
 
 #[derive(Clone, Debug)]
+struct PendingPrompt {
+    text: String,
+    attachments: Vec<Attachment>,
+}
+
+#[derive(Clone, Debug)]
 struct PendingRecallLoad {
     session: SessionId,
     query: String,
@@ -332,7 +346,7 @@ pub struct AppState {
     requested_session: Option<String>,
     select_created_session: bool,
     pending_new_title: Option<String>,
-    pending_side_prompt: Option<String>,
+    pending_side_prompt: Option<PendingPrompt>,
     compare: Option<Compare>,
     pending_carry_draft: Option<String>,
     focus_after_permission: Option<Focus>,
@@ -1055,7 +1069,7 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
     match action {
         Action::Key(key) => on_key(state, key),
         Action::Mouse(mouse) => on_mouse(state, mouse),
-        Action::Paste(text) => on_paste(state, text),
+        Action::Paste(text) | Action::PasteInline(text) => on_paste(state, text),
         Action::Resize(width, height) => {
             state.size = (width, height);
             Vec::new()
@@ -1116,6 +1130,7 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
             vec![Action::Transcript(transcript::Msg::Follow)]
         }
         Action::SelectSession(session) => select_session(state, session),
+        Action::StartChat { text, attachments } => start_session(state, text, attachments),
         Action::SubmitPrompt {
             session,
             text,
@@ -1312,8 +1327,11 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
         Action::Notify(notice) => {
             notices::update(&mut state.notices, notices::Msg::Push(notice), &cx!(state))
         }
-        Action::Clipboard(Clip::Text(text)) => on_paste(state, text),
-        Action::Clipboard(Clip::Image(attachment)) => {
+        Action::Clipboard(Clip::Text(text)) | Action::InlineClipboard(Clip::Text(text)) => {
+            on_paste(state, text)
+        }
+        Action::Clipboard(Clip::Image(attachment))
+        | Action::InlineClipboard(Clip::Image(attachment)) => {
             vec![Action::Composer(composer::Msg::Attach(attachment))]
         }
         Action::ClipboardHistoryLoaded(entries) => open_clipboard_history(entries),
@@ -1606,6 +1624,17 @@ fn open_clipboard_history(entries: Vec<ClipboardEntry>) -> Vec<Action> {
     })]
 }
 
+pub(crate) fn paste_targets_composer(state: &AppState) -> bool {
+    !picker::captures_input(&state.picker)
+        && !settings::captures_input(&state.settings)
+        && !dialog::captures_input(&state.dialog)
+        && !palette::captures_input(&state.palette)
+        && !review::captures_input(&state.review)
+        && !inspector::captures_input(&state.inspector)
+        && !tree::captures_input(&state.tree)
+        && state.focus != Focus::Terminal
+}
+
 fn on_paste(state: &mut AppState, text: String) -> Vec<Action> {
     vec![if picker::captures_input(&state.picker) {
         Action::Picker(picker::Msg::Paste(text))
@@ -1680,11 +1709,11 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
                     },
                 )));
             }
-            if let Some(text) = state.pending_side_prompt.take() {
+            if let Some(prompt) = state.pending_side_prompt.take() {
                 follow_ups.push(Action::SubmitPrompt {
                     session: meta.id,
-                    text,
-                    attachments: Vec::new(),
+                    text: prompt.text,
+                    attachments: prompt.attachments,
                 });
             }
             if let Some(draft) = state.pending_carry_draft.take() {
@@ -2061,6 +2090,32 @@ fn login_input_title(method: LoginMethod) -> String {
         "Paste the API key or token, then press Enter".into()
     } else {
         "Type the profile folder path, then press Enter".into()
+    }
+}
+
+fn start_session(state: &mut AppState, text: String, attachments: Vec<Attachment>) -> Vec<Action> {
+    let anchor = state
+        .main_session
+        .or(state.model.active)
+        .and_then(|id| state.model.session(id));
+    let project = anchor
+        .map(|session| session.project)
+        .or(state.model.workspace)
+        .or_else(|| state.model.projects_newest_first().first().map(|p| p.id));
+    let account = settings::default_account(&state.settings)
+        .or(anchor.map(|session| session.account))
+        .or_else(|| state.model.session_accounts().next().map(|a| a.id));
+    match (project, account) {
+        (Some(project), Some(account)) => {
+            state.select_created_session = true;
+            let text = text.trim().to_owned();
+            state.pending_side_prompt = (!text.is_empty() || !attachments.is_empty())
+                .then_some(PendingPrompt { text, attachments });
+            vec![Action::Effect(Effect::Engine(
+                EngineCommand::CreateSession { account, project },
+            ))]
+        }
+        _ => vec![Action::Command(Command::new("session.new"))],
     }
 }
 
@@ -3063,32 +3118,11 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                 })]
             })
         }
-        "session.start" => {
-            let anchor = state
-                .main_session
-                .or(state.model.active)
-                .and_then(|id| state.model.session(id));
-            let project = anchor
-                .map(|session| session.project)
-                .or(state.model.workspace)
-                .or_else(|| state.model.projects_newest_first().first().map(|p| p.id));
-            let account = settings::default_account(&state.settings)
-                .or(anchor.map(|session| session.account))
-                .or_else(|| state.model.session_accounts().next().map(|a| a.id));
-            Some(match (project, account) {
-                (Some(project), Some(account)) => {
-                    state.select_created_session = true;
-                    state.pending_side_prompt = command
-                        .arg
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|text| !text.is_empty())
-                        .map(str::to_owned);
-                    vec![engine(EngineCommand::CreateSession { account, project })]
-                }
-                _ => vec![Action::Command(Command::new("session.new"))],
-            })
-        }
+        "session.start" => Some(start_session(
+            state,
+            command.arg.unwrap_or_default(),
+            Vec::new(),
+        )),
         "session.finishWorktree" => target_session(state, &command).and_then(|session| {
             let meta = state.model.session(session)?;
             if !meta.worktree {
@@ -3182,7 +3216,10 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .map(str::to_owned);
+                .map(|text| PendingPrompt {
+                    text: text.to_owned(),
+                    attachments: Vec::new(),
+                });
             vec![engine(EngineCommand::CreateSideSession { parent })]
         }),
         "session.parent" => target_session(state, &command)
@@ -4336,7 +4373,7 @@ fn on_picked(state: &mut AppState, purpose: Purpose, value: String) -> Vec<Actio
             Action::Effect(Effect::CopyText(value)),
             notice(NoticeLevel::Success, "Copied to clipboard."),
         ],
-        Purpose::ClipboardHistory => on_paste(state, value),
+        Purpose::ClipboardHistory => vec![Action::Effect(Effect::PasteClipboardText(value))],
         Purpose::RebindKey { command, arg, when } if !value.is_empty() => {
             let combo = match KeyCombo::parse(&value) {
                 Ok(combo) => combo,
@@ -5338,9 +5375,57 @@ mod tests {
         );
         assert!(screen.contains("newest clipboard text"), "{screen}");
 
-        press(&mut state, "enter");
-        assert!(render(&state).contains("newest clipboard text"));
+        let effects = press(&mut state, "enter");
+        assert_eq!(
+            effects,
+            vec![Effect::PasteClipboardText("newest clipboard text".into())]
+        );
         assert!(!picker::captures_input(&state.picker));
+        update(&mut state, Action::Paste("newest clipboard text".into()));
+        assert!(render(&state).contains("newest clipboard text"));
+    }
+
+    #[test]
+    fn a_new_chat_started_with_only_a_large_paste_keeps_the_attachment() {
+        let mut state = booted(100, 30);
+        state.model.active = None;
+        update(
+            &mut state,
+            Action::Composer(composer::Msg::LargePaste {
+                path: PathBuf::from("/tmp/pasted.txt"),
+                bytes: 32 * 1024,
+            }),
+        );
+        let effects = press(&mut state, "enter");
+        let [Effect::Engine(EngineCommand::CreateSession { account, project })] = effects[..]
+        else {
+            panic!("expected one CreateSession, got {effects:?}");
+        };
+        let id = SessionId::from_u128(0xF02);
+        let created = hl_core::SessionMeta {
+            id,
+            account,
+            project,
+            title: "Pasted text".into(),
+            cwd: PathBuf::from("/tmp"),
+            branch: None,
+            updated_at: state.model.now,
+            archived: false,
+            worktree: false,
+            parent: None,
+        };
+        let effects = update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionUpserted(created)),
+        );
+        assert!(
+            effects.contains(&Effect::Engine(EngineCommand::Prompt {
+                session: id,
+                text: String::new(),
+                attachments: vec![Attachment::File(PathBuf::from("/tmp/pasted.txt"))],
+            })),
+            "{effects:?}"
+        );
     }
 
     #[test]
