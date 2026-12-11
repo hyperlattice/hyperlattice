@@ -4,7 +4,7 @@ use bytes::Bytes;
 use hashbrown::HashMap;
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
-use std::io::{BufWriter, Read as _, Seek as _, SeekFrom, Write as _};
+use std::io::{BufRead as _, BufReader, BufWriter, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -220,6 +220,11 @@ pub struct EventJournalSync {
     pub reset: bool,
 }
 
+#[derive(serde::Deserialize)]
+struct JournalHeader {
+    journal_id: String,
+}
+
 struct JournalStorage {
     writer: File,
     entries: usize,
@@ -241,6 +246,7 @@ fn encode_journal_event(event: &Event) -> std::io::Result<(Frame, Bytes)> {
 }
 
 pub struct EventJournal {
+    id: String,
     entries: VecDeque<EventJournalEntry>,
     next_sequence: u64,
     retained_bytes: usize,
@@ -290,6 +296,7 @@ impl EventJournal {
 
     fn new(capacity_events: usize, capacity_bytes: usize) -> Self {
         Self {
+            id: uuid::Uuid::new_v4().to_string(),
             entries: VecDeque::with_capacity(capacity_events.min(EVENT_JOURNAL_CAPACITY)),
             next_sequence: 1,
             retained_bytes: 0,
@@ -317,6 +324,11 @@ impl EventJournal {
         let Ok(metadata) = file.metadata() else {
             return;
         };
+        let mut header = String::new();
+        let _ = BufReader::new((&file).take(4096)).read_line(&mut header);
+        if let Ok(header) = serde_json::from_str::<JournalHeader>(header.trim()) {
+            self.id = header.journal_id;
+        }
         let start = metadata.len().saturating_sub(EVENT_JOURNAL_READ_BYTES);
         if file.seek(SeekFrom::Start(start)).is_err() {
             return;
@@ -479,6 +491,7 @@ impl EventJournal {
             let file = options.open(&tmp)?;
             let mut writer = BufWriter::new(file);
             let mut bytes = 0_u64;
+            writeln!(writer, "{}", serde_json::json!({ "journal_id": self.id }))?;
             for entry in &self.entries {
                 writer.write_all(&entry.frame.payload)?;
                 writer.write_all(b"\n")?;
@@ -498,6 +511,10 @@ impl EventJournal {
             });
         }
         Ok(())
+    }
+
+    pub fn id(&self) -> &str {
+        &self.id
     }
 
     pub fn frame_for_sequence(&self, sequence: u64) -> Option<Frame> {
@@ -814,6 +831,24 @@ mod tests {
         assert_eq!(journal.sync_requests(), 1);
         assert_eq!(journal.sync_resets(), 1);
         assert_eq!(journal.durable_write_errors(), 0);
+    }
+
+    #[test]
+    fn journal_id_survives_reopen_and_changes_when_the_file_is_lost() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("events.jsonl");
+        let mut journal = EventJournal::open(&path);
+        journal.publish(Event::new("kept")).unwrap();
+        let id = journal.id().to_string();
+        drop(journal);
+        let reopened = EventJournal::open(&path);
+        assert_eq!(reopened.id(), id);
+        assert_eq!(reopened.latest_sequence(), 1);
+        drop(reopened);
+        std::fs::remove_file(&path).unwrap();
+        let lost = EventJournal::open(&path);
+        assert_ne!(lost.id(), id);
+        assert_eq!(lost.latest_sequence(), 0);
     }
 
     #[cfg(unix)]

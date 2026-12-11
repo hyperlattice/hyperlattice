@@ -3147,6 +3147,7 @@ impl ServerState {
                 sync_resets: journal.sync_resets(),
                 compactions: journal.compactions(),
                 durable_write_errors: journal.durable_write_errors(),
+                journal_id: Some(journal.id().to_string()),
             }),
         }
     }

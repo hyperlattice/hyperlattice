@@ -665,6 +665,8 @@ pub struct EventJournalStatus {
     pub compactions: u64,
     #[serde(default)]
     pub durable_write_errors: u64,
+    #[serde(default)]
+    pub journal_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
