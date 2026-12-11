@@ -15,6 +15,7 @@ pub(crate) mod keymap;
 pub(crate) mod layout;
 pub(crate) mod model;
 pub(crate) mod notices;
+pub mod orchestrate;
 pub mod output;
 pub(crate) mod palette;
 pub mod paths;

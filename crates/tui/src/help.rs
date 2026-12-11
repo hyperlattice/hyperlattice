@@ -56,6 +56,11 @@ fn lines(keymap: &Keymap) -> Vec<Line> {
         literal("Tab", "Queue a follow-up while a turn runs"),
         literal("Alt+Enter", "New line"),
         literal("Alt+Up", "Edit the last queued prompt"),
+        bound(
+            "composer.steerQueued",
+            "Ctrl+Enter",
+            "Send the oldest queued prompt now",
+        ),
         literal("/", "Slash commands"),
         literal("!", "Run a shell command"),
         bound("composer.searchHistory", "Ctrl+R", "Search prompt history"),

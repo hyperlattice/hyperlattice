@@ -22,6 +22,11 @@ pub enum EngineCommand {
         account: AccountId,
         project: ProjectId,
     },
+    CreateSessionIn {
+        account: AccountId,
+        project: ProjectId,
+        cwd: PathBuf,
+    },
     CreateWorktreeSession {
         account: AccountId,
         project: ProjectId,
@@ -240,6 +245,11 @@ pub enum EngineEvent {
     ProjectUpserted(Project),
     ProjectRemoved(ProjectId),
     SessionUpserted(SessionMeta),
+    SessionBound {
+        session: SessionId,
+        native_id: String,
+        resume_session: SessionId,
+    },
     SessionRemoved(SessionId),
     SessionReplaced {
         old: SessionId,
