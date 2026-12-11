@@ -887,6 +887,7 @@ struct Hub {
     session_meta: RwLock<HashMap<SessionId, SessionMeta>>,
     session_native: RwLock<HashMap<SessionId, String>>,
     pending_handoffs: RwLock<HashMap<SessionId, String>>,
+    active_handoffs: RwLock<HashSet<SessionId>>,
     peers: RwLock<HashMap<String, DaemonPeer>>,
     accounts: RwLock<HashMap<AccountId, hl_core::Account>>,
     account_capabilities: RwLock<HashMap<AccountId, hl_core::Capabilities>>,
@@ -1301,6 +1302,7 @@ async fn serve_remote_engine_inner(
         session_meta: RwLock::new(HashMap::new()),
         session_native: RwLock::new(HashMap::new()),
         pending_handoffs: RwLock::new(HashMap::new()),
+        active_handoffs: RwLock::new(HashSet::new()),
         peers: RwLock::new(
             extras
                 .peers
@@ -1839,12 +1841,12 @@ async fn perform_handoff(hub: Arc<Hub>, session: SessionId, node: String) -> Res
     }
     let summary = if continuation {
         format!(
-            "Handed off {:?} to {}; provider-native resume will be attempted, with compact transcript context as a fallback. The source chat was archived.",
+            "Handoff {session} succeeded: handed off {:?} to {}; provider-native resume will be attempted, with compact transcript context as a fallback. The source chat was archived.",
             meta.title, peer.name
         )
     } else {
         format!(
-            "Handed off {:?} to {} as a transcript copy; future prompts carry compact transcript context but no provider-native checkpoint. The source chat was archived.",
+            "Handoff {session} succeeded: handed off {:?} to {} as a transcript copy; future prompts carry compact transcript context but no provider-native checkpoint. The source chat was archived.",
             meta.title, peer.name
         )
     };
@@ -1855,12 +1857,23 @@ async fn perform_handoff(hub: Arc<Hub>, session: SessionId, node: String) -> Res
         } else {
             NoticeLevel::Warning
         },
-        format!("{summary} Target session: {transferred}"),
+        format!(
+            "{summary} Open it with `hyperlattice daemon connect --node {} --session {transferred}`.",
+            peer.name
+        ),
     );
     Ok(())
 }
 
 fn request_handoff(hub: Arc<Hub>, session: SessionId, node: String) {
+    if hub.active_handoffs.read().unwrap().contains(&session) {
+        hub_notice(
+            &hub,
+            NoticeLevel::Warning,
+            format!("A handoff of {session} is already in progress."),
+        );
+        return;
+    }
     let active = matches!(
         hub.session_status.read().unwrap().get(&session),
         Some(SessionStatus::Running | SessionStatus::WaitingPermission)
@@ -1917,14 +1930,23 @@ fn spawn_pending_handoff_manager(hub: &Arc<Hub>) {
 }
 
 fn spawn_handoff(hub: Arc<Hub>, session: SessionId, node: String) {
+    if !hub.active_handoffs.write().unwrap().insert(session) {
+        hub_notice(
+            &hub,
+            NoticeLevel::Warning,
+            format!("A handoff of {session} is already in progress."),
+        );
+        return;
+    }
     tokio::spawn(async move {
         if let Err(error) = perform_handoff(Arc::clone(&hub), session, node.clone()).await {
             hub_notice(
                 &hub,
-                NoticeLevel::Warning,
-                format!("Could not hand off the session to {node}: {error}"),
+                NoticeLevel::Error,
+                format!("Handoff {session} to {node} failed: {error}"),
             );
         }
+        hub.active_handoffs.write().unwrap().remove(&session);
     });
 }
 
@@ -2543,7 +2565,10 @@ async fn write_client(
         writer.send_wait(Arc::clone(&entry.frame)).await?;
     }
     let ping = Arc::new(encode_frame(&EngineServerFrame::Ping)?);
-    let mut heartbeat = tokio::time::interval(HEARTBEAT_INTERVAL);
+    let mut heartbeat = tokio::time::interval_at(
+        tokio::time::Instant::now() + HEARTBEAT_INTERVAL,
+        HEARTBEAT_INTERVAL,
+    );
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
@@ -2755,6 +2780,24 @@ pub async fn send_remote_command(
     token: &str,
     command: EngineCommand,
 ) -> Result<()> {
+    send_remote_command_and_wait(endpoint, token, command, None, CONNECT_TIMEOUT)
+        .await
+        .map(|_| ())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemoteCommandResult {
+    Acknowledged,
+    Notice { level: NoticeLevel, text: String },
+}
+
+pub async fn send_remote_command_and_wait(
+    endpoint: &str,
+    token: &str,
+    command: EngineCommand,
+    notice_containing: Option<&str>,
+    wait: Duration,
+) -> Result<RemoteCommandResult> {
     let (mut stream, _) = connect_and_hello_inner(
         endpoint,
         token,
@@ -2766,19 +2809,39 @@ pub async fn send_remote_command(
     )
     .await?;
     write_frame(&mut stream, &EngineClientFrame::Command { id: 1, command }).await?;
-    tokio::time::timeout(CONNECT_TIMEOUT, async {
+    tokio::time::timeout(wait.max(CONNECT_TIMEOUT), async {
+        let mut acknowledged = false;
         loop {
             let Some(payload) = read_frame(&mut stream).await? else {
                 bail!("remote engine disconnected before acknowledging the command");
             };
             match decode_frame::<EngineServerFrame>(&payload)? {
-                EngineServerFrame::CommandAck { id: 1 } => return Ok(()),
-                EngineServerFrame::Error { message } => bail!(message),
+                EngineServerFrame::CommandAck { id: 1 } => {
+                    acknowledged = true;
+                    if notice_containing.is_none() {
+                        return Ok(RemoteCommandResult::Acknowledged);
+                    }
+                }
+                EngineServerFrame::Event {
+                    event: EngineEvent::Notice(notice),
+                    ..
+                } if notice_containing.is_some_and(|needle| notice.text.contains(needle)) => {
+                    if notice.level == NoticeLevel::Error {
+                        bail!(notice.text);
+                    }
+                    return Ok(RemoteCommandResult::Notice {
+                        level: notice.level,
+                        text: notice.text,
+                    });
+                }
+                EngineServerFrame::Error { message } if !acknowledged => bail!(message),
                 _ => {}
             }
         }
     })
-    .await?
+    .await
+    .map_err(|_| eyre!("timed out waiting for the remote daemon"))
+    .and_then(|result| result)
 }
 
 pub async fn ping_remote(endpoint: &str, token: &str) -> Result<EngineServerFrame> {
@@ -3951,15 +4014,6 @@ mod tests {
             panic!("expected hello ok");
         };
         assert!(snapshot.is_some());
-        let first = tokio::time::timeout(Duration::from_millis(150), read_frame(&mut stream))
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        assert!(matches!(
-            decode_frame::<EngineServerFrame>(&first),
-            Ok(EngineServerFrame::Ping)
-        ));
         let replay =
             tokio::time::timeout(Duration::from_millis(150), read_frame(&mut stream)).await;
         assert!(
@@ -4611,6 +4665,57 @@ mod tests {
             engine_inbox.recv().await,
             Some(EngineCommand::AddProject { root })
                 if root == Path::new("/tmp/hyperlattice-command-test")
+        ));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn send_remote_command_can_wait_for_a_matching_result_notice() {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let endpoint = format!("tcp://{}", listener.local_addr().unwrap());
+        let (server_commands, mut engine_inbox) = mpsc::unbounded_channel();
+        let (engine_outbox, engine_events) = mpsc::unbounded_channel();
+        let server = tokio::spawn(serve_remote_engine(
+            listener,
+            "token".into(),
+            NodeId::from_u128(14),
+            "test-node".into(),
+            EngineHandle {
+                commands: server_commands,
+                events: engine_events,
+            },
+        ));
+        tokio::spawn(async move {
+            assert!(matches!(
+                engine_inbox.recv().await,
+                Some(EngineCommand::AddProject { .. })
+            ));
+            engine_outbox
+                .send(EngineEvent::Notice(Notice {
+                    level: NoticeLevel::Success,
+                    text: "handoff-result".into(),
+                }))
+                .unwrap();
+        });
+        let result = send_remote_command_and_wait(
+            &endpoint,
+            "token",
+            EngineCommand::AddProject {
+                root: PathBuf::from("/tmp/hyperlattice-command-test"),
+            },
+            Some("handoff-result"),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            result,
+            RemoteCommandResult::Notice {
+                level: NoticeLevel::Success,
+                ..
+            }
         ));
         server.abort();
     }

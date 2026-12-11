@@ -133,7 +133,12 @@ pub enum DaemonCommand {
         session: Option<String>,
     },
     #[command(about = "Hand off an idle local session to a federated daemon node")]
-    Handoff { session: SessionId, node: String },
+    Handoff {
+        session: SessionId,
+        node: String,
+        #[arg(long, help = "Wait for the daemon to report the handoff result")]
+        wait: bool,
+    },
     #[command(about = "Choose the least-loaded daemon node matching placement constraints")]
     Place {
         #[command(flatten)]
@@ -487,7 +492,11 @@ fn tailscale_dns_names(status: &str) -> Vec<String> {
         .into_iter()
         .flat_map(|peers| peers.values())
         .filter(|peer| peer.get("Online").and_then(serde_json::Value::as_bool) != Some(false))
-        .filter_map(|peer| peer.get("DNSName").and_then(serde_json::Value::as_str))
+        .filter_map(|peer| {
+            let host = peer.get("HostName").and_then(serde_json::Value::as_str);
+            let dns = peer.get("DNSName").and_then(serde_json::Value::as_str);
+            host.filter(|name| !name.is_empty()).or(dns)
+        })
         .map(|name| name.trim_end_matches('.').to_owned())
         .filter(|name| valid_peer_name(name))
         .collect();
@@ -496,10 +505,11 @@ fn tailscale_dns_names(status: &str) -> Vec<String> {
     names
 }
 
-fn discovered_tailscale_hosts() -> Vec<String> {
-    let Ok(output) = std::process::Command::new("tailscale")
+async fn discovered_tailscale_hosts() -> Vec<String> {
+    let Ok(output) = tokio::process::Command::new("tailscale")
         .args(["status", "--json"])
         .output()
+        .await
     else {
         return Vec::new();
     };
@@ -511,9 +521,9 @@ fn discovered_tailscale_hosts() -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn discovered_daemon_hosts() -> Vec<String> {
+async fn discovered_daemon_hosts() -> Vec<String> {
     let mut hosts = discovered_ssh_hosts();
-    hosts.extend(discovered_tailscale_hosts());
+    hosts.extend(discovered_tailscale_hosts().await);
     hosts.sort();
     hosts.dedup();
     hosts
@@ -568,7 +578,7 @@ async fn probe_ssh_daemon(name: String) -> Option<DiscoveredPeer> {
 async fn discover_ssh_daemons(paths: &Paths, add: bool, json_output: bool) -> Result<()> {
     use futures_util::StreamExt as _;
 
-    let hosts = discovered_daemon_hosts();
+    let hosts = discovered_daemon_hosts().await;
     if hosts.is_empty() {
         println!("no SSH host aliases or online Tailscale peers found");
         return Ok(());
@@ -1030,18 +1040,28 @@ pub async fn run(paths: &Paths, adopt: bool, command: DaemonCommand) -> Result<(
             }
             Ok(())
         }
-        DaemonCommand::Handoff { session, node } => {
+        DaemonCommand::Handoff {
+            session,
+            node,
+            wait,
+        } => {
             let file = read_file(paths)?;
-            remote::send_remote_command(
+            let result = remote::send_remote_command_and_wait(
                 &file.endpoint,
                 &file.token,
                 hl_core::EngineCommand::HandoffSession {
                     session,
                     node: node.clone(),
                 },
+                wait.then(|| session.to_string()).as_deref(),
+                Duration::from_secs(600),
             )
             .await?;
-            println!("handoff of {session} to {node} requested");
+            if wait && matches!(result, remote::RemoteCommandResult::Notice { .. }) {
+                println!("handoff of {session} to {node} completed");
+            } else {
+                println!("handoff of {session} to {node} requested");
+            }
             Ok(())
         }
         DaemonCommand::Place { placement, json } => {
@@ -1119,12 +1139,12 @@ mod tests {
     fn tailscale_discovery_uses_online_peer_dns_names() {
         let status = r#"{
             "Peer": {
-                "one": {"DNSName":"builder.tailnet.ts.net.","Online":true},
+                "one": {"HostName":"builder","DNSName":"builder.tailnet.ts.net.","Online":true},
                 "two": {"DNSName":"offline.tailnet.ts.net.","Online":false},
                 "three": {"DNSName":"bad name.tailnet.ts.net.","Online":true}
             }
         }"#;
-        assert_eq!(tailscale_dns_names(status), vec!["builder.tailnet.ts.net"]);
+        assert_eq!(tailscale_dns_names(status), vec!["builder"]);
     }
 
     #[test]

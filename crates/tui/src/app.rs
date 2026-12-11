@@ -4092,48 +4092,6 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                     purpose: Purpose::HandoffSession(session),
                 })];
             };
-            let node = if node == "auto" {
-                let Some(meta) = state.model.session(session) else {
-                    return vec![notice(NoticeLevel::Warning, "The session is unavailable.")];
-                };
-                let provider = state
-                    .model
-                    .account(meta.account)
-                    .map(|account| account.provider.slug().to_owned());
-                let repository = state
-                    .model
-                    .project(meta.project)
-                    .map(|project| project.name.clone());
-                let nodes: Vec<_> = state
-                    .model
-                    .remote_peers
-                    .values()
-                    .filter(|peer| peer.connected)
-                    .filter_map(|peer| {
-                        Some(hl_core::NodeStatus {
-                            node: peer.node,
-                            name: hl_core::NodeName::new(&peer.name),
-                            capabilities: peer.capabilities.clone()?,
-                            load: peer.load.clone().unwrap_or_default(),
-                            online: true,
-                        })
-                    })
-                    .collect();
-                let constraints = hl_core::PlacementConstraints {
-                    provider,
-                    repository,
-                    ..hl_core::PlacementConstraints::default()
-                };
-                let Some(node) = hl_core::place_node(&nodes, &constraints) else {
-                    return vec![notice(
-                        NoticeLevel::Warning,
-                        "No online federated node has capacity for this session's provider and project.",
-                    )];
-                };
-                node.name.to_string()
-            } else {
-                node
-            };
             vec![
                 Action::Effect(Effect::Engine(EngineCommand::HandoffSession {
                     session,
@@ -7491,51 +7449,15 @@ mod tests {
     }
 
     #[test]
-    fn handoff_auto_selects_a_compatible_node_with_capacity() {
+    fn handoff_auto_delegates_placement_to_the_daemon() {
         let mut state = booted(120, 30);
         let session = state.model.active.expect("active session");
-        let meta = state.model.session(session).unwrap();
-        let provider = state
-            .model
-            .account(meta.account)
-            .unwrap()
-            .provider
-            .slug()
-            .to_owned();
-        let repository = state.model.project(meta.project).unwrap().name.clone();
-        let capabilities = hl_core::NodeCapabilities {
-            repositories: vec![repository],
-            providers: vec![provider.clone()],
-            max_concurrency: 4,
-            ..hl_core::NodeCapabilities::default()
-        };
-        for (node, name, active_turns) in [
-            (hl_core::NodeId::from_u128(91), "busy", 4_usize),
-            (hl_core::NodeId::from_u128(92), "mars", 0_usize),
-        ] {
-            update(
-                &mut state,
-                Action::Engine(EngineEvent::PeerNode {
-                    node,
-                    name: name.into(),
-                    connected: true,
-                    sessions: Vec::new(),
-                    capabilities: Some(capabilities.clone()),
-                    load: Some(hl_core::NodeLoad {
-                        active_turns,
-                        sessions: 1,
-                        provider_headroom: [(provider.clone(), 1.0)].into_iter().collect(),
-                        ..hl_core::NodeLoad::default()
-                    }),
-                }),
-            );
-        }
         type_text(&mut state, "/handoff auto");
         assert_eq!(
             press(&mut state, "enter"),
             vec![Effect::Engine(EngineCommand::HandoffSession {
                 session,
-                node: "mars".into(),
+                node: "auto".into(),
             })],
             "{}",
             render(&state)
