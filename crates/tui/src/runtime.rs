@@ -1240,6 +1240,7 @@ fn shell_operation(
             cols,
             host,
             requirements,
+            scrollback,
         } => {
             let mux_host = match host {
                 Some(host) => Some(ShellHost::Remote(host)),
@@ -1255,6 +1256,7 @@ fn shell_operation(
                     cwd,
                     rows,
                     cols,
+                    scrollback,
                     actions.clone(),
                     paths.clone(),
                     SHELL_INPUT_QUEUE_CHUNKS,

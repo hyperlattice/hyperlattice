@@ -1211,9 +1211,12 @@ dependencies = [
  "hashbrown 0.17.2",
  "lz4_flex",
  "nix 0.32.0",
+ "parking_lot",
  "portable-pty",
+ "rustix",
  "serde",
  "serde_json",
+ "smallvec",
  "stats_alloc",
  "tempfile",
  "tokio",
@@ -3890,6 +3893,7 @@ version = "0.15.0"
 dependencies = [
  "arrayvec",
  "memchr",
+ "smallvec",
 ]
 
 [[package]]

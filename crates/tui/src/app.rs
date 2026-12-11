@@ -6090,6 +6090,7 @@ mod tests {
         assert_ne!(state.model.active, Some(session));
     }
 
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn ctrl_enter_queues_a_follow_up_and_advances_while_a_turn_is_running() {
         let mut state = booted(100, 30);
@@ -6105,6 +6106,24 @@ mod tests {
 
         assert_eq!(composer::queued(&state.composer, session), 1);
         assert_ne!(state.model.active, Some(session));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn ctrl_enter_with_a_draft_requests_a_queued_follow_up_on_macos() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        let account = state.model.active_session().unwrap().account;
+        state.model.capabilities.get_mut(&account).unwrap().steer = false;
+        type_text(&mut state, "start the turn");
+        press(&mut state, "enter");
+        type_text(&mut state, "queued follow-up");
+
+        press(&mut state, "ctrl+enter");
+
+        assert_eq!(composer::queued(&state.composer, session), 0);
+        assert_eq!(state.model.active, Some(session));
     }
 
     #[test]

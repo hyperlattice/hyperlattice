@@ -274,6 +274,7 @@ pub(crate) fn open_remote_shell(
     cwd: Option<PathBuf>,
     rows: u16,
     cols: u16,
+    scrollback: usize,
     actions: ActionSender,
     paths: Paths,
     queue_chunks: usize,
@@ -329,6 +330,7 @@ pub(crate) fn open_remote_shell(
         paths,
         task_shared,
         flow,
+        scrollback,
     ));
     RemoteShell {
         input: Some(input),
@@ -588,6 +590,7 @@ async fn connect_remote(
     resume_output_offset: Option<u64>,
     shared: &Arc<RemoteShared>,
     paths: &Paths,
+    scrollback: usize,
 ) -> eyre::Result<(
     Arc<MuxClient>,
     OutputSubscription,
@@ -709,7 +712,7 @@ async fn connect_remote(
                     ShellHost::Remote(_) => host_label.clone(),
                 }),
                 scrollback: match host {
-                    ShellHost::Local => None,
+                    ShellHost::Local => Some(scrollback),
                     ShellHost::Remote(_) => Some(0),
                 },
                 rows: Some(rows),
@@ -1109,6 +1112,7 @@ async fn remote_shell_task(
     paths: Paths,
     shared: Arc<RemoteShared>,
     flow: Arc<ShellFlow>,
+    scrollback: usize,
 ) {
     let mut warmed_auto_client = None;
     let host = if matches!(&host, ShellHost::Remote(name) if name == "auto") {
@@ -1175,6 +1179,7 @@ async fn remote_shell_task(
             resume_output_offset,
             &shared,
             &paths,
+            scrollback,
         )
         .await;
         drop(keep_auto_probe_warm);
@@ -1488,6 +1493,7 @@ mod tests {
             paths,
             Arc::new(RemoteShared::new(24, 80)),
             Arc::new(ShellFlow::new()),
+            2000,
         )
         .await;
 

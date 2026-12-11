@@ -32,6 +32,8 @@
 use core::mem::MaybeUninit;
 use core::str;
 
+use smallvec::SmallVec;
+
 #[cfg(not(feature = "std"))]
 use arrayvec::ArrayVec;
 
@@ -55,18 +57,18 @@ const MAX_OSC_RAW: usize = 4096;
 pub struct Parser<const OSC_RAW_BUF_SIZE: usize = MAX_OSC_RAW> {
     state: State,
     intermediates: [u8; MAX_INTERMEDIATES],
-    intermediate_idx: usize,
+    intermediate_idx: u8,
     params: Params,
     param: u16,
     #[cfg(not(feature = "std"))]
     osc_raw: ArrayVec<u8, OSC_RAW_BUF_SIZE>,
     #[cfg(feature = "std")]
     osc_raw: Vec<u8>,
-    osc_params: [(usize, usize); MAX_OSC_PARAMS],
-    osc_num_params: usize,
+    osc_params: SmallVec<[(u32, u32); 2]>,
+    osc_num_params: u8,
     ignoring: bool,
     partial_utf8: [u8; 4],
-    partial_utf8_len: usize,
+    partial_utf8_len: u8,
 }
 
 fn printable_ascii_len(bytes: &[u8]) -> usize {
@@ -125,7 +127,7 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
 
     #[inline]
     fn intermediates(&self) -> &[u8] {
-        &self.intermediates[..self.intermediate_idx]
+        &self.intermediates[..usize::from(self.intermediate_idx)]
     }
 
     /// Advance the parser state.
@@ -561,10 +563,10 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
 
     #[inline]
     fn action_collect(&mut self, byte: u8) {
-        if self.intermediate_idx == MAX_INTERMEDIATES {
+        if usize::from(self.intermediate_idx) == MAX_INTERMEDIATES {
             self.ignoring = true;
         } else {
-            self.intermediates[self.intermediate_idx] = byte;
+            self.intermediates[usize::from(self.intermediate_idx)] = byte;
             self.intermediate_idx += 1;
         }
     }
@@ -614,22 +616,20 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
     /// Add OSC param separator.
     #[inline]
     fn action_osc_put_param(&mut self) {
-        let idx = self.osc_raw.len();
+        let idx = self.osc_raw.len() as u32;
 
-        let param_idx = self.osc_num_params;
-        match param_idx {
-            // First param is special - 0 to current byte index.
-            0 => self.osc_params[param_idx] = (0, idx),
-
-            // Only process up to MAX_OSC_PARAMS.
-            MAX_OSC_PARAMS => return,
-
-            // All other params depend on previous indexing.
-            _ => {
-                let prev = self.osc_params[param_idx - 1];
-                let begin = prev.1;
-                self.osc_params[param_idx] = (begin, idx);
-            },
+        let param_idx = usize::from(self.osc_num_params);
+        if param_idx == MAX_OSC_PARAMS {
+            return;
+        }
+        if self.osc_params.len() <= param_idx {
+            self.osc_params.resize(param_idx + 1, (0, 0));
+        }
+        if param_idx == 0 {
+            self.osc_params[param_idx] = (0, idx);
+        } else {
+            let begin = self.osc_params[param_idx - 1].1;
+            self.osc_params[param_idx] = (begin, idx);
         }
 
         self.osc_num_params += 1;
@@ -643,13 +643,16 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
                 return;
             }
         }
-        self.osc_raw.push(byte);
+        if self.osc_raw.len() < u32::MAX as usize {
+            self.osc_raw.push(byte);
+        }
     }
 
     fn osc_end<P: Perform>(&mut self, performer: &mut P, byte: u8) {
         self.action_osc_put_param();
         self.osc_dispatch(performer, byte);
         self.osc_raw.clear();
+        self.osc_params.clear();
         self.osc_num_params = 0;
     }
 
@@ -671,13 +674,15 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
         let mut slices: [MaybeUninit<&[u8]>; MAX_OSC_PARAMS] =
             unsafe { MaybeUninit::uninit().assume_init() };
 
-        for (i, slice) in slices.iter_mut().enumerate().take(self.osc_num_params) {
+        for (i, slice) in slices.iter_mut().enumerate().take(usize::from(self.osc_num_params)) {
             let indices = self.osc_params[i];
-            *slice = MaybeUninit::new(&self.osc_raw[indices.0..indices.1]);
+            *slice = MaybeUninit::new(
+                &self.osc_raw[indices.0 as usize..indices.1 as usize],
+            );
         }
 
         unsafe {
-            let num_params = self.osc_num_params;
+            let num_params = usize::from(self.osc_num_params);
             let params = &slices[..num_params] as *const [MaybeUninit<&[u8]>] as *const [&[u8]];
             performer.osc_dispatch(&*params, byte == 0x07);
         }
@@ -701,6 +706,7 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
             0x5B => self.state = State::CsiEntry,
             0x5D => {
                 self.osc_raw.clear();
+                self.osc_params.clear();
                 self.osc_num_params = 0;
                 self.state = State::OscString;
             },
@@ -768,10 +774,11 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
                         } else {
                             // Process bytes cut off by the buffer end.
                             let extra_bytes = num_bytes - valid_bytes;
-                            let partial_len = self.partial_utf8_len + extra_bytes;
-                            self.partial_utf8[self.partial_utf8_len..partial_len]
+                            let partial_start = usize::from(self.partial_utf8_len);
+                            let partial_len = partial_start + extra_bytes;
+                            self.partial_utf8[partial_start..partial_len]
                                 .copy_from_slice(&bytes[valid_bytes..valid_bytes + extra_bytes]);
-                            self.partial_utf8_len = partial_len;
+                            self.partial_utf8_len = partial_len as u8;
                             num_bytes
                         }
                     },
@@ -784,13 +791,13 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
     #[inline]
     fn advance_partial_utf8<P: Perform>(&mut self, performer: &mut P, bytes: &[u8]) -> usize {
         // Try to copy up to 3 more characters, to ensure the codepoint is complete.
-        let old_bytes = self.partial_utf8_len;
+        let old_bytes = usize::from(self.partial_utf8_len);
         let to_copy = bytes.len().min(self.partial_utf8.len() - old_bytes);
         self.partial_utf8[old_bytes..old_bytes + to_copy].copy_from_slice(&bytes[..to_copy]);
-        self.partial_utf8_len += to_copy;
+        self.partial_utf8_len = (old_bytes + to_copy) as u8;
 
         // Parse the unicode character.
-        match str::from_utf8(&self.partial_utf8[..self.partial_utf8_len]) {
+        match str::from_utf8(&self.partial_utf8[..usize::from(self.partial_utf8_len)]) {
             // If the entire buffer is valid, use the first character and continue parsing.
             Ok(parsed) => {
                 let c = unsafe { parsed.chars().next().unwrap_unchecked() };
