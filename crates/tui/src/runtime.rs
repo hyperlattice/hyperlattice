@@ -38,6 +38,8 @@ use std::io::{self, BufRead, Read, Stdout, Write, stdout};
 #[cfg(unix)]
 use std::os::fd::AsFd;
 #[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -62,6 +64,110 @@ const VERIFICATION_SHELL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 static KEYBOARD_ENHANCED: AtomicBool = AtomicBool::new(false);
 static TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+fn valid_prompt_stash_blob_path(relative: &Path) -> bool {
+    !relative.is_absolute()
+        && relative.parent() == Some(Path::new("prompt-stash-images"))
+        && relative
+            .components()
+            .all(|component| matches!(component, std::path::Component::Normal(_)))
+}
+
+fn prompt_stash_blob_digest_matches(relative: &Path, bytes: &[u8]) -> bool {
+    relative
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .is_some_and(|stem| stem == composer::hex_digest(bytes))
+}
+
+fn write_prompt_stash_blobs(
+    blobs: &HashMap<PathBuf, Vec<u8>>,
+    data: &Path,
+) -> Result<Vec<PathBuf>, String> {
+    let mut persisted = Vec::new();
+    for (relative, bytes) in blobs {
+        if !valid_prompt_stash_blob_path(relative)
+            || !prompt_stash_blob_digest_matches(relative, bytes)
+        {
+            return Err(format!(
+                "Stashed image path {} is not safe",
+                relative.display()
+            ));
+        }
+        let path = data.join(relative);
+        let existing_matches = std::fs::metadata(&path)
+            .map(|metadata| metadata.len() == bytes.len() as u64)
+            .unwrap_or(false)
+            && std::fs::read(&path)
+                .map(|existing| existing.as_slice() == bytes.as_slice())
+                .unwrap_or(false);
+        if existing_matches {
+            persisted.push(relative.clone());
+            continue;
+        }
+        let parent = path
+            .parent()
+            .ok_or_else(|| "Stashed image path has no parent".to_owned())?;
+        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        #[cfg(unix)]
+        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
+            .map_err(|error| error.to_string())?;
+        let mut temporary =
+            tempfile::NamedTempFile::new_in(parent).map_err(|error| error.to_string())?;
+        temporary
+            .write_all(bytes)
+            .and_then(|()| temporary.as_file().sync_all())
+            .map_err(|error| error.to_string())?;
+        temporary
+            .persist(&path)
+            .map_err(|error| error.error.to_string())?;
+        persisted.push(relative.clone());
+    }
+    Ok(persisted)
+}
+
+fn read_prompt_stash_image(root: &Path, image: &crate::prefs::StashedImage) -> Option<Vec<u8>> {
+    if !valid_prompt_stash_blob_path(&image.file) {
+        return None;
+    }
+    let data = std::fs::read(root.join(&image.file)).ok()?;
+    if data.len() as u64 == image.size_bytes && prompt_stash_blob_digest_matches(&image.file, &data)
+    {
+        Some(data)
+    } else {
+        None
+    }
+}
+
+fn prune_prompt_stash_images(prefs: &Prefs, data: &Path) -> Result<(), String> {
+    let keep: std::collections::HashSet<PathBuf> = prefs
+        .prompt_stash
+        .iter()
+        .flat_map(|entry| entry.images.iter())
+        .map(|image| image.file.clone())
+        .collect();
+    let directory = data.join("prompt-stash-images");
+    let entries = match std::fs::read_dir(&directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.to_string()),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|error| error.to_string())?;
+        if !entry
+            .file_type()
+            .map_err(|error| error.to_string())?
+            .is_file()
+        {
+            continue;
+        }
+        let relative = PathBuf::from("prompt-stash-images").join(entry.file_name());
+        if !keep.contains(&relative) {
+            std::fs::remove_file(entry.path()).map_err(|error| error.to_string())?;
+        }
+    }
+    Ok(())
+}
 
 pub(crate) fn enter_terminal() -> io::Result<Terminal<BatchBackend<Stdout>>> {
     enter_modes()?;
@@ -756,11 +862,52 @@ async fn event_loop(
                 Effect::ClearPromptHistory => prompt_history::clear(&paths.prompt_history())
                     .err()
                     .map(|error| format!("Could not clear prompt history: {error}")),
-                Effect::SavePrefs => state
-                    .prefs()
-                    .save(&paths.prefs())
-                    .err()
-                    .map(|error| format!("Could not save preferences: {error}")),
+                Effect::ReadPromptStashImages(entry) => {
+                    let root = paths.data.clone();
+                    let actions = actions.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let mut images = Vec::new();
+                        let mut missing = 0;
+                        for image in &entry.images {
+                            match read_prompt_stash_image(&root, image) {
+                                Some(data) => images.push(hl_core::Attachment::Image {
+                                    mime: image.mime.clone(),
+                                    data,
+                                }),
+                                None => missing += 1,
+                            }
+                        }
+                        let _ = actions.send(Action::Composer(composer::Msg::StashRestoreReady {
+                            entry,
+                            images,
+                            missing,
+                        }));
+                    });
+                    None
+                }
+                Effect::PrunePromptStashImages => {
+                    prune_prompt_stash_images(&state.prefs(), &paths.data)
+                        .err()
+                        .map(|error| format!("Could not clean up stashed images: {error}"))
+                }
+                Effect::SavePrefs => {
+                    let write_result = write_prompt_stash_blobs(
+                        composer::prompt_stash_blobs(&state.composer),
+                        &paths.data,
+                    );
+                    match write_result {
+                        Err(error) => Some(format!("Could not save stashed images: {error}")),
+                        Ok(persisted) => {
+                            let result = state.prefs().save(&paths.prefs());
+                            if result.is_ok() {
+                                composer::clear_prompt_stash_blobs(&mut state.composer, &persisted);
+                            }
+                            result
+                                .err()
+                                .map(|error| format!("Could not save preferences: {error}"))
+                        }
+                    }
+                }
                 Effect::ReadProviderVersions => {
                     for provider in ProviderId::ALL {
                         let actions = actions.clone();
@@ -3591,5 +3738,111 @@ mod attention_alert_tests {
         assert!(bytes.starts_with(b"\x07"));
         assert!(bytes.windows(5).any(|window| window == b"\x1b]777"));
         assert!(!bytes.windows(4).any(|window| window == b"\x1b]9;"));
+    }
+}
+
+#[cfg(test)]
+mod prompt_stash_blob_tests {
+    use super::*;
+    use crate::prefs::PromptStashEntry;
+    use crate::prefs::StashedImage;
+
+    #[test]
+    fn prompt_stash_blobs_are_written_content_addressed_and_reused() {
+        let directory = tempfile::tempdir().unwrap();
+        let bytes = vec![1, 2, 3];
+        let relative = PathBuf::from("prompt-stash-images")
+            .join(format!("{}.png", composer::hex_digest(&bytes)));
+        let mut blobs = HashMap::new();
+        blobs.insert(relative.clone(), bytes);
+        let persisted = write_prompt_stash_blobs(&blobs, directory.path()).unwrap();
+        assert_eq!(persisted, vec![relative.clone()]);
+        assert_eq!(
+            std::fs::read(directory.path().join(&relative)).unwrap(),
+            [1, 2, 3]
+        );
+        assert_eq!(
+            write_prompt_stash_blobs(&blobs, directory.path()).unwrap(),
+            vec![relative]
+        );
+    }
+
+    #[test]
+    fn prompt_stash_blob_paths_reject_traversal() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut blobs = HashMap::new();
+        for path in [
+            "../escape.png",
+            "other.txt",
+            "prompt-stash-images/nested/blob.png",
+        ] {
+            blobs.clear();
+            blobs.insert(PathBuf::from(path), vec![1]);
+            assert!(write_prompt_stash_blobs(&blobs, directory.path()).is_err());
+        }
+    }
+
+    #[test]
+    fn corrupt_prompt_stash_blobs_are_rewritten_and_not_read() {
+        let directory = tempfile::tempdir().unwrap();
+        let bytes = vec![1, 2, 3];
+        let relative = PathBuf::from("prompt-stash-images")
+            .join(format!("{}.png", composer::hex_digest(&bytes)));
+        let mut blobs = HashMap::new();
+        blobs.insert(relative.clone(), bytes.clone());
+        write_prompt_stash_blobs(&blobs, directory.path()).unwrap();
+
+        std::fs::write(directory.path().join(&relative), [0, 0, 0]).unwrap();
+        write_prompt_stash_blobs(&blobs, directory.path()).unwrap();
+        assert_eq!(
+            std::fs::read(directory.path().join(&relative)).unwrap(),
+            bytes
+        );
+
+        let image = StashedImage {
+            mime: "image/png".into(),
+            file: relative,
+            size_bytes: bytes.len() as u64,
+        };
+        assert_eq!(
+            read_prompt_stash_image(directory.path(), &image),
+            Some(bytes)
+        );
+        std::fs::write(directory.path().join(&image.file), [0, 0, 0]).unwrap();
+        assert_eq!(read_prompt_stash_image(directory.path(), &image), None);
+    }
+
+    #[test]
+    fn prompt_stash_reads_reject_paths_outside_the_blob_directory() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join("other.bin"), [1]).unwrap();
+        let image = StashedImage {
+            mime: "image/png".into(),
+            file: PathBuf::from("other.bin"),
+            size_bytes: 1,
+        };
+        assert_eq!(read_prompt_stash_image(directory.path(), &image), None);
+    }
+
+    #[test]
+    fn pruning_removes_only_unreferenced_prompt_stash_images() {
+        let directory = tempfile::tempdir().unwrap();
+        let image_dir = directory.path().join("prompt-stash-images");
+        std::fs::create_dir_all(&image_dir).unwrap();
+        std::fs::write(image_dir.join("keep.png"), [1]).unwrap();
+        std::fs::write(image_dir.join("orphan.png"), [2]).unwrap();
+        let mut prefs = Prefs::default();
+        prefs.prompt_stash.push(PromptStashEntry {
+            text: "image".into(),
+            images: vec![StashedImage {
+                mime: "image/png".into(),
+                file: PathBuf::from("prompt-stash-images/keep.png"),
+                size_bytes: 1,
+            }],
+            ..PromptStashEntry::default()
+        });
+        prune_prompt_stash_images(&prefs, directory.path()).unwrap();
+        assert!(image_dir.join("keep.png").exists());
+        assert!(!image_dir.join("orphan.png").exists());
     }
 }

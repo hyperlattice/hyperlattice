@@ -613,6 +613,7 @@ const DEFAULTS: &[(&str, &str, Option<&str>, Option<&str>)] = &[
         None,
         Some("composerFocus"),
     ),
+    ("ctrl+s", "composer.stash", None, Some("composerFocus")),
     (
         "ctrl+enter",
         "composer.steerQueued",
