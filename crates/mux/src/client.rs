@@ -247,11 +247,7 @@ impl MuxClient {
         match connect_ssh_once(endpoint).await {
             Ok(client) => Ok(client),
             Err(error) => {
-                if !matches!(
-                    discover_ssh_token(endpoint).await,
-                    Err(SshDiscoveryError::Unavailable)
-                ) || !start_ssh_server(endpoint).await
-                {
+                if !start_ssh_server(endpoint).await {
                     return Err(error);
                 }
                 let mut token = None;
