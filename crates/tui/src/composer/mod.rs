@@ -4,15 +4,14 @@ use crate::keymap::Keymap;
 use crate::layout::Layout;
 use crate::model::Model;
 use crate::picker::{Item, Kind, Purpose, SettingKind, Spec};
-use crate::prefs::{Prefs, Preset, StoredPromptAttachment, StoredPromptStash, Template};
+use crate::prefs::{Prefs, Preset, PromptStashEntry, StashedImage, Template};
 use crate::prompt_history;
 use crate::theme::Role;
 use crate::{paths, ui};
-use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use chrono::{DateTime, Duration, Utc};
 use hl_core::{
-    AccountId, Attachment, EngineCommand, Notice, NoticeLevel, SessionId, SessionSetting,
-    SessionStatus,
+    Attachment, EngineCommand, Notice, NoticeLevel, SessionId, SessionSetting, SessionStatus,
+    fold_search_text,
 };
 use ratatui::buffer::{Buffer, Cell};
 use ratatui::crossterm::event::{
@@ -22,6 +21,7 @@ use ratatui::layout::{Margin, Rect};
 use ratatui::style::Style;
 use ratatui::widgets::{Block, BorderType, Borders, Widget};
 use ratatui_textarea::{CursorMove, TextArea, WrapMode};
+use sha2::{Digest, Sha256};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
@@ -46,7 +46,6 @@ pub struct State {
     input: TextArea<'static>,
     attachments: Vec<Attachment>,
     queues: HashMap<SessionId, VecDeque<Prompt>>,
-    stashes: HashMap<Option<AccountId>, VecDeque<StashedPrompt>>,
     drafts: HashMap<SessionId, Draft>,
     session: Option<SessionId>,
     slash: Option<usize>,
@@ -66,6 +65,9 @@ pub struct State {
     saved_prompts: VecDeque<String>,
     save_prompts: bool,
     templates: Vec<Template>,
+    prompt_stash: VecDeque<PromptStashEntry>,
+    prompt_stash_blobs: HashMap<PathBuf, Vec<u8>>,
+    pending_stash_restore: bool,
     pending_template: Option<String>,
     suppress_input_shortcuts: bool,
     input_revision: u64,
@@ -112,17 +114,15 @@ struct Prompt {
 }
 
 #[derive(Clone, Debug)]
-struct StashedPrompt {
-    prompt: Prompt,
-    original: Option<TextArea<'static>>,
-}
-
-#[derive(Clone, Debug)]
 pub enum Msg {
     Command(Command),
     Key(KeyEvent),
     Mouse(MouseEvent),
     Paste(String),
+    LargePaste {
+        path: PathBuf,
+        bytes: usize,
+    },
     InsertText(String),
     SetText(String),
     ExternalEdited(String),
@@ -132,14 +132,20 @@ pub enum Msg {
         session: SessionId,
         paths: Vec<String>,
     },
+    StashRestoreReady {
+        entry: PromptStashEntry,
+        images: Vec<Attachment>,
+        missing: usize,
+    },
+    ValidatedAttachments {
+        session: SessionId,
+        existing: Vec<PathBuf>,
+        missing: Vec<PathBuf>,
+    },
     TurnEnded(SessionId),
     TurnCancelled(SessionId),
     PromptHistoryLoaded(Vec<String>),
     Attach(Attachment),
-    AttachTo {
-        session: Option<SessionId>,
-        attachment: Attachment,
-    },
     Picked {
         tag: String,
         value: String,
@@ -149,19 +155,17 @@ pub enum Msg {
 pub fn commands() -> Vec<CommandSpec> {
     [
         ("composer.clear", "Composer: clear the input"),
+        ("composer.stash", "Composer: stash or restore the input"),
         ("composer.paste", "Composer: paste from the clipboard"),
         (
             "composer.pasteInline",
-            "Composer: paste large clipboard text inline",
-        ),
-        (
-            "composer.stash",
-            "Composer: stash or restore the current draft",
+            "Composer: paste inline without a file attachment",
         ),
         (
             "composer.sendNext",
             "Composer: send and go to the next chat",
         ),
+        ("composer.attach", "Composer: attach a file or folder"),
         ("composer.account", "Composer: switch active account"),
         ("composer.model", "Composer: choose a model"),
         (
@@ -225,6 +229,14 @@ pub fn commands() -> Vec<CommandSpec> {
         ),
         ("composer.queue", "Composer: queue a follow-up prompt"),
         (
+            "composer.steerQueued",
+            "Composer: send the oldest queued follow-up now",
+        ),
+        (
+            "composer.queueMove",
+            "Composer: reorder queued follow-up prompts",
+        ),
+        (
             "composer.research",
             "Composer: research a topic with math and diagrams",
         ),
@@ -240,67 +252,6 @@ pub fn commands() -> Vec<CommandSpec> {
     .collect()
 }
 
-fn persist_attachment(attachment: &Attachment) -> StoredPromptAttachment {
-    match attachment {
-        Attachment::File(path) => StoredPromptAttachment {
-            file: Some(path.clone()),
-            ..StoredPromptAttachment::default()
-        },
-        Attachment::Image { mime, data } => StoredPromptAttachment {
-            image_mime: Some(mime.clone()),
-            image_data: Some(BASE64.encode(data)),
-            ..StoredPromptAttachment::default()
-        },
-    }
-}
-
-fn restore_attachment(stored: &StoredPromptAttachment) -> Option<Attachment> {
-    if let Some(path) = &stored.file {
-        return Some(Attachment::File(path.clone()));
-    }
-    let mime = stored.image_mime.clone()?;
-    let data = BASE64.decode(stored.image_data.as_ref()?).ok()?;
-    Some(Attachment::Image { mime, data })
-}
-
-fn persist_stash(account: Option<AccountId>, stashed: &StashedPrompt) -> StoredPromptStash {
-    StoredPromptStash {
-        account,
-        text: stashed.prompt.text.clone(),
-        attachments: stashed
-            .prompt
-            .attachments
-            .iter()
-            .map(persist_attachment)
-            .collect(),
-        expand_shortcuts: stashed.prompt.expand_shortcuts,
-        original: stashed
-            .original
-            .as_ref()
-            .map(|original| original.lines().join("\n")),
-    }
-}
-
-fn restore_stashed_record(stored: &StoredPromptStash) -> StashedPrompt {
-    let original = stored.original.as_ref().map(|text| {
-        let mut input = TextArea::default();
-        input.insert_str(text);
-        input
-    });
-    StashedPrompt {
-        prompt: Prompt {
-            text: stored.text.clone(),
-            attachments: stored
-                .attachments
-                .iter()
-                .filter_map(restore_attachment)
-                .collect(),
-            expand_shortcuts: stored.expand_shortcuts,
-        },
-        original,
-    }
-}
-
 pub fn apply_prefs(state: &mut State, prefs: &Prefs) {
     state.vim_enabled = prefs.vim_mode;
     state.vim_mode = VimMode::Insert;
@@ -312,14 +263,7 @@ pub fn apply_prefs(state: &mut State, prefs: &Prefs) {
         state.saved_prompts.clear();
     }
     state.templates = prefs.templates.clone();
-    state.stashes.clear();
-    for stored in &prefs.stashed_prompts {
-        let stash = state.stashes.entry(stored.account).or_default();
-        stash.push_back(restore_stashed_record(stored));
-        while stash.len() > 100 {
-            stash.pop_back();
-        }
-    }
+    state.prompt_stash = prefs.prompt_stash.iter().cloned().collect();
 }
 
 pub fn write_prefs(state: &State, prefs: &mut Prefs) {
@@ -329,16 +273,7 @@ pub fn write_prefs(state: &State, prefs: &mut Prefs) {
     prefs.presets = state.presets.clone();
     prefs.save_prompt_history = state.save_prompts;
     prefs.templates = state.templates.clone();
-    let mut stashes: Vec<_> = state.stashes.iter().collect();
-    stashes.sort_by_key(|(account, _)| **account);
-    prefs.stashed_prompts = stashes
-        .into_iter()
-        .flat_map(|(account, prompts)| {
-            prompts
-                .iter()
-                .map(move |prompt| persist_stash(*account, prompt))
-        })
-        .collect();
+    prefs.prompt_stash = state.prompt_stash.iter().cloned().collect();
 }
 
 pub fn is_vim_insert(state: &State) -> bool {
@@ -378,6 +313,16 @@ pub fn queued(state: &State, session: SessionId) -> usize {
     state.queues.get(&session).map_or(0, VecDeque::len)
 }
 
+pub(crate) const LARGE_PASTE_BYTES: usize = 32 * 1024;
+
+fn format_size(bytes: usize) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
+    } else {
+        format!("{:.1} KiB", bytes as f64 / 1024.0)
+    }
+}
+
 fn submit(session: SessionId, prompt: Prompt) -> Action {
     Action::SubmitPrompt {
         session,
@@ -392,7 +337,7 @@ fn start_chat(state: &mut State, text: String) -> Vec<Action> {
     }
     let attachments = std::mem::take(&mut state.attachments);
     reset_input(state);
-    vec![Action::StartPrompt {
+    vec![Action::StartChat {
         text,
         attachments,
         select: true,
@@ -427,6 +372,104 @@ fn enqueue_with_shortcuts(
     } else {
         dispatch_prompt(state, session, prompt, cx)
     }
+}
+
+fn queue_overview(state: &State, session: Option<SessionId>) -> Vec<Action> {
+    let Some(session) = session else {
+        return vec![Action::Notify(Notice {
+            level: NoticeLevel::Info,
+            text: "Open a chat before inspecting queued follow-ups.".into(),
+        })];
+    };
+    let Some(queue) = state.queues.get(&session).filter(|queue| !queue.is_empty()) else {
+        return vec![Action::Notify(Notice {
+            level: NoticeLevel::Info,
+            text: "No follow-ups are queued. Type a message after /queue to add one.".into(),
+        })];
+    };
+    let items = queue
+        .iter()
+        .enumerate()
+        .map(|(index, prompt)| {
+            let one_line = prompt.text.split_whitespace().collect::<Vec<_>>().join(" ");
+            let summary: String = one_line.chars().take(72).collect();
+            let attachments = if prompt.attachments.is_empty() {
+                String::new()
+            } else {
+                format!(" · {} attachment(s)", prompt.attachments.len())
+            };
+            Item::new(prompt.text.clone(), format!("{}. {summary}", index + 1)).detail(format!(
+                "position {} of {}{attachments}",
+                index + 1,
+                queue.len()
+            ))
+        })
+        .collect();
+    vec![Action::OpenPicker(Spec {
+        title: "Queued follow-ups (Enter copies)".into(),
+        kind: Kind::List(items),
+        purpose: Purpose::CopyChoice,
+    })]
+}
+
+fn move_queued(state: &mut State, session: Option<SessionId>, arg: Option<String>) -> Vec<Action> {
+    let notice = |text: String| {
+        vec![Action::Notify(Notice {
+            level: NoticeLevel::Info,
+            text,
+        })]
+    };
+    let Some(session) = session else {
+        return notice("Open a chat before reordering queued follow-ups.".into());
+    };
+    let usage = "Use /queue-move <position> <up|down|new-position>.";
+    let Some(arg) = arg.filter(|arg| !arg.trim().is_empty()) else {
+        return notice(usage.into());
+    };
+    let parts = arg.split_whitespace().collect::<Vec<_>>();
+    let [from, direction] = parts.as_slice() else {
+        return notice(usage.into());
+    };
+    let Ok(from) = from.parse::<usize>() else {
+        return notice(usage.into());
+    };
+    let Some(queue) = state
+        .queues
+        .get_mut(&session)
+        .filter(|queue| !queue.is_empty())
+    else {
+        return notice("No follow-ups are queued.".into());
+    };
+    if from == 0 || from > queue.len() {
+        return notice(format!(
+            "Queued position {from} is outside 1 through {}.",
+            queue.len()
+        ));
+    }
+    let to = if direction.eq_ignore_ascii_case("up") {
+        from.saturating_sub(1)
+    } else if direction.eq_ignore_ascii_case("down") {
+        if from == queue.len() { from } else { from + 1 }
+    } else {
+        match direction.parse::<usize>() {
+            Ok(to) => to,
+            Err(_) => return notice(usage.into()),
+        }
+    };
+    if to == 0 || to > queue.len() {
+        return notice(format!(
+            "New position {to} is outside 1 through {}.",
+            queue.len()
+        ));
+    }
+    if to == from {
+        return notice(format!(
+            "Queued follow-up {from} is already in that position."
+        ));
+    }
+    let prompt = queue.remove(from - 1).expect("validated queue position");
+    queue.insert(to - 1, prompt);
+    notice(format!("Moved queued follow-up from {from} to {to}."))
 }
 
 fn send_with_shortcuts(
@@ -542,6 +585,229 @@ fn steer(state: &mut State, cx: &UpdateCx, text: String) -> Vec<Action> {
     }
 }
 
+const PROMPT_STASH_LIMIT: usize = 100;
+const PROMPT_STASH_IMAGE_BYTES_LIMIT: u64 = 80 * 1024 * 1024;
+
+pub(crate) fn hex_digest(data: &[u8]) -> String {
+    Sha256::digest(data)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn image_blob_file(mime: &str, data: &[u8]) -> PathBuf {
+    let extension = match mime.split(';').next().unwrap_or_default() {
+        "image/png" => "png",
+        "image/jpeg" | "image/jpg" => "jpg",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        _ => "bin",
+    };
+    PathBuf::from("prompt-stash-images").join(format!("{}.{extension}", hex_digest(data)))
+}
+
+fn stash_entry(
+    text: String,
+    attachments: Vec<Attachment>,
+) -> (PromptStashEntry, Vec<(PathBuf, Vec<u8>)>, u64) {
+    let mut entry = PromptStashEntry {
+        text,
+        ..PromptStashEntry::default()
+    };
+    let mut blobs = Vec::new();
+    let mut image_bytes = 0;
+    for attachment in attachments {
+        match attachment {
+            Attachment::File(path) => entry.files.push(path),
+            Attachment::Image { mime, data } => {
+                let file = image_blob_file(&mime, &data);
+                image_bytes += data.len() as u64;
+                entry.images.push(StashedImage {
+                    mime,
+                    file: file.clone(),
+                    size_bytes: data.len() as u64,
+                });
+                blobs.push((file, data));
+            }
+        }
+    }
+    (entry, blobs, image_bytes)
+}
+
+fn stash_file_attachments(entry: &PromptStashEntry) -> Vec<Attachment> {
+    entry.files.iter().cloned().map(Attachment::File).collect()
+}
+
+fn finish_restore_stash(
+    state: &mut State,
+    entry: PromptStashEntry,
+    images: Vec<Attachment>,
+    missing: usize,
+) -> Vec<Action> {
+    state.pending_stash_restore = false;
+    reset_input(state);
+    state.input.insert_str(&entry.text);
+    state.attachments = stash_file_attachments(&entry);
+    state.attachments.extend(images);
+    let text = if missing == 0 {
+        "Restored the stashed prompt.".to_owned()
+    } else {
+        format!("Restored the stashed prompt; {missing} image(s) could not be read.")
+    };
+    vec![
+        Action::Effect(Effect::SavePrefs),
+        Action::Effect(Effect::PrunePromptStashImages),
+        Action::Focus(Focus::Composer),
+        Action::Notify(Notice {
+            level: if missing == 0 {
+                NoticeLevel::Success
+            } else {
+                NoticeLevel::Warning
+            },
+            text,
+        }),
+    ]
+}
+
+fn stash_preview(entry: &PromptStashEntry) -> String {
+    let first = entry
+        .text
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .map(str::trim)
+        .unwrap_or("(attachments)");
+    let preview: String = first.chars().take(80).collect();
+    if first.chars().count() > 80 {
+        format!("{preview}…")
+    } else {
+        preview
+    }
+}
+
+pub(crate) fn prompt_stash_blobs(state: &State) -> &HashMap<PathBuf, Vec<u8>> {
+    &state.prompt_stash_blobs
+}
+
+pub(crate) fn clear_prompt_stash_blobs(state: &mut State, persisted: &[PathBuf]) {
+    for path in persisted {
+        state.prompt_stash_blobs.remove(path);
+    }
+}
+
+fn restore_stash(state: &mut State, index: usize) -> Vec<Action> {
+    let Some(entry) = state.prompt_stash.remove(index) else {
+        return vec![Action::Notify(Notice {
+            level: NoticeLevel::Info,
+            text: "That stashed prompt is no longer available.".into(),
+        })];
+    };
+    if entry.images.is_empty() {
+        return finish_restore_stash(state, entry, Vec::new(), 0);
+    }
+    state.pending_stash_restore = true;
+    vec![
+        Action::Effect(Effect::SavePrefs),
+        Action::Effect(Effect::ReadPromptStashImages(entry)),
+    ]
+}
+
+fn stash_or_restore(state: &mut State) -> Vec<Action> {
+    if state.pending_stash_restore {
+        return vec![Action::Notify(Notice {
+            level: NoticeLevel::Info,
+            text: "Restoring stashed images…".into(),
+        })];
+    }
+    if !is_empty(state) {
+        let text = state.input.lines().join("\n");
+        if text.trim().is_empty() && state.attachments.is_empty() {
+            reset_input(state);
+        } else {
+            if state.prompt_stash.len() >= PROMPT_STASH_LIMIT {
+                return vec![Action::Notify(Notice {
+                    level: NoticeLevel::Warning,
+                    text: format!(
+                        "Prompt stash is full ({PROMPT_STASH_LIMIT}); restore one before stashing another."
+                    ),
+                })];
+            }
+            let prospective_image_bytes: u64 = state
+                .attachments
+                .iter()
+                .map(|attachment| match attachment {
+                    Attachment::Image { data, .. } => data.len() as u64,
+                    Attachment::File(_) => 0,
+                })
+                .fold(0, u64::saturating_add);
+            let existing_image_bytes: u64 = state
+                .prompt_stash
+                .iter()
+                .flat_map(|entry| entry.images.iter())
+                .map(|image| image.size_bytes)
+                .fold(0, u64::saturating_add);
+            if prospective_image_bytes > 0
+                && existing_image_bytes.saturating_add(prospective_image_bytes)
+                    > PROMPT_STASH_IMAGE_BYTES_LIMIT
+            {
+                return vec![Action::Notify(Notice {
+                    level: NoticeLevel::Warning,
+                    text: "Prompt stash image storage is full; restore or send an image draft before stashing another.".into(),
+                })];
+            }
+            let attachments = std::mem::take(&mut state.attachments);
+            let (entry, blobs, _) = stash_entry(text, attachments);
+            for (file, data) in blobs {
+                state.prompt_stash_blobs.insert(file, data);
+            }
+            state.prompt_stash.push_front(entry);
+            reset_input(state);
+            return vec![
+                Action::Effect(Effect::SavePrefs),
+                Action::Notify(Notice {
+                    level: NoticeLevel::Success,
+                    text: format!("Stashed the prompt ({} saved).", state.prompt_stash.len()),
+                }),
+            ];
+        }
+    }
+    match state.prompt_stash.len() {
+        0 => vec![Action::Notify(Notice {
+            level: NoticeLevel::Info,
+            text: "No stashed prompts.".into(),
+        })],
+        1 => restore_stash(state, 0),
+        _ => {
+            let items: Vec<Item> = state
+                .prompt_stash
+                .iter()
+                .enumerate()
+                .map(|(index, entry)| {
+                    let attachments = entry.files.len() + entry.images.len();
+                    let detail = if attachments == 0 {
+                        format!("{} line(s)", entry.text.lines().count())
+                    } else {
+                        format!("{attachments} attachment(s)")
+                    };
+                    Item::new(index.to_string(), stash_preview(entry))
+                        .detail(detail)
+                        .search(&entry.text)
+                })
+                .collect();
+            vec![Action::OpenPicker(Spec {
+                title: "Restore a stashed prompt".into(),
+                kind: Kind::Search {
+                    items: items.into_iter().collect(),
+                    initial: String::new(),
+                },
+                purpose: Purpose::Module {
+                    owner: "composer",
+                    tag: "prompt_stash".into(),
+                },
+            })]
+        }
+    }
+}
+
 fn reset_input(state: &mut State) {
     state.input = TextArea::default();
     state.slash = None;
@@ -550,104 +816,6 @@ fn reset_input(state: &mut State) {
     state.vim_pending = None;
     state.last_yank = None;
     state.suppress_input_shortcuts = false;
-}
-
-fn stash_account(cx: &UpdateCx) -> Option<AccountId> {
-    cx.active_session().map(|session| session.account)
-}
-
-fn restore_stash(state: &mut State, stashed: StashedPrompt) -> Vec<Action> {
-    reset_input(state);
-    state.input.insert_str(stashed.prompt.text);
-    state.attachments = stashed.prompt.attachments;
-    state.suppress_input_shortcuts = !stashed.prompt.expand_shortcuts;
-    if let Some(original) = stashed.original {
-        state.history = Some((0, original));
-    }
-    vec![
-        Action::Focus(Focus::Composer),
-        Action::Effect(Effect::SavePrefs),
-    ]
-}
-
-fn stash_or_restore(state: &mut State, cx: &UpdateCx) -> Vec<Action> {
-    let account = stash_account(cx);
-    if !is_empty(state) {
-        let original = state.history.take().map(|(_, original)| original);
-        let prompt = Prompt {
-            text: state.input.lines().join("\n"),
-            attachments: std::mem::take(&mut state.attachments),
-            expand_shortcuts: !state.suppress_input_shortcuts,
-        };
-        reset_input(state);
-        let stash = state.stashes.entry(account).or_default();
-        stash.push_front(StashedPrompt { prompt, original });
-        while stash.len() > 100 {
-            stash.pop_back();
-        }
-        return vec![
-            Action::Effect(Effect::SavePrefs),
-            Action::Notify(Notice {
-                level: NoticeLevel::Success,
-                text: "Stashed draft. Press Ctrl+S in an empty composer to restore it.".into(),
-            }),
-        ];
-    }
-    let len = state.stashes.get(&account).map_or(0, VecDeque::len);
-    if len == 0 {
-        return vec![Action::Notify(Notice {
-            level: NoticeLevel::Info,
-            text: "No stashed drafts for this account.".into(),
-        })];
-    }
-    if len == 1 {
-        let prompt = state
-            .stashes
-            .get_mut(&account)
-            .and_then(VecDeque::pop_front)
-            .expect("one stash exists");
-        state.stashes.remove(&account);
-        return restore_stash(state, prompt);
-    }
-    let stash = state.stashes.get(&account).expect("multiple stashes exist");
-    let items: Vec<Item> = stash
-        .iter()
-        .enumerate()
-        .map(|(index, stashed)| {
-            let label = stashed
-                .prompt
-                .text
-                .lines()
-                .find(|line| !line.trim().is_empty())
-                .map(str::trim)
-                .filter(|line| !line.is_empty())
-                .unwrap_or("[attachments only]");
-            let attachments = stashed.prompt.attachments.len();
-            let item = Item::new(
-                index.to_string(),
-                label.chars().take(80).collect::<String>(),
-            );
-            if attachments == 0 {
-                item
-            } else {
-                item.detail(format!(
-                    "{attachments} attachment{}",
-                    if attachments == 1 { "" } else { "s" }
-                ))
-            }
-        })
-        .collect();
-    vec![Action::OpenPicker(Spec {
-        title: "Restore stashed draft".into(),
-        kind: Kind::Search {
-            items: items.into_iter().collect(),
-            initial: String::new(),
-        },
-        purpose: Purpose::Module {
-            owner: "composer",
-            tag: "stash".into(),
-        },
-    })]
 }
 
 fn advance_after_submit(
@@ -662,12 +830,12 @@ fn advance_after_submit(
     let submitted = actions.iter().any(|action| {
         matches!(
             action,
-            Action::StartPrompt { .. } | Action::SubmitPrompt { .. } | Action::SteerTurn { .. }
+            Action::StartChat { .. } | Action::SubmitPrompt { .. } | Action::SteerTurn { .. }
         )
     });
     if submitted || queued_prompt {
         for action in &mut actions {
-            if let Action::StartPrompt { select, .. } = action {
+            if let Action::StartChat { select, .. } = action {
                 *select = false;
             }
         }
@@ -761,55 +929,6 @@ fn mention_query(state: &State, row: usize, start: usize) -> Option<String> {
     (!query.contains(char::is_whitespace)).then_some(query)
 }
 
-fn attachment_error(
-    cx: &UpdateCx,
-    session: Option<SessionId>,
-    attachment: &Attachment,
-) -> Option<String> {
-    let session = session?;
-    let Some(meta) = cx.model.session(session) else {
-        return Some("That chat is no longer open.".into());
-    };
-    let Some(caps) = cx.model.capabilities.get(&meta.account) else {
-        return Some("This session is still connecting to its agent.".into());
-    };
-    let (supported, kind) = match attachment {
-        Attachment::Image { .. } => (caps.images, "images"),
-        Attachment::File(_) => (caps.mentions, "file attachments"),
-    };
-    (!supported).then(|| format!("This session does not accept {kind}."))
-}
-
-fn attach_to_session(
-    state: &mut State,
-    cx: &UpdateCx,
-    session: Option<SessionId>,
-    attachment: Attachment,
-) -> Vec<Action> {
-    if let Some(text) = attachment_error(cx, session, &attachment) {
-        return vec![Action::Notify(Notice {
-            level: NoticeLevel::Warning,
-            text,
-        })];
-    }
-    if session == cx.active {
-        state.attachments.push(attachment);
-    } else if let Some(session) = session {
-        state
-            .drafts
-            .entry(session)
-            .or_insert_with(|| Draft {
-                input: TextArea::default(),
-                attachments: Vec::new(),
-                history: None,
-                suppress_input_shortcuts: false,
-            })
-            .attachments
-            .push(attachment);
-    }
-    Vec::new()
-}
-
 fn configure(cx: &UpdateCx, kind: SettingKind, title: &str) -> Vec<Action> {
     let Some(session) = cx.active_session() else {
         return Vec::new();
@@ -857,9 +976,70 @@ fn configure(cx: &UpdateCx, kind: SettingKind, title: &str) -> Vec<Action> {
     })]
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QueuedPromptKind {
+    Shell,
+    SteerCommand,
+    StopCommand,
+    OtherSlashCommand,
+    NaturalLanguage,
+}
+
+fn queued_prompt_kind(prompt: &Prompt, cx: &UpdateCx, session: SessionId) -> QueuedPromptKind {
+    if !prompt.expand_shortcuts || !prompt.attachments.is_empty() {
+        return QueuedPromptKind::NaturalLanguage;
+    }
+    let text = prompt.text.trim_start();
+    if let Some(rest) = text.strip_prefix('!') {
+        let command = match rest.strip_prefix('!') {
+            Some(command) => command.trim(),
+            None => rest.trim(),
+        };
+        return if command.is_empty() {
+            QueuedPromptKind::NaturalLanguage
+        } else {
+            QueuedPromptKind::Shell
+        };
+    }
+    let Some(command) = resolve_slash_command(text, cx, Some(session), Some(session)) else {
+        return QueuedPromptKind::NaturalLanguage;
+    };
+    match command.id.as_str() {
+        "composer.steer"
+            if command
+                .arg
+                .as_deref()
+                .is_some_and(|arg| !arg.trim().is_empty()) =>
+        {
+            QueuedPromptKind::SteerCommand
+        }
+        "turn.cancel" => QueuedPromptKind::StopCommand,
+        _ => QueuedPromptKind::OtherSlashCommand,
+    }
+}
+
 fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
     match msg {
         Msg::Command(command) => match command.id.as_str() {
+            "composer.stash" => {
+                if command
+                    .target
+                    .is_some_and(|target| Some(target) != cx.active)
+                {
+                    return Vec::new();
+                }
+                if command
+                    .arg
+                    .as_deref()
+                    .is_some_and(|arg| !arg.trim().is_empty())
+                {
+                    return vec![Action::Notify(Notice {
+                        level: NoticeLevel::Warning,
+                        text: "composer.stash does not take arguments.".into(),
+                    })];
+                }
+                return stash_or_restore(state);
+            }
             "composer.clear" => {
                 if !is_empty(state) {
                     reset_input(state);
@@ -884,18 +1064,6 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             "composer.pasteInline" => {
                 return vec![Action::Effect(Effect::ReadClipboardInline)];
             }
-            "composer.stash" => {
-                if command
-                    .target
-                    .is_some_and(|target| Some(target) != cx.active)
-                {
-                    return vec![Action::Notify(Notice {
-                        level: NoticeLevel::Info,
-                        text: "Stash commands apply to the foreground composer.".into(),
-                    })];
-                }
-                return stash_or_restore(state, cx);
-            }
             "composer.sendNext" => {
                 if command
                     .target
@@ -910,6 +1078,57 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     return submit_arg_and_next(state, cx, text);
                 }
                 return submit_current_input_and_next(state, cx);
+            }
+            "composer.attach" => {
+                let Some(raw) = command.arg.filter(|value| !value.trim().is_empty()) else {
+                    return vec![Action::Notify(Notice {
+                        level: NoticeLevel::Info,
+                        text: "Type a file or folder path after /attach.".into(),
+                    })];
+                };
+                let Some(session) = command
+                    .target
+                    .or(cx.active)
+                    .and_then(|session| cx.model.session(session))
+                else {
+                    return vec![Action::Notify(Notice {
+                        level: NoticeLevel::Info,
+                        text: "Open a chat before attaching a file or folder.".into(),
+                    })];
+                };
+                if !cx
+                    .model
+                    .capabilities
+                    .get(&session.account)
+                    .is_some_and(|caps| caps.mentions)
+                {
+                    return vec![Action::Notify(Notice {
+                        level: NoticeLevel::Warning,
+                        text: "This session does not accept file attachments.".into(),
+                    })];
+                }
+                let paths = match shell_words::split(raw.trim()) {
+                    Ok(paths) if !paths.is_empty() => paths,
+                    _ => {
+                        return vec![Action::Notify(Notice {
+                            level: NoticeLevel::Warning,
+                            text: "Could not parse that file or folder path.".into(),
+                        })];
+                    }
+                };
+                let mut resolved = Vec::with_capacity(paths.len());
+                for raw in &paths {
+                    let path = std::path::PathBuf::from(raw);
+                    resolved.push(if path.is_absolute() {
+                        path
+                    } else {
+                        session.cwd.join(path)
+                    });
+                }
+                return vec![Action::Effect(Effect::ValidateAttachmentPaths {
+                    session: session.id,
+                    paths: resolved,
+                })];
             }
             "composer.account" => {
                 return vec![Action::Command(Command {
@@ -1356,10 +1575,7 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             "composer.queue" => {
                 if let Some(session) = command.target {
                     let Some(text) = command.arg.filter(|v| !v.trim().is_empty()) else {
-                        return vec![Action::Notify(Notice {
-                            level: NoticeLevel::Info,
-                            text: "Type a message after /queue to queue a follow-up.".into(),
-                        })];
+                        return queue_overview(state, command.target);
                     };
                     let prompt = Prompt {
                         text,
@@ -1377,12 +1593,12 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     .filter(|v| !v.trim().is_empty())
                     .unwrap_or_else(|| state.input.lines().join("\n").trim().to_owned());
                 if text.is_empty() && state.attachments.is_empty() {
-                    return vec![Action::Notify(Notice {
-                        level: NoticeLevel::Info,
-                        text: "Type a message after /queue to queue a follow-up.".into(),
-                    })];
+                    return queue_overview(state, cx.active);
                 }
                 return enqueue_with_shortcuts(state, cx, text, !state.suppress_input_shortcuts);
+            }
+            "composer.queueMove" => {
+                return move_queued(state, command.target.or(cx.active), command.arg);
             }
             "composer.research" => {
                 let topic = if command.target.is_some() {
@@ -1415,6 +1631,88 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     )];
                 }
                 return send_with_shortcuts(state, cx, text, true);
+            }
+            "composer.steerQueued" => {
+                let Some(session) = command.target.or(cx.active) else {
+                    return vec![Action::Notify(Notice {
+                        level: NoticeLevel::Info,
+                        text: "Open a chat before sending queued follow-ups.".into(),
+                    })];
+                };
+                let Some(queue) = state.queues.get_mut(&session) else {
+                    return vec![Action::Notify(Notice {
+                        level: NoticeLevel::Info,
+                        text: "No queued follow-up to send.".into(),
+                    })];
+                };
+                if queue.front().is_none() {
+                    state.queues.remove(&session);
+                    return vec![Action::Notify(Notice {
+                        level: NoticeLevel::Info,
+                        text: "No queued follow-up to send.".into(),
+                    })];
+                }
+                if !cx.model.turn_running(session) {
+                    let prompt = queue.pop_front().unwrap();
+                    if queue.is_empty() {
+                        state.queues.remove(&session);
+                    }
+                    return dispatch_prompt(state, session, prompt, cx);
+                }
+                let kind = queued_prompt_kind(queue.front().unwrap(), cx, session);
+                let can_steer = cx
+                    .model
+                    .session(session)
+                    .and_then(|meta| cx.model.capabilities.get(&meta.account))
+                    .is_some_and(|caps| caps.steer);
+                match kind {
+                    QueuedPromptKind::Shell | QueuedPromptKind::StopCommand => {
+                        let prompt = queue.pop_front().unwrap();
+                        if queue.is_empty() {
+                            state.queues.remove(&session);
+                        }
+                        return dispatch_prompt(state, session, prompt, cx);
+                    }
+                    QueuedPromptKind::SteerCommand if can_steer => {
+                        let prompt = queue.pop_front().unwrap();
+                        if queue.is_empty() {
+                            state.queues.remove(&session);
+                        }
+                        return dispatch_prompt(state, session, prompt, cx);
+                    }
+                    QueuedPromptKind::NaturalLanguage if can_steer => {
+                        let mut prompt = queue.pop_front().unwrap();
+                        if queue.is_empty() {
+                            state.queues.remove(&session);
+                        }
+                        if prompt.expand_shortcuts
+                            && !prompt.attachments.is_empty()
+                            && let Some(expanded) =
+                                expand_project_prompt(prompt.text.trim(), cx, session)
+                        {
+                            prompt.text = expanded;
+                            prompt.expand_shortcuts = false;
+                        }
+                        return vec![Action::SteerTurn {
+                            session,
+                            text: prompt.text,
+                            attachments: prompt.attachments,
+                        }];
+                    }
+                    QueuedPromptKind::SteerCommand | QueuedPromptKind::NaturalLanguage => {
+                        return vec![Action::Notify(Notice {
+                            level: NoticeLevel::Info,
+                            text: "This provider cannot interrupt the running turn.".into(),
+                        })];
+                    }
+                    QueuedPromptKind::OtherSlashCommand => {
+                        return vec![Action::Notify(Notice {
+                            level: NoticeLevel::Info,
+                            text: "That queued command will run when the current turn finishes."
+                                .into(),
+                        })];
+                    }
+                }
             }
             "composer.popQueued" => {
                 if let Some(session) = cx.active
@@ -1515,19 +1813,6 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             _ => {}
         },
         Msg::SessionChanged => {
-            let mut migrated_stashes = false;
-            if let Some(account) = stash_account(cx)
-                && let Some(pending) = state.stashes.remove(&None)
-            {
-                migrated_stashes = true;
-                let stash = state.stashes.entry(Some(account)).or_default();
-                for prompt in pending {
-                    stash.push_back(prompt);
-                }
-                while stash.len() > 100 {
-                    stash.pop_back();
-                }
-            }
             if state.session != cx.active {
                 let draft = Draft {
                     input: std::mem::take(&mut state.input),
@@ -1556,9 +1841,6 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             state.slash = None;
             state.modal = None;
             state.mention_request = None;
-            if migrated_stashes {
-                return vec![Action::Effect(Effect::SavePrefs)];
-            }
         }
         Msg::SessionRemoved(session) => {
             state.queues.remove(&session);
@@ -1578,14 +1860,16 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 state.mention_request = None;
                 return Vec::new();
             };
+            let projects = cx.model.projects().map(|project| {
+                let root = project.root.to_string_lossy().into_owned();
+                Item::new(root.clone(), project.name.clone())
+                    .detail(format!("Project folder · {root}"))
+            });
+            let files = paths.into_iter().map(|path| Item::new(path.clone(), path));
             return vec![Action::OpenPicker(Spec {
                 title: "Mention a project file".into(),
                 kind: Kind::Search {
-                    items: paths
-                        .into_iter()
-                        .map(|path| Item::new(path.clone(), path))
-                        .collect::<Vec<_>>()
-                        .into(),
+                    items: projects.chain(files).collect::<Vec<_>>().into(),
                     initial,
                 },
                 purpose: Purpose::Module {
@@ -1594,7 +1878,46 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 },
             })];
         }
+        Msg::StashRestoreReady {
+            entry,
+            images,
+            missing,
+        } => return finish_restore_stash(state, entry, images, missing),
         Msg::Files { .. } => {}
+        Msg::ValidatedAttachments {
+            session,
+            existing,
+            missing,
+        } if cx.active == Some(session) => {
+            let count = existing.len();
+            state
+                .attachments
+                .extend(existing.into_iter().map(Attachment::File));
+            if missing.is_empty() {
+                return vec![Action::Notify(Notice {
+                    level: NoticeLevel::Success,
+                    text: if count == 1 {
+                        "Attached 1 path.".into()
+                    } else {
+                        format!("Attached {count} paths.")
+                    },
+                })];
+            }
+            let missing = missing
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            return vec![Action::Notify(Notice {
+                level: NoticeLevel::Warning,
+                text: if count == 0 {
+                    format!("Attachment path does not exist: {missing}")
+                } else {
+                    format!("Attached {count} paths; missing: {missing}")
+                },
+            })];
+        }
+        Msg::ValidatedAttachments { .. } => {}
         Msg::Mouse(mouse) if mouse.kind == MouseEventKind::Down(MouseButton::Left) => {
             if let Some(selected) = state.slash {
                 let entries = slash_entries(
@@ -1618,14 +1941,19 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             else {
                 return Vec::new();
             };
-            return bar(state, cx.model, cx.active, cx.focus, area)
-                .into_iter()
-                .find(|chip| {
-                    chip.clickable() && (chip.x..chip.x + chip.width).contains(&mouse.column)
-                })
-                .map(|chip| Action::Command(Command::new(chip.command)))
-                .into_iter()
-                .collect();
+            return bar(
+                state,
+                cx.model,
+                cx.active,
+                cx.focus,
+                area,
+                cx.usage_show_remaining,
+            )
+            .into_iter()
+            .find(|chip| chip.clickable() && (chip.x..chip.x + chip.width).contains(&mouse.column))
+            .map(|chip| Action::Command(Command::new(chip.command)))
+            .into_iter()
+            .collect();
         }
         Msg::Picked { tag, value }
             if tag == "mention"
@@ -1633,9 +1961,12 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 && let Some(session) = cx.active_session().filter(|session| session.id == id)
                 && let Some(query) = mention_query(state, row, start) =>
         {
-            state
-                .attachments
-                .push(Attachment::File(session.cwd.join(PathBuf::from(&value))));
+            let path = PathBuf::from(&value);
+            if !path.is_absolute() {
+                state
+                    .attachments
+                    .push(Attachment::File(session.cwd.join(path)));
+            }
             state
                 .input
                 .move_cursor(CursorMove::Jump(row as u16, (start + 1) as u16));
@@ -1655,22 +1986,15 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 }
             }
         }
+        Msg::Picked { tag, value } if tag == "prompt_stash" => {
+            if let Ok(index) = value.parse::<usize>() {
+                return restore_stash(state, index);
+            }
+        }
         Msg::Picked { tag, value } if tag == "history" => {
             state.input = TextArea::default();
             state.input.insert_str(&value);
             return vec![Action::Focus(Focus::Composer)];
-        }
-        Msg::Picked { tag, value } if tag == "stash" => {
-            let account = stash_account(cx);
-            if let Ok(index) = value.parse::<usize>()
-                && let Some(stash) = state.stashes.get_mut(&account)
-                && let Some(prompt) = stash.remove(index)
-            {
-                if stash.is_empty() {
-                    state.stashes.remove(&account);
-                }
-                return restore_stash(state, prompt);
-            }
         }
         Msg::Picked { tag, value } if tag == "template_name" => {
             if let Some(body) = state.pending_template.take()
@@ -1728,19 +2052,46 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
         }
         Msg::Mouse(_) | Msg::Picked { .. } => {}
         Msg::Attach(attachment) => {
-            return attach_to_session(state, cx, cx.active, attachment);
-        }
-        Msg::AttachTo {
-            session,
-            attachment,
-        } => {
-            return attach_to_session(state, cx, session, attachment);
+            let capabilities = cx
+                .active_session()
+                .and_then(|session| cx.model.capabilities.get(&session.account));
+            let (supported, kind) = match &attachment {
+                Attachment::Image { .. } => {
+                    (capabilities.is_some_and(|caps| caps.images), "images")
+                }
+                Attachment::File(_) => (
+                    capabilities.is_some_and(|caps| caps.mentions),
+                    "file attachments",
+                ),
+            };
+            if !supported {
+                return vec![Action::Notify(Notice {
+                    level: NoticeLevel::Warning,
+                    text: format!("This session does not accept {kind}."),
+                })];
+            }
+            state.attachments.push(attachment);
         }
         Msg::Paste(text) => {
             state
                 .input
                 .insert_str(text.replace("\r\n", "\n").replace('\r', "\n"));
             state.slash = None;
+        }
+        Msg::LargePaste { path, bytes } => {
+            let name = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "pasted text".into());
+            state.attachments.push(Attachment::File(path));
+            state.slash = None;
+            return vec![Action::Notify(Notice {
+                level: NoticeLevel::Info,
+                text: format!(
+                    "Large paste attached as {name} ({}). Use Ctrl+Alt+V to paste inline.",
+                    format_size(bytes)
+                ),
+            })];
         }
         Msg::TurnEnded(session) => {
             let mut actions = Vec::new();
@@ -1830,11 +2181,17 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             }
         }
         Msg::Key(key) => {
+            if state.pending_stash_restore {
+                return Vec::new();
+            }
             if state.input.lines().join("\n").trim().is_empty() {
                 state.suppress_input_shortcuts = false;
             }
             if state.modal.is_some() {
                 return handle_modal_key(state, key, cx);
+            }
+            if key.code == KeyCode::Enter && key.modifiers == KeyModifiers::CONTROL {
+                return submit_current_input(state, cx);
             }
             if let Some(selected) = state.slash {
                 match key.code {
@@ -2129,7 +2486,9 @@ fn submit_input(state: &mut State, cx: &UpdateCx, input: &str) -> Vec<Action> {
         .flatten()
         .any(|entry| entry.name.eq_ignore_ascii_case(slash_name));
     if !state.suppress_input_shortcuts
-        && (state.attachments.is_empty() || (project_slash && !builtin_slash_name(slash_name)))
+        && (state.attachments.is_empty()
+            || slash_name == "attach"
+            || (project_slash && !builtin_slash_name(slash_name)))
         && let Some(command) = resolve_slash_command(text, cx, cx.active, None)
     {
         if command.id == "session.bugCatcher" && cx.active.is_none() {
@@ -2301,7 +2660,7 @@ fn command_starts_turn(command: &Command) -> bool {
 
 fn starts_turn(state: &State, cx: &UpdateCx, actions: &[Action]) -> bool {
     actions.iter().any(|action| match action {
-        Action::SubmitPrompt { .. } | Action::SteerTurn { .. } => true,
+        Action::SubmitPrompt { .. } | Action::SteerTurn { .. } | Action::StartChat { .. } => true,
         Action::Command(command) => {
             if command.id == "composer.presets" {
                 preset_starts_turn(state, cx, command)
@@ -3152,7 +3511,14 @@ fn view_bar(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
         return;
     }
     let theme = cx.theme;
-    let chips = bar(state, cx.model, cx.active, cx.focus, area);
+    let chips = bar(
+        state,
+        cx.model,
+        cx.active,
+        cx.focus,
+        area,
+        cx.usage_show_remaining,
+    );
     for pair in chips.windows(2) {
         if pair[0].left && pair[1].left {
             buf.set_stringn(
@@ -3213,8 +3579,13 @@ fn footer_status(state: &State, model: &Model, active: Option<SessionId>) -> Str
     let Some(session) = active else {
         return String::new();
     };
+    let running = if state.vim_enabled && state.vim_mode == VimMode::Insert {
+        "Running"
+    } else {
+        "Running · Esc stop"
+    };
     let status = match model.status_of(session) {
-        SessionStatus::Running => "Running",
+        SessionStatus::Running => running,
         SessionStatus::WaitingPermission => "Permission needed",
         _ => "",
     };
@@ -3261,6 +3632,7 @@ fn bar(
     active: Option<SessionId>,
     focus: Focus,
     area: Rect,
+    usage_show_remaining: bool,
 ) -> Vec<Chip> {
     let entry = |label: String, command: &'static str, left: bool| {
         let width = u16::try_from(label.width()).unwrap_or(u16::MAX);
@@ -3272,7 +3644,7 @@ fn bar(
             width,
         }
     };
-    let mut present: Vec<Chip> = chip_entries(state, model, active)
+    let mut present: Vec<Chip> = chip_entries(state, model, active, usage_show_remaining)
         .into_iter()
         .map(|(label, command)| entry(label, command, true))
         .collect();
@@ -3325,6 +3697,7 @@ fn chip_entries(
     state: &State,
     model: &Model,
     active: Option<SessionId>,
+    usage_show_remaining: bool,
 ) -> Vec<(String, &'static str)> {
     let Some(session) = active.and_then(|id| model.session(id)) else {
         return Vec::new();
@@ -3383,7 +3756,11 @@ fn chip_entries(
                     .into_iter()
                     .flat_map(hl_core::UsageState::windows)
                     .find(|window| ui::window_name(&window.label) == name)
-                    .map(|window| (format!("{name} {:.0}%", window.used_pct), "usage.open"))
+                    .map(|window| {
+                        let (pct, suffix) =
+                            ui::usage_display(window.used_pct, usage_show_remaining);
+                        (format!("{name} {pct:.0}% {suffix}"), "usage.open")
+                    })
             }
             "effort" => has(|caps| !caps.efforts.is_empty())
                 .then(|| value(|cfg| cfg.effort.as_ref()).unwrap_or_else(|| "default".into()))
@@ -3441,6 +3818,7 @@ struct SlashEntry {
 fn slash_usage(name: &str) -> &'static str {
     match name {
         "side" | "steer" | "queue" | "compare" => " <prompt>",
+        "queue-move" => " <position> <up|down|new-position>",
         "research" => " <topic>",
         "grid" => " <count>",
         "spawn" => " [command]",
@@ -3476,6 +3854,8 @@ const SLASH_NAMES: &[(&str, &str)] = &[
     ("fork", "session.fork"),
     ("clone", "session.clone"),
     ("side", "session.side"),
+    ("parent", "session.parent"),
+    ("children", "session.children"),
     ("compare", "session.compare"),
     ("rewind", "session.rewind"),
     ("compact", "session.compact"),
@@ -3489,15 +3869,19 @@ const SLASH_NAMES: &[(&str, &str)] = &[
     ("goal", "session.goal"),
     ("pwd", "session.pwd"),
     ("cd", "session.cd"),
+    ("move", "session.move"),
     ("copy-path", "session.copyPath"),
     ("clipboard", "app.clipboardHistory"),
     ("init", "session.init"),
     ("rename", "session.rename"),
+    ("scratch", "session.newScratch"),
     ("tag", "session.tag"),
     ("note", "session.note"),
     ("untag", "session.untag"),
     ("filter-tag", "sidebar.filterTag"),
     ("session", "session.info"),
+    ("snooze", "session.snooze"),
+    ("wake", "session.wake"),
     ("archive", "session.archive"),
     ("unarchive", "session.unarchive"),
     ("archive-read", "sidebar.archiveRead"),
@@ -3507,6 +3891,7 @@ const SLASH_NAMES: &[(&str, &str)] = &[
     ("copy", "transcript.copy"),
     ("copy-last", "transcript.copyLast"),
     ("verbose", "transcript.toggleVerbose"),
+    ("work", "transcript.workVisibility"),
     ("thinking", "transcript.toggleThinking"),
     ("raw", "transcript.toggleRaw"),
     ("clear-view", "transcript.clearView"),
@@ -3533,16 +3918,23 @@ const SLASH_NAMES: &[(&str, &str)] = &[
     ("save-template", "composer.saveTemplate"),
     ("template", "composer.template"),
     ("delete-template", "composer.deleteTemplate"),
+    ("stash", "composer.stash"),
     ("steer", "composer.steer"),
     ("queue", "composer.queue"),
-    ("stash", "composer.stash"),
     ("send-next", "composer.sendNext"),
     ("paste-inline", "composer.pasteInline"),
+    ("send-queued", "composer.steerQueued"),
+    ("queue-move", "composer.queueMove"),
     ("research", "composer.research"),
     ("mention", "composer.mention"),
+    ("attach", "composer.attach"),
     ("permissions", "composer.permission"),
     ("pin", "sidebar.pin"),
+    ("pin-project", "sidebar.pinProject"),
+    ("archive-project", "sidebar.archiveProject"),
+    ("archived-projects", "sidebar.archivedProjects"),
     ("filter", "sidebar.filter"),
+    ("recent-filters", "sidebar.filterHistory"),
     ("clear-filter", "sidebar.clearFilter"),
     ("context", "inspector.context"),
     ("mcp", "inspector.mcp"),
@@ -3569,6 +3961,7 @@ const SLASH_NAMES: &[(&str, &str)] = &[
     ("changelog", "app.changelog"),
     ("terminal", "terminal.newShell"),
     ("chat", "chat.toggle"),
+    ("status-title", "app.statusTitle"),
     ("grid", "terminal.grid"),
     ("broadcast", "terminal.broadcast"),
     ("spawn", "terminal.spawn"),
@@ -3656,7 +4049,7 @@ fn slash_entries(
     registry: &Registry,
     keymap: &Keymap,
 ) -> Vec<SlashEntry> {
-    let query = query.to_lowercase();
+    let query = fold_search_text(query);
     let aliases = SLASH_NAMES
         .iter()
         .filter_map(|&(name, id)| builtin_slash_entry(name, id, registry, keymap));
@@ -3704,8 +4097,8 @@ fn slash_entries(
     let mut entries: Vec<_> = aliases
         .chain(project)
         .chain(native)
-        .filter(|entry| entry.name.to_lowercase().contains(&query))
-        .filter(|entry| seen.insert(entry.name.to_lowercase()))
+        .filter(|entry| fold_search_text(&entry.name).contains(&query))
+        .filter(|entry| seen.insert(fold_search_text(&entry.name)))
         .collect();
     if let Some(alias_target) = exact_alias
         && !entries.iter().any(|entry| entry.command.id == alias_target)
@@ -3720,7 +4113,7 @@ fn slash_entries(
         entries.push(entry);
     }
     entries.sort_by_key(|entry| {
-        let name = entry.name.to_lowercase();
+        let name = fold_search_text(&entry.name);
         let exact = name == query || exact_alias.is_some_and(|id| entry.command.id == id);
         (!exact, !name.starts_with(&query))
     });
@@ -3824,7 +4217,7 @@ pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
 
 fn view_modal(state: &State, modal: Modal, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
     let preview = matches!(modal, Modal::StatusLine { .. }).then(|| {
-        let chips: Vec<String> = chip_entries(state, cx.model, cx.active)
+        let chips: Vec<String> = chip_entries(state, cx.model, cx.active, cx.usage_show_remaining)
             .into_iter()
             .map(|(label, _)| label)
             .collect();
@@ -3968,16 +4361,18 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
 
 #[cfg(test)]
 mod tests {
-    use super::Msg;
+    use super::{Msg, apply_prefs, write_prefs};
     use crate::app::{Action, Effect, Focus, update};
     use crate::clipboard::Clip;
     use crate::commands::Command;
+    use crate::prefs::Prefs;
     use crate::testing::{booted, press, render, type_text};
     use hl_core::{
         AgentEvent, Attachment, EngineCommand, EngineEvent, ReviewTarget, SessionId,
         SessionSetting, SessionStatus, StopReason,
     };
     use ratatui::crossterm::event::{MouseEvent, MouseEventKind};
+    use std::path::PathBuf;
 
     #[test]
     fn a_cached_composer_frame_matches_a_fresh_render() {
@@ -4131,6 +4526,22 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_enter_sends_instead_of_choosing_a_slash_completion() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        type_text(&mut state, "/mod");
+        assert!(render(&state).contains("/model"));
+        assert_eq!(
+            press(&mut state, "ctrl+enter"),
+            vec![Effect::Engine(EngineCommand::Prompt {
+                session: state.model.active.unwrap(),
+                text: "/mod".into(),
+                attachments: Vec::new(),
+            })]
+        );
+    }
+
+    #[test]
     fn slash_commands_dispatch_builtins_and_provider_commands() {
         let mut state = booted(100, 30);
         press(&mut state, "alt+4");
@@ -4233,6 +4644,160 @@ mod tests {
     }
 
     #[test]
+    fn file_attachments_do_not_require_image_support() {
+        let mut state = booted(100, 30);
+        let session = state.model.active_session().unwrap();
+        let account = session.account;
+        let path = session.cwd.join("src/main.rs");
+        state.model.capabilities.get_mut(&account).unwrap().images = false;
+        update(
+            &mut state,
+            Action::Composer(Msg::Attach(Attachment::File(path.clone()))),
+        );
+        assert_eq!(state.composer.attachments, vec![Attachment::File(path)]);
+    }
+
+    #[test]
+    fn file_attachments_require_file_attachment_support() {
+        let mut state = booted(100, 30);
+        let session = state.model.active_session().unwrap();
+        let account = session.account;
+        let path = session.cwd.join("src/main.rs");
+        state.model.capabilities.get_mut(&account).unwrap().mentions = false;
+        update(
+            &mut state,
+            Action::Composer(Msg::Attach(Attachment::File(path.clone()))),
+        );
+        assert!(state.composer.attachments.is_empty());
+        assert!(render(&state).contains("does not accept file attachments"));
+    }
+
+    #[test]
+    fn attach_requires_file_attachment_support() {
+        let mut state = booted(100, 30);
+        let session = state.model.active_session().unwrap().clone();
+        state
+            .model
+            .capabilities
+            .get_mut(&session.account)
+            .unwrap()
+            .mentions = false;
+        type_text(&mut state, "/attach src/main.rs");
+
+        assert_eq!(press(&mut state, "enter"), Vec::new());
+        assert!(render(&state).contains("does not accept file attachments"));
+    }
+
+    #[test]
+    fn attach_adds_a_file_or_folder_to_the_next_prompt() {
+        let mut state = booted(100, 30);
+        let session = state.model.active_session().unwrap().clone();
+        type_text(
+            &mut state,
+            "/attach \"fixtures/example folder\" src/main.rs",
+        );
+        let paths = vec![
+            session.cwd.join("fixtures/example folder"),
+            session.cwd.join("src/main.rs"),
+        ];
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::ValidateAttachmentPaths {
+                session: session.id,
+                paths: paths.clone(),
+            }]
+        );
+        update(
+            &mut state,
+            Action::Composer(Msg::ValidatedAttachments {
+                session: session.id,
+                existing: paths,
+                missing: Vec::new(),
+            }),
+        );
+        assert!(render(&state).contains("[2 attached]"));
+        type_text(&mut state, "inspect this folder");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::Engine(EngineCommand::Prompt {
+                session: session.id,
+                text: "inspect this folder".into(),
+                attachments: vec![
+                    Attachment::File(session.cwd.join("fixtures/example folder")),
+                    Attachment::File(session.cwd.join("src/main.rs")),
+                ],
+            })]
+        );
+    }
+
+    #[test]
+    fn attach_reports_missing_paths_and_can_be_used_repeatedly() {
+        let mut state = booted(100, 30);
+        let session = state.model.active_session().unwrap().clone();
+        type_text(&mut state, "/attach src/main.rs");
+        let first = session.cwd.join("src/main.rs");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::ValidateAttachmentPaths {
+                session: session.id,
+                paths: vec![first.clone()],
+            }]
+        );
+        update(
+            &mut state,
+            Action::Composer(Msg::ValidatedAttachments {
+                session: session.id,
+                existing: vec![first],
+                missing: Vec::new(),
+            }),
+        );
+
+        type_text(&mut state, "/attach crates");
+        let second = session.cwd.join("crates");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::ValidateAttachmentPaths {
+                session: session.id,
+                paths: vec![second.clone()],
+            }]
+        );
+        update(
+            &mut state,
+            Action::Composer(Msg::ValidatedAttachments {
+                session: session.id,
+                existing: vec![second],
+                missing: Vec::new(),
+            }),
+        );
+        assert!(render(&state).contains("[2 attached]"));
+
+        type_text(&mut state, "/attach missing-path");
+        let missing = session.cwd.join("missing-path");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::ValidateAttachmentPaths {
+                session: session.id,
+                paths: vec![missing.clone()],
+            }]
+        );
+        update(
+            &mut state,
+            Action::Composer(Msg::ValidatedAttachments {
+                session: session.id,
+                existing: Vec::new(),
+                missing: vec![missing],
+            }),
+        );
+        let screen = render(&state);
+        assert!(
+            screen.contains("Attachment path does not exist"),
+            "{screen}"
+        );
+        assert!(screen.contains("[2 attached]"), "{screen}");
+        assert!(!screen.contains("[3 attached]"), "{screen}");
+    }
+
+    #[test]
     fn project_slash_commands_expand_with_attachments() {
         let mut state = booted(100, 30);
         press(&mut state, "alt+4");
@@ -4321,6 +4886,85 @@ mod tests {
                 attachments: Vec::new(),
             })]
         );
+    }
+
+    #[test]
+    fn queued_followups_can_be_reordered_before_they_dispatch() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        type_text(&mut state, "initial");
+        press(&mut state, "enter");
+        type_text(&mut state, "/queue first follow-up");
+        press(&mut state, "enter");
+        type_text(&mut state, "/queue second follow-up");
+        press(&mut state, "enter");
+        type_text(&mut state, "/queue-move 2 up");
+        press(&mut state, "enter");
+
+        let queue = state.composer.queues.get(&session).unwrap();
+        assert_eq!(queue[0].text, "second follow-up");
+        assert_eq!(queue[1].text, "first follow-up");
+        assert!(render(&state).contains("Moved queued follow-up from 2 to 1"));
+
+        let effects = update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::TurnEnded(StopReason::EndTurn),
+            }),
+        );
+        assert_eq!(
+            effects,
+            vec![Effect::Engine(EngineCommand::Prompt {
+                session,
+                text: "second follow-up".into(),
+                attachments: Vec::new(),
+            })]
+        );
+    }
+
+    #[test]
+    fn queue_without_text_lists_numbered_followups() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        type_text(&mut state, "initial");
+        press(&mut state, "enter");
+        type_text(&mut state, "/queue first follow-up");
+        press(&mut state, "enter");
+        type_text(&mut state, "/queue second follow-up");
+        press(&mut state, "enter");
+        type_text(&mut state, "/queue");
+        press(&mut state, "enter");
+
+        let screen = render(&state);
+        assert!(screen.contains("Queued follow-ups"), "{screen}");
+        assert!(screen.contains("1. first follow-up"), "{screen}");
+        assert!(screen.contains("2. second follow-up"), "{screen}");
+        assert!(screen.contains("position 2 of 2"), "{screen}");
+    }
+
+    #[test]
+    fn a_running_footer_shows_the_stop_shortcut() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        type_text(&mut state, "initial");
+        press(&mut state, "enter");
+        assert!(render(&state).contains("Running · Esc stop"));
+    }
+
+    #[test]
+    fn queue_move_rejects_positions_outside_the_queue() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        type_text(&mut state, "initial");
+        press(&mut state, "enter");
+        type_text(&mut state, "/queue only follow-up");
+        press(&mut state, "enter");
+        type_text(&mut state, "/queue-move 2 down");
+        press(&mut state, "enter");
+
+        assert!(render(&state).contains("outside 1 through 1"));
     }
 
     #[test]
@@ -4450,6 +5094,55 @@ mod tests {
                 attachments: Vec::new(),
             })]
         );
+    }
+
+    #[test]
+    fn a_large_paste_attachment_is_rendered_as_file_context() {
+        let mut state = booted(100, 30);
+        update(&mut state, Action::Focus(Focus::Composer));
+        let path = std::path::PathBuf::from("/tmp/pasted-large-paste.txt");
+        update(
+            &mut state,
+            Action::Composer(Msg::LargePaste {
+                path: path.clone(),
+                bytes: 32 * 1024,
+            }),
+        );
+        assert_eq!(state.composer.input.lines().join("\n"), "");
+        assert_eq!(state.composer.attachments, vec![Attachment::File(path)]);
+        assert!(render(&state).contains("[1 attached]"));
+    }
+
+    #[test]
+    fn small_paste_stays_inline_and_normalizes_line_endings() {
+        let mut state = booted(100, 30);
+        update(&mut state, Action::Focus(Focus::Composer));
+        update(&mut state, Action::Paste("first\r\nsecond\rthird".into()));
+        assert_eq!(
+            state.composer.input.lines().join("\n"),
+            "first\nsecond\nthird"
+        );
+        assert!(state.composer.attachments.is_empty());
+    }
+
+    #[test]
+    fn inline_paste_command_keeps_large_text_in_the_composer() {
+        let mut state = booted(100, 30);
+        update(&mut state, Action::Focus(Focus::Composer));
+        assert_eq!(
+            update(
+                &mut state,
+                Action::Command(crate::commands::Command::new("composer.pasteInline")),
+            ),
+            vec![Effect::ReadClipboardInline]
+        );
+        let text = "y".repeat(32 * 1024);
+        update(
+            &mut state,
+            Action::InlineClipboard(Clip::Text(text.clone())),
+        );
+        assert_eq!(state.composer.input.lines().join("\n"), text);
+        assert!(state.composer.attachments.is_empty());
     }
 
     #[test]
@@ -4795,6 +5488,229 @@ mod tests {
                 attachments: Vec::new(),
             })]
         );
+    }
+
+    #[test]
+    fn ctrl_enter_promotes_a_queued_follow_up_while_preserving_the_draft() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        type_text(&mut state, "first");
+        press(&mut state, "enter");
+
+        type_text(&mut state, "/queue later follow-up");
+        press(&mut state, "enter");
+        assert_eq!(super::queued(&state.composer, session), 1);
+        type_text(&mut state, "draft in progress");
+        assert_eq!(
+            press(&mut state, "ctrl+shift+enter"),
+            vec![Effect::Engine(EngineCommand::SteerTurn {
+                session,
+                text: "later follow-up".into(),
+                attachments: Vec::new(),
+            })]
+        );
+        assert_eq!(super::queued(&state.composer, session), 0);
+        assert!(render(&state).contains("draft in progress"));
+
+        update(&mut state, Action::Composer(Msg::SetText(String::new())));
+        type_text(&mut state, "/queue another follow-up");
+        press(&mut state, "enter");
+        assert_eq!(super::queued(&state.composer, session), 1);
+        assert_eq!(
+            press(&mut state, "ctrl+enter"),
+            vec![Effect::Engine(EngineCommand::SteerTurn {
+                session,
+                text: "another follow-up".into(),
+                attachments: Vec::new(),
+            })]
+        );
+        assert_eq!(super::queued(&state.composer, session), 0);
+    }
+
+    #[test]
+    fn ctrl_enter_does_not_promote_a_queue_when_the_provider_cannot_steer() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        let account = state.model.active_session().unwrap().account;
+        let mut capabilities = state.model.capabilities.get(&account).unwrap().clone();
+        capabilities.steer = false;
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::Capabilities {
+                account,
+                capabilities,
+            }),
+        );
+        type_text(&mut state, "first");
+        press(&mut state, "enter");
+        type_text(&mut state, "queued follow-up");
+        press(&mut state, "enter");
+        assert_eq!(super::queued(&state.composer, session), 1);
+
+        assert_eq!(press(&mut state, "ctrl+enter"), Vec::new());
+        assert!(render(&state).contains("cannot interrupt"));
+        assert_eq!(super::queued(&state.composer, session), 1);
+
+        let effects = update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::TurnEnded(StopReason::EndTurn),
+            }),
+        );
+        assert_eq!(
+            effects,
+            vec![Effect::Engine(EngineCommand::Prompt {
+                session,
+                text: "queued follow-up".into(),
+                attachments: Vec::new(),
+            })]
+        );
+    }
+
+    #[test]
+    fn ctrl_enter_sends_a_queued_steer_or_shell_command_immediately() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        type_text(&mut state, "first");
+        press(&mut state, "enter");
+        type_text(&mut state, "/queue /steer narrow the scope");
+        press(&mut state, "enter");
+        assert_eq!(
+            press(&mut state, "ctrl+enter"),
+            vec![Effect::Engine(EngineCommand::SteerTurn {
+                session,
+                text: "narrow the scope".into(),
+                attachments: Vec::new(),
+            })]
+        );
+
+        type_text(&mut state, "/queue !echo queued");
+        press(&mut state, "enter");
+        let cwd = state.model.active_session().unwrap().cwd.clone();
+        assert_eq!(
+            press(&mut state, "ctrl+enter"),
+            vec![Effect::RunShellCommand {
+                session,
+                cwd,
+                command: "echo queued".into(),
+                local_only: false,
+            }]
+        );
+    }
+
+    #[test]
+    fn ctrl_enter_keeps_a_queued_steer_when_the_provider_cannot_steer() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        let account = state.model.active_session().unwrap().account;
+        let mut capabilities = state.model.capabilities.get(&account).unwrap().clone();
+        capabilities.steer = false;
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::Capabilities {
+                account,
+                capabilities,
+            }),
+        );
+        type_text(&mut state, "first");
+        press(&mut state, "enter");
+        type_text(&mut state, "/queue /steer narrow the scope");
+        press(&mut state, "enter");
+
+        assert_eq!(press(&mut state, "ctrl+enter"), Vec::new());
+        assert!(render(&state).contains("cannot interrupt"));
+        assert_eq!(super::queued(&state.composer, session), 1);
+    }
+
+    #[test]
+    fn ctrl_enter_treats_unknown_slash_text_as_a_natural_follow_up() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        type_text(&mut state, "first");
+        press(&mut state, "enter");
+        type_text(&mut state, "/queue /tmp/error.log shows the failure");
+        press(&mut state, "enter");
+
+        assert_eq!(
+            press(&mut state, "ctrl+enter"),
+            vec![Effect::Engine(EngineCommand::SteerTurn {
+                session,
+                text: "/tmp/error.log shows the failure".into(),
+                attachments: Vec::new(),
+            })]
+        );
+        assert_eq!(super::queued(&state.composer, session), 0);
+    }
+
+    #[test]
+    fn ctrl_enter_treats_a_bare_shell_prefix_as_natural_language() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        type_text(&mut state, "first");
+        press(&mut state, "enter");
+        type_text(&mut state, "/queue !");
+        press(&mut state, "enter");
+
+        assert_eq!(
+            press(&mut state, "ctrl+enter"),
+            vec![Effect::Engine(EngineCommand::SteerTurn {
+                session,
+                text: "!".into(),
+                attachments: Vec::new(),
+            })]
+        );
+    }
+
+    #[test]
+    fn ctrl_enter_preserves_shortcut_suppression_with_attachments() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        type_text(&mut state, "first");
+        press(&mut state, "enter");
+        let attachment = Attachment::File("/tmp/error.log".into());
+        state
+            .composer
+            .queues
+            .entry(session)
+            .or_default()
+            .push_back(super::Prompt {
+                text: "/steer narrow the scope".into(),
+                attachments: vec![attachment.clone()],
+                expand_shortcuts: true,
+            });
+
+        assert_eq!(
+            press(&mut state, "ctrl+enter"),
+            vec![Effect::Engine(EngineCommand::SteerTurn {
+                session,
+                text: "/steer narrow the scope".into(),
+                attachments: vec![attachment],
+            })]
+        );
+    }
+
+    #[test]
+    fn ctrl_enter_keeps_a_queued_command_in_place_while_the_turn_is_running() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        type_text(&mut state, "first");
+        press(&mut state, "enter");
+        type_text(&mut state, "/queue /review");
+        press(&mut state, "enter");
+        assert_eq!(super::queued(&state.composer, session), 1);
+
+        assert_eq!(press(&mut state, "ctrl+enter"), Vec::new());
+        assert!(render(&state).contains("will run when the current turn finishes"));
+        assert_eq!(super::queued(&state.composer, session), 1);
     }
 
     #[test]
@@ -5317,6 +6233,29 @@ mod tests {
     }
 
     #[test]
+    fn a_project_mention_inserts_the_folder_without_attaching_it() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active_session().unwrap().clone();
+        type_text(&mut state, "@hyp");
+        update(
+            &mut state,
+            Action::Composer(Msg::Files {
+                session: session.id,
+                paths: vec!["src/lib.rs".into()],
+            }),
+        );
+
+        press(&mut state, "enter");
+
+        assert_eq!(
+            super::draft_text(&state.composer).as_deref(),
+            Some("@/home/dev/code/hyperlattice ")
+        );
+        assert!(state.composer.attachments.is_empty());
+    }
+
+    #[test]
     fn a_file_mention_and_clipboard_image_stay_with_the_queued_message() {
         let mut state = booted(100, 30);
         press(&mut state, "alt+4");
@@ -5666,6 +6605,192 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_s_stashes_and_restores_input_and_attachments() {
+        let mut state = booted(120, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        let image = Attachment::Image {
+            mime: "image/png".into(),
+            data: vec![1, 2, 3],
+        };
+        update(&mut state, Action::Clipboard(Clip::Image(image.clone())));
+        type_text(&mut state, "finish the migration");
+        assert!(render(&state).contains("[1 attached]"));
+
+        let effects = press(&mut state, "ctrl+s");
+        assert!(effects.contains(&Effect::SavePrefs));
+        assert!(!render(&state).contains("finish the migration"));
+        assert!(!render(&state).contains("[1 attached]"));
+        assert!(render(&state).contains("Stashed the prompt"));
+
+        let effects = press(&mut state, "ctrl+s");
+        assert!(effects.contains(&Effect::SavePrefs));
+        let entry = effects
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::ReadPromptStashImages(entry) => Some(entry.clone()),
+                _ => None,
+            })
+            .expect("image restore should be asynchronous");
+        assert!(!render(&state).contains("finish the migration"));
+        update(
+            &mut state,
+            Action::Composer(Msg::StashRestoreReady {
+                entry,
+                images: vec![image.clone()],
+                missing: 0,
+            }),
+        );
+        assert!(render(&state).contains("finish the migration"));
+        assert!(render(&state).contains("[1 attached]"));
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::Engine(EngineCommand::Prompt {
+                session,
+                text: "finish the migration".into(),
+                attachments: vec![image],
+            })]
+        );
+    }
+
+    #[test]
+    fn composer_stash_rejects_arguments_and_clears_whitespace_only_input() {
+        let mut state = booted(120, 30);
+        press(&mut state, "alt+4");
+        update(
+            &mut state,
+            Action::Command(Command::with_arg("composer.stash", "unexpected")),
+        );
+        assert!(render(&state).contains("does not take arguments"));
+
+        type_text(&mut state, "   ");
+        let effects = press(&mut state, "ctrl+s");
+        assert!(!effects.contains(&Effect::SavePrefs));
+        assert!(state.composer.input.lines().join("\n").is_empty());
+        assert!(state.composer.prompt_stash.is_empty());
+    }
+
+    #[test]
+    fn prompt_stash_image_storage_cap_preserves_the_current_draft() {
+        let mut state = booted(120, 30);
+        press(&mut state, "alt+4");
+        state
+            .composer
+            .prompt_stash
+            .push_back(crate::prefs::PromptStashEntry {
+                text: "large image draft".into(),
+                images: vec![crate::prefs::StashedImage {
+                    mime: "image/png".into(),
+                    file: PathBuf::from("prompt-stash-images/existing.png"),
+                    size_bytes: super::PROMPT_STASH_IMAGE_BYTES_LIMIT,
+                }],
+                ..crate::prefs::PromptStashEntry::default()
+            });
+        update(
+            &mut state,
+            Action::Clipboard(Clip::Image(Attachment::Image {
+                mime: "image/png".into(),
+                data: vec![1],
+            })),
+        );
+        type_text(&mut state, "keep this draft");
+        let effects = press(&mut state, "ctrl+s");
+        assert!(!effects.contains(&Effect::SavePrefs));
+        assert!(render(&state).contains("keep this draft"));
+        assert!(render(&state).contains("image storage is full"));
+    }
+
+    #[test]
+    fn text_only_stashes_still_work_when_image_storage_is_full() {
+        let mut state = booted(120, 30);
+        press(&mut state, "alt+4");
+        state
+            .composer
+            .prompt_stash
+            .push_back(crate::prefs::PromptStashEntry {
+                text: "large image draft".into(),
+                images: vec![crate::prefs::StashedImage {
+                    mime: "image/png".into(),
+                    file: PathBuf::from("prompt-stash-images/existing.png"),
+                    size_bytes: u64::MAX,
+                }],
+                ..crate::prefs::PromptStashEntry::default()
+            });
+        type_text(&mut state, "text only");
+        let effects = press(&mut state, "ctrl+s");
+        assert!(effects.contains(&Effect::SavePrefs));
+        assert_eq!(state.composer.prompt_stash.len(), 2);
+    }
+
+    #[test]
+    fn ctrl_s_opens_the_stash_menu_when_multiple_prompts_are_saved() {
+        let mut state = booted(120, 30);
+        press(&mut state, "alt+4");
+        type_text(&mut state, "first draft");
+        press(&mut state, "ctrl+s");
+        type_text(&mut state, "second draft");
+        press(&mut state, "ctrl+s");
+
+        press(&mut state, "ctrl+s");
+        let screen = render(&state);
+        assert!(screen.contains("Restore a stashed prompt"));
+        assert!(screen.contains("first draft"));
+        assert!(screen.contains("second draft"));
+
+        press(&mut state, "enter");
+        assert!(render(&state).contains("second draft"));
+        update(&mut state, Action::Composer(Msg::SetText(String::new())));
+        press(&mut state, "ctrl+s");
+        assert!(render(&state).contains("first draft"));
+    }
+
+    #[test]
+    fn a_full_prompt_stash_keeps_the_current_draft() {
+        let mut state = booted(120, 30);
+        press(&mut state, "alt+4");
+        state.composer.prompt_stash = (0..super::PROMPT_STASH_LIMIT)
+            .map(|index| crate::prefs::PromptStashEntry {
+                text: format!("saved {index}"),
+                ..crate::prefs::PromptStashEntry::default()
+            })
+            .collect();
+        type_text(&mut state, "keep this draft");
+        let effects = press(&mut state, "ctrl+s");
+        assert!(!effects.contains(&Effect::SavePrefs));
+        assert!(render(&state).contains("keep this draft"));
+        assert!(render(&state).contains("Prompt stash is full"));
+    }
+
+    #[test]
+    fn prompt_stash_round_trips_through_preferences() {
+        let mut state = booted(120, 30);
+        press(&mut state, "alt+4");
+        update(
+            &mut state,
+            Action::Composer(Msg::Attach(Attachment::File(PathBuf::from(
+                "/tmp/schema.sql",
+            )))),
+        );
+        type_text(&mut state, "finish the migration");
+        press(&mut state, "ctrl+s");
+
+        let mut prefs = Prefs::default();
+        write_prefs(&state.composer, &mut prefs);
+        assert_eq!(prefs.prompt_stash.len(), 1);
+        assert_eq!(prefs.prompt_stash[0].text, "finish the migration");
+        assert_eq!(
+            prefs.prompt_stash[0].files,
+            vec![PathBuf::from("/tmp/schema.sql")]
+        );
+
+        let encoded = toml::to_string(&prefs).unwrap();
+        let prefs: Prefs = toml::from_str(&encoded).unwrap();
+        let mut restored = crate::composer::State::default();
+        apply_prefs(&mut restored, &prefs);
+        assert_eq!(restored.prompt_stash.len(), 1);
+    }
+
+    #[test]
     fn reloading_prefs_turns_prompt_history_off_and_back_on() {
         let mut state = booted(120, 30);
         press(&mut state, "alt+4");
@@ -5920,19 +7045,34 @@ mod tests {
         );
         press(&mut state, "left");
         assert!(
-            render(&state).contains("Preview: codex-large  high effort  Week 55%  standard speed")
+            render(&state)
+                .contains("Preview: codex-large  high effort  Week 55% used  standard speed")
         );
         assert_eq!(press(&mut state, "enter"), vec![Effect::SavePrefs]);
         let screen = render(&state);
         assert!(!screen.contains("Command bar"));
         assert!(
-            screen.contains("codex-large · high effort · Week 55% · standard speed"),
+            screen.contains("codex-large · high effort · Week 55% used · standard speed"),
             "{screen}"
         );
         assert_eq!(
             state.prefs().status_line.unwrap(),
             ["model", "effort", "context", "weekly-limit", "speed"]
         );
+    }
+
+    #[test]
+    fn usage_statusline_chips_follow_the_remaining_preference() {
+        let prefs = crate::prefs::Prefs {
+            usage_show_remaining: true,
+            save_prompt_history: false,
+            ..crate::prefs::Prefs::default()
+        };
+        let mut state = crate::testing::booted_with_prefs(120, 30, prefs);
+        press(&mut state, "alt+4");
+        type_text(&mut state, "/statusline weekly-limit");
+        press(&mut state, "enter");
+        assert!(render(&state).contains("Week 45% left"));
     }
 
     #[test]

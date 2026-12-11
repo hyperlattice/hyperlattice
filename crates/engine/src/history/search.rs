@@ -1,7 +1,11 @@
 use super::{FileFingerprint, Found, MAX_HISTORY_LINE_BYTES, Source, claude, codex, cursor, devin};
 use chrono::{DateTime, Utc};
-use hl_core::{AgentEvent, HistorySearchHit, SessionId, ToolContent};
+use hl_core::{
+    AgentEvent, HistorySearchHit, SessionId, ToolContent, fold_search_text,
+    original_span_for_folded_match,
+};
 use rayon::prelude::*;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hasher};
 use std::io::{Read, Seek, SeekFrom};
@@ -446,44 +450,129 @@ fn push_content(out: &mut Text, content: &[ToolContent]) {
     }
 }
 
-enum Matcher {
-    Ascii(Box<memchr::memmem::Finder<'static>>),
-    Unicode(String),
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Requirement {
+    Term(String),
+    Phrase(Vec<String>),
+}
+
+struct Matcher {
+    requirements: Vec<Requirement>,
+    exact_unquoted: Option<String>,
+}
+
+struct IndexedText<'a> {
+    text: Cow<'a, str>,
+    original: &'a str,
+    direct: bool,
+}
+
+fn indexed_text<'a>(original: &'a str, ascii_folded: &'a str) -> IndexedText<'a> {
+    if original.is_ascii() {
+        IndexedText {
+            text: Cow::Borrowed(ascii_folded),
+            original,
+            direct: true,
+        }
+    } else {
+        IndexedText {
+            text: Cow::Owned(fold_search_text(original)),
+            original,
+            direct: false,
+        }
+    }
+}
+
+fn snippet_at(indexed: &IndexedText<'_>, at: usize, end: usize) -> String {
+    let (start, stop) = if indexed.direct {
+        (at, end)
+    } else {
+        original_span_for_folded_match(indexed.original, at, end).unwrap_or((at, end))
+    };
+    make_snippet(indexed.original, start, stop.saturating_sub(start))
 }
 
 impl Matcher {
     fn new(query: &str) -> Self {
-        if query.is_ascii() {
-            Self::Ascii(Box::new(
-                memchr::memmem::Finder::new(query.to_ascii_lowercase().as_bytes()).into_owned(),
-            ))
-        } else {
-            Self::Unicode(query.to_lowercase())
+        let requirements = parse_requirements(query);
+        let exact_unquoted = (requirements.len() > 1
+            && requirements
+                .iter()
+                .all(|requirement| matches!(requirement, Requirement::Term(_))))
+        .then(|| fold_search_text(query.trim()));
+        Self {
+            requirements,
+            exact_unquoted,
         }
     }
 
     fn hit(&self, doc: &Doc) -> Option<SearchHit> {
-        let (title_match, snippet) = match self {
-            Self::Ascii(finder) => {
-                let title_match = finder.find(doc.title_folded.as_bytes()).is_some();
-                let snippet = [&doc.committed, &doc.pending].into_iter().find_map(|text| {
-                    finder
-                        .find(text.folded.as_bytes())
-                        .map(|at| snippet(&text.original, at, finder.needle().len()))
-                });
-                (title_match, snippet)
+        let title = indexed_text(&doc.title, &doc.title_folded);
+        let title_text = title.text.as_ref();
+        let title_match = self
+            .requirements
+            .iter()
+            .all(|requirement| find_requirement(title_text, requirement).is_some());
+
+        let committed = indexed_text(&doc.committed.original, &doc.committed.folded);
+        let pending = indexed_text(&doc.pending.original, &doc.pending.folded);
+        let committed_folded = committed.text.as_ref();
+        let pending_folded = pending.text.as_ref();
+
+        let mut snippet = None;
+        let mut committed_spans = self.exact_unquoted.is_some().then(Vec::new);
+        for requirement in &self.requirements {
+            let title_hit = find_requirement(title_text, requirement);
+            let committed_hit = find_requirement(committed_folded, requirement);
+            if let Some(spans) = &mut committed_spans {
+                spans.push(committed_hit);
             }
-            Self::Unicode(query) => {
-                let title_match = doc.title.to_lowercase().contains(query.as_str());
-                let snippet = [&doc.committed, &doc.pending].into_iter().find_map(|text| {
-                    let lowered = text.original.to_lowercase();
-                    lowered
-                        .find(query.as_str())
-                        .map(|at| snippet(&lowered, at, query.len()))
-                });
-                (title_match, snippet)
+            let pending_hit = committed_hit
+                .is_none()
+                .then(|| find_requirement(pending_folded, requirement))
+                .flatten();
+            if title_hit.is_none() && committed_hit.is_none() && pending_hit.is_none() {
+                return None;
             }
-        };
+            if snippet.is_none() {
+                if let Some((at, end)) = committed_hit {
+                    snippet = Some(snippet_at(&committed, at, end));
+                } else if let Some((at, end)) = pending_hit {
+                    snippet = Some(snippet_at(&pending, at, end));
+                }
+            }
+        }
+        if let Some(exact) = &self.exact_unquoted {
+            let committed_exact = committed_spans
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .copied()
+                .collect::<Option<Vec<_>>>()
+                .and_then(|spans| {
+                    let start = spans.first()?.0;
+                    let end = spans.last()?.1;
+                    (end >= start
+                        && end - start == exact.len()
+                        && committed_folded.get(start..end) == Some(exact.as_str()))
+                    .then_some((start, end, true))
+                })
+                .or_else(|| {
+                    memchr::memmem::find(committed_folded.as_bytes(), exact.as_bytes())
+                        .map(|at| (at, at + exact.len(), true))
+                });
+            let pending_exact = committed_exact
+                .is_none()
+                .then(|| {
+                    memchr::memmem::find(pending_folded.as_bytes(), exact.as_bytes())
+                        .map(|at| (at, at + exact.len(), false))
+                })
+                .flatten();
+            if let Some((at, end, from_committed)) = committed_exact.or(pending_exact) {
+                let indexed = if from_committed { &committed } else { &pending };
+                snippet = Some(snippet_at(indexed, at, end));
+            }
+        }
         (title_match || snippet.is_some()).then(|| SearchHit {
             session: doc.session,
             title: doc.title.clone(),
@@ -494,7 +583,122 @@ impl Matcher {
     }
 }
 
-fn snippet(text: &str, at: usize, len: usize) -> String {
+fn parse_requirements(query: &str) -> Vec<Requirement> {
+    let mut requirements = Vec::new();
+    let mut current = String::new();
+    let mut quote = None;
+    let chars = query.trim().chars();
+    for char in chars {
+        if let Some(closing) = quote {
+            if char == closing {
+                finish_phrase(&mut current, &mut requirements);
+                quote = None;
+            } else {
+                current.push(char);
+            }
+            continue;
+        }
+        match char {
+            '"' | '“' if current.is_empty() => {
+                quote = Some(if char == '“' { '”' } else { '"' });
+            }
+            char if char.is_whitespace() => push_term(&mut current, &mut requirements),
+            _ => current.push(char),
+        }
+    }
+    if quote.is_some() {
+        finish_phrase(&mut current, &mut requirements);
+    } else {
+        push_term(&mut current, &mut requirements);
+    }
+    requirements
+}
+
+fn push_term(current: &mut String, requirements: &mut Vec<Requirement>) {
+    let term = fold_search_text(current.trim());
+    if !term.is_empty() {
+        requirements.push(Requirement::Term(term));
+    }
+    current.clear();
+}
+
+fn finish_phrase(current: &mut String, requirements: &mut Vec<Requirement>) {
+    let words: Vec<String> = current
+        .split_whitespace()
+        .map(fold_search_text)
+        .filter(|word| !word.is_empty())
+        .collect();
+    if !words.is_empty() {
+        requirements.push(Requirement::Phrase(words));
+    }
+    current.clear();
+}
+
+fn find_requirement(text: &str, requirement: &Requirement) -> Option<(usize, usize)> {
+    match requirement {
+        Requirement::Term(term) => {
+            memchr::memmem::find(text.as_bytes(), term.as_bytes()).map(|at| (at, at + term.len()))
+        }
+        Requirement::Phrase(words) => find_phrase(text, words),
+    }
+}
+
+fn find_phrase(text: &str, words: &[String]) -> Option<(usize, usize)> {
+    let first = words.first()?;
+    let mut offset = 0;
+    while let Some(relative) = memchr::memmem::find(&text.as_bytes()[offset..], first.as_bytes()) {
+        let start = offset + relative;
+        if !word_boundary_before(text, start) {
+            offset = start + first.len().max(1);
+            continue;
+        }
+        let mut end = start + first.len();
+        let mut matched = word_boundary_after(text, end);
+        if matched {
+            for word in &words[1..] {
+                end = skip_non_word(text, end);
+                if !text[end..].starts_with(word.as_str()) {
+                    matched = false;
+                    break;
+                }
+                end += word.len();
+                if !word_boundary_after(text, end) {
+                    matched = false;
+                    break;
+                }
+            }
+        }
+        if matched {
+            return Some((start, end));
+        }
+        offset = start + first.len().max(1);
+    }
+    None
+}
+
+fn is_word_char(char: Option<char>) -> bool {
+    char.is_some_and(|char| char.is_alphanumeric() || char == '_')
+}
+
+fn word_boundary_before(text: &str, at: usize) -> bool {
+    !is_word_char(text.get(..at).and_then(|prefix| prefix.chars().next_back()))
+}
+
+fn word_boundary_after(text: &str, at: usize) -> bool {
+    !is_word_char(text.get(at..).and_then(|suffix| suffix.chars().next()))
+}
+
+fn skip_non_word(text: &str, mut at: usize) -> usize {
+    while let Some(char) = text.get(at..).and_then(|suffix| suffix.chars().next()) {
+        if is_word_char(Some(char)) {
+            break;
+        }
+        at += char.len_utf8();
+    }
+    at
+}
+
+fn make_snippet(text: &str, at: usize, len: usize) -> String {
     let line_start = memchr::memrchr(b'\n', &text.as_bytes()[..at]).map_or(0, |index| index + 1);
     let line_end = memchr::memchr(b'\n', &text.as_bytes()[at + len..])
         .map_or(text.len(), |index| at + len + index);
@@ -658,6 +862,70 @@ mod tests {
         assert!(hits.iter().all(|hit| hit.title_match));
         assert_eq!(index.search("bash  cargo build", 10).len(), 3);
         assert!(index.search("nothing like this", 10).is_empty());
+    }
+
+    #[test]
+    fn unquoted_words_can_be_apart_and_quoted_words_must_stay_together() {
+        let dir = tempfile::tempdir().unwrap();
+        let cases = [
+            ("apart", "missing notes. The osprey files are elsewhere"),
+            ("together", "the Missing osprey files turned up"),
+            ("wrapped", "still missing,    osprey   files"),
+            ("inflected", "the missing osprey filesystem turned up"),
+        ];
+        let mut list = Vec::new();
+        for (index, (name, text)) in cases.iter().enumerate() {
+            let path = dir.path().join(format!("{name}.jsonl"));
+            std::fs::write(&path, codex_line("user", text)).unwrap();
+            list.push(found(
+                Source::Codex(path),
+                name,
+                &format!("Neutral {index}"),
+            ));
+        }
+        let mut index = SearchIndex::new();
+        index.refresh(&list);
+        let titles = |query: &str| {
+            let mut titles: Vec<_> = index
+                .search(query, 10)
+                .into_iter()
+                .map(|hit| hit.title)
+                .collect();
+            titles.sort();
+            titles
+        };
+        assert_eq!(
+            titles("missing osprey files"),
+            vec![
+                "Neutral 0".to_string(),
+                "Neutral 1".to_string(),
+                "Neutral 2".to_string(),
+                "Neutral 3".to_string(),
+            ]
+        );
+        assert_eq!(
+            titles("\"missing osprey files\""),
+            vec!["Neutral 1".to_string(), "Neutral 2".to_string()]
+        );
+        assert_eq!(
+            titles("missing \"osprey files\""),
+            vec![
+                "Neutral 0".to_string(),
+                "Neutral 1".to_string(),
+                "Neutral 2".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn quote_characters_inside_a_word_stay_literal() {
+        assert_eq!(
+            parse_requirements(r#"type="message" "osprey files""#),
+            vec![
+                Requirement::Term(r#"type="message""#.into()),
+                Requirement::Phrase(vec!["osprey".into(), "files".into()]),
+            ]
+        );
     }
 
     #[test]
@@ -864,7 +1132,11 @@ mod tests {
         assert_eq!(hits.len(), 2);
         assert!(hits[0].title_match);
         assert_eq!(hits[0].title, "ÜBERPRÜFE café title");
-        assert_eq!(hits[1].snippet.as_deref(), Some("überprüfe den café"));
+        assert_eq!(hits[1].snippet.as_deref(), Some("Überprüfe den Café"));
         assert_eq!(index.search("CAFÉ", 1).len(), 1);
+        let unaccented = index.search("uberprufe", 10);
+        assert_eq!(unaccented.len(), 2);
+        assert!(unaccented[0].title_match);
+        assert_eq!(index.search("cafe\u{301}", 10).len(), 2);
     }
 }

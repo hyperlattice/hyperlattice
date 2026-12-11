@@ -1,5 +1,5 @@
 use chrono::{DateTime, Utc};
-use hl_core::Attachment;
+use hl_core::{Attachment, fold_search_text};
 use image::{ColorType, ImageEncoder, codecs::png::PngEncoder};
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Write};
@@ -326,11 +326,11 @@ pub fn remove_index(data: &Path, index: usize) -> Result<Option<ClipboardEntry>,
 }
 
 pub fn remove_matching(data: &Path, search: &str) -> Result<Option<ClipboardEntry>, String> {
-    let needle = search.to_lowercase();
+    let needle = fold_search_text(search);
     let mut entries = load_history(&history_path(data));
     let Some(index) = entries
         .iter()
-        .rposition(|entry| entry.text.to_lowercase().contains(&needle))
+        .rposition(|entry| fold_search_text(&entry.text).contains(&needle))
     else {
         return Ok(None);
     };
@@ -356,10 +356,10 @@ pub struct WatchReport {
 }
 
 pub fn clipboard_text_excluded(text: &str, exclusions: &[String]) -> bool {
-    let text = text.to_lowercase();
+    let text = fold_search_text(text);
     exclusions
         .iter()
-        .any(|exclusion| text.contains(&exclusion.to_lowercase()))
+        .any(|exclusion| text.contains(&fold_search_text(exclusion)))
 }
 
 pub fn parse_age(value: &str) -> Result<chrono::Duration, String> {
@@ -758,6 +758,22 @@ mod tests {
             std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
             0o600
         );
+    }
+
+    #[test]
+    fn accent_and_curly_apostrophe_search_matches_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        write_history(
+            &history_path(&data),
+            &[ClipboardEntry {
+                id: "accented".into(),
+                created_at: Utc::now(),
+                text: "Créer l’atelier".into(),
+            }],
+        )
+        .unwrap();
+        assert!(remove_matching(&data, "creer l'atelier").unwrap().is_some());
     }
 
     #[test]
