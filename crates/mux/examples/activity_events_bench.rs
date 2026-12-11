@@ -14,6 +14,10 @@ fn shell_spawn() -> SpawnRequest {
         env: vec![],
         label: None,
         scrollback: Some(32),
+        resume: false,
+        rows: None,
+        cols: None,
+        stream_output: false,
     }
 }
 
@@ -72,6 +76,8 @@ async fn main() {
     let mut events = client.events();
     client
         .request(Request::SubscribeEvents {
+            pane: None,
+            window: None,
             session: Some(session.clone()),
             all: false,
             kinds: vec!["pane_activity_changed".into()],

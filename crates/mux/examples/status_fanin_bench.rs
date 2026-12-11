@@ -16,6 +16,10 @@ fn shell_spawn(scrollback: usize) -> SpawnRequest {
         env: Vec::new(),
         label: None,
         scrollback: Some(scrollback),
+        resume: false,
+        rows: None,
+        cols: None,
+        stream_output: false,
     }
 }
 
@@ -87,6 +91,7 @@ async fn main() {
         let Response::Panes(infos) = client
             .request(Request::ListPanes {
                 session: Some(session.clone()),
+                since_revision: None,
             })
             .await
             .unwrap()
@@ -117,6 +122,8 @@ async fn main() {
         for pane in &pane_ids {
             let Response::Capture(capture) = client
                 .request(Request::Capture {
+                    lines: None,
+                    since_revision: None,
                     pane: Some(pane.to_string()),
                     session: Some(session.clone()),
                     window: None,

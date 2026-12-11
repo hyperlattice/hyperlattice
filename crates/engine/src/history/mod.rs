@@ -8,7 +8,7 @@ use chrono::{DateTime, Utc};
 use hl_core::{
     AccountId, AccountSlot, AgentEvent, ProjectId, ProviderId, SessionId, StopReason, ToolCall,
     ToolCallId, ToolContent, ToolKind, ToolStatus, ToolUpdate, append_event_search_text,
-    event_matches_search, event_search_text,
+    event_matches_search, event_search_text, fold_search_text,
 };
 use rayon::prelude::*;
 use serde::de::value::MapAccessDeserializer;
@@ -108,7 +108,15 @@ pub fn project_id(cwd: &Path) -> ProjectId {
     ProjectId::from_u128(hash(&format!("project:{}", normalize(cwd))))
 }
 
+pub fn legacy_project_id(cwd: &Path) -> ProjectId {
+    ProjectId::from_u128(hash(&format!("project:{}", legacy_normalize(cwd))))
+}
+
 fn normalize(path: &Path) -> String {
+    hl_core::paths::identity_text(path)
+}
+
+fn legacy_normalize(path: &Path) -> String {
     let text = path.to_string_lossy();
     let text = text.trim_end_matches(['/', '\\']);
     if cfg!(windows) {
@@ -702,7 +710,7 @@ fn load_cached_inner(
     Ok(events)
 }
 
-const SEARCH_CACHE_MAGIC: &[u8; 8] = b"HLSRCH03";
+const SEARCH_CACHE_MAGIC: &[u8; 8] = b"HLSRCH04";
 const SEARCH_FILTER_BYTES: usize = 8192;
 const SEARCH_CACHE_HEADER: usize = 8 + 8 + 8 + 4 + 8 + SEARCH_FILTER_BYTES;
 
@@ -833,6 +841,7 @@ fn count_and_write_search_cache(
             })
             .count();
     }
+    let finder = memchr::memmem::Finder::new(needle);
     let mut matches = 0;
     let mut filter = [0; SEARCH_FILTER_BYTES];
     let mut text = String::new();
@@ -858,7 +867,7 @@ fn count_and_write_search_cache(
                     append_event_search_text(&mut text, event);
                     let mut lowered = lowercase_search_text(std::mem::take(&mut text));
                     search_filter_add(&mut filter, lowered.as_bytes());
-                    if memchr::memmem::find(lowered.as_bytes(), needle).is_some() {
+                    if finder.find(lowered.as_bytes()).is_some() {
                         matches += 1;
                     }
                     ok = writer
@@ -882,12 +891,18 @@ fn count_and_write_search_cache(
     matches
 }
 
+#[cold]
+#[inline(never)]
+fn fold_nonascii_search_text(text: &str) -> String {
+    fold_search_text(text)
+}
+
 fn lowercase_search_text(mut text: String) -> String {
     if text.is_ascii() {
         text.make_ascii_lowercase();
         text
     } else {
-        text.to_lowercase()
+        fold_nonascii_search_text(&text)
     }
 }
 
@@ -897,7 +912,7 @@ pub fn count_matches_cached(
     query: &str,
     truncate_turn: Option<usize>,
 ) -> Result<usize, String> {
-    let needle = query.to_lowercase().into_bytes();
+    let needle = fold_search_text(query).into_bytes();
     let direct_count = |events: Vec<AgentEvent>| {
         truncate_turn
             .map(|turn| truncate(&events, turn))
@@ -930,7 +945,7 @@ pub fn count_matches_cached(
     {
         return Ok(matches);
     }
-    if ascii_file_may_contain(path, query) == Some(false)
+    if ascii_file_may_contain(path, &fold_search_text(query)) == Some(false)
         && !cached_events_fresh(source, &cache_root.join("history-events-complete"), true)
     {
         return Ok(0);
@@ -2358,7 +2373,13 @@ mod tests {
         let source = Source::Codex(transcript);
         let events = load(&source).unwrap();
         assert!(!events.is_empty());
-        for query in ["PARSER", "résumé parser", "missing token"] {
+        for query in [
+            "PARSER",
+            "résumé parser",
+            "resume parser",
+            "re\u{301}sume\u{301} parser",
+            "missing token",
+        ] {
             assert_eq!(
                 count_matches_cached(&source, dir.path(), query, None).unwrap(),
                 events
@@ -2545,6 +2566,20 @@ mod tests {
             assert_eq!(
                 project_id(Path::new("C:\\Code\\Api\\")),
                 project_id(Path::new("c:/code/api"))
+            );
+        }
+        if cfg!(target_os = "macos") {
+            assert_eq!(
+                project_id(Path::new("/tmp/e\u{301}")),
+                project_id(Path::new("/tmp/\u{e9}"))
+            );
+            assert_ne!(
+                legacy_project_id(Path::new("/tmp/e\u{301}")),
+                project_id(Path::new("/tmp/\u{e9}"))
+            );
+            assert_eq!(
+                legacy_project_id(Path::new("/tmp/project")),
+                project_id(Path::new("/tmp/project"))
             );
         }
     }

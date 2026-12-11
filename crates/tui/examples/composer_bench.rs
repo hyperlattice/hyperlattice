@@ -1,4 +1,6 @@
 use hyperlattice::app;
+use hyperlattice::paths::Paths;
+use hyperlattice::runtime::prepare_large_paste;
 use hyperlattice::testing::booted;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -16,7 +18,19 @@ fn main() {
     let mut state = booted(120, 40);
     let text = "abcdefghij ".repeat(size / 11 + 1);
     let text = &text[..size];
-    app::update(&mut state, app::Action::Paste(text.to_owned()));
+    let dirs = tempfile::tempdir().unwrap();
+    let paths = Paths {
+        config: dirs.path().join("config"),
+        data: dirs.path().join("data"),
+    };
+    let (actions, _inbox) = tokio::sync::mpsc::unbounded_channel();
+    let action = prepare_large_paste(
+        &state,
+        app::Action::Paste(text.to_owned()),
+        &paths,
+        &actions,
+    );
+    app::update(&mut state, action);
     let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
     terminal.draw(|frame| app::view(&state, frame)).unwrap();
     let start = Instant::now();

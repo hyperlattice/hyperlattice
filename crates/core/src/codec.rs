@@ -218,6 +218,265 @@ impl<'a> Reader<'a> {
         let len = usize::try_from(self.uvarint()?).map_err(|_| BinaryError::InvalidVarInt)?;
         std::str::from_utf8(self.bytes(len)?).map_err(|_| BinaryError::InvalidUtf8)
     }
+
+    pub(crate) fn count(&mut self) -> Result<usize, BinaryError> {
+        let count = usize::try_from(self.uvarint()?).map_err(|_| BinaryError::InvalidVarInt)?;
+        if count > self.remaining() {
+            return Err(BinaryError::Truncated);
+        }
+        Ok(count)
+    }
+}
+
+pub(crate) const DELTA_COLUMN: u8 = 0x80;
+
+pub(crate) fn modular_delta(previous: u64, current: u64, modulus: u64) -> i64 {
+    let forward = if current >= previous {
+        current - previous
+    } else {
+        modulus - (previous - current)
+    };
+    if forward <= modulus / 2 {
+        forward as i64
+    } else {
+        forward as i64 - modulus as i64
+    }
+}
+
+pub(crate) struct ReferenceColumn {
+    pub(crate) width_byte: u8,
+    pub(crate) first: u64,
+    pub(crate) base: u64,
+    pub(crate) modulus: u64,
+    pub(crate) constant_delta: u64,
+    pub(crate) deltas: Vec<u64>,
+}
+
+pub(crate) fn analyze_reference_column(
+    entry_count: usize,
+    reference_at: &impl Fn(usize) -> u64,
+    absolute_width: u8,
+) -> ReferenceColumn {
+    if entry_count < 2 {
+        return ReferenceColumn {
+            width_byte: absolute_width,
+            first: 0,
+            base: 0,
+            modulus: 0,
+            constant_delta: 0,
+            deltas: Vec::new(),
+        };
+    }
+    let mut base = u64::MAX;
+    let mut maximum_reference = 0u64;
+    for index in 0..entry_count {
+        let reference = reference_at(index);
+        base = base.min(reference);
+        maximum_reference = maximum_reference.max(reference);
+    }
+    let ring = maximum_reference - base + 1;
+    let mut maximum_delta = 0u64;
+    let mut first_delta = None;
+    let mut constant = true;
+    let mut previous = reference_at(0) - base;
+    for index in 1..entry_count {
+        let current = reference_at(index) - base;
+        let delta = zigzag(modular_delta(previous, current, ring));
+        maximum_delta = maximum_delta.max(delta);
+        if let Some(first) = first_delta {
+            constant &= delta == first;
+        } else {
+            first_delta = Some(delta);
+        }
+        previous = current;
+    }
+    let constant_delta = constant.then_some(first_delta.unwrap_or(0));
+    let deltas = if constant_delta.is_some() {
+        Vec::new()
+    } else {
+        let mut deltas = Vec::with_capacity(entry_count - 1);
+        let mut previous = reference_at(0) - base;
+        for index in 1..entry_count {
+            let current = reference_at(index) - base;
+            deltas.push(zigzag(modular_delta(previous, current, ring)));
+            previous = current;
+        }
+        deltas
+    };
+    let delta_width = constant_delta
+        .map(|_| 0)
+        .unwrap_or_else(|| integer_width(maximum_delta));
+    if delta_width < absolute_width {
+        ReferenceColumn {
+            width_byte: DELTA_COLUMN | delta_width,
+            first: reference_at(0),
+            base,
+            modulus: ring,
+            constant_delta: constant_delta.unwrap_or(0),
+            deltas,
+        }
+    } else {
+        ReferenceColumn {
+            width_byte: absolute_width,
+            first: 0,
+            base: 0,
+            modulus: 0,
+            constant_delta: 0,
+            deltas: Vec::new(),
+        }
+    }
+}
+
+pub(crate) fn write_reference_header(out: &mut Vec<u8>, column: &ReferenceColumn) {
+    if column.width_byte & DELTA_COLUMN == 0 {
+        return;
+    }
+    write_uvarint(out, column.first);
+    write_uvarint(out, column.base);
+    write_uvarint(out, column.modulus);
+    if column.width_byte & !DELTA_COLUMN == 0 {
+        write_uvarint(out, column.constant_delta);
+    }
+}
+
+pub(crate) fn write_reference_column(
+    out: &mut Vec<u8>,
+    entry_count: usize,
+    reference_at: &impl Fn(usize) -> u64,
+    column: &ReferenceColumn,
+) -> Result<(), BinaryError> {
+    let width = column.width_byte & !DELTA_COLUMN;
+    if column.width_byte & DELTA_COLUMN != 0 {
+        if width != 0 {
+            for delta in &column.deltas {
+                write_fixed_uint(out, *delta, width)?;
+            }
+        }
+    } else {
+        for index in 0..entry_count {
+            write_fixed_uint(out, reference_at(index), width)?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn split_reference_width(width_byte: u8) -> Result<(bool, u8), BinaryError> {
+    let delta = width_byte & DELTA_COLUMN != 0;
+    let width = width_byte & !DELTA_COLUMN;
+    if !matches!(width, 0 | 1 | 2 | 4 | 8) || (!delta && width == 0) {
+        return Err(BinaryError::InvalidVarInt);
+    }
+    Ok((delta, width))
+}
+
+pub(crate) fn read_reference_header(
+    reader: &mut Reader<'_>,
+    width_byte: u8,
+) -> Result<(u64, u64, u64, u64), BinaryError> {
+    let (delta, width) = split_reference_width(width_byte)?;
+    if !delta {
+        return Ok((0, 0, 0, 0));
+    }
+    let first = reader.uvarint()?;
+    let base = reader.uvarint()?;
+    let modulus = reader.uvarint()?;
+    let constant_delta = if width == 0 { reader.uvarint()? } else { 0 };
+    Ok((first, base, modulus, constant_delta))
+}
+
+pub(crate) fn validate_reference_header(
+    first: u64,
+    base: u64,
+    modulus: u64,
+    maximum_inclusive: u64,
+) -> Result<(), BinaryError> {
+    let Some(end) = modulus
+        .checked_sub(1)
+        .and_then(|offset| base.checked_add(offset))
+    else {
+        return Err(BinaryError::InvalidVarInt);
+    };
+    if end > maximum_inclusive
+        || first < base
+        || first.checked_sub(base).ok_or(BinaryError::InvalidVarInt)? >= modulus
+    {
+        return Err(BinaryError::InvalidVarInt);
+    }
+    Ok(())
+}
+
+pub(crate) fn advance_reference(
+    current: &mut u64,
+    reader: &mut Reader<'_>,
+    width_byte: u8,
+    constant_delta: u64,
+    base: u64,
+    modulus: u64,
+) -> Result<(), BinaryError> {
+    let width = width_byte & !DELTA_COLUMN;
+    let delta = if width == 0 {
+        unzigzag(constant_delta)
+    } else {
+        unzigzag(reader.fixed_uint(width)?)
+    };
+    if modulus == 0 {
+        return Err(BinaryError::InvalidVarInt);
+    }
+    let normalized = i128::from(*current - base);
+    *current = ((normalized + i128::from(delta)).rem_euclid(i128::from(modulus)) + i128::from(base))
+        as u64;
+    Ok(())
+}
+
+pub(crate) fn reference_column_len(
+    entry_count: usize,
+    width_byte: u8,
+) -> Result<usize, BinaryError> {
+    let (delta, width) = split_reference_width(width_byte)?;
+    let rows = if delta {
+        entry_count.saturating_sub(1)
+    } else {
+        entry_count
+    };
+    rows.checked_mul(usize::from(width))
+        .ok_or(BinaryError::InvalidVarInt)
+}
+
+pub(crate) fn positive_modular_step(delta: i64, modulus: u64) -> u64 {
+    (i128::from(delta).rem_euclid(i128::from(modulus))) as u64
+}
+
+pub(crate) fn advance_positive_reference(current: &mut u64, base: u64, modulus: u64, step: u64) {
+    let mut next = *current - base + step;
+    if next >= modulus {
+        next -= modulus;
+    }
+    *current = base + next;
+}
+
+#[inline(always)]
+pub(crate) fn chunk_uint<const WIDTH: u8>(chunk: &[u8]) -> Result<u64, BinaryError> {
+    match WIDTH {
+        1 => chunk
+            .first()
+            .copied()
+            .map(u64::from)
+            .ok_or(BinaryError::Truncated),
+        2 => Ok(u64::from(u16::from_le_bytes(read_array(chunk)?))),
+        4 => Ok(u64::from(u32::from_le_bytes(read_array(chunk)?))),
+        8 => Ok(u64::from_le_bytes(read_array(chunk)?)),
+        _ => Err(BinaryError::InvalidWidth),
+    }
+}
+
+#[inline(always)]
+pub(crate) fn chunk_index<const WIDTH: u8>(chunk: &[u8]) -> Result<usize, BinaryError> {
+    let value = chunk_uint::<WIDTH>(chunk)?;
+    if WIDTH <= 4 {
+        Ok(value as usize)
+    } else {
+        usize::try_from(value).map_err(|_| BinaryError::InvalidVarInt)
+    }
 }
 
 #[cfg(test)]

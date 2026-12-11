@@ -1,6 +1,7 @@
 use crate::ids::{RequestId, ToolCallId};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use unicode_normalization::UnicodeNormalization;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AgentEvent {
@@ -17,6 +18,8 @@ pub enum AgentEvent {
         id: RequestId,
         tool_call: Option<ToolCallId>,
         title: String,
+        #[serde(default)]
+        detail: Option<String>,
         options: Vec<PermissionOption>,
     },
     PermissionResolved {
@@ -298,10 +301,157 @@ fn content_search_text(out: &mut String, content: &[ToolContent]) {
     }
 }
 
+fn is_latin_search_char(c: char) -> bool {
+    c.is_ascii_alphabetic()
+        || matches!(
+            c as u32,
+            0x00C0..=0x02AF | 0x1D00..=0x1DBF | 0x1E00..=0x1EFF
+        )
+}
+
+fn is_latin_combining_mark(c: char) -> bool {
+    matches!(c as u32, 0x0300..=0x036F)
+}
+
+fn fold_latin_char(c: char) -> Option<&'static str> {
+    Some(match c {
+        'Ŀ' | 'ŀ' => "l",
+        'ŉ' => "n",
+        'Đ' | 'đ' | 'Ð' | 'ð' => "d",
+        'ß' => "ss",
+        'ẞ' => "ss",
+        'Ł' | 'ł' => "l",
+        'Ø' | 'ø' => "o",
+        'Æ' | 'æ' => "ae",
+        'Œ' | 'œ' => "oe",
+        'Þ' | 'þ' => "th",
+        'Ħ' | 'ħ' => "h",
+        'ı' => "i",
+        'ĸ' => "q",
+        'Ŋ' | 'ŋ' => "n",
+        'Ŧ' | 'ŧ' => "t",
+        _ => return None,
+    })
+}
+
+fn push_folded_search_char(out: &mut String, folding_latin: &mut bool, c: char) {
+    if matches!(c, '\u{2018}' | '\u{2019}' | '\u{2032}') {
+        *folding_latin = false;
+        out.push('\'');
+        return;
+    }
+    if matches!(c, '\u{201c}' | '\u{201d}' | '\u{2033}') {
+        *folding_latin = false;
+        out.push('"');
+        return;
+    }
+    if is_latin_combining_mark(c) {
+        if !*folding_latin {
+            out.push(c);
+        }
+        return;
+    }
+    if !is_latin_search_char(c) {
+        *folding_latin = false;
+        out.push(c);
+        return;
+    }
+    *folding_latin = true;
+    if let Some(folded) = fold_latin_char(c) {
+        out.push_str(folded);
+        return;
+    }
+    for part in c.nfkd() {
+        if !is_latin_combining_mark(part) {
+            out.push(part);
+        }
+    }
+}
+
+/// Lowercases text and folds Latin diacritics while leaving other scripts intact.
+pub fn fold_search_text(text: &str) -> String {
+    if text.is_ascii() {
+        return text.to_ascii_lowercase();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut folding_latin = false;
+    let mut ascii_start = 0;
+    for (index, c) in text.char_indices() {
+        if c.is_ascii() {
+            continue;
+        }
+        if ascii_start < index {
+            let segment = &text[ascii_start..index];
+            let start = out.len();
+            out.push_str(segment);
+            out[start..].make_ascii_lowercase();
+            folding_latin = segment
+                .as_bytes()
+                .last()
+                .is_some_and(u8::is_ascii_alphabetic);
+        }
+        let next = text[index + c.len_utf8()..].chars().next();
+        if matches!(c, 'Σ' | 'σ') && !next.is_some_and(char::is_alphabetic) {
+            push_folded_search_char(&mut out, &mut folding_latin, 'ς');
+        } else {
+            for lower in c.to_lowercase() {
+                push_folded_search_char(&mut out, &mut folding_latin, lower);
+            }
+        }
+        ascii_start = index + c.len_utf8();
+    }
+    if ascii_start < text.len() {
+        let start = out.len();
+        out.push_str(&text[ascii_start..]);
+        out[start..].make_ascii_lowercase();
+    }
+    out
+}
+
+/// Finds folded query text and returns the matching byte range in the original text.
+pub fn folded_search_range(text: &str, query: &str) -> Option<(usize, usize)> {
+    if query.is_empty() {
+        return Some((0, 0));
+    }
+    let folded = fold_search_text(text);
+    let folded_at = folded.find(query)?;
+    let folded_end = folded_at + query.len();
+    original_span_for_folded_match(text, folded_at, folded_end)
+}
+
+/// Maps a byte range in `fold_search_text(text)` back to the original text.
+pub fn original_span_for_folded_match(
+    text: &str,
+    folded_at: usize,
+    folded_end: usize,
+) -> Option<(usize, usize)> {
+    let mut folding_latin = false;
+    let mut scratch = String::new();
+    let mut folded_pos = 0;
+    let mut original_start = None;
+    let mut original_end = None;
+    for (byte_start, c) in text.char_indices() {
+        scratch.clear();
+        let segment_start = folded_pos;
+        for lower in c.to_lowercase() {
+            push_folded_search_char(&mut scratch, &mut folding_latin, lower);
+        }
+        folded_pos += scratch.len();
+        if original_start.is_none() && folded_at < folded_pos {
+            original_start = Some(byte_start);
+        }
+        if original_end.is_none() && folded_end > segment_start && folded_end <= folded_pos {
+            original_end = Some(byte_start + c.len_utf8());
+        }
+        if original_start.is_some() && original_end.is_some() {
+            break;
+        }
+    }
+    Some((original_start?, original_end?))
+}
+
 pub fn event_matches_search(event: &AgentEvent, query: &str) -> bool {
-    event_search_text(event)
-        .to_lowercase()
-        .contains(&query.to_lowercase())
+    fold_search_text(&event_search_text(event)).contains(&fold_search_text(query))
 }
 
 pub fn event_search_text(event: &AgentEvent) -> String {
@@ -386,5 +536,44 @@ pub fn append_event_search_text(out: &mut String, event: &AgentEvent) {
         }
         AgentEvent::Error(error) => push_search_text(out, &error.message),
         AgentEvent::TextItemStarted | AgentEvent::TurnEnded(_) => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_folding_matches_accented_latin_text() {
+        assert_eq!(
+            fold_search_text("Créer une discussion"),
+            "creer une discussion"
+        );
+        assert_eq!(fold_search_text("Cre\u{301}er"), "creer");
+        assert_eq!(fold_search_text("STRASSE"), "strasse");
+        assert_eq!(fold_search_text("straße"), "strasse");
+        assert_eq!(fold_search_text("Æther"), "aether");
+        assert!(event_matches_search(
+            &AgentEvent::UserMessage("Créer le résumé".into()),
+            "creer le resume"
+        ));
+        assert_eq!(folded_search_range("aßc", "ss"), Some((1, 3)));
+        assert_eq!(folded_search_range("Créer", "creer"), Some((0, 6)));
+        assert_eq!(fold_search_text("l’atelier"), "l'atelier");
+        assert_eq!(fold_search_text("Ada’s “Mac”"), "ada's \"mac\"");
+        assert_eq!(
+            fold_search_text("Æsop œuvre Søren ß Łódź"),
+            "aesop oeuvre soren ss lodz"
+        );
+    }
+
+    #[test]
+    fn search_folding_leaves_non_latin_scripts_intact() {
+        assert_eq!(
+            fold_search_text("\u{6771}\u{4eac} Café"),
+            "\u{6771}\u{4eac} cafe"
+        );
+        assert_eq!(fold_search_text("ΟΣ"), "ος");
+        assert_eq!(fold_search_text("ΟΣΑ"), "οσα");
     }
 }

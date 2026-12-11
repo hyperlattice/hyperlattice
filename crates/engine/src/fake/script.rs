@@ -183,6 +183,7 @@ pub fn turn_events(prompt: &str, turn: u32) -> Vec<AgentEvent> {
             id: RequestId::new(format!("turn{turn}-permission")),
             tool_call: Some(tool_id(turn, "test")),
             title: "Run `cargo test`?".into(),
+            detail: Some("cargo test --workspace".into()),
             options: vec![
                 PermissionOption {
                     id: "allow-once".into(),
