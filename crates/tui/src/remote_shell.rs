@@ -210,17 +210,24 @@ enum WatchOutcome {
     Disconnected,
 }
 
+struct RemoteBaseline {
+    bytes: Vec<u8>,
+    end: u64,
+    resumed: bool,
+}
+
 async fn connect_remote(
     host: &str,
     cwd: Option<&PathBuf>,
     ids: Option<&(SessionId, hl_mux::model::PaneId)>,
+    after: Option<u64>,
     shared: &Arc<RemoteShared>,
     paths: &Paths,
 ) -> eyre::Result<(
     Arc<MuxClient>,
-    mpsc::Receiver<(String, bytes::Bytes)>,
+    mpsc::Receiver<(String, u64, bytes::Bytes)>,
     RemoteConnection,
-    Option<Vec<u8>>,
+    Option<RemoteBaseline>,
     Option<i32>,
 )> {
     let endpoint = hosts::resolve(paths, host)?;
@@ -237,16 +244,19 @@ async fn connect_remote(
                 cols,
             })
             .await?;
-        let Response::Capture(baseline) = client
+        let Response::StreamPane(baseline) = client
             .request(Request::StreamPane {
                 pane: pane.to_string(),
                 session: Some(session.to_string()),
+                after,
             })
             .await?
         else {
             eyre::bail!("unexpected remote stream response");
         };
         let bytes = base64::engine::general_purpose::STANDARD.decode(baseline.bytes_base64)?;
+        let end = baseline.end;
+        let resumed = baseline.resumed;
         let status = match baseline.status {
             PaneStatus::Exited(code) => Some(code),
             PaneStatus::Running | PaneStatus::Closed => None,
@@ -256,7 +266,17 @@ async fn connect_remote(
             session: session.clone(),
             pane: pane.clone(),
         };
-        return Ok((client, outputs, connection, Some(bytes), status));
+        return Ok((
+            client,
+            outputs,
+            connection,
+            Some(RemoteBaseline {
+                bytes,
+                end,
+                resumed,
+            }),
+            status,
+        ));
     }
 
     let Response::CreatedSession(created) = client
@@ -272,7 +292,7 @@ async fn connect_remote(
                 interactive: false,
                 env: Vec::new(),
                 label: Some(host.to_owned()),
-                scrollback: None,
+                scrollback: Some(20),
                 rows: Some(rows),
                 cols: Some(cols),
                 stream_output: true,
@@ -299,9 +319,10 @@ async fn watch_remote(
     pane: shell::PaneId,
     client: Arc<MuxClient>,
     connection: &RemoteConnection,
-    mut outputs: mpsc::Receiver<(String, bytes::Bytes)>,
+    mut outputs: mpsc::Receiver<(String, u64, bytes::Bytes)>,
     actions: ActionSender,
     flow: Arc<ShellFlow>,
+    output_position: &mut u64,
 ) -> WatchOutcome {
     let mut events = client.events();
     let pane_id = connection.pane.to_string();
@@ -311,26 +332,43 @@ async fn watch_remote(
         tokio::select! {
             output = outputs.recv() => {
                 match output {
-                    Some((id, bytes)) => {
+                    Some((id, end, bytes)) => {
                         if id != pane_id {
                             continue;
                         }
+                        let len = bytes.len() as u64;
+                        let start = end.saturating_sub(len);
+                        if start > *output_position {
+                            return WatchOutcome::Disconnected;
+                        }
                         if bytes.is_empty() {
+                            if end > *output_position {
+                                return WatchOutcome::Disconnected;
+                            }
                             let status = inspect_exit_status(&client, connection).await;
                             let _ = actions.send(Action::Terminal(shell::Msg::Exited(pane, status)));
                             let _ = actions.send(Action::Terminal(shell::Msg::Drained(pane)));
                             return WatchOutcome::Ended;
                         }
+                        if end <= *output_position {
+                            continue;
+                        }
+                        let overlap = (*output_position).saturating_sub(start);
+                        let bytes = if overlap > 0 {
+                            bytes.slice((overlap as usize).min(bytes.len())..)
+                        } else {
+                            bytes
+                        };
+                        *output_position = end;
                         let len = bytes.len();
+                        if len == 0 {
+                            continue;
+                        }
                         if !flow.take_async(len).await {
                             return WatchOutcome::Disconnected;
                         }
                         if actions
-                            .send(Action::Terminal(shell::Msg::Output {
-                                pane,
-                                bytes: bytes.to_vec(),
-                                len,
-                            }))
+                            .send(Action::Terminal(shell::Msg::OutputShared { pane, bytes }))
                             .is_err()
                         {
                             return WatchOutcome::Disconnected;
@@ -398,6 +436,7 @@ async fn remote_shell_task(
     let mut ids: Option<(SessionId, hl_mux::model::PaneId)> = None;
     let mut reconnect_delay = Duration::from_millis(100);
     let mut reported_error = false;
+    let mut output_position = 0_u64;
     loop {
         if shared.closed() {
             break;
@@ -411,7 +450,15 @@ async fn remote_shell_task(
             pane,
             connection: state,
         }));
-        let established = connect_remote(&host, cwd.as_ref(), ids.as_ref(), &shared, &paths).await;
+        let established = connect_remote(
+            &host,
+            cwd.as_ref(),
+            ids.as_ref(),
+            ids.is_some().then_some(output_position),
+            &shared,
+            &paths,
+        )
+        .await;
         let (client, outputs, connection, baseline, initial_status) = match established {
             Ok(established) => established,
             Err(error) => {
@@ -440,8 +487,16 @@ async fn remote_shell_task(
             pane,
             connection: shell::PaneConnection::Live,
         }));
-        if let Some(bytes) = baseline {
-            let _ = actions.send(Action::Terminal(shell::Msg::Resync { pane, bytes }));
+        if let Some(baseline) = baseline {
+            if !baseline.resumed {
+                output_position = baseline.end;
+            }
+            if !baseline.bytes.is_empty() {
+                let _ = actions.send(Action::Terminal(shell::Msg::Resync {
+                    pane,
+                    bytes: baseline.bytes,
+                }));
+            }
         }
         if let Some(status) = initial_status.and_then(|status| u32::try_from(status).ok()) {
             let _ = actions.send(Action::Terminal(shell::Msg::Exited(pane, Some(status))));
@@ -455,6 +510,7 @@ async fn remote_shell_task(
             outputs,
             actions.clone(),
             Arc::clone(&flow),
+            &mut output_position,
         )
         .await
         {

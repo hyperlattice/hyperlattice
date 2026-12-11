@@ -22,10 +22,10 @@ struct Transport {
     _child: Option<tokio::process::Child>,
 }
 
-const OUTPUT_QUEUE_FRAMES: usize = 16;
+const OUTPUT_QUEUE_FRAMES: usize = 256;
 
 struct OutputHub {
-    subscribers: Mutex<Vec<mpsc::Sender<(String, Bytes)>>>,
+    subscribers: Mutex<Vec<mpsc::Sender<(String, u64, Bytes)>>>,
 }
 
 impl OutputHub {
@@ -35,7 +35,7 @@ impl OutputHub {
         }
     }
 
-    fn subscribe(&self) -> mpsc::Receiver<(String, Bytes)> {
+    fn subscribe(&self) -> mpsc::Receiver<(String, u64, Bytes)> {
         let (sender, receiver) = mpsc::channel(OUTPUT_QUEUE_FRAMES);
         let mut subscribers = self.subscribers.lock().unwrap();
         subscribers.retain(|sender| !sender.is_closed());
@@ -43,7 +43,7 @@ impl OutputHub {
         receiver
     }
 
-    async fn send(&self, pane: &str, bytes: Bytes) {
+    fn send(&self, pane: &str, end: u64, bytes: Bytes) {
         let senders = {
             let mut subscribers = self.subscribers.lock().unwrap();
             subscribers.retain(|sender| !sender.is_closed());
@@ -52,15 +52,8 @@ impl OutputHub {
         if senders.is_empty() {
             return;
         }
-        let mut failed = false;
         for sender in senders {
-            failed |= sender.send((pane.to_owned(), bytes.clone())).await.is_err();
-        }
-        if failed {
-            self.subscribers
-                .lock()
-                .unwrap()
-                .retain(|sender| !sender.is_closed());
+            let _ = sender.try_send((pane.to_owned(), end, bytes.clone()));
         }
     }
 }
@@ -186,8 +179,8 @@ impl MuxClient {
                         read_snapshots.send_replace(Some(frame.payload));
                     }
                     wire::FRAME_OUTPUT => {
-                        if let Some((pane, bytes)) = wire::decode_output(&frame.payload) {
-                            read_outputs.send(pane, bytes).await;
+                        if let Some((pane, end, bytes)) = wire::decode_output(&frame.payload) {
+                            read_outputs.send(pane, end, bytes);
                         }
                     }
                     _ => {}
@@ -260,7 +253,7 @@ impl MuxClient {
         self.events.subscribe()
     }
 
-    pub fn outputs(&self) -> mpsc::Receiver<(String, Bytes)> {
+    pub fn outputs(&self) -> mpsc::Receiver<(String, u64, Bytes)> {
         self.outputs.subscribe()
     }
 

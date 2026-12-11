@@ -9,14 +9,14 @@ use crate::render::{
 };
 use crate::wire::{
     self, AttachAccept, ClipboardContents, CreatedPane, CreatedSession, Frame, MAX_CLIPBOARD_BYTES,
-    PaneCwdResult, PaneListResult, RenameResult, Request, RequestEnvelope, Response,
+    NodeInfo, PaneCwdResult, PaneListResult, RenameResult, Request, RequestEnvelope, Response,
     ResponseEnvelope, ServerStatus, WaitResult, WindowListResult,
 };
 use base64::Engine as _;
 use eyre::{Context as _, Result, bail, eyre};
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{Read as _, Write as _};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -681,12 +681,60 @@ fn ansi_palette_color(index: u8) -> (u8, u8, u8) {
     }
 }
 
+const OUTPUT_JOURNAL_BYTES: usize = 64 * 1024;
+const OUTPUT_JOURNAL_CHUNKS: usize = 256;
+
+#[derive(Clone)]
+struct OutputChunk {
+    end: u64,
+    bytes: bytes::Bytes,
+}
+
+#[derive(Default)]
+struct OutputJournal {
+    chunks: VecDeque<OutputChunk>,
+    bytes: usize,
+}
+
+impl OutputJournal {
+    fn is_empty(&self) -> bool {
+        self.chunks.is_empty()
+    }
+
+    fn push(&mut self, end: u64, bytes: bytes::Bytes) {
+        self.bytes += bytes.len();
+        self.chunks.push_back(OutputChunk { end, bytes });
+        while self.bytes > OUTPUT_JOURNAL_BYTES || self.chunks.len() > OUTPUT_JOURNAL_CHUNKS {
+            let Some(chunk) = self.chunks.pop_front() else {
+                break;
+            };
+            self.bytes = self.bytes.saturating_sub(chunk.bytes.len());
+        }
+    }
+
+    fn since(&self, after: u64) -> Vec<OutputChunk> {
+        self.chunks
+            .iter()
+            .filter(|chunk| chunk.end > after)
+            .cloned()
+            .collect()
+    }
+
+    fn available_from(&self, end: u64) -> u64 {
+        self.chunks.front().map_or(end, |chunk| {
+            chunk.end.saturating_sub(chunk.bytes.len() as u64)
+        })
+    }
+}
+
 struct PaneCore {
     parser: vt100::Parser<PaneCallbacks>,
     status: PaneStatus,
     rows: u16,
     cols: u16,
     output_bytes: u64,
+    stream_output: bool,
+    output_journal: OutputJournal,
     title: Option<String>,
     formatted_rows: Option<(u64, u16, u16, Vec<bytes::Bytes>)>,
 }
@@ -749,12 +797,17 @@ impl PaneHandle {
     fn subscribe_output(&self, outgoing: mpsc::Sender<Frame>) {
         let mut subscribers = self.output_subscribers.lock().unwrap();
         subscribers.retain(|sender| !sender.is_closed());
-        subscribers.push(outgoing);
+        if !subscribers
+            .iter()
+            .any(|sender| sender.same_channel(&outgoing))
+        {
+            subscribers.push(outgoing);
+        }
     }
 
     /// Sends terminal output to subscribers. Callers must hold `output_lock` so
     /// stream resynchronization cannot interleave a baseline with live output.
-    fn publish_output_locked(&self, bytes: &[u8]) {
+    fn publish_output_locked(&self, end: u64, bytes: &[u8]) {
         let mut subscribers = self.output_subscribers.lock().unwrap();
         subscribers.retain(|sender| !sender.is_closed());
         if subscribers.is_empty() {
@@ -762,7 +815,7 @@ impl PaneHandle {
         }
         let frame = Frame {
             kind: wire::FRAME_OUTPUT,
-            payload: wire::encode_output(&self.id, bytes),
+            payload: wire::encode_output(&self.id, end, bytes),
         };
         let senders = subscribers.clone();
         drop(subscribers);
@@ -1093,6 +1146,7 @@ pub struct ServerState {
     token: String,
     scrollback: usize,
     started: chrono::DateTime<chrono::Utc>,
+    node: NodeInfo,
     clipboard: SharedClipboard,
     event_frames: Mutex<HashMap<u64, Frame>>,
     snapshot_epoch: Arc<AtomicU64>,
@@ -1124,6 +1178,44 @@ fn automations_file(root: &Path) -> PathBuf {
     root.join("automations.json")
 }
 
+fn node_file(root: &Path) -> PathBuf {
+    root.join("node.json")
+}
+
+fn load_or_create_node_info(root: &Path) -> NodeInfo {
+    if let Ok(bytes) = std::fs::read(node_file(root))
+        && let Ok(node) = serde_json::from_slice::<NodeInfo>(&bytes)
+        && !node.id.is_empty()
+        && !node.name.is_empty()
+    {
+        return node;
+    }
+    let name = std::env::var(if cfg!(windows) {
+        "COMPUTERNAME"
+    } else {
+        "HOSTNAME"
+    })
+    .ok()
+    .filter(|name| !name.is_empty())
+    .unwrap_or_else(|| "mux-node".into());
+    let node = NodeInfo {
+        id: Uuid::new_v4().to_string(),
+        name,
+    };
+    if let Ok(bytes) = serde_json::to_vec_pretty(&node) {
+        let tmp = root.join("node.json.tmp");
+        if std::fs::write(&tmp, bytes).is_ok() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+            }
+            let _ = std::fs::rename(tmp, node_file(root));
+        }
+    }
+    node
+}
+
 fn load_automations(root: &Path) -> HashMap<String, crate::wire::AutomationInfo> {
     let Ok(bytes) = std::fs::read(automations_file(root)) else {
         return HashMap::new();
@@ -1152,6 +1244,7 @@ impl ServerState {
     ) -> Self {
         let (events, _) = broadcast::channel(1024);
         let automations = load_automations(&root);
+        let node = load_or_create_node_info(&root);
         Self {
             root,
             inner: RwLock::new(Inner {
@@ -1171,6 +1264,7 @@ impl ServerState {
             token,
             scrollback,
             started,
+            node,
             clipboard: Arc::new(RwLock::new(None)),
             event_frames: Mutex::new(HashMap::new()),
             snapshot_epoch: Arc::new(AtomicU64::new(1)),
@@ -1444,7 +1538,9 @@ impl ServerState {
                 "pane_scrollback".into(),
                 "conditional_capture".into(),
                 "tail_capture".into(),
+                "node_identity".into(),
             ],
+            node: Some(self.node.clone()),
             pid: std::process::id(),
             endpoint: self.endpoint.clone(),
             sessions: inner.sessions.len(),
@@ -1856,9 +1952,12 @@ async fn handle_request(
             subscribe_events(state, session, pane, window, all, kinds, outgoing)?;
             Ok(Response::EventsSubscribed)
         }
-        Request::StreamPane { pane, session } => {
-            stream_pane(&state, &pane, session.as_deref(), outgoing).map(Response::Capture)
-        }
+        Request::StreamPane {
+            pane,
+            session,
+            after,
+        } => stream_pane(&state, &pane, session.as_deref(), after, outgoing)
+            .map(Response::StreamPane),
         Request::AutomationAdd {
             name,
             event,
@@ -2057,6 +2156,7 @@ fn spawn_process(
             }
         }
     });
+    let journal_output = stream_output.is_some();
     let handle = Arc::new(PaneHandle {
         id: id.clone(),
         session: RwLock::new(session.clone()),
@@ -2075,6 +2175,8 @@ fn spawn_process(
             rows,
             cols,
             output_bytes: 0,
+            stream_output: journal_output,
+            output_journal: OutputJournal::default(),
             title: None,
             formatted_rows: None,
         })),
@@ -2100,10 +2202,16 @@ fn spawn_process(
                 Ok(count) => count,
             };
             let output_guard = handle_for_read.output_lock.lock().unwrap();
-            let (replies, title, clipboard_copy) = {
+            let (replies, title, clipboard_copy, stream_chunk, output_end) = {
                 let mut core = read_core.lock().unwrap();
                 core.parser.process(&bytes[..count]);
                 core.output_bytes += count as u64;
+                let stream_chunk = core.stream_output.then(|| {
+                    let chunk = bytes::Bytes::copy_from_slice(&bytes[..count]);
+                    let end = core.output_bytes;
+                    core.output_journal.push(end, chunk.clone());
+                    chunk
+                });
                 let callbacks = core.parser.callbacks_mut();
                 let mut replies = std::mem::take(&mut callbacks.reply_chunks);
                 if !callbacks.replies.is_empty() {
@@ -2122,9 +2230,19 @@ fn spawn_process(
                     core.cols = cols;
                     core.parser.screen_mut().set_size(rows, cols);
                 }
-                (replies, title, clipboard_copy)
+                (
+                    replies,
+                    title,
+                    clipboard_copy,
+                    stream_chunk,
+                    core.output_bytes,
+                )
             };
-            handle_for_read.publish_output_locked(&bytes[..count]);
+            if let Some(chunk) = stream_chunk {
+                handle_for_read.publish_output_locked(output_end, &chunk);
+            } else {
+                handle_for_read.publish_output_locked(output_end, &bytes[..count]);
+            }
             drop(output_guard);
             for reply in replies {
                 let _ = read_input.send(reply);
@@ -2154,7 +2272,8 @@ fn spawn_process(
             }
         }
         let output_guard = handle_for_read.output_lock.lock().unwrap();
-        handle_for_read.publish_output_locked(&[]);
+        let output_end = handle_for_read.core.lock().unwrap().output_bytes;
+        handle_for_read.publish_output_locked(output_end, &[]);
         drop(output_guard);
     });
     let exit_core = Arc::clone(&handle.core);
@@ -3742,24 +3861,68 @@ struct CaptureOptions {
     lines: Option<usize>,
 }
 
+fn replay_frame_after(pane: &PaneId, chunk: &OutputChunk, position: u64) -> Option<(u64, Frame)> {
+    if chunk.end <= position {
+        return None;
+    }
+    let start = chunk.end.saturating_sub(chunk.bytes.len() as u64);
+    let skip = position.saturating_sub(start).min(chunk.bytes.len() as u64) as usize;
+    if skip >= chunk.bytes.len() {
+        return None;
+    }
+    Some((
+        chunk.end,
+        Frame {
+            kind: wire::FRAME_OUTPUT,
+            payload: wire::encode_output(pane, chunk.end, &chunk.bytes[skip..]),
+        },
+    ))
+}
+
 fn stream_pane(
     state: &Arc<ServerState>,
     pane_target: &str,
     session_target: Option<&str>,
+    after: Option<u64>,
     outgoing: mpsc::Sender<Frame>,
-) -> Result<wire::CaptureResult> {
+) -> Result<wire::StreamPaneResult> {
     let pane = resolve_pane(state, Some(pane_target), session_target)?;
     let output_guard = pane.output_lock.lock().unwrap();
-    pane.subscribe_output(outgoing);
-    let core = pane.core.lock().unwrap();
-    let bytes = capture_vt_limited(core.parser.screen(), false, false, None);
+    pane.subscribe_output(outgoing.clone());
+    let mut core = pane.core.lock().unwrap();
+    core.stream_output = true;
+    let end = core.output_bytes;
+    let available_from = core.output_journal.available_from(end);
+    let resumed = after.is_some_and(|after| {
+        after >= available_from && after <= end && (after == end || !core.output_journal.is_empty())
+    });
+    let bytes = if resumed {
+        Vec::new()
+    } else {
+        capture_vt_limited(core.parser.screen(), false, false, None)
+    };
+    if resumed {
+        let mut position = after.unwrap_or(0);
+        for chunk in core.output_journal.since(position) {
+            let Some((next, frame)) = replay_frame_after(&pane.id, &chunk, position) else {
+                continue;
+            };
+            position = next;
+            if outgoing.blocking_send(frame).is_err() {
+                break;
+            }
+        }
+    }
+    let status = core.status.clone();
+    drop(core);
     drop(output_guard);
-    Ok(wire::CaptureResult {
+    Ok(wire::StreamPaneResult {
         pane: pane.id.clone(),
         bytes_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
-        status: core.status.clone(),
-        revision: format!("stream:{}:{}", pane.id, pane.dirty.load(Ordering::Relaxed)),
-        unchanged: false,
+        status,
+        end,
+        available_from,
+        resumed,
     })
 }
 

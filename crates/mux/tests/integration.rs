@@ -38,6 +38,27 @@ async fn server_client() -> (TempDir, MuxClient) {
 }
 
 #[tokio::test]
+async fn server_status_exposes_stable_node_identity() {
+    let (temp, client) = server_client().await;
+    let Response::ServerStatus(status) = client.request(Request::ServerStatus).await.unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert!(
+        status
+            .capabilities
+            .iter()
+            .any(|capability| capability == "node_identity")
+    );
+    let node = status.node.expect("node identity");
+    assert!(!node.id.is_empty());
+    assert!(!node.name.is_empty());
+    let stored: hl_mux::wire::NodeInfo =
+        serde_json::from_slice(&std::fs::read(temp.path().join("node.json")).unwrap()).unwrap();
+    assert_eq!(stored, node);
+}
+
+#[tokio::test]
 async fn direct_input_frames_reach_panes() {
     let (_temp, client) = server_client().await;
     let Response::CreatedSession(created) = client
@@ -3295,7 +3316,7 @@ async fn streamed_output_arrives_as_ordered_binary_frames() {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         assert!(Instant::now() < deadline, "stream did not finish");
-        let (id, bytes) = tokio::time::timeout(Duration::from_secs(1), outputs.recv())
+        let (id, _end, bytes) = tokio::time::timeout(Duration::from_secs(1), outputs.recv())
             .await
             .unwrap()
             .unwrap();
@@ -3364,10 +3385,11 @@ async fn stream_pane_resynchronizes_existing_output_then_streams_live_bytes() {
     }
 
     let mut outputs = client.outputs();
-    let Response::Capture(baseline) = client
+    let Response::StreamPane(baseline) = client
         .request(Request::StreamPane {
             pane: pane.to_string(),
             session: Some(created.session_id.to_string()),
+            after: None,
         })
         .await
         .unwrap()
@@ -3392,7 +3414,7 @@ async fn stream_pane_resynchronizes_existing_output_then_streams_live_bytes() {
     let mut streamed = Vec::new();
     loop {
         assert!(Instant::now() < deadline, "missing live streamed output");
-        let (id, bytes) = tokio::time::timeout(Duration::from_secs(1), outputs.recv())
+        let (id, _end, bytes) = tokio::time::timeout(Duration::from_secs(1), outputs.recv())
             .await
             .unwrap()
             .unwrap();
@@ -3402,5 +3424,82 @@ async fn stream_pane_resynchronizes_existing_output_then_streams_live_bytes() {
                 break;
             }
         }
+    }
+}
+
+#[tokio::test]
+async fn stream_pane_exact_resume_replays_only_missing_output() {
+    let (_temp, client) = server_client().await;
+    let mut outputs = client.outputs();
+    let mut spawn = shell_spawn();
+    spawn.argv = vec![
+        "/bin/bash".into(),
+        "-c".into(),
+        "printf alpha; sleep 1; printf beta; sleep 2".into(),
+    ];
+    spawn.stream_output = true;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("stream-exact-resume".into()),
+            window_label: None,
+            spawn,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let pane = created.pane_ids[0].to_string();
+    let mut position = 0_u64;
+    let mut seen = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !String::from_utf8_lossy(&seen).contains("alpha") {
+        assert!(Instant::now() < deadline, "missing alpha output");
+        let (id, end, bytes) = tokio::time::timeout(Duration::from_secs(1), outputs.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if id != pane || bytes.is_empty() {
+            continue;
+        }
+        let start = end.saturating_sub(bytes.len() as u64);
+        assert_eq!(start, position, "initial output stream had a gap");
+        position = end;
+        seen.extend_from_slice(&bytes);
+    }
+
+    let Response::StreamPane(resume) = client
+        .request(Request::StreamPane {
+            pane: pane.clone(),
+            session: Some(created.session_id.to_string()),
+            after: Some(position),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert!(resume.resumed, "server did not exact-resume: {resume:?}");
+    assert!(resume.bytes_base64.is_empty());
+    assert!(resume.end >= position);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !String::from_utf8_lossy(&seen).contains("beta") {
+        assert!(Instant::now() < deadline, "missing beta output");
+        let (id, end, bytes) = tokio::time::timeout(Duration::from_secs(2), outputs.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if id != pane || bytes.is_empty() {
+            continue;
+        }
+        let start = end.saturating_sub(bytes.len() as u64);
+        assert!(start <= position, "replayed output had a gap");
+        if end <= position {
+            continue;
+        }
+        let overlap = position.saturating_sub(start) as usize;
+        seen.extend_from_slice(&bytes[overlap.min(bytes.len())..]);
+        position = end;
     }
 }

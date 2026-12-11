@@ -87,6 +87,10 @@ pub enum Operation {
         pane: PaneId,
         bytes: Vec<u8>,
     },
+    AcknowledgeLen {
+        pane: PaneId,
+        len: usize,
+    },
     Close(PaneId),
 }
 
@@ -225,6 +229,10 @@ pub enum Msg {
         pane: PaneId,
         bytes: Vec<u8>,
         len: usize,
+    },
+    OutputShared {
+        pane: PaneId,
+        bytes: bytes::Bytes,
     },
     Resync {
         pane: PaneId,
@@ -1739,6 +1747,21 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 parser.process(&bytes[..consumed]);
                 let replies = std::mem::take(&mut parser.callbacks_mut().0);
                 let mut actions = vec![effect(Operation::Acknowledge { pane, bytes })];
+                if !replies.is_empty() {
+                    actions.push(effect(Operation::Write {
+                        pane,
+                        bytes: replies,
+                    }));
+                }
+                return actions;
+            }
+        }
+        Msg::OutputShared { pane, bytes } => {
+            if let Some(parser) = state.by_id(pane).and_then(|pane| pane.parser.as_mut()) {
+                let len = bytes.len();
+                parser.process(&bytes);
+                let replies = std::mem::take(&mut parser.callbacks_mut().0);
+                let mut actions = vec![effect(Operation::AcknowledgeLen { pane, len })];
                 if !replies.is_empty() {
                     actions.push(effect(Operation::Write {
                         pane,

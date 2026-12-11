@@ -82,6 +82,14 @@ impl ShellFlow {
         self.async_available.notify_waiters();
     }
 
+    pub(crate) fn finish_len(&self, len: usize) {
+        let mut state = self.state.lock().unwrap();
+        state.credit = (state.credit + len).min(SHELL_OUTPUT_CREDIT);
+        drop(state);
+        self.available.notify_all();
+        self.async_available.notify_waiters();
+    }
+
     pub(crate) fn close(&self) {
         let mut state = self.state.lock().unwrap();
         state.closed = true;

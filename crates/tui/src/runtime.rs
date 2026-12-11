@@ -1223,6 +1223,12 @@ fn shell_operation(
             }
             None
         }
+        shell::Operation::AcknowledgeLen { pane, len } => {
+            if let Some(shell) = shells.get(&pane) {
+                shell.flow.finish_len(len);
+            }
+            None
+        }
         shell::Operation::Close(pane) => {
             shells.remove(&pane);
             None

@@ -238,6 +238,8 @@ pub enum Request {
     StreamPane {
         pane: String,
         session: Option<String>,
+        #[serde(default)]
+        after: Option<u64>,
     },
     SetClipboard {
         selection: String,
@@ -397,11 +399,19 @@ pub struct PaneListResult {
     pub panes: Vec<PaneInfo>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeInfo {
+    pub id: String,
+    pub name: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ServerStatus {
     pub version: String,
     #[serde(default)]
     pub capabilities: Vec<String>,
+    #[serde(default)]
+    pub node: Option<NodeInfo>,
     pub pid: u32,
     pub endpoint: String,
     pub sessions: usize,
@@ -433,6 +443,16 @@ pub struct RenameResult {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StreamPaneResult {
+    pub pane: PaneId,
+    pub bytes_base64: String,
+    pub status: crate::model::PaneStatus,
+    pub end: u64,
+    pub available_from: u64,
+    pub resumed: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Response {
     Pong,
     ServerStatus(ServerStatus),
@@ -448,6 +468,7 @@ pub enum Response {
     Pane(PaneInfo),
     PaneCwd(PaneCwdResult),
     Capture(CaptureResult),
+    StreamPane(StreamPaneResult),
     Clipboard(ClipboardContents),
     Attach(AttachAccept),
     Wait(WaitResult),
@@ -549,12 +570,28 @@ pub fn decode_input(payload: &Bytes) -> Option<(&str, Bytes)> {
     Some((id, payload.slice(2 + len..)))
 }
 
-pub fn encode_output(pane: &PaneId, bytes: &[u8]) -> Bytes {
-    encode_input(pane, bytes)
+pub fn encode_output(pane: &PaneId, end: u64, bytes: &[u8]) -> Bytes {
+    let id = pane.as_str().as_bytes();
+    let mut out = Vec::with_capacity(2 + id.len() + 8 + bytes.len());
+    out.extend_from_slice(&(id.len() as u16).to_le_bytes());
+    out.extend_from_slice(id);
+    out.extend_from_slice(&end.to_le_bytes());
+    out.extend_from_slice(bytes);
+    Bytes::from(out)
 }
 
-pub fn decode_output(payload: &Bytes) -> Option<(&str, Bytes)> {
-    decode_input(payload)
+pub fn decode_output(payload: &Bytes) -> Option<(&str, u64, Bytes)> {
+    if payload.len() < 2 {
+        return None;
+    }
+    let len = usize::from(u16::from_le_bytes([payload[0], payload[1]]));
+    if payload.len() < 2 + len + 8 {
+        return None;
+    }
+    let id = std::str::from_utf8(&payload[2..2 + len]).ok()?;
+    let end_at = 2 + len;
+    let end = u64::from_le_bytes(payload[end_at..end_at + 8].try_into().ok()?);
+    Some((id, end, payload.slice(end_at + 8..)))
 }
 
 pub fn encode_event(event: &Event) -> std::io::Result<Frame> {

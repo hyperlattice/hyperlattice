@@ -116,10 +116,17 @@ pub async fn run(paths: &Paths, command: HostsCommand) -> Result<()> {
             else {
                 bail!("unexpected remote mux response");
             };
-            println!(
-                "{name}: online ({} sessions, {} panes, hyperlattice-mux {})",
-                status.sessions, status.panes, status.version
-            );
+            if let Some(node) = status.node {
+                println!(
+                    "{name}: online as {} [{}] ({} sessions, {} panes, hyperlattice-mux {})",
+                    node.name, node.id, status.sessions, status.panes, status.version
+                );
+            } else {
+                println!(
+                    "{name}: online ({} sessions, {} panes, hyperlattice-mux {})",
+                    status.sessions, status.panes, status.version
+                );
+            }
         }
         HostsCommand::Remove { name } => {
             let mut hosts = load(paths)?;
