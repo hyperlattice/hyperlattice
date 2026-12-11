@@ -493,6 +493,8 @@ async fn event_loop(
     let mut last_draw = None::<Instant>;
     let mut pending = VecDeque::new();
     let mut immediate_redraw = false;
+    let mut immediate_echo = false;
+    let mut last_echo_draw = None::<Instant>;
     let mut last_size_check = Instant::now();
     loop {
         let mut effects = if last_size_check.elapsed() >= SIZE_CHECK_INTERVAL {
@@ -507,9 +509,18 @@ async fn event_loop(
         } else {
             Vec::new()
         };
+        // Echo-driven redraws skip the frame cap, but not each other:
+        // bursts of small writes (spinners, progress bars) coalesce to one
+        // immediate draw per 4ms and otherwise fall back to the frame cap.
+        if immediate_echo
+            && last_echo_draw.is_some_and(|at| at.elapsed() < Duration::from_millis(4))
+        {
+            immediate_echo = false;
+        }
+        let skip_frame_cap = immediate_redraw || immediate_echo;
         let mut draw_now = redraw;
         if redraw
-            && !immediate_redraw
+            && !skip_frame_cap
             && let Some(wait) = last_draw.and_then(|at| FRAME_INTERVAL.checked_sub(at.elapsed()))
         {
             if pending.is_empty() {
@@ -523,8 +534,13 @@ async fn event_loop(
                 draw_now = false;
             }
         }
+        let echo_draw = immediate_echo;
         immediate_redraw = false;
+        immediate_echo = false;
         if draw_now {
+            if echo_draw {
+                last_echo_draw = Some(Instant::now());
+            }
             last_draw = Some(Instant::now());
             let title = app::window_title(state);
             if title != last_title {
@@ -549,7 +565,8 @@ async fn event_loop(
         let action = prepare_large_paste(state, action, paths, actions);
         let needed = apply_action(state, action, &mut effects);
         redraw |= needed;
-        immediate_redraw |= needed && (input_action || echo_action);
+        immediate_redraw |= needed && input_action;
+        immediate_echo |= needed && echo_action;
         for _ in 0..MAX_BATCH {
             match inbox.try_recv() {
                 Ok(action) => {
@@ -559,7 +576,8 @@ async fn event_loop(
                     let action = prepare_large_paste(state, action, paths, actions);
                     let needed = apply_action(state, action, &mut effects);
                     redraw |= needed;
-                    immediate_redraw |= needed && (input_action || echo_action);
+                    immediate_redraw |= needed && input_action;
+                    immediate_echo |= needed && echo_action;
                 }
                 Err(_) => break,
             }
