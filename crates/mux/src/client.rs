@@ -7,7 +7,7 @@ use crate::wire::{self, Frame, Request, RequestEnvelope, Response, ResponseEnvel
 use bytes::Bytes;
 use eyre::{Result, bail, eyre};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -26,6 +26,8 @@ struct Transport {
 }
 
 const OUTPUT_QUEUE_FRAMES: usize = 8;
+const OUTPUT_PENDING_ALIAS_STREAMS: usize = 16;
+const OUTPUT_PENDING_ALIAS_WIRE_BYTES: usize = 256 * 1024;
 const SSH_CONTROL_PERSIST_SECONDS: i64 = 600;
 
 #[derive(Clone, Copy)]
@@ -154,15 +156,65 @@ impl OutputChunk {
     }
 }
 
+struct OutputAliasState {
+    aliases: HashMap<u64, String>,
+    pending: HashMap<u64, VecDeque<OutputChunk>>,
+    pending_wire_bytes: usize,
+}
+
 struct OutputHub {
     subscribers: Mutex<Vec<mpsc::Sender<OutputChunk>>>,
+    aliases: Mutex<OutputAliasState>,
 }
 
 impl OutputHub {
     fn new() -> Self {
         Self {
             subscribers: Mutex::new(Vec::new()),
+            aliases: Mutex::new(OutputAliasState {
+                aliases: HashMap::new(),
+                pending: HashMap::new(),
+                pending_wire_bytes: 0,
+            }),
         }
+    }
+
+    fn bind_stream(&self, stream: u64, mut chunk: OutputChunk) -> Option<OutputChunk> {
+        let mut aliases = self.aliases.lock().unwrap();
+        if let Some(pane) = aliases.aliases.get(&stream) {
+            chunk.pane = pane.clone();
+            return Some(chunk);
+        }
+        if aliases.pending_wire_bytes + chunk.wire_bytes > OUTPUT_PENDING_ALIAS_WIRE_BYTES {
+            return None;
+        }
+        if !aliases.pending.contains_key(&stream)
+            && aliases.pending.len() >= OUTPUT_PENDING_ALIAS_STREAMS
+        {
+            return None;
+        }
+        aliases.pending_wire_bytes += chunk.wire_bytes;
+        aliases.pending.entry(stream).or_default().push_back(chunk);
+        None
+    }
+
+    fn register_stream_pane(&self, pane: &str) -> Vec<OutputChunk> {
+        let stream = wire::output_stream_id(pane);
+        let mut aliases = self.aliases.lock().unwrap();
+        aliases.aliases.insert(stream, pane.to_owned());
+        let mut chunks: Vec<_> = aliases
+            .pending
+            .remove(&stream)
+            .into_iter()
+            .flatten()
+            .collect();
+        aliases.pending_wire_bytes = aliases
+            .pending_wire_bytes
+            .saturating_sub(chunks.iter().map(|chunk| chunk.wire_bytes).sum::<usize>());
+        for chunk in &mut chunks {
+            chunk.pane = pane.to_owned();
+        }
+        chunks
     }
 
     fn subscribe(&self) -> mpsc::Receiver<OutputChunk> {
@@ -216,6 +268,29 @@ impl OutputHub {
                 .unwrap()
                 .retain(|sender| !sender.is_closed());
         }
+    }
+}
+
+async fn send_stream_output(outputs: &Arc<OutputHub>, stream: u64, chunk: OutputChunk) {
+    if let Some(chunk) = outputs.bind_stream(stream, chunk) {
+        outputs.send(chunk).await;
+    }
+}
+
+fn response_output_panes(response: &Response) -> Vec<String> {
+    match response {
+        Response::CreatedSession(created) => created
+            .pane_ids
+            .iter()
+            .map(|pane| pane.to_string())
+            .collect(),
+        Response::CreatedPane(created) => created
+            .pane_ids
+            .iter()
+            .map(|pane| pane.to_string())
+            .collect(),
+        Response::Capture(capture) => vec![capture.pane.to_string()],
+        _ => Vec::new(),
     }
 }
 
@@ -294,6 +369,7 @@ impl MuxClient {
                         wire::CAPABILITY_OUTPUT_LZ4.into(),
                         wire::CAPABILITY_OUTPUT_ZSTD.into(),
                         wire::CAPABILITY_OUTPUT_V2.into(),
+                        wire::CAPABILITY_OUTPUT_V3.into(),
                         wire::CAPABILITY_SNAPSHOT_LZ4.into(),
                         wire::CAPABILITY_SNAPSHOT_ZSTD.into(),
                         wire::CAPABILITY_SNAPSHOT_DELTA.into(),
@@ -334,6 +410,13 @@ impl MuxClient {
                                 && capture.binary
                             {
                                 capture.binary_bytes = binary_captures.remove(&envelope.request_id);
+                            }
+                            if let Some(response) = envelope.response.as_ref() {
+                                for pane in response_output_panes(response) {
+                                    for chunk in read_outputs.register_stream_pane(&pane) {
+                                        read_outputs.send(chunk).await;
+                                    }
+                                }
                             }
                             let sender = read_pending.lock().unwrap().remove(&envelope.request_id);
                             if let Some(sender) = sender {
@@ -518,6 +601,78 @@ impl MuxClient {
                                     Some(offset),
                                 ))
                                 .await;
+                        }
+                    }
+                    wire::FRAME_OUTPUT_V3 => {
+                        if let Some((stream, offset, bytes)) =
+                            wire::decode_output_stream(&frame.payload)
+                        {
+                            send_stream_output(
+                                &read_outputs,
+                                stream,
+                                OutputChunk::raw(
+                                    "",
+                                    bytes,
+                                    frame.payload.len() + 5,
+                                    false,
+                                    Some(offset),
+                                ),
+                            )
+                            .await;
+                        }
+                    }
+                    wire::FRAME_OUTPUT_V3_LZ4 => {
+                        if let Some((stream, offset, compressed)) =
+                            wire::decode_output_stream(&frame.payload)
+                        {
+                            let Some(uncompressed_bytes) = compressed.get(..4).map(|prefix| {
+                                u32::from_le_bytes(prefix.try_into().unwrap()) as usize
+                            }) else {
+                                continue;
+                            };
+                            if uncompressed_bytes > wire::MAX_OUTPUT_V2_UNCOMPRESSED {
+                                continue;
+                            }
+                            send_stream_output(
+                                &read_outputs,
+                                stream,
+                                OutputChunk::compressed(
+                                    "",
+                                    OutputCompression::Lz4,
+                                    compressed,
+                                    uncompressed_bytes,
+                                    frame.payload.len() + 5,
+                                    Some(offset),
+                                ),
+                            )
+                            .await;
+                        }
+                    }
+                    wire::FRAME_OUTPUT_V3_ZSTD => {
+                        if let Some((stream, offset, compressed)) =
+                            wire::decode_output_stream(&frame.payload)
+                        {
+                            let Ok(Some(uncompressed_bytes)) =
+                                zstd::zstd_safe::get_frame_content_size(&compressed)
+                            else {
+                                continue;
+                            };
+                            if uncompressed_bytes > wire::MAX_OUTPUT_V2_UNCOMPRESSED as u64 {
+                                continue;
+                            }
+                            send_stream_output(
+                                &read_outputs,
+                                stream,
+                                OutputChunk::compressed(
+                                    "",
+                                    OutputCompression::Zstd,
+                                    compressed,
+                                    uncompressed_bytes as usize,
+                                    frame.payload.len() + 5,
+                                    Some(offset),
+                                ),
+                            )
+                            .await;
                         }
                     }
                     _ => {}

@@ -330,7 +330,7 @@ async fn connect_remote(
                 interactive: false,
                 env: Vec::new(),
                 label: Some(host.to_owned()),
-                scrollback: None,
+                scrollback: Some(0),
                 rows: Some(rows),
                 cols: Some(cols),
                 stream_output: true,

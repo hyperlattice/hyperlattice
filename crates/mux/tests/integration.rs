@@ -4578,6 +4578,12 @@ async fn streamed_output_arrives_as_ordered_binary_frames() {
         if chunk.pane != pane {
             continue;
         }
+        assert!(
+            chunk.wire_bytes <= chunk.len() + 21,
+            "sequenced output used the verbose pane-id frame: wire={} len={}",
+            chunk.wire_bytes,
+            chunk.len()
+        );
         if chunk.is_empty() {
             break;
         }

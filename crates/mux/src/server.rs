@@ -1453,9 +1453,11 @@ struct OutputSubscriber {
     lz4: bool,
     zstd: bool,
     v2: bool,
+    v3: bool,
 }
 
 const OUTPUT_JOURNAL_BYTES: usize = 64 * 1024;
+const OUTPUT_JOURNAL_BLOCKS: usize = 512;
 const OUTPUT_JOURNAL_MAX_CATCHUP_BYTES: u64 = 1024 * 1024;
 const OUTPUT_INCREMENTAL_COMPARE_BYTES: usize = 32 * 1024;
 
@@ -1475,17 +1477,12 @@ struct OutputJournalBlock {
 
 impl OutputJournalBlock {
     fn decode(&self) -> Option<Vec<u8>> {
-        let (_, offset, bytes) = wire::decode_output_seq(&self.payload)?;
-        if offset != self.offset {
-            return None;
-        }
+        let bytes = &self.payload;
         let decoded = match self.encoding {
             OutputJournalEncoding::Raw => bytes.to_vec(),
-            OutputJournalEncoding::Lz4 => {
-                lz4_flex::block::decompress_size_prepended(&bytes).ok()?
-            }
+            OutputJournalEncoding::Lz4 => lz4_flex::block::decompress_size_prepended(bytes).ok()?,
             OutputJournalEncoding::Zstd => {
-                wire::decode_zstd_frame(&bytes, wire::MAX_OUTPUT_V2_UNCOMPRESSED)?
+                wire::decode_zstd_frame(bytes, wire::MAX_OUTPUT_V2_UNCOMPRESSED)?
             }
         };
         (decoded.len() == self.len).then_some(decoded)
@@ -1517,7 +1514,8 @@ impl OutputJournal {
             self.bytes = 0;
             return;
         }
-        while self.bytes + payload_bytes > OUTPUT_JOURNAL_BYTES
+        while (self.bytes + payload_bytes > OUTPUT_JOURNAL_BYTES
+            || self.blocks.len() >= OUTPUT_JOURNAL_BLOCKS)
             && let Some(block) = self.blocks.pop_front()
         {
             self.bytes -= block.payload.len();
@@ -1739,24 +1737,41 @@ enum OutputCompression {
     Zstd,
 }
 
-fn compressed_output_v2_frame(
+fn encode_output_seq_payload(pane: &PaneId, offset: u64, bytes: &[u8], v3: bool) -> Bytes {
+    if v3 {
+        wire::encode_output_stream(wire::output_stream_id(pane.as_str()), offset, bytes)
+    } else {
+        wire::encode_output_seq(pane, offset, bytes)
+    }
+}
+
+fn compressed_output_seq_frame(
     pane: &PaneId,
     offset: u64,
     bytes: &[u8],
     codec: OutputCompression,
+    v3: bool,
 ) -> Option<Frame> {
     if bytes.is_empty() {
         return None;
     }
     match codec {
         OutputCompression::Lz4 => with_compressed_block(bytes, |compressed| Frame {
-            kind: wire::FRAME_OUTPUT_V2_LZ4,
-            payload: wire::encode_output_seq(pane, offset, compressed),
+            kind: if v3 {
+                wire::FRAME_OUTPUT_V3_LZ4
+            } else {
+                wire::FRAME_OUTPUT_V2_LZ4
+            },
+            payload: encode_output_seq_payload(pane, offset, compressed, v3),
         }),
         OutputCompression::Zstd => {
             with_compressed_zstd_block(bytes, OUTPUT_ZSTD_COMPRESSION_LEVEL, |compressed| Frame {
-                kind: wire::FRAME_OUTPUT_V2_ZSTD,
-                payload: wire::encode_output_seq(pane, offset, compressed),
+                kind: if v3 {
+                    wire::FRAME_OUTPUT_V3_ZSTD
+                } else {
+                    wire::FRAME_OUTPUT_V2_ZSTD
+                },
+                payload: encode_output_seq_payload(pane, offset, compressed, v3),
             })
         }
     }
@@ -1912,19 +1927,28 @@ impl PaneHandle {
             compressed_output_frame(wire::FRAME_OUTPUT_LZ4, &frame.payload, frame)
         });
         let prefer_zstd = bytes.len() >= OUTPUT_ZSTD_MIN_BYTES;
+        let use_v3 = has_v2
+            && subscribers
+                .iter()
+                .filter(|subscriber| subscriber.v2)
+                .all(|subscriber| subscriber.v3);
         let sequenced_zstd = (has_v2
             && !bytes.is_empty()
             && subscribers.iter().any(|subscriber| {
                 subscriber.v2 && subscriber.zstd && (prefer_zstd || !subscriber.lz4)
             }))
-        .then(|| compressed_output_v2_frame(&self.id, offset, bytes, OutputCompression::Zstd))
+        .then(|| {
+            compressed_output_seq_frame(&self.id, offset, bytes, OutputCompression::Zstd, use_v3)
+        })
         .flatten();
         let sequenced_lz4 = (has_v2
             && !bytes.is_empty()
             && subscribers.iter().any(|subscriber| {
                 subscriber.v2 && subscriber.lz4 && !(subscriber.zstd && prefer_zstd)
             }))
-        .then(|| compressed_output_v2_frame(&self.id, offset, bytes, OutputCompression::Lz4))
+        .then(|| {
+            compressed_output_seq_frame(&self.id, offset, bytes, OutputCompression::Lz4, use_v3)
+        })
         .flatten();
         let sequenced_frame_needed = has_v2
             && subscribers.iter().any(|subscriber| {
@@ -1942,8 +1966,12 @@ impl PaneHandle {
                 }
             });
         let sequenced_frame = sequenced_frame_needed.then(|| Frame {
-            kind: wire::FRAME_OUTPUT_V2,
-            payload: wire::encode_output_seq(&self.id, offset, bytes),
+            kind: if use_v3 {
+                wire::FRAME_OUTPUT_V3
+            } else {
+                wire::FRAME_OUTPUT_V2
+            },
+            payload: encode_output_seq_payload(&self.id, offset, bytes, use_v3),
         });
         if has_v2 && !bytes.is_empty() {
             let journal_frame = if let Some(frame) = &sequenced_zstd {
@@ -1956,12 +1984,23 @@ impl PaneHandle {
                     .map(|frame| (OutputJournalEncoding::Raw, frame))
             };
             if let Some((encoding, frame)) = journal_frame {
-                self.output_journal.lock().unwrap().insert(
-                    offset,
-                    bytes.len(),
-                    encoding,
-                    frame.payload.clone(),
-                );
+                let content = if use_v3 {
+                    wire::decode_output_stream(&frame.payload)
+                        .map(|(_, frame_offset, bytes)| (frame_offset, bytes))
+                } else {
+                    wire::decode_output_seq(&frame.payload)
+                        .map(|(_, frame_offset, bytes)| (frame_offset, bytes))
+                };
+                if let Some((frame_offset, content)) = content
+                    && frame_offset == offset
+                {
+                    self.output_journal.lock().unwrap().insert(
+                        offset,
+                        bytes.len(),
+                        encoding,
+                        content,
+                    );
+                }
             }
         }
         let senders = subscribers.clone();
@@ -3327,6 +3366,10 @@ async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result
             .capabilities
             .iter()
             .any(|capability| capability == wire::CAPABILITY_OUTPUT_V2),
+        output_v3: hello
+            .capabilities
+            .iter()
+            .any(|capability| capability == wire::CAPABILITY_OUTPUT_V3),
         snapshot_lz4: hello
             .capabilities
             .iter()
@@ -3370,6 +3413,7 @@ async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result
                 wire::CAPABILITY_OUTPUT_LZ4.into(),
                 wire::CAPABILITY_OUTPUT_ZSTD.into(),
                 wire::CAPABILITY_OUTPUT_V2.into(),
+                wire::CAPABILITY_OUTPUT_V3.into(),
             ],
         },
     )?;
@@ -3507,6 +3551,7 @@ struct ClientCapabilities {
     output_lz4: bool,
     output_zstd: bool,
     output_v2: bool,
+    output_v3: bool,
     snapshot_lz4: bool,
     snapshot_zstd: bool,
     snapshot_delta: bool,
@@ -3560,6 +3605,7 @@ async fn handle_request_inner(
         lz4: capabilities.output_lz4,
         zstd: capabilities.output_zstd,
         v2: capabilities.output_v2,
+        v3: capabilities.output_v3,
     };
     match op {
         Request::Ping => Ok(Response::Pong),
@@ -7624,6 +7670,23 @@ mod tests {
     use super::{Layout, TITLE_SLOTS, Window};
     use crate::model::{PaneId, WindowId};
     use std::collections::HashMap;
+
+    #[test]
+    fn output_journal_is_bounded_in_bytes_and_blocks() {
+        let mut journal = OutputJournal::new();
+        for offset in 0..600_u64 {
+            journal.insert(
+                offset,
+                1,
+                OutputJournalEncoding::Raw,
+                Bytes::from_static(b"x"),
+            );
+        }
+        assert_eq!(journal.blocks.len(), OUTPUT_JOURNAL_BLOCKS);
+        assert!(journal.bytes <= OUTPUT_JOURNAL_BYTES);
+        assert_eq!(journal.bytes_since(88, 600).unwrap().len(), 512);
+        assert!(journal.bytes_since(87, 600).is_none());
+    }
 
     #[test]
     fn output_compression_workers_are_bounded_across_threads() {
