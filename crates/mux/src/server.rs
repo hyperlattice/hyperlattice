@@ -2831,6 +2831,7 @@ pub struct ServerState {
     started: chrono::DateTime<chrono::Utc>,
     clipboard: SharedClipboard,
     persisted_revisions: Mutex<HashMap<SessionId, u64>>,
+    session_info_revision_cache: Mutex<HashMap<SessionId, (u64, u64)>>,
     persist_lock: Mutex<()>,
     persist_notify: Notify,
     event_frames: Mutex<HashMap<u64, Frame>>,
@@ -3077,6 +3078,7 @@ impl ServerState {
             started: options.started,
             clipboard: Arc::new(RwLock::new(ClipboardStore::default())),
             persisted_revisions: Mutex::new(HashMap::new()),
+            session_info_revision_cache: Mutex::new(HashMap::new()),
             persist_lock: Mutex::new(()),
             persist_notify: Notify::new(),
             event_frames: Mutex::new(HashMap::new()),
@@ -5341,13 +5343,30 @@ fn list_sessions(state: &Arc<ServerState>) -> Vec<SessionInfo> {
     inner.sessions.values().map(session_info).collect()
 }
 
+fn session_list_entry_revision(
+    cache: &mut HashMap<SessionId, (u64, u64)>,
+    session: &Session,
+) -> u64 {
+    if let Some((revision, cached)) = cache.get(&session.id)
+        && *revision == session.revision
+    {
+        return *cached;
+    }
+    let cached = session_info_revision(session);
+    cache.insert(session.id.clone(), (session.revision, cached));
+    cached
+}
+
 fn list_sessions_conditional(state: &Arc<ServerState>, since_revision: u64) -> SessionListResult {
     let inner = state.inner.read().unwrap();
     let mut revision = 0xcbf29ce484222325_u64;
     revision = mux_list_mix_u64(revision, inner.sessions.len() as u64);
+    let mut cache = state.session_info_revision_cache.lock().unwrap();
+    cache.retain(|id, _| inner.sessions.contains_key(id));
     for session in inner.sessions.values() {
-        revision = revision.wrapping_add(session_info_revision(session));
+        revision = revision.wrapping_add(session_list_entry_revision(&mut cache, session));
     }
+    drop(cache);
     if since_revision == revision {
         return SessionListResult {
             revision,
