@@ -365,6 +365,9 @@ impl SpawnArgs {
             env: self.env.clone(),
             label: self.pane_label.clone(),
             scrollback: self.scrollback,
+            rows: None,
+            cols: None,
+            stream_output: false,
         }
     }
 }
@@ -1963,6 +1966,9 @@ mod tests {
                     env: Vec::new(),
                     label: Some("shell".into()),
                     scrollback: None,
+                    rows: None,
+                    cols: None,
+                    stream_output: false,
                 },
             })
             .await

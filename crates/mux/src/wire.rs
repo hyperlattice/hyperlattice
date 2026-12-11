@@ -14,6 +14,7 @@ pub const FRAME_INPUT: u8 = 5;
 pub const FRAME_SNAPSHOT: u8 = 7;
 pub const FRAME_EVENT: u8 = 8;
 pub const FRAME_DETACH: u8 = 9;
+pub const FRAME_OUTPUT: u8 = 10;
 
 pub const MAX_FRAME: usize = 96 * 1024 * 1024;
 pub const MAX_CLIPBOARD_BYTES: usize = 8 * 1024 * 1024;
@@ -234,6 +235,10 @@ pub enum Request {
         all: bool,
         kinds: Vec<String>,
     },
+    StreamPane {
+        pane: String,
+        session: Option<String>,
+    },
     SetClipboard {
         selection: String,
         data_base64: String,
@@ -269,6 +274,12 @@ pub struct SpawnRequest {
     pub label: Option<String>,
     #[serde(default)]
     pub scrollback: Option<usize>,
+    #[serde(default)]
+    pub rows: Option<u16>,
+    #[serde(default)]
+    pub cols: Option<u16>,
+    #[serde(default)]
+    pub stream_output: bool,
 }
 
 impl SpawnRequest {
@@ -538,6 +549,14 @@ pub fn decode_input(payload: &Bytes) -> Option<(&str, Bytes)> {
     }
     let id = std::str::from_utf8(&payload[2..2 + len]).ok()?;
     Some((id, payload.slice(2 + len..)))
+}
+
+pub fn encode_output(pane: &PaneId, bytes: &[u8]) -> Bytes {
+    encode_input(pane, bytes)
+}
+
+pub fn decode_output(payload: &Bytes) -> Option<(&str, Bytes)> {
+    decode_input(payload)
 }
 
 pub fn encode_event(event: &Event) -> std::io::Result<Frame> {
