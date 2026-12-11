@@ -10,12 +10,16 @@ fn shell_spawn(scrollback: usize) -> SpawnRequest {
         argv: vec!["/bin/bash".into()],
         cwd: None,
         keep_open: false,
+        resume: false,
         shell: None,
         shell_none: true,
         interactive: false,
         env: Vec::new(),
         label: None,
         scrollback: Some(scrollback),
+        rows: None,
+        cols: None,
+        stream_output: false,
     }
 }
 

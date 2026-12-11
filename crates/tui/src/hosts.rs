@@ -106,7 +106,7 @@ fn validate_host_endpoint(endpoint: &str) -> Result<()> {
     Ok(())
 }
 
-async fn connect_remote_host(host: &RemoteHost, autostart: bool) -> Result<MuxClient> {
+pub(crate) async fn connect_remote_host(host: &RemoteHost, autostart: bool) -> Result<MuxClient> {
     if host.endpoint.starts_with("ssh://") {
         return if autostart {
             MuxClient::connect_ssh(&host.endpoint).await

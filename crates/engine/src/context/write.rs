@@ -479,6 +479,10 @@ impl ContextStore {
         let globs_json = serde_json::to_string(&ownership.globs)?;
         let globs_preview_json =
             joined_preview(&ownership.globs, PREAMBLE_PROJECTION_PREVIEW_BYTES);
+        let worktree_path = ownership
+            .worktree
+            .to_str()
+            .ok_or_else(|| invalid("ownership worktree path must be valid UTF-8"))?;
         let worker = ownership.worker.to_string();
         let transaction = self.connection.transaction()?;
         transaction.execute(
@@ -498,7 +502,7 @@ impl ContextStore {
                 scope_key,
                 worker,
                 ownership.label.to_string(),
-                ownership.worktree.to_string_lossy().into_owned(),
+                worktree_path,
                 ownership.branch.as_deref(),
                 globs_json,
                 globs_preview_json,

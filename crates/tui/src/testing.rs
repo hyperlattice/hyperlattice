@@ -33,7 +33,6 @@ pub fn with_prefs(width: u16, height: u16, prefs: Prefs) -> AppState {
         now: now(),
         actions,
         requested_session: None,
-        node_name: "test-node".into(),
     })
 }
 

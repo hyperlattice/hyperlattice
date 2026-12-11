@@ -3,7 +3,7 @@ use chrono::Utc;
 use clap::{Subcommand, ValueEnum};
 use eyre::{Result, bail, eyre};
 use hl_core::{
-    ContextScope, ContextUpdateKind, HandoffRecord, OrchestrationRunId, ProjectId,
+    ContextScope, ContextUpdateKind, HandoffRecord, OrchestrationRunId, OwnershipRecord, ProjectId,
     VerificationStatus, WorkerId, WorkerLabel,
 };
 use hl_engine::context::{ContextError, ContextStore, update_json};
@@ -252,6 +252,33 @@ pub enum ContextCommand {
         full: bool,
         #[arg(long, default_value_t = 100, help = "Maximum handoffs to print")]
         limit: usize,
+    },
+    #[command(about = "Claim ownership of path globs for a worker")]
+    Own {
+        #[command(flatten)]
+        scope: ContextScopeArgs,
+        #[arg(long = "glob", help = "Owned path glob; repeat for multiple globs")]
+        globs: Vec<String>,
+        #[arg(long)]
+        worktree: Option<PathBuf>,
+        #[arg(long)]
+        branch: Option<String>,
+        #[arg(long, help = "Worker label (defaults to HYPERLATTICE_WORKER_LABEL)")]
+        worker: Option<String>,
+        #[arg(
+            long,
+            help = "Canonical worker UUID (defaults to HYPERLATTICE_WORKER_ID)"
+        )]
+        worker_id: Option<String>,
+        #[arg(long, help = "Print machine-readable JSON")]
+        json: bool,
+    },
+    #[command(about = "List worker ownership records")]
+    Ownership {
+        #[command(flatten)]
+        scope: ContextScopeArgs,
+        #[arg(long, help = "Print newline-delimited JSON")]
+        json: bool,
     },
     #[command(about = "Watch shared context updates")]
     Watch {
@@ -556,6 +583,18 @@ pub fn run(data_dir: PathBuf, command: ContextCommand) -> Result<()> {
             full,
             limit,
         } => commands::handoffs(&mut store, scope, json, full, limit),
+        ContextCommand::Own {
+            scope,
+            globs,
+            worktree,
+            branch,
+            worker,
+            worker_id,
+            json,
+        } => commands::own(
+            &mut store, scope, globs, worktree, branch, worker, worker_id, json,
+        ),
+        ContextCommand::Ownership { scope, json } => commands::ownership(&mut store, scope, json),
         ContextCommand::Watch {
             scope,
             json,
