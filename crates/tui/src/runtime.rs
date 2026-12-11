@@ -503,7 +503,7 @@ async fn event_loop(
                 }
                 let _ = refresh_actions.send(Action::Terminal(shell::Msg::RemoteSessions(choices)));
             }
-            tokio::time::sleep(std::time::Duration::from_secs(120)).await;
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
         }
     });
     let mut shells = HashMap::<shell::PaneId, ShellProcess>::new();

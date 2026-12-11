@@ -187,6 +187,8 @@ pub(crate) async fn connect_remote_host(host: &RemoteHost, autostart: bool) -> R
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct NodeReport {
     pub name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
     pub endpoint: String,
     pub online: bool,
     pub node: Option<NodeInfo>,
@@ -207,113 +209,6 @@ struct NodeTarget {
     name: String,
     host: Option<RemoteHost>,
     autostart: bool,
-}
-
-fn offline_report(
-    target: &NodeTarget,
-    endpoint: String,
-    rtt_ms: Option<f64>,
-    error: String,
-) -> NodeReport {
-    NodeReport {
-        name: target.name.clone(),
-        endpoint,
-        online: false,
-        node: None,
-        sessions: None,
-        panes: None,
-        memory_bytes: None,
-        rtt_ms,
-        error: Some(error),
-        cached: false,
-        probed_at: Some(chrono::Utc::now()),
-    }
-}
-
-async fn probe_node(
-    root: std::path::PathBuf,
-    target: NodeTarget,
-    timeout_duration: Duration,
-) -> NodeReport {
-    let endpoint_label = target
-        .host
-        .as_ref()
-        .map(|host| host.endpoint.clone())
-        .unwrap_or_else(|| "local".into());
-    let probe = probe_node_inner(root, target.clone(), timeout_duration);
-    match tokio::time::timeout(timeout_duration, probe).await {
-        Ok(report) => report,
-        Err(_) => offline_report(
-            &target,
-            endpoint_label,
-            None,
-            format!("timed out after {:.1}s", timeout_duration.as_secs_f64()),
-        ),
-    }
-}
-
-async fn probe_node_inner(
-    root: std::path::PathBuf,
-    target: NodeTarget,
-    timeout_duration: Duration,
-) -> NodeReport {
-    let endpoint_label = target
-        .host
-        .as_ref()
-        .map(|host| host.endpoint.clone())
-        .unwrap_or_else(|| "local".into());
-    let connect = async {
-        match target.host.as_ref() {
-            Some(host) => connect_remote_host(host, target.autostart).await,
-            None => MuxClient::connect_root(&root, target.autostart).await,
-        }
-    };
-    let client = match tokio::time::timeout(timeout_duration, connect).await {
-        Ok(Ok(client)) => client,
-        Ok(Err(error)) => {
-            return offline_report(&target, endpoint_label, None, error.to_string());
-        }
-        Err(_) => {
-            return offline_report(
-                &target,
-                endpoint_label,
-                None,
-                format!("timed out after {:.1}s", timeout_duration.as_secs_f64()),
-            );
-        }
-    };
-    let started = Instant::now();
-    let status =
-        tokio::time::timeout(timeout_duration, client.request(Request::ServerStatus)).await;
-    let rtt_ms = started.elapsed().as_secs_f64() * 1000.0;
-    match status {
-        Ok(Ok(Response::ServerStatus(status))) => NodeReport {
-            name: target.name,
-            endpoint: status.endpoint,
-            online: true,
-            node: status.node,
-            sessions: Some(status.sessions),
-            panes: Some(status.panes),
-            memory_bytes: status.memory_bytes,
-            rtt_ms: Some(rtt_ms),
-            error: None,
-            cached: false,
-            probed_at: Some(chrono::Utc::now()),
-        },
-        Ok(Ok(_)) => offline_report(
-            &target,
-            endpoint_label,
-            Some(rtt_ms),
-            "unexpected mux response".into(),
-        ),
-        Ok(Err(error)) => offline_report(&target, endpoint_label, Some(rtt_ms), error.to_string()),
-        Err(_) => offline_report(
-            &target,
-            endpoint_label,
-            Some(rtt_ms),
-            format!("timed out after {:.1}s", timeout_duration.as_secs_f64()),
-        ),
-    }
 }
 
 pub fn parse_nodes_timeout(value: &str) -> Result<Duration> {
@@ -396,7 +291,11 @@ fn print_node_reports(reports: &[NodeReport], json: bool) -> Result<()> {
     for report in reports {
         println!(
             "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
-            report.name,
+            if report.aliases.is_empty() {
+                report.name.clone()
+            } else {
+                format!("{}(+{})", report.name, report.aliases.join(","))
+            },
             if report.cached {
                 "cached"
             } else if report.online {
@@ -777,38 +676,6 @@ fn node_targets(paths: &Paths, autostart: bool) -> Result<Vec<NodeTarget>> {
     Ok(targets)
 }
 
-async fn probe_node_reports(
-    paths: &Paths,
-    timeout: Duration,
-    jobs: usize,
-    autostart: bool,
-) -> Result<Vec<NodeReport>> {
-    let jobs = jobs.clamp(1, 64);
-    let targets = node_targets(paths, autostart)?;
-    let root = paths.data.join("mux");
-    let semaphore = Arc::new(tokio::sync::Semaphore::new(jobs));
-    let mut tasks = tokio::task::JoinSet::new();
-    for target in targets {
-        let permit = semaphore
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| eyre!("node probe scheduler closed"))?;
-        let root = root.clone();
-        tasks.spawn(async move {
-            let _permit = permit;
-            let index = target.index;
-            (index, probe_node(root, target, timeout).await)
-        });
-    }
-    let mut reports = Vec::new();
-    while let Some(result) = tasks.join_next().await {
-        reports.push(result?);
-    }
-    reports.sort_by_key(|(index, _)| *index);
-    Ok(reports.into_iter().map(|(_, report)| report).collect())
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HostSessionsReport {
     pub name: String,
@@ -1034,14 +901,17 @@ fn write_host_session_cache(paths: &Paths, reports: &[HostSessionsReport]) -> Re
             continue;
         }
         if let Some(preserved) = previous.iter().find(|candidate| {
-            candidate.online
-                && (candidate.name == report.name || candidate.aliases.contains(&report.name))
+            candidate.name == report.name || candidate.aliases.contains(&report.name)
         }) {
             if !merged
                 .iter()
                 .any(|existing| existing.name == preserved.name)
             {
-                merged.push(preserved.clone());
+                let mut preserved = preserved.clone();
+                preserved.online = false;
+                preserved.error = report.error.clone();
+                preserved.probed_at = report.probed_at;
+                merged.push(preserved);
             }
         } else {
             merged.push(report.clone());
@@ -1084,11 +954,13 @@ async fn probe_host_session_reports(
 ) -> Result<Vec<HostSessionsReport>> {
     let jobs = jobs.clamp(1, 64);
     let targets = node_targets(paths, autostart)?;
-    let mut prior_reports = read_host_session_cache(paths)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|report| (report.name.clone(), report))
-        .collect::<std::collections::HashMap<_, _>>();
+    let mut prior_reports = std::collections::HashMap::new();
+    for report in read_host_session_cache(paths).unwrap_or_default() {
+        for alias in &report.aliases {
+            prior_reports.insert(alias.clone(), report.clone());
+        }
+        prior_reports.insert(report.name.clone(), report);
+    }
     let root = paths.data.join("mux");
     let semaphore = Arc::new(tokio::sync::Semaphore::new(jobs));
     let mut tasks = tokio::task::JoinSet::new();
@@ -1144,6 +1016,11 @@ async fn host_sessions(
 ) -> Result<Vec<HostSessionsReport>> {
     let reports = probe_host_session_reports(paths, timeout, jobs, autostart).await?;
     let _ = write_host_session_cache(paths, &reports);
+    let nodes = reports
+        .iter()
+        .map(node_report_from_sessions)
+        .collect::<Vec<_>>();
+    let _ = write_node_cache(paths, &nodes);
     print_host_sessions(&reports, json)?;
     Ok(reports)
 }
@@ -1151,6 +1028,7 @@ async fn host_sessions(
 fn node_report_from_sessions(report: &HostSessionsReport) -> NodeReport {
     NodeReport {
         name: report.name.clone(),
+        aliases: report.aliases.clone(),
         endpoint: report.endpoint.clone(),
         online: report.online,
         node: report.node.clone(),
@@ -1193,7 +1071,12 @@ pub async fn nodes(
     if cached {
         return cached_nodes(paths, json);
     }
-    let reports = probe_node_reports(paths, timeout, jobs, autostart).await?;
+    let session_reports = probe_host_session_reports(paths, timeout, jobs, autostart).await?;
+    let _ = write_host_session_cache(paths, &session_reports);
+    let reports = session_reports
+        .iter()
+        .map(node_report_from_sessions)
+        .collect::<Vec<_>>();
     let _ = write_node_cache(paths, &reports);
     print_node_reports(&reports, json)?;
     Ok(reports)
@@ -1567,6 +1450,7 @@ mod tests {
     ) -> NodeReport {
         NodeReport {
             name: name.into(),
+            aliases: Vec::new(),
             endpoint: format!("tcp://{name}:7411"),
             online: true,
             node: Some(hl_mux::model::NodeInfo {
@@ -1612,7 +1496,8 @@ mod tests {
         let bytes = std::fs::read(host_session_cache_file(&paths)).unwrap();
         let cached: Vec<HostSessionsReport> = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(cached.len(), 1);
-        assert!(cached[0].online);
+        assert!(!cached[0].online);
+        assert_eq!(cached[0].error.as_deref(), Some("offline"));
         assert!(cached[0].node.is_some());
     }
 
@@ -1790,6 +1675,7 @@ mod tests {
             &[
                 NodeReport {
                     name: "gpu-only".into(),
+                    aliases: Vec::new(),
                     endpoint: "tcp://gpu-only:7411".into(),
                     online: true,
                     node: Some(NodeInfo {
@@ -1809,6 +1695,7 @@ mod tests {
                 },
                 NodeReport {
                     name: "gpu-heavy".into(),
+                    aliases: Vec::new(),
                     endpoint: "tcp://gpu-heavy:7411".into(),
                     online: true,
                     node: Some(NodeInfo {

@@ -5125,7 +5125,7 @@ async fn stream_pane_exactly_resumes_missed_output_after_reconnect() {
     client
         .input(
             &created.pane_ids[0],
-            b"python3 -c \"print('exact'+'-resume-marker')\"\n",
+            b"printf exact-resume-marker; exec sleep 60\n",
         )
         .await
         .unwrap();

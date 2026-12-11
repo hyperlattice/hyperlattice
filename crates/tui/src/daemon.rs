@@ -877,13 +877,13 @@ async fn doctor(paths: &Paths, json: bool, fix: bool) -> Result<()> {
     Ok(())
 }
 
-async fn wait_for_server(root: &std::path::Path) -> Result<()> {
+async fn wait_for_server(root: &std::path::Path) -> Result<ServerStatus> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
         if let Ok(client) = MuxClient::connect_root(root, false).await
-            && let Ok(Response::ServerStatus(_)) = client.request(Request::ServerStatus).await
+            && let Ok(Response::ServerStatus(status)) = client.request(Request::ServerStatus).await
         {
-            return Ok(());
+            return Ok(status);
         }
         if std::time::Instant::now() >= deadline {
             bail!("daemon started but did not answer within 5 seconds");
@@ -910,7 +910,23 @@ async fn start(paths: &Paths, args: &DaemonRunArgs) -> Result<()> {
         )
         .await?;
     }
-    wait_for_server(&paths.data.join("mux")).await
+    let status = wait_for_server(&paths.data.join("mux")).await?;
+    if let Some(node) = status.node {
+        println!(
+            "node `{}` ({}) online at {}",
+            node.name,
+            node.id.short(),
+            status.endpoint
+        );
+    } else {
+        println!("daemon online at {}", status.endpoint);
+    }
+    if args.tailscale_auth {
+        println!(
+            "register this node from another tailnet machine with `hyperlattice hosts discover --add`"
+        );
+    }
+    Ok(())
 }
 
 async fn stop_server(paths: &Paths) -> Result<bool> {

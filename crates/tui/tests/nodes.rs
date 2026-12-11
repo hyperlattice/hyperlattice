@@ -87,10 +87,11 @@ fn nodes_and_daemon_status_report_the_local_node() {
         String::from_utf8_lossy(&nodes.stderr)
     );
     let rows: serde_json::Value = serde_json::from_slice(&nodes.stdout).unwrap();
-    assert_eq!(rows.as_array().unwrap().len(), 2);
-    assert_eq!(rows[1]["name"], "builder");
-    assert_eq!(rows[1]["online"], true);
-    assert_eq!(rows[1]["node"]["name"], "integration-mac");
+    assert_eq!(rows.as_array().unwrap().len(), 1);
+    assert_eq!(rows[0]["name"], "local");
+    assert_eq!(rows[0]["aliases"], serde_json::json!(["builder"]));
+    assert_eq!(rows[0]["online"], true);
+    assert_eq!(rows[0]["node"]["name"], "integration-mac");
     let list = hyperlattice(home.path(), &["hosts", "ls", "--json"]);
     assert!(list.status.success());
     assert!(!String::from_utf8_lossy(&list.stdout).contains(token));
@@ -160,7 +161,7 @@ fn nodes_and_daemon_status_report_the_local_node() {
         String::from_utf8_lossy(&cached.stderr)
     );
     let rows: serde_json::Value = serde_json::from_slice(&cached.stdout).unwrap();
-    assert_eq!(rows.as_array().unwrap().len(), 2);
+    assert_eq!(rows.as_array().unwrap().len(), 1);
     assert_eq!(rows[0]["cached"], true);
     assert_eq!(rows[0]["node"]["name"], "integration-mac");
     assert!(rows[0]["probed_at"].is_string());
