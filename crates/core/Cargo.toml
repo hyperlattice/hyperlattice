@@ -15,4 +15,5 @@ lz4_flex.workspace = true
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+unicode-normalization.workspace = true
 uuid.workspace = true

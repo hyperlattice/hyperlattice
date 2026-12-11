@@ -348,8 +348,15 @@ const DEFAULTS: &[(&str, &str, Option<&str>, Option<&str>)] = &[
     ("ctrl+q", "app.quit", None, None),
     ("ctrl+b", "sidebar.toggle", None, None),
     ("ctrl+shift+b", "chat.toggle", None, None),
+    ("f2", "sidebar.rename", None, Some("sidebarFocus")),
     ("shift+f10", "sidebar.context", None, Some("sidebarFocus")),
     ("ctrl+n", "session.new", None, Some("!terminalFocus")),
+    (
+        "ctrl+alt+n",
+        "session.newScratch",
+        None,
+        Some("!terminalFocus"),
+    ),
     ("ctrl+n", "terminal.new", None, Some("terminalFocus")),
     ("ctrl+shift+n", "project.add", None, None),
     ("ctrl+tab", "session.next", None, None),
@@ -501,6 +508,42 @@ const DEFAULTS: &[(&str, &str, Option<&str>, Option<&str>)] = &[
         None,
         Some("terminalFocus || paneFocus"),
     ),
+    (
+        "shift+pageup",
+        "terminal.scrollPageUp",
+        None,
+        Some("terminalFocus"),
+    ),
+    (
+        "shift+pagedown",
+        "terminal.scrollPageDown",
+        None,
+        Some("terminalFocus"),
+    ),
+    (
+        "alt+shift+u",
+        "terminal.scrollPageUp",
+        None,
+        Some("terminalFocus"),
+    ),
+    (
+        "alt+shift+d",
+        "terminal.scrollPageDown",
+        None,
+        Some("terminalFocus"),
+    ),
+    (
+        "ctrl+shift+home",
+        "terminal.scrollStart",
+        None,
+        Some("terminalFocus"),
+    ),
+    (
+        "ctrl+shift+end",
+        "terminal.scrollLatest",
+        None,
+        Some("terminalFocus"),
+    ),
     ("alt+shift+c", "terminal.copy", None, Some("terminalFocus")),
     (
         "alt+shift+x",
@@ -558,12 +601,29 @@ const DEFAULTS: &[(&str, &str, Option<&str>, Option<&str>)] = &[
     ("ctrl+,", "settings.open", None, None),
     ("ctrl+v", "composer.paste", None, Some("composerFocus")),
     ("alt+v", "composer.paste", None, Some("composerFocus")),
-    ("ctrl+alt+v", "composer.paste", None, Some("composerFocus")),
+    (
+        "ctrl+alt+v",
+        "composer.pasteInline",
+        None,
+        Some("composerFocus"),
+    ),
     (
         "ctrl+r",
         "composer.searchHistory",
         None,
         Some("composerFocus"),
+    ),
+    (
+        "ctrl+enter",
+        "composer.steerQueued",
+        None,
+        Some("!terminalFocus && composerEmpty && turnRunning"),
+    ),
+    (
+        "ctrl+shift+enter",
+        "composer.steerQueued",
+        None,
+        Some("!terminalFocus && turnRunning"),
     ),
     (
         "ctrl+g",
@@ -761,6 +821,23 @@ impl Keymap {
                 when: when.map(|when| When::parse(when).expect("default when parses")),
             })
             .collect();
+        #[cfg(target_os = "macos")]
+        let bindings = {
+            let mut bindings = bindings;
+            bindings.push(Binding {
+                key: KeyCombo::parse("ctrl+enter").expect("default key parses"),
+                command: Command {
+                    id: "composer.steerQueued".into(),
+                    arg: None,
+                    target: None,
+                },
+                when: Some(
+                    When::parse("composerFocus && !composerEmpty && turnRunning")
+                        .expect("default when parses"),
+                ),
+            });
+            bindings
+        };
         Self { bindings }
     }
 
