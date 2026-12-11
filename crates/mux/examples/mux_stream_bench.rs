@@ -161,9 +161,7 @@ async fn polling_round(
         let capture = capture(client, &pane, &session, revision.clone()).await;
         if !capture.unchanged {
             revision = Some(capture.revision.clone());
-            let decoded = base64::engine::general_purpose::STANDARD
-                .decode(&capture.bytes_base64)
-                .unwrap();
+            let decoded = capture.decode_bytes().unwrap();
             if String::from_utf8_lossy(&decoded).contains("READY") {
                 break;
             }
@@ -179,9 +177,7 @@ async fn polling_round(
         let capture = capture(client, &pane, &session, revision.clone()).await;
         if !capture.unchanged {
             frames += 1;
-            let decoded = base64::engine::general_purpose::STANDARD
-                .decode(&capture.bytes_base64)
-                .unwrap();
+            let decoded = capture.decode_bytes().unwrap();
             memory_bytes += capture.bytes_base64.len() + decoded.len();
             output_bytes.replace(decoded.len());
             if String::from_utf8_lossy(&decoded).contains(marker) {
@@ -213,9 +209,7 @@ async fn wait_for_capture_text(
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let capture = capture(client, pane, session, None).await;
-        let decoded = base64::engine::general_purpose::STANDARD
-            .decode(&capture.bytes_base64)
-            .unwrap();
+        let decoded = capture.decode_bytes().unwrap();
         if String::from_utf8_lossy(&decoded).contains(marker) {
             return;
         }
@@ -255,14 +249,14 @@ async fn stream_baseline_round(
             .decode(&baseline.bytes_base64)
             .unwrap();
         if compressed {
-            assert!(baseline.compressed);
+            assert_eq!(baseline.encoding.as_deref(), Some("lz4"));
             compressed_wire = baseline.bytes_base64.len();
             compressed_bytes = encoded.len();
             decompressed_bytes = lz4_flex::block::decompress_size_prepended(&encoded)
                 .unwrap()
                 .len();
         } else {
-            assert!(!baseline.compressed);
+            assert!(baseline.encoding.is_none());
             widths.push(baseline.bytes_base64.len());
         }
     }

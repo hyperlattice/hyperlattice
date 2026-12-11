@@ -3,7 +3,6 @@ use crate::hosts;
 use crate::paths::Paths;
 use crate::shell_flow::ShellFlow;
 use crate::terminal as shell;
-use base64::Engine as _;
 use hl_mux::client::{MuxClient, OutputChunk};
 use hl_mux::model::{PaneStatus, SessionId};
 use hl_mux::wire::{Request, Response, SpawnRequest};
@@ -210,22 +209,6 @@ enum WatchOutcome {
     Disconnected,
 }
 
-fn decode_capture_bytes(capture: &hl_mux::wire::CaptureResult) -> eyre::Result<Vec<u8>> {
-    let bytes = base64::engine::general_purpose::STANDARD.decode(&capture.bytes_base64)?;
-    if !capture.compressed {
-        return Ok(bytes);
-    }
-    let uncompressed_bytes = bytes
-        .get(..4)
-        .map(|prefix| u32::from_le_bytes(prefix.try_into().unwrap()) as usize)
-        .ok_or_else(|| eyre::eyre!("compressed remote capture is truncated"))?;
-    if uncompressed_bytes > hl_mux::wire::MAX_FRAME {
-        eyre::bail!("compressed remote capture is too large");
-    }
-    lz4_flex::block::decompress_size_prepended(&bytes)
-        .map_err(|_| eyre::eyre!("compressed remote capture is invalid"))
-}
-
 async fn connect_remote(
     host: &str,
     cwd: Option<&PathBuf>,
@@ -264,7 +247,9 @@ async fn connect_remote(
         else {
             eyre::bail!("unexpected remote stream response");
         };
-        let bytes = decode_capture_bytes(&baseline)?;
+        let bytes = baseline
+            .decode_bytes()
+            .ok_or_else(|| eyre::eyre!("invalid remote baseline encoding"))?;
         let status = match baseline.status {
             PaneStatus::Exited(code) => Some(code),
             PaneStatus::Running | PaneStatus::Closed => None,
@@ -449,7 +434,7 @@ async fn resync_remote(
     let Response::Capture(baseline) = response else {
         return None;
     };
-    let bytes = decode_capture_bytes(&baseline).ok()?;
+    let bytes = baseline.decode_bytes()?;
     let output_offset = baseline.output_offset?;
     let _ = actions.send(Action::Terminal(shell::Msg::Resync { pane, bytes }));
     let _ = actions.send(Action::Terminal(shell::Msg::Connection {
@@ -468,6 +453,7 @@ async fn inspect_exit_status(
         client.request(Request::InspectPane {
             target: connection.pane.to_string(),
             session: Some(connection.session.to_string()),
+            since_revision: None,
         }),
     )
     .await
