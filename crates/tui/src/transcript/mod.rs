@@ -7,20 +7,21 @@ use crate::commands::{Command, CommandSpec};
 use crate::keymap::Keymap;
 use crate::model::Model;
 use crate::picker::{self, Purpose};
-use crate::prefs::Prefs;
+use crate::prefs::{Prefs, WorkVisibility};
 use crate::theme::{Role, Theme};
 use crate::{paths, ui};
 use hashbrown::HashMap;
 use hl_core::{
-    AgentEvent, AgentQuestion, FileDiff, Notice, NoticeLevel, PermissionOption, PlanDecision,
-    PlanItem, PlanProposal, ProviderError, RequestId, ReviewResult, SessionStatus, StopReason,
-    SubagentInfo, ToolCall, ToolCallId, ToolContent, ToolStatus,
+    AgentEvent, AgentQuestion, EngineCommand, FileDiff, Notice, NoticeLevel, PermissionOption,
+    PlanDecision, PlanItem, PlanProposal, ProviderError, RequestId, ReviewResult, SessionStatus,
+    StopReason, SubagentInfo, ToolCall, ToolCallId, ToolContent, ToolStatus, fold_search_text,
 };
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use ratatui::layout::Rect;
+use ratatui::text::Line;
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashSet, VecDeque};
@@ -86,11 +87,18 @@ pub enum Item {
     TurnEnd(StopReason),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PendingPrompt {
+    Permission,
+    Input,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct PermissionPrompt {
     pub id: RequestId,
     pub tool_call: Option<ToolCallId>,
     pub title: String,
+    pub detail: Option<String>,
     pub options: Vec<PermissionOption>,
     pub answer: Option<String>,
 }
@@ -222,11 +230,13 @@ impl Transcript {
                 id,
                 tool_call,
                 title,
+                detail,
                 options,
             } => self.items.push(Item::Permission(PermissionPrompt {
                 id: id.clone(),
                 tool_call: tool_call.clone(),
                 title: title.clone(),
+                detail: detail.clone(),
                 options: options.clone(),
                 answer: None,
             })),
@@ -332,6 +342,7 @@ impl Transcript {
                 id,
                 tool_call,
                 title,
+                detail,
                 options,
             } => {
                 self.revision += 1;
@@ -339,6 +350,7 @@ impl Transcript {
                     id,
                     tool_call,
                     title,
+                    detail,
                     options,
                     answer: None,
                 }));
@@ -415,6 +427,15 @@ impl Transcript {
         self.items.extend(items);
         if self.items.len() != before {
             self.revision += 1;
+        }
+    }
+
+    pub(crate) fn prepend_items(&mut self, items: impl IntoIterator<Item = Item>) {
+        let before = self.items.len();
+        self.items.splice(0..0, items);
+        if self.items.len() != before {
+            self.generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
+            self.revision = 0;
         }
     }
 
@@ -586,9 +607,9 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
         let mut lines = Vec::new();
         lines.push(
             serde_json::json!({
-                "type": "session",
-                "title": title,
                 "cwd": cwd.map(|path| path.to_string_lossy()),
+                "title": title,
+                "type": "session",
             })
             .to_string(),
         );
@@ -607,11 +628,11 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
                     local_only,
                     verification,
                 } => serde_json::json!({
-                    "role": "shell",
                     "command": command,
-                    "output": output,
                     "exit_code": exit_code,
                     "local_only": local_only,
+                    "output": output,
+                    "role": "shell",
                     "verification": verification,
                 }),
                 Item::Compacted {
@@ -619,10 +640,10 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
                     before_tokens,
                     after_tokens,
                 } => serde_json::json!({
+                    "after_tokens": after_tokens,
+                    "before_tokens": before_tokens,
                     "role": "compacted",
                     "summary": summary,
-                    "before_tokens": before_tokens,
-                    "after_tokens": after_tokens,
                 }),
                 Item::StatusNote(note) => serde_json::json!({ "role": "note", "text": note }),
                 _ => continue,
@@ -893,6 +914,32 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
         out
     }
 
+    pub fn pending_prompt(&self) -> Option<PendingPrompt> {
+        for item in self.items.iter().rev() {
+            match item {
+                Item::Permission(prompt) if prompt.answer.is_none() => {
+                    return Some(PendingPrompt::Permission);
+                }
+                Item::Question(prompt) if prompt.answers.is_none() => {
+                    return Some(PendingPrompt::Input);
+                }
+                Item::PlanProposal(proposal) if proposal.decision.is_none() => {
+                    return Some(PendingPrompt::Input);
+                }
+                Item::Permission(_)
+                | Item::Question(_)
+                | Item::PlanProposal(_)
+                | Item::TurnEnd(_)
+                | Item::Error(_)
+                | Item::User(_) => {
+                    return None;
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
     pub fn pending_permission(&self) -> Option<&PermissionPrompt> {
         for item in self.items.iter().rev() {
             match item {
@@ -1046,6 +1093,7 @@ struct RowsKey {
     theme: Theme,
     expanded: HashSet<Fold>,
     verbose: bool,
+    work_visibility: WorkVisibility,
     show_thinking: bool,
     cleared_from: usize,
 }
@@ -1185,6 +1233,7 @@ pub struct State {
     expanded: HashSet<Fold>,
     selected: Option<Fold>,
     verbose: bool,
+    work_visibility: WorkVisibility,
     show_thinking: bool,
     raw_output: bool,
     cleared_from: usize,
@@ -1270,6 +1319,7 @@ impl Default for State {
             expanded: HashSet::new(),
             selected: None,
             verbose: false,
+            work_visibility: WorkVisibility::ShowAll,
             show_thinking: true,
             raw_output: false,
             cleared_from: 0,
@@ -1281,12 +1331,14 @@ impl Default for State {
 
 pub fn apply_prefs(state: &mut State, prefs: &Prefs) {
     state.verbose = prefs.verbose_transcript;
+    state.work_visibility = prefs.work_visibility;
     state.show_thinking = prefs.show_thinking;
     state.raw_output = prefs.raw_output;
 }
 
 pub fn write_prefs(state: &State, prefs: &mut Prefs) {
     prefs.verbose_transcript = state.verbose;
+    prefs.work_visibility = state.work_visibility;
     prefs.show_thinking = state.show_thinking;
     prefs.raw_output = state.raw_output;
 }
@@ -1302,6 +1354,7 @@ pub enum Msg {
     Mouse(MouseEvent),
     SessionChanged,
     Follow,
+    HistoryPrepended,
 }
 
 pub fn commands() -> Vec<CommandSpec> {
@@ -1345,6 +1398,10 @@ pub fn commands() -> Vec<CommandSpec> {
         (
             "transcript.toggleVerbose",
             "Transcript: toggle verbose mode (expand all tools)",
+        ),
+        (
+            "transcript.workVisibility",
+            "Transcript: cycle tool call visibility",
         ),
         (
             "transcript.toggleThinking",
@@ -1445,6 +1502,7 @@ fn rendered_rows(
                 && cache.key.theme == *theme
                 && cache.key.expanded == state.expanded
                 && cache.key.verbose == state.verbose
+                && cache.key.work_visibility == state.work_visibility
                 && cache.key.show_thinking == state.show_thinking
                 && cache.key.cleared_from == state.cleared_from
         })
@@ -1460,6 +1518,7 @@ fn rendered_rows(
         theme: theme.clone(),
         expanded: state.expanded.clone(),
         verbose: state.verbose,
+        work_visibility: state.work_visibility,
         show_thinking: state.show_thinking,
         cleared_from: state.cleared_from,
     };
@@ -1486,6 +1545,7 @@ fn rendered_rows(
             && cache.key.theme == key.theme
             && cache.key.expanded == key.expanded
             && cache.key.verbose == key.verbose
+            && cache.key.work_visibility == key.work_visibility
             && cache.key.show_thinking == key.show_thinking
             && cache.key.cleared_from == key.cleared_from
             && cache.stable_items <= stable_items
@@ -1546,6 +1606,18 @@ impl Rows {
         }
         self.suffix.get(index - self.middle.len())
     }
+}
+
+fn find_row_sequence(rows: &[render::Row], sample: &[Arc<Line<'static>>]) -> Option<usize> {
+    if sample.is_empty() || rows.len() < sample.len() {
+        return None;
+    }
+    rows.windows(sample.len()).position(|window| {
+        window
+            .iter()
+            .zip(sample)
+            .all(|(row, line)| row.line.as_ref() == line.as_ref())
+    })
 }
 
 fn all_rows(
@@ -1615,9 +1687,10 @@ fn row_text(row: &render::Row) -> Cow<'_, str> {
     }
 }
 
+/// `needle` must already be folded with [`fold_search_text`].
 fn contains_case_insensitive(haystack: &str, needle: &str) -> bool {
     if !haystack.is_ascii() || !needle.is_ascii() {
-        return haystack.to_lowercase().contains(needle);
+        return fold_search_text(haystack).contains(&fold_search_text(needle));
     }
     let haystack = haystack.as_bytes();
     let needle = needle.as_bytes();
@@ -1646,7 +1719,7 @@ fn search_matches(
     rows: &Rows,
     query: &str,
 ) -> Arc<Vec<usize>> {
-    let needle = query.trim().to_lowercase();
+    let needle = fold_search_text(query.trim());
     if needle.is_empty() {
         cache.borrow_mut().take();
         return Arc::new(Vec::new());
@@ -1713,6 +1786,27 @@ fn jump_to_match(state: &mut State, rows: &Rows, height: u16) {
     state.top = Some(target.min(max));
 }
 
+fn load_earlier(cx: &UpdateCx) -> Vec<Action> {
+    let Some(session) = cx.active else {
+        return Vec::new();
+    };
+    if cx.active_transcript().is_none()
+        || cx.history_complete.contains(&session)
+        || cx.history_loading.contains(&session)
+    {
+        return Vec::new();
+    }
+    vec![
+        Action::Effect(Effect::Engine(EngineCommand::LoadHistoryComplete {
+            session,
+        })),
+        Action::Notify(Notice {
+            level: NoticeLevel::Info,
+            text: "Loading earlier chat history…".into(),
+        }),
+    ]
+}
+
 pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
     match msg {
         Msg::SessionChanged => {
@@ -1727,6 +1821,28 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
         Msg::Follow => {
             state.top = None;
             state.selected = None;
+        }
+        Msg::HistoryPrepended => {
+            let before = state.rows_cache.borrow().as_ref().map(|cache| {
+                let sample = cache
+                    .rows
+                    .iter()
+                    .take(256)
+                    .map(|row| Arc::clone(&row.line))
+                    .collect::<Vec<_>>();
+                (cache.rows.len(), sample)
+            });
+            let area = body(cx.layout.transcript, cx.focus, state.raw_output);
+            let rows = all_rows(state, cx.model, cx.active, cx.keymap, cx.theme, area.width);
+            if let Some((before_len, sample)) = before {
+                let added = find_row_sequence(&rows.middle, &sample)
+                    .unwrap_or_else(|| rows.middle.len().saturating_sub(before_len));
+                if added > 0
+                    && let Some(top) = state.top
+                {
+                    state.top = Some(top + added);
+                }
+            }
         }
         Msg::Key(key) => {
             state.selection = None;
@@ -1924,6 +2040,14 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             _ => {}
         },
         Msg::Command(command) => {
+            let upward = matches!(
+                command.id.as_str(),
+                "transcript.scrollUp"
+                    | "transcript.pageUp"
+                    | "transcript.halfPageUp"
+                    | "transcript.lineUp"
+                    | "transcript.scrollToTop"
+            );
             if command.id == "transcript.scrollToBottom" {
                 state.top = None;
                 state.selected = None;
@@ -1967,6 +2091,48 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     }),
                 ];
             }
+            if command.id == "transcript.workVisibility" {
+                let arg = command
+                    .arg
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|arg| !arg.is_empty())
+                    .map(str::to_ascii_lowercase);
+                let next = match arg.as_deref() {
+                    None => match state.work_visibility {
+                        WorkVisibility::ShowAll => WorkVisibility::HideSuccessful,
+                        WorkVisibility::HideSuccessful => WorkVisibility::HideAll,
+                        WorkVisibility::HideAll => WorkVisibility::Zen,
+                        WorkVisibility::Zen => WorkVisibility::ShowAll,
+                    },
+                    Some("show" | "show-all" | "all") => WorkVisibility::ShowAll,
+                    Some("hide-successful" | "successful") => WorkVisibility::HideSuccessful,
+                    Some("hide" | "hide-all" | "none") => WorkVisibility::HideAll,
+                    Some("zen") => WorkVisibility::Zen,
+                    Some(_) => {
+                        return vec![Action::Notify(Notice {
+                            level: NoticeLevel::Warning,
+                            text: "Unknown work visibility; use show, hide-successful, hide-all, or zen.".into(),
+                        })];
+                    }
+                };
+                state.work_visibility = next;
+                state.rows_cache.borrow_mut().take();
+                let mode = match state.work_visibility {
+                    WorkVisibility::ShowAll => "showing all tool calls",
+                    WorkVisibility::HideSuccessful => "hiding successful tool calls",
+                    WorkVisibility::HideAll => "hiding all tool calls",
+                    WorkVisibility::Zen => "zen: hiding tool calls and intermediate replies",
+                };
+                return vec![
+                    Action::Effect(Effect::SavePrefs),
+                    Action::Notify(Notice {
+                        level: NoticeLevel::Info,
+                        text: format!("Tool call visibility: {mode}."),
+                    }),
+                ];
+            }
+
             if command.id == "transcript.toggleVerbose" {
                 state.verbose = !state.verbose;
                 return vec![
@@ -2215,6 +2381,9 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 }
                 _ => {}
             }
+            if upward && state.top == Some(0) {
+                return load_earlier(cx);
+            }
         }
     }
     Vec::new()
@@ -2399,7 +2568,7 @@ mod tests {
     use super::*;
     use crate::app::update as dispatch;
     use crate::testing::{booted, press, render, type_text};
-    use hl_core::{EngineEvent, ReviewFinding, ReviewResult};
+    use hl_core::{EngineEvent, PermissionKind, ReviewFinding, ReviewResult};
     use hl_engine::fake::{after_permission, turn_events};
     use std::path::PathBuf;
 
@@ -2447,6 +2616,107 @@ mod tests {
         expected.set_line(0, 0, &line, area.width);
         set_line(&mut actual, 0, 0, &line, area.width);
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn prepended_history_preserves_the_viewport() {
+        let mut state = booted(100, 30);
+        let session = state.model.active.expect("active session");
+        dispatch(
+            &mut state,
+            Action::Engine(EngineEvent::History {
+                session,
+                events: vec![
+                    AgentEvent::UserMessage("newer question".into()),
+                    AgentEvent::TextDelta("newer answer".into()),
+                ],
+                complete: false,
+            }),
+        );
+        render(&state);
+        dispatch(
+            &mut state,
+            Action::Command(Command::new("transcript.scrollToTop")),
+        );
+        dispatch(
+            &mut state,
+            Action::Engine(EngineEvent::History {
+                session,
+                events: vec![
+                    AgentEvent::UserMessage("older question".into()),
+                    AgentEvent::TextDelta("older answer\nwith another row".into()),
+                    AgentEvent::UserMessage("newer question".into()),
+                    AgentEvent::TextDelta("newer answer".into()),
+                ],
+                complete: true,
+            }),
+        );
+        assert!(state.transcript.top.unwrap_or_default() > 0);
+    }
+
+    #[test]
+    fn prepended_history_does_not_count_appended_rows_when_preserving_the_viewport() {
+        let mut state = booted(100, 30);
+        let session = state.model.active.expect("active session");
+        let newer_answer = (0..40)
+            .map(|line| format!("newer answer row {line}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        dispatch(
+            &mut state,
+            Action::Engine(EngineEvent::History {
+                session,
+                events: vec![
+                    AgentEvent::UserMessage("newer question".into()),
+                    AgentEvent::TextDelta(newer_answer.clone()),
+                    AgentEvent::TurnEnded(StopReason::EndTurn),
+                ],
+                complete: false,
+            }),
+        );
+        render(&state);
+        dispatch(
+            &mut state,
+            Action::Command(Command::new("transcript.scrollToTop")),
+        );
+        render(&state);
+        let (before_len, sample) = {
+            let cache = state.transcript.rows_cache.borrow();
+            let cache = cache.as_ref().expect("rendered transcript rows");
+            (
+                cache.rows.len(),
+                cache
+                    .rows
+                    .iter()
+                    .take(256)
+                    .map(|row| Arc::clone(&row.line))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        dispatch(
+            &mut state,
+            Action::Engine(EngineEvent::History {
+                session,
+                events: vec![
+                    AgentEvent::UserMessage("older question".into()),
+                    AgentEvent::TextDelta("older answer\nwith another row".into()),
+                    AgentEvent::TurnEnded(StopReason::EndTurn),
+                    AgentEvent::UserMessage("newer question".into()),
+                    AgentEvent::TextDelta(newer_answer),
+                    AgentEvent::TurnEnded(StopReason::EndTurn),
+                    AgentEvent::UserMessage("latest question".into()),
+                    AgentEvent::TextDelta("latest answer\nwith appended rows".into()),
+                    AgentEvent::TurnEnded(StopReason::EndTurn),
+                ],
+                complete: true,
+            }),
+        );
+        render(&state);
+        let cache = state.transcript.rows_cache.borrow();
+        let rows = &cache.as_ref().expect("rendered transcript rows").rows;
+        let prepended_rows = find_row_sequence(rows, &sample).expect("old rows after prepending");
+        assert_eq!(state.transcript.top, Some(prepended_rows));
+        assert!(prepended_rows < rows.len() - before_len);
     }
 
     fn replay(events: &[AgentEvent]) -> Transcript {
@@ -2515,6 +2785,41 @@ mod tests {
     }
 
     #[test]
+    fn approval_details_preserve_blank_lines_and_escape_tabs() {
+        let mut state = booted(120, 30);
+        press(&mut state, "alt+1");
+        let session = state.model.active.unwrap();
+        dispatch(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::PermissionRequest {
+                    id: RequestId::new("multiline-permission"),
+                    tool_call: None,
+                    title: "Run a multiline command?".into(),
+                    detail: Some("printf 'name\tvalue'\n\ncat out.tsv".into()),
+                    options: vec![PermissionOption {
+                        id: "allow-once".into(),
+                        label: "Allow once".into(),
+                        kind: PermissionKind::AllowOnce,
+                    }],
+                },
+            }),
+        );
+        let screen = render(&state);
+        let lines: Vec<&str> = screen.lines().collect();
+        let command = lines
+            .iter()
+            .position(|line| line.contains("printf 'name\\tvalue'"))
+            .expect("escaped command line");
+        let after_blank = lines
+            .iter()
+            .position(|line| line.contains("cat out.tsv"))
+            .expect("line after the blank line");
+        assert_eq!(after_blank, command + 2, "{screen}");
+    }
+
+    #[test]
     fn switching_permission_mode_at_a_prompt_lets_the_engine_answer_it() {
         let mut state = booted(120, 30);
         press(&mut state, "alt+1");
@@ -2538,6 +2843,7 @@ mod tests {
             .id
             .clone();
         assert!(render(&state).contains("[y] once [a] always [n] reject"));
+        assert!(render(&state).contains("cargo test --workspace"));
 
         press(&mut state, "alt+a");
         assert!(render(&state).contains("full-access"));
@@ -2755,6 +3061,149 @@ mod tests {
     }
 
     #[test]
+    fn work_visibility_modes_hide_completed_and_all_tool_rows() {
+        let mut state = booted(120, 30);
+        press(&mut state, "alt+1");
+        let session = state.model.active.unwrap();
+        let agent = |event| Action::Engine(EngineEvent::Agent { session, event });
+        for (id, title, status) in [
+            (
+                "done-tool",
+                "finished database migration",
+                hl_core::ToolStatus::Completed,
+            ),
+            (
+                "failed-tool",
+                "failed cache rebuild",
+                hl_core::ToolStatus::Failed,
+            ),
+        ] {
+            dispatch(
+                &mut state,
+                agent(AgentEvent::ToolCall(hl_core::ToolCall {
+                    id: hl_core::ToolCallId::new(id),
+                    kind: hl_core::ToolKind::Execute,
+                    title: title.into(),
+                    status,
+                    content: Vec::new(),
+                })),
+            );
+            dispatch(
+                &mut state,
+                agent(AgentEvent::TextDelta("separator\n".into())),
+            );
+        }
+        let cycle = || Action::Command(Command::new("transcript.workVisibility"));
+        assert!(render(&state).contains("finished database migration"));
+        assert!(render(&state).contains("failed cache rebuild"));
+        dispatch(&mut state, cycle());
+        let hidden_successful = render(&state);
+        assert!(!hidden_successful.contains("finished database migration"));
+        assert!(hidden_successful.contains("failed cache rebuild"));
+        dispatch(&mut state, cycle());
+        let hidden_all = render(&state);
+        assert!(!hidden_all.contains("finished database migration"));
+        assert!(!hidden_all.contains("failed cache rebuild"));
+        assert!(hidden_all.contains("separator"));
+        dispatch(&mut state, cycle());
+        assert!(render(&state).contains("separator"));
+        dispatch(&mut state, cycle());
+        assert!(render(&state).contains("finished database migration"));
+    }
+
+    #[test]
+    fn zen_hides_work_and_intermediate_assistant_replies() {
+        let mut state = booted(120, 30);
+        press(&mut state, "alt+1");
+        let session = state.model.active.unwrap();
+        let agent = |event| Action::Engine(EngineEvent::Agent { session, event });
+        for event in [
+            AgentEvent::UserMessage("finish the migration".into()),
+            AgentEvent::TextDelta("I will inspect the schema first.".into()),
+            AgentEvent::ToolCall(hl_core::ToolCall {
+                id: hl_core::ToolCallId::new("inspect-schema"),
+                kind: hl_core::ToolKind::Execute,
+                title: "inspect schema".into(),
+                status: hl_core::ToolStatus::Completed,
+                content: Vec::new(),
+            }),
+            AgentEvent::TextDelta("The migration is complete.".into()),
+            AgentEvent::TurnEnded(hl_core::StopReason::EndTurn),
+        ] {
+            dispatch(&mut state, agent(event));
+        }
+        dispatch(
+            &mut state,
+            Action::Command(Command::with_arg("transcript.workVisibility", "zen")),
+        );
+        let rendered = render(&state);
+        assert!(rendered.contains("finish the migration"));
+        assert!(!rendered.contains("inspect schema"));
+        assert!(!rendered.contains("I will inspect the schema first."));
+        assert!(rendered.contains("The migration is complete."));
+    }
+
+    #[test]
+    fn hidden_work_after_a_turn_keeps_incremental_cache_rows() {
+        let mut state = booted(120, 30);
+        press(&mut state, "alt+1");
+        let session = state.model.active.unwrap();
+        let agent = |event| Action::Engine(EngineEvent::Agent { session, event });
+        for event in [
+            AgentEvent::UserMessage("first prompt".into()),
+            AgentEvent::TextDelta("first reply".into()),
+            AgentEvent::TurnEnded(hl_core::StopReason::EndTurn),
+        ] {
+            dispatch(&mut state, agent(event));
+        }
+        dispatch(
+            &mut state,
+            Action::Command(Command::with_arg(
+                "transcript.workVisibility",
+                "hide-successful",
+            )),
+        );
+        assert!(render(&state).contains("first prompt"));
+        dispatch(
+            &mut state,
+            agent(AgentEvent::ShellOutput {
+                command: "true".into(),
+                output: String::new(),
+                exit_code: Some(0),
+                local_only: true,
+                verification: false,
+            }),
+        );
+        let _ = render(&state);
+        dispatch(
+            &mut state,
+            agent(AgentEvent::UserMessage("next prompt".into())),
+        );
+        let rendered = render(&state);
+        assert!(rendered.contains("first prompt"));
+        assert!(rendered.contains("first reply"));
+        assert!(rendered.contains("next prompt"));
+    }
+
+    #[test]
+    fn work_visibility_arguments_are_case_insensitive_and_invalid_values_warn() {
+        let mut state = booted(120, 30);
+        press(&mut state, "alt+1");
+        dispatch(
+            &mut state,
+            Action::Command(Command::with_arg("transcript.workVisibility", "ZEN")),
+        );
+        assert!(render(&state).contains("zen: hiding tool calls"));
+        dispatch(
+            &mut state,
+            Action::Command(Command::with_arg("transcript.workVisibility", "oops")),
+        );
+        let rendered = render(&state);
+        assert!(rendered.contains("Unknown work visibility"));
+        assert!(!rendered.contains("showing all tool calls"));
+    }
+
+    #[test]
     fn a_running_turn_shows_a_thinking_bar_that_expands_to_its_commands() {
         let mut state = booted(120, 30);
         press(&mut state, "alt+1");
@@ -2900,8 +3349,17 @@ mod tests {
 
     #[test]
     fn case_insensitive_search_preserves_unicode_fallback() {
+        assert!(contains_case_insensitive(
+            "RÉSUMÉ details",
+            &fold_search_text("sumé")
+        ));
         assert!(contains_case_insensitive("RÉSUMÉ details", "sumé"));
-        assert!(contains_case_insensitive("Straße details", "straße"));
+        assert!(contains_case_insensitive("RÉSUMÉ details", "resume"));
+        assert!(contains_case_insensitive("Straße details", "strasse"));
+        assert!(contains_case_insensitive("Cre\u{0301}er details", "creer"));
+        assert!(contains_case_insensitive("Ada’s details", "ada's"));
+        assert!(contains_case_insensitive("Ada’s “Mac”", "ada's \"mac\""));
+        assert!(contains_case_insensitive("l’atelier", "l'atelier"));
     }
 
     #[test]

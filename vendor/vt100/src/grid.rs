@@ -320,6 +320,12 @@ impl Grid {
         })
     }
 
+    pub fn scrollback_row_iter_rev(&self) -> impl Iterator<Item = &crate::row::Row> {
+        self.scrollback.iter().rev().flat_map(|row| {
+            std::iter::repeat(row).take(row.scrollback_run_len())
+        })
+    }
+
     pub fn scrollback_row(&self, index: usize) -> Option<&crate::row::Row> {
         let mut remaining = index;
         for row in &self.scrollback {

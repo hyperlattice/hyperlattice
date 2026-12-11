@@ -15,11 +15,12 @@ pub const FRAME_INPUT: u8 = 5;
 pub const FRAME_SNAPSHOT: u8 = 7;
 pub const FRAME_EVENT: u8 = 8;
 pub const FRAME_DETACH: u8 = 9;
-pub const FRAME_SNAPSHOT_LZ4: u8 = 10;
-pub const FRAME_SNAPSHOT_DELTA: u8 = 11;
-pub const FRAME_SNAPSHOT_DELTA_LZ4: u8 = 12;
-pub const FRAME_SNAPSHOT_ZSTD: u8 = 13;
-pub const FRAME_SNAPSHOT_DELTA_ZSTD: u8 = 14;
+pub const FRAME_OUTPUT: u8 = 10;
+pub const FRAME_SNAPSHOT_LZ4: u8 = 11;
+pub const FRAME_SNAPSHOT_DELTA: u8 = 12;
+pub const FRAME_SNAPSHOT_DELTA_LZ4: u8 = 13;
+pub const FRAME_SNAPSHOT_ZSTD: u8 = 14;
+pub const FRAME_SNAPSHOT_DELTA_ZSTD: u8 = 15;
 
 pub const CAPABILITY_SNAPSHOT_LZ4: &str = "snapshot-lz4";
 pub const CAPABILITY_SNAPSHOT_ZSTD: &str = "snapshot-zstd";
@@ -155,9 +156,13 @@ pub enum Request {
     },
     ListWindows {
         session: Option<String>,
+        #[serde(default)]
+        since_revision: Option<u64>,
     },
     ListPanes {
         session: Option<String>,
+        #[serde(default)]
+        since_revision: Option<u64>,
     },
     InspectPane {
         target: String,
@@ -212,6 +217,10 @@ pub enum Request {
         format: CaptureFormat,
         trim: bool,
         unwrap: bool,
+        #[serde(default)]
+        since_revision: Option<String>,
+        #[serde(default)]
+        lines: Option<usize>,
     },
     SwapPanes {
         first: String,
@@ -265,8 +274,16 @@ pub enum Request {
     },
     SubscribeEvents {
         session: Option<String>,
+        #[serde(default)]
+        pane: Option<String>,
+        #[serde(default)]
+        window: Option<String>,
         all: bool,
         kinds: Vec<String>,
+    },
+    StreamPane {
+        pane: String,
+        session: Option<String>,
     },
     SetClipboard {
         selection: String,
@@ -301,6 +318,12 @@ pub struct SpawnRequest {
     pub label: Option<String>,
     #[serde(default)]
     pub scrollback: Option<usize>,
+    #[serde(default)]
+    pub rows: Option<u16>,
+    #[serde(default)]
+    pub cols: Option<u16>,
+    #[serde(default)]
+    pub stream_output: bool,
 }
 
 impl SpawnRequest {
@@ -337,6 +360,10 @@ pub struct CaptureResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub encoding: Option<String>,
     pub status: crate::model::PaneStatus,
+    #[serde(default)]
+    pub revision: String,
+    #[serde(default)]
+    pub unchanged: bool,
 }
 
 impl CaptureResult {
@@ -386,6 +413,58 @@ pub struct PaneCwdResult {
     pub live: bool,
 }
 
+fn serialize_u64_token<S>(value: &u64, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    serializer.collect_str(value)
+}
+
+fn deserialize_u64_token<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Token {
+        Number(u64),
+        String(String),
+    }
+
+    match Token::deserialize(deserializer)? {
+        Token::Number(value) => Ok(value),
+        Token::String(value) => value
+            .parse()
+            .map_err(|_| serde::de::Error::custom("invalid unsigned revision token")),
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WindowListResult {
+    #[serde(
+        serialize_with = "serialize_u64_token",
+        deserialize_with = "deserialize_u64_token"
+    )]
+    pub revision: u64,
+    #[serde(default)]
+    pub unchanged: bool,
+    #[serde(default)]
+    pub windows: Vec<WindowInfo>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PaneListResult {
+    #[serde(
+        serialize_with = "serialize_u64_token",
+        deserialize_with = "deserialize_u64_token"
+    )]
+    pub revision: u64,
+    #[serde(default)]
+    pub unchanged: bool,
+    #[serde(default)]
+    pub panes: Vec<PaneInfo>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ServerStatus {
     pub version: String,
@@ -431,7 +510,9 @@ pub enum Response {
     Session(SessionInspection),
     CreatedPane(CreatedPane),
     Windows(Vec<WindowInfo>),
+    WindowList(WindowListResult),
     Panes(Vec<PaneInfo>),
+    PaneList(PaneListResult),
     Pane(PaneInfo),
     PaneCwd(PaneCwdResult),
     Capture(CaptureResult),
@@ -536,6 +617,46 @@ pub fn decode_input(payload: &Bytes) -> Option<(&str, Bytes)> {
     Some((id, payload.slice(2 + len..)))
 }
 
+pub fn encode_output(pane: &PaneId, bytes: &[u8]) -> Bytes {
+    encode_input(pane, bytes)
+}
+
+pub fn decode_output(payload: &Bytes) -> Option<(&str, Bytes)> {
+    decode_input(payload)
+}
+
 pub fn encode_event(event: &Event) -> std::io::Result<Frame> {
     Frame::json(FRAME_EVENT, event)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pane_list_revisions_serialize_as_exact_strings() {
+        let result = PaneListResult {
+            revision: u64::MAX,
+            unchanged: true,
+            panes: Vec::new(),
+        };
+        let encoded = serde_json::to_string(&result).unwrap();
+        assert!(encoded.contains("\"revision\":\"18446744073709551615\""));
+        let decoded: PaneListResult = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.revision, u64::MAX);
+
+        let numeric: PaneListResult = serde_json::from_str(
+            "{\"revision\":18446744073709551615,\"unchanged\":true,\"panes\":[]}",
+        )
+        .unwrap();
+        assert_eq!(numeric.revision, u64::MAX);
+
+        let changed_empty = serde_json::to_string(&PaneListResult {
+            revision: 1,
+            unchanged: false,
+            panes: Vec::new(),
+        })
+        .unwrap();
+        assert!(changed_empty.contains("\"panes\":[]"));
+    }
 }

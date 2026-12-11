@@ -368,12 +368,48 @@ pub fn rows_to_text(rows: &[(String, bool)], unwrap: bool) -> String {
     out
 }
 
+fn capture_tail_bounds(screen: &vt100::Screen, lines: usize) -> (usize, usize) {
+    let (visible_rows, _) = screen.size();
+    let scrollback_rows = screen.scrollback_rows();
+    let total_rows = scrollback_rows + usize::from(visible_rows);
+    let skip_rows = total_rows.saturating_sub(lines);
+    (
+        scrollback_rows.saturating_sub(skip_rows),
+        skip_rows.saturating_sub(scrollback_rows),
+    )
+}
+
+fn scrollback_tail_views(screen: &vt100::Screen, count: usize) -> Vec<vt100::ScrollbackRow<'_>> {
+    let mut rows: Vec<_> = screen.scrollback_row_views_rev().take(count).collect();
+    rows.reverse();
+    rows
+}
+
 pub fn capture_text(screen: &vt100::Screen, trim: bool, unwrap: bool) -> String {
-    let (rows, cols) = screen.size();
-    let scrollback = screen.scrollback_rows();
-    let mut all = Vec::with_capacity(scrollback + usize::from(rows));
-    all.extend(screen.scrollback_rows_detailed(0, cols));
-    all.extend(screen.rows_detailed(0, cols));
+    capture_text_limited(screen, trim, unwrap, None)
+}
+
+pub fn capture_text_limited(
+    screen: &vt100::Screen,
+    trim: bool,
+    unwrap: bool,
+    lines: Option<usize>,
+) -> String {
+    let (_, cols) = screen.size();
+    let mut all = Vec::new();
+    if let Some(lines) = lines {
+        let (scrollback_take, visible_skip) = capture_tail_bounds(screen, lines);
+        let mut scrollback: Vec<_> = screen
+            .scrollback_rows_detailed_rev(0, cols)
+            .take(scrollback_take)
+            .collect();
+        scrollback.reverse();
+        all.extend(scrollback);
+        all.extend(screen.rows_detailed(0, cols).skip(visible_skip));
+    } else {
+        all.extend(screen.scrollback_rows_detailed(0, cols));
+        all.extend(screen.rows_detailed(0, cols));
+    }
     let mut text = rows_to_text(&all, unwrap);
     if trim {
         while text.ends_with(['\n', ' ']) {
@@ -700,14 +736,34 @@ fn render_vt_row<'a>(out: &mut Vec<u8>, cells: impl Iterator<Item = &'a vt100::C
 }
 
 pub fn capture_vt(screen: &vt100::Screen, trim: bool, unwrap: bool) -> Vec<u8> {
+    capture_vt_limited(screen, trim, unwrap, None)
+}
+
+pub fn capture_vt_limited(
+    screen: &vt100::Screen,
+    trim: bool,
+    unwrap: bool,
+    lines: Option<usize>,
+) -> Vec<u8> {
     let (rows, cols) = screen.size();
     let mut rendered = Vec::new();
-    for row in screen.scrollback_row_views() {
-        let mut bytes = Vec::new();
-        render_vt_row(&mut bytes, row.cells(), cols);
-        rendered.push((bytes, row.wrapped()));
-    }
-    for row in 0..rows {
+    let visible_skip = if let Some(lines) = lines {
+        let (scrollback_take, visible_skip) = capture_tail_bounds(screen, lines);
+        for row in scrollback_tail_views(screen, scrollback_take) {
+            let mut bytes = Vec::new();
+            render_vt_row(&mut bytes, row.cells(), cols);
+            rendered.push((bytes, row.wrapped()));
+        }
+        visible_skip
+    } else {
+        for row in screen.scrollback_row_views() {
+            let mut bytes = Vec::new();
+            render_vt_row(&mut bytes, row.cells(), cols);
+            rendered.push((bytes, row.wrapped()));
+        }
+        0
+    };
+    for row in (visible_skip as u16)..rows {
         let mut bytes = Vec::new();
         if let Some(cells) = screen.row_cells(row) {
             render_vt_row(&mut bytes, cells, cols);
@@ -733,15 +789,36 @@ pub fn capture_vt(screen: &vt100::Screen, trim: bool, unwrap: bool) -> Vec<u8> {
 }
 
 pub fn capture_html(screen: &vt100::Screen, trim: bool, unwrap: bool) -> String {
+    capture_html_limited(screen, trim, unwrap, None)
+}
+
+pub fn capture_html_limited(
+    screen: &vt100::Screen,
+    trim: bool,
+    unwrap: bool,
+    lines: Option<usize>,
+) -> String {
     let (rows, cols) = screen.size();
     let mut body = String::new();
-    for row in screen.scrollback_row_views() {
-        render_html_row(&mut body, row.cells(), cols);
-        if !(unwrap && row.wrapped()) {
-            body.push('\n');
+    let visible_skip = if let Some(lines) = lines {
+        let (scrollback_take, visible_skip) = capture_tail_bounds(screen, lines);
+        for row in scrollback_tail_views(screen, scrollback_take) {
+            render_html_row(&mut body, row.cells(), cols);
+            if !(unwrap && row.wrapped()) {
+                body.push('\n');
+            }
         }
-    }
-    for row in 0..rows {
+        visible_skip
+    } else {
+        for row in screen.scrollback_row_views() {
+            render_html_row(&mut body, row.cells(), cols);
+            if !(unwrap && row.wrapped()) {
+                body.push('\n');
+            }
+        }
+        0
+    };
+    for row in (visible_skip as u16)..rows {
         if let Some(cells) = screen.row_cells(row) {
             render_html_row(&mut body, cells, cols);
         }
@@ -1014,6 +1091,25 @@ mod tests {
         assert!(text.contains("one"));
         assert!(text.contains("five"));
         assert!(text.find("one").unwrap() < text.find("five").unwrap());
+    }
+
+    #[test]
+    fn capture_unwraps_softwrapped_scrollback_without_stale_cells() {
+        let alphabet = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+        let total = 32 * 1024;
+        let bytes: Vec<u8> = (0..total)
+            .map(|index| alphabet[index % alphabet.len()])
+            .collect();
+        let mut parser = vt100::Parser::new(24, 80, 128);
+        for chunk in bytes.chunks(8192) {
+            parser.process(chunk);
+        }
+        let expected = String::from_utf8(bytes).unwrap();
+        let captured = capture_text(parser.screen(), false, true);
+        let captured = captured.trim_end_matches('\n');
+        let tail = &expected[expected.len() - captured.len()..];
+        assert_eq!(captured, tail);
+        assert!(captured.len() < 128 * 80 + 24 * 80);
     }
 
     #[test]

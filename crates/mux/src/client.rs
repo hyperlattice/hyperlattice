@@ -6,13 +6,14 @@ use crate::server::{connect_stream, read_server_file, start_detached};
 use crate::wire::{self, Frame, Request, RequestEnvelope, Response, ResponseEnvelope};
 use bytes::Bytes;
 use eyre::{Result, bail, eyre};
-use std::collections::HashMap;
-use std::path::Path;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::io::AsyncWriteExt as _;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::{broadcast, oneshot, watch};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 type PendingRequests = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Response, String>>>>>;
 type TransportReader = Box<dyn AsyncRead + Unpin + Send>;
@@ -24,12 +25,56 @@ struct Transport {
     _child: Option<tokio::process::Child>,
 }
 
+const OUTPUT_QUEUE_FRAMES: usize = 16;
+
+struct OutputHub {
+    subscribers: Mutex<Vec<mpsc::Sender<(String, Bytes)>>>,
+}
+
+impl OutputHub {
+    fn new() -> Self {
+        Self {
+            subscribers: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn subscribe(&self) -> mpsc::Receiver<(String, Bytes)> {
+        let (sender, receiver) = mpsc::channel(OUTPUT_QUEUE_FRAMES);
+        let mut subscribers = self.subscribers.lock().unwrap();
+        subscribers.retain(|sender| !sender.is_closed());
+        subscribers.push(sender);
+        receiver
+    }
+
+    async fn send(&self, pane: &str, bytes: Bytes) {
+        let senders = {
+            let mut subscribers = self.subscribers.lock().unwrap();
+            subscribers.retain(|sender| !sender.is_closed());
+            subscribers.clone()
+        };
+        if senders.is_empty() {
+            return;
+        }
+        let mut failed = false;
+        for sender in senders {
+            failed |= sender.send((pane.to_owned(), bytes.clone())).await.is_err();
+        }
+        if failed {
+            self.subscribers
+                .lock()
+                .unwrap()
+                .retain(|sender| !sender.is_closed());
+        }
+    }
+}
+
 pub struct MuxClient {
     writer: tokio::sync::Mutex<TransportWriter>,
     _transport_child: Option<tokio::process::Child>,
     pending: PendingRequests,
     next: AtomicU64,
     events: broadcast::Sender<Event>,
+    outputs: Arc<OutputHub>,
     snapshots: watch::Sender<Option<Snapshot>>,
     _read_task: tokio::task::JoinHandle<()>,
 }
@@ -43,12 +88,52 @@ impl MuxClient {
         Self::connect(&file.endpoint, &file.token).await
     }
 
+    pub async fn connect_ssh_existing(endpoint: &str) -> Result<Self> {
+        connect_ssh_once(endpoint).await
+    }
+
+    pub async fn connect_ssh(endpoint: &str) -> Result<Self> {
+        match connect_ssh_once(endpoint).await {
+            Ok(client) => Ok(client),
+            Err(error) => {
+                if !matches!(
+                    discover_ssh_token(endpoint).await,
+                    Err(SshDiscoveryError::Unavailable)
+                ) || !start_ssh_server(endpoint).await
+                {
+                    return Err(error);
+                }
+                let mut token = None;
+                for _ in 0..50 {
+                    if let Ok(found) = discover_ssh_token(endpoint)
+                        .await
+                        .map_err(eyre::Error::from)
+                    {
+                        token = Some(found);
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+                let token = token.ok_or(error)?;
+                let transport = open_transport(endpoint).await?;
+                let client = Self::connect_transport(transport, &token).await?;
+                save_ssh_connection_cache(endpoint, &token, cached_ssh_forward_socket(endpoint));
+                Ok(client)
+            }
+        }
+    }
+
     pub async fn connect(endpoint: &str, token: &str) -> Result<Self> {
+        let transport = open_transport(endpoint).await?;
+        Self::connect_transport(transport, token).await
+    }
+
+    async fn connect_transport(transport: Transport, token: &str) -> Result<Self> {
         let Transport {
             mut reader,
             mut writer,
             _child,
-        } = open_transport(endpoint).await?;
+        } = transport;
         wire::write_frame(
             &mut writer,
             &Frame::json(
@@ -75,9 +160,11 @@ impl MuxClient {
         }
         let pending: PendingRequests = Arc::new(Mutex::new(HashMap::new()));
         let (events, _) = broadcast::channel(256);
+        let outputs = Arc::new(OutputHub::new());
         let (snapshots, _) = watch::channel(None);
         let read_pending = Arc::clone(&pending);
         let read_events = events.clone();
+        let read_outputs = Arc::clone(&outputs);
         let read_snapshots = snapshots.clone();
         let read_task = tokio::spawn(async move {
             let mut current_snapshot = None;
@@ -165,6 +252,11 @@ impl MuxClient {
                             read_snapshots.send_replace(Some(next));
                         }
                     }
+                    wire::FRAME_OUTPUT => {
+                        if let Some((pane, bytes)) = wire::decode_output(&frame.payload) {
+                            read_outputs.send(pane, bytes).await;
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -179,6 +271,7 @@ impl MuxClient {
             pending,
             next: AtomicU64::new(1),
             events,
+            outputs,
             snapshots,
             _read_task: read_task,
         })
@@ -234,9 +327,17 @@ impl MuxClient {
         self.events.subscribe()
     }
 
+    pub fn outputs(&self) -> mpsc::Receiver<(String, Bytes)> {
+        self.outputs.subscribe()
+    }
+
     pub fn snapshots(&self) -> watch::Receiver<Option<Snapshot>> {
         self.snapshots.subscribe()
     }
+}
+
+pub fn validate_ssh_endpoint(endpoint: &str) -> Result<()> {
+    parse_ssh_endpoint(endpoint).map(|_| ())
 }
 
 fn parse_ssh_endpoint(endpoint: &str) -> Result<(String, Option<String>, String)> {
@@ -283,14 +384,388 @@ fn parse_ssh_endpoint(endpoint: &str) -> Result<(String, Option<String>, String)
     Ok((target, port, remote))
 }
 
+fn canonicalize_loopback_remote(remote: String) -> String {
+    let Some((host, port)) = remote.rsplit_once(':') else {
+        return remote;
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        format!("127.0.0.1:{port}")
+    } else {
+        remote
+    }
+}
+
+async fn connect_ssh_once(endpoint: &str) -> Result<MuxClient> {
+    if let Some(cached) = load_ssh_connection_cache(endpoint)
+        && let Ok(client) = connect_ssh_cached(endpoint, &cached).await
+    {
+        return Ok(client);
+    }
+
+    let discovery = async move {
+        discover_ssh_token(endpoint)
+            .await
+            .map_err(eyre::Error::from)
+    };
+    let transport = open_transport(endpoint);
+    let (token, transport) = tokio::try_join!(discovery, transport)?;
+    let client = MuxClient::connect_transport(transport, &token).await?;
+    save_ssh_connection_cache(endpoint, &token, cached_ssh_forward_socket(endpoint));
+    Ok(client)
+}
+
+async fn connect_ssh_cached(endpoint: &str, cached: &SshConnectionCache) -> Result<MuxClient> {
+    let Some(socket) = ensure_ssh_forward(endpoint, cached.forward_socket.as_deref()).await else {
+        bail!("could not establish the cached SSH mux forwarding");
+    };
+    connect_ssh_forwarded(endpoint, cached, &socket).await
+}
+
+#[cfg(unix)]
+async fn connect_ssh_forwarded(
+    endpoint: &str,
+    cached: &SshConnectionCache,
+    socket: &Path,
+) -> Result<MuxClient> {
+    let stream = tokio::time::timeout(
+        std::time::Duration::from_millis(500),
+        tokio::net::UnixStream::connect(socket),
+    )
+    .await??;
+    let (reader, writer) = tokio::io::split(stream);
+    let transport = Transport {
+        reader: Box::new(reader),
+        writer: Box::new(writer),
+        _child: None,
+    };
+    let client = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        MuxClient::connect_transport(transport, &cached.token),
+    )
+    .await??;
+    save_ssh_connection_cache(endpoint, &cached.token, Some(socket.to_path_buf()));
+    Ok(client)
+}
+
+#[cfg(not(unix))]
+async fn connect_ssh_forwarded(
+    _endpoint: &str,
+    _cached: &SshConnectionCache,
+    _socket: &Path,
+) -> Result<MuxClient> {
+    bail!("cached SSH mux forwarding requires Unix sockets")
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct SshConnectionCache {
+    token: String,
+    forward_socket: Option<PathBuf>,
+    #[serde(default)]
+    updated_at: i64,
+}
+
+fn ssh_state_root() -> Option<PathBuf> {
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .or_else(|| {
+            let home = std::env::var_os("HOME")?;
+            let dir = PathBuf::from(home).join(".cache/hyperlattice/ssh");
+            std::fs::create_dir_all(&dir).ok()?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).ok()?;
+            }
+            Some(dir)
+        })
+}
+
+fn ssh_connection_cache_file() -> Option<PathBuf> {
+    Some(ssh_state_root()?.join("hyperlattice-connections.json"))
+}
+
+fn load_ssh_connection_cache(endpoint: &str) -> Option<SshConnectionCache> {
+    let bytes = std::fs::read(ssh_connection_cache_file()?).ok()?;
+    let cache: BTreeMap<String, SshConnectionCache> = serde_json::from_slice(&bytes).ok()?;
+    let cached = cache.get(endpoint)?;
+    let age = chrono::Utc::now().timestamp() - cached.updated_at;
+    (0..=65).contains(&age).then(|| cached.clone())
+}
+
+fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    std::io::Write::write_all(&mut options.open(path)?, bytes)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
+fn cached_ssh_forward_socket(endpoint: &str) -> Option<PathBuf> {
+    load_ssh_connection_cache(endpoint).and_then(|cache| cache.forward_socket)
+}
+
+fn save_ssh_connection_cache(endpoint: &str, token: &str, forward_socket: Option<PathBuf>) {
+    let Some(path) = ssh_connection_cache_file() else {
+        return;
+    };
+    let mut cache: BTreeMap<String, SshConnectionCache> = std::fs::read(&path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default();
+    cache.insert(
+        endpoint.to_owned(),
+        SshConnectionCache {
+            token: token.to_owned(),
+            forward_socket,
+            updated_at: chrono::Utc::now().timestamp(),
+        },
+    );
+    let Ok(bytes) = serde_json::to_vec(&cache) else {
+        return;
+    };
+    let tmp = path.with_extension("json.tmp");
+    if write_private_file(&tmp, &bytes).is_ok() {
+        let _ = std::fs::rename(tmp, path);
+    }
+}
+
+async fn start_ssh_server(endpoint: &str) -> bool {
+    let Ok((target, port, remote)) = parse_ssh_endpoint(endpoint) else {
+        return false;
+    };
+    let Some((host, listen_port)) = remote.rsplit_once(':') else {
+        return false;
+    };
+    let host = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host);
+    let host = if host.eq_ignore_ascii_case("localhost") {
+        "127.0.0.1"
+    } else {
+        host
+    };
+    let Ok(address) = host.parse::<std::net::IpAddr>() else {
+        return false;
+    };
+    if !address.is_loopback() {
+        return false;
+    }
+    if listen_port.parse::<u16>().is_err() || !listen_port.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return false;
+    }
+    let mut command = tokio::process::Command::new("ssh");
+    command.arg("-T").arg("-o").arg("BatchMode=yes");
+    command.args(ssh_control_args());
+    if let Some(port) = port {
+        command.arg("-p").arg(port);
+    }
+    command
+        .arg(target)
+        .arg(format!(
+            "hyp=$(command -v hyperlattice 2>/dev/null || printf '%s' \"$HOME/.local/bin/hyperlattice\"); \"$hyp\" mux server start --host {host} --port {listen_port} >/dev/null 2>&1"
+        ))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    matches!(
+        tokio::time::timeout(std::time::Duration::from_secs(10), command.status()).await,
+        Ok(Ok(status)) if status.success()
+    )
+}
+
+#[derive(Debug)]
+enum SshDiscoveryError {
+    Unavailable,
+    Invalid,
+}
+
+impl std::fmt::Display for SshDiscoveryError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unavailable => formatter.write_str(
+                "remote hyperlattice mux server is not running or hyperlattice is unavailable",
+            ),
+            Self::Invalid => {
+                formatter.write_str("remote mux connection info did not include a token")
+            }
+        }
+    }
+}
+
+impl std::error::Error for SshDiscoveryError {}
+
+fn connection_info_token(output: &[u8]) -> Option<String> {
+    let start = output.iter().position(|byte| *byte == b'{')?;
+    let end = output.iter().rposition(|byte| *byte == b'}')?;
+    let info: serde_json::Value = serde_json::from_slice(output.get(start..=end)?).ok()?;
+    info.get("token")
+        .and_then(|value| value.as_str())
+        .map(str::to_owned)
+}
+
+async fn discover_ssh_token(endpoint: &str) -> std::result::Result<String, SshDiscoveryError> {
+    let (target, port, _) = parse_ssh_endpoint(endpoint).map_err(|_| SshDiscoveryError::Invalid)?;
+    let mut command = tokio::process::Command::new("ssh");
+    command.arg("-T").arg("-o").arg("BatchMode=yes");
+    command.args(ssh_control_args());
+    if let Some(port) = port {
+        command.arg("-p").arg(port);
+    }
+    command
+        .arg(target)
+        .arg(
+            "hyp=$(command -v hyperlattice 2>/dev/null || printf '%s' \"$HOME/.local/bin/hyperlattice\"); \"$hyp\" mux server connect-info --json",
+        )
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let output = tokio::time::timeout(std::time::Duration::from_secs(10), command.output())
+        .await
+        .map_err(|_| SshDiscoveryError::Unavailable)?
+        .map_err(|_| SshDiscoveryError::Unavailable)?;
+    if !output.status.success() {
+        return Err(SshDiscoveryError::Unavailable);
+    }
+    connection_info_token(&output.stdout).ok_or(SshDiscoveryError::Invalid)
+}
+
+fn ssh_control_args() -> Vec<String> {
+    let Some(root) = ssh_state_root() else {
+        return Vec::new();
+    };
+    vec![
+        "-o".into(),
+        "ControlMaster=auto".into(),
+        "-o".into(),
+        "ControlPersist=60".into(),
+        "-o".into(),
+        format!("ControlPath={}", root.join("%C").display()),
+    ]
+}
+
+fn ssh_forward_socket(endpoint: &str) -> Option<PathBuf> {
+    use std::hash::{Hash as _, Hasher as _};
+
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    endpoint.hash(&mut hash);
+    Some(ssh_state_root()?.join(format!("forward-{:016x}", hash.finish())))
+}
+
+#[cfg(unix)]
+async fn ssh_forward_ready(socket: &Path) -> bool {
+    tokio::time::timeout(
+        std::time::Duration::from_millis(100),
+        tokio::net::UnixStream::connect(socket),
+    )
+    .await
+    .is_ok_and(|result| result.is_ok())
+}
+
+#[cfg(not(unix))]
+async fn ssh_forward_ready(_socket: &Path) -> bool {
+    false
+}
+
+async fn request_ssh_forward(
+    target: &str,
+    ssh_port: Option<&str>,
+    remote: &str,
+    socket: &Path,
+) -> bool {
+    let mut command = tokio::process::Command::new("ssh");
+    command
+        .arg("-T")
+        .arg("-o")
+        .arg("BatchMode=yes")
+        .args(ssh_control_args())
+        .arg("-O")
+        .arg("forward")
+        .arg("-L")
+        .arg(format!("{}:{remote}", socket.display()));
+    if let Some(ssh_port) = ssh_port {
+        command.arg("-p").arg(ssh_port);
+    }
+    command
+        .arg(target)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    matches!(
+        tokio::time::timeout(std::time::Duration::from_secs(3), command.status()).await,
+        Ok(Ok(status)) if status.success()
+    )
+}
+
+async fn ensure_ssh_control_master(target: &str, ssh_port: Option<&str>) -> bool {
+    let mut command = tokio::process::Command::new("ssh");
+    command
+        .arg("-T")
+        .arg("-o")
+        .arg("BatchMode=yes")
+        .args(ssh_control_args());
+    if let Some(ssh_port) = ssh_port {
+        command.arg("-p").arg(ssh_port);
+    }
+    command
+        .arg(target)
+        .arg("true")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    matches!(
+        tokio::time::timeout(std::time::Duration::from_secs(10), command.status()).await,
+        Ok(Ok(status)) if status.success()
+    )
+}
+
+async fn ensure_ssh_forward(endpoint: &str, cached_socket: Option<&Path>) -> Option<PathBuf> {
+    let (target, ssh_port, remote) = parse_ssh_endpoint(endpoint).ok()?;
+    let remote = canonicalize_loopback_remote(remote);
+    if let Some(socket) = cached_socket
+        && ssh_forward_ready(socket).await
+    {
+        return Some(socket.to_path_buf());
+    }
+    if !ensure_ssh_control_master(&target, ssh_port.as_deref()).await {
+        return None;
+    }
+
+    let socket = ssh_forward_socket(endpoint)?;
+    if !request_ssh_forward(&target, ssh_port.as_deref(), &remote, &socket).await {
+        let _ = std::fs::remove_file(&socket);
+        if !request_ssh_forward(&target, ssh_port.as_deref(), &remote, &socket).await {
+            return None;
+        }
+    }
+    for _ in 0..20 {
+        if ssh_forward_ready(&socket).await {
+            return Some(socket);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    None
+}
+
 async fn open_transport(endpoint: &str) -> Result<Transport> {
     if endpoint.starts_with("ssh://") {
         let (target, port, remote) = parse_ssh_endpoint(endpoint)?;
+        let remote = canonicalize_loopback_remote(remote);
         let mut command = tokio::process::Command::new("ssh");
         command
             .arg("-T")
             .arg("-o")
             .arg("BatchMode=yes")
+            .args(ssh_control_args())
             .arg("-W")
             .arg(remote);
         if let Some(port) = port {
@@ -353,7 +828,7 @@ pub async fn ensure_server(root: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_ssh_endpoint;
+    use super::{connection_info_token, parse_ssh_endpoint, write_private_file};
 
     #[test]
     fn parses_ssh_mux_endpoints() {
@@ -385,5 +860,25 @@ mod tests {
             parse_ssh_endpoint("ssh://[2001:db8::10]").unwrap(),
             ("2001:db8::10".into(), None, "127.0.0.1:7411".into())
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_files_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("private.json");
+        write_private_file(&path, b"secret").unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    #[test]
+    fn connection_info_tolerates_login_banner_noise() {
+        let output = b"welcome banner\n{\n  \"token\": \"secret\"\n}\ntrailing noise\n";
+        assert_eq!(connection_info_token(output).as_deref(), Some("secret"));
     }
 }
