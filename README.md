@@ -163,6 +163,40 @@ hyperlattice orchestrate events --tail 20
 
 `orchestrate status` and `ls` refresh worker state incrementally from the bounded execution logs rather than rescanning prior output. `read --json` prints raw execution events, while the default output renders the worker's assistant text. `read --diff` prints the worker worktree's current `git diff`, `attach` opens the worker's native provider CLI session (or the Hyperlattice interface for Hyperlattice workers), and `cancel` terminates a non-terminal worker. Use `--run` with a run id, unique id prefix, or run name when the current run is not the intended target. `--json` is available on the creation, listing, status, wait, cancel, read, and event surfaces. Structured workers receive `HYPERLATTICE_RUN_ID` and `HYPERLATTICE_WORKER_ID` in their environment.
 
+## Distributed engine daemon
+
+Hyperlattice can run its live engine as a persistent daemon and serve multiple interactive clients over TCP or SSH. The daemon keeps a stable node identity and token in the data directory, persists a bounded engine-event journal with monotonic sequence numbers, compresses large frames, retransmits unacknowledged commands exactly once across reconnects, and replays only the events a client missed. If journal eviction removes part of the control-plane state base, the daemon synthesizes a fresh snapshot and active session statuses into the missing sequence positions before sending the retained journal.
+
+```sh
+hyperlattice daemon start --host 127.0.0.1 --port 7412 --node-name earth --tag heavy
+hyperlattice daemon status
+hyperlattice daemon connect-info
+hyperlattice daemon connect
+hyperlattice daemon connect --node builder
+hyperlattice daemon connect --node ssh://builder.example.com
+hyperlattice daemon discover --add
+hyperlattice daemon peer add builder
+hyperlattice daemon peer ls
+hyperlattice daemon peer sessions builder
+hyperlattice daemon place --provider codex
+hyperlattice daemon connect --node auto --provider codex
+hyperlattice daemon connect --node builder --session "distributed shell"
+hyperlattice exec --node auto --provider codex "run the distributed tests"
+hyperlattice daemon stop
+```
+
+`connect-info --json` prints the endpoint, token, node id, node name, daemon pid, and Hyperlattice version. Token authentication is required for every client. `daemon connect` starts the local daemon if needed, reads its token automatically, and opens the interactive interface against it. `daemon connect --node HOST` uses a registered SSH host or a bare SSH alias, starts the remote daemon when needed, discovers its owner-only token, and connects through `ssh -W` without copying credentials. Explicit remote clients use `hyperlattice --engine-server tcp://host:port` or `hyperlattice --engine-server ssh://host`, with `--engine-token <token>` or `HYPERLATTICE_ENGINE_TOKEN` when token discovery is not available. Daemon state files are written with owner-only permissions. The default listener is localhost-only; choose an explicit non-loopback `--host` only on a trusted private network or behind a secure tunnel.
+
+The interactive interface shows the node name in the header while connected and marks it as reconnecting after a network interruption.
+
+`daemon discover` passively probes literal host aliases in `~/.ssh/config` and online Tailscale peers for already-running Hyperlattice daemons over batch-mode SSH; `daemon discover --add` registers the reachable ones as peers without printing or copying tokens to the terminal. `daemon peer add NAME` registers another SSH daemon directly (or `daemon peer add NAME tcp://host:port --token TOKEN` for a TCP peer), starts SSH peers when needed, stores the token in an owner-only file, and hot-reloads peer changes without restarting the daemon.
+
+The header summarizes how many peer nodes are online or offline and how many chats they report; clicking the nodes badge opens a Nodes page with peer load, memory headroom, remote session titles, projects, and statuses; pressing Enter on a peer or session opens it in a terminal pane through `daemon connect`. `daemon peer ls` includes presence, sessions, active turns, CPU load, capabilities, and the last connection error. `daemon peer sessions` lists recent non-archived session titles, projects, statuses, and update times reported by online peers. Nodes advertise OS, architecture, projects, providers, concurrency, and optional operator-supplied `--tag` labels. `daemon place` chooses the online node with the best provider quota headroom and lowest load matching `--tag`, `--os`, `--arch`, `--repository`, and `--provider` constraints; `daemon connect --node auto` attaches to that node directly; `--session <id-or-title>` opens a specific remote chat after connecting. `exec --node auto` uses the same placement for a headless prompt, so new work starts on the selected node. Remote execution maps the working directory to a unique remote project with the requested `--repository` name (or the local directory name when no repository constraint is given), avoiding accidental execution in a nonexistent local path on the worker.
+
+`/handoff <node>` hands off an idle chat to a federated node; `/handoff auto` chooses a compatible node with capacity for the chat's provider and project. Headless users can request the same transfer with `hyperlattice daemon handoff <session-or-title|@last> <node>`, or wait for a success/failure result with `--wait`. Typing `/handoff` without a node opens an online-node picker. The source daemon transfers the transcript and, when the provider has exposed one, a native checkpoint reference. The first prompt after handoff also carries a bounded compact transcript context, so the target provider can continue the work even when that provider stores native session files only on the source machine; otherwise the result is explicitly marked as a transcript-only copy. Handoff maps the working directory into a same-named project on the target, prefers the same provider account label, queues the transfer until an active turn finishes, and archives the source chat after the target accepts it.
+
+This is an incremental distributed-systems slice: engine commands and events use the daemon transport, while terminal panes use the existing multiplexor transport (including `/spawn --node` remote mux panes). The daemon listener recognizes initial mux handshakes and proxies them to the local mux endpoint recorded by the mux server (falling back to `127.0.0.1:7411`, or `--mux-proxy <host:port>`), so both engine and mux clients can share the daemon port after the daemon is running; the auto-discovered local mux path accepts either the daemon token or the mux token. Native in-place multi-client attachment to federated sessions (rather than a nested terminal pane), automatic background Tailscale registration, and migrating already-running OS processes remain follow-up work.
+
 ## Terminal multiplexor
 
 Hyperlattice includes a persistent terminal multiplexor server. It keeps terminal programs running after the client exits, and normal CLI commands can create sessions, windows and panes, send input, resize terminals, inspect output, and attach or detach interactively.
@@ -197,7 +231,8 @@ hyperlattice mux --server tcp://host.example:7411 --token <token> attach build
 Named SSH hosts can be stored once and reused by mux commands:
 
 ```sh
-hyperlattice hosts add builder ssh://builder@example.com/127.0.0.1:7411
+# --engine-endpoint is optional and only needed for a non-default engine port:
+hyperlattice hosts add builder ssh://builder@example.com/127.0.0.1:7411 --engine-endpoint ssh://builder@example.com/127.0.0.1:7412
 hyperlattice hosts ls --json
 hyperlattice hosts status builder
 hyperlattice mux --host builder ls
@@ -233,7 +268,7 @@ SSH transport authenticates with the local OpenSSH client. When no `--token` is 
 | `Ctrl+P` or `Ctrl+Shift+P` | Search commands, projects, sessions, and settings. Use `Ctrl+Shift+P` when the shell has focus. |
 | `Ctrl+B` or `«` | Hide the session sidebar. `Ctrl+B` or `≡` shows it again |
 | `Ctrl+Alt+N` or `/scratch` | Start a scratch chat in a dedicated folder grouped under the scratch project |
-| `/spawn [--node host] [command]` | Add a shell or agent pane. The command can be any agent CLI, for example `/spawn codex --model codex-small`; `--node` runs it through a registered remote mux host |
+| `/spawn [--node host] [command]` | Add a shell or agent pane. The command can be any agent CLI, for example `/spawn codex --model codex-small`; `--node` runs it through a registered remote mux host or same-named daemon peer |
 | `Ctrl+Shift+G` or `/grid <count>` | Split the right side into a grid of chats sized to the available space. `/orchestrate [pane]` marks a pane as the controller |
 | `Ctrl+Alt+D` | Split with a shell |
 | `/terminal` | Open a regular shell terminal tab |
@@ -325,7 +360,7 @@ The bottom row inside the prompt box shows the model, reasoning effort and speed
 
 ## Split screen
 
-`/spawn` opens a shell pane on the right half of the window; `/spawn <command>` starts any CLI or coding agent there, such as `/spawn codex --model codex-small` or `/spawn claude --model sonnet`. `/spawn --node <host> [command]` opens the pane through a registered remote mux host, shows the host name and connection state in the pane header, and reconnects to the persistent remote shell after network interruptions. The top right corner of the header shows the `/spawn` hint, and clicking it does the same. `/terminal` remains a shorthand for a plain shell. Type in an empty Hyperlattice chat pane to start a new chat there, or pick a chat in the sidebar to open it in the pane you focused last. Drag the line between the main chat and the panes to resize them. Narrow windows place the split below the chat instead.
+`/spawn` opens a shell pane on the right half of the window; `/spawn <command>` starts any CLI or coding agent there, such as `/spawn codex --model codex-small` or `/spawn claude --model sonnet`. `/spawn --node <host> [command]` opens the pane through a registered remote mux host or same-named daemon peer, shows the host name and connection state in the pane header, and reconnects to the persistent remote shell after network interruptions. The top right corner of the header shows the `/spawn` hint, and clicking it does the same. `/terminal` remains a shorthand for a plain shell. Type in an empty Hyperlattice chat pane to start a new chat there, or pick a chat in the sidebar to open it in the pane you focused last. Drag the line between the main chat and the panes to resize them. Narrow windows place the split below the chat instead.
 
 Split the focused pane to the right with `Ctrl+D` or below with `Ctrl+Shift+D`. `Ctrl+Shift+G` asks how many chats you want and arranges them in a grid. `/spawn` is not limited to the number of panes that fit comfortably; dense grids shrink to the available space. `Ctrl+Alt+D` or the **+ Shell** button opens a shell instead. Drag a divider between panes to resize them. Use `Ctrl+Alt+Arrow` to move between neighboring panes. `Ctrl+Shift+Z` zooms the focused pane or restores the layout. `Ctrl+W` closes the focused shell. `Alt+Shift+F` searches shell scrollback, `Ctrl+Shift+C` copies the visible shell text, and `Ctrl+Shift+K` clears the focused shell buffer. `Ctrl+Shift+B` hides the main chat so the panes fill the window.
 

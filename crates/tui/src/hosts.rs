@@ -15,6 +15,8 @@ pub struct RemoteHost {
     pub tags: Vec<String>,
     #[serde(default)]
     pub repos: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine_endpoint: Option<String>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -27,6 +29,8 @@ pub enum HostsCommand {
         tags: Vec<String>,
         #[arg(long = "repo")]
         repos: Vec<String>,
+        #[arg(long, value_name = "ENDPOINT")]
+        engine_endpoint: Option<String>,
     },
     #[command(visible_alias = "list", about = "List named SSH mux hosts")]
     Ls {
@@ -95,6 +99,7 @@ pub async fn run(paths: &Paths, command: HostsCommand) -> Result<()> {
             endpoint,
             tags,
             repos,
+            engine_endpoint,
         } => {
             if !valid_name(&name) {
                 bail!("host names may use ASCII letters, digits, '.', '_' and '-' only");
@@ -112,6 +117,9 @@ pub async fn run(paths: &Paths, command: HostsCommand) -> Result<()> {
                     );
                 }
             }
+            if let Some(engine_endpoint) = &engine_endpoint {
+                hl_mux::client::validate_ssh_endpoint(engine_endpoint)?;
+            }
             let mut hosts = load(paths)?;
             if hosts.contains_key(&name) {
                 bail!("remote host already exists: {name}");
@@ -123,6 +131,7 @@ pub async fn run(paths: &Paths, command: HostsCommand) -> Result<()> {
                     endpoint,
                     tags,
                     repos,
+                    engine_endpoint,
                 },
             );
             save(paths, &hosts)?;
@@ -212,6 +221,7 @@ mod tests {
                 endpoint: "ssh://builder@example.com/127.0.0.1:7411".into(),
                 tags: Vec::new(),
                 repos: Vec::new(),
+                engine_endpoint: None,
             },
         );
         save(&paths, &hosts).unwrap();
@@ -246,6 +256,7 @@ mod tests {
                 endpoint: "ssh://builder@example.com:2222/127.0.0.1:7411".into(),
                 tags: vec!["linux".into()],
                 repos: vec!["hyperlattice".into()],
+                engine_endpoint: None,
             },
         )
         .await
@@ -258,6 +269,7 @@ mod tests {
                     endpoint: "ssh://builder@example.com".into(),
                     tags: Vec::new(),
                     repos: Vec::new(),
+                    engine_endpoint: None,
                 },
             )
             .await

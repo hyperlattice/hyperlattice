@@ -4,9 +4,9 @@ use crate::ui;
 use chrono::{DateTime, Utc};
 use hashbrown::{HashMap, HashSet};
 use hl_core::{
-    Account, AccountId, AgentEvent, Capabilities, EngineEvent, McpServerStatus, Project, ProjectId,
-    PromptCommand, SessionConfig, SessionGoal, SessionId, SessionMeta, SessionStatus, TokenSpend,
-    TokenUsage, UsageState,
+    Account, AccountId, AgentEvent, Capabilities, EngineEvent, McpServerStatus, NodeId, Project,
+    ProjectId, PromptCommand, SessionConfig, SessionGoal, SessionId, SessionMeta, SessionStatus,
+    TokenSpend, TokenUsage, UsageState,
 };
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
@@ -81,6 +81,11 @@ impl StatusMap {
             status,
             SessionStatus::WaitingPermission | SessionStatus::Failed
         )
+    }
+
+    pub fn clear(&mut self) {
+        self.values.clear();
+        self.waiting_or_failed.clear();
     }
 
     pub fn insert(&mut self, session: SessionId, status: SessionStatus) -> Option<SessionStatus> {
@@ -176,6 +181,16 @@ fn filter_journaled_text_tail(
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct RemoteNode {
+    pub node: NodeId,
+    pub name: String,
+    pub connected: bool,
+    pub sessions: Vec<hl_core::NodeSessionSummary>,
+    pub capabilities: Option<hl_core::NodeCapabilities>,
+    pub load: Option<hl_core::NodeLoad>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct Model {
     pub accounts: Vec<Account>,
     pub(crate) projects: Vec<Project>,
@@ -205,6 +220,8 @@ pub struct Model {
     pub mcp: HashMap<AccountId, Vec<McpServerStatus>>,
     pub active: Option<SessionId>,
     pub workspace: Option<ProjectId>,
+    pub remote_node: Option<RemoteNode>,
+    pub remote_peers: BTreeMap<NodeId, RemoteNode>,
     pub now: DateTime<Utc>,
     pub(crate) snapshot_loaded: bool,
     session_order_revision: u64,
@@ -494,6 +511,8 @@ impl Model {
             mcp: HashMap::new(),
             active: None,
             workspace: None,
+            remote_node: None,
+            remote_peers: BTreeMap::new(),
             now,
             snapshot_loaded: false,
             session_order_revision: 0,
@@ -556,6 +575,7 @@ impl Model {
                     .collect();
                 self.capabilities = snapshot.capabilities.into_iter().collect();
                 self.workspace = snapshot.workspace;
+                self.status.clear();
                 self.snapshot_loaded = true;
                 self.session_order_revision += 1;
                 self.account_revision += 1;
@@ -973,6 +993,40 @@ impl Model {
             }
             EngineEvent::HistoryError { session, .. } => {
                 self.finish_forward_sync(session);
+            }
+            EngineEvent::RemoteNode {
+                node,
+                name,
+                connected,
+            } => {
+                self.remote_node = Some(RemoteNode {
+                    node,
+                    name,
+                    connected,
+                    sessions: Vec::new(),
+                    capabilities: None,
+                    load: None,
+                });
+            }
+            EngineEvent::PeerNode {
+                node,
+                name,
+                connected,
+                sessions,
+                capabilities,
+                load,
+            } => {
+                self.remote_peers.insert(
+                    node,
+                    RemoteNode {
+                        node,
+                        name,
+                        connected,
+                        sessions,
+                        capabilities,
+                        load,
+                    },
+                );
             }
             EngineEvent::Launch(_)
             | EngineEvent::LoginLink { .. }
@@ -1777,6 +1831,36 @@ mod tests {
             model.sessions_by_project_newest_first()[0].1[0].id,
             SessionId::from_u128(3)
         );
+    }
+
+    #[test]
+    fn snapshots_reset_session_statuses_before_replayed_updates() {
+        let project = project(1, "project");
+        let session = session(2, project.id, 0, false);
+        let snapshot = || {
+            EngineEvent::Snapshot(Snapshot {
+                accounts: Vec::new(),
+                projects: vec![project.clone()],
+                sessions: vec![session.clone()],
+                usage: Vec::new(),
+                capabilities: Vec::new(),
+                workspace: None,
+            })
+        };
+        let mut model = Model::new(Utc::now());
+        model.apply(snapshot());
+        model.apply(EngineEvent::SessionStatus {
+            session: session.id,
+            status: SessionStatus::Running,
+        });
+        assert_eq!(model.status_of(session.id), SessionStatus::Running);
+        model.apply(snapshot());
+        assert_eq!(model.status_of(session.id), SessionStatus::Idle);
+        model.apply(EngineEvent::SessionStatus {
+            session: session.id,
+            status: SessionStatus::Running,
+        });
+        assert_eq!(model.status_of(session.id), SessionStatus::Running);
     }
 
     #[test]
