@@ -130,8 +130,12 @@ fn record_streamed_usage(event: &AcpSessionEvent, usage: &mut HashMap<Arc<str>, 
     let snapshot = usage
         .get_mut(&*event.session_id)
         .expect("usage entry inserted above");
-    snapshot.context_used = update.used;
-    snapshot.context_size = update.size;
+    if let Some(used) = update.used {
+        snapshot.context_used = used;
+    }
+    if let Some(size) = update.size {
+        snapshot.context_size = size;
+    }
     snapshot.updated_at = unix_timestamp_now();
     match &update.cost {
         crate::cloud::acp::AcpStreamUsageCost::Unchanged => {}
@@ -1041,8 +1045,8 @@ mod tests {
                 &AcpSessionEvent {
                     session_id: session_id.clone(),
                     event: AcpStreamEvent::Usage(crate::cloud::acp::AcpStreamUsage {
-                        used: 10,
-                        size: 100,
+                        used: Some(10),
+                        size: Some(100),
                         cost: crate::cloud::acp::AcpStreamUsageCost::Amount {
                             amount,
                             currency: "USD".into(),
@@ -1059,8 +1063,8 @@ mod tests {
             &AcpSessionEvent {
                 session_id: session_id.clone(),
                 event: AcpStreamEvent::Usage(crate::cloud::acp::AcpStreamUsage {
-                    used: 11,
-                    size: 100,
+                    used: Some(11),
+                    size: Some(100),
                     cost: crate::cloud::acp::AcpStreamUsageCost::Amount {
                         amount: 3.0,
                         currency: "USD".into(),
@@ -1072,6 +1076,19 @@ mod tests {
         let cost = usage[&*session_id].cost.as_ref().unwrap();
         assert_eq!(cost.amount, 3.0);
         assert_eq!(cost.currency.as_ptr(), first_ptr);
+        record_streamed_usage(
+            &AcpSessionEvent {
+                session_id: session_id.clone(),
+                event: AcpStreamEvent::Usage(crate::cloud::acp::AcpStreamUsage {
+                    used: None,
+                    size: None,
+                    cost: crate::cloud::acp::AcpStreamUsageCost::Unchanged,
+                }),
+            },
+            &mut usage,
+        );
+        assert_eq!(usage[&*session_id].context_used, 11);
+        assert_eq!(usage[&*session_id].context_size, 100);
     }
 
     #[test]
