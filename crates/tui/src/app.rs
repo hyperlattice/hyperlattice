@@ -66,6 +66,7 @@ pub enum Action {
     StartChat {
         text: String,
         attachments: Vec<Attachment>,
+        select: bool,
     },
     SubmitPrompt {
         session: SessionId,
@@ -1141,7 +1142,17 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
             vec![Action::Transcript(transcript::Msg::Follow)]
         }
         Action::SelectSession(session) => select_session(state, session),
-        Action::StartChat { text, attachments } => start_session(state, text, attachments),
+        Action::StartChat {
+            text,
+            attachments,
+            select,
+        } => {
+            let actions = start_session(state, text, attachments);
+            if !select {
+                state.select_created_session = false;
+            }
+            actions
+        }
         Action::SubmitPrompt {
             session,
             text,
@@ -1711,10 +1722,13 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
             follow_ups.extend(compare_created(state, meta.id, meta.account));
         }
         EngineEvent::SessionUpserted(meta)
-            if state.select_created_session && state.model.session(meta.id).is_none() =>
+            if (state.select_created_session || state.pending_side_prompt.is_some())
+                && state.model.session(meta.id).is_none() =>
         {
-            state.select_created_session = false;
-            follow_ups.push(Action::SelectSession(meta.id));
+            if state.select_created_session {
+                state.select_created_session = false;
+                follow_ups.push(Action::SelectSession(meta.id));
+            }
             if let Some(title) = state.pending_new_title.take() {
                 follow_ups.push(Action::Effect(Effect::Engine(
                     EngineCommand::RenameSession {
@@ -5704,6 +5718,219 @@ mod tests {
                 attachments: Vec::new(),
             })]
         );
+    }
+
+    #[test]
+    fn ctrl_s_stashes_and_restores_the_composer_draft() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        type_text(&mut state, "draft to finish later");
+        assert!(render(&state).contains("draft to finish later"));
+
+        press(&mut state, "ctrl+s");
+        assert!(!render(&state).contains("draft to finish later"));
+
+        press(&mut state, "ctrl+s");
+        assert!(render(&state).contains("draft to finish later"));
+    }
+
+    #[test]
+    fn stashes_keep_attachments_and_multiple_stashes_open_a_picker() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        let path = PathBuf::from("/tmp/notes.txt");
+        update(
+            &mut state,
+            Action::Composer(composer::Msg::Attach(Attachment::File(path.clone()))),
+        );
+        type_text(&mut state, "draft with attachment");
+        press(&mut state, "ctrl+s");
+
+        type_text(&mut state, "second stash");
+        press(&mut state, "ctrl+s");
+        press(&mut state, "ctrl+s");
+        assert!(render(&state).contains("Restore a stashed prompt"));
+
+        press(&mut state, "down");
+        press(&mut state, "enter");
+        assert!(render(&state).contains("draft with attachment"));
+        assert!(render(&state).contains("[1 attached]"));
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::Engine(EngineCommand::Prompt {
+                session,
+                text: "draft with attachment".into(),
+                attachments: vec![Attachment::File(path)],
+            })]
+        );
+    }
+
+    #[test]
+    fn stashing_a_recalled_prompt_preserves_the_underlying_draft() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        type_text(&mut state, "original draft");
+        press(&mut state, "up");
+        let recalled = composer::draft_text(&state.composer).expect("recalled prompt");
+        assert_ne!(recalled, "original draft");
+
+        press(&mut state, "ctrl+s");
+        assert!(composer::is_empty(&state.composer));
+        press(&mut state, "ctrl+s");
+        assert_eq!(
+            composer::draft_text(&state.composer).as_deref(),
+            Some(recalled.as_str())
+        );
+
+        press(&mut state, "down");
+        assert_eq!(
+            composer::draft_text(&state.composer).as_deref(),
+            Some("original draft")
+        );
+    }
+
+    #[test]
+    fn ctrl_enter_submits_and_advances_to_the_next_chat() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        type_text(&mut state, "send then move on");
+
+        let effects = press(&mut state, "ctrl+enter");
+
+        assert!(effects.contains(&Effect::Engine(EngineCommand::Prompt {
+            session,
+            text: "send then move on".into(),
+            attachments: Vec::new(),
+        })));
+        assert_ne!(state.model.active, Some(session));
+    }
+
+    #[test]
+    fn ctrl_enter_queues_a_follow_up_and_advances_while_a_turn_is_running() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        let account = state.model.active_session().unwrap().account;
+        state.model.capabilities.get_mut(&account).unwrap().steer = false;
+        type_text(&mut state, "start the turn");
+        press(&mut state, "enter");
+        type_text(&mut state, "queued follow-up");
+
+        press(&mut state, "ctrl+enter");
+
+        assert_eq!(composer::queued(&state.composer, session), 1);
+        assert_ne!(state.model.active, Some(session));
+    }
+
+    #[test]
+    fn ctrl_enter_on_a_slash_command_does_not_advance() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        type_text(&mut state, "start the turn");
+        press(&mut state, "enter");
+        type_text(&mut state, "/permissions");
+
+        press(&mut state, "ctrl+enter");
+
+        assert_eq!(composer::queued(&state.composer, session), 0);
+        assert_eq!(state.model.active, Some(session));
+    }
+
+    #[test]
+    fn ctrl_enter_starting_a_chat_advances_to_the_next_chat() {
+        let mut state = booted(100, 30);
+        state.model.active = None;
+        type_text(&mut state, "start in the background");
+
+        let effects = press(&mut state, "ctrl+enter");
+
+        let Some(Effect::Engine(EngineCommand::CreateSession { account, project })) = effects
+            .iter()
+            .find(|effect| matches!(effect, Effect::Engine(EngineCommand::CreateSession { .. })))
+        else {
+            panic!("expected CreateSession, got {effects:?}");
+        };
+        let (account, project) = (*account, *project);
+        let advanced_to = state.model.active.expect("advanced to another chat");
+        let created = SessionId::from_u128(0xD002);
+        let mut meta = compare_session(0xD002, account, project);
+        meta.id = created;
+        let effects = update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionUpserted(meta)),
+        );
+        assert!(
+            effects.contains(&Effect::Engine(EngineCommand::Prompt {
+                session: created,
+                text: "start in the background".into(),
+                attachments: Vec::new(),
+            })),
+            "unexpected effects: {effects:?}"
+        );
+        assert_eq!(state.model.active, Some(advanced_to));
+    }
+
+    #[test]
+    fn queued_stash_and_send_next_do_not_touch_another_chats_draft() {
+        for queued_command in ["/queue /stash", "/queue /send-next"] {
+            let mut state = booted(100, 30);
+            press(&mut state, "alt+4");
+            let session = state.model.active.unwrap();
+            let other = state
+                .model
+                .sessions()
+                .find(|meta| meta.id != session)
+                .unwrap()
+                .id;
+            type_text(&mut state, "start the turn");
+            press(&mut state, "enter");
+            type_text(&mut state, queued_command);
+            press(&mut state, "enter");
+            assert_eq!(composer::queued(&state.composer, session), 1);
+
+            update(&mut state, Action::SelectSession(other));
+            update(&mut state, Action::Focus(Focus::Composer));
+            type_text(&mut state, "draft in the other chat");
+            let effects = update(
+                &mut state,
+                Action::Engine(EngineEvent::Agent {
+                    session,
+                    event: AgentEvent::TurnEnded(StopReason::EndTurn),
+                }),
+            );
+
+            assert_eq!(
+                composer::draft_text(&state.composer).as_deref(),
+                Some("draft in the other chat"),
+                "{queued_command} changed the foreground draft"
+            );
+            assert!(!effects.iter().any(|effect| matches!(
+                effect,
+                Effect::Engine(EngineCommand::Prompt { session: prompt_session, .. })
+                    if *prompt_session == other
+            )));
+            assert_eq!(state.model.active, Some(other));
+        }
+    }
+
+    #[test]
+    fn typed_send_next_sends_its_prompt_and_advances() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        type_text(&mut state, "/send-next typed prompt");
+
+        let effects = press(&mut state, "enter");
+
+        assert!(effects.contains(&Effect::Engine(EngineCommand::Prompt {
+            session,
+            text: "typed prompt".into(),
+            attachments: Vec::new(),
+        })));
+        assert_ne!(state.model.active, Some(session));
     }
 
     #[test]

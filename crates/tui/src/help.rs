@@ -54,9 +54,19 @@ fn lines(keymap: &Keymap) -> Vec<Line> {
         Line::Section("Prompt"),
         literal("Enter", "Send, or steer the running turn"),
         literal("Tab", "Queue a follow-up while a turn runs"),
+        bound(
+            "composer.sendNext",
+            "Ctrl+Enter",
+            "Send and open the next chat",
+        ),
         literal("Alt+Enter", "New line"),
         literal("Alt+Up", "Edit the last queued prompt"),
         bound("composer.stash", "Ctrl+S", "Stash or restore the prompt"),
+        bound(
+            "composer.pasteInline",
+            "Ctrl+Shift+V",
+            "Paste large text inline",
+        ),
         bound(
             "composer.steerQueued",
             "Ctrl+Enter",

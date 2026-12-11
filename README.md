@@ -210,8 +210,9 @@ SSH transport authenticates with the local OpenSSH client. When no `--token` is 
 | Input | Action |
 | --- | --- |
 | `Enter` | Send the prompt, or steer the running turn |
-| `Ctrl+Enter` | Send the typed prompt without accepting a slash completion |
 | `Tab` | Queue the prompt during a turn |
+| `Ctrl+Enter` or `/send-next` | Send the prompt and open the next chat. While the slash menu is open, send the typed text without accepting the completion. When the prompt is empty during a turn, send the oldest queued prompt |
+| `Ctrl+S` or `/stash` | Stash the draft and attachments; press again in an empty prompt to restore one |
 | `Alt+Enter`, `Shift+Enter`, or `Ctrl+J` | Insert a line break |
 | `Up` and `Down` | Move between lines or recall prompts at the ends of the draft |
 | `Ctrl+A` and `Ctrl+E` | Move to the start or end of the current line |
@@ -220,6 +221,7 @@ SSH transport authenticates with the local OpenSSH client. When no `--token` is 
 | `Ctrl+C` | Close a menu, interrupt a turn, or clear an idle draft |
 | `Ctrl+D` or `Ctrl+Q` | Exit from an empty, idle prompt with `Ctrl+D`. Exit from any pane with `Ctrl+Q`. |
 | `/` | List commands such as `/new`, `/resume`, `/model`, and `/permissions` |
+| Large paste | Text of 32 KiB or more is saved as a text-file attachment instead of filling the editor. Use `/paste-inline` to force clipboard text into the editor |
 | `@` | Mention a project file, or insert another project folder path into the prompt |
 | `/note [text]` | Attach a searchable note to the current session; submit an empty note to clear it |
 | `/pin-project` | Pin the active chat's project at the top of the chats list; run it again to unpin |

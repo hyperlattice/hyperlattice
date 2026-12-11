@@ -161,6 +161,10 @@ pub fn commands() -> Vec<CommandSpec> {
             "composer.pasteInline",
             "Composer: paste inline without a file attachment",
         ),
+        (
+            "composer.sendNext",
+            "Composer: send and go to the next chat",
+        ),
         ("composer.attach", "Composer: attach a file or folder"),
         ("composer.account", "Composer: switch active account"),
         ("composer.model", "Composer: choose a model"),
@@ -333,7 +337,11 @@ fn start_chat(state: &mut State, text: String) -> Vec<Action> {
     }
     let attachments = std::mem::take(&mut state.attachments);
     reset_input(state);
-    vec![Action::StartChat { text, attachments }]
+    vec![Action::StartChat {
+        text,
+        attachments,
+        select: true,
+    }]
 }
 
 fn enqueue(state: &mut State, cx: &UpdateCx, text: String) -> Vec<Action> {
@@ -601,9 +609,11 @@ fn image_blob_file(mime: &str, data: &[u8]) -> PathBuf {
 fn stash_entry(
     text: String,
     attachments: Vec<Attachment>,
+    original: Option<String>,
 ) -> (PromptStashEntry, Vec<(PathBuf, Vec<u8>)>, u64) {
     let mut entry = PromptStashEntry {
         text,
+        original,
         ..PromptStashEntry::default()
     };
     let mut blobs = Vec::new();
@@ -639,6 +649,11 @@ fn finish_restore_stash(
     state.pending_stash_restore = false;
     reset_input(state);
     state.input.insert_str(&entry.text);
+    if let Some(original) = entry.original.as_deref() {
+        let mut draft = TextArea::default();
+        draft.insert_str(original);
+        state.history = Some((0, draft));
+    }
     state.attachments = stash_file_attachments(&entry);
     state.attachments.extend(images);
     let text = if missing == 0 {
@@ -747,7 +762,11 @@ fn stash_or_restore(state: &mut State) -> Vec<Action> {
                 })];
             }
             let attachments = std::mem::take(&mut state.attachments);
-            let (entry, blobs, _) = stash_entry(text, attachments);
+            let original = state
+                .history
+                .as_ref()
+                .map(|(_, draft)| draft.lines().join("\n"));
+            let (entry, blobs, _) = stash_entry(text, attachments, original);
             for (file, data) in blobs {
                 state.prompt_stash_blobs.insert(file, data);
             }
@@ -808,6 +827,54 @@ fn reset_input(state: &mut State) {
     state.vim_pending = None;
     state.last_yank = None;
     state.suppress_input_shortcuts = false;
+}
+
+fn advance_after_submit(
+    state: &State,
+    cx: &UpdateCx,
+    queued_before: usize,
+    mut actions: Vec<Action>,
+) -> Vec<Action> {
+    let queued_prompt = cx
+        .active
+        .is_some_and(|session| queued(state, session) > queued_before);
+    let submitted = actions.iter().any(|action| {
+        matches!(
+            action,
+            Action::StartChat { .. } | Action::SubmitPrompt { .. } | Action::SteerTurn { .. }
+        )
+    });
+    if submitted || queued_prompt {
+        for action in &mut actions {
+            if let Action::StartChat { select, .. } = action {
+                *select = false;
+            }
+        }
+        actions.push(Action::Command(Command::new("session.next")));
+    }
+    actions
+}
+
+fn queued_active(state: &State, cx: &UpdateCx) -> usize {
+    cx.active.map_or(0, |session| queued(state, session))
+}
+
+fn submit_current_input_and_next(state: &mut State, cx: &UpdateCx) -> Vec<Action> {
+    if is_empty(state) {
+        return vec![Action::Notify(Notice {
+            level: NoticeLevel::Info,
+            text: "Type a prompt before sending and moving to the next chat.".into(),
+        })];
+    }
+    let queued_before = queued_active(state, cx);
+    let actions = submit_current_input(state, cx);
+    advance_after_submit(state, cx, queued_before, actions)
+}
+
+fn submit_arg_and_next(state: &mut State, cx: &UpdateCx, text: String) -> Vec<Action> {
+    let queued_before = queued_active(state, cx);
+    let actions = send_with_shortcuts(state, cx, text, !state.suppress_input_shortcuts);
+    advance_after_submit(state, cx, queued_before, actions)
 }
 
 fn history(state: &mut State, cx: &UpdateCx, older: bool) {
@@ -967,6 +1034,12 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
         Msg::Command(command) => match command.id.as_str() {
             "composer.stash" => {
                 if command
+                    .target
+                    .is_some_and(|target| Some(target) != cx.active)
+                {
+                    return Vec::new();
+                }
+                if command
                     .arg
                     .as_deref()
                     .is_some_and(|arg| !arg.trim().is_empty())
@@ -1001,6 +1074,21 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             "composer.paste" => return vec![Action::Effect(Effect::ReadClipboard)],
             "composer.pasteInline" => {
                 return vec![Action::Effect(Effect::ReadClipboardInline)];
+            }
+            "composer.sendNext" => {
+                if command
+                    .target
+                    .is_some_and(|target| Some(target) != cx.active)
+                {
+                    return vec![Action::Notify(Notice {
+                        level: NoticeLevel::Info,
+                        text: "Send-next applies to the foreground composer.".into(),
+                    })];
+                }
+                if let Some(text) = command.arg.filter(|value| !value.trim().is_empty()) {
+                    return submit_arg_and_next(state, cx, text);
+                }
+                return submit_current_input_and_next(state, cx);
             }
             "composer.attach" => {
                 let Some(raw) = command.arg.filter(|value| !value.trim().is_empty()) else {
@@ -2221,6 +2309,9 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 }
                 KeyCode::Char('j') if key.modifiers == KeyModifiers::CONTROL => {
                     state.input.insert_newline();
+                }
+                KeyCode::Enter if key.modifiers == KeyModifiers::CONTROL => {
+                    return submit_current_input_and_next(state, cx);
                 }
                 KeyCode::Enter if key.modifiers.is_empty() => {
                     return submit_current_input(state, cx);
@@ -3841,6 +3932,8 @@ const SLASH_NAMES: &[(&str, &str)] = &[
     ("stash", "composer.stash"),
     ("steer", "composer.steer"),
     ("queue", "composer.queue"),
+    ("send-next", "composer.sendNext"),
+    ("paste-inline", "composer.pasteInline"),
     ("send-queued", "composer.steerQueued"),
     ("queue-move", "composer.queueMove"),
     ("research", "composer.research"),

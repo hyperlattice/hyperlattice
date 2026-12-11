@@ -600,6 +600,19 @@ const DEFAULTS: &[(&str, &str, Option<&str>, Option<&str>)] = &[
     ("alt+s", "accounts.switch", None, Some("composerFocus")),
     ("ctrl+,", "settings.open", None, None),
     ("ctrl+v", "composer.paste", None, Some("composerFocus")),
+    ("ctrl+s", "composer.stash", None, Some("composerFocus")),
+    (
+        "ctrl+enter",
+        "composer.sendNext",
+        None,
+        Some("composerFocus"),
+    ),
+    (
+        "ctrl+shift+v",
+        "composer.pasteInline",
+        None,
+        Some("composerFocus"),
+    ),
     ("alt+v", "composer.paste", None, Some("composerFocus")),
     (
         "ctrl+alt+v",
@@ -613,7 +626,6 @@ const DEFAULTS: &[(&str, &str, Option<&str>, Option<&str>)] = &[
         None,
         Some("composerFocus"),
     ),
-    ("ctrl+s", "composer.stash", None, Some("composerFocus")),
     (
         "ctrl+enter",
         "composer.steerQueued",
