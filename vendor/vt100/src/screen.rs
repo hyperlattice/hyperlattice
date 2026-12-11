@@ -32,6 +32,12 @@ struct SavedSgrAttrs {
     selected: u32,
 }
 
+#[derive(Clone, Debug, Default)]
+struct SgrStack {
+    entries: Vec<SavedSgrAttrs>,
+    used: usize,
+}
+
 /// The xterm mouse handling mode currently in use.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Default)]
 pub enum MouseProtocolMode {
@@ -106,9 +112,7 @@ pub struct Screen {
     saved_attrs: crate::attrs::Attrs,
     alternate_saved_attrs: crate::attrs::Attrs,
 
-    sgr_stack: Vec<SavedSgrAttrs>,
-
-    sgr_stack_used: usize,
+    sgr_stack: Option<Box<SgrStack>>,
 
     modes: u16,
     mouse_protocol_mode: MouseProtocolMode,
@@ -130,9 +134,7 @@ impl Screen {
             saved_attrs: crate::attrs::Attrs::default(),
             alternate_saved_attrs: crate::attrs::Attrs::default(),
 
-            sgr_stack: Vec::new(),
-
-            sgr_stack_used: 0,
+            sgr_stack: None,
 
             modes: 0,
             mouse_protocol_mode: MouseProtocolMode::default(),
@@ -1493,26 +1495,30 @@ impl Screen {
             }
             selected
         };
-        if self.sgr_stack_used < SGR_STACK_LIMIT {
-            self.sgr_stack.push(SavedSgrAttrs {
+        let stack = self.sgr_stack.get_or_insert_with(Box::default);
+        if stack.used < SGR_STACK_LIMIT {
+            stack.entries.push(SavedSgrAttrs {
                 attrs: self.attrs,
                 selected,
             });
         }
-        self.sgr_stack_used += 1;
+        stack.used += 1;
     }
 
     // CSI # } / CSI # q
     pub(crate) fn xtpopsgr(&mut self) {
-        if self.sgr_stack_used == 0 {
+        let Some(stack) = self.sgr_stack.as_mut() else {
+            return;
+        };
+        if stack.used == 0 {
             return;
         }
-        let stored = self.sgr_stack_used <= SGR_STACK_LIMIT;
-        self.sgr_stack_used -= 1;
+        let stored = stack.used <= SGR_STACK_LIMIT;
+        stack.used -= 1;
         if !stored {
             return;
         }
-        let Some(saved) = self.sgr_stack.pop() else {
+        let Some(saved) = stack.entries.pop() else {
             return;
         };
         if saved.selected & SGR_STACK_BOLD != 0 {

@@ -73,3 +73,30 @@ fn bulk_printable_output_matches_byte_at_a_time_autowrap() {
         }
     }
 }
+
+#[test]
+fn bulk_printable_output_matches_byte_at_a_time_across_chunk_boundaries() {
+    let rows = 24;
+    let cols = 80;
+    let bytes = vec![b'x'; 8192];
+    let mut chunked = vt100::Parser::new(rows, cols, 0);
+    let mut reference = vt100::Parser::new(rows, cols, 0);
+    for chunk in bytes.chunks(1024) {
+        chunked.process(chunk);
+    }
+    for byte in &bytes {
+        reference.process(&[*byte]);
+    }
+
+    assert_eq!(chunked.screen().contents(), reference.screen().contents());
+    assert_eq!(
+        chunked.screen().cursor_position(),
+        reference.screen().cursor_position()
+    );
+    for row in 0..rows {
+        assert_eq!(
+            chunked.screen().row_wrapped(row),
+            reference.screen().row_wrapped(row)
+        );
+    }
+}

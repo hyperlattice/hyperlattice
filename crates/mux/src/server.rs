@@ -1248,14 +1248,21 @@ fn ansi_palette_color(index: u8) -> (u8, u8, u8) {
     }
 }
 
+struct FormattedRowsCache {
+    dirty: u64,
+    rows: u16,
+    cols: u16,
+    lines: Vec<bytes::Bytes>,
+}
+
 struct PaneCore {
     parser: vt100::Parser<PaneCallbacks>,
     status: PaneStatus,
     rows: u16,
     cols: u16,
     output_bytes: u64,
-    title: Option<String>,
-    formatted_rows: Option<(u64, u16, u16, Vec<bytes::Bytes>)>,
+    title: Option<Box<str>>,
+    formatted_rows: Option<Box<FormattedRowsCache>>,
     last_output_at: Instant,
     output_generation: u64,
     idle_reported: bool,
@@ -1510,22 +1517,21 @@ struct OutputSubscriber {
 
 struct PaneHandle {
     id: PaneId,
-    session: RwLock<SessionId>,
-    label: RwLock<Option<String>>,
+    session: PaneMutex<SessionId>,
+    label: PaneMutex<Option<String>>,
     cwd: Option<String>,
     pid: Option<u32>,
     command: CommandSpec,
     keep_open: bool,
     resume: bool,
     scrollback: Option<usize>,
-    core: Arc<PaneMutex<PaneCore>>,
+    core: PaneMutex<PaneCore>,
     input: PaneMutex<Option<SharedPaneInputWriter>>,
     input_queue: std::sync::mpsc::SyncSender<PaneInputJob>,
     master: PaneMutex<Option<Box<dyn MasterPty + Send>>>,
     killer: PaneMutex<Option<Box<dyn ChildKiller + Send + Sync>>>,
     input_locked: AtomicBool,
-    dirty: Arc<AtomicU64>,
-    idle_timeout: Duration,
+    dirty: AtomicU64,
     activity_events_ready: AtomicBool,
     activity_publish_lock: PaneMutex<()>,
     snapshot_epoch: Arc<AtomicU64>,
@@ -1637,22 +1643,27 @@ fn compressed_output_v2_frame(
 
 impl PaneHandle {
     fn session_id(&self) -> SessionId {
-        self.session.read().unwrap().clone()
+        self.session.lock().unwrap().clone()
     }
 
-    fn info(&self, window: Option<WindowId>) -> PaneInfo {
-        self.info_with_session(self.session_id(), window)
+    fn info(&self, idle_timeout: Duration, window: Option<WindowId>) -> PaneInfo {
+        self.info_with_session(idle_timeout, self.session_id(), window)
     }
 
-    fn info_with_session(&self, session: SessionId, window: Option<WindowId>) -> PaneInfo {
+    fn info_with_session(
+        &self,
+        idle_timeout: Duration,
+        session: SessionId,
+        window: Option<WindowId>,
+    ) -> PaneInfo {
         let core = self.core.lock().unwrap();
         PaneInfo {
             id: self.id.clone(),
             session,
             window,
-            label: self.label.read().unwrap().clone(),
+            label: self.label.lock().unwrap().clone(),
             status: core.status.clone(),
-            activity: pane_activity(&core, self.idle_timeout),
+            activity: pane_activity(&core, idle_timeout),
             program_records: program_records_with_inherited_apps(
                 &core.parser.callbacks().program_records,
             ),
@@ -1662,7 +1673,7 @@ impl PaneHandle {
             pid: self.pid,
             cwd: self.cwd.clone(),
             command: self.command.argv.clone(),
-            title: core.title.clone(),
+            title: core.title.as_deref().map(str::to_owned),
             input_locked: self.input_locked.load(Ordering::Relaxed),
             output_subscribers: self.subscriber_count(),
         }
@@ -1670,6 +1681,7 @@ impl PaneHandle {
 
     fn activity_info_with_session(
         &self,
+        idle_timeout: Duration,
         session: SessionId,
         window: Option<WindowId>,
     ) -> PaneActivityInfo {
@@ -1679,7 +1691,7 @@ impl PaneHandle {
             session,
             window,
             status: core.status.clone(),
-            activity: pane_activity(&core, self.idle_timeout),
+            activity: pane_activity(&core, idle_timeout),
             program_records: program_records_with_inherited_apps(
                 &core.parser.callbacks().program_records,
             ),
@@ -2031,7 +2043,7 @@ impl Inner {
             Self::pane_prefix_key(&pane.id),
             &pane.id,
         );
-        if let Some(label) = pane.label.read().unwrap().clone()
+        if let Some(label) = pane.label.lock().unwrap().clone()
             && label.len() == 6
         {
             Self::insert_indexed(&mut self.pane_target_index, label, &pane.id);
@@ -2042,7 +2054,7 @@ impl Inner {
         Self::remove_indexed(&mut self.pane_target_index, pane.id.short(), &pane.id);
         let prefix = Self::pane_prefix_key(&pane.id);
         Self::remove_indexed(&mut self.pane_target_index, &prefix, &pane.id);
-        if let Some(label) = pane.label.read().unwrap().clone() {
+        if let Some(label) = pane.label.lock().unwrap().clone() {
             Self::remove_indexed(&mut self.pane_target_index, &label, &pane.id);
         }
     }
@@ -2437,7 +2449,7 @@ fn spawn_pane_output_lane(
                         tv_sec: 0,
                         tv_nsec: 10_000_000,
                     });
-            let mut poll_fds = Vec::with_capacity(registrations.len() + 1);
+            let mut poll_fds = smallvec::SmallVec::<[_; 16]>::new();
             poll_fds.push(rustix::event::PollFd::new(
                 &wake_reader,
                 rustix::event::PollFlags::IN,
@@ -2449,7 +2461,7 @@ fn spawn_pane_output_lane(
                 std::thread::sleep(Duration::from_millis(10));
                 continue;
             }
-            let ready: Vec<usize> = poll_fds
+            let ready: smallvec::SmallVec<[usize; 16]> = poll_fds
                 .iter()
                 .enumerate()
                 .filter_map(|(index, poll_fd)| {
@@ -2464,6 +2476,7 @@ fn spawn_pane_output_lane(
                         .then_some(index)
                 })
                 .collect();
+            drop(poll_fds);
             for index in ready.into_iter().rev() {
                 if index == 0 {
                     let _ = rustix::io::read(&wake_reader, &mut wake_bytes);
@@ -2553,9 +2566,11 @@ fn process_pane_output(
         let clipboard_copy = callbacks.copied.take();
         let program_records = take_program_status_change(&mut core);
         if let Some(title_update) = &title {
-            core.title = title_update
-                .as_ref()
-                .map(|title_bytes| String::from_utf8_lossy(title_bytes).into_owned());
+            core.title = title_update.as_ref().map(|title_bytes| {
+                String::from_utf8_lossy(title_bytes)
+                    .into_owned()
+                    .into_boxed_str()
+            });
         }
         if let Some((rows, cols)) = resize {
             core.rows = rows;
@@ -3318,7 +3333,7 @@ fn encode_session_record(inner: &Inner, session: &Session) -> Option<Vec<u8>> {
             };
             panes.push(StoredPaneRef {
                 id: &pane.id,
-                label: pane.label.read().unwrap().clone(),
+                label: pane.label.lock().unwrap().clone(),
                 cwd: &pane.cwd,
                 command: &pane.command,
                 keep_open: pane.keep_open,
@@ -4499,15 +4514,15 @@ fn spawn_process_with_id(
     let output_subscriber_count = output_subscribers.len();
     let handle = Arc::new(PaneHandle {
         id: id.clone(),
-        session: RwLock::new(session.clone()),
-        label: RwLock::new(spawn.label.clone()),
+        session: PaneMutex::new(session.clone()),
+        label: PaneMutex::new(spawn.label.clone()),
         cwd: spawn.cwd.clone(),
         pid,
         command: command_spec,
         keep_open: spawn.keep_open,
         resume: spawn.resume,
         scrollback: spawn.scrollback,
-        core: Arc::new(PaneMutex::new(PaneCore {
+        core: PaneMutex::new(PaneCore {
             parser: vt100::Parser::new_with_callbacks(
                 rows,
                 cols,
@@ -4525,14 +4540,13 @@ fn spawn_process_with_id(
             idle_reported: false,
             last_activity: crate::model::PaneActivity::Running,
             pending_activity_events: Vec::new(),
-        })),
+        }),
         input: PaneMutex::new(Some(input)),
         input_queue: state.input_queues[input_lane(&id, state.input_queues.len())].clone(),
         master: PaneMutex::new(Some(pty.master)),
         killer: PaneMutex::new(Some(killer)),
         input_locked: AtomicBool::new(false),
-        dirty: Arc::new(AtomicU64::new(1)),
-        idle_timeout: state.idle_timeout,
+        dirty: AtomicU64::new(1),
         activity_events_ready: AtomicBool::new(false),
         activity_publish_lock: PaneMutex::new(()),
         snapshot_epoch: Arc::clone(&state.snapshot_epoch),
@@ -5000,7 +5014,7 @@ fn resolve_pane(
                     return false;
                 }
                 pane.id.as_str() == target
-                    || pane.label.read().unwrap().as_deref() == Some(target)
+                    || pane.label.lock().unwrap().as_deref() == Some(target)
                     || matches_id(pane.id.as_str(), target)
             })
             .cloned()
@@ -5085,7 +5099,11 @@ fn swap_panes(state: &Arc<ServerState>, first_target: &str, second_target: &str)
     Ok(())
 }
 
-fn build_session_inspection(inner: &Inner, session: &Session) -> SessionInspection {
+fn build_session_inspection(
+    idle_timeout: Duration,
+    inner: &Inner,
+    session: &Session,
+) -> SessionInspection {
     let windows: Vec<_> = session
         .windows
         .iter()
@@ -5102,7 +5120,7 @@ fn build_session_inspection(inner: &Inner, session: &Session) -> SessionInspecti
     for window in &session.windows {
         for pane in window.layout.pane_ids() {
             if let Some(handle) = inner.panes.get(&pane) {
-                panes.push(handle.info(Some(window.id.clone())));
+                panes.push(handle.info(idle_timeout, Some(window.id.clone())));
             }
         }
     }
@@ -5162,7 +5180,11 @@ fn inspect_session(state: &Arc<ServerState>, target: &str) -> Result<SessionInsp
         .sessions
         .get(&id)
         .ok_or_else(|| eyre!("session not found: {target}"))?;
-    Ok(build_session_inspection(&inner, session))
+    Ok(build_session_inspection(
+        state.idle_timeout,
+        &inner,
+        session,
+    ))
 }
 
 fn inspect_session_conditional(
@@ -5187,7 +5209,11 @@ fn inspect_session_conditional(
     Ok(SessionInspectionResult {
         revision,
         unchanged: false,
-        inspection: Some(build_session_inspection(&inner, session)),
+        inspection: Some(build_session_inspection(
+            state.idle_timeout,
+            &inner,
+            session,
+        )),
     })
 }
 
@@ -5492,7 +5518,7 @@ fn pane_info_revision(pane: &Arc<PaneHandle>, window: Option<&WindowId>) -> u64 
     revision = mux_list_mix_bytes(revision, pane.id.as_str().as_bytes());
     revision = mux_list_mix_bytes(revision, pane.session_id().as_str().as_bytes());
     revision = mux_list_mix_optional_str(revision, window.map(|id| id.as_str()));
-    revision = mux_list_mix_optional_str(revision, pane.label.read().unwrap().as_deref());
+    revision = mux_list_mix_optional_str(revision, pane.label.lock().unwrap().as_deref());
     {
         let core = pane.core.lock().unwrap();
         let (status, status_code) = match core.status {
@@ -5585,7 +5611,7 @@ fn list_panes_conditional(
     drop(inner);
     let panes = entries
         .into_iter()
-        .map(|(pane, window)| pane.info(window))
+        .map(|(pane, window)| pane.info(state.idle_timeout, window))
         .collect();
     Ok(PaneListResult {
         revision,
@@ -5597,7 +5623,7 @@ fn list_panes_conditional(
 fn list_panes(state: &Arc<ServerState>, session_target: Option<String>) -> Result<Vec<PaneInfo>> {
     Ok(list_pane_handles(state, session_target)?
         .into_iter()
-        .map(|(pane, session, window)| pane.info_with_session(session, window))
+        .map(|(pane, session, window)| pane.info_with_session(state.idle_timeout, session, window))
         .collect())
 }
 
@@ -5607,7 +5633,9 @@ fn list_pane_activities(
 ) -> Result<Vec<PaneActivityInfo>> {
     Ok(list_pane_handles(state, session_target)?
         .into_iter()
-        .map(|(pane, session, window)| pane.activity_info_with_session(session, window))
+        .map(|(pane, session, window)| {
+            pane.activity_info_with_session(state.idle_timeout, session, window)
+        })
         .collect())
 }
 
@@ -5624,7 +5652,7 @@ fn inspect_pane(
             .get(&pane.id)
             .map(|index| session.windows[*index].id.clone())
     });
-    Ok(pane.info(window))
+    Ok(pane.info(state.idle_timeout, window))
 }
 
 fn inspect_pane_conditional(
@@ -5656,7 +5684,7 @@ fn inspect_pane_conditional(
     Ok(crate::wire::PaneInspectionResult {
         revision,
         unchanged: false,
-        pane: Some(pane.info(window)),
+        pane: Some(pane.info(state.idle_timeout, window)),
     })
 }
 
@@ -5961,7 +5989,7 @@ fn move_pane(
                 .sessions
                 .insert(target_session_id.clone(), target_session.clone());
         }
-        *pane.session.write().unwrap() = target_session_id.clone();
+        *pane.session.lock().unwrap() = target_session_id.clone();
         (
             source_window_id,
             target_session,
@@ -6987,7 +7015,7 @@ fn rename_target(
                         continue;
                     }
                     if pane.id.as_str() == target
-                        || pane.label.read().unwrap().as_deref() == Some(target)
+                        || pane.label.lock().unwrap().as_deref() == Some(target)
                         || matches_id(pane.id.as_str(), target)
                     {
                         let window = inner.sessions.get(&pane.session_id()).and_then(|session| {
@@ -7069,8 +7097,8 @@ fn rename_target(
                     .as_ref()
                     .and_then(|pane| inner.panes.get(pane).cloned())
                     .ok_or_else(|| eyre!("pane closed before it could be renamed"))?;
-                let old_label = pane.label.read().unwrap().clone();
-                *pane.label.write().unwrap() = label.clone();
+                let old_label = pane.label.lock().unwrap().clone();
+                *pane.label.lock().unwrap() = label.clone();
                 inner.reindex_pane_label(&pane, old_label, label.clone());
                 if let Some(session) = inner.sessions.get_mut(&selected.session) {
                     session.revision += 1;
@@ -7221,7 +7249,7 @@ fn target_state(
             .filter(|pane| {
                 pane.id.as_str() == target
                     || matches_id(pane.id.as_str(), target)
-                    || pane.label.read().unwrap().as_deref() == Some(target)
+                    || pane.label.lock().unwrap().as_deref() == Some(target)
             })
             .cloned()
             .collect()
@@ -7711,16 +7739,21 @@ fn build_snapshot(
         }
         let mut core = handle.core.lock().unwrap();
         let rows = match &core.formatted_rows {
-            Some((cached_dirty, cached_rows, cached_cols, rows))
-                if *cached_dirty == pane_dirty
-                    && *cached_rows == core.rows
-                    && *cached_cols == core.cols =>
+            Some(cache)
+                if cache.dirty == pane_dirty
+                    && cache.rows == core.rows
+                    && cache.cols == core.cols =>
             {
-                rows.clone()
+                cache.lines.clone()
             }
             _ => {
                 let rows = pane_rows(core.parser.screen(), core.cols, core.rows);
-                core.formatted_rows = Some((pane_dirty, core.rows, core.cols, rows.clone()));
+                core.formatted_rows = Some(Box::new(FormattedRowsCache {
+                    dirty: pane_dirty,
+                    rows: core.rows,
+                    cols: core.cols,
+                    lines: rows.clone(),
+                }));
                 rows
             }
         };
