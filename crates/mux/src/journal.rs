@@ -387,12 +387,16 @@ impl EventJournal {
         );
         let reset =
             after_sequence < oldest_sequence.saturating_sub(1) || after_sequence > latest_sequence;
-        let entries = self
-            .entries
-            .iter()
-            .filter(|entry| entry.sequence > after_sequence && include(entry))
-            .cloned()
-            .collect();
+        let mut entries = Vec::new();
+        for entry in self.entries.iter().rev() {
+            if entry.sequence <= after_sequence {
+                break;
+            }
+            if include(entry) {
+                entries.push(entry.clone());
+            }
+        }
+        entries.reverse();
         EventJournalSync {
             entries,
             oldest_sequence,
