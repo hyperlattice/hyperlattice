@@ -1418,6 +1418,7 @@ fn update_pane_activity_with_records(
 }
 
 const OUTPUT_BATCH_BYTES: usize = 64 * 1024;
+const OUTPUT_BATCH_KEEP_BYTES: usize = 16 * 1024;
 const OUTPUT_BATCH_IDLE: std::time::Duration = std::time::Duration::from_micros(250);
 
 struct OutputBatchState {
@@ -1777,6 +1778,13 @@ fn compressed_output_seq_frame(
     }
 }
 
+fn clear_output_batch_pending(batch: &mut OutputBatchState) {
+    batch.pending.clear();
+    if batch.pending.capacity() > OUTPUT_BATCH_KEEP_BYTES {
+        batch.pending.shrink_to(OUTPUT_BATCH_KEEP_BYTES);
+    }
+}
+
 impl PaneHandle {
     fn session_id(&self) -> SessionId {
         self.session.read().unwrap().clone()
@@ -1883,7 +1891,7 @@ impl PaneHandle {
             && !batch.pending.is_empty()
         {
             self.publish_output_locked(&batch.pending, offset);
-            batch.pending.clear();
+            clear_output_batch_pending(&mut batch);
             batch.pending_offset = None;
         }
     }
