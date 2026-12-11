@@ -33,6 +33,15 @@ fn remote_target_missing(error: &eyre::Report) -> bool {
     text.contains("pane not found") || text.contains("session not found")
 }
 
+fn split_attach_host(host: &str) -> Option<(&str, &str)> {
+    let (host, session) = host.split_once('@')?;
+    (!host.is_empty() && !session.is_empty() && !session.contains('@')).then_some((host, session))
+}
+
+fn endpoint_host(host: &str) -> &str {
+    split_attach_host(host).map_or(host, |(host, _)| host)
+}
+
 #[derive(Clone)]
 struct RemoteConnection {
     client: Arc<MuxClient>,
@@ -132,6 +141,7 @@ pub(crate) struct RemoteShell {
     pub input_queued: Arc<AtomicUsize>,
     shared: Arc<RemoteShared>,
     task: tokio::task::JoinHandle<()>,
+    owns_remote: bool,
 }
 
 impl RemoteShell {
@@ -155,7 +165,9 @@ impl RemoteShell {
     pub fn close(&mut self) {
         let connection = self.shared.close();
         self.task.abort();
-        if let Some(connection) = connection {
+        if self.owns_remote
+            && let Some(connection) = connection
+        {
             tokio::spawn(async move {
                 let _ = connection
                     .client
@@ -203,6 +215,7 @@ pub(crate) fn open_remote_shell(
             }
         }
     });
+    let owns_remote = split_attach_host(&host).is_none();
     let task_shared = Arc::clone(&shared);
     let task = tokio::spawn(remote_shell_task(
         pane,
@@ -218,6 +231,7 @@ pub(crate) fn open_remote_shell(
         input_queued,
         shared,
         task,
+        owns_remote,
     }
 }
 
@@ -229,6 +243,60 @@ enum WatchOutcome {
 enum RemoteInitialOutput {
     Resync(bytes::Bytes),
     Replay(bytes::Bytes),
+}
+
+async fn stream_existing_pane(
+    client: &Arc<MuxClient>,
+    session: &SessionId,
+    pane: &hl_mux::model::PaneId,
+    rows: u16,
+    cols: u16,
+    after: Option<u64>,
+) -> eyre::Result<(
+    RemoteConnection,
+    Option<RemoteInitialOutput>,
+    Option<u64>,
+    Option<i32>,
+)> {
+    client
+        .request(Request::ResizePane {
+            pane: pane.to_string(),
+            session: Some(session.to_string()),
+            rows,
+            cols,
+        })
+        .await?;
+    let Response::Capture(baseline) = client
+        .request(Request::StreamPane {
+            pane: pane.to_string(),
+            session: Some(session.to_string()),
+            rows: Some(rows),
+            cols: Some(cols),
+            compressed: true,
+            after,
+        })
+        .await?
+    else {
+        eyre::bail!("unexpected remote stream response");
+    };
+    let bytes = baseline
+        .decode_bytes_shared()
+        .ok_or_else(|| eyre::eyre!("invalid remote baseline encoding"))?;
+    let initial = if baseline.resumed {
+        RemoteInitialOutput::Replay(bytes)
+    } else {
+        RemoteInitialOutput::Resync(bytes)
+    };
+    let status = match baseline.status {
+        PaneStatus::Exited(code) => Some(code),
+        PaneStatus::Running | PaneStatus::Closed => None,
+    };
+    let connection = RemoteConnection {
+        client: Arc::clone(client),
+        session: session.clone(),
+        pane: pane.clone(),
+    };
+    Ok((connection, Some(initial), baseline.output_offset, status))
 }
 
 async fn connect_remote(
@@ -246,63 +314,58 @@ async fn connect_remote(
     Option<u64>,
     Option<i32>,
 )> {
-    let endpoint = hosts::resolve(paths, host)?;
-    let client = Arc::new(
-        tokio::time::timeout(
-            CONNECT_TIMEOUT,
-            hosts::connect_remote_host(&endpoint, false),
+    let host_name = endpoint_host(host);
+    let attach_session = split_attach_host(host).map(|(_, session)| session);
+    let client = if attach_session.is_some() && host_name == "local" {
+        Arc::new(
+            tokio::time::timeout(
+                CONNECT_TIMEOUT,
+                MuxClient::connect_root(&paths.data.join("mux"), false),
+            )
+            .await??,
         )
-        .await??,
-    );
+    } else {
+        let endpoint = hosts::resolve(paths, host_name)?;
+        Arc::new(
+            tokio::time::timeout(
+                CONNECT_TIMEOUT,
+                hosts::connect_remote_host(&endpoint, false),
+            )
+            .await??,
+        )
+    };
     let outputs = client.outputs();
     let (rows, cols) = shared.size();
     if let Some((session, pane)) = ids {
-        client
-            .request(Request::ResizePane {
-                pane: pane.to_string(),
-                session: Some(session.to_string()),
-                rows,
-                cols,
-            })
-            .await?;
-        let Response::Capture(baseline) = client
-            .request(Request::StreamPane {
-                pane: pane.to_string(),
-                session: Some(session.to_string()),
-                rows: Some(rows),
-                cols: Some(cols),
-                compressed: true,
-                after,
+        let (connection, initial, output_offset, status) =
+            stream_existing_pane(&client, session, pane, rows, cols, after).await?;
+        return Ok((client, outputs, connection, initial, output_offset, status));
+    }
+
+    if let Some(session_target) = attach_session {
+        let Response::Session(inspection) = client
+            .request(Request::InspectSession {
+                target: session_target.to_owned(),
+                since_revision: None,
             })
             .await?
         else {
-            eyre::bail!("unexpected remote stream response");
+            eyre::bail!("unexpected remote session inspection response");
         };
-        let bytes = baseline
-            .decode_bytes_shared()
-            .ok_or_else(|| eyre::eyre!("invalid remote baseline encoding"))?;
-        let initial = if baseline.resumed {
-            RemoteInitialOutput::Replay(bytes)
-        } else {
-            RemoteInitialOutput::Resync(bytes)
-        };
-        let status = match baseline.status {
-            PaneStatus::Exited(code) => Some(code),
-            PaneStatus::Running | PaneStatus::Closed => None,
-        };
-        let connection = RemoteConnection {
-            client: Arc::clone(&client),
-            session: session.clone(),
-            pane: pane.clone(),
-        };
-        return Ok((
-            client,
-            outputs,
-            connection,
-            Some(initial),
-            baseline.output_offset,
-            status,
-        ));
+        let window = inspection
+            .windows
+            .iter()
+            .find(|window| window.active)
+            .or_else(|| inspection.windows.first())
+            .ok_or_else(|| eyre::eyre!("remote session has no windows"))?;
+        let pane = window
+            .focused_pane
+            .clone()
+            .or_else(|| window.panes.first().cloned())
+            .ok_or_else(|| eyre::eyre!("remote session has no panes"))?;
+        let (connection, initial, output_offset, status) =
+            stream_existing_pane(&client, &inspection.session.id, &pane, rows, cols, after).await?;
+        return Ok((client, outputs, connection, initial, output_offset, status));
     }
 
     let Response::CreatedSession(created) = client
@@ -543,9 +606,11 @@ async fn remote_shell_task(
     flow: Arc<ShellFlow>,
 ) {
     let mut ids: Option<(SessionId, hl_mux::model::PaneId)> = None;
+    let attach_mode = split_attach_host(&host).is_some();
     let stream_position = Arc::new(AtomicU64::new(0));
     let mut reconnect_delay = Duration::from_millis(100);
     let mut reported_error = false;
+    let mut attach_hinted = false;
     loop {
         if shared.closed() {
             break;
@@ -578,6 +643,14 @@ async fn remote_shell_task(
                         let _ = actions.send(Action::Terminal(shell::Msg::Exited(pane, None)));
                         break;
                     }
+                    if ids.is_none() && attach_mode && remote_target_missing(&error) {
+                        let _ = actions.send(Action::Notify(hl_core::Notice {
+                            level: hl_core::NoticeLevel::Warning,
+                            text: format!("Remote session on {host} does not exist: {error}"),
+                        }));
+                        let _ = actions.send(Action::Terminal(shell::Msg::Exited(pane, None)));
+                        break;
+                    }
                     if ids.is_none() && !reported_error {
                         let _ = actions.send(Action::Notify(hl_core::Notice {
                             level: hl_core::NoticeLevel::Warning,
@@ -585,7 +658,9 @@ async fn remote_shell_task(
                         }));
                         reported_error = true;
                     }
-                    if ids.is_none() && hosts::resolve(&paths, &host).is_err() {
+                    let known_host = (attach_mode && endpoint_host(&host) == "local")
+                        || hosts::resolve(&paths, endpoint_host(&host)).is_ok();
+                    if ids.is_none() && !known_host {
                         let _ = actions.send(Action::Terminal(shell::Msg::Exited(pane, None)));
                         break;
                     }
@@ -628,6 +703,13 @@ async fn remote_shell_task(
             pane,
             connection: shell::PaneConnection::Live,
         }));
+        if attach_mode && !attach_hinted {
+            attach_hinted = true;
+            let _ = actions.send(Action::Notify(hl_core::Notice {
+                level: hl_core::NoticeLevel::Hint,
+                text: "Attached to a shared remote pane; closing this view detaches without stopping it".into(),
+            }));
+        }
         if let Some(status) = initial_status.and_then(|status| u32::try_from(status).ok()) {
             let _ = actions.send(Action::Terminal(shell::Msg::Exited(pane, Some(status))));
             let _ = actions.send(Action::Terminal(shell::Msg::Drained(pane)));
@@ -714,6 +796,97 @@ mod tests {
         };
         assert!(exited);
         task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn attach_existing_remote_session_detaches_without_closing_the_pane() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("mux");
+        std::fs::create_dir_all(&root).unwrap();
+        tokio::spawn(run_server(root.clone(), 4096));
+        let client = loop {
+            if let Ok(client) = MuxClient::connect_root(&root, false).await {
+                break Arc::new(client);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        let Response::CreatedSession(created) = client
+            .request(Request::NewSession {
+                label: Some("attach-test".into()),
+                window_label: None,
+                spawn: SpawnRequest {
+                    argv: vec!["sleep".into(), "30".into()],
+                    cwd: None,
+                    keep_open: true,
+                    resume: false,
+                    shell: None,
+                    shell_none: true,
+                    interactive: false,
+                    env: Vec::new(),
+                    label: None,
+                    scrollback: Some(0),
+                    rows: None,
+                    cols: None,
+                    stream_output: true,
+                },
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        let paths = Paths {
+            config: temp.path().join("config"),
+            data: temp.path().to_path_buf(),
+        };
+
+        let (actions, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let pane = shell::PaneId::from_number(1);
+        let mut remote = open_remote_shell(
+            pane,
+            format!("local@{}", created.session_id),
+            None,
+            24,
+            80,
+            actions,
+            paths,
+            8,
+            Arc::new(ShellFlow::new()),
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let Some(action) = received.recv().await else {
+                panic!("remote shell actions closed before attach");
+            };
+            if matches!(
+                action,
+                Action::Terminal(shell::Msg::Connection {
+                    connection: shell::PaneConnection::Live,
+                    ..
+                })
+            ) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "remote session did not attach"
+            );
+        }
+        remote.close();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let Response::Session(inspection) = client
+            .request(Request::InspectSession {
+                target: created.session_id.to_string(),
+                since_revision: None,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("attached session disappeared after detach");
+        };
+        assert_eq!(inspection.session.id, created.session_id);
+        assert_eq!(inspection.panes.len(), 1);
+        assert!(matches!(inspection.panes[0].status, PaneStatus::Running));
     }
 
     #[tokio::test]
