@@ -86,7 +86,10 @@ pub enum DaemonCommand {
     Run {
         #[arg(long, default_value_t = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))]
         host: IpAddr,
-        #[arg(long, help = "Allow listening on a non-loopback address with a clear-text token")]
+        #[arg(
+            long,
+            help = "Allow listening on a non-loopback address with a clear-text token"
+        )]
         insecure_listen: bool,
         #[arg(long, default_value_t = remote::DEFAULT_REMOTE_ENGINE_PORT)]
         port: u16,
@@ -103,7 +106,10 @@ pub enum DaemonCommand {
     Start {
         #[arg(long, default_value_t = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))]
         host: IpAddr,
-        #[arg(long, help = "Allow listening on a non-loopback address with a clear-text token")]
+        #[arg(
+            long,
+            help = "Allow listening on a non-loopback address with a clear-text token"
+        )]
         insecure_listen: bool,
         #[arg(long, default_value_t = remote::DEFAULT_REMOTE_ENGINE_PORT)]
         port: u16,

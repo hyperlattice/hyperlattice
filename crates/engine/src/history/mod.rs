@@ -1351,7 +1351,9 @@ fn lock_journal(cache: &Path) -> Option<(std::fs::File, std::sync::MutexGuard<'s
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .entry(cache.to_owned())
         .or_insert_with(|| Box::leak(Box::new(Mutex::new(()))));
-    let guard = local.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let guard = local
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     std::fs::create_dir_all(cache).ok()?;
     let file = std::fs::OpenOptions::new()
         .read(true)

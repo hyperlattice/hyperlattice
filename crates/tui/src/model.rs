@@ -2166,10 +2166,7 @@ mod tests {
             }),
             AgentEvent::TextDelta("two".into()),
         ] {
-            model.apply(EngineEvent::Agent {
-                session: id,
-                event,
-            });
+            model.apply(EngineEvent::Agent { session: id, event });
         }
         model.apply(EngineEvent::History {
             session: id,

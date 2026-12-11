@@ -4256,7 +4256,9 @@ mod tests {
         }
         let page = loop {
             match events.try_recv() {
-                Ok(EngineEvent::History { base_seq, reset, .. }) => break (base_seq, reset),
+                Ok(EngineEvent::History {
+                    base_seq, reset, ..
+                }) => break (base_seq, reset),
                 Ok(_) => continue,
                 Err(error) => panic!("missing history delta: {error}"),
             }
