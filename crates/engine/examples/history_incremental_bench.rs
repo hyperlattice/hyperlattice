@@ -36,6 +36,24 @@ fn turn(index: usize, text: &str) -> String {
     out
 }
 
+fn large_tool_input_source(path: &std::path::Path, turns: usize) {
+    let payload = "x".repeat(8192);
+    let mut source = String::new();
+    for index in 0..turns {
+        writeln!(
+            source,
+            "{{\"type\":\"response_item\",\"payload\":{{\"type\":\"local_shell_call\",\"call_id\":\"large-{index}\",\"action\":{{\"type\":\"exec\",\"command\":[\"tool\",\"{index}\"],\"payload\":\"{payload}\"}}}}}}"
+        )
+        .unwrap();
+        writeln!(
+            source,
+            "{{\"type\":\"response_item\",\"payload\":{{\"type\":\"function_call_output\",\"call_id\":\"large-{index}\",\"output\":\"ok\"}}}}"
+        )
+        .unwrap();
+    }
+    fs::write(path, source).unwrap();
+}
+
 fn peak_rss_kib() -> u64 {
     fs::read_to_string("/proc/self/status")
         .ok()
@@ -233,5 +251,19 @@ fn main() {
         started.elapsed().as_secs_f64() * 1000.0,
         allocated as f64 / (1024.0 * 1024.0),
         peak_rss_kib() as f64 / 1024.0
+    );
+
+    let tool_path = root.path().join("large-tool-inputs.jsonl");
+    large_tool_input_source(&tool_path, 1_000);
+    let tool_source = Source::Codex(tool_path);
+    let started = Instant::now();
+    let region = Region::new(GLOBAL);
+    let tool_events = load_complete(&tool_source, true).unwrap();
+    let tool_allocated = region.change().bytes_allocated;
+    println!(
+        "large_tool_inputs events={} elapsed_ms={:.3} allocated_mib={:.2}",
+        tool_events.len(),
+        started.elapsed().as_secs_f64() * 1000.0,
+        tool_allocated as f64 / (1024.0 * 1024.0)
     );
 }

@@ -12,7 +12,7 @@ use hl_core::{
 };
 use rayon::prelude::*;
 use serde::de::value::MapAccessDeserializer;
-use serde::de::{DeserializeOwned, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::de::{Deserialize, DeserializeOwned, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -2876,7 +2876,7 @@ impl<'de> serde::Deserialize<'de> for ToolInput {
         impl<'de> Visitor<'de> for InputVisitor {
             type Value = ToolInput;
 
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
                 formatter.write_str("a tool input object")
             }
 
@@ -2933,6 +2933,98 @@ impl ToolInput {
     }
 }
 
+#[derive(Clone, Default)]
+struct ToolDetail(Option<String>);
+
+fn meaningful_tool_line(text: &str) -> String {
+    let line = text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with("//") && !line.starts_with('#'))
+        .unwrap_or_default();
+    let mut line = line.to_owned();
+    if let Some((end, _)) = line.char_indices().nth(160) {
+        line.truncate(end);
+    }
+    line
+}
+
+fn tool_detail_from_string(text: String) -> Option<String> {
+    match serde_json::from_str::<ToolInput>(&text) {
+        Ok(parsed) => parsed.detail().map(|detail| meaningful_tool_line(&detail)),
+        Err(_) => match serde_json::from_str::<Value>(&text) {
+            Ok(parsed) => value_detail(&parsed).map(|detail| meaningful_tool_line(&detail)),
+            Err(_) => Some(meaningful_tool_line(&text)),
+        },
+    }
+}
+
+impl ToolDetail {
+    fn from_value(input: &Value) -> Self {
+        let detail = match input {
+            Value::String(text) => tool_detail_from_string(text.clone()),
+            other => value_detail(other).map(|detail| meaningful_tool_line(&detail)),
+        };
+        Self(detail)
+    }
+}
+
+impl<'de> Deserialize<'de> for ToolDetail {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct DetailVisitor;
+
+        impl<'de> Visitor<'de> for DetailVisitor {
+            type Value = ToolDetail;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("any JSON value")
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<ToolDetail, E> {
+                Ok(ToolDetail(None))
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<ToolDetail, E> {
+                Ok(ToolDetail(None))
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<ToolDetail, E> {
+                Ok(ToolDetail(None))
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<ToolDetail, E> {
+                Ok(ToolDetail(None))
+            }
+
+            fn visit_unit<E>(self) -> Result<ToolDetail, E> {
+                Ok(ToolDetail(None))
+            }
+
+            fn visit_str<E>(self, text: &str) -> Result<ToolDetail, E> {
+                Ok(ToolDetail(tool_detail_from_string(text.to_owned())))
+            }
+
+            fn visit_string<E>(self, text: String) -> Result<ToolDetail, E> {
+                Ok(ToolDetail(tool_detail_from_string(text)))
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<ToolDetail, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(ToolDetail(None))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<ToolDetail, A::Error> {
+                let input = ToolInput::deserialize(MapAccessDeserializer::new(map))?;
+                Ok(ToolDetail(
+                    input.detail().map(|detail| meaningful_tool_line(&detail)),
+                ))
+            }
+        }
+
+        deserializer.deserialize_any(DetailVisitor)
+    }
+}
+
 fn value_text(value: &Value) -> Option<String> {
     match value {
         Value::String(text) => Some(text.clone()),
@@ -2968,24 +3060,8 @@ fn value_detail(input: &Value) -> Option<String> {
     .or_else(|| input.as_str().map(str::to_owned))
 }
 
-fn tool_title(name: &str, input: &Value) -> String {
-    let detail = match input {
-        Value::String(text) => match serde_json::from_str::<ToolInput>(text) {
-            Ok(parsed) => parsed.detail(),
-            Err(_) => match serde_json::from_str::<Value>(text) {
-                Ok(parsed) => value_detail(&parsed),
-                Err(_) => value_detail(input),
-            },
-        },
-        other => value_detail(other),
-    };
-    let line = detail.as_deref().and_then(|detail| {
-        detail
-            .lines()
-            .map(str::trim)
-            .find(|line| !line.is_empty() && !line.starts_with("//") && !line.starts_with('#'))
-    });
-    let title = match line {
+fn tool_title(name: &str, detail: &ToolDetail) -> String {
+    let title = match detail.0.as_deref().filter(|line| !line.is_empty()) {
         Some(line) => format!("{name}  {line}"),
         None => name.to_owned(),
     };
@@ -3073,10 +3149,14 @@ impl Builder {
     }
 
     fn tool(&mut self, id: &str, name: &str, input: &Value) {
+        self.tool_detail(id, name, ToolDetail::from_value(input));
+    }
+
+    fn tool_detail(&mut self, id: &str, name: &str, detail: ToolDetail) {
         self.events.push(AgentEvent::ToolCall(ToolCall {
             id: ToolCallId::new(id),
             kind: tool_kind(name),
-            title: tool_title(name, input),
+            title: tool_title(name, &detail),
             status: ToolStatus::Completed,
             content: Vec::new(),
         }));
@@ -4005,8 +4085,11 @@ mod tests {
 
     #[test]
     fn tool_titles_read_object_and_encoded_arguments() {
+        fn title(name: &str, input: &Value) -> String {
+            tool_title(name, &ToolDetail::from_value(input))
+        }
         assert_eq!(
-            tool_title(
+            title(
                 "shell",
                 &serde_json::json!({"command":"echo hi","extra":"ignored"})
             ),
@@ -4016,20 +4099,17 @@ mod tests {
             &serde_json::json!({"command":["echo","hi"],"extra":"x".repeat(2048)}),
         )
         .unwrap();
-        assert_eq!(
-            tool_title("shell", &Value::String(encoded)),
-            "shell  echo hi"
-        );
+        assert_eq!(title("shell", &Value::String(encoded)), "shell  echo hi");
         let positional =
             serde_json::to_string(&serde_json::json!(["a", "b", "c", "d", "e", "f", "g", "h"]))
                 .unwrap();
-        assert_eq!(tool_title("shell", &Value::String(positional)), "shell");
+        assert_eq!(title("shell", &Value::String(positional)), "shell");
         assert_eq!(
-            tool_title("shell", &Value::String("not json".into())),
+            title("shell", &Value::String("not json".into())),
             "shell  not json"
         );
         assert_eq!(
-            tool_title("shell", &Value::String("\"inner\"".into())),
+            title("shell", &Value::String("\"inner\"".into())),
             "shell  inner"
         );
     }

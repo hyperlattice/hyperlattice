@@ -1,5 +1,5 @@
 use super::{
-    AccountRef, Builder, FileFingerprint, Found, HeaderScanCache, OutputText, Source,
+    AccountRef, Builder, FileFingerprint, Found, HeaderScanCache, OutputText, Source, ToolDetail,
     contains_any_marker, lines, parallel_filter_map, scan_header, tail_values, text_of, title_from,
 };
 use serde::de::{Deserialize, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
@@ -199,10 +199,10 @@ fn apply_record(builder: &mut Builder, mut entry: Record) {
                                 builder.thought_owned(text);
                             }
                         }
-                        Some("tool_use") => builder.tool(
+                        Some("tool_use") => builder.tool_detail(
                             block.id.as_deref().unwrap_or_default(),
                             block.name.as_deref().unwrap_or("tool"),
-                            &block.input,
+                            block.input,
                         ),
                         _ => {}
                     }
@@ -278,7 +278,7 @@ struct Block {
     id: Option<String>,
     name: Option<String>,
     tool_use_id: Option<String>,
-    input: Value,
+    input: ToolDetail,
     output: OutputText,
 }
 

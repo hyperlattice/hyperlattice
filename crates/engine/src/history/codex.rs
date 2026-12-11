@@ -1,6 +1,6 @@
 use super::{
-    AccountRef, Builder, FileFingerprint, Found, HeaderScanCache, OutputText, Source, lines,
-    parallel_filter_map, scan_header, tail_values, text_of, title_from, user_text,
+    AccountRef, Builder, FileFingerprint, Found, HeaderScanCache, OutputText, Source, ToolDetail,
+    lines, parallel_filter_map, scan_header, tail_values, text_of, title_from, user_text,
 };
 use serde::de::{Deserialize, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
@@ -234,16 +234,14 @@ fn apply_record(builder: &mut Builder, entry: Record) {
             _ => {}
         },
         "reasoning" => builder.thought_owned(item.summary.text),
-        "function_call" => builder.tool(
-            call,
-            item.name.as_deref().unwrap_or("tool"),
-            &item.arguments,
-        ),
-        "custom_tool_call" => {
-            builder.tool(call, item.name.as_deref().unwrap_or("tool"), &item.input)
+        "function_call" => {
+            builder.tool_detail(call, item.name.as_deref().unwrap_or("tool"), item.arguments)
         }
-        "local_shell_call" => builder.tool(call, "shell", &item.action),
-        "web_search_call" => builder.tool(call, "web search", &item.action),
+        "custom_tool_call" => {
+            builder.tool_detail(call, item.name.as_deref().unwrap_or("tool"), item.input)
+        }
+        "local_shell_call" => builder.tool_detail(call, "shell", item.action),
+        "web_search_call" => builder.tool_detail(call, "web search", item.action),
         "function_call_output" | "custom_tool_call_output" => {
             builder.output_clipped(call, item.output.0);
         }
@@ -305,9 +303,9 @@ struct Payload {
     content: Content,
     summary: Content,
     output: OutputText,
-    arguments: Value,
-    input: Value,
-    action: Value,
+    arguments: ToolDetail,
+    input: ToolDetail,
+    action: ToolDetail,
 }
 
 #[derive(Default)]
