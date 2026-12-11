@@ -5,6 +5,7 @@ use agent_client_protocol::{Agent, Client, ConnectTo, Error, Lines};
 use futures_util::{SinkExt, StreamExt};
 use std::fmt;
 use std::io;
+use std::sync::Arc;
 use tokio::sync::mpsc::channel;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::{Message, protocol::WebSocketConfig};
@@ -164,11 +165,11 @@ impl DevinAcpClient {
         let observed_parent = std::sync::Arc::clone(&parent_session);
         let mut outcomes = self
             .stream_prompt_batch_inner(
-                vec![prompt.to_owned()],
+                vec![AcpPromptSubmission::new(prompt)],
                 move |event| {
                     let is_parent = parent_session
                         .lock()
-                        .map(|parent| parent.as_ref() == Some(&event.session_id))
+                        .map(|parent| parent.as_deref() == Some(&*event.session_id))
                         .unwrap_or(false);
                     if is_parent {
                         on_event(event.event);
@@ -191,6 +192,31 @@ impl DevinAcpClient {
     where
         F: FnMut(AcpSessionEvent) + Send + 'static,
     {
+        let prompts = prompts
+            .into_iter()
+            .map(|(session_id, prompt)| (session_id, AcpPromptSubmission::new(prompt)))
+            .collect();
+        self.stream_steered_prompt_submissions(prompts, on_event)
+            .await
+    }
+
+    /// Variant of [`Self::stream_steered_prompts`] that can carry an ACP
+    /// idempotency key for each prompt. Use
+    /// [`AcpPromptSubmission::retry_with_idempotency_key`] when retrying a
+    /// submission whose first response may have been lost; deduplicated retries
+    /// complete at acceptance because they are not guaranteed to echo or start
+    /// another turn on this connection.
+    pub async fn stream_steered_prompt_submissions<F>(
+        &self,
+        prompts: Vec<(String, AcpPromptSubmission)>,
+        on_event: F,
+    ) -> Result<Vec<AcpPromptOutcome>, CloudError>
+    where
+        F: FnMut(AcpSessionEvent) + Send + 'static,
+    {
+        for (_, submission) in &prompts {
+            submission.validate()?;
+        }
         if prompts.is_empty() {
             return Ok(Vec::new());
         }
@@ -286,21 +312,38 @@ impl DevinAcpClient {
                                 prompt_state: CloudStreamPromptState::Unconfirmed,
                             });
                         }
-                        match session.send_prompt(prompt).block_task().await {
+                        let acceptance_only = prompt.acceptance_only;
+                        let prompt_key = prompt.send_key();
+                        let prompt_request = if let Some(key) = prompt_key {
+                            session.send_prompt_blocks_with_key(vec![prompt.prompt.into()], key)
+                        } else {
+                            session.send_prompt(prompt.prompt)
+                        };
+                        match prompt_request.block_task().await {
                             Ok(response) => {
-                                let deferred_completion =
-                                    if let Ok(mut processor) = prompt_processor.lock() {
-                                        processor.arm_user_completion(
-                                            &session_id,
-                                            response.message_id.0.as_ref(),
-                                        )
-                                    } else {
-                                        None
-                                    };
-                                if let Some((stop_reason, events)) = deferred_completion {
+                                if acceptance_only {
                                     let _ = setup_completion_tx
-                                        .send((session_id.clone(), stop_reason, events))
+                                        .send((
+                                            session_id.clone(),
+                                            "accepted_unobserved".to_owned(),
+                                            0,
+                                        ))
                                         .await;
+                                } else {
+                                    let deferred_completion =
+                                        if let Ok(mut processor) = prompt_processor.lock() {
+                                            processor.arm_user_completion(
+                                                &session_id,
+                                                &response.message_id.0,
+                                            )
+                                        } else {
+                                            None
+                                        };
+                                    if let Some((stop_reason, events)) = deferred_completion {
+                                        let _ = setup_completion_tx
+                                            .send((session_id.clone(), stop_reason, events))
+                                            .await;
+                                    }
                                 }
                                 if let Ok(mut states) = session_states.lock()
                                     && let Some(started) =
@@ -424,7 +467,7 @@ impl DevinAcpClient {
         )));
         if let Ok(mut processor_guard) = processor.lock() {
             for session_id in &session_ids {
-                processor_guard.active.insert(session_id.clone());
+                processor_guard.active.insert(session_id.as_str().into());
             }
         }
 
@@ -505,6 +548,178 @@ impl DevinAcpClient {
         Ok(outcomes)
     }
 
+    /// Checks session liveness and foreground state over one websocket without
+    /// resuming workers or replaying transcript history. Every input receives
+    /// an outcome so one missing worker does not hide the rest of the fleet.
+    pub async fn stream_session_statuses(
+        &self,
+        session_ids: Vec<String>,
+    ) -> Result<Vec<AcpSessionStatusOutcome>, CloudError> {
+        if session_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let transport = self.connect_transport().await?;
+        Client
+            .v2()
+            .on_receive_notification(
+                async move |_notification: schema::UpdateSessionNotification,
+                            _cx: ConnectionTo<Agent>| { Ok(()) },
+                agent_client_protocol::on_receive_notification!(),
+            )
+            .connect_with(transport, async move |cx| {
+                cx.send_request(schema::InitializeRequest::new(
+                    ProtocolVersion::V2,
+                    schema::Implementation::new("hyperlattice", env!("CARGO_PKG_VERSION")),
+                ))
+                .block_task()
+                .await?;
+
+                let session_count = session_ids.len();
+                let mut tasks = futures_util::stream::FuturesUnordered::new();
+                for (index, requested_id) in session_ids.into_iter().enumerate() {
+                    let cx = cx.clone();
+                    tasks.push(async move {
+                        let outcome = match cx
+                            .send_request(schema::SessionStatusRequest::new(requested_id.as_str()))
+                            .block_task()
+                            .await
+                        {
+                            Ok(response) => AcpSessionStatusOutcome {
+                                session_id: requested_id,
+                                status: response.status.into(),
+                                foreground_state: response.state.map(AcpStreamState::from),
+                                error: None,
+                            },
+                            Err(error) => AcpSessionStatusOutcome {
+                                session_id: requested_id,
+                                status: AcpSessionStatus::Unknown,
+                                foreground_state: None,
+                                error: Some(error.to_string()),
+                            },
+                        };
+                        (index, outcome)
+                    });
+                }
+
+                let mut outcomes = vec![
+                    AcpSessionStatusOutcome {
+                        session_id: String::new(),
+                        status: AcpSessionStatus::Unknown,
+                        foreground_state: None,
+                        error: Some("status task did not finish".to_owned()),
+                    };
+                    session_count
+                ];
+                while let Some((index, outcome)) = tasks.next().await {
+                    outcomes[index] = outcome;
+                }
+                Ok(outcomes)
+            })
+            .await
+            .map_err(|_| CloudError::Transport("Devin ACP status stream failed"))
+    }
+
+    /// Resumes existing sessions over one websocket and asks each to cancel
+    /// its current foreground work with `session/cancel`. Every input receives
+    /// an outcome so one missing worker does not hide successful cancellation
+    /// of the rest of the fleet.
+    pub async fn cancel_active_sessions(
+        &self,
+        session_ids: Vec<String>,
+    ) -> Result<Vec<AcpCancellationOutcome>, CloudError> {
+        if session_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let transport = self.connect_transport().await?;
+        Client
+            .v2()
+            .on_receive_notification(
+                async move |_notification: schema::UpdateSessionNotification,
+                            _cx: ConnectionTo<Agent>| { Ok(()) },
+                agent_client_protocol::on_receive_notification!(),
+            )
+            .connect_with(transport, async move |cx| {
+                cx.send_request(schema::InitializeRequest::new(
+                    ProtocolVersion::V2,
+                    schema::Implementation::new("hyperlattice", env!("CARGO_PKG_VERSION")),
+                ))
+                .block_task()
+                .await?;
+
+                let session_count = session_ids.len();
+                let mut tasks = futures_util::stream::FuturesUnordered::new();
+                for (index, requested_id) in session_ids.into_iter().enumerate() {
+                    let cx = cx.clone();
+                    tasks.push(async move {
+                        let opened = match cx
+                            .resume_session(requested_id.as_str(), "/")
+                            .start_session()
+                            .block_task()
+                            .await
+                        {
+                            Ok(opened) => opened,
+                            Err(error) => {
+                                return (
+                                    index,
+                                    AcpCancellationOutcome {
+                                        session_id: requested_id,
+                                        cancelled: false,
+                                        error: Some(error.to_string()),
+                                    },
+                                );
+                            }
+                        };
+                        let session = opened.session;
+                        let session_id = session.session_id().to_string();
+                        let error = session
+                            .cancel_active_work()
+                            .err()
+                            .map(|error| error.to_string());
+                        (
+                            index,
+                            AcpCancellationOutcome {
+                                session_id,
+                                cancelled: error.is_none(),
+                                error,
+                            },
+                        )
+                    });
+                }
+
+                let mut outcomes = vec![
+                    AcpCancellationOutcome {
+                        session_id: String::new(),
+                        cancelled: false,
+                        error: Some("cancellation task did not finish".to_owned()),
+                    };
+                    session_count
+                ];
+                while let Some((index, outcome)) = tasks.next().await {
+                    outcomes[index] = outcome;
+                }
+                if let Some(flush_session) = outcomes
+                    .iter()
+                    .find(|outcome| outcome.cancelled)
+                    .map(|outcome| outcome.session_id.clone())
+                {
+                    // Cancellation is a notification, so queueing it locally is
+                    // not proof that the websocket writer transmitted it before
+                    // this connection closes. Awaiting any later ordered request
+                    // is a flush barrier; even an unsupported-method error proves
+                    // the peer received the bytes after the cancellation frames.
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_secs(5),
+                        cx.send_request(schema::SessionStatusRequest::new(flush_session))
+                            .block_task(),
+                    )
+                    .await;
+                }
+                Ok(outcomes)
+            })
+            .await
+            .map_err(|_| CloudError::Transport("Devin ACP cancellation stream failed"))
+    }
+
     /// Starts several cloud sessions over one websocket and streams all of
     /// their updates concurrently. Multiplexing the fleet on one connection
     /// avoids one websocket or repeated REST polling loop per worker. Events
@@ -518,13 +733,17 @@ impl DevinAcpClient {
     where
         F: FnMut(AcpSessionEvent) + Send + 'static,
     {
-        self.stream_prompt_batch_inner(prompts, on_event, None)
-            .await
+        self.stream_prompt_batch_inner(
+            prompts.into_iter().map(AcpPromptSubmission::new).collect(),
+            on_event,
+            None,
+        )
+        .await
     }
 
     async fn stream_prompt_batch_inner<F>(
         &self,
-        prompts: Vec<String>,
+        prompts: Vec<AcpPromptSubmission>,
         on_event: F,
         created_session: Option<std::sync::Arc<std::sync::Mutex<Option<String>>>>,
     ) -> Result<Vec<AcpPromptOutcome>, CloudError>
@@ -533,6 +752,9 @@ impl DevinAcpClient {
     {
         if prompts.is_empty() {
             return Ok(Vec::new());
+        }
+        for submission in &prompts {
+            submission.validate()?;
         }
         let transport = self.connect_transport().await?;
         let (completion_tx, mut completion_rx) = channel(prompts.len());
@@ -618,7 +840,13 @@ impl DevinAcpClient {
                                 prompt_state: CloudStreamPromptState::Unconfirmed,
                             });
                         }
-                        match session.send_prompt(prompt).block_task().await {
+                        let prompt_key = prompt.send_key();
+                        let prompt_request = if let Some(key) = prompt_key {
+                            session.send_prompt_blocks_with_key(vec![prompt.prompt.into()], key)
+                        } else {
+                            session.send_prompt(prompt.prompt)
+                        };
+                        match prompt_request.block_task().await {
                             Ok(_) => {
                                 if let Ok(mut states) = session_states.lock()
                                     && let Some(started) =
@@ -718,16 +946,16 @@ impl DevinAcpClient {
 
 struct AcpStreamProcessor<F> {
     on_event: F,
-    active: std::collections::HashSet<String>,
-    counts: std::collections::HashMap<String, usize>,
-    completed: std::collections::HashSet<String>,
-    completion_requires_user: std::collections::HashSet<String>,
-    completion_armed: std::collections::HashSet<String>,
-    pending_user_messages: std::collections::HashMap<String, Vec<String>>,
+    active: std::collections::HashSet<Arc<str>>,
+    counts: std::collections::HashMap<Arc<str>, usize>,
+    completed: std::collections::HashSet<Arc<str>>,
+    completion_requires_user: std::collections::HashSet<Arc<str>>,
+    completion_armed: std::collections::HashSet<Arc<str>>,
+    pending_user_messages: std::collections::HashMap<Arc<str>, Vec<Arc<str>>>,
     unmatched_user_messages:
-        std::collections::HashMap<String, std::collections::VecDeque<(String, u64)>>,
-    deferred_completions: std::collections::HashMap<String, Vec<(u64, String, usize)>>,
-    sequences: std::collections::HashMap<String, u64>,
+        std::collections::HashMap<Arc<str>, std::collections::VecDeque<(Arc<str>, u64)>>,
+    deferred_completions: std::collections::HashMap<Arc<str>, Vec<(u64, String, usize)>>,
+    sequences: std::collections::HashMap<Arc<str>, u64>,
     expected_sessions: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
 }
 
@@ -755,13 +983,13 @@ where
     }
 
     fn require_user_completion(&mut self, session_id: &str) {
-        self.completion_requires_user.insert(session_id.to_owned());
+        self.completion_requires_user.insert(session_id.into());
     }
 
     fn arm_user_completion(
         &mut self,
         session_id: &str,
-        message_id: &str,
+        message_id: &Arc<str>,
     ) -> Option<(String, usize)> {
         if self.completion_armed.contains(session_id) {
             return None;
@@ -777,20 +1005,20 @@ where
             })
             .map(|(_, sequence)| sequence);
         if let Some(sequence) = seen_sequence {
-            self.completion_armed.insert(session_id.to_owned());
+            self.completion_armed.insert(session_id.into());
             return self.take_deferred_completion(session_id, sequence);
         }
         self.pending_user_messages
-            .entry(session_id.to_owned())
+            .entry(session_id.into())
             .or_default()
-            .push(message_id.to_owned());
+            .push(message_id.clone());
         None
     }
 
     fn observe_user_message(
         &mut self,
         session_id: &str,
-        message_id: &str,
+        message_id: &Arc<str>,
         sequence: u64,
     ) -> Option<(String, usize)> {
         if self.completion_armed.contains(session_id) {
@@ -807,7 +1035,7 @@ where
             })
             .is_some();
         if matched {
-            self.completion_armed.insert(session_id.to_owned());
+            self.completion_armed.insert(session_id.into());
             return self.take_deferred_completion(session_id, sequence);
         }
         if !self.completion_requires_user.contains(session_id) {
@@ -815,10 +1043,10 @@ where
         }
         let messages = self
             .unmatched_user_messages
-            .entry(session_id.to_owned())
+            .entry(session_id.into())
             .or_default();
         if !messages.iter().any(|(seen, _)| seen == message_id) {
-            messages.push_back((message_id.to_owned(), sequence));
+            messages.push_back((message_id.clone(), sequence));
             while messages.len() > 16 {
                 messages.pop_front();
             }
@@ -840,7 +1068,7 @@ where
             self.deferred_completions.remove(session_id);
         }
         self.completed
-            .insert(session_id.to_owned())
+            .insert(session_id.into())
             .then_some((stop_reason, events))
     }
 
@@ -848,13 +1076,13 @@ where
         &mut self,
         notification: schema::UpdateSessionNotification,
     ) -> Option<(String, String, usize)> {
-        let session_id = notification.session_id.to_string();
+        let session_id = notification.session_id.0.clone();
         let sequence = self.sequences.entry(session_id.clone()).or_insert(0);
         *sequence = sequence.saturating_add(1);
         let sequence = *sequence;
         let user_message_id = match &notification.update {
-            schema::SessionUpdate::UserMessageChunk(chunk) => Some(chunk.message_id.to_string()),
-            schema::SessionUpdate::UserMessage(message) => Some(message.message_id.to_string()),
+            schema::SessionUpdate::UserMessageChunk(chunk) => Some(chunk.message_id.0.clone()),
+            schema::SessionUpdate::UserMessage(message) => Some(message.message_id.0.clone()),
             _ => None,
         };
         let mut completion = None;
@@ -891,7 +1119,7 @@ where
                     && self
                         .expected_sessions
                         .lock()
-                        .map(|expected| expected.contains(&session_id))
+                        .map(|expected| expected.contains(&*session_id))
                         .unwrap_or(false)
                     && self.completed.insert(session_id.clone())
                 {
@@ -901,7 +1129,9 @@ where
             AcpStreamEvent::State(_) => {
                 self.active.insert(session_id.clone());
             }
-            AcpStreamEvent::UserText { .. } | AcpStreamEvent::UserMessageSnapshot { .. } => {}
+            AcpStreamEvent::UserText { .. }
+            | AcpStreamEvent::UserMessageSnapshot { .. }
+            | AcpStreamEvent::Usage(_) => {}
             AcpStreamEvent::AgentText { .. }
             | AcpStreamEvent::AgentThought { .. }
             | AcpStreamEvent::AgentMessageSnapshot { .. }
@@ -915,7 +1145,70 @@ where
             session_id: session_id.clone(),
             event,
         });
-        completion.map(|(stop_reason, events)| (session_id, stop_reason, events))
+        completion
+            .map(|(stop_reason, events)| (session_id.as_ref().to_owned(), stop_reason, events))
+    }
+}
+
+/// One streaming prompt submission. An idempotency key is optional; when it
+/// is retained by the agent, retrying the same prompt and key returns the
+/// original user-message insertion instead of creating a duplicate.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AcpPromptSubmission {
+    prompt: String,
+    idempotency_key: Option<String>,
+    acceptance_only: bool,
+}
+
+impl AcpPromptSubmission {
+    pub fn new(prompt: impl Into<String>) -> Self {
+        Self {
+            prompt: prompt.into(),
+            idempotency_key: None,
+            acceptance_only: false,
+        }
+    }
+
+    pub fn with_idempotency_key(
+        prompt: impl Into<String>,
+        idempotency_key: impl Into<String>,
+    ) -> Result<Self, CloudError> {
+        let submission = Self {
+            prompt: prompt.into(),
+            idempotency_key: Some(idempotency_key.into()),
+            acceptance_only: false,
+        };
+        submission.validate()?;
+        Ok(submission)
+    }
+
+    /// Builds a retry for a prompt previously submitted to an existing
+    /// session. Retry completion means the keyed submission was accepted; the
+    /// client intentionally does not wait for a user-message echo or turn
+    /// boundary because a deduplicated retry may not emit either on this
+    /// connection. Use `stream_resumed_sessions` to observe the original turn.
+    pub fn retry_with_idempotency_key(
+        prompt: impl Into<String>,
+        idempotency_key: impl Into<String>,
+    ) -> Result<Self, CloudError> {
+        let mut submission = Self::with_idempotency_key(prompt, idempotency_key)?;
+        submission.acceptance_only = true;
+        Ok(submission)
+    }
+
+    fn validate(&self) -> Result<(), CloudError> {
+        if let Some(key) = &self.idempotency_key {
+            schema::IdempotencyKey::new(key.as_str()).map_err(|_| {
+                CloudError::InvalidRequest("idempotency keys must contain 1 to 255 characters")
+            })?;
+        }
+        Ok(())
+    }
+
+    fn send_key(&self) -> Option<schema::IdempotencyKey> {
+        self.idempotency_key
+            .as_deref()
+            .map(|key| schema::IdempotencyKey::new(key).expect("validated idempotency key"))
     }
 }
 
@@ -926,44 +1219,101 @@ pub struct AcpPromptOutcome {
     pub stop_reason: String,
 }
 
+/// Liveness reported by the ACP session-status endpoint.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AcpSessionEvent {
+pub enum AcpSessionStatus {
+    Open,
+    Saved,
+    Unknown,
+}
+
+impl From<schema::SessionStatus> for AcpSessionStatus {
+    fn from(status: schema::SessionStatus) -> Self {
+        match status {
+            schema::SessionStatus::Open => Self::Open,
+            schema::SessionStatus::Saved => Self::Saved,
+            _ => Self::Saved,
+        }
+    }
+}
+
+/// Result of one streaming session-status query.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AcpSessionStatusOutcome {
     pub session_id: String,
+    pub status: AcpSessionStatus,
+    pub foreground_state: Option<AcpStreamState>,
+    pub error: Option<String>,
+}
+
+/// Result of one best-effort streaming cancellation request. Cancellation is
+/// a notification rather than a request, so `cancelled` means the notification
+/// was accepted by the local transport after the session was resumed; final
+/// cancellation is still reported asynchronously as an idle update.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AcpCancellationOutcome {
+    pub session_id: String,
+    pub cancelled: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AcpSessionEvent {
+    pub session_id: Arc<str>,
     pub event: AcpStreamEvent,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
+pub struct AcpStreamUsage {
+    /// Tokens currently in context.
+    pub used: u64,
+    /// Total context window size in tokens.
+    pub size: u64,
+    /// Patch semantics for cumulative session cost.
+    pub cost: AcpStreamUsageCost,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum AcpStreamUsageCost {
+    Unchanged,
+    Cleared,
+    Amount { amount: f64, currency: String },
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum AcpStreamEvent {
     /// Incremental agent text. Chunks with the same ACP message id append.
     AgentText {
-        message_id: String,
+        message_id: Arc<str>,
         text: String,
     },
     /// Incremental agent reasoning text. Chunks with the same ACP message id append.
     AgentThought {
-        message_id: String,
+        message_id: Arc<str>,
         text: String,
     },
     /// Incremental user text. Chunks with the same ACP message id append.
     UserText {
-        message_id: String,
+        message_id: Arc<str>,
         text: String,
     },
     /// Complete agent message content. A repeated message id replaces prior content.
     AgentMessageSnapshot {
-        message_id: String,
+        message_id: Arc<str>,
         text: String,
     },
     /// Complete agent reasoning content. A repeated message id replaces prior content.
     AgentThoughtSnapshot {
-        message_id: String,
+        message_id: Arc<str>,
         text: String,
     },
     /// Complete user message content. A repeated message id replaces prior content.
     UserMessageSnapshot {
-        message_id: String,
+        message_id: Arc<str>,
         text: String,
     },
+    /// Aggregate foreground context usage and optional cumulative cost.
+    Usage(AcpStreamUsage),
     State(AcpStreamState),
 }
 
@@ -972,39 +1322,54 @@ impl AcpStreamEvent {
         match update {
             schema::SessionUpdate::AgentMessageChunk(chunk) => {
                 text_block(chunk.content).map(|text| Self::AgentText {
-                    message_id: chunk.message_id.to_string(),
+                    message_id: chunk.message_id.0,
                     text,
                 })
             }
             schema::SessionUpdate::AgentThoughtChunk(chunk) => {
                 text_block(chunk.content).map(|text| Self::AgentThought {
-                    message_id: chunk.message_id.to_string(),
+                    message_id: chunk.message_id.0,
                     text,
                 })
             }
             schema::SessionUpdate::UserMessageChunk(chunk) => {
                 text_block(chunk.content).map(|text| Self::UserText {
-                    message_id: chunk.message_id.to_string(),
+                    message_id: chunk.message_id.0,
                     text,
                 })
             }
             schema::SessionUpdate::AgentMessage(message) => {
-                snapshot_text(&message.content).map(|text| Self::AgentMessageSnapshot {
-                    message_id: message.message_id.to_string(),
+                snapshot_text(message.content).map(|text| Self::AgentMessageSnapshot {
+                    message_id: message.message_id.0,
                     text,
                 })
             }
             schema::SessionUpdate::AgentThought(message) => {
-                snapshot_text(&message.content).map(|text| Self::AgentThoughtSnapshot {
-                    message_id: message.message_id.to_string(),
+                snapshot_text(message.content).map(|text| Self::AgentThoughtSnapshot {
+                    message_id: message.message_id.0,
                     text,
                 })
             }
             schema::SessionUpdate::UserMessage(message) => {
-                snapshot_text(&message.content).map(|text| Self::UserMessageSnapshot {
-                    message_id: message.message_id.to_string(),
+                snapshot_text(message.content).map(|text| Self::UserMessageSnapshot {
+                    message_id: message.message_id.0,
                     text,
                 })
+            }
+            schema::SessionUpdate::UsageUpdate(usage) => {
+                let cost = match usage.cost {
+                    MaybeUndefined::Undefined => AcpStreamUsageCost::Unchanged,
+                    MaybeUndefined::Null => AcpStreamUsageCost::Cleared,
+                    MaybeUndefined::Value(cost) => AcpStreamUsageCost::Amount {
+                        amount: cost.amount,
+                        currency: cost.currency,
+                    },
+                };
+                Some(Self::Usage(AcpStreamUsage {
+                    used: usage.used,
+                    size: usage.size,
+                    cost,
+                }))
             }
             schema::SessionUpdate::StateUpdate(state) => {
                 Some(Self::State(AcpStreamState::from(state)))
@@ -1062,7 +1427,7 @@ fn text_block(content: schema::ContentBlock) -> Option<String> {
     }
 }
 
-fn snapshot_text(content: &MaybeUndefined<Vec<schema::ContentBlock>>) -> Option<String> {
+fn snapshot_text(content: MaybeUndefined<Vec<schema::ContentBlock>>) -> Option<String> {
     match content {
         MaybeUndefined::Undefined => None,
         MaybeUndefined::Null => Some(String::new()),
@@ -1070,12 +1435,43 @@ fn snapshot_text(content: &MaybeUndefined<Vec<schema::ContentBlock>>) -> Option<
     }
 }
 
-fn full_text(blocks: &[schema::ContentBlock]) -> Option<String> {
-    let mut text = String::new();
+fn full_text(blocks: Vec<schema::ContentBlock>) -> Option<String> {
+    let mut text = None::<String>;
     for block in blocks {
         if let schema::ContentBlock::Text(block) = block {
-            text.push_str(&block.text);
+            match &mut text {
+                // The common snapshot shape is one text block. Moving it keeps
+                // large recovery snapshots zero-copy until the bounded tail
+                // projection intentionally owns its retained slice.
+                None => text = Some(block.text),
+                Some(joined) => joined.push_str(&block.text),
+            }
         }
     }
-    (!text.is_empty()).then_some(text)
+    text.filter(|text| !text.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn single_block_snapshots_move_text_without_copying() {
+        let text = "hello".repeat(1024);
+        let ptr = text.as_ptr();
+        let content = MaybeUndefined::Value(vec![schema::ContentBlock::Text(
+            schema::TextContent::new(text),
+        )]);
+        let snapshot = snapshot_text(content).unwrap();
+        assert_eq!(snapshot.as_ptr(), ptr);
+    }
+
+    #[test]
+    fn multi_block_snapshots_preserve_concatenation() {
+        let content = MaybeUndefined::Value(vec![
+            schema::ContentBlock::Text(schema::TextContent::new("hello")),
+            schema::ContentBlock::Text(schema::TextContent::new(" world")),
+        ]);
+        assert_eq!(snapshot_text(content).unwrap(), "hello world");
+    }
 }

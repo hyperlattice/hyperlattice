@@ -1,6 +1,10 @@
-use super::acp::{AcpPromptOutcome, AcpSessionEvent, DevinAcpClient};
+use super::acp::{
+    AcpCancellationOutcome, AcpPromptOutcome, AcpPromptSubmission, AcpSessionEvent,
+    AcpSessionStatusOutcome, DevinAcpClient,
+};
 use super::cli::{
     CliSpawnResult, CloudCliPrompt, CloudCliSpawnOptions, CommandSpec, DevinCloudCli,
+    InteractiveCommandOutcome,
 };
 use super::client::{CloudError, DevinCloudApi, SessionsSyncStats, WorkerPollOutcome};
 use super::directory::CloudSessionDirectory;
@@ -8,6 +12,7 @@ use super::tail::{CloudWorkerCache, CloudWorkerCacheSet, WorkerStatusSnapshot};
 use super::types::{CreateSessionRequest, DevinSession, SessionsQuery, SessionsSyncState};
 use std::collections::HashMap;
 use std::ffi::OsStr;
+use std::sync::Arc;
 
 /// Cohesive Devin Cloud worker backend used by the orchestrator. API transport
 /// is preferred because it returns structured metadata; the CLI transport is
@@ -134,6 +139,55 @@ impl DevinCloudBackend {
                 "Devin ACP streaming is not configured",
             ))?
             .stream_steered_prompts(prompts, on_event)
+            .await
+    }
+
+    /// Steers workers with optional prompt idempotency keys for safe
+    /// caller-controlled retry after an uncertain transport failure.
+    pub async fn stream_steered_prompt_submissions<F>(
+        &self,
+        prompts: Vec<(String, AcpPromptSubmission)>,
+        on_event: F,
+    ) -> Result<Vec<AcpPromptOutcome>, CloudError>
+    where
+        F: FnMut(AcpSessionEvent) + Send + 'static,
+    {
+        self.acp
+            .as_ref()
+            .ok_or(CloudError::InvalidConfiguration(
+                "Devin ACP streaming is not configured",
+            ))?
+            .stream_steered_prompt_submissions(prompts, on_event)
+            .await
+    }
+
+    /// Checks worker liveness and foreground state over one streaming
+    /// connection without resuming the sessions or replaying transcripts.
+    pub async fn stream_session_statuses(
+        &self,
+        session_ids: Vec<String>,
+    ) -> Result<Vec<AcpSessionStatusOutcome>, CloudError> {
+        self.acp
+            .as_ref()
+            .ok_or(CloudError::InvalidConfiguration(
+                "Devin ACP streaming is not configured",
+            ))?
+            .stream_session_statuses(session_ids)
+            .await
+    }
+
+    /// Resumes existing workers over the streaming transport and sends each a
+    /// foreground-work cancellation notification.
+    pub async fn cancel_active_sessions(
+        &self,
+        session_ids: Vec<String>,
+    ) -> Result<Vec<AcpCancellationOutcome>, CloudError> {
+        self.acp
+            .as_ref()
+            .ok_or(CloudError::InvalidConfiguration(
+                "Devin ACP streaming is not configured",
+            ))?
+            .cancel_active_sessions(session_ids)
             .await
     }
 
@@ -265,7 +319,7 @@ impl DevinCloudBackend {
             ))?
             .scan_changed_sessions(&directory_scan_query(query, state), state, |session| {
                 if include(&session) {
-                    directory.observe(&session);
+                    directory.observe_scan(session);
                 } else {
                     directory.remove(&session.session_id);
                 }
@@ -329,20 +383,20 @@ impl DevinCloudBackend {
         let directory_stats = api
             .scan_changed_sessions(&scan_query, state, |session| {
                 if include(&session) && !session.is_archived {
-                    if directory.observe(&session) {
-                        let snapshot = WorkerStatusSnapshot::from(&session);
+                    let snapshot = WorkerStatusSnapshot::from(&session);
+                    if let Some(session_id) = directory.observe_scan(session) {
                         caches
-                            .ensure(&session.session_id)
+                            .ensure_shared(&session_id)
                             .begin_session_sync(snapshot);
-                        if !changed.contains_key(&session.session_id) {
-                            changed_order.push(session.session_id.clone());
+                        if !changed.contains_key(&session_id) {
+                            changed_order.push(session_id.clone());
                         }
-                        changed.insert(session.session_id.clone(), snapshot);
+                        changed.insert(session_id, snapshot);
                     }
                 } else {
                     directory.remove(&session.session_id);
                     caches.remove(&session.session_id);
-                    changed.remove(&session.session_id);
+                    changed.remove(session.session_id.as_str());
                 }
             })
             .await?;
@@ -350,7 +404,7 @@ impl DevinCloudBackend {
             .into_iter()
             .filter_map(|session_id| {
                 changed
-                    .remove(&session_id)
+                    .remove(&*session_id)
                     .map(|snapshot| (session_id, snapshot))
             })
             .collect();
@@ -370,7 +424,7 @@ impl DevinCloudBackend {
         &self,
         workers: I,
         max_in_flight: usize,
-    ) -> Result<Vec<(String, Result<WorkerPollOutcome, CloudError>)>, CloudError>
+    ) -> Result<Vec<(S, Result<WorkerPollOutcome, CloudError>)>, CloudError>
     where
         I: IntoIterator<Item = (S, &'a mut CloudWorkerCache)>,
         S: AsRef<str>,
@@ -383,6 +437,29 @@ impl DevinCloudBackend {
             ))?
             .poll_workers_tail(workers, max_in_flight)
             .await)
+    }
+
+    /// Runs the native cloud attach handoff interactively.
+    pub async fn attach_session(
+        &self,
+        session_id_or_url: impl AsRef<OsStr>,
+    ) -> Result<InteractiveCommandOutcome, CloudError> {
+        let command = self.attach_command(session_id_or_url);
+        self.cli.run_interactive(&command).await
+    }
+
+    /// Runs the optional ssh handoff interactively.
+    pub async fn ssh_session<I, S>(
+        &self,
+        session_id_or_url: impl AsRef<OsStr>,
+        extra_args: I,
+    ) -> Result<InteractiveCommandOutcome, CloudError>
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<std::ffi::OsString>,
+    {
+        let command = self.ssh_command(session_id_or_url, extra_args);
+        self.cli.run_interactive(&command).await
     }
 
     pub fn attach_command(&self, session_id_or_url: impl AsRef<OsStr>) -> CommandSpec {
@@ -411,7 +488,7 @@ fn directory_scan_query(query: &SessionsQuery, state: &SessionsSyncState) -> Ses
 #[derive(Clone, Debug, PartialEq)]
 pub struct CloudFleetSyncOutcome {
     pub directory: SessionsSyncStats,
-    pub transcripts: Vec<(String, Result<WorkerPollOutcome, CloudError>)>,
+    pub transcripts: Vec<(Arc<str>, Result<WorkerPollOutcome, CloudError>)>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

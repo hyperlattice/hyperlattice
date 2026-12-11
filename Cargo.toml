@@ -20,7 +20,7 @@ hl-core = { path = "crates/core" }
 hl-engine = { path = "crates/engine" }
 hl-mux = { path = "crates/mux" }
 
-agent-client-protocol = { version = "5.6", features = ["unstable_protocol_v2"] }
+agent-client-protocol = { version = "5.6", features = ["unstable_protocol_v2", "unstable_session_status"] }
 arboard = "3.7"
 base64 = "0.23"
 bincode = "1.3"

@@ -1,18 +1,21 @@
-use super::acp::{AcpPromptOutcome, AcpSessionEvent, AcpStreamEvent, AcpStreamState};
+use super::acp::{
+    AcpCancellationOutcome, AcpPromptOutcome, AcpPromptSubmission, AcpSessionEvent,
+    AcpSessionStatusOutcome, AcpStreamEvent, AcpStreamState,
+};
 use super::backend::{CloudFleetSyncOutcome, CloudWorkerSpawn, DevinCloudBackend};
-use super::cli::CommandSpec;
+#[cfg(test)]
+use super::cli::DevinCloudCli;
+use super::cli::{CliSpawnResult, CloudCliSpawnOptions, CommandSpec, InteractiveCommandOutcome};
 use super::client::CloudError;
 use super::directory::{CloudSessionDirectory, CloudSessionSummary};
-use super::tail::{CloudWorkerCache, CloudWorkerCacheSet, WorkerStatusSnapshot};
-use super::types::{DevinSession, MessageSource, SessionsQuery, SessionsSyncState};
-use std::collections::{HashMap, HashSet, VecDeque};
+use super::tail::{CloudWorkerCache, CloudWorkerCacheSet, MessageTail, WorkerStatusSnapshot};
+use super::types::{
+    CreateSessionRequest, DevinSession, MessageSource, SessionsQuery, SessionsSyncState,
+};
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
-
-const STREAM_ASSEMBLY_MAX_MESSAGES: usize = 128;
-const STREAM_ASSEMBLY_MAX_BYTES: usize = 128 * 1024;
-const STREAM_MESSAGE_MAX_BYTES: usize = 16 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum StreamMessageKind {
@@ -22,295 +25,194 @@ enum StreamMessageKind {
 }
 
 impl StreamMessageKind {
-    fn as_str(self) -> &'static str {
+    fn key_prefix(self) -> char {
         match self {
-            Self::AgentMessage => "agent-message",
-            Self::AgentThought => "agent-thought",
-            Self::UserMessage => "user-message",
+            Self::AgentMessage => 'a',
+            Self::AgentThought => 't',
+            Self::UserMessage => 'u',
         }
     }
 }
 
-type StreamMessageKey = (String, StreamMessageKind, String);
+/// Live streams do not paginate overlapping transcript pages. Their seen ring
+/// only suppresses recently evicted chunk IDs. One ring slot per retained row
+/// avoids aging those IDs out during a full-tail eviction batch.
+const STREAM_SEEN_IDS: usize = 128;
 
-#[derive(Clone, Debug)]
-struct PendingStreamedMessage {
-    source: MessageSource,
-    text: String,
-    snapshot: bool,
-}
-
-/// Bounded assembly buffer for streaming chunks.
+/// Live streaming output projection.
 ///
-/// ACP chunks are incremental, while the transcript cache stores complete
-/// messages. Chunks are therefore coalesced by their service-provided message id
-/// and written to the bounded tail only when a turn reaches idle. If the
-/// assembly budget is exhausted, the oldest incomplete message is discarded
-/// instead of committing a fragment that later updates cannot correct. A full
-/// snapshot for a discarded message may still recreate it because snapshots
-/// carry complete replacement content.
+/// ACP chunks and snapshots both mutate one service-provided message id, so the
+/// cache stores live messages directly instead of staging a second copy in an
+/// assembly buffer. This keeps partial output visible while a turn is running,
+/// lets snapshots repair evicted prefixes, and bounds memory in one place.
 struct CloudStreamProjection {
     caches: CloudWorkerCacheSet,
-    assembly: StreamedMessageAssembly,
+    usage: HashMap<Arc<str>, CloudWorkerUsage>,
+    key_scratch: String,
 }
 
-#[derive(Debug, Default)]
-struct StreamedMessageAssembly {
-    entries: HashMap<StreamMessageKey, PendingStreamedMessage>,
-    order: VecDeque<StreamMessageKey>,
-    dropped: HashSet<StreamMessageKey>,
-    dropped_order: VecDeque<StreamMessageKey>,
-    bytes: usize,
+fn ingest_streamed_event(
+    event: &AcpSessionEvent,
+    caches: &mut CloudWorkerCacheSet,
+    key_scratch: &mut String,
+) {
+    match &event.event {
+        AcpStreamEvent::AgentText { message_id, text } => append_streamed_message(
+            caches,
+            key_scratch,
+            &event.session_id,
+            StreamMessageKind::AgentMessage,
+            message_id,
+            text,
+            MessageSource::Devin,
+        ),
+        AcpStreamEvent::AgentThought { message_id, text } => append_streamed_message(
+            caches,
+            key_scratch,
+            &event.session_id,
+            StreamMessageKind::AgentThought,
+            message_id,
+            text,
+            MessageSource::Devin,
+        ),
+        AcpStreamEvent::UserText { message_id, text } => append_streamed_message(
+            caches,
+            key_scratch,
+            &event.session_id,
+            StreamMessageKind::UserMessage,
+            message_id,
+            text,
+            MessageSource::User,
+        ),
+        AcpStreamEvent::AgentMessageSnapshot { message_id, text } => replace_streamed_message(
+            caches,
+            key_scratch,
+            &event.session_id,
+            StreamMessageKind::AgentMessage,
+            message_id,
+            text,
+            MessageSource::Devin,
+        ),
+        AcpStreamEvent::AgentThoughtSnapshot { message_id, text } => replace_streamed_message(
+            caches,
+            key_scratch,
+            &event.session_id,
+            StreamMessageKind::AgentThought,
+            message_id,
+            text,
+            MessageSource::Devin,
+        ),
+        AcpStreamEvent::UserMessageSnapshot { message_id, text } => replace_streamed_message(
+            caches,
+            key_scratch,
+            &event.session_id,
+            StreamMessageKind::UserMessage,
+            message_id,
+            text,
+            MessageSource::User,
+        ),
+        AcpStreamEvent::State(AcpStreamState::Idle { .. }) => {
+            if let Some(cache) = caches.get_mut(&event.session_id) {
+                cache.tail_mut().compact_inactive();
+            }
+        }
+        AcpStreamEvent::Usage(_) | AcpStreamEvent::State(_) => {}
+    }
 }
 
-impl StreamedMessageAssembly {
-    fn ingest(&mut self, event: &AcpSessionEvent, caches: &mut CloudWorkerCacheSet) {
-        match &event.event {
-            AcpStreamEvent::AgentText { message_id, text } => self.append(
-                &event.session_id,
-                StreamMessageKind::AgentMessage,
-                message_id,
-                text,
-                MessageSource::Devin,
-            ),
-            AcpStreamEvent::AgentThought { message_id, text } => self.append(
-                &event.session_id,
-                StreamMessageKind::AgentThought,
-                message_id,
-                text,
-                MessageSource::Devin,
-            ),
-            AcpStreamEvent::UserText { message_id, text } => self.append(
-                &event.session_id,
-                StreamMessageKind::UserMessage,
-                message_id,
-                text,
-                MessageSource::User,
-            ),
-            AcpStreamEvent::AgentMessageSnapshot { message_id, text } => self.replace(
-                &event.session_id,
-                StreamMessageKind::AgentMessage,
-                message_id,
-                text,
-                MessageSource::Devin,
-            ),
-            AcpStreamEvent::AgentThoughtSnapshot { message_id, text } => self.replace(
-                &event.session_id,
-                StreamMessageKind::AgentThought,
-                message_id,
-                text,
-                MessageSource::Devin,
-            ),
-            AcpStreamEvent::UserMessageSnapshot { message_id, text } => self.replace(
-                &event.session_id,
-                StreamMessageKind::UserMessage,
-                message_id,
-                text,
-                MessageSource::User,
-            ),
-            AcpStreamEvent::State(AcpStreamState::Idle { .. }) => {
-                self.flush_session(&event.session_id, caches);
-            }
-            AcpStreamEvent::State(_) => {}
-        }
+fn record_streamed_usage(event: &AcpSessionEvent, usage: &mut HashMap<Arc<str>, CloudWorkerUsage>) {
+    let AcpStreamEvent::Usage(update) = &event.event else {
+        return;
+    };
+    if !usage.contains_key(&*event.session_id) {
+        usage.insert(event.session_id.clone(), CloudWorkerUsage::default());
     }
-
-    fn append(
-        &mut self,
-        session_id: &str,
-        kind: StreamMessageKind,
-        message_id: &str,
-        text: &str,
-        source: MessageSource,
-    ) {
-        let key = (
-            clip_stream_text(session_id, 256).to_owned(),
-            kind,
-            clip_stream_text(message_id, 256).to_owned(),
-        );
-        if self.dropped.contains(&key) {
-            return;
-        }
-        if !self.entries.contains_key(&key) {
-            self.order.push_back(key.clone());
-            self.entries.insert(
-                key.clone(),
-                PendingStreamedMessage {
-                    source,
-                    text: String::new(),
-                    snapshot: false,
-                },
-            );
-        }
-        if let Some(pending) = self.entries.get_mut(&key) {
-            let remaining = STREAM_MESSAGE_MAX_BYTES.saturating_sub(pending.text.len());
-            let addition = clip_stream_text(text, remaining);
-            self.bytes = self.bytes.saturating_add(addition.len());
-            pending.text.push_str(addition);
-            pending.snapshot = false;
-        }
-        self.enforce_budget();
-    }
-
-    fn replace(
-        &mut self,
-        session_id: &str,
-        kind: StreamMessageKind,
-        message_id: &str,
-        text: &str,
-        source: MessageSource,
-    ) {
-        let key = (
-            clip_stream_text(session_id, 256).to_owned(),
-            kind,
-            clip_stream_text(message_id, 256).to_owned(),
-        );
-        self.forget_dropped(&key);
-        if !self.entries.contains_key(&key) {
-            self.order.push_back(key.clone());
-        }
-        let text = clip_stream_text(text, STREAM_MESSAGE_MAX_BYTES).to_owned();
-        match self.entries.entry(key) {
-            std::collections::hash_map::Entry::Occupied(mut entry) => {
-                self.bytes = self
-                    .bytes
-                    .saturating_sub(entry.get().text.len())
-                    .saturating_add(text.len());
-                entry.get_mut().source = source;
-                entry.get_mut().text = text;
-                entry.get_mut().snapshot = true;
-            }
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                self.bytes = self.bytes.saturating_add(text.len());
-                entry.insert(PendingStreamedMessage {
-                    source,
-                    text,
-                    snapshot: true,
+    let snapshot = usage
+        .get_mut(&*event.session_id)
+        .expect("usage entry inserted above");
+    snapshot.context_used = update.used;
+    snapshot.context_size = update.size;
+    snapshot.updated_at = unix_timestamp_now();
+    match &update.cost {
+        crate::cloud::acp::AcpStreamUsageCost::Unchanged => {}
+        crate::cloud::acp::AcpStreamUsageCost::Cleared => snapshot.cost = None,
+        crate::cloud::acp::AcpStreamUsageCost::Amount { amount, currency } => {
+            if let Some(existing) = &mut snapshot.cost
+                && existing.currency == *currency
+            {
+                existing.amount = *amount;
+            } else {
+                snapshot.cost = Some(CloudUsageCost {
+                    amount: *amount,
+                    currency: currency.clone(),
                 });
             }
         }
-        self.enforce_budget();
-    }
-
-    fn forget_dropped(&mut self, key: &StreamMessageKey) {
-        if self.dropped.remove(key) {
-            self.dropped_order.retain(|dropped| dropped != key);
-        }
-    }
-
-    fn enforce_budget(&mut self) {
-        while self.entries.len() > STREAM_ASSEMBLY_MAX_MESSAGES
-            || self.bytes > STREAM_ASSEMBLY_MAX_BYTES
-        {
-            let position = self
-                .order
-                .iter()
-                .position(|key| {
-                    self.entries
-                        .get(key)
-                        .map(|pending| !pending.snapshot)
-                        .unwrap_or(false)
-                })
-                .unwrap_or(0);
-            let Some(key) = self.order.remove(position) else {
-                break;
-            };
-            if let Some(pending) = self.entries.remove(&key) {
-                self.bytes = self.bytes.saturating_sub(pending.text.len());
-                if self.dropped.insert(key.clone()) {
-                    self.dropped_order.push_back(key);
-                    if self.dropped_order.len() > STREAM_ASSEMBLY_MAX_MESSAGES
-                        && let Some(old) = self.dropped_order.pop_front()
-                    {
-                        self.dropped.remove(&old);
-                    }
-                }
-            }
-        }
-    }
-
-    fn flush_session(&mut self, session_id: &str, caches: &mut CloudWorkerCacheSet) {
-        let keys: Vec<_> = self
-            .order
-            .iter()
-            .filter(|(id, ..)| id == clip_stream_text(session_id, 256))
-            .cloned()
-            .collect();
-        for key in keys {
-            if let Some(pending) = self.entries.remove(&key) {
-                self.bytes = self.bytes.saturating_sub(pending.text.len());
-                push_streamed_message(caches, &key.0, key.1, &key.2, pending);
-            }
-        }
-        self.order
-            .retain(|(id, ..)| id != clip_stream_text(session_id, 256));
-        let session_id = clip_stream_text(session_id, 256);
-        self.dropped.retain(|(id, ..)| id != session_id);
-        self.dropped_order.retain(|(id, ..)| id != session_id);
-    }
-
-    fn flush_all(&mut self, caches: &mut CloudWorkerCacheSet) {
-        let keys: Vec<_> = self.order.drain(..).collect();
-        self.bytes = 0;
-        for key in keys {
-            if let Some(pending) = self.entries.remove(&key)
-                && pending.snapshot
-            {
-                push_streamed_message(caches, &key.0, key.1, &key.2, pending);
-            }
-        }
-        self.dropped.clear();
-        self.dropped_order.clear();
     }
 }
 
-fn push_streamed_message(
+fn new_stream_cache() -> CloudWorkerCache {
+    CloudWorkerCache::new(MessageTail::default().with_eviction_ring(STREAM_SEEN_IDS))
+}
+
+fn append_streamed_message(
     caches: &mut CloudWorkerCacheSet,
-    session_id: &str,
+    key_scratch: &mut String,
+    session_id: &Arc<str>,
     kind: StreamMessageKind,
     message_id: &str,
-    pending: PendingStreamedMessage,
+    text: &str,
+    source: MessageSource,
 ) {
-    if pending.text.is_empty() {
+    if text.is_empty() {
         return;
     }
-    let event_id = format!("acp:{session_id}:{}:{message_id}", kind.as_str());
-    caches.ensure(session_id).tail_mut().push(
-        &event_id,
-        pending.source,
-        &pending.text,
-        unix_timestamp_now(),
-    );
+    let event_id = write_streamed_event_id(key_scratch, kind, message_id);
+    caches
+        .ensure_shared_with(session_id, new_stream_cache)
+        .tail_mut()
+        .append_live(event_id, source, text, unix_timestamp_now());
 }
 
-fn clip_stream_text(text: &str, max_bytes: usize) -> &str {
-    if text.len() <= max_bytes {
-        return text;
-    }
-    let mut end = 0;
-    for (index, character) in text.char_indices() {
-        let next = index + character.len_utf8();
-        if next > max_bytes {
-            break;
-        }
-        end = next;
-    }
-    &text[..end]
+fn replace_streamed_message(
+    caches: &mut CloudWorkerCacheSet,
+    key_scratch: &mut String,
+    session_id: &Arc<str>,
+    kind: StreamMessageKind,
+    message_id: &str,
+    text: &str,
+    source: MessageSource,
+) {
+    let event_id = write_streamed_event_id(key_scratch, kind, message_id);
+    caches
+        .ensure_shared_with(session_id, new_stream_cache)
+        .tail_mut()
+        .replace_live(event_id, source, text, unix_timestamp_now());
+}
+
+fn write_streamed_event_id<'a>(
+    scratch: &'a mut String,
+    kind: StreamMessageKind,
+    message_id: &str,
+) -> &'a str {
+    scratch.clear();
+    scratch.push(kind.key_prefix());
+    scratch.push(':');
+    scratch.push_str(message_id);
+    scratch
 }
 
 struct CacheRestoreGuard<'a> {
     target: &'a mut CloudWorkerCacheSet,
+    usage_target: &'a mut HashMap<Arc<str>, CloudWorkerUsage>,
     projection: Arc<Mutex<CloudStreamProjection>>,
 }
 
 impl Drop for CacheRestoreGuard<'_> {
     fn drop(&mut self) {
         if let Ok(mut projection) = self.projection.lock() {
-            let projection = &mut *projection;
-            let assembly = &mut projection.assembly;
-            let caches = &mut projection.caches;
-            assembly.flush_all(caches);
-            *self.target = std::mem::take(caches);
+            *self.target = std::mem::take(&mut projection.caches);
+            *self.usage_target = std::mem::take(&mut projection.usage);
         }
     }
 }
@@ -320,6 +222,22 @@ fn unix_timestamp_now() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs().min(i64::MAX as u64) as i64)
         .unwrap_or(0)
+}
+
+/// Latest foreground context and cumulative cost observed for a worker over
+/// the streaming transport.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CloudWorkerUsage {
+    pub context_used: u64,
+    pub context_size: u64,
+    pub cost: Option<CloudUsageCost>,
+    pub updated_at: i64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CloudUsageCost {
+    pub amount: f64,
+    pub currency: String,
 }
 
 /// Owned cloud-worker fleet driver used by the orchestrator control plane.
@@ -336,6 +254,7 @@ pub struct CloudFleetDriver {
     directory: CloudSessionDirectory,
     caches: CloudWorkerCacheSet,
     stream_caches: CloudWorkerCacheSet,
+    usage: HashMap<Arc<str>, CloudWorkerUsage>,
     max_in_flight: usize,
 }
 
@@ -348,6 +267,7 @@ impl CloudFleetDriver {
             directory: CloudSessionDirectory::default(),
             caches: CloudWorkerCacheSet::default(),
             stream_caches: CloudWorkerCacheSet::default(),
+            usage: HashMap::new(),
             max_in_flight: 8,
         }
     }
@@ -384,10 +304,16 @@ impl CloudFleetDriver {
         self.stream_caches.get(session_id)
     }
 
+    /// Returns the latest streaming context/cost usage observed for a worker.
+    pub fn worker_usage(&self, session_id: &str) -> Option<&CloudWorkerUsage> {
+        self.usage.get(session_id)
+    }
+
     pub fn remove_worker(&mut self, session_id: &str) {
         self.directory.remove(session_id);
         self.caches.remove(session_id);
         self.stream_caches.remove(session_id);
+        self.usage.remove(session_id);
     }
 
     /// Spawns a worker and records its initial status locally. The transcript
@@ -402,6 +328,28 @@ impl CloudFleetDriver {
             self.observe_session(session);
         }
         Ok(spawn)
+    }
+
+    /// Spawns through the API with the full session-configuration surface and
+    /// records the returned status locally. This is the fleet-owned equivalent
+    /// of calling `backend().spawn_api`, with the projection update included.
+    pub async fn spawn_api_request(
+        &mut self,
+        request: &CreateSessionRequest,
+    ) -> Result<DevinSession, CloudError> {
+        let session = self.backend.spawn_api(request).await?;
+        self.observe_session(&session);
+        Ok(session)
+    }
+
+    /// Spawns through CLI authentication with explicit model, permission,
+    /// prompt-file, trust, and working-directory options. Structured status is
+    /// picked up by the next fleet sync because CLI output does not include it.
+    pub async fn spawn_cli_with_options(
+        &mut self,
+        options: &CloudCliSpawnOptions,
+    ) -> Result<CliSpawnResult, CloudError> {
+        self.backend.spawn_cli(options).await
     }
 
     /// Sends user input to a worker and records the returned status locally.
@@ -468,20 +416,25 @@ impl CloudFleetDriver {
         let backend = &self.backend;
         let projection = Arc::new(Mutex::new(CloudStreamProjection {
             caches: std::mem::take(&mut self.stream_caches),
-            assembly: StreamedMessageAssembly::default(),
+            usage: std::mem::take(&mut self.usage),
+            key_scratch: String::new(),
         }));
         let callback_projection = Arc::clone(&projection);
         let restore_caches = CacheRestoreGuard {
             target: &mut self.stream_caches,
+            usage_target: &mut self.usage,
             projection: Arc::clone(&projection),
         };
         let result = backend
             .stream_prompt_batch(prompts, move |event| {
                 if let Ok(mut projection) = callback_projection.lock() {
                     let projection = &mut *projection;
-                    let assembly = &mut projection.assembly;
-                    let caches = &mut projection.caches;
-                    assembly.ingest(&event, caches);
+                    ingest_streamed_event(
+                        &event,
+                        &mut projection.caches,
+                        &mut projection.key_scratch,
+                    );
+                    record_streamed_usage(&event, &mut projection.usage);
                 }
                 on_event(event);
             })
@@ -496,6 +449,26 @@ impl CloudFleetDriver {
     pub async fn stream_steered_prompts<F>(
         &mut self,
         prompts: Vec<(String, String)>,
+        on_event: F,
+    ) -> Result<Vec<AcpPromptOutcome>, CloudError>
+    where
+        F: FnMut(AcpSessionEvent) + Send + 'static,
+    {
+        self.stream_steered_prompt_submissions(
+            prompts
+                .into_iter()
+                .map(|(session_id, prompt)| (session_id, AcpPromptSubmission::new(prompt)))
+                .collect(),
+            on_event,
+        )
+        .await
+    }
+
+    /// Steers workers with optional prompt idempotency keys while folding
+    /// output into bounded live-output caches.
+    pub async fn stream_steered_prompt_submissions<F>(
+        &mut self,
+        prompts: Vec<(String, AcpPromptSubmission)>,
         mut on_event: F,
     ) -> Result<Vec<AcpPromptOutcome>, CloudError>
     where
@@ -504,20 +477,25 @@ impl CloudFleetDriver {
         let backend = &self.backend;
         let projection = Arc::new(Mutex::new(CloudStreamProjection {
             caches: std::mem::take(&mut self.stream_caches),
-            assembly: StreamedMessageAssembly::default(),
+            usage: std::mem::take(&mut self.usage),
+            key_scratch: String::new(),
         }));
         let callback_projection = Arc::clone(&projection);
         let restore_caches = CacheRestoreGuard {
             target: &mut self.stream_caches,
+            usage_target: &mut self.usage,
             projection: Arc::clone(&projection),
         };
         let result = backend
-            .stream_steered_prompts(prompts, move |event| {
+            .stream_steered_prompt_submissions(prompts, move |event| {
                 if let Ok(mut projection) = callback_projection.lock() {
                     let projection = &mut *projection;
-                    let assembly = &mut projection.assembly;
-                    let caches = &mut projection.caches;
-                    assembly.ingest(&event, caches);
+                    ingest_streamed_event(
+                        &event,
+                        &mut projection.caches,
+                        &mut projection.key_scratch,
+                    );
+                    record_streamed_usage(&event, &mut projection.usage);
                 }
                 on_event(event);
             })
@@ -540,26 +518,50 @@ impl CloudFleetDriver {
         let backend = &self.backend;
         let projection = Arc::new(Mutex::new(CloudStreamProjection {
             caches: std::mem::take(&mut self.stream_caches),
-            assembly: StreamedMessageAssembly::default(),
+            usage: std::mem::take(&mut self.usage),
+            key_scratch: String::new(),
         }));
         let callback_projection = Arc::clone(&projection);
         let restore_caches = CacheRestoreGuard {
             target: &mut self.stream_caches,
+            usage_target: &mut self.usage,
             projection: Arc::clone(&projection),
         };
         let result = backend
             .stream_resumed_sessions(session_ids, move |event| {
                 if let Ok(mut projection) = callback_projection.lock() {
                     let projection = &mut *projection;
-                    let assembly = &mut projection.assembly;
-                    let caches = &mut projection.caches;
-                    assembly.ingest(&event, caches);
+                    ingest_streamed_event(
+                        &event,
+                        &mut projection.caches,
+                        &mut projection.key_scratch,
+                    );
+                    record_streamed_usage(&event, &mut projection.usage);
                 }
                 on_event(event);
             })
             .await;
         drop(restore_caches);
         result
+    }
+
+    /// Checks worker liveness and foreground state over one streaming
+    /// connection without resuming sessions or replaying transcripts.
+    pub async fn stream_worker_statuses(
+        &self,
+        session_ids: Vec<String>,
+    ) -> Result<Vec<AcpSessionStatusOutcome>, CloudError> {
+        self.backend.stream_session_statuses(session_ids).await
+    }
+
+    /// Cancels current foreground work on existing workers through the
+    /// streaming transport. This does not terminate or archive the sessions;
+    /// cancellation completion is reported through subsequent stream updates.
+    pub async fn cancel_active_workers(
+        &mut self,
+        session_ids: Vec<String>,
+    ) -> Result<Vec<AcpCancellationOutcome>, CloudError> {
+        self.backend.cancel_active_sessions(session_ids).await
     }
 
     /// Performs one incremental fleet synchronization tick.
@@ -583,8 +585,37 @@ impl CloudFleetDriver {
             .await?;
         for session_id in externally_removed {
             self.stream_caches.remove(&session_id);
+            self.usage.remove(session_id.as_str());
         }
         Ok(outcome)
+    }
+
+    /// Attaches to the worker's native cloud CLI, then performs an incremental
+    /// reconciliation sync when the handoff exits. The attach process inherits
+    /// the terminal directly, so interactive output is never buffered in the
+    /// orchestrator merely to be discarded.
+    pub async fn attach_worker(
+        &mut self,
+        session_id_or_url: impl AsRef<OsStr>,
+    ) -> Result<InteractiveCommandOutcome, CloudError> {
+        let outcome = self.backend.attach_session(session_id_or_url).await?;
+        self.sync().await?;
+        Ok(outcome)
+    }
+
+    /// Runs the optional ssh handoff interactively.
+    pub async fn ssh_worker<I, S>(
+        &self,
+        session_id_or_url: impl AsRef<OsStr>,
+        extra_args: I,
+    ) -> Result<InteractiveCommandOutcome, CloudError>
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<std::ffi::OsString>,
+    {
+        self.backend
+            .ssh_session(session_id_or_url, extra_args)
+            .await
     }
 
     pub fn attach_command(&self, session_id_or_url: impl AsRef<OsStr>) -> CommandSpec {
@@ -609,111 +640,176 @@ impl CloudFleetDriver {
             return;
         }
         let snapshot = WorkerStatusSnapshot::from(session);
-        self.directory.observe(session);
-        self.caches
-            .ensure(&session.session_id)
-            .begin_session_sync(snapshot);
+        if let Some(session_id) = self.directory.observe_key(session) {
+            self.caches
+                .ensure_shared(&session_id)
+                .begin_session_sync(snapshot);
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn direct_session_observation_shares_directory_and_cache_keys() {
+        let mut driver = CloudFleetDriver::new(
+            DevinCloudBackend::new(None, DevinCloudCli::new("devin")),
+            SessionsQuery::default(),
+        );
+        driver.observe_session(&DevinSession {
+            session_id: "devin-one".into(),
+            ..DevinSession::default()
+        });
+        let directory_key = driver.workers().next().unwrap().0.as_ptr();
+        let cache_key = driver
+            .caches
+            .targets_for_changed(Vec::new())
+            .pop()
+            .unwrap()
+            .0;
+        assert_eq!(cache_key.as_ptr(), directory_key);
+    }
 
     #[test]
-    fn evicted_chunks_are_not_committed_but_snapshots_can_recover() {
-        let mut assembly = StreamedMessageAssembly::default();
+    fn streamed_event_keys_do_not_truncate_long_ids_into_collisions() {
+        let mut scratch = String::new();
+        let prefix = "m".repeat(300);
+        let first = write_streamed_event_id(
+            &mut scratch,
+            StreamMessageKind::AgentMessage,
+            &format!("{prefix}-one"),
+        )
+        .to_owned();
+        let second = write_streamed_event_id(
+            &mut scratch,
+            StreamMessageKind::AgentMessage,
+            &format!("{prefix}-two"),
+        );
+        assert_ne!(first, second);
+        assert!(!first.contains("devin-one"));
+        assert_eq!(first.len(), prefix.len() + 6);
+    }
+
+    #[test]
+    fn evicted_chunks_are_not_resurrected_but_snapshots_can_recover() {
         let mut caches = CloudWorkerCacheSet::default();
-        for index in 0..(STREAM_ASSEMBLY_MAX_MESSAGES + 1) {
-            assembly.append(
-                "devin-one",
+        let mut scratch = String::new();
+        for index in 0..129 {
+            append_streamed_message(
+                &mut caches,
+                &mut scratch,
+                &"devin-one".into(),
                 StreamMessageKind::AgentMessage,
                 &format!("message-{index}"),
                 "partial",
                 MessageSource::Devin,
             );
         }
-        assert!(caches.get("devin-one").is_none());
-        assembly.append(
-            "devin-one",
+        append_streamed_message(
+            &mut caches,
+            &mut scratch,
+            &"devin-one".into(),
             StreamMessageKind::AgentMessage,
             "message-0",
             "suffix",
             MessageSource::Devin,
         );
-        assembly.replace(
-            "devin-one",
+        replace_streamed_message(
+            &mut caches,
+            &mut scratch,
+            &"devin-one".into(),
             StreamMessageKind::AgentMessage,
             "message-0",
             "complete",
             MessageSource::Devin,
         );
-        assembly.flush_session("devin-one", &mut caches);
         let cache = caches.get("devin-one").unwrap();
         let messages: Vec<_> = cache.tail().messages().collect();
-        assert_eq!(messages.len(), STREAM_ASSEMBLY_MAX_MESSAGES);
-        let recovered: Vec<_> = messages
-            .iter()
-            .filter(|message| message.event_id == "acp:devin-one:agent-message:message-0")
-            .collect();
-        assert_eq!(recovered.len(), 1);
-        assert_eq!(recovered[0].text, "complete");
         assert!(
             !messages
                 .iter()
                 .any(|message| message.text == "partialsuffix")
         );
+        assert_eq!(
+            messages.last().map(|message| message.text.as_str()),
+            Some("complete")
+        );
     }
 
     #[test]
-    fn budget_eviction_preserves_complete_snapshots_before_partial_chunks() {
-        let mut assembly = StreamedMessageAssembly::default();
+    fn live_chunks_are_visible_before_turn_completion() {
         let mut caches = CloudWorkerCacheSet::default();
-        assembly.replace(
-            "devin-one",
-            StreamMessageKind::AgentMessage,
-            "snapshot",
-            "complete",
-            MessageSource::Devin,
-        );
-        for index in 0..STREAM_ASSEMBLY_MAX_MESSAGES {
-            assembly.append(
-                "devin-two",
+        let mut scratch = String::new();
+        for text in ["hello", " world"] {
+            append_streamed_message(
+                &mut caches,
+                &mut scratch,
+                &"devin-one".into(),
                 StreamMessageKind::AgentMessage,
-                &format!("partial-{index}"),
-                "partial",
+                "message",
+                text,
                 MessageSource::Devin,
             );
         }
-        assembly.flush_session("devin-one", &mut caches);
         let cache = caches.get("devin-one").unwrap();
-        assert!(
-            cache
-                .tail()
-                .messages()
-                .any(|message| message.text == "complete")
+        assert_eq!(cache.tail().len(), 1);
+        assert_eq!(cache.tail().latest().unwrap().text, "hello world");
+    }
+
+    #[test]
+    fn snapshots_replace_live_messages_without_duplicating_them() {
+        let mut caches = CloudWorkerCacheSet::default();
+        let mut scratch = String::new();
+        append_streamed_message(
+            &mut caches,
+            &mut scratch,
+            &"devin-one".into(),
+            StreamMessageKind::AgentMessage,
+            "message",
+            "draft",
+            MessageSource::Devin,
         );
+        replace_streamed_message(
+            &mut caches,
+            &mut scratch,
+            &"devin-one".into(),
+            StreamMessageKind::AgentMessage,
+            "message",
+            "final",
+            MessageSource::Devin,
+        );
+        let cache = caches.get("devin-one").unwrap();
+        let texts: Vec<_> = cache
+            .tail()
+            .messages()
+            .map(|message| message.text.as_str())
+            .collect();
+        assert_eq!(texts, ["final"]);
     }
 
     #[test]
     fn message_kinds_have_independent_id_spaces() {
-        let mut assembly = StreamedMessageAssembly::default();
         let mut caches = CloudWorkerCacheSet::default();
-        assembly.append(
-            "devin-one",
+        let mut scratch = String::new();
+        append_streamed_message(
+            &mut caches,
+            &mut scratch,
+            &"devin-one".into(),
             StreamMessageKind::UserMessage,
             "same",
             "user",
             MessageSource::User,
         );
-        assembly.append(
-            "devin-one",
+        append_streamed_message(
+            &mut caches,
+            &mut scratch,
+            &"devin-one".into(),
             StreamMessageKind::AgentMessage,
             "same",
             "agent",
             MessageSource::Devin,
         );
-        assembly.flush_session("devin-one", &mut caches);
         let cache = caches.get("devin-one").unwrap();
         let texts: Vec<_> = cache
             .tail()
@@ -724,7 +820,262 @@ mod tests {
     }
 
     #[test]
-    fn cache_restore_guard_recovers_cache_and_snapshot_on_drop() {
+    fn empty_snapshots_clear_retained_output_without_creating_rows() {
+        let mut caches = CloudWorkerCacheSet::default();
+        let mut scratch = String::new();
+        append_streamed_message(
+            &mut caches,
+            &mut scratch,
+            &"devin-one".into(),
+            StreamMessageKind::AgentMessage,
+            "message",
+            "stale output",
+            MessageSource::Devin,
+        );
+        replace_streamed_message(
+            &mut caches,
+            &mut scratch,
+            &"devin-one".into(),
+            StreamMessageKind::AgentMessage,
+            "message",
+            "",
+            MessageSource::Devin,
+        );
+        assert!(
+            !caches
+                .get("devin-one")
+                .unwrap()
+                .tail()
+                .messages()
+                .any(|message| message.event_id.contains("message"))
+        );
+        replace_streamed_message(
+            &mut caches,
+            &mut scratch,
+            &"devin-one".into(),
+            StreamMessageKind::AgentMessage,
+            "absent",
+            "",
+            MessageSource::Devin,
+        );
+        assert_eq!(caches.get("devin-one").unwrap().tail().len(), 0);
+        append_streamed_message(
+            &mut caches,
+            &mut scratch,
+            &"devin-one".into(),
+            StreamMessageKind::AgentMessage,
+            "absent",
+            "new output",
+            MessageSource::Devin,
+        );
+        assert_eq!(
+            caches
+                .get("devin-one")
+                .unwrap()
+                .tail()
+                .latest()
+                .map(|message| message.text.as_str()),
+            Some("new output")
+        );
+    }
+
+    #[test]
+    fn chunks_can_reuse_ids_cleared_by_empty_snapshots() {
+        let mut caches = CloudWorkerCacheSet::default();
+        let mut scratch = String::new();
+        let session_id: Arc<str> = "devin-one".into();
+        append_streamed_message(
+            &mut caches,
+            &mut scratch,
+            &session_id,
+            StreamMessageKind::AgentMessage,
+            "message",
+            "draft",
+            MessageSource::Devin,
+        );
+        replace_streamed_message(
+            &mut caches,
+            &mut scratch,
+            &session_id,
+            StreamMessageKind::AgentMessage,
+            "message",
+            "",
+            MessageSource::Devin,
+        );
+        append_streamed_message(
+            &mut caches,
+            &mut scratch,
+            &session_id,
+            StreamMessageKind::AgentMessage,
+            "message",
+            "new output",
+            MessageSource::Devin,
+        );
+        assert_eq!(
+            caches
+                .get("devin-one")
+                .unwrap()
+                .tail()
+                .latest()
+                .unwrap()
+                .text,
+            "new output"
+        );
+    }
+
+    #[test]
+    fn evicted_stream_chunks_remain_ignored_after_other_messages_arrive() {
+        let mut caches = CloudWorkerCacheSet::default();
+        let mut scratch = String::new();
+        let session_id: Arc<str> = "devin-one".into();
+        append_streamed_message(
+            &mut caches,
+            &mut scratch,
+            &session_id,
+            StreamMessageKind::AgentMessage,
+            "target",
+            "start",
+            MessageSource::Devin,
+        );
+        for index in 0..140 {
+            append_streamed_message(
+                &mut caches,
+                &mut scratch,
+                &session_id,
+                StreamMessageKind::AgentMessage,
+                &format!("message-{index}"),
+                "body",
+                MessageSource::Devin,
+            );
+        }
+        append_streamed_message(
+            &mut caches,
+            &mut scratch,
+            &session_id,
+            StreamMessageKind::AgentMessage,
+            "target",
+            "suffix",
+            MessageSource::Devin,
+        );
+        let cache = caches.get("devin-one").unwrap();
+        assert!(
+            !cache
+                .tail()
+                .messages()
+                .any(|message| message.text == "suffix")
+        );
+    }
+
+    #[test]
+    fn stream_caches_use_compact_seen_rings() {
+        let mut caches = CloudWorkerCacheSet::default();
+        let mut scratch = String::new();
+        append_streamed_message(
+            &mut caches,
+            &mut scratch,
+            &"devin-one".into(),
+            StreamMessageKind::AgentMessage,
+            "message",
+            "hello",
+            MessageSource::Devin,
+        );
+        assert_eq!(
+            caches.get("devin-one").unwrap().tail().seen_id_limit(),
+            STREAM_SEEN_IDS
+        );
+    }
+
+    #[test]
+    fn idle_stream_events_compact_live_cache_capacity() {
+        let mut caches = CloudWorkerCacheSet::default();
+        let mut scratch = String::new();
+        let session_id: Arc<str> = "devin-one".into();
+        append_streamed_message(
+            &mut caches,
+            &mut scratch,
+            &session_id,
+            StreamMessageKind::AgentMessage,
+            "message",
+            &"x".repeat(1000),
+            MessageSource::Devin,
+        );
+        append_streamed_message(
+            &mut caches,
+            &mut scratch,
+            &session_id,
+            StreamMessageKind::AgentMessage,
+            "message",
+            "y",
+            MessageSource::Devin,
+        );
+        let before = caches
+            .get("devin-one")
+            .unwrap()
+            .tail()
+            .latest()
+            .unwrap()
+            .text
+            .capacity();
+        assert!(before > 1001);
+        ingest_streamed_event(
+            &AcpSessionEvent {
+                session_id: session_id.clone(),
+                event: AcpStreamEvent::State(AcpStreamState::Idle {
+                    stop_reason: "end_turn".into(),
+                }),
+            },
+            &mut caches,
+            &mut scratch,
+        );
+        let message = caches.get("devin-one").unwrap().tail().latest().unwrap();
+        assert_eq!(message.text.len(), 1001);
+        assert!(message.text.capacity() < before);
+    }
+
+    #[test]
+    fn repeated_usage_updates_reuse_currency_allocation() {
+        let session_id: Arc<str> = "devin-one".into();
+        let mut usage = HashMap::new();
+        for amount in [1.0, 2.0] {
+            record_streamed_usage(
+                &AcpSessionEvent {
+                    session_id: session_id.clone(),
+                    event: AcpStreamEvent::Usage(crate::cloud::acp::AcpStreamUsage {
+                        used: 10,
+                        size: 100,
+                        cost: crate::cloud::acp::AcpStreamUsageCost::Amount {
+                            amount,
+                            currency: "USD".into(),
+                        },
+                    }),
+                },
+                &mut usage,
+            );
+        }
+        let cost = usage[&*session_id].cost.as_ref().unwrap();
+        assert_eq!(cost.amount, 2.0);
+        let first_ptr = cost.currency.as_ptr();
+        record_streamed_usage(
+            &AcpSessionEvent {
+                session_id: session_id.clone(),
+                event: AcpStreamEvent::Usage(crate::cloud::acp::AcpStreamUsage {
+                    used: 11,
+                    size: 100,
+                    cost: crate::cloud::acp::AcpStreamUsageCost::Amount {
+                        amount: 3.0,
+                        currency: "USD".into(),
+                    },
+                }),
+            },
+            &mut usage,
+        );
+        let cost = usage[&*session_id].cost.as_ref().unwrap();
+        assert_eq!(cost.amount, 3.0);
+        assert_eq!(cost.currency.as_ptr(), first_ptr);
+    }
+
+    #[test]
+    fn cache_restore_guard_preserves_live_output_on_drop() {
         let mut caches = CloudWorkerCacheSet::default();
         caches.ensure("devin-one").tail_mut().push(
             "existing",
@@ -734,20 +1085,25 @@ mod tests {
         );
         let projection = Arc::new(Mutex::new(CloudStreamProjection {
             caches: std::mem::take(&mut caches),
-            assembly: StreamedMessageAssembly::default(),
+            usage: HashMap::new(),
+            key_scratch: String::new(),
         }));
         if let Ok(mut projection) = projection.lock() {
-            projection.assembly.replace(
-                "devin-one",
+            let mut scratch = String::new();
+            append_streamed_message(
+                &mut projection.caches,
+                &mut scratch,
+                &"devin-one".into(),
                 StreamMessageKind::AgentMessage,
-                "snapshot",
-                "snapshot output",
+                "message",
+                "partial output",
                 MessageSource::Devin,
             );
         }
         {
             let _guard = CacheRestoreGuard {
                 target: &mut caches,
+                usage_target: &mut HashMap::new(),
                 projection: Arc::clone(&projection),
             };
         }
@@ -757,6 +1113,6 @@ mod tests {
             .messages()
             .map(|message| message.text.as_str())
             .collect();
-        assert_eq!(texts, ["existing output", "snapshot output"]);
+        assert_eq!(texts, ["existing output", "partial output"]);
     }
 }
