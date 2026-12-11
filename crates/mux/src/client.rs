@@ -341,6 +341,7 @@ pub struct MuxClient {
     next: AtomicU64,
     next_input: AtomicU64,
     input_v2: bool,
+    input_lz4: bool,
     connected: Arc<AtomicBool>,
     ping_cache: tokio::sync::Mutex<Option<(std::time::Instant, std::time::Duration)>>,
     events: broadcast::Sender<Event>,
@@ -420,6 +421,7 @@ impl MuxClient {
                         wire::CAPABILITY_CAPTURE_ZSTD.into(),
                         wire::CAPABILITY_CAPTURE_BINARY.into(),
                         wire::CAPABILITY_INPUT_V2.into(),
+                        wire::CAPABILITY_INPUT_LZ4.into(),
                     ],
                 },
             )?,
@@ -431,15 +433,16 @@ impl MuxClient {
         if hello.kind != wire::FRAME_HELLO_OK {
             bail!("mux server rejected the handshake");
         }
-        let input_v2 = hello
+        let server_capabilities = hello
             .parse_json::<wire::HelloOk>()
-            .map(|hello| {
-                hello
-                    .capabilities
-                    .iter()
-                    .any(|capability| capability == wire::CAPABILITY_INPUT_V2)
-            })
-            .unwrap_or(false);
+            .map(|hello| hello.capabilities)
+            .unwrap_or_default();
+        let input_v2 = server_capabilities
+            .iter()
+            .any(|capability| capability == wire::CAPABILITY_INPUT_V2);
+        let input_lz4 = server_capabilities
+            .iter()
+            .any(|capability| capability == wire::CAPABILITY_INPUT_LZ4);
         let pending: PendingRequests = Arc::new(Mutex::new(HashMap::new()));
         let pending_inputs: PendingInputs = Arc::new(Mutex::new(HashMap::new()));
         let (events, _) = broadcast::channel(256);
@@ -759,6 +762,7 @@ impl MuxClient {
             next: AtomicU64::new(1),
             next_input: AtomicU64::new(1),
             input_v2,
+            input_lz4,
             connected,
             ping_cache: tokio::sync::Mutex::new(None),
             events,
@@ -819,15 +823,28 @@ impl MuxClient {
     async fn input_inner(&self, pane: &PaneId, bytes: &[u8], wait_for_ack: bool) -> Result<()> {
         if self.input_v2 {
             let sequence = self.next_input.fetch_add(1, Ordering::Relaxed);
-            let payload =
-                wire::encode_input_v2(wire::output_stream_id(pane.as_str()), sequence, bytes);
+            let compressed = (self.input_lz4 && (64..=1024 * 1024).contains(&bytes.len()))
+                .then(|| {
+                    let compressed = lz4_flex::block::compress_prepend_size(bytes);
+                    (compressed.len() < bytes.len()).then_some(compressed)
+                })
+                .flatten();
+            let payload = wire::encode_input_v2(
+                wire::output_stream_id(pane.as_str()),
+                sequence,
+                compressed.as_deref().unwrap_or(bytes),
+            );
             if payload.len() + 5 > wire::MAX_FRAME {
                 bail!("mux input frame is too large");
             }
             let (sender, receiver) = oneshot::channel();
             self.pending_inputs.lock().unwrap().insert(sequence, sender);
             let frame = Frame {
-                kind: wire::FRAME_INPUT_V2,
+                kind: if compressed.is_some() {
+                    wire::FRAME_INPUT_V2_LZ4
+                } else {
+                    wire::FRAME_INPUT_V2
+                },
                 payload,
             };
             let written = {

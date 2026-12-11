@@ -105,6 +105,54 @@ async fn direct_input_frames_reach_panes() {
 }
 
 #[tokio::test]
+async fn compressed_input_frames_reach_panes() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("compressed-input".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let pane = created.pane_ids[0].clone();
+    let mut input = b"echo compressed-input-ok # ".to_vec();
+    input.extend_from_slice(&[b'x'; 128]);
+    input.push(b'\n');
+    client.input_reliable(&pane, &input).await.unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let Response::Capture(capture) = client
+            .request(Request::Capture {
+                pane: Some(pane.to_string()),
+                session: Some(created.session_id.to_string()),
+                window: None,
+                format: hl_mux::model::CaptureFormat::Text,
+                trim: true,
+                unwrap: false,
+                since_revision: None,
+                lines: None,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        let bytes = capture.decode_bytes().unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        if text.contains("compressed-input-ok") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "capture missing output: {text}");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+#[tokio::test]
 async fn binary_capture_transport_preserves_large_compressed_baselines() {
     let (_temp, client) = server_client().await;
     let mut spawn = shell_spawn();

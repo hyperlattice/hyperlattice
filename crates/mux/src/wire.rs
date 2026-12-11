@@ -31,6 +31,7 @@ pub const FRAME_OUTPUT_V3_LZ4: u8 = 22;
 pub const FRAME_OUTPUT_V3_ZSTD: u8 = 23;
 pub const FRAME_INPUT_V2: u8 = 24;
 pub const FRAME_INPUT_ACK: u8 = 25;
+pub const FRAME_INPUT_V2_LZ4: u8 = 26;
 
 pub const CAPABILITY_SNAPSHOT_LZ4: &str = "snapshot-lz4";
 pub const CAPABILITY_SNAPSHOT_ZSTD: &str = "snapshot-zstd";
@@ -42,6 +43,7 @@ pub const CAPABILITY_OUTPUT_ZSTD: &str = "output-zstd";
 pub const CAPABILITY_OUTPUT_V2: &str = "output-v2";
 pub const CAPABILITY_OUTPUT_V3: &str = "output-v3";
 pub const CAPABILITY_INPUT_V2: &str = "input-v2";
+pub const CAPABILITY_INPUT_LZ4: &str = "input-lz4";
 
 pub const MAX_FRAME: usize = 96 * 1024 * 1024;
 pub const MAX_OUTPUT_V2_UNCOMPRESSED: usize = 1024 * 1024;

@@ -3429,6 +3429,7 @@ async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result
                 wire::CAPABILITY_OUTPUT_V2.into(),
                 wire::CAPABILITY_OUTPUT_V3.into(),
                 wire::CAPABILITY_INPUT_V2.into(),
+                wire::CAPABILITY_INPUT_LZ4.into(),
             ],
         },
     )?;
@@ -3509,8 +3510,25 @@ async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result
                     }
                 }
             }
-            wire::FRAME_INPUT_V2 => {
-                if let Some((stream, sequence, bytes)) = wire::decode_input_v2(&frame.payload) {
+            wire::FRAME_INPUT_V2 | wire::FRAME_INPUT_V2_LZ4 => {
+                let decoded =
+                    wire::decode_input_v2(&frame.payload).and_then(|(stream, sequence, bytes)| {
+                        if frame.kind == wire::FRAME_INPUT_V2 {
+                            return Some((stream, sequence, bytes));
+                        }
+                        let uncompressed = bytes.get(..4).map(|prefix| {
+                            u32::from_le_bytes(prefix.try_into().unwrap()) as usize
+                        })?;
+                        if uncompressed > 1024 * 1024 {
+                            return None;
+                        }
+                        lz4_flex::block::decompress_size_prepended(&bytes)
+                            .ok()
+                            .map(bytes::Bytes::from)
+                            .filter(|decoded| decoded.len() == uncompressed)
+                            .map(|decoded| (stream, sequence, decoded))
+                    });
+                if let Some((stream, sequence, bytes)) = decoded {
                     let handle = {
                         let inner = state.inner.read().unwrap();
                         inner

@@ -62,12 +62,19 @@ fn main() {
     }
     black_box(sequenced_checksum);
 
+    let repetitive = vec![b'x'; 16 * 1024];
+    let compressed_repetitive = lz4_flex::block::compress_prepend_size(&repetitive);
+    let legacy_large_wire = encode_input(&pane, &repetitive).len() + 5;
+    let compressed_large_wire = encode_input_v2(stream, 1, &compressed_repetitive).len() + 5;
+
     let legacy_small = encode_input(&pane, b"x").len() + 5;
     let sequenced_small = encode_input_v2(stream, 1, b"x").len() + 5;
     println!(
-        "input-bytes={input_bytes} rounds={rounds}\ninput-dispatch copy={copy_time:?} zero-copy={shared_time:?} speedup={:.1}x\ninput-memory copy={copy_memory}B zero-copy={shared_memory}B reduction={:.1}x\ninput-v2-dispatch zero-copy={sequenced_time:?}\ninput-wire small-input legacy={legacy_small}B v2={sequenced_small}B reduction={:.1}x",
+        "input-bytes={input_bytes} rounds={rounds}\ninput-dispatch copy={copy_time:?} zero-copy={shared_time:?} speedup={:.1}x\ninput-memory copy={copy_memory}B zero-copy={shared_memory}B reduction={:.1}x\ninput-v2-dispatch zero-copy={sequenced_time:?}\ninput-wire small-input legacy={legacy_small}B v2={sequenced_small}B reduction={:.1}x
+input-wire repetitive-16k legacy={legacy_large_wire}B lz4-v2={compressed_large_wire}B reduction={:.1}x",
         copy_time.as_secs_f64() / shared_time.as_secs_f64(),
         copy_memory as f64 / shared_memory as f64,
         legacy_small as f64 / sequenced_small as f64,
+        legacy_large_wire as f64 / compressed_large_wire as f64,
     );
 }
