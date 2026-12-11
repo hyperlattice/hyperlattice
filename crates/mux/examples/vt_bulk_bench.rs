@@ -18,7 +18,16 @@ fn main() {
         .nth(4)
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(0);
-    let bytes = vec![b'x'; mib * 1024 * 1024];
+    let varied = std::env::args()
+        .nth(5)
+        .is_some_and(|value| value == "varied");
+    let bytes: Vec<u8> = if varied {
+        (0..mib * 1024 * 1024)
+            .map(|index| b'a' + (index % 23) as u8)
+            .collect()
+    } else {
+        vec![b'x'; mib * 1024 * 1024]
+    };
     let started = Instant::now();
     let mut parser = vt100::Parser::new(rows, cols, scrollback);
     for chunk in bytes.chunks(1024) {

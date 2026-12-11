@@ -1497,6 +1497,7 @@ const PTY_READ_BYTES: usize = if cfg!(target_os = "macos") {
 };
 const OUTPUT_BATCH_BYTES: usize = 64 * 1024;
 const OUTPUT_BATCH_IDLE: std::time::Duration = std::time::Duration::from_micros(250);
+const OUTPUT_BATCH_RETAIN_BYTES: usize = 4 * 1024;
 
 #[derive(Default)]
 struct OutputBatchState {
@@ -1765,7 +1766,7 @@ impl PaneHandle {
                     self.publish_output_locked(&batch.pending, pending_offset);
                     batch.pending.clear();
                     batch.pending_offset = None;
-                    self.output_batch_pending.store(false, Ordering::Release);
+                    self.output_batch_pending.store(true, Ordering::Release);
                 } else {
                     self.output_batch_pending.store(true, Ordering::Release);
                 }
@@ -1777,16 +1778,19 @@ impl PaneHandle {
     }
 
     fn flush_output_batch_locked(&self, output: &mut OutputSerialization) {
-        let Some(batch) = output.batch.as_deref_mut() else {
-            self.output_batch_pending.store(false, Ordering::Release);
-            return;
-        };
-        if let Some(offset) = batch.pending_offset
-            && !batch.pending.is_empty()
-        {
-            self.publish_output_locked(&batch.pending, offset);
-            batch.pending.clear();
-            batch.pending_offset = None;
+        let mut release_batch = false;
+        if let Some(batch) = output.batch.as_deref_mut() {
+            if let Some(offset) = batch.pending_offset
+                && !batch.pending.is_empty()
+            {
+                self.publish_output_locked(&batch.pending, offset);
+                batch.pending.clear();
+                batch.pending_offset = None;
+            }
+            release_batch = batch.pending.capacity() > OUTPUT_BATCH_RETAIN_BYTES;
+        }
+        if release_batch {
+            output.batch = None;
         }
         self.output_batch_pending.store(false, Ordering::Release);
     }
@@ -2419,9 +2423,7 @@ fn flush_due_output_batches(registrations: &[PaneOutputRegistration]) -> Option<
                     .store(false, Ordering::Release);
                 continue;
             };
-            if batch.pending.is_empty() {
-                (false, None)
-            } else if let Some(last_write) = batch.last_write {
+            if let Some(last_write) = batch.last_write {
                 let elapsed = last_write.elapsed();
                 if elapsed >= OUTPUT_BATCH_IDLE {
                     (true, None)
