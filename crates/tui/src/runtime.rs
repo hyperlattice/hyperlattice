@@ -7,7 +7,9 @@ use crate::paths::Paths;
 use crate::prefs::Prefs;
 use crate::prompt_history;
 use crate::theme::{ColorDepth, Theme};
-use crate::{composer, inspector, notices, review, settings, terminal as shell, transcript};
+use crate::{
+    composer, inspector, notices, review, settings, sidebar, terminal as shell, transcript,
+};
 use chrono::Utc;
 use eyre::Result;
 use futures_util::StreamExt;
@@ -95,6 +97,7 @@ pub fn restore_terminal() {
     }
     let _ = execute!(stdout(), DisableBracketedPaste);
     let _ = execute!(stdout(), DisableMouseCapture);
+    let _ = execute!(stdout(), SetTitle("Hyperlattice"));
     let _ = execute!(stdout(), LeaveAlternateScreen);
     let _ = execute!(stdout(), Show);
     let _ = disable_raw_mode();
@@ -239,6 +242,10 @@ fn tick_needs_redraw(state: &AppState, now: chrono::DateTime<Utc>) -> bool {
     if now.timestamp() / 60 != state.model.now.timestamp() / 60 {
         return true;
     }
+    let soon = now + chrono::Duration::milliseconds(TICK.as_millis() as i64);
+    if sidebar::earliest_snooze_deadline(&state.sidebar).is_some_and(|deadline| deadline <= soon) {
+        return true;
+    }
     let frame = |at: chrono::DateTime<Utc>| {
         at.timestamp_millis()
             .div_euclid(transcript::THINKING_FRAME_MS)
@@ -287,6 +294,7 @@ async fn event_loop(
     } = channels;
     let mut shells = HashMap::<shell::PaneId, ShellProcess>::new();
     let mut redraw = true;
+    let mut last_title = "Hyperlattice".to_owned();
     let mut last_draw = None::<Instant>;
     let mut pending = VecDeque::new();
     let mut immediate_redraw = false;
@@ -323,6 +331,11 @@ async fn event_loop(
         immediate_redraw = false;
         if draw_now {
             last_draw = Some(Instant::now());
+            let title = app::window_title(state);
+            if title != last_title {
+                execute!(stdout(), SetTitle(title.as_str()))?;
+                last_title = title;
+            }
             terminal.draw(|frame| app::view(state, frame))?;
             redraw = false;
         }
@@ -367,8 +380,33 @@ async fn event_loop(
                     let _ = engine.send(command);
                     None
                 }
+                Effect::CreateScratchSession { account } => {
+                    let scratch = paths.data.join("scratch");
+                    let id = uuid::Uuid::new_v4().simple().to_string();
+                    let name = format!("{}-{}", Utc::now().format("%Y%m%d-%H%M%S"), &id[..8]);
+                    let cwd = scratch.join(name);
+                    match std::fs::create_dir_all(&cwd) {
+                        Ok(()) => {
+                            let project = hl_engine::history::project_id(&scratch);
+                            let _ = engine.send(EngineCommand::AddProject {
+                                root: scratch.clone(),
+                            });
+                            let _ = engine.send(EngineCommand::CreateSessionIn {
+                                account,
+                                project,
+                                cwd,
+                            });
+                            None
+                        }
+                        Err(error) => Some(format!(
+                            "Could not create scratch folder {}: {error}",
+                            cwd.display()
+                        )),
+                    }
+                }
                 Effect::Launch(launch) => {
                     let result = hand_off(terminal, input, &launch).await;
+                    last_title = "Hyperlattice".to_owned();
                     let _ = engine.send(EngineCommand::LaunchEnded {
                         id: launch.id,
                         success: matches!(result, Ok(true)),
@@ -452,7 +490,9 @@ async fn event_loop(
                     None
                 }
                 Effect::EditInExternalEditor { initial } => {
-                    match edit_in_external_editor(terminal, input, &initial).await {
+                    let result = edit_in_external_editor(terminal, input, &initial).await;
+                    last_title = "Hyperlattice".to_owned();
+                    match result {
                         Ok(Some(text)) => {
                             let _ =
                                 actions.send(Action::Composer(composer::Msg::ExternalEdited(text)));
@@ -597,6 +637,20 @@ async fn event_loop(
                         };
                         let _ =
                             actions.send(Action::Composer(composer::Msg::Files { session, paths }));
+                    });
+                    None
+                }
+                Effect::ValidateAttachmentPaths { session, paths } => {
+                    let actions = actions.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let (existing, missing): (Vec<_>, Vec<_>) =
+                            paths.into_iter().partition(|path| path.exists());
+                        let _ =
+                            actions.send(Action::Composer(composer::Msg::ValidatedAttachments {
+                                session,
+                                existing,
+                                missing,
+                            }));
                     });
                     None
                 }
@@ -795,6 +849,17 @@ fn pty_size(rows: u16, cols: u16) -> PtySize {
     }
 }
 
+fn interactive_shell_args(shell: &Path) -> &'static [&'static str] {
+    let name = shell.file_name();
+    if !cfg!(windows) && name.is_some_and(|name| name == "zsh") {
+        return &["-o", "nopromptsp"];
+    }
+    if cfg!(target_os = "macos") && name.is_some_and(|name| name == "bash") {
+        return &["-l"];
+    }
+    &[]
+}
+
 fn open_shell(
     pane: shell::PaneId,
     cwd: Option<&Path>,
@@ -814,7 +879,10 @@ fn open_shell(
     let program = std::env::var_os(shell_env)
         .filter(|program| !program.is_empty())
         .unwrap_or_else(|| fallback.into());
-    let mut command = CommandBuilder::new(program);
+    let mut command = CommandBuilder::new(&program);
+    for arg in interactive_shell_args(Path::new(&program)) {
+        command.arg(arg);
+    }
     command.env("TERM", "xterm-256color");
     if let Some(cwd) = cwd {
         command.cwd(cwd);
@@ -1072,7 +1140,7 @@ async fn version(provider: ProviderId) -> String {
 }
 
 fn git_command(cwd: &Path) -> std::process::Command {
-    let mut command = std::process::Command::new("git");
+    let mut command = hl_engine::process::git_command();
     command.current_dir(cwd).args([
         "--no-pager",
         "--no-optional-locks",
@@ -1369,7 +1437,7 @@ fn git_patch(cwd: &Path, file: &review::Change) -> Result<String, String> {
 }
 
 fn git_project_files(cwd: &Path, limit: usize) -> Option<Vec<String>> {
-    let mut child = std::process::Command::new("git")
+    let mut child = hl_engine::process::git_command()
         .args([
             "ls-files",
             "--cached",
@@ -2720,6 +2788,25 @@ mod tests {
     }
 
     #[test]
+    fn imminent_snooze_deadlines_make_idle_ticks_significant() {
+        let mut state = testing::booted(80, 24);
+        state.model.status.set_all(hl_core::SessionStatus::Idle);
+        let now = testing::now();
+        state.model.now = now;
+        let session = state.model.active.unwrap();
+        sidebar::snooze(
+            &mut state.sidebar,
+            &state.model,
+            session,
+            Some(now + Duration::milliseconds(300)),
+        );
+        assert!(needs_redraw(
+            &state,
+            &Action::Tick(now + Duration::milliseconds(100))
+        ));
+    }
+
+    #[test]
     fn insignificant_idle_ticks_are_not_applied() {
         let mut state = testing::booted(80, 24);
         state.model.status.set_all(hl_core::SessionStatus::Idle);
@@ -3011,6 +3098,27 @@ mod tests {
         let file = create_prompt_file("secret draft").unwrap();
         let mode = std::fs::metadata(&file).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600, "{mode:o}");
+    }
+
+    #[test]
+    fn interactive_shell_args_match_the_shell_platform_behavior() {
+        assert_eq!(
+            interactive_shell_args(Path::new("/bin/zsh")),
+            if cfg!(windows) {
+                &[][..]
+            } else {
+                &["-o", "nopromptsp"][..]
+            }
+        );
+        assert_eq!(
+            interactive_shell_args(Path::new("/bin/bash")),
+            if cfg!(target_os = "macos") {
+                &["-l"][..]
+            } else {
+                &[][..]
+            }
+        );
+        assert!(interactive_shell_args(Path::new("/bin/sh")).is_empty());
     }
 
     fn test_shell_process() -> (

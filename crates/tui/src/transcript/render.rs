@@ -684,6 +684,17 @@ pub(super) fn rows(
                         None => format!("  ? {}  [y] once [a] always [n] reject", prompt.title),
                     };
                     plain(&mut rows, &text, theme.fg(Role::StatusWaiting), width);
+                    if let Some(detail) = &prompt.detail {
+                        for line in detail.split('\n') {
+                            let line = escape_control_characters(line);
+                            plain(
+                                &mut rows,
+                                &format!("    {line}"),
+                                theme.fg(Role::TextMuted),
+                                width,
+                            );
+                        }
+                    }
                 }
                 Item::Question(prompt) => {
                     let text = match &prompt.answers {
@@ -958,6 +969,19 @@ fn blank() -> Row {
         user_marker: false,
         copy: None,
     }
+}
+
+fn escape_control_characters(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for char in text.chars() {
+        match char {
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            char if char.is_control() => out.push_str(&format!("\\u{:04x}", char as u32)),
+            char => out.push(char),
+        }
+    }
+    out
 }
 
 fn plain(rows: &mut Vec<Row>, text: &str, style: Style, width: u16) {
