@@ -323,6 +323,11 @@ pub struct SpawnArgs {
     pub cwd: Option<PathBuf>,
     #[arg(long)]
     pub keep_open: bool,
+    #[arg(
+        long,
+        help = "Restart this command when the mux server restores the session"
+    )]
+    pub resume: bool,
     #[arg(long)]
     pub shell: Option<String>,
     #[arg(long)]
@@ -352,6 +357,7 @@ impl SpawnArgs {
             argv,
             cwd: self.cwd.as_ref().map(|path| path.display().to_string()),
             keep_open: self.keep_open,
+            resume: self.resume,
             shell: self.shell.clone().filter(|shell| shell != "none"),
             shell_none: self.shell_none.as_deref() == Some("none")
                 || self.shell.as_deref() == Some("none"),
@@ -361,7 +367,7 @@ impl SpawnArgs {
             scrollback: self.scrollback,
             rows: None,
             cols: None,
-            client_terminal: false,
+            stream_output: false,
         }
     }
 }
@@ -879,8 +885,9 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand, connection: ConnectionA
             if json {
                 println!("{}", serde_json::to_string_pretty(&capture)?);
             } else {
-                let bytes =
-                    base64::engine::general_purpose::STANDARD.decode(capture.bytes_base64)?;
+                let bytes = capture
+                    .decode_bytes()
+                    .ok_or_else(|| eyre!("invalid capture encoding"))?;
                 std::io::stdout().write_all(&bytes)?;
                 std::io::stdout().flush()?;
             }
@@ -1913,7 +1920,7 @@ async fn server_command(
             }
         }
         ServerCommand::Stop => {
-            let _ = client.request(Request::ServerStop).await;
+            client.request(Request::ServerStop).await?;
             println!("mux server stopping");
         }
     }
@@ -1953,6 +1960,7 @@ mod tests {
                     ],
                     cwd: None,
                     keep_open: false,
+                    resume: false,
                     shell: None,
                     shell_none: true,
                     interactive: false,
@@ -1961,7 +1969,7 @@ mod tests {
                     scrollback: None,
                     rows: None,
                     cols: None,
-                    client_terminal: false,
+                    stream_output: false,
                 },
             })
             .await
@@ -1987,9 +1995,7 @@ mod tests {
             else {
                 panic!("unexpected response");
             };
-            let text = base64::engine::general_purpose::STANDARD
-                .decode(&capture.bytes_base64)
-                .unwrap();
+            let text = capture.decode_bytes().unwrap();
             String::from_utf8_lossy(&text).into_owned()
         }
         let deadline = Instant::now() + Duration::from_secs(5);
