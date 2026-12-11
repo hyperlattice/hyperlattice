@@ -164,4 +164,32 @@ fn nodes_and_daemon_status_report_the_local_node() {
     assert_eq!(rows[0]["cached"], true);
     assert_eq!(rows[0]["node"]["name"], "integration-mac");
     assert!(rows[0]["probed_at"].is_string());
+
+    let offline_sessions = hyperlattice(
+        home.path(),
+        &["hosts", "sessions", "--json", "--no-autostart"],
+    );
+    assert!(
+        offline_sessions.status.success(),
+        "offline federated session probe failed: {}",
+        String::from_utf8_lossy(&offline_sessions.stderr)
+    );
+
+    let cached_sessions = hyperlattice(home.path(), &["hosts", "sessions", "--cached", "--json"]);
+    assert!(
+        cached_sessions.status.success(),
+        "cached federated sessions failed: {}",
+        String::from_utf8_lossy(&cached_sessions.stderr)
+    );
+    let rows: serde_json::Value = serde_json::from_slice(&cached_sessions.stdout).unwrap();
+    assert_eq!(rows.as_array().unwrap().len(), 1);
+    assert_eq!(rows[0]["cached"], true);
+    assert_eq!(rows[0]["node"]["name"], "integration-mac");
+    assert!(
+        rows[0]["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|session| session["label"] == "global-federation")
+    );
 }

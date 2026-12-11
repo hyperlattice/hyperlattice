@@ -63,6 +63,8 @@ pub enum HostsCommand {
         jobs: usize,
         #[arg(long, help = "Do not start missing mux servers")]
         no_autostart: bool,
+        #[arg(long, help = "Print the last cached federated session topology")]
+        cached: bool,
     },
     #[command(about = "Discover Tailscale peers that may run mux daemons")]
     Discover {
@@ -730,7 +732,7 @@ async fn probe_node_reports(
     Ok(reports.into_iter().map(|(_, report)| report).collect())
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HostSessionsReport {
     pub name: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -741,6 +743,10 @@ pub struct HostSessionsReport {
     pub sessions: Vec<SessionInfo>,
     pub rtt_ms: Option<f64>,
     pub error: Option<String>,
+    #[serde(default)]
+    pub cached: bool,
+    #[serde(default)]
+    pub probed_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 fn offline_sessions_report(
@@ -757,6 +763,8 @@ fn offline_sessions_report(
         sessions: Vec::new(),
         rtt_ms: None,
         error: Some(error),
+        cached: false,
+        probed_at: Some(chrono::Utc::now()),
     }
 }
 
@@ -834,6 +842,8 @@ async fn probe_host_sessions_inner(
         sessions,
         rtt_ms: Some(rtt_ms),
         error: None,
+        cached: false,
+        probed_at: Some(chrono::Utc::now()),
     }
 }
 
@@ -844,11 +854,14 @@ fn print_host_sessions(reports: &[HostSessionsReport], json: bool) -> Result<()>
     }
     println!("HOST\tNODE\tSESSION\tLABEL\tWINDOWS\tPANES\tATTACH");
     for report in reports {
-        let host = if report.aliases.is_empty() {
+        let mut host = if report.aliases.is_empty() {
             report.name.clone()
         } else {
             format!("{}(+{})", report.name, report.aliases.join(","))
         };
+        if report.cached {
+            host = format!("{}(cached {})", host, age_text(report.probed_at));
+        }
         let node = report.node.as_ref().map_or_else(
             || "-".into(),
             |node| format!("{}#{}", node.name, node.id.short()),
@@ -883,6 +896,60 @@ fn print_host_sessions(reports: &[HostSessionsReport], json: bool) -> Result<()>
         }
     }
     Ok(())
+}
+
+fn host_session_cache_file(paths: &Paths) -> std::path::PathBuf {
+    paths.data.join("host-session-cache.json")
+}
+
+fn write_host_session_cache(paths: &Paths, reports: &[HostSessionsReport]) -> Result<()> {
+    let previous: Vec<HostSessionsReport> = std::fs::read(host_session_cache_file(paths))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default();
+    let mut merged = Vec::with_capacity(reports.len());
+    for report in reports {
+        if report.online {
+            merged.push(report.clone());
+            continue;
+        }
+        if let Some(preserved) = previous.iter().find(|candidate| {
+            candidate.online
+                && (candidate.name == report.name || candidate.aliases.contains(&report.name))
+        }) {
+            if !merged
+                .iter()
+                .any(|existing| existing.name == preserved.name)
+            {
+                merged.push(preserved.clone());
+            }
+        } else {
+            merged.push(report.clone());
+        }
+    }
+    std::fs::create_dir_all(&paths.data)?;
+    let bytes = serde_json::to_vec(&merged)?;
+    let tmp = paths.data.join("host-session-cache.json.tmp");
+    std::fs::write(&tmp, bytes)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+    }
+    std::fs::rename(tmp, host_session_cache_file(paths))?;
+    Ok(())
+}
+
+fn cached_host_sessions(paths: &Paths, json: bool) -> Result<Vec<HostSessionsReport>> {
+    let bytes = std::fs::read(host_session_cache_file(paths)).map_err(|_| {
+        eyre!("no cached federated sessions; run `hyperlattice hosts sessions` first")
+    })?;
+    let mut reports: Vec<HostSessionsReport> = serde_json::from_slice(&bytes)?;
+    for report in &mut reports {
+        report.cached = true;
+    }
+    print_host_sessions(&reports, json)?;
+    Ok(reports)
 }
 
 async fn host_sessions(
@@ -934,6 +1001,7 @@ async fn host_sessions(
         }
     }
     let reports = unique;
+    let _ = write_host_session_cache(paths, &reports);
     print_host_sessions(&reports, json)?;
     Ok(reports)
 }
@@ -1062,9 +1130,14 @@ pub async fn run(paths: &Paths, command: HostsCommand) -> Result<()> {
             timeout,
             jobs,
             no_autostart,
+            cached,
         } => {
-            let timeout = parse_nodes_timeout(&timeout)?;
-            host_sessions(paths, json, timeout, jobs, !no_autostart).await?;
+            if cached {
+                cached_host_sessions(paths, json)?;
+            } else {
+                let timeout = parse_nodes_timeout(&timeout)?;
+                host_sessions(paths, json, timeout, jobs, !no_autostart).await?;
+            }
         }
         HostsCommand::Discover { json, online } => discover_tailscale(json, online)?,
     }
