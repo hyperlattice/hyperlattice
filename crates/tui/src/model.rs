@@ -1,5 +1,6 @@
 use crate::prefs::Prefs;
 use crate::transcript::Transcript;
+use crate::ui;
 use chrono::{DateTime, Utc};
 use hashbrown::{HashMap, HashSet};
 use hl_core::{
@@ -151,6 +152,7 @@ pub struct Model {
     pub active: Option<SessionId>,
     pub workspace: Option<ProjectId>,
     pub now: DateTime<Utc>,
+    pub(crate) snapshot_loaded: bool,
     session_order_revision: u64,
     account_revision: u64,
     session_order_cache: SessionOrderCache,
@@ -226,6 +228,7 @@ impl Model {
             active: None,
             workspace: None,
             now,
+            snapshot_loaded: false,
             session_order_revision: 0,
             account_revision: 0,
             session_order_cache: SessionOrderCache::default(),
@@ -280,6 +283,7 @@ impl Model {
                     .collect();
                 self.capabilities = snapshot.capabilities.into_iter().collect();
                 self.workspace = snapshot.workspace;
+                self.snapshot_loaded = true;
                 self.session_order_revision += 1;
                 self.account_revision += 1;
                 self.forget_missing_sessions();
@@ -481,6 +485,7 @@ impl Model {
             EngineEvent::TokenSpendComplete
             | EngineEvent::ContextUpdated(_)
             | EngineEvent::Notice(_)
+            | EngineEvent::SessionBound { .. }
             | EngineEvent::HistoryMatchCounts { .. } => {}
         }
     }
@@ -1001,7 +1006,7 @@ impl Model {
             .collect()
     }
 
-    pub fn usage_summary(&self, account: AccountId) -> String {
+    pub fn usage_summary(&self, account: AccountId, show_remaining: bool) -> String {
         match self.usage.get(&account) {
             None => "no reading yet".into(),
             Some(UsageState::Unavailable(reason)) => reason.clone(),
@@ -1009,7 +1014,10 @@ impl Model {
             Some(state) => state
                 .windows()
                 .iter()
-                .map(|window| format!("{} {:.0}%", window.label, window.used_pct))
+                .map(|window| {
+                    let (pct, suffix) = ui::usage_display(window.used_pct, show_remaining);
+                    format!("{} {pct:.0}% {suffix}", window.label)
+                })
                 .collect::<Vec<_>>()
                 .join("  "),
         }

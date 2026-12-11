@@ -201,6 +201,26 @@ mod tests {
     use super::printable_ascii_len;
 
     #[test]
+    fn shrinking_rows_archives_top_rows_and_keeps_bottom_rows() {
+        let mut parser = crate::Parser::new(3, 20, 10);
+        parser.process(b"one\r\ntwo\r\nthree");
+        parser.screen_mut().set_size(2, 20);
+
+        let scrollback = parser
+            .screen()
+            .scrollback_rows_detailed(0, 20)
+            .map(|(row, _)| row)
+            .collect::<Vec<_>>();
+        assert_eq!(scrollback, vec!["one"]);
+        let visible = parser
+            .screen()
+            .rows_detailed(0, 20)
+            .map(|(row, _)| row)
+            .collect::<Vec<_>>();
+        assert_eq!(visible, vec!["two", "three"]);
+    }
+
+    #[test]
     fn printable_ascii_len_matches_exact_ascii_boundaries() {
         for len in [0, 1, 7, 8, 15, 16, 31, 32, 33, 63, 64, 255] {
             assert_eq!(printable_ascii_len(&vec![b'a'; len]), len);
