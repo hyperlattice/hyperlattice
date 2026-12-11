@@ -86,6 +86,8 @@ pub enum DaemonCommand {
     Run {
         #[arg(long, default_value_t = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))]
         host: IpAddr,
+        #[arg(long, help = "Allow listening on a non-loopback address with a clear-text token")]
+        insecure_listen: bool,
         #[arg(long, default_value_t = remote::DEFAULT_REMOTE_ENGINE_PORT)]
         port: u16,
         #[arg(long)]
@@ -101,6 +103,8 @@ pub enum DaemonCommand {
     Start {
         #[arg(long, default_value_t = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))]
         host: IpAddr,
+        #[arg(long, help = "Allow listening on a non-loopback address with a clear-text token")]
+        insecure_listen: bool,
         #[arg(long, default_value_t = remote::DEFAULT_REMOTE_ENGINE_PORT)]
         port: u16,
         #[arg(long)]
@@ -224,9 +228,20 @@ async fn wait_for_daemon(paths: &Paths, pid: u32) -> Result<DaemonFile> {
     )
 }
 
+fn require_loopback_or_insecure(host: IpAddr, insecure_listen: bool) -> Result<()> {
+    if !host.is_loopback() && !insecure_listen {
+        bail!(
+            "{host} is not a loopback address and the daemon token is sent in clear text; \
+             reach it over an ssh tunnel instead, or pass --insecure-listen to bind it anyway"
+        );
+    }
+    Ok(())
+}
+
 fn start_detached(
     paths: &Paths,
     host: IpAddr,
+    insecure_listen: bool,
     port: u16,
     node_name: Option<&str>,
     tags: &[String],
@@ -263,6 +278,9 @@ fn start_detached(
     }
     if adopt {
         command.arg("--adopt");
+    }
+    if insecure_listen {
+        command.arg("--insecure-listen");
     }
     command
         .stdin(std::process::Stdio::null())
@@ -426,6 +444,7 @@ pub async fn connect_or_start(paths: &Paths, adopt: bool) -> Result<String> {
     let pid = start_detached(
         paths,
         IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        false,
         remote::DEFAULT_REMOTE_ENGINE_PORT,
         None,
         &[],
@@ -960,12 +979,14 @@ pub async fn run(paths: &Paths, adopt: bool, command: DaemonCommand) -> Result<(
     match command {
         DaemonCommand::Run {
             host,
+            insecure_listen,
             port,
             node_name,
             tags,
             mux_proxy,
             adopt: adopt_flag,
         } => {
+            require_loopback_or_insecure(host, insecure_listen)?;
             println!(
                 "running Hyperlattice daemon on {} (data: {})",
                 if port == 0 {
@@ -987,11 +1008,13 @@ pub async fn run(paths: &Paths, adopt: bool, command: DaemonCommand) -> Result<(
         }
         DaemonCommand::Start {
             host,
+            insecure_listen,
             port,
             node_name,
             tags,
             mux_proxy,
         } => {
+            require_loopback_or_insecure(host, insecure_listen)?;
             if let Ok(file) = read_file(paths)
                 && remote::ping_remote(&file.endpoint, &file.token)
                     .await
@@ -1006,6 +1029,7 @@ pub async fn run(paths: &Paths, adopt: bool, command: DaemonCommand) -> Result<(
             let pid = start_detached(
                 paths,
                 host,
+                insecure_listen,
                 port,
                 node_name.as_deref(),
                 &tags,
@@ -1197,6 +1221,16 @@ mod tests {
             }
         }"#;
         assert_eq!(tailscale_dns_names(status), vec!["builder"]);
+    }
+
+    #[test]
+    fn non_loopback_listen_requires_the_insecure_flag() {
+        let public = IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED);
+        let error = require_loopback_or_insecure(public, false).unwrap_err();
+        assert!(error.to_string().contains("not a loopback address"));
+        assert!(require_loopback_or_insecure(public, true).is_ok());
+        let v6 = IpAddr::V6(std::net::Ipv6Addr::LOCALHOST);
+        assert!(require_loopback_or_insecure(v6, false).is_ok());
     }
 
     #[test]
