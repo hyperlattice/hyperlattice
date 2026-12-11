@@ -2057,7 +2057,7 @@ impl Live {
                             page.reset = true;
                             page.speculative_tail = false;
                         }
-                        if !complete && before.is_none() {
+                        if !complete && before.is_none() && (after.is_none() || page.reset) {
                             page = history::bounded_history_page(page);
                         }
                         page
@@ -4171,6 +4171,98 @@ mod tests {
             }
         }
         assert!(!live.cursor_warm_pending.contains_key(&session));
+    }
+
+    #[tokio::test]
+    async fn sync_from_keeps_a_full_chunk_delta_with_an_open_turn_aligned() {
+        let (_data, mut live, mut events, _notices) =
+            test_live(mock_connector(Vec::new(), |_, _| async move {}));
+        let dir = tempfile::tempdir().unwrap();
+        let transcript = dir.path().join("chat.jsonl");
+        let turn = |index: usize| {
+            format!(
+                concat!(
+                    "{{\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"question {index}\"}}]}}}}\n",
+                    "{{\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{{\"type\":\"output_text\",\"text\":\"answer {index}\"}}]}}}}\n"
+                ),
+                index = index
+            )
+        };
+        std::fs::write(&transcript, turn(0)).unwrap();
+        let session = SessionId::random();
+        let account = AccountSlot::CodexMain.id();
+        live.sessions.insert(
+            session,
+            Entry {
+                meta: SessionMeta {
+                    id: session,
+                    account,
+                    project: ProjectId::random(),
+                    title: "sync".into(),
+                    cwd: dir.path().to_owned(),
+                    branch: None,
+                    updated_at: Utc::now(),
+                    archived: false,
+                    worktree: false,
+                    parent: None,
+                },
+                account,
+                native: None,
+                source: Some(Source::Codex(transcript.clone())),
+                fork: None,
+                history_cutoff: None,
+            },
+        );
+
+        live.handle(EngineCommand::LoadHistory { session });
+        while let Some(job) = live.tasks.join_next().await {
+            live.complete(job.unwrap());
+        }
+        let mut initial_seen = false;
+        let first = loop {
+            match events.try_recv() {
+                Ok(EngineEvent::History {
+                    next_seq,
+                    cursor_hash,
+                    ..
+                }) if initial_seen && cursor_hash != 0 => break (next_seq, cursor_hash),
+                Ok(EngineEvent::History { .. }) => initial_seen = true,
+                Ok(_) => continue,
+                Err(error) => panic!("missing initial history: {error}"),
+            }
+        };
+
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&transcript)
+            .unwrap();
+        for index in 1..=150 {
+            write!(file, "{}", turn(index)).unwrap();
+        }
+        drop(file);
+        live.handle(EngineCommand::SyncFrom {
+            session,
+            after: HistoryCursor {
+                seq: first.0,
+                hash: first.1,
+            },
+            limit: 300,
+            tool_content: true,
+            complete: false,
+        });
+        while let Some(job) = live.tasks.join_next().await {
+            live.complete(job.unwrap());
+        }
+        let page = loop {
+            match events.try_recv() {
+                Ok(EngineEvent::History { base_seq, reset, .. }) => break (base_seq, reset),
+                Ok(_) => continue,
+                Err(error) => panic!("missing history delta: {error}"),
+            }
+        };
+        assert!(!page.1);
+        assert_eq!(page.0, first.0);
     }
 
     #[tokio::test]
