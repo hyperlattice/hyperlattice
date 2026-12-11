@@ -230,6 +230,38 @@ fn unidentified_workers_do_not_overwrite_each_others_handoffs() {
 }
 
 #[test]
+fn ownership_round_trips_through_the_cli() {
+    let dir = tempfile::tempdir().unwrap();
+    assert_ok(&context(
+        dir.path(),
+        "worker-a",
+        &[
+            "own",
+            "--run",
+            RUN,
+            "--glob",
+            "crates/engine/**",
+            "--branch",
+            "worker-\u{1b}[31ma",
+        ],
+    ));
+    let output = context(dir.path(), "reader", &["ownership", "--run", RUN, "--json"]);
+    assert_ok(&output);
+    let rows = json_lines(&output);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["worker"], test_worker_id("worker-a"));
+    assert_eq!(rows[0]["label"], "worker-a");
+    assert_eq!(rows[0]["branch"], "worker-\u{1b}[31ma");
+    assert_eq!(rows[0]["globs"][0], "crates/engine/**");
+
+    let human = context(dir.path(), "reader", &["ownership", "--run", RUN]);
+    assert_ok(&human);
+    let stdout = String::from_utf8(human.stdout).unwrap();
+    assert!(!stdout.contains('\u{1b}'), "{stdout}");
+    assert!(stdout.contains('�'), "{stdout}");
+}
+
+#[test]
 fn handoffs_list_bounded_previews_or_stream_full_payloads() {
     let dir = tempfile::tempdir().unwrap();
     let summary = format!("start{}tail", "x".repeat(300));

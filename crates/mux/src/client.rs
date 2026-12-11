@@ -1,4 +1,7 @@
 use crate::model::{Event, PaneId};
+use crate::render::{
+    Snapshot, apply_snapshot_delta, decode_snapshot, decode_snapshot_lz4, decode_snapshot_zstd_with,
+};
 use crate::server::{connect_stream, read_server_file, start_detached};
 use crate::wire::{self, Frame, Request, RequestEnvelope, Response, ResponseEnvelope};
 use bytes::Bytes;
@@ -10,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::io::AsyncWriteExt as _;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::{broadcast, oneshot, watch};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 type PendingRequests = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Response, String>>>>>;
 type TransportReader = Box<dyn AsyncRead + Unpin + Send>;
@@ -22,13 +25,57 @@ struct Transport {
     _child: Option<tokio::process::Child>,
 }
 
+const OUTPUT_QUEUE_FRAMES: usize = 16;
+
+struct OutputHub {
+    subscribers: Mutex<Vec<mpsc::Sender<(String, Bytes)>>>,
+}
+
+impl OutputHub {
+    fn new() -> Self {
+        Self {
+            subscribers: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn subscribe(&self) -> mpsc::Receiver<(String, Bytes)> {
+        let (sender, receiver) = mpsc::channel(OUTPUT_QUEUE_FRAMES);
+        let mut subscribers = self.subscribers.lock().unwrap();
+        subscribers.retain(|sender| !sender.is_closed());
+        subscribers.push(sender);
+        receiver
+    }
+
+    async fn send(&self, pane: &str, bytes: Bytes) {
+        let senders = {
+            let mut subscribers = self.subscribers.lock().unwrap();
+            subscribers.retain(|sender| !sender.is_closed());
+            subscribers.clone()
+        };
+        if senders.is_empty() {
+            return;
+        }
+        let mut failed = false;
+        for sender in senders {
+            failed |= sender.send((pane.to_owned(), bytes.clone())).await.is_err();
+        }
+        if failed {
+            self.subscribers
+                .lock()
+                .unwrap()
+                .retain(|sender| !sender.is_closed());
+        }
+    }
+}
+
 pub struct MuxClient {
     writer: tokio::sync::Mutex<TransportWriter>,
     _transport_child: Option<tokio::process::Child>,
     pending: PendingRequests,
     next: AtomicU64,
     events: broadcast::Sender<Event>,
-    snapshots: watch::Sender<Option<Bytes>>,
+    outputs: Arc<OutputHub>,
+    snapshots: watch::Sender<Option<Snapshot>>,
     _read_task: tokio::task::JoinHandle<()>,
 }
 
@@ -95,6 +142,12 @@ impl MuxClient {
                     token: token.to_owned(),
                     protocol: crate::model::PROTOCOL_VERSION,
                     client: "hyperlattice-cli".into(),
+                    capabilities: vec![
+                        wire::CAPABILITY_SNAPSHOT_LZ4.into(),
+                        wire::CAPABILITY_SNAPSHOT_ZSTD.into(),
+                        wire::CAPABILITY_SNAPSHOT_DELTA.into(),
+                        wire::CAPABILITY_CAPTURE_ZSTD.into(),
+                    ],
                 },
             )?,
         )
@@ -107,11 +160,15 @@ impl MuxClient {
         }
         let pending: PendingRequests = Arc::new(Mutex::new(HashMap::new()));
         let (events, _) = broadcast::channel(256);
+        let outputs = Arc::new(OutputHub::new());
         let (snapshots, _) = watch::channel(None);
         let read_pending = Arc::clone(&pending);
         let read_events = events.clone();
+        let read_outputs = Arc::clone(&outputs);
         let read_snapshots = snapshots.clone();
         let read_task = tokio::spawn(async move {
+            let mut current_snapshot = None;
+            let mut zstd_decompressor = None;
             loop {
                 let frame = match wire::read_frame(&mut reader).await {
                     Ok(Some(frame)) => frame,
@@ -137,7 +194,68 @@ impl MuxClient {
                         }
                     }
                     wire::FRAME_SNAPSHOT => {
-                        read_snapshots.send_replace(Some(frame.payload));
+                        if let Some(snapshot) = decode_snapshot(&frame.payload) {
+                            current_snapshot = Some(snapshot.clone());
+                            read_snapshots.send_replace(Some(snapshot));
+                        }
+                    }
+                    wire::FRAME_SNAPSHOT_LZ4 => {
+                        if let Some(payload) = decode_snapshot_lz4(&frame.payload)
+                            && let Some(snapshot) = decode_snapshot(&payload)
+                        {
+                            current_snapshot = Some(snapshot.clone());
+                            read_snapshots.send_replace(Some(snapshot));
+                        }
+                    }
+                    wire::FRAME_SNAPSHOT_ZSTD => {
+                        if zstd_decompressor.is_none() {
+                            zstd_decompressor = zstd::bulk::Decompressor::new().ok();
+                        }
+                        if let Some(payload) = zstd_decompressor.as_mut().and_then(|decompressor| {
+                            decode_snapshot_zstd_with(decompressor, &frame.payload)
+                        }) && let Some(snapshot) = decode_snapshot(&payload)
+                        {
+                            current_snapshot = Some(snapshot.clone());
+                            read_snapshots.send_replace(Some(snapshot));
+                        }
+                    }
+                    wire::FRAME_SNAPSHOT_DELTA => {
+                        if let Some(next) = current_snapshot
+                            .as_ref()
+                            .and_then(|previous| apply_snapshot_delta(previous, &frame.payload))
+                        {
+                            current_snapshot = Some(next.clone());
+                            read_snapshots.send_replace(Some(next));
+                        }
+                    }
+                    wire::FRAME_SNAPSHOT_DELTA_LZ4 => {
+                        if let Some(delta) = decode_snapshot_lz4(&frame.payload)
+                            && let Some(next) = current_snapshot
+                                .as_ref()
+                                .and_then(|previous| apply_snapshot_delta(previous, &delta))
+                        {
+                            current_snapshot = Some(next.clone());
+                            read_snapshots.send_replace(Some(next));
+                        }
+                    }
+                    wire::FRAME_SNAPSHOT_DELTA_ZSTD => {
+                        if zstd_decompressor.is_none() {
+                            zstd_decompressor = zstd::bulk::Decompressor::new().ok();
+                        }
+                        if let Some(delta) = zstd_decompressor.as_mut().and_then(|decompressor| {
+                            decode_snapshot_zstd_with(decompressor, &frame.payload)
+                        }) && let Some(next) = current_snapshot
+                            .as_ref()
+                            .and_then(|previous| apply_snapshot_delta(previous, &delta))
+                        {
+                            current_snapshot = Some(next.clone());
+                            read_snapshots.send_replace(Some(next));
+                        }
+                    }
+                    wire::FRAME_OUTPUT => {
+                        if let Some((pane, bytes)) = wire::decode_output(&frame.payload) {
+                            read_outputs.send(pane, bytes).await;
+                        }
                     }
                     _ => {}
                 }
@@ -153,6 +271,7 @@ impl MuxClient {
             pending,
             next: AtomicU64::new(1),
             events,
+            outputs,
             snapshots,
             _read_task: read_task,
         })
@@ -208,7 +327,11 @@ impl MuxClient {
         self.events.subscribe()
     }
 
-    pub fn snapshots(&self) -> watch::Receiver<Option<Bytes>> {
+    pub fn outputs(&self) -> mpsc::Receiver<(String, Bytes)> {
+        self.outputs.subscribe()
+    }
+
+    pub fn snapshots(&self) -> watch::Receiver<Option<Snapshot>> {
         self.snapshots.subscribe()
     }
 }

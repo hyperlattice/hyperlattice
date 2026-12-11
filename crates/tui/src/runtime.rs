@@ -6,6 +6,8 @@ use crate::paths::Launch;
 use crate::paths::Paths;
 use crate::prefs::Prefs;
 use crate::prompt_history;
+use crate::remote_shell::{RemoteShell, open_remote_shell};
+use crate::shell_flow::{IO_CHUNK_BYTES, ShellFlow};
 use crate::theme::{ColorDepth, Theme};
 use crate::{
     composer, inspector, notices, review, settings, sidebar, terminal as shell, transcript,
@@ -44,7 +46,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -58,8 +60,6 @@ const MAX_BATCH: usize = 512;
 const FRAME_INTERVAL: Duration = Duration::from_millis(33);
 const INLINE_SHELL_TIMEOUT: Duration = Duration::from_secs(30);
 const INLINE_SHELL_OUTPUT_LIMIT: usize = 64 * 1024;
-const SHELL_OUTPUT_CREDIT: usize = 256 * 1024;
-const IO_CHUNK_BYTES: usize = 32 * 1024;
 const VERIFICATION_SHELL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 static KEYBOARD_ENHANCED: AtomicBool = AtomicBool::new(false);
@@ -587,7 +587,9 @@ async fn event_loop(
                     });
                     result.err()
                 }
-                Effect::Terminal(operation) => shell_operation(&mut shells, actions, operation),
+                Effect::Terminal(operation) => {
+                    shell_operation(&mut shells, actions, paths, operation)
+                }
                 Effect::Review(request) => {
                     let actions = actions.clone();
                     tokio::task::spawn_blocking(move || {
@@ -959,71 +961,6 @@ async fn event_loop(
     }
 }
 
-struct ShellFlowState {
-    credit: usize,
-    closed: bool,
-    buffers: Vec<Vec<u8>>,
-}
-
-struct ShellFlow {
-    state: Mutex<ShellFlowState>,
-    available: Condvar,
-}
-
-impl ShellFlow {
-    fn new() -> Self {
-        Self {
-            state: Mutex::new(ShellFlowState {
-                credit: SHELL_OUTPUT_CREDIT,
-                closed: false,
-                buffers: Vec::new(),
-            }),
-            available: Condvar::new(),
-        }
-    }
-
-    fn take(&self, bytes: usize) -> bool {
-        let mut state = self.state.lock().unwrap();
-        while state.credit < bytes && !state.closed {
-            state = self.available.wait(state).unwrap();
-        }
-        if state.closed {
-            return false;
-        }
-        state.credit -= bytes;
-        true
-    }
-
-    fn buffer(&self) -> Vec<u8> {
-        self.state
-            .lock()
-            .unwrap()
-            .buffers
-            .pop()
-            .unwrap_or_else(|| vec![0; IO_CHUNK_BYTES])
-    }
-
-    fn finish(&self, bytes: Vec<u8>) {
-        let mut state = self.state.lock().unwrap();
-        state.credit = (state.credit + bytes.len()).min(SHELL_OUTPUT_CREDIT);
-        if bytes.len() == IO_CHUNK_BYTES
-            && bytes.capacity() >= IO_CHUNK_BYTES
-            && state.buffers.len() < SHELL_OUTPUT_CREDIT / IO_CHUNK_BYTES
-        {
-            state.buffers.push(bytes);
-        }
-        drop(state);
-        self.available.notify_all();
-    }
-
-    fn close(&self) {
-        let mut state = self.state.lock().unwrap();
-        state.closed = true;
-        drop(state);
-        self.available.notify_all();
-    }
-}
-
 const SHELL_INPUT_QUEUE_CHUNKS: usize = 64;
 const SHELL_INPUT_CHUNK_BYTES: usize = 16 * 1024;
 
@@ -1032,6 +969,7 @@ struct ShellProcess {
     input_queued: Arc<std::sync::atomic::AtomicUsize>,
     killer: Option<Box<dyn ChildKiller + Send + Sync>>,
     master: Option<Box<dyn MasterPty + Send>>,
+    remote: Option<RemoteShell>,
     flow: Arc<ShellFlow>,
     exited: bool,
     drained: bool,
@@ -1040,6 +978,9 @@ struct ShellProcess {
 impl Drop for ShellProcess {
     fn drop(&mut self) {
         self.flow.close();
+        if let Some(remote) = &mut self.remote {
+            remote.close();
+        }
         if let Some(killer) = &mut self.killer {
             let _ = killer.kill();
         }
@@ -1174,6 +1115,7 @@ fn open_shell(
         input_queued,
         killer: Some(killer),
         master: Some(pty.master),
+        remote: None,
         flow,
         exited: false,
         drained: false,
@@ -1183,6 +1125,7 @@ fn open_shell(
 fn shell_operation(
     shells: &mut HashMap<shell::PaneId, ShellProcess>,
     actions: &ActionSender,
+    paths: &Paths,
     operation: shell::Operation,
 ) -> Option<String> {
     match operation {
@@ -1191,21 +1134,61 @@ fn shell_operation(
             cwd,
             rows,
             cols,
-        } => match open_shell(pane, cwd.as_deref(), pty_size(rows, cols), actions) {
-            Ok(process) => {
-                shells.insert(pane, process);
-                None
+            host,
+        } => {
+            if let Some(host) = host {
+                let flow = Arc::new(ShellFlow::new());
+                let remote = open_remote_shell(
+                    pane,
+                    host,
+                    cwd,
+                    rows,
+                    cols,
+                    actions.clone(),
+                    paths.clone(),
+                    SHELL_INPUT_QUEUE_CHUNKS,
+                    Arc::clone(&flow),
+                );
+                let input = remote.input.clone();
+                let input_queued = Arc::clone(&remote.input_queued);
+                shells.insert(
+                    pane,
+                    ShellProcess {
+                        input,
+                        input_queued,
+                        killer: None,
+                        master: None,
+                        remote: Some(remote),
+                        flow,
+                        exited: false,
+                        drained: false,
+                    },
+                );
+                return None;
             }
-            Err(err) => {
-                let _ = actions.send(Action::Terminal(shell::Msg::Exited(pane, None)));
-                Some(format!("Could not start a shell: {err}"))
+            match open_shell(pane, cwd.as_deref(), pty_size(rows, cols), actions) {
+                Ok(process) => {
+                    shells.insert(pane, process);
+                    None
+                }
+                Err(err) => {
+                    let _ = actions.send(Action::Terminal(shell::Msg::Exited(pane, None)));
+                    Some(format!("Could not start a shell: {err}"))
+                }
             }
-        },
-        shell::Operation::Resize { pane, rows, cols } => shells
-            .get(&pane)
-            .and_then(|shell| shell.master.as_ref())
-            .and_then(|master| master.resize(pty_size(rows, cols)).err())
-            .map(|err| format!("Could not resize the shell: {err}")),
+        }
+        shell::Operation::Resize { pane, rows, cols } => {
+            let shell = shells.get(&pane)?;
+            if let Some(remote) = &shell.remote {
+                remote.resize(rows, cols);
+                return None;
+            }
+            shell
+                .master
+                .as_ref()
+                .and_then(|master| master.resize(pty_size(rows, cols)).err())
+                .map(|err| format!("Could not resize the shell: {err}"))
+        }
         shell::Operation::Write { pane, bytes } => {
             if bytes.is_empty() {
                 return None;
@@ -2970,6 +2953,7 @@ fn discover_scripts(cwd: Option<&Path>) -> Vec<inspector::ScriptEntry> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::shell_flow::SHELL_OUTPUT_CREDIT;
     use crate::testing;
     use chrono::Duration;
 
@@ -3450,6 +3434,7 @@ mod tests {
             input_queued: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             killer: None,
             master: None,
+            remote: None,
             flow: Arc::new(ShellFlow::new()),
             exited: false,
             drained: false,
@@ -3462,10 +3447,16 @@ mod tests {
         let (pane, mut shells, receiver) = test_shell_process();
         let (actions, _inbox) = mpsc::unbounded_channel();
         let input = vec![b'x'; 4 * SHELL_INPUT_CHUNK_BYTES + 17];
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config: dir.path().join("config"),
+            data: dir.path().join("data"),
+        };
         assert_eq!(
             shell_operation(
                 &mut shells,
                 &actions,
+                &paths,
                 shell::Operation::Write {
                     pane,
                     bytes: input.clone(),
@@ -3485,10 +3476,16 @@ mod tests {
         let (pane, mut shells, receiver) = test_shell_process();
         let (actions, _inbox) = mpsc::unbounded_channel();
         let input = vec![b'x'; SHELL_INPUT_QUEUE_CHUNKS * SHELL_INPUT_CHUNK_BYTES + 1];
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config: dir.path().join("config"),
+            data: dir.path().join("data"),
+        };
         assert_eq!(
             shell_operation(
                 &mut shells,
                 &actions,
+                &paths,
                 shell::Operation::Write { pane, bytes: input }
             ),
             Some(format!("Shell {} input queue is full", pane.number()))

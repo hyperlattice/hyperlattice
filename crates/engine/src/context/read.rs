@@ -598,6 +598,39 @@ impl ContextStore {
         .collect()
     }
 
+    pub fn fold_ownership<T>(
+        &self,
+        scope: ContextScope,
+        init: T,
+        mut fold: impl FnMut(T, OwnershipRecord) -> T,
+    ) -> Result<T> {
+        let mut statement = self.connection.prepare_cached(
+            "SELECT worker, worker_label, worktree_path, branch, owned_globs_json
+             FROM ownership WHERE scope = ?1 ORDER BY worker",
+        )?;
+        let mut rows = statement.query(params![scope.storage_key()])?;
+        let mut acc = init;
+        while let Some(row) = rows.next()? {
+            let worker: String = row.get(0)?;
+            let label: String = row.get(1)?;
+            let worktree: String = row.get(2)?;
+            let branch: Option<String> = row.get(3)?;
+            let globs: String = row.get(4)?;
+            let globs: Vec<String> = serde_json::from_str(&globs)?;
+            acc = fold(
+                acc,
+                OwnershipRecord {
+                    worker: parse_worker_id(worker)?,
+                    label: WorkerLabel::new(label),
+                    worktree: PathBuf::from(worktree),
+                    branch: branch.map(|branch| shared_text(&branch)),
+                    globs: shared_texts(&globs),
+                },
+            );
+        }
+        Ok(acc)
+    }
+
     pub fn shared_context(&self, scope: ContextScope) -> Result<SharedContext> {
         let (run, project) = match scope {
             ContextScope::Run(run) => (Some(run), None),
