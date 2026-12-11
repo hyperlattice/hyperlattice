@@ -7,18 +7,22 @@ mod fleet;
 mod tail;
 mod types;
 
-pub use acp::{AcpPromptOutcome, AcpSessionEvent, AcpStreamEvent, AcpStreamState, DevinAcpClient};
+pub use acp::{
+    AcpCancellationOutcome, AcpPromptOutcome, AcpPromptSubmission, AcpSessionEvent,
+    AcpSessionStatus, AcpSessionStatusOutcome, AcpStreamEvent, AcpStreamState, AcpStreamUsage,
+    AcpStreamUsageCost, DevinAcpClient,
+};
 pub use backend::{CloudFleetSyncOutcome, CloudWorkerSpawn, DevinCloudBackend};
 pub use cli::{
     CliSpawnResult, CloudCliPrompt, CloudCliSpawnOptions, CommandSpec, DevinCloudCli,
-    extract_session_id, extract_session_url,
+    InteractiveCommandOutcome, extract_session_id, extract_session_url,
 };
 pub use client::{
     CloudError, CloudStreamPromptState, CloudStreamSession, DevinCloudApi, SessionsSyncStats,
     WorkerPollOutcome,
 };
 pub use directory::{CloudSessionDirectory, CloudSessionSummary};
-pub use fleet::CloudFleetDriver;
+pub use fleet::{CloudFleetDriver, CloudUsageCost, CloudWorkerUsage};
 pub use tail::{
     CloudWorkerCache, CloudWorkerCacheSet, MessagePageMetadata, MessagePageParser,
     MessageParseError, MessageTail, TailMessage, TailStats, WorkerStatusSnapshot,
