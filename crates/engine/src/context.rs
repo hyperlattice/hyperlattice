@@ -153,7 +153,9 @@ struct PreambleBrief {
 pub(super) fn sanitize_preamble_text(text: &str) -> String {
     text.chars()
         .map(|character| {
-            if character.is_control() {
+            if character == '\u{2028}' || character == '\u{2029}' {
+                ' '
+            } else if character.is_control() {
                 '\u{fffd}'
             } else {
                 character
@@ -2639,6 +2641,32 @@ mod tests {
             store.updates_since(scope(), 0, 10).unwrap()[0].kind,
             ContextUpdateKind::Ownership
         );
+    }
+
+    #[test]
+    fn preamble_text_replaces_unicode_line_separators() {
+        assert_eq!(
+            sanitize_preamble_text("start\u{2028}middle\u{2029}end"),
+            "start middle end"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_ownership_worktrees_are_rejected() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let (_dir, mut store) = store();
+        let (worker, label) = labeled_worker("worker-a");
+        let ownership = OwnershipRecord {
+            worker,
+            label,
+            worktree: PathBuf::from(std::ffi::OsString::from_vec(vec![b'/', 0xff])),
+            branch: None,
+            globs: vec!["crates/**".into()],
+        };
+        assert!(store.set_ownership(scope(), &ownership).is_err());
+        assert!(store.ownership(scope()).unwrap().is_empty());
     }
 
     #[test]
