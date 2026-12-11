@@ -3379,6 +3379,35 @@ mod tests {
     }
 
     #[test]
+    fn remote_node_identity_replaces_the_alias_in_the_pane_badge() {
+        let mut state = booted(160, 34);
+        let effects = update(
+            &mut state,
+            Action::Command(crate::commands::Command::with_arg(
+                "terminal.spawn",
+                "--node builder",
+            )),
+        );
+        let pane = effects
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::Terminal(Operation::Spawn { pane, .. }) => Some(*pane),
+                _ => None,
+            })
+            .unwrap();
+        update(
+            &mut state,
+            Action::Terminal(Msg::Node {
+                pane,
+                host: "builder-node".into(),
+            }),
+        );
+        let rendered = render(&state);
+        assert!(rendered.contains("[builder-node]"), "{rendered}");
+        assert!(!rendered.contains("[builder]"), "{rendered}");
+    }
+
+    #[test]
     fn splitting_a_remote_shell_inherits_its_host() {
         let mut state = booted(160, 34);
         update(

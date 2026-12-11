@@ -114,6 +114,7 @@ async fn main() {
         ping_floor = ping_floor.min(started.elapsed());
     }
     let mut outputs = client.outputs();
+    let fill_started = Instant::now();
     let Response::CreatedSession(created) = client
         .request(Request::NewSession {
             label: Some("stream-resume-bench".into()),
@@ -129,6 +130,7 @@ async fn main() {
     let session = created.session_id.to_string();
 
     let mut position = 0_u64;
+    let mut output_frames = 0_usize;
     let mut text = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(10);
     while !text
@@ -147,6 +149,7 @@ async fn main() {
             continue;
         }
         position = end;
+        output_frames += 1;
         text.extend_from_slice(&bytes);
         if text.len() > 4096 {
             let keep = text.split_off(text.len() - 1024);
@@ -196,7 +199,10 @@ async fn main() {
             }
         }
     }
-    println!("rounds={rounds} missed-bytes={missed_bytes} output-end={position}");
+    println!(
+        "rounds={rounds} missed-bytes={missed_bytes} output-end={position} fill-time={:?} frames={output_frames}",
+        fill_started.elapsed()
+    );
     println!("request-floor ping={ping_floor:?}");
     println!(
         "remote-scrollback-memory retained={}B active=0B total-parser 2000-rows={}B 0-rows={}B reduction={:.1}x",
@@ -212,6 +218,25 @@ async fn main() {
         std::hint::black_box(zstd::bulk::decompress(&compressed_sample, journal_len).unwrap());
         decompress_floor = decompress_floor.min(started.elapsed());
     }
+    let mut compress_floor = Duration::MAX;
+    for _ in 0..rounds.min(100) {
+        let started = Instant::now();
+        std::hint::black_box(zstd::bulk::compress(journal_sample, 1).unwrap());
+        compress_floor = compress_floor.min(started.elapsed());
+    }
+    let mut parser_floor = Duration::MAX;
+    for _ in 0..rounds.min(20) {
+        let started = Instant::now();
+        let mut parser = vt100::Parser::new(24, 80, 0);
+        parser.process(&parser_output);
+        std::hint::black_box(parser.screen().contents());
+        parser_floor = parser_floor.min(started.elapsed());
+    }
+    println!(
+        "vt100-parse-floor {}B={parser_floor:?}",
+        parser_output.len()
+    );
+    println!("zstd-compress-floor {journal_len}B={compress_floor:?}");
     println!("zstd-decompress-floor {journal_len}B={decompress_floor:?}");
     println!(
         "remote-journal-memory logical={}B compressed~={}B reduction={:.1}x combined-reduction={:.1}x",

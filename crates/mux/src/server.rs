@@ -3031,6 +3031,68 @@ fn rss_bytes() -> Option<u64> {
     }
 }
 
+fn coalesce_output_frame(
+    first: Frame,
+    outgoing_rx: &mut mpsc::Receiver<Frame>,
+) -> (Frame, Option<Frame>) {
+    const MAX_BATCH_BYTES: usize = 32 * 1024;
+
+    if first.kind != wire::FRAME_OUTPUT {
+        return (first, None);
+    }
+    let Some((pane, mut end, bytes)) =
+        wire::decode_output(&first.payload).map(|(pane, end, bytes)| (pane.to_owned(), end, bytes))
+    else {
+        return (first, None);
+    };
+    if bytes.is_empty() {
+        return (first, None);
+    }
+    let mut total = bytes.len();
+    let mut parts = vec![bytes];
+    let mut pending = None;
+    while total < MAX_BATCH_BYTES {
+        let Ok(next) = outgoing_rx.try_recv() else {
+            break;
+        };
+        if next.kind != wire::FRAME_OUTPUT {
+            pending = Some(next);
+            break;
+        }
+        let decoded = wire::decode_output(&next.payload)
+            .map(|(pane, end, bytes)| (pane.to_owned(), end, bytes));
+        let compatible = decoded
+            .as_ref()
+            .is_some_and(|(next_pane, next_end, next_bytes)| {
+                let next_start = next_end.saturating_sub(next_bytes.len() as u64);
+                !next_bytes.is_empty()
+                    && *next_pane == pane
+                    && next_start == end
+                    && total + next_bytes.len() <= MAX_BATCH_BYTES
+            });
+        if !compatible {
+            pending = Some(next);
+            break;
+        }
+        let (_, next_end, next_bytes) = decoded.expect("compatible output frame");
+        end = next_end;
+        total += next_bytes.len();
+        parts.push(next_bytes);
+    }
+    if parts.len() == 1 {
+        return (first, pending);
+    }
+    let part_refs = parts.iter().map(|part| part.as_ref()).collect::<Vec<_>>();
+    let pane_id: PaneId = pane.parse().expect("pane ids parse");
+    (
+        Frame {
+            kind: wire::FRAME_OUTPUT,
+            payload: wire::encode_output_parts(&pane_id, end, &part_refs),
+        },
+        pending,
+    )
+}
+
 async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result<()> {
     stream.set_nodelay(true)?;
     let (reader, mut writer) = tokio::io::split(stream);
@@ -3089,7 +3151,13 @@ async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result
 
     let (outgoing, mut outgoing_rx) = mpsc::channel::<Frame>(256);
     let writer_task = tokio::spawn(async move {
-        while let Some(frame) = outgoing_rx.recv().await {
+        let mut pending = None;
+        while let Some(frame) = match pending.take() {
+            Some(frame) => Some(frame),
+            None => outgoing_rx.recv().await,
+        } {
+            let (frame, next_pending) = coalesce_output_frame(frame, &mut outgoing_rx);
+            pending = next_pending;
             if wire::write_frame(&mut writer, &frame).await.is_err() {
                 break;
             }
@@ -8110,6 +8178,45 @@ mod tests {
                 .flat_map(|part| part.iter())
                 .all(|byte| *byte == b'b')
         );
+    }
+
+    #[test]
+    fn output_frames_coalesce_only_contiguous_bytes() {
+        let pane: PaneId = "pane:test".parse().unwrap();
+        let first = Frame {
+            kind: wire::FRAME_OUTPUT,
+            payload: wire::encode_output(&pane, 3, b"abc"),
+        };
+        let (sender, mut receiver) = mpsc::channel(4);
+        sender
+            .try_send(Frame {
+                kind: wire::FRAME_OUTPUT,
+                payload: wire::encode_output(&pane, 6, b"def"),
+            })
+            .unwrap();
+        let (merged, pending) = coalesce_output_frame(first, &mut receiver);
+        assert!(pending.is_none());
+        let (id, end, bytes) = wire::decode_output(&merged.payload).unwrap();
+        assert_eq!(id, pane.as_str());
+        assert_eq!(end, 6);
+        assert_eq!(&bytes[..], b"abcdef");
+
+        let first = Frame {
+            kind: wire::FRAME_OUTPUT,
+            payload: wire::encode_output(&pane, 3, b"abc"),
+        };
+        let (sender, mut receiver) = mpsc::channel(4);
+        sender
+            .try_send(Frame {
+                kind: wire::FRAME_OUTPUT,
+                payload: wire::encode_output(&pane, 8, b"skipped"),
+            })
+            .unwrap();
+        let (merged, pending) = coalesce_output_frame(first, &mut receiver);
+        let (_, end, bytes) = wire::decode_output(&merged.payload).unwrap();
+        assert_eq!(end, 3);
+        assert_eq!(&bytes[..], b"abc");
+        assert!(pending.is_some());
     }
 
     #[test]
