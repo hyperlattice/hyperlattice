@@ -137,6 +137,13 @@ pub enum DaemonCommand {
         #[arg(long)]
         json: bool,
     },
+    #[command(about = "Discover running Hyperlattice daemons on SSH config hosts")]
+    Discover {
+        #[arg(long, help = "Register discovered daemons as federated peers")]
+        add: bool,
+        #[arg(long)]
+        json: bool,
+    },
     #[command(subcommand, about = "Manage federated remote daemon peers")]
     Peer(PeerCommand),
     #[command(about = "Stop the distributed Hyperlattice daemon")]
@@ -416,6 +423,158 @@ pub async fn connect_or_start(paths: &Paths, adopt: bool) -> Result<String> {
         adopt,
     )?;
     Ok(wait_for_daemon(paths, pid).await?.endpoint)
+}
+
+#[derive(Clone, Debug)]
+struct DiscoveredPeer {
+    name: String,
+    endpoint: String,
+    token: String,
+    node: NodeId,
+    node_name: String,
+    sessions: usize,
+    active_turns: usize,
+    providers: Vec<String>,
+}
+
+fn ssh_config_hostnames(input: &str) -> Vec<String> {
+    let mut hosts = Vec::new();
+    for line in input.lines() {
+        let line = line.split_once('#').map_or(line, |(line, _)| line).trim();
+        let mut parts = line.split_whitespace();
+        if !parts
+            .next()
+            .is_some_and(|keyword| keyword.eq_ignore_ascii_case("host"))
+        {
+            continue;
+        }
+        for pattern in parts {
+            if pattern.contains('*')
+                || pattern.contains('?')
+                || pattern.starts_with('!')
+                || !valid_peer_name(pattern)
+            {
+                continue;
+            }
+            hosts.push(pattern.to_owned());
+        }
+    }
+    hosts.sort();
+    hosts.dedup();
+    hosts
+}
+
+fn discovered_ssh_hosts() -> Vec<String> {
+    let Some(home) = std::env::var_os("HOME") else {
+        return Vec::new();
+    };
+    std::fs::read_to_string(PathBuf::from(home).join(".ssh/config"))
+        .map(|config| ssh_config_hostnames(&config))
+        .unwrap_or_default()
+}
+
+async fn probe_ssh_daemon(name: String) -> Option<DiscoveredPeer> {
+    let endpoint = format!("ssh://{name}");
+    let token = remote::discover_ssh_token(&endpoint).await.ok()?;
+    let hello = remote::ping_remote(&endpoint, &token).await.ok()?;
+    let EngineServerFrame::HelloOk {
+        node,
+        node_name,
+        capabilities,
+        load,
+        ..
+    } = hello
+    else {
+        return None;
+    };
+    Some(DiscoveredPeer {
+        name,
+        endpoint,
+        token,
+        node,
+        node_name,
+        sessions: load.sessions,
+        active_turns: load.active_turns,
+        providers: capabilities.providers,
+    })
+}
+
+async fn discover_ssh_daemons(paths: &Paths, add: bool, json_output: bool) -> Result<()> {
+    use futures_util::StreamExt as _;
+
+    let hosts = discovered_ssh_hosts();
+    if hosts.is_empty() {
+        println!("no SSH host aliases found in ~/.ssh/config");
+        return Ok(());
+    }
+    let mut discovered: Vec<_> =
+        futures_util::stream::iter(hosts.into_iter().map(probe_ssh_daemon))
+            .buffer_unordered(8)
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .flatten()
+            .collect();
+    discovered.sort_by(|a, b| a.name.cmp(&b.name));
+    let mut peers = load_peers(paths);
+    let existing: std::collections::HashSet<_> =
+        peers.iter().map(|peer| peer.name.clone()).collect();
+    let mut added = 0_usize;
+    if add {
+        for peer in &discovered {
+            if existing.contains(&peer.name) {
+                continue;
+            }
+            peers.push(DaemonPeer {
+                name: peer.name.clone(),
+                endpoint: peer.endpoint.clone(),
+                token: peer.token.clone(),
+            });
+            added += 1;
+        }
+        peers.sort_by(|a, b| a.name.cmp(&b.name));
+        if added > 0 {
+            save_peers(paths, &peers)?;
+        }
+    }
+    if json_output {
+        let output: Vec<_> = discovered
+            .iter()
+            .map(|peer| {
+                json!({
+                    "name": peer.name,
+                    "endpoint": peer.endpoint,
+                    "node": peer.node,
+                    "node_name": peer.node_name,
+                    "sessions": peer.sessions,
+                    "active_turns": peer.active_turns,
+                    "providers": peer.providers,
+                    "registered": existing.contains(&peer.name) || add,
+                })
+            })
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&output)?);
+    } else {
+        println!("NAME	ENDPOINT	NODE	SESSIONS	ACTIVE	PROVIDERS");
+        for peer in &discovered {
+            println!(
+                "{}	{}	{}	{}	{}	{}",
+                peer.name,
+                peer.endpoint,
+                peer.node_name,
+                peer.sessions,
+                peer.active_turns,
+                peer.providers.join(",")
+            );
+        }
+        if discovered.is_empty() {
+            println!("no running Hyperlattice daemons discovered");
+        }
+        if add {
+            println!("added {added} daemon peers");
+        }
+    }
+    Ok(())
 }
 
 fn valid_peer_name(name: &str) -> bool {
@@ -829,6 +988,7 @@ pub async fn run(paths: &Paths, adopt: bool, command: DaemonCommand) -> Result<(
             println!("{endpoint}");
             Ok(())
         }
+        DaemonCommand::Discover { add, json } => discover_ssh_daemons(paths, add, json).await,
         DaemonCommand::Peer(command) => run_peer(paths, command).await,
         DaemonCommand::Stop => {
             let file = read_file(paths)?;
@@ -842,6 +1002,22 @@ pub async fn run(paths: &Paths, adopt: bool, command: DaemonCommand) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ssh_config_discovery_accepts_literal_host_aliases() {
+        let hosts = ssh_config_hostnames(
+            r#"
+            Host builder gpu-1 *.example.com !bastion wild?
+                HostName builder.example.com
+            # Host ignored
+            Host builder duplicate
+            Include ~/.ssh/config.d/*
+            Host
+            Host bad%host
+            "#,
+        );
+        assert_eq!(hosts, vec!["builder", "duplicate", "gpu-1"]);
+    }
 
     #[test]
     fn daemon_peers_provide_unified_mux_endpoints() {
