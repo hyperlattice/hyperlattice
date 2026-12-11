@@ -55,6 +55,7 @@ pub enum PaneConnection {
     Connecting,
     Live,
     Reconnecting,
+    Syncing,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2161,6 +2162,7 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
     let connection = match shell.connection {
         PaneConnection::Connecting => " · connecting…",
         PaneConnection::Reconnecting => " · reconnecting…",
+        PaneConnection::Syncing => " · resyncing…",
         PaneConnection::Live | PaneConnection::Local => "",
     };
     let title = format!(
@@ -2270,6 +2272,7 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
             let connection_note = match pane.connection {
                 PaneConnection::Connecting => " · connecting…",
                 PaneConnection::Reconnecting => " · reconnecting…",
+                PaneConnection::Syncing => " · resyncing…",
                 PaneConnection::Live | PaneConnection::Local => "",
             };
             let ended_note = if pane.ended { " · exited" } else { "" };
@@ -2286,7 +2289,7 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
                 theme.pair(Role::Error, Role::HeaderBg)
             } else if matches!(
                 pane.connection,
-                PaneConnection::Connecting | PaneConnection::Reconnecting
+                PaneConnection::Connecting | PaneConnection::Reconnecting | PaneConnection::Syncing
             ) {
                 theme.pair(Role::Warning, Role::HeaderBg)
             } else {

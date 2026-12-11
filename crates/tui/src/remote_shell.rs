@@ -429,6 +429,10 @@ async fn resync_remote(
     connection: &RemoteConnection,
     actions: &ActionSender,
 ) -> Option<u64> {
+    let _ = actions.send(Action::Terminal(shell::Msg::Connection {
+        pane,
+        connection: shell::PaneConnection::Syncing,
+    }));
     let response = tokio::time::timeout(
         Duration::from_secs(2),
         client.request(Request::StreamPane {
@@ -446,6 +450,10 @@ async fn resync_remote(
     let bytes = decode_capture_bytes(&baseline).ok()?;
     let output_offset = baseline.output_offset?;
     let _ = actions.send(Action::Terminal(shell::Msg::Resync { pane, bytes }));
+    let _ = actions.send(Action::Terminal(shell::Msg::Connection {
+        pane,
+        connection: shell::PaneConnection::Live,
+    }));
     Some(output_offset)
 }
 
@@ -584,6 +592,7 @@ mod tests {
                     ],
                     cwd: None,
                     keep_open: true,
+                    resume: false,
                     shell: None,
                     shell_none: true,
                     interactive: false,

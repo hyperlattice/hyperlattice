@@ -2340,7 +2340,15 @@ async fn handle_request(
     client_id: String,
 ) -> Result<Response> {
     let updates_session_store = request_updates_session_store(&op);
-    let response = handle_request_inner(Arc::clone(&state), op, outgoing, output_lz4).await;
+    let response = handle_request_inner(
+        Arc::clone(&state),
+        op,
+        outgoing,
+        output_lz4,
+        output_v2,
+        client_id,
+    )
+    .await;
     if updates_session_store && response.is_ok() {
         state.note_persistent_mutation();
     }
@@ -2352,6 +2360,8 @@ async fn handle_request_inner(
     op: Request,
     outgoing: mpsc::Sender<Frame>,
     output_lz4: bool,
+    output_v2: bool,
+    client_id: String,
 ) -> Result<Response> {
     let output_subscriber = || OutputSubscriber {
         id: client_id.clone(),
@@ -2801,7 +2811,7 @@ fn spawn_process_with_id(
     rows: u16,
     cols: u16,
     id: PaneId,
-    stream_output: Option<mpsc::Sender<Frame>>,
+    stream_output: Option<OutputSubscriber>,
 ) -> Result<Arc<PaneHandle>> {
     let pty = native_pty_system()
         .openpty(PtySize {

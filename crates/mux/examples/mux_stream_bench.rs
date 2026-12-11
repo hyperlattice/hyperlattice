@@ -19,6 +19,7 @@ fn output_spawn(scrollback: usize, lines: usize, burst: bool, stream_output: boo
         argv: vec!["python3".into(), "-c".into(), script],
         cwd: None,
         keep_open: true,
+        resume: false,
         shell: None,
         shell_none: true,
         interactive: false,
