@@ -276,6 +276,7 @@ async fn connect_remote(
                 rows: Some(rows),
                 cols: Some(cols),
                 stream_output: true,
+                resume: false,
             },
         })
         .await?

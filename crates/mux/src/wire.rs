@@ -265,6 +265,8 @@ pub struct SpawnRequest {
     pub argv: Vec<String>,
     pub cwd: Option<String>,
     pub keep_open: bool,
+    #[serde(default)]
+    pub resume: bool,
     pub shell: Option<String>,
     pub shell_none: bool,
     pub interactive: bool,
