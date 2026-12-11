@@ -65,6 +65,15 @@ impl From<rusqlite::types::FromSqlError> for ContextError {
 pub(super) const PREAMBLE_HANDOFF_LIMIT: usize = 3;
 pub(super) const PREAMBLE_PROJECTION_PREVIEW_BYTES: usize = 4096;
 
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct HandoffPreview {
+    pub worker: WorkerId,
+    pub label: WorkerLabel,
+    pub verification_status: VerificationStatus,
+    pub summary_preview: String,
+    pub updated_at: chrono::DateTime<chrono::Utc>,
+}
+
 pub(super) fn deterministic_worker_id(label: &WorkerLabel) -> WorkerId {
     WorkerId(uuid::Uuid::new_v5(
         &uuid::Uuid::NAMESPACE_URL,

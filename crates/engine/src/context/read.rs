@@ -528,6 +528,48 @@ impl ContextStore {
         .collect()
     }
 
+    pub fn fold_handoffs<T>(
+        &self,
+        scope: ContextScope,
+        limit: usize,
+        init: T,
+        mut fold: impl FnMut(T, HandoffRecord) -> T,
+    ) -> Result<T> {
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let mut statement = self.connection.prepare_cached(
+            "SELECT worker, summary, changed_files_json, branch, verification_status,
+                    open_questions_json, updated_at
+             FROM handoffs WHERE scope = ?1
+             ORDER BY updated_at DESC, worker
+             LIMIT ?2",
+        )?;
+        let mut rows = statement.query(params![scope.storage_key(), limit])?;
+        let mut acc = init;
+        while let Some(row) = rows.next()? {
+            let worker: String = row.get(0)?;
+            let summary: String = row.get(1)?;
+            let files: String = row.get(2)?;
+            let branch: Option<String> = row.get(3)?;
+            let status: String = row.get(4)?;
+            let questions: String = row.get(5)?;
+            let updated_at: i64 = row.get(6)?;
+            let open_questions: Vec<String> = serde_json::from_str(&questions)?;
+            acc = fold(
+                acc,
+                HandoffRecord {
+                    worker: parse_worker_id(worker)?,
+                    summary: shared_text(&summary),
+                    changed_files: serde_json::from_str(&files)?,
+                    branch: branch.map(|branch| shared_text(&branch)),
+                    verification_status: parse_status(&status)?,
+                    open_questions: shared_texts(&open_questions),
+                    updated_at: time(updated_at),
+                },
+            );
+        }
+        Ok(acc)
+    }
+
     pub fn ownership(&self, scope: ContextScope) -> Result<Vec<OwnershipRecord>> {
         let mut statement = self.connection.prepare_cached(
             "SELECT worker, worker_label, worktree_path, branch, owned_globs_json
@@ -1791,24 +1833,33 @@ impl ContextStore {
         &self,
         scope: ContextScope,
         limit: usize,
-    ) -> Result<Vec<(String, VerificationStatus, String)>> {
+    ) -> Result<Vec<HandoffPreview>> {
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         let mut statement = self.connection.prepare_cached(
-            "SELECT worker_label, verification_status, summary_preview
+            "SELECT worker, worker_label, verification_status, summary_preview, updated_at
              FROM handoffs
              WHERE scope = ?1
              ORDER BY updated_at DESC, worker
              LIMIT ?2",
         )?;
-        let rows = statement.query_map(params![scope.storage_key(), limit as i64], |row| {
+        let rows = statement.query_map(params![scope.storage_key(), limit], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, i64>(4)?,
             ))
         })?;
         rows.map(|row| {
-            let (worker, status, summary) = row?;
-            Ok((worker, parse_status(&status)?, inline_text(&summary)))
+            let (worker, label, status, summary, updated_at) = row?;
+            Ok(HandoffPreview {
+                worker: parse_worker_id(worker)?,
+                label: WorkerLabel::new(label),
+                verification_status: parse_status(&status)?,
+                summary_preview: inline_text(&summary),
+                updated_at: time(updated_at),
+            })
         })
         .collect()
     }

@@ -239,6 +239,20 @@ pub enum ContextCommand {
         #[arg(long, help = "Print machine-readable JSON")]
         json: bool,
     },
+    #[command(about = "List structured worker handoffs")]
+    Handoffs {
+        #[command(flatten)]
+        scope: ContextScopeArgs,
+        #[arg(long, help = "Print newline-delimited JSON")]
+        json: bool,
+        #[arg(
+            long,
+            help = "Stream complete handoff payloads instead of bounded previews"
+        )]
+        full: bool,
+        #[arg(long, default_value_t = 100, help = "Maximum handoffs to print")]
+        limit: usize,
+    },
     #[command(about = "Watch shared context updates")]
     Watch {
         #[command(flatten)]
@@ -536,6 +550,12 @@ pub fn run(data_dir: PathBuf, command: ContextCommand) -> Result<()> {
         } => commands::handoff(
             &mut store, scope, summary, files, branch, status, questions, worker, worker_id, json,
         ),
+        ContextCommand::Handoffs {
+            scope,
+            json,
+            full,
+            limit,
+        } => commands::handoffs(&mut store, scope, json, full, limit),
         ContextCommand::Watch {
             scope,
             json,

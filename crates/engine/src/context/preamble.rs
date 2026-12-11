@@ -89,11 +89,12 @@ impl ContextStore {
             let handoffs = self.handoff_previews(scope, PREAMBLE_HANDOFF_LIMIT)?;
             if !handoffs.is_empty() {
                 output.push("Recent handoffs:\n");
-                for (worker, status, summary) in handoffs {
+                for handoff in handoffs {
                     output.push(&format!(
-                        "- {} [{}]: {summary}\n",
-                        sanitize_preamble_text(&worker),
-                        status_name(status)
+                        "- {} [{}]: {}\n",
+                        sanitize_preamble_text(&handoff.label.to_string()),
+                        status_name(handoff.verification_status),
+                        handoff.summary_preview
                     ));
                 }
             }

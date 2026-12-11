@@ -359,6 +359,72 @@ pub(super) fn handoff(
     Ok(())
 }
 
+pub(super) fn handoffs(
+    store: &mut ContextStore,
+    scope: ContextScopeArgs,
+    json: bool,
+    full: bool,
+    limit: usize,
+) -> Result<()> {
+    let scope = scope.resolve()?;
+    if limit == 0 {
+        bail!("--limit must be at least 1");
+    }
+    if full {
+        let written = store
+            .fold_handoffs(
+                scope,
+                limit,
+                Ok(()),
+                |result: std::io::Result<()>, handoff| {
+                    result.and_then(|()| {
+                        let stdout = std::io::stdout();
+                        let mut out = stdout.lock();
+                        if json {
+                            serde_json::to_writer(&mut out, &handoff)
+                                .map_err(std::io::Error::other)?;
+                            out.write_all(b"\n")?;
+                            out.flush()
+                        } else {
+                            writeln!(
+                                out,
+                                "{}\t{}\t{}",
+                                terminal_safe(&handoff.worker.to_string()),
+                                handoff.verification_status.slug(),
+                                terminal_safe(&handoff.summary)
+                            )
+                        }
+                    })
+                },
+            )
+            .map_err(|error| eyre!("{error}"))?;
+        written?;
+    } else {
+        let stdout = std::io::stdout();
+        let mut out = stdout.lock();
+        for handoff in store
+            .handoff_previews(scope, limit)
+            .map_err(|error| eyre!("{error}"))?
+        {
+            if json {
+                serde_json::to_writer(&mut out, &handoff)?;
+                out.write_all(b"\n")?;
+            } else {
+                writeln!(
+                    out,
+                    "{}\t{}\t{}\t{}",
+                    terminal_safe(&handoff.label.to_string()),
+                    handoff.verification_status.slug(),
+                    terminal_safe(&handoff.summary_preview),
+                    handoff.updated_at.to_rfc3339()
+                )?;
+            }
+        }
+        out.flush()?;
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn watch(
     store: &mut ContextStore,
