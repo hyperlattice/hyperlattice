@@ -467,36 +467,38 @@ async fn event_loop(
     let refresh_actions = actions.clone();
     tokio::spawn(async move {
         loop {
-            if crate::hosts::has_registered_hosts(&refresh_paths)
-                && crate::hosts::registered_node_cache_stale(&refresh_paths)
-            {
-                let node_refresh = crate::hosts::refresh_node_cache(&refresh_paths);
-                let session_refresh = crate::hosts::refresh_host_session_cache(&refresh_paths);
-                let _ = tokio::join!(node_refresh, session_refresh);
-            } else {
-                let _ = crate::hosts::refresh_host_session_cache(&refresh_paths).await;
-            }
+            let _ = crate::hosts::refresh_topology_caches(&refresh_paths).await;
             if let Ok(reports) = crate::hosts::read_host_session_cache(&refresh_paths) {
                 let now = Utc::now();
-                let choices = reports
-                    .into_iter()
-                    .flat_map(|report| {
-                        let age_seconds = report
-                            .probed_at
-                            .map(|probed_at| (now - probed_at).num_seconds().max(0) as u64);
-                        let host = report.name;
-                        report
-                            .sessions
-                            .into_iter()
-                            .map(move |session| shell::RemoteSessionChoice {
-                                host: host.clone(),
-                                session: session.id.short().to_owned(),
-                                label: session.label,
-                                panes: session.panes,
-                                age_seconds,
-                            })
-                    })
-                    .collect();
+                let mut choices = Vec::new();
+                for report in reports {
+                    let age_seconds = report
+                        .probed_at
+                        .map(|probed_at| (now - probed_at).num_seconds().max(0) as u64);
+                    for session in report.sessions {
+                        let session_id = session.id.to_string();
+                        choices.push(shell::RemoteSessionChoice {
+                            host: report.name.clone(),
+                            session: session_id.clone(),
+                            pane: None,
+                            label: session.label.clone(),
+                            panes: session.panes,
+                            age_seconds,
+                        });
+                        if session.panes > 1 {
+                            for pane in session.pane_ids {
+                                choices.push(shell::RemoteSessionChoice {
+                                    host: report.name.clone(),
+                                    session: session_id.clone(),
+                                    pane: Some(pane.to_string()),
+                                    label: session.label.clone(),
+                                    panes: session.panes,
+                                    age_seconds,
+                                });
+                            }
+                        }
+                    }
+                }
                 let _ = refresh_actions.send(Action::Terminal(shell::Msg::RemoteSessions(choices)));
             }
             tokio::time::sleep(std::time::Duration::from_secs(120)).await;

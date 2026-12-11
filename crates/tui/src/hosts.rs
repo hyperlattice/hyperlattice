@@ -3,6 +3,8 @@ use clap::Subcommand;
 use eyre::{Result, bail, eyre};
 use hl_mux::client::MuxClient;
 use hl_mux::model::{NodeInfo, SessionInfo};
+#[cfg(test)]
+use hl_mux::wire::SpawnRequest;
 use hl_mux::wire::{Request, Response};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -122,32 +124,6 @@ fn save(paths: &Paths, hosts: &BTreeMap<String, RemoteHost>) -> Result<()> {
     }
     std::fs::rename(tmp, hosts_file(paths))?;
     Ok(())
-}
-
-pub(crate) fn registered_node_cache_stale(paths: &Paths) -> bool {
-    let Ok(hosts) = load(paths) else {
-        return false;
-    };
-    if hosts.is_empty() {
-        return false;
-    }
-    let Ok(bytes) = std::fs::read(node_cache_file(paths)) else {
-        return true;
-    };
-    let Ok(reports) = serde_json::from_slice::<Vec<NodeReport>>(&bytes) else {
-        return true;
-    };
-    let now = chrono::Utc::now();
-    let fresh = reports
-        .iter()
-        .filter(|report| {
-            report.probed_at.is_some_and(|probed_at| {
-                (now - probed_at).num_seconds() <= AUTO_NODE_CACHE_MAX_AGE_SECONDS
-            })
-        })
-        .map(|report| report.name.as_str())
-        .collect::<std::collections::HashSet<_>>();
-    hosts.keys().any(|name| !fresh.contains(name.as_str()))
 }
 
 pub(crate) fn has_registered_hosts(paths: &Paths) -> bool {
@@ -829,7 +805,10 @@ pub struct HostSessionsReport {
     pub endpoint: String,
     pub online: bool,
     pub node: Option<NodeInfo>,
+    pub memory_bytes: Option<u64>,
     pub sessions: Vec<SessionInfo>,
+    #[serde(default)]
+    pub session_revision: u64,
     pub rtt_ms: Option<f64>,
     pub error: Option<String>,
     #[serde(default)]
@@ -849,7 +828,9 @@ fn offline_sessions_report(
         endpoint,
         online: false,
         node: None,
+        memory_bytes: None,
         sessions: Vec::new(),
+        session_revision: 0,
         rtt_ms: None,
         error: Some(error),
         cached: false,
@@ -861,13 +842,14 @@ async fn probe_host_sessions(
     root: std::path::PathBuf,
     target: NodeTarget,
     timeout_duration: Duration,
+    prior: Option<HostSessionsReport>,
 ) -> HostSessionsReport {
     let endpoint_label = target
         .host
         .as_ref()
         .map(|host| host.endpoint.clone())
         .unwrap_or_else(|| "local".into());
-    let probe = probe_host_sessions_inner(root, target.clone());
+    let probe = probe_host_sessions_inner(root, target.clone(), prior);
     match tokio::time::timeout(timeout_duration, probe).await {
         Ok(report) => report,
         Err(_) => offline_sessions_report(
@@ -881,6 +863,7 @@ async fn probe_host_sessions(
 async fn probe_host_sessions_inner(
     root: std::path::PathBuf,
     target: NodeTarget,
+    prior: Option<HostSessionsReport>,
 ) -> HostSessionsReport {
     let endpoint_label = target
         .host
@@ -901,17 +884,22 @@ async fn probe_host_sessions_inner(
             }
         },
     };
+    let since_revision = prior.as_ref().map_or(0, |report| report.session_revision);
+    let session_request =
+        if client.supports_capability(hl_mux::wire::CAPABILITY_CONDITIONAL_SESSION_LISTS) {
+            Request::ListSessionsConditional { since_revision }
+        } else {
+            Request::ListSessions
+        };
     let started = Instant::now();
-    let (status, sessions) = tokio::join!(
+    let (status, session_list) = tokio::join!(
         client.request(Request::ServerStatus),
-        client.request(Request::ListSessions)
+        client.request(session_request)
     );
     let rtt_ms = started.elapsed().as_secs_f64() * 1000.0;
-    let (status, sessions) = match (status, sessions) {
-        (Ok(Response::ServerStatus(status)), Ok(Response::Sessions(sessions))) => {
-            (status, sessions)
-        }
-        (Err(error), _) | (_, Err(error)) => {
+    let status = match status {
+        Ok(Response::ServerStatus(status)) => status,
+        Err(error) => {
             return offline_sessions_report(&target, endpoint_label, error.to_string());
         }
         _ => {
@@ -922,13 +910,44 @@ async fn probe_host_sessions_inner(
             );
         }
     };
+    let sessions_revision = match session_list {
+        Ok(Response::SessionList(result)) if result.unchanged => prior.and_then(|prior| {
+            let same_node = match (&prior.node, &status.node) {
+                (Some(prior), Some(current)) => prior.id == current.id,
+                (None, None) => true,
+                _ => false,
+            };
+            same_node.then_some((prior.sessions, result.revision))
+        }),
+        Ok(Response::SessionList(result)) => Some((result.sessions, result.revision)),
+        Ok(Response::Sessions(sessions)) => Some((sessions, 0)),
+        _ => None,
+    };
+    let (sessions, session_revision) = match sessions_revision {
+        Some(cached) => cached,
+        None => match client.request(Request::ListSessions).await {
+            Ok(Response::Sessions(sessions)) => (sessions, 0),
+            Err(error) => {
+                return offline_sessions_report(&target, endpoint_label, error.to_string());
+            }
+            _ => {
+                return offline_sessions_report(
+                    &target,
+                    endpoint_label,
+                    "unexpected mux response".into(),
+                );
+            }
+        },
+    };
     HostSessionsReport {
         name: target.name,
         aliases: Vec::new(),
         endpoint: status.endpoint,
         online: true,
         node: status.node,
+        memory_bytes: status.memory_bytes,
         sessions,
+        session_revision,
         rtt_ms: Some(rtt_ms),
         error: None,
         cached: false,
@@ -1053,6 +1072,11 @@ async fn probe_host_session_reports(
 ) -> Result<Vec<HostSessionsReport>> {
     let jobs = jobs.clamp(1, 64);
     let targets = node_targets(paths, autostart)?;
+    let mut prior_reports = read_host_session_cache(paths)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|report| (report.name.clone(), report))
+        .collect::<std::collections::HashMap<_, _>>();
     let root = paths.data.join("mux");
     let semaphore = Arc::new(tokio::sync::Semaphore::new(jobs));
     let mut tasks = tokio::task::JoinSet::new();
@@ -1063,10 +1087,14 @@ async fn probe_host_session_reports(
             .await
             .map_err(|_| eyre!("node session probe scheduler closed"))?;
         let root = root.clone();
+        let prior = prior_reports.remove(&target.name);
         tasks.spawn(async move {
             let _permit = permit;
             let index = target.index;
-            (index, probe_host_sessions(root, target, timeout).await)
+            (
+                index,
+                probe_host_sessions(root, target, timeout, prior).await,
+            )
         });
     }
     let mut reports = Vec::new();
@@ -1108,11 +1136,38 @@ async fn host_sessions(
     Ok(reports)
 }
 
-pub(crate) async fn refresh_host_session_cache(paths: &Paths) -> Result<()> {
+fn node_report_from_sessions(report: &HostSessionsReport) -> NodeReport {
+    NodeReport {
+        name: report.name.clone(),
+        endpoint: report.endpoint.clone(),
+        online: report.online,
+        node: report.node.clone(),
+        sessions: report.online.then_some(report.sessions.len()),
+        panes: report.online.then(|| {
+            report
+                .sessions
+                .iter()
+                .map(|session| session.panes)
+                .sum::<usize>()
+        }),
+        memory_bytes: report.memory_bytes,
+        rtt_ms: report.rtt_ms,
+        error: report.error.clone(),
+        cached: false,
+        probed_at: report.probed_at,
+    }
+}
+
+pub(crate) async fn refresh_topology_caches(paths: &Paths) -> Result<()> {
     static REFRESH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _guard = REFRESH_LOCK.lock().await;
     let reports = probe_host_session_reports(paths, Duration::from_secs(1), 16, false).await?;
-    write_host_session_cache(paths, &reports)
+    write_host_session_cache(paths, &reports)?;
+    let nodes = reports
+        .iter()
+        .map(node_report_from_sessions)
+        .collect::<Vec<_>>();
+    write_node_cache(paths, &nodes)
 }
 
 pub(crate) async fn refresh_node_cache(paths: &Paths) -> Result<()> {
@@ -1539,7 +1594,9 @@ mod tests {
             endpoint: "ssh://builder".into(),
             online,
             node: online.then(|| NodeInfo::new("builder")),
+            memory_bytes: None,
             sessions: Vec::new(),
+            session_revision: 0,
             rtt_ms: online.then_some(1.0),
             error: (!online).then(|| "offline".into()),
             cached: false,
@@ -1554,40 +1611,83 @@ mod tests {
         assert!(cached[0].node.is_some());
     }
 
-    #[test]
-    fn registered_node_cache_staleness_tracks_every_registered_host() {
+    #[tokio::test]
+    async fn host_session_probe_reuses_unchanged_conditional_session_lists() {
         let temp = tempfile::tempdir().unwrap();
         let paths = Paths {
             config: temp.path().join("config"),
             data: temp.path().join("data"),
         };
-        std::fs::create_dir_all(&paths.data).unwrap();
-        let mut hosts = BTreeMap::new();
-        hosts.insert(
-            "builder".to_owned(),
-            RemoteHost {
-                name: "builder".into(),
-                endpoint: "tcp://100.64.0.2:7411".into(),
-                token: None,
-                tailscale: true,
-            },
+        let root = paths.data.join("mux");
+        std::fs::create_dir_all(&root).unwrap();
+        tokio::spawn(hl_mux::server::run_server(root.clone(), 4096));
+        let client = loop {
+            if let Ok(client) = MuxClient::connect_root(&root, false).await {
+                break client;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        let spawn = |label: &str| SpawnRequest {
+            argv: vec!["sleep".into(), "30".into()],
+            cwd: None,
+            keep_open: true,
+            resume: false,
+            shell: None,
+            shell_none: true,
+            interactive: false,
+            env: Vec::new(),
+            label: Some(label.into()),
+            scrollback: Some(0),
+            rows: None,
+            cols: None,
+            stream_output: false,
+        };
+        client
+            .request(Request::NewSession {
+                label: Some("one".into()),
+                window_label: None,
+                spawn: spawn("one"),
+            })
+            .await
+            .unwrap();
+
+        let first = probe_host_session_reports(&paths, Duration::from_secs(1), 2, false)
+            .await
+            .unwrap();
+        assert_eq!(first[0].sessions.len(), 1);
+        assert_ne!(first[0].session_revision, 0);
+        write_host_session_cache(&paths, &first).unwrap();
+        let mut cached = read_host_session_cache(&paths).unwrap();
+        cached[0].sessions[0].label = Some("cached-copy".into());
+        write_host_session_cache(&paths, &cached).unwrap();
+
+        let second = probe_host_session_reports(&paths, Duration::from_secs(1), 2, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            second[0].sessions[0].label.as_deref(),
+            Some("cached-copy"),
+            "unchanged conditional list did not reuse the cache"
         );
-        save(&paths, &hosts).unwrap();
-        assert!(registered_node_cache_stale(&paths));
 
-        std::fs::write(
-            paths.data.join("node-cache.json"),
-            serde_json::to_vec(&vec![cached_report("builder", 0, 10_000_000, 5)]).unwrap(),
-        )
-        .unwrap();
-        assert!(!registered_node_cache_stale(&paths));
-
-        std::fs::write(
-            paths.data.join("node-cache.json"),
-            serde_json::to_vec(&vec![cached_report("builder", 0, 10_000_000, 3_600)]).unwrap(),
-        )
-        .unwrap();
-        assert!(registered_node_cache_stale(&paths));
+        client
+            .request(Request::NewSession {
+                label: Some("two".into()),
+                window_label: None,
+                spawn: spawn("two"),
+            })
+            .await
+            .unwrap();
+        let third = probe_host_session_reports(&paths, Duration::from_secs(1), 2, false)
+            .await
+            .unwrap();
+        assert_eq!(third[0].sessions.len(), 2);
+        assert!(
+            third[0]
+                .sessions
+                .iter()
+                .any(|session| session.label.as_deref() == Some("one"))
+        );
     }
 
     #[test]

@@ -568,6 +568,8 @@ pub struct SessionInfo {
     pub label: Option<String>,
     pub windows: usize,
     pub panes: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pane_ids: Vec<PaneId>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

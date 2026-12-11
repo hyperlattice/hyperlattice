@@ -651,6 +651,7 @@ async fn conditional_session_inspection_skips_unchanged_payloads() {
 #[tokio::test]
 async fn conditional_session_lists_skip_unchanged_payloads() {
     let (_temp, client) = server_client().await;
+    assert!(client.supports_capability(hl_mux::wire::CAPABILITY_CONDITIONAL_SESSION_LISTS));
     let Response::CreatedSession(created) = client
         .request(Request::NewSession {
             label: Some("conditional-session-list".into()),
@@ -705,6 +706,41 @@ async fn conditional_session_lists_skip_unchanged_payloads() {
     assert!(unchanged.unchanged);
     assert!(unchanged.sessions.is_empty());
     assert_eq!(unchanged.revision, first.revision);
+    assert_eq!(first.sessions[0].pane_ids.len(), 1);
+
+    let Response::CreatedPane(created_pane) = client
+        .request(Request::CreatePane {
+            session: Some(session.clone()),
+            window: None,
+            anchor: None,
+            direction: None,
+            ratio: 50,
+            new_window: false,
+            focus: true,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let Response::SessionList(pane_changed) = client
+        .request(Request::ListSessionsConditional {
+            since_revision: first.revision,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert!(!pane_changed.unchanged);
+    assert_eq!(pane_changed.sessions[0].pane_ids.len(), 2);
+    assert!(
+        pane_changed.sessions[0]
+            .pane_ids
+            .iter()
+            .any(|pane| Some(pane) == created_pane.pane_ids.first())
+    );
 
     client
         .request(Request::Rename {

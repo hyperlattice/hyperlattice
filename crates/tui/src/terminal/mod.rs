@@ -95,6 +95,7 @@ pub enum Operation {
 pub struct RemoteSessionChoice {
     pub host: String,
     pub session: String,
+    pub pane: Option<String>,
     pub label: Option<String>,
     pub panes: usize,
     pub age_seconds: Option<u64>,
@@ -833,18 +834,24 @@ fn parse_attach_target(text: Option<&str>) -> Result<(String, String), String> {
     let mut parts = text.split_whitespace();
     let Some(host) = parts.next() else {
         return Err(
-            "Use /remote-attach <host> [session], for example /remote-attach builder 7f3a.".into(),
+            "Use /remote-attach <host> [session[/pane]], for example /remote-attach builder 7f3a."
+                .into(),
         );
     };
     let session = parts.next().unwrap_or("");
     if parts.next().is_some() || host.contains('@') || session.contains('@') {
-        return Err("Use at most two arguments: /remote-attach <host> [session].".into());
+        return Err("Use at most two arguments: /remote-attach <host> [session[/pane]].".into());
     }
     Ok((host.to_owned(), session.to_owned()))
 }
 
 fn display_host(host: &str) -> &str {
     host.split_once('@').map_or(host, |(host, _)| host)
+}
+
+fn short_id(id: &str) -> &str {
+    let start = id.len().saturating_sub(6);
+    id.get(start..).unwrap_or(id)
 }
 
 fn open_shell_pane(
@@ -1307,8 +1314,9 @@ fn command(state: &mut State, command: &Command, cx: &UpdateCx) -> Vec<Action> {
             {
                 if state.remote_sessions.is_empty() {
                     return vec![Action::OpenPicker(Spec {
-                        title: "Attach to which remote mux session? Type `<host> [session]`."
-                            .into(),
+                        title:
+                            "Attach to which remote mux session? Type `<host> [session[/pane]]`."
+                                .into(),
                         kind: Kind::Input {
                             initial: String::new(),
                         },
@@ -1322,12 +1330,23 @@ fn command(state: &mut State, command: &Command, cx: &UpdateCx) -> Vec<Action> {
                     .remote_sessions
                     .iter()
                     .map(|choice| {
+                        let target_session = choice.pane.as_ref().map_or_else(
+                            || choice.session.clone(),
+                            |pane| format!("{}/{pane}", choice.session),
+                        );
+                        let display_session = choice.pane.as_ref().map_or_else(
+                            || short_id(&choice.session).to_owned(),
+                            |pane| format!("{}/{}", short_id(&choice.session), short_id(pane)),
+                        );
                         let mut detail = format!(
                             "{} · {} pane{}",
                             choice.label.as_deref().unwrap_or("unlabeled"),
                             choice.panes,
                             if choice.panes == 1 { "" } else { "s" }
                         );
+                        if let Some(pane) = &choice.pane {
+                            detail.push_str(&format!(" · pane {}", short_id(pane)));
+                        }
                         if let Some(seconds) = choice.age_seconds {
                             let age = if seconds < 60 {
                                 "just now".to_owned()
@@ -1339,15 +1358,17 @@ fn command(state: &mut State, command: &Command, cx: &UpdateCx) -> Vec<Action> {
                             detail.push_str(&format!(" · updated {age}"));
                         }
                         crate::picker::Item::new(
-                            format!("{} {}", choice.host, choice.session),
-                            format!("{}:{}", choice.host, choice.session),
+                            format!("{} {}", choice.host, target_session),
+                            format!("{}:{}", choice.host, display_session),
                         )
                         .detail(detail)
                         .search(&format!(
-                            "{} {} {}",
+                            "{} {} {} {} {}",
                             choice.host,
-                            choice.session,
-                            choice.label.as_deref().unwrap_or("")
+                            target_session,
+                            display_session,
+                            choice.label.as_deref().unwrap_or(""),
+                            choice.pane.as_deref().unwrap_or("")
                         ))
                     })
                     .collect::<Vec<_>>();
@@ -3570,10 +3591,14 @@ mod tests {
     }
 
     #[test]
-    fn attach_target_requires_a_host_and_session() {
+    fn attach_target_requires_a_host_and_accepts_optional_targets() {
         assert_eq!(
             parse_attach_target(Some("builder 7f3a")).unwrap(),
             ("builder".to_owned(), "7f3a".to_owned())
+        );
+        assert_eq!(
+            parse_attach_target(Some("builder 7f3a/a1b2")).unwrap(),
+            ("builder".to_owned(), "7f3a/a1b2".to_owned())
         );
         assert!(parse_attach_target(None).is_err());
         assert_eq!(
@@ -3601,13 +3626,24 @@ mod tests {
         let mut state = booted(160, 34);
         update(
             &mut state,
-            Action::Terminal(Msg::RemoteSessions(vec![super::RemoteSessionChoice {
-                host: "builder".into(),
-                session: "7f3a".into(),
-                label: Some("build".into()),
-                panes: 2,
-                age_seconds: Some(0),
-            }])),
+            Action::Terminal(Msg::RemoteSessions(vec![
+                super::RemoteSessionChoice {
+                    host: "builder".into(),
+                    session: "7f3a".into(),
+                    pane: None,
+                    label: Some("build".into()),
+                    panes: 2,
+                    age_seconds: Some(0),
+                },
+                super::RemoteSessionChoice {
+                    host: "builder".into(),
+                    session: "7f3a".into(),
+                    pane: Some("a1b2".into()),
+                    label: Some("build".into()),
+                    panes: 2,
+                    age_seconds: Some(0),
+                },
+            ])),
         );
         update(
             &mut state,
@@ -3615,6 +3651,7 @@ mod tests {
         );
         let rendered = render(&state);
         assert!(rendered.contains("builder:7f3a"), "{rendered}");
+        assert!(rendered.contains("builder:7f3a/a1b2"), "{rendered}");
         assert!(rendered.contains("2 panes"), "{rendered}");
     }
 

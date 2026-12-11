@@ -216,6 +216,7 @@ pub struct MuxClient {
     events: broadcast::Sender<Event>,
     outputs: Arc<OutputHub>,
     snapshots: watch::Sender<Option<Snapshot>>,
+    server_capabilities: Vec<String>,
     read_task: tokio::task::JoinHandle<()>,
 }
 
@@ -339,6 +340,10 @@ impl MuxClient {
         if hello.kind != wire::FRAME_HELLO_OK {
             bail!("mux server rejected the handshake");
         }
+        let server_capabilities = hello
+            .parse_json::<wire::HelloOk>()
+            .map(|hello| hello.capabilities)
+            .unwrap_or_default();
         let pending: PendingRequests = Arc::new(Mutex::new(HashMap::new()));
         let (events, _) = broadcast::channel(256);
         let outputs = Arc::new(OutputHub::new());
@@ -575,8 +580,15 @@ impl MuxClient {
             events,
             outputs,
             snapshots,
+            server_capabilities,
             read_task,
         })
+    }
+
+    pub fn supports_capability(&self, capability: &str) -> bool {
+        self.server_capabilities
+            .iter()
+            .any(|server| server == capability)
     }
 
     pub async fn request(&self, op: Request) -> Result<Response> {

@@ -3833,7 +3833,7 @@ fn slash_usage(name: &str) -> &'static str {
         "research" => " <topic>",
         "grid" => " <count>",
         "spawn" => " [command]",
-        "remote-attach" => " <host> [session]",
+        "remote-attach" => " <host> [session[/pane]]",
         "broadcast" => " [command|on|off]",
         "orchestrate" => " [pane-number|off]",
         "compact" => " [instructions]",

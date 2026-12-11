@@ -3474,7 +3474,7 @@ impl ServerState {
             "tail_capture".into(),
             "node_identity".into(),
             "session_restore".into(),
-            "conditional_session_lists".into(),
+            wire::CAPABILITY_CONDITIONAL_SESSION_LISTS.into(),
             "conditional_session_inspection".into(),
             "conditional_clipboard".into(),
             "conditional_automation_lists".into(),
@@ -4039,6 +4039,7 @@ where
         wire::CAPABILITY_OUTPUT_V2.into(),
         wire::CAPABILITY_STREAM_RESUME.into(),
         wire::CAPABILITY_STREAM_BINARY.into(),
+        wire::CAPABILITY_CONDITIONAL_SESSION_LISTS.into(),
     ];
     if tailscale_auth {
         server_capabilities.push(wire::CAPABILITY_TAILSCALE_AUTH.into());
@@ -5318,22 +5319,24 @@ fn new_session(
     })
 }
 
+fn session_info(session: &Session) -> SessionInfo {
+    let pane_ids = session
+        .windows
+        .iter()
+        .flat_map(|window| window.layout.pane_ids())
+        .collect::<Vec<_>>();
+    SessionInfo {
+        id: session.id.clone(),
+        label: session.label.clone(),
+        windows: session.windows.len(),
+        panes: pane_ids.len(),
+        pane_ids,
+    }
+}
+
 fn list_sessions(state: &Arc<ServerState>) -> Vec<SessionInfo> {
     let inner = state.inner.read().unwrap();
-    inner
-        .sessions
-        .values()
-        .map(|session| SessionInfo {
-            id: session.id.clone(),
-            label: session.label.clone(),
-            windows: session.windows.len(),
-            panes: session
-                .windows
-                .iter()
-                .map(|window| window.layout.pane_ids().len())
-                .sum(),
-        })
-        .collect()
+    inner.sessions.values().map(session_info).collect()
 }
 
 fn list_sessions_conditional(state: &Arc<ServerState>, since_revision: u64) -> SessionListResult {
@@ -5350,20 +5353,7 @@ fn list_sessions_conditional(state: &Arc<ServerState>, since_revision: u64) -> S
             sessions: Vec::new(),
         };
     }
-    let sessions = inner
-        .sessions
-        .values()
-        .map(|session| SessionInfo {
-            id: session.id.clone(),
-            label: session.label.clone(),
-            windows: session.windows.len(),
-            panes: session
-                .windows
-                .iter()
-                .map(|window| window.layout.pane_ids().len())
-                .sum(),
-        })
-        .collect();
+    let sessions = inner.sessions.values().map(session_info).collect();
     SessionListResult {
         revision,
         unchanged: false,
@@ -5674,12 +5664,7 @@ fn build_session_inspection(inner: &Inner, session: &Session) -> SessionInspecti
         }
     }
     SessionInspection {
-        session: SessionInfo {
-            id: session.id.clone(),
-            label: session.label.clone(),
-            windows: session.windows.len(),
-            panes: windows.iter().map(|window| window.panes.len()).sum(),
-        },
+        session: session_info(session),
         active_window: session
             .windows
             .get(session.active_window)
@@ -6033,11 +6018,13 @@ fn session_info_revision(session: &Session) -> u64 {
     revision = mux_list_mix_bytes(revision, session.id.as_str().as_bytes());
     revision = mux_list_mix_optional_str(revision, session.label.as_deref());
     revision = mux_list_mix_u64(revision, session.windows.len() as u64);
-    let panes: usize = session
-        .windows
-        .iter()
-        .map(|window| window.layout.pane_ids().len())
-        .sum();
+    let mut panes = 0usize;
+    for window in &session.windows {
+        for pane in window.layout.pane_ids() {
+            panes += 1;
+            revision = mux_list_mix_bytes(revision, pane.as_str().as_bytes());
+        }
+    }
     mux_list_mix_u64(revision, panes as u64)
 }
 

@@ -4,7 +4,7 @@ use crate::paths::Paths;
 use crate::shell_flow::ShellFlow;
 use crate::terminal as shell;
 use hl_mux::client::{MuxClient, OutputChunk};
-use hl_mux::model::{PaneStatus, SessionId};
+use hl_mux::model::{PaneId, PaneStatus, SessionId, SessionInspection};
 use hl_mux::wire::{Request, Response, SpawnRequest};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -34,7 +34,11 @@ fn remote_target_missing(error: &eyre::Report) -> bool {
 }
 
 fn remote_attach_target_fatal(error: &eyre::Report) -> bool {
-    remote_target_missing(error) || error.to_string().contains("specify a session")
+    let text = error.to_string();
+    remote_target_missing(error)
+        || text.contains("specify a session")
+        || text.contains("pane target is ambiguous")
+        || text.contains("invalid remote pane target")
 }
 
 fn split_attach_host(host: &str) -> Option<(&str, &str)> {
@@ -345,6 +349,47 @@ async fn inspect_session_for_attach(
     }
 }
 
+fn select_attach_pane(
+    inspection: &SessionInspection,
+    session_target: &str,
+) -> eyre::Result<PaneId> {
+    let mut parts = session_target.split('/');
+    let _session = parts.next().unwrap_or("");
+    let pane_target = parts.next();
+    if parts.next().is_some() {
+        eyre::bail!("invalid remote pane target; use <session>/<pane>");
+    }
+    if let Some(target) = pane_target.filter(|target| !target.is_empty()) {
+        let matches = inspection
+            .windows
+            .iter()
+            .flat_map(|window| &window.panes)
+            .filter(|pane| {
+                pane.as_str() == target || pane.short() == target || pane.suffix() == target
+            })
+            .collect::<Vec<_>>();
+        return match matches.as_slice() {
+            [pane] => Ok((*pane).clone()),
+            [] => eyre::bail!("pane not found: {target}"),
+            _ => eyre::bail!("pane target is ambiguous: {target}"),
+        };
+    }
+    if pane_target.is_some() {
+        eyre::bail!("invalid remote pane target; use <session>/<pane>");
+    }
+    let window = inspection
+        .windows
+        .iter()
+        .find(|window| window.active)
+        .or_else(|| inspection.windows.first())
+        .ok_or_else(|| eyre::eyre!("remote session has no windows"))?;
+    window
+        .focused_pane
+        .clone()
+        .or_else(|| window.panes.first().cloned())
+        .ok_or_else(|| eyre::eyre!("remote session has no panes"))
+}
+
 async fn connect_remote(
     host: &str,
     cwd: Option<&PathBuf>,
@@ -390,18 +435,9 @@ async fn connect_remote(
 
     if let Some(session_target) = attach_session {
         let session_target = session_target.to_owned();
-        let inspection = inspect_session_for_attach(&client, &session_target).await?;
-        let window = inspection
-            .windows
-            .iter()
-            .find(|window| window.active)
-            .or_else(|| inspection.windows.first())
-            .ok_or_else(|| eyre::eyre!("remote session has no windows"))?;
-        let pane = window
-            .focused_pane
-            .clone()
-            .or_else(|| window.panes.first().cloned())
-            .ok_or_else(|| eyre::eyre!("remote session has no panes"))?;
+        let inspection_target = session_target.split('/').next().unwrap_or("");
+        let inspection = inspect_session_for_attach(&client, inspection_target).await?;
+        let pane = select_attach_pane(&inspection, &session_target)?;
         let (connection, initial, output_offset, status) =
             stream_existing_pane(&client, &inspection.session.id, &pane, rows, cols, after).await?;
         return Ok((client, outputs, connection, initial, output_offset, status));
@@ -781,6 +817,7 @@ async fn remote_shell_task(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hl_mux::model::{SessionInfo, WindowId, WindowInfo};
     use hl_mux::server::run_server;
     use hl_mux::wire::{CreatedSession, SpawnRequest};
 
@@ -815,6 +852,45 @@ mod tests {
             panic!("unexpected response");
         };
         created
+    }
+
+    #[test]
+    fn attach_pane_targets_select_exact_short_or_suffix_pane_ids() {
+        let focused = PaneId::new();
+        let other = PaneId::new();
+        let inspection = SessionInspection {
+            session: SessionInfo {
+                id: SessionId::new(),
+                label: None,
+                windows: 1,
+                panes: 2,
+                pane_ids: vec![focused.clone(), other.clone()],
+            },
+            active_window: None,
+            windows: vec![WindowInfo {
+                id: WindowId::new(),
+                label: None,
+                active: true,
+                focused_pane: Some(focused.clone()),
+                panes: vec![focused.clone(), other.clone()],
+            }],
+            panes: Vec::new(),
+        };
+        assert_eq!(select_attach_pane(&inspection, "session").unwrap(), focused);
+        assert_eq!(
+            select_attach_pane(&inspection, &format!("session/{}", other.short())).unwrap(),
+            other
+        );
+        assert_eq!(
+            select_attach_pane(&inspection, &format!("/{}", other.suffix())).unwrap(),
+            other
+        );
+        assert!(
+            select_attach_pane(&inspection, "session//extra")
+                .unwrap_err()
+                .to_string()
+                .contains("invalid remote pane target")
+        );
     }
 
     #[test]

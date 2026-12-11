@@ -54,6 +54,7 @@ fn inspection() -> SessionInspection {
             label: Some("fleet".into()),
             windows: 8,
             panes: 64,
+            pane_ids: panes.iter().map(|pane| pane.id.clone()).collect(),
         },
         active_window: Some(
             WindowId::from_str("window:00000000-0000-0000-0000-000000000000").unwrap(),
