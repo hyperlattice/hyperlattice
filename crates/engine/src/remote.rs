@@ -333,10 +333,14 @@ fn decompress_frame_payload_with_limit(
     match compression {
         0 => {}
         FRAME_COMPRESSED_LZ4 => {
-            payload = lz4_flex::block::decompress_size_prepended(&payload)?;
-            if payload.len() > limit {
+            if payload.len() < 4 {
+                bail!("compressed remote engine frame is truncated");
+            }
+            let decompressed_len = u32::from_le_bytes(payload[..4].try_into()?) as usize;
+            if decompressed_len > limit {
                 bail!("decompressed remote engine frame is too large");
             }
+            payload = lz4_flex::block::decompress_size_prepended(&payload)?;
         }
         FRAME_COMPRESSED_ZSTD => {
             if payload.len() < 4 {
@@ -3117,6 +3121,14 @@ mod tests {
     fn frame_roundtrip(frame: EngineClientFrame) {
         let bytes = encode_frame(&frame).unwrap();
         assert!(bytes.len() > 4);
+    }
+
+    #[test]
+    fn lz4_frame_claiming_huge_size_is_rejected_before_decompression() {
+        let mut payload = u32::MAX.to_le_bytes().to_vec();
+        payload.push(0);
+        assert!(decompress_frame_payload_with_limit(FRAME_COMPRESSED_LZ4, payload, 1024).is_err());
+        assert!(decompress_frame_payload_with_limit(FRAME_COMPRESSED_LZ4, vec![1], 1024).is_err());
     }
 
     #[test]
