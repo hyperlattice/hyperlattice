@@ -341,7 +341,7 @@ async fn active_client_resize_policy_uses_the_latest_attached_client() {
         panic!("unexpected attach response");
     };
     assert_eq!(pane_size(&first, &session, &pane).await, (20, 80));
-    first
+    second
         .request(Request::AttachResize {
             session: session.clone(),
             rows: 30,

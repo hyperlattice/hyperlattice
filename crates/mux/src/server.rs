@@ -3130,7 +3130,6 @@ struct AttachmentSize {
     client: String,
     rows: u16,
     cols: u16,
-    activity: u64,
 }
 
 struct PaneReaperRegistration {
@@ -8261,7 +8260,7 @@ fn active_attachment_size(
         .filter(|attachment| attachment.session == *session);
     match policy {
         ResizePolicy::ActiveClient => matching
-            .max_by_key(|attachment| attachment.activity)
+            .next_back()
             .map(|attachment| (attachment.rows, attachment.cols)),
         ResizePolicy::Smallest => matching.fold(None, |smallest, attachment| {
             Some(match smallest {
@@ -8302,7 +8301,6 @@ fn register_attachment(
             client: client.to_owned(),
             rows,
             cols,
-            activity: id,
         },
     );
     if let Err(error) = apply_active_attachment_size(state, &session, &attachments) {
@@ -8332,7 +8330,6 @@ fn resize_attachment(
     cols: u16,
 ) -> Result<()> {
     let session = resolve_session(state, (!target.is_empty()).then_some(target))?;
-    let activity = state.next_attachment.fetch_add(1, Ordering::Relaxed);
     let mut attachments = state.attachments.lock().unwrap();
     let updated = if let Some((_, attachment)) = attachments
         .iter_mut()
@@ -8340,7 +8337,6 @@ fn resize_attachment(
     {
         attachment.rows = rows;
         attachment.cols = cols;
-        attachment.activity = activity;
         true
     } else {
         false
