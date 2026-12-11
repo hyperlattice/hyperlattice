@@ -463,6 +463,13 @@ async fn event_loop(
         engine,
         input,
     } = channels;
+    if crate::hosts::has_registered_hosts(paths) && crate::hosts::registered_node_cache_stale(paths)
+    {
+        let refresh_paths = paths.clone();
+        tokio::spawn(async move {
+            let _ = crate::hosts::refresh_node_cache(&refresh_paths).await;
+        });
+    }
     let mut shells = HashMap::<shell::PaneId, ShellProcess>::new();
     let mut redraw = true;
     let mut last_title = "Hyperlattice".to_owned();

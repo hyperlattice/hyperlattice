@@ -122,6 +122,36 @@ fn save(paths: &Paths, hosts: &BTreeMap<String, RemoteHost>) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn registered_node_cache_stale(paths: &Paths) -> bool {
+    let Ok(hosts) = load(paths) else {
+        return false;
+    };
+    if hosts.is_empty() {
+        return false;
+    }
+    let Ok(bytes) = std::fs::read(node_cache_file(paths)) else {
+        return true;
+    };
+    let Ok(reports) = serde_json::from_slice::<Vec<NodeReport>>(&bytes) else {
+        return true;
+    };
+    let now = chrono::Utc::now();
+    let fresh = reports
+        .iter()
+        .filter(|report| {
+            report.probed_at.is_some_and(|probed_at| {
+                (now - probed_at).num_seconds() <= AUTO_NODE_CACHE_MAX_AGE_SECONDS
+            })
+        })
+        .map(|report| report.name.as_str())
+        .collect::<std::collections::HashSet<_>>();
+    hosts.keys().any(|name| !fresh.contains(name.as_str()))
+}
+
+pub(crate) fn has_registered_hosts(paths: &Paths) -> bool {
+    load(paths).is_ok_and(|hosts| !hosts.is_empty())
+}
+
 pub fn resolve(paths: &Paths, name: &str) -> Result<RemoteHost> {
     load(paths)?
         .get(name)
@@ -1454,6 +1484,42 @@ mod tests {
             cached: false,
             probed_at: Some(chrono::Utc::now() - chrono::Duration::seconds(age_seconds)),
         }
+    }
+
+    #[test]
+    fn registered_node_cache_staleness_tracks_every_registered_host() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config: temp.path().join("config"),
+            data: temp.path().join("data"),
+        };
+        std::fs::create_dir_all(&paths.data).unwrap();
+        let mut hosts = BTreeMap::new();
+        hosts.insert(
+            "builder".to_owned(),
+            RemoteHost {
+                name: "builder".into(),
+                endpoint: "tcp://100.64.0.2:7411".into(),
+                token: None,
+                tailscale: true,
+            },
+        );
+        save(&paths, &hosts).unwrap();
+        assert!(registered_node_cache_stale(&paths));
+
+        std::fs::write(
+            paths.data.join("node-cache.json"),
+            serde_json::to_vec(&vec![cached_report("builder", 0, 10_000_000, 5)]).unwrap(),
+        )
+        .unwrap();
+        assert!(!registered_node_cache_stale(&paths));
+
+        std::fs::write(
+            paths.data.join("node-cache.json"),
+            serde_json::to_vec(&vec![cached_report("builder", 0, 10_000_000, 3_600)]).unwrap(),
+        )
+        .unwrap();
+        assert!(registered_node_cache_stale(&paths));
     }
 
     #[test]
