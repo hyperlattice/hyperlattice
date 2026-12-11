@@ -1749,23 +1749,30 @@ impl PaneHandle {
         if subscribers.is_empty() {
             return;
         }
-        let raw_frame = Frame {
-            kind: wire::FRAME_OUTPUT,
-            payload: wire::encode_output(&self.id, bytes),
-        };
         let compressed_frame =
             if !bytes.is_empty() && subscribers.iter().any(|subscriber| subscriber.zstd) {
                 compressed_output_frame(&self.id, bytes)
             } else {
                 None
             };
+        let needs_raw = compressed_frame.is_none() || subscribers.iter().any(|s| !s.zstd);
+        let raw_frame = needs_raw.then(|| Frame {
+            kind: wire::FRAME_OUTPUT,
+            payload: wire::encode_output(&self.id, bytes),
+        });
         let senders = subscribers.clone();
         drop(subscribers);
         for subscriber in senders {
             let frame = if subscriber.zstd {
-                compressed_frame.as_ref().unwrap_or(&raw_frame)
+                compressed_frame.as_ref().unwrap_or_else(|| {
+                    raw_frame
+                        .as_ref()
+                        .expect("raw fallback exists for uncompressed output")
+                })
             } else {
-                &raw_frame
+                raw_frame
+                    .as_ref()
+                    .expect("raw frame exists for raw subscribers")
             };
             let _ = subscriber.sender.blocking_send(frame.clone());
         }
@@ -5955,6 +5962,7 @@ fn compress_capture_zstd_with(
     compressor
         .compress_to_buffer(payload, &mut compressed)
         .ok()?;
+    compressed.shrink_to_fit();
     Some(compressed)
 }
 
@@ -8271,6 +8279,13 @@ mod tests {
             crate::wire::decode_zstd_frame(&compressed, crate::wire::MAX_OUTPUT_ZSTD_BYTES)
                 .expect("compressed output decodes");
         assert_eq!(decoded, payload);
+        let compressed_vec = compress_capture_zstd(&payload).expect("capture compresses");
+        assert!(
+            compressed_vec.capacity() * 100 < payload.len(),
+            "compressed allocation keeps {} bytes of capacity for {} input bytes",
+            compressed_vec.capacity(),
+            payload.len()
+        );
     }
 
     #[test]

@@ -733,6 +733,8 @@ async fn probe_node_reports(
 #[derive(Clone, Debug, Serialize)]
 pub struct HostSessionsReport {
     pub name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
     pub endpoint: String,
     pub online: bool,
     pub node: Option<NodeInfo>,
@@ -748,6 +750,7 @@ fn offline_sessions_report(
 ) -> HostSessionsReport {
     HostSessionsReport {
         name: target.name.clone(),
+        aliases: Vec::new(),
         endpoint,
         online: false,
         node: None,
@@ -824,6 +827,7 @@ async fn probe_host_sessions_inner(
     };
     HostSessionsReport {
         name: target.name,
+        aliases: Vec::new(),
         endpoint: status.endpoint,
         online: true,
         node: status.node,
@@ -840,6 +844,11 @@ fn print_host_sessions(reports: &[HostSessionsReport], json: bool) -> Result<()>
     }
     println!("HOST\tNODE\tSESSION\tLABEL\tWINDOWS\tPANES\tATTACH");
     for report in reports {
+        let host = if report.aliases.is_empty() {
+            report.name.clone()
+        } else {
+            format!("{}(+{})", report.name, report.aliases.join(","))
+        };
         let node = report.node.as_ref().map_or_else(
             || "-".into(),
             |node| format!("{}#{}", node.name, node.id.short()),
@@ -853,7 +862,7 @@ fn print_host_sessions(reports: &[HostSessionsReport], json: bool) -> Result<()>
         for session in &report.sessions {
             println!(
                 "{}\t{}\t{}\t{}\t{}\t{}\t{}",
-                report.name,
+                host,
                 node,
                 session.id,
                 session.label.as_deref().unwrap_or("-"),
@@ -906,17 +915,25 @@ async fn host_sessions(
         reports.push(result?);
     }
     reports.sort_by_key(|(index, _)| *index);
-    let mut seen_nodes = std::collections::HashSet::new();
-    let reports: Vec<_> = reports
-        .into_iter()
-        .map(|(_, report)| report)
-        .filter(|report| {
-            report
-                .node
-                .as_ref()
-                .is_none_or(|node| seen_nodes.insert(node.id.clone()))
-        })
-        .collect();
+    let mut reports: Vec<HostSessionsReport> =
+        reports.into_iter().map(|(_, report)| report).collect();
+    let mut unique = Vec::<HostSessionsReport>::new();
+    for report in reports.drain(..) {
+        let duplicate = report.node.as_ref().and_then(|node| {
+            unique.iter_mut().find(|existing| {
+                existing
+                    .node
+                    .as_ref()
+                    .is_some_and(|existing| existing.id == node.id)
+            })
+        });
+        if let Some(existing) = duplicate {
+            existing.aliases.push(report.name);
+        } else {
+            unique.push(report);
+        }
+    }
+    let reports = unique;
     print_host_sessions(&reports, json)?;
     Ok(reports)
 }

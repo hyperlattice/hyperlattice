@@ -116,6 +116,7 @@ fn nodes_and_daemon_status_report_the_local_node() {
     let rows: serde_json::Value = serde_json::from_slice(&sessions.stdout).unwrap();
     assert_eq!(rows.as_array().unwrap().len(), 1);
     assert_eq!(rows[0]["node"]["name"], "integration-mac");
+    assert_eq!(rows[0]["aliases"][0], "builder");
     assert!(
         rows[0]["sessions"]
             .as_array()

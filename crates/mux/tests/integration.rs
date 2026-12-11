@@ -1239,10 +1239,12 @@ async fn server_status_reports_stable_node_identity_and_tags() {
     assert_eq!(node.arch, std::env::consts::ARCH);
     let mut expected_tags = vec![
         std::env::consts::ARCH.to_owned(),
+        std::env::consts::OS.to_owned(),
         "heavy".into(),
         "macos".into(),
     ];
     expected_tags.sort();
+    expected_tags.dedup();
     assert_eq!(node.tags, expected_tags);
     assert!(
         status
