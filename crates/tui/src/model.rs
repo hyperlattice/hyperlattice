@@ -413,6 +413,14 @@ impl Model {
                 if incremental {
                     if let Some(existing) = self.transcripts.get_mut(&session) {
                         let pending = self.pending_history_events.entry(session).or_default();
+                        if !matches!(events.first(), None | Some(AgentEvent::TurnEnded(_)))
+                            && matches!(
+                                existing.items.last(),
+                                Some(crate::transcript::Item::TurnEnd(_))
+                            )
+                        {
+                            existing.items.pop();
+                        }
                         for event in events {
                             let fingerprint = bincode::serialize(&event)
                                 .map(|bytes| xxhash_rust::xxh3::xxh3_64(&bytes))
@@ -1457,6 +1465,86 @@ mod tests {
         };
         assert_eq!(count("live"), 1);
         assert_eq!(count("new"), 1);
+    }
+
+    #[test]
+    fn history_delta_does_not_duplicate_the_virtual_terminal_turn_end() {
+        let id = SessionId::from_u128(1);
+        let mut model = Model::new(Utc::now());
+        model.apply(EngineEvent::History {
+            session: id,
+            events: vec![
+                AgentEvent::UserMessage("old".into()),
+                AgentEvent::TurnEnded(hl_core::StopReason::EndTurn),
+            ],
+            complete: false,
+            base_seq: 0,
+            next_seq: 2,
+            cursor_hash: 11,
+            reset: true,
+        });
+        model.apply(EngineEvent::History {
+            session: id,
+            events: vec![
+                AgentEvent::TurnEnded(hl_core::StopReason::EndTurn),
+                AgentEvent::UserMessage("new".into()),
+            ],
+            complete: false,
+            base_seq: 2,
+            next_seq: 4,
+            cursor_hash: 22,
+            reset: false,
+        });
+
+        let turn_ends = model.transcripts[&id]
+            .items
+            .iter()
+            .filter(|item| matches!(item, crate::transcript::Item::TurnEnd(_)))
+            .count();
+        assert_eq!(turn_ends, 1);
+    }
+
+    #[test]
+    fn history_delta_reopens_a_virtual_terminal_for_continued_output() {
+        let id = SessionId::from_u128(1);
+        let mut model = Model::new(Utc::now());
+        model.apply(EngineEvent::History {
+            session: id,
+            events: vec![
+                AgentEvent::UserMessage("question".into()),
+                AgentEvent::TextDelta("part one".into()),
+                AgentEvent::TurnEnded(hl_core::StopReason::EndTurn),
+            ],
+            complete: false,
+            base_seq: 0,
+            next_seq: 2,
+            cursor_hash: 11,
+            reset: true,
+        });
+        model.apply(EngineEvent::History {
+            session: id,
+            events: vec![
+                AgentEvent::TextDelta(" part two".into()),
+                AgentEvent::TurnEnded(hl_core::StopReason::EndTurn),
+            ],
+            complete: false,
+            base_seq: 2,
+            next_seq: 3,
+            cursor_hash: 22,
+            reset: false,
+        });
+
+        let items = &model.transcripts[&id].items;
+        assert!(items.iter().any(
+            |item| matches!(item, crate::transcript::Item::Assistant(text) if text == "part one part two")
+        ));
+        assert_eq!(
+            items
+                .iter()
+                .filter(|item| matches!(item, crate::transcript::Item::TurnEnd(_)))
+                .count(),
+            1
+        );
     }
 
     #[test]

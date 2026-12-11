@@ -584,11 +584,12 @@ pub fn load_complete(source: &Source, tool_content: bool) -> Result<Vec<AgentEve
     Ok(builder.finish_unbounded())
 }
 
-const JOURNAL_MAGIC: &[u8; 8] = b"HLJRN002";
+const JOURNAL_MAGIC: &[u8; 8] = b"HLJRN003";
 const JOURNAL_HEADER_BYTES: usize = 128;
 const JOURNAL_INDEX_ENTRY_BYTES: usize = 16;
 const JOURNAL_SAMPLE_BYTES: u64 = 4096;
 const JOURNAL_MAX_EVENT_BYTES: usize = 64 * 1024 * 1024;
+const JOURNAL_MIN_RECORD_BYTES: u64 = 8;
 
 #[derive(Clone, Copy, Debug)]
 struct JournalHeader {
@@ -607,10 +608,9 @@ struct JournalIndexEntry {
     hash: u64,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 struct JournalImage {
     header: JournalHeader,
-    index: Vec<JournalIndexEntry>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -620,6 +620,14 @@ pub struct HistoryPage {
     pub next_seq: u64,
     pub cursor_hash: u64,
     pub reset: bool,
+}
+
+fn journal_events_path(cache: &Path) -> PathBuf {
+    cache.join("events.bin")
+}
+
+fn journal_index_path(cache: &Path) -> PathBuf {
+    cache.join("index.bin")
 }
 
 fn journal_u64(bytes: &[u8], at: usize) -> u64 {
@@ -663,7 +671,8 @@ fn decode_journal_header(bytes: &[u8; JOURNAL_HEADER_BYTES]) -> Option<JournalHe
 }
 
 fn read_journal_image(cache: &Path) -> Option<JournalImage> {
-    let mut file = std::fs::File::open(cache).ok()?;
+    let events_path = journal_events_path(cache);
+    let mut file = std::fs::File::open(events_path).ok()?;
     let file_len = file.metadata().ok()?.len();
     if file_len < JOURNAL_HEADER_BYTES as u64 {
         return None;
@@ -671,36 +680,19 @@ fn read_journal_image(cache: &Path) -> Option<JournalImage> {
     let mut header_bytes = [0; JOURNAL_HEADER_BYTES];
     file.read_exact(&mut header_bytes).ok()?;
     let header = decode_journal_header(&header_bytes)?;
-    let count = usize::try_from(header.event_count).ok()?;
-    let index_len = count.checked_mul(JOURNAL_INDEX_ENTRY_BYTES)? as u64;
-    if header.index_offset < JOURNAL_HEADER_BYTES as u64
-        || header
-            .index_offset
-            .checked_add(index_len)
-            .is_none_or(|end| end != file_len)
-    {
+    let minimum_events_len =
+        JOURNAL_HEADER_BYTES as u64 + header.event_count.checked_mul(JOURNAL_MIN_RECORD_BYTES)?;
+    let index_len = header
+        .event_count
+        .checked_mul(JOURNAL_INDEX_ENTRY_BYTES as u64)?;
+    if header.index_offset < minimum_events_len || file_len < header.index_offset {
         return None;
     }
-    file.seek(SeekFrom::Start(header.index_offset)).ok()?;
-    let mut raw = vec![0; index_len as usize];
-    file.read_exact(&mut raw).ok()?;
-    let mut entries = Vec::with_capacity(count);
-    let mut previous = JOURNAL_HEADER_BYTES as u64 - 1;
-    for entry in raw.as_chunks::<JOURNAL_INDEX_ENTRY_BYTES>().0 {
-        let offset = journal_u64(entry, 0);
-        if offset <= previous || offset >= header.index_offset {
-            return None;
-        }
-        previous = offset;
-        entries.push(JournalIndexEntry {
-            offset,
-            hash: journal_u64(entry, 8),
-        });
+    let index_len_on_disk = std::fs::metadata(journal_index_path(cache)).ok()?.len();
+    if index_len_on_disk < index_len {
+        return None;
     }
-    Some(JournalImage {
-        header,
-        index: entries,
-    })
+    Some(JournalImage { header })
 }
 
 fn write_journal_header(file: &mut std::fs::File, header: JournalHeader) -> std::io::Result<()> {
@@ -710,6 +702,10 @@ fn write_journal_header(file: &mut std::fs::File, header: JournalHeader) -> std:
 
 fn hash_region(position: u64, bytes: &[u8]) -> u64 {
     xxhash_rust::xxh3::xxh3_64_with_seed(bytes, position.rotate_left(32) ^ bytes.len() as u64)
+}
+
+fn journal_chain_seed() -> u64 {
+    xxhash_rust::xxh3::xxh3_64(b"hyperlattice-history-event-chain-v1")
 }
 
 fn source_hashes(path: &Path, offset: u64) -> Option<(u64, u64)> {
@@ -754,15 +750,6 @@ fn file_ends_newline(path: &Path, length: u64) -> bool {
         && byte[0] == b'\n'
 }
 
-fn finish_builder_events(mut builder: Builder) -> Vec<AgentEvent> {
-    if builder.open_turn {
-        builder
-            .events
-            .push(AgentEvent::TurnEnded(StopReason::EndTurn));
-    }
-    builder.events
-}
-
 fn complete_builder(source: &Source, tool_content: bool) -> Option<Result<Builder, String>> {
     match (source, tool_content) {
         (Source::Codex(path), true) => Some(codex::load_complete(path)),
@@ -786,8 +773,21 @@ fn builder_since(
     }
 }
 
-fn serialize_journal_event(event: &AgentEvent) -> std::io::Result<Vec<u8>> {
-    bincode::serialize(event).map_err(std::io::Error::other)
+struct HashTee<'a, W> {
+    inner: &'a mut W,
+    hash: xxhash_rust::xxh3::Xxh3,
+}
+
+impl<W: std::io::Write> std::io::Write for HashTee<'_, W> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let written = self.inner.write(bytes)?;
+        self.hash.update(&bytes[..written]);
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
 }
 
 fn write_journal_events(
@@ -798,18 +798,22 @@ fn write_journal_events(
 ) -> std::io::Result<(Vec<JournalIndexEntry>, u64)> {
     let mut entries = Vec::with_capacity(events.len());
     for event in events {
-        let encoded = serialize_journal_event(event)?;
-        if encoded.len() > u32::MAX as usize {
+        let len = bincode::serialized_size(event).map_err(std::io::Error::other)?;
+        if len > u32::MAX as u64 {
             return Err(std::io::Error::other("history event is too large to cache"));
         }
-        chain_hash = xxhash_rust::xxh3::xxh3_64_with_seed(&encoded, chain_hash);
+        writer.write_all(&(len as u32).to_le_bytes())?;
+        let mut tee = HashTee {
+            inner: &mut *writer,
+            hash: xxhash_rust::xxh3::Xxh3::with_seed(chain_hash),
+        };
+        bincode::serialize_into(&mut tee, event).map_err(std::io::Error::other)?;
+        chain_hash = tee.hash.digest();
         entries.push(JournalIndexEntry {
             offset: position,
             hash: chain_hash,
         });
-        writer.write_all(&(encoded.len() as u32).to_le_bytes())?;
-        writer.write_all(&encoded)?;
-        position += 4 + encoded.len() as u64;
+        position += 4 + len;
     }
     Ok((entries, position))
 }
@@ -833,24 +837,41 @@ fn write_new_journal(
     open_turn: bool,
     newline: bool,
 ) -> std::io::Result<()> {
-    let parent = cache
-        .parent()
-        .ok_or_else(|| std::io::Error::other("history journal cache has no parent"))?;
-    std::fs::create_dir_all(parent)?;
-    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+    std::fs::create_dir_all(cache)?;
+    let events_path = journal_events_path(cache);
+    let index_path = journal_index_path(cache);
+    let mut events_temporary = tempfile::NamedTempFile::new_in(cache)?;
     let (entries, index_offset) = {
-        let mut writer = BufWriter::new(&mut temporary);
+        let mut writer = BufWriter::new(&mut events_temporary);
         writer.write_all(&[0; JOURNAL_HEADER_BYTES])?;
-        let (entries, index_offset) =
-            write_journal_events(&mut writer, JOURNAL_HEADER_BYTES as u64, 0, events)?;
-        write_journal_index(&mut writer, &entries)?;
+        let (entries, index_offset) = write_journal_events(
+            &mut writer,
+            JOURNAL_HEADER_BYTES as u64,
+            journal_chain_seed(),
+            events,
+        )?;
         std::io::Write::flush(&mut writer)?;
         (entries, index_offset)
     };
+    events_temporary
+        .persist(&events_path)
+        .map_err(|error| std::io::Error::other(error.to_string()))?;
+
+    let mut index_temporary = tempfile::NamedTempFile::new_in(cache)?;
+    write_journal_index(&mut index_temporary, &entries)?;
+    std::io::Write::flush(&mut index_temporary)?;
+    index_temporary
+        .persist(&index_path)
+        .map_err(|error| std::io::Error::other(error.to_string()))?;
+
     let (head_hash, boundary_hash) = source_hashes(source, parsed_offset)
         .ok_or_else(|| std::io::Error::other("could not fingerprint history source"))?;
+    let mut events_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(events_path)?;
     write_journal_header(
-        temporary.as_file_mut(),
+        &mut events_file,
         JournalHeader {
             parsed_offset,
             event_count: entries.len() as u64,
@@ -861,68 +882,117 @@ fn write_new_journal(
             newline,
         },
     )?;
-    temporary
-        .persist(cache)
-        .map_err(|error| std::io::Error::other(error.to_string()))?;
-    Ok(())
+    events_file.flush()
+}
+
+fn read_index_entries(
+    cache: &Path,
+    start: u64,
+    count: u64,
+    events_end: u64,
+) -> Option<Vec<JournalIndexEntry>> {
+    if count == 0 {
+        return Some(Vec::new());
+    }
+    let byte_start = start.checked_mul(JOURNAL_INDEX_ENTRY_BYTES as u64)?;
+    let byte_len = count.checked_mul(JOURNAL_INDEX_ENTRY_BYTES as u64)?;
+    let mut file = std::fs::File::open(journal_index_path(cache)).ok()?;
+    if file.metadata().ok()?.len() < byte_start.checked_add(byte_len)? {
+        return None;
+    }
+    file.seek(SeekFrom::Start(byte_start)).ok()?;
+    let mut raw = vec![0; usize::try_from(byte_len).ok()?];
+    file.read_exact(&mut raw).ok()?;
+    let mut entries = Vec::with_capacity(usize::try_from(count).ok()?);
+    let mut previous = JOURNAL_HEADER_BYTES as u64 - 1;
+    for entry in raw.as_chunks::<JOURNAL_INDEX_ENTRY_BYTES>().0 {
+        let offset = journal_u64(entry, 0);
+        if offset <= previous || offset >= events_end {
+            return None;
+        }
+        previous = offset;
+        entries.push(JournalIndexEntry {
+            offset,
+            hash: journal_u64(entry, 8),
+        });
+    }
+    Some(entries)
+}
+
+fn read_index_entry(cache: &Path, seq: u64, events_end: u64) -> Option<JournalIndexEntry> {
+    if seq == 0 {
+        return None;
+    }
+    read_index_entries(cache, seq - 1, 1, events_end)?.pop()
 }
 
 #[allow(clippy::too_many_arguments)]
 fn append_journal(
     cache: &Path,
     source: &Path,
-    image: &JournalImage,
+    image: JournalImage,
     new_events: &[AgentEvent],
-    drop_terminal: bool,
     parsed_offset: u64,
     open_turn: bool,
     newline: bool,
 ) -> std::io::Result<()> {
-    let count = image.index.len();
-    let retained = count.saturating_sub(usize::from(drop_terminal));
-    let mut entries = image.index.clone();
-    let position = if drop_terminal {
-        image
-            .index
-            .get(retained)
-            .map(|entry| entry.offset)
-            .unwrap_or(image.header.index_offset)
+    let events_path = journal_events_path(cache);
+    let index_path = journal_index_path(cache);
+    let count = image.header.event_count;
+    let chain_hash = if count == 0 {
+        journal_chain_seed()
     } else {
-        image.header.index_offset
+        read_index_entry(cache, count, image.header.index_offset)
+            .ok_or_else(|| std::io::Error::other("history journal index is unreadable"))?
+            .hash
     };
-    entries.truncate(retained);
-    let mut file = std::fs::OpenOptions::new()
+
+    let mut events_file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
-        .open(cache)?;
-    file.set_len(position)?;
-    file.seek(SeekFrom::Start(position))?;
-    let index_offset;
+        .open(events_path)?;
+    let mut index_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(index_path)?;
+    events_file.set_len(image.header.index_offset)?;
+    index_file.set_len(count * JOURNAL_INDEX_ENTRY_BYTES as u64)?;
+    events_file.seek(SeekFrom::Start(image.header.index_offset))?;
+    index_file.seek(SeekFrom::Start(count * JOURNAL_INDEX_ENTRY_BYTES as u64))?;
+
+    let (added, events_end) = {
+        let mut writer = BufWriter::new(&mut events_file);
+        let result = write_journal_events(
+            &mut writer,
+            image.header.index_offset,
+            chain_hash,
+            new_events,
+        )?;
+        std::io::Write::flush(&mut writer)?;
+        result
+    };
     {
-        let mut writer = BufWriter::new(&mut file);
-        let chain_hash = entries.last().map_or(0, |entry| entry.hash);
-        let (added, events_end) =
-            write_journal_events(&mut writer, position, chain_hash, new_events)?;
-        entries.extend(added);
-        index_offset = events_end;
-        write_journal_index(&mut writer, &entries)?;
+        let mut writer = BufWriter::new(&mut index_file);
+        write_journal_index(&mut writer, &added)?;
         std::io::Write::flush(&mut writer)?;
     }
+
     let (head_hash, boundary_hash) = source_hashes(source, parsed_offset)
         .ok_or_else(|| std::io::Error::other("could not fingerprint history source"))?;
     write_journal_header(
-        &mut file,
+        &mut events_file,
         JournalHeader {
             parsed_offset,
-            event_count: entries.len() as u64,
-            index_offset,
+            event_count: count + added.len() as u64,
+            index_offset: events_end,
             head_hash,
             boundary_hash,
             open_turn,
             newline,
         },
     )?;
-    file.flush()
+    events_file.flush()?;
+    index_file.flush()
 }
 
 fn read_journal_event(
@@ -948,31 +1018,30 @@ fn read_journal_events(
     start: usize,
     end: usize,
 ) -> Option<Vec<AgentEvent>> {
-    let file = std::fs::File::open(cache).ok()?;
-    let mut reader = BufReader::with_capacity(256 * 1024, file);
-    let mut events = Vec::with_capacity(end.saturating_sub(start));
-    let mut entries = image.index[start..end].iter().copied();
-    let mut first = true;
-    let mut expected = 0;
-    for entry in entries.by_ref() {
-        if first {
-            reader.seek(SeekFrom::Start(entry.offset)).ok()?;
-            first = false;
-        } else if entry.offset != expected {
-            reader.seek(SeekFrom::Start(entry.offset)).ok()?;
+    let count = end.saturating_sub(start);
+    let mut events = Vec::with_capacity(count + usize::from(image.header.open_turn));
+    if count > 0 {
+        let start_offset = if start == 0 {
+            JOURNAL_HEADER_BYTES as u64
+        } else {
+            read_index_entry(cache, start as u64 + 1, image.header.index_offset)?.offset
+        };
+        let file = std::fs::File::open(journal_events_path(cache)).ok()?;
+        let mut reader = BufReader::with_capacity(32 * 1024, file);
+        reader.seek(SeekFrom::Start(start_offset)).ok()?;
+        for _ in 0..count {
+            let mut len = [0; 4];
+            reader.read_exact(&mut len).ok()?;
+            let len = u32::from_le_bytes(len) as usize;
+            if len > JOURNAL_MAX_EVENT_BYTES {
+                return None;
+            }
+            let mut limited = reader.by_ref().take(len as u64);
+            events.push(bincode::deserialize_from(&mut limited).ok()?);
         }
-        let mut len = [0; 4];
-        reader.read_exact(&mut len).ok()?;
-        let len = u32::from_le_bytes(len) as usize;
-        if len > JOURNAL_MAX_EVENT_BYTES
-            || entry.offset + 4 + len as u64 > image.header.index_offset
-        {
-            return None;
-        }
-        let mut bytes = vec![0; len];
-        reader.read_exact(&mut bytes).ok()?;
-        events.push(bincode::deserialize(&bytes).ok()?);
-        expected = entry.offset + 4 + len as u64;
+    }
+    if end as u64 == image.header.event_count && image.header.open_turn {
+        events.push(AgentEvent::TurnEnded(StopReason::EndTurn));
     }
     Some(events)
 }
@@ -987,7 +1056,7 @@ fn rebuild_journal(
     };
     let builder = builder?;
     let open_turn = builder.open_turn;
-    let events = finish_builder_events(builder);
+    let events = builder.events;
     let path = match source {
         Source::Codex(path) | Source::Claude(path) => path,
         Source::Devin { .. } | Source::Cursor { .. } => return Ok(None),
@@ -1009,30 +1078,18 @@ fn update_journal_incrementally(
     tool_content: bool,
     newline: bool,
 ) -> Result<Option<JournalImage>, String> {
-    let count = image.index.len();
-    let drop_terminal = image.header.open_turn;
-    if drop_terminal {
-        let mut file =
-            std::fs::File::open(cache).map_err(|error| format!("{}: {error}", cache.display()))?;
-        let valid = count > 0
-            && read_journal_event(&mut file, image.index[count - 1], image.header.index_offset)
-                .is_some_and(|event| matches!(event, AgentEvent::TurnEnded(_)));
-        if !valid {
-            return Ok(None);
-        }
-    }
-    let retained = count.saturating_sub(usize::from(drop_terminal));
-    let seed = if retained > 0 {
-        let mut file =
-            std::fs::File::open(cache).map_err(|error| format!("{}: {error}", cache.display()))?;
-        read_journal_event(
-            &mut file,
-            image.index[retained - 1],
-            image.header.index_offset,
-        )
+    let count = image.header.event_count;
+    let seed = if count > 0 {
+        let entry = read_index_entry(cache, count, image.header.index_offset);
+        let mut file = std::fs::File::open(journal_events_path(cache))
+            .map_err(|error| format!("{}: {error}", cache.display()))?;
+        entry.and_then(|entry| read_journal_event(&mut file, entry, image.header.index_offset))
     } else {
         None
     };
+    if count > 0 && seed.is_none() {
+        return Ok(None);
+    }
     let seed_len = usize::from(seed.is_some());
     let builder = Builder {
         events: seed.into_iter().collect(),
@@ -1047,26 +1104,12 @@ fn update_journal_incrementally(
         return Ok(Some(image));
     }
     let open_turn = builder.open_turn;
-    let mut events = builder.events.split_off(seed_len);
-    if open_turn {
-        events.push(AgentEvent::TurnEnded(StopReason::EndTurn));
-    }
+    let events = builder.events.split_off(seed_len);
     let path = match source {
         Source::Codex(path) | Source::Claude(path) => path,
         Source::Devin { .. } | Source::Cursor { .. } => return Ok(None),
     };
-    if append_journal(
-        cache,
-        path,
-        &image,
-        &events,
-        drop_terminal,
-        end,
-        open_turn,
-        newline,
-    )
-    .is_ok()
-    {
+    if append_journal(cache, path, image, &events, end, open_turn, newline).is_ok() {
         return Ok(read_journal_image(cache));
     }
     Ok(None)
@@ -1115,14 +1158,11 @@ fn direct_history_page(source: &Source, tool_content: bool) -> Result<HistoryPag
     })
 }
 
-fn journal_cursor(image: &JournalImage, seq: u64) -> HistoryCursor {
+fn journal_cursor(cache: &Path, image: &JournalImage, seq: u64) -> HistoryCursor {
     let hash = if seq == 0 {
-        0
+        journal_chain_seed()
     } else {
-        image
-            .index
-            .get((seq - 1) as usize)
-            .map_or(0, |entry| entry.hash)
+        read_index_entry(cache, seq, image.header.index_offset).map_or(0, |entry| entry.hash)
     };
     HistoryCursor { seq, hash }
 }
@@ -1138,7 +1178,7 @@ pub fn load_cached_page(
     };
     let total = image.header.event_count;
     let valid_after = after.is_some_and(|cursor| {
-        cursor.seq <= total && journal_cursor(&image, cursor.seq).hash == cursor.hash
+        cursor.seq <= total && journal_cursor(&cache, &image, cursor.seq).hash == cursor.hash
     });
     let base_seq = match after {
         Some(cursor) if valid_after => cursor.seq,
@@ -1149,7 +1189,7 @@ pub fn load_cached_page(
     let Some(events) = read_journal_events(&cache, &image, start, end) else {
         return direct_history_page(source, tool_content);
     };
-    let cursor = journal_cursor(&image, total);
+    let cursor = journal_cursor(&cache, &image, total);
     Ok(HistoryPage {
         base_seq,
         events,
@@ -1185,7 +1225,7 @@ fn bounded_history_events(events: Vec<AgentEvent>) -> Vec<AgentEvent> {
 
 fn event_cache_key(kind: &str, path: &Path, tool_content: bool) -> String {
     let mut hash = Sha256::new();
-    hash.update(b"hyperlattice-history-journal-v1\0");
+    hash.update(b"hyperlattice-history-journal-v3\0");
     hash.update(kind.as_bytes());
     hash.update([0]);
     hash.update([u8::from(tool_content)]);
@@ -1209,6 +1249,24 @@ pub fn cached_events_fresh(source: &Source, cache_dir: &Path, tool_content: bool
     read_journal_image(&cache).is_some_and(|image| {
         image.header.parsed_offset == length && journal_prefix_valid(path, image.header)
     })
+}
+
+pub fn cached_events_exist(source: &Source, cache_dir: &Path, tool_content: bool) -> bool {
+    let (kind, path) = match source {
+        Source::Codex(path) => ("codex", path),
+        Source::Claude(path) => ("claude", path),
+        Source::Devin { .. } | Source::Cursor { .. } => return false,
+    };
+    read_journal_image(&cache_dir.join(event_cache_key(kind, path, tool_content))).is_some()
+}
+
+pub fn ensure_history_cursor(
+    source: &Source,
+    cache_dir: &Path,
+    tool_content: bool,
+) -> Result<Option<HistoryCursor>, String> {
+    Ok(ensure_journal(source, cache_dir, tool_content)?
+        .map(|(cache, image)| journal_cursor(&cache, &image, image.header.event_count)))
 }
 
 pub fn load_cached(source: &Source, cache_dir: &Path) -> Result<Vec<AgentEvent>, String> {
@@ -1906,7 +1964,7 @@ fn lines_transformed<'a, T: DeserializeOwned>(
     transform: impl Fn(&[u8]) -> Option<Vec<u8>> + 'a,
 ) -> Result<impl Iterator<Item = T> + 'a, String> {
     let file = std::fs::File::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
-    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut reader = BufReader::with_capacity(16 * 1024, file);
     let mut fragment = Vec::new();
     Ok(std::iter::from_fn(move || {
         loop {
@@ -1965,7 +2023,7 @@ fn records_since<T: DeserializeOwned>(
         std::fs::File::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
     file.seek(SeekFrom::Start(start))
         .map_err(|error| format!("{}: {error}", path.display()))?;
-    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut reader = BufReader::with_capacity(16 * 1024, file);
     let mut committed = start;
     let mut line = Vec::new();
     loop {
@@ -2115,7 +2173,7 @@ pub fn ascii_file_may_contain(path: &Path, query: &str) -> Option<bool> {
     }
     let needle = query.to_ascii_lowercase().into_bytes();
     let file = std::fs::File::open(path).ok()?;
-    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut reader = BufReader::with_capacity(16 * 1024, file);
     let mut fragment = Vec::new();
     loop {
         let mut consume = 0;
@@ -2971,7 +3029,7 @@ mod tests {
         assert!(!second.reset);
         assert_eq!(second.base_seq, first.next_seq);
         assert_eq!(second.events, full[first.next_seq as usize..]);
-        assert_eq!(second.next_seq as usize, full.len());
+        assert_eq!(second.next_seq as usize, full.len() - 1);
     }
 
     #[test]

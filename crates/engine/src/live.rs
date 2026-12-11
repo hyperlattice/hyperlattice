@@ -155,6 +155,7 @@ enum Job {
     Reading(AccountId, u64, Result<Reading, Failure>),
     Login(AccountId, bool, Result<(), &'static str>),
     History(SessionId, u64, Result<history::HistoryPage, String>, bool),
+    HistoryCursorWarm(SessionId, u64, Result<Option<HistoryCursor>, String>),
     HistoryBatchComplete,
     HistoryCounts(Vec<(SessionId, Result<usize, String>)>),
     PromptCommands(SessionId, Vec<PromptCommand>),
@@ -1780,7 +1781,16 @@ impl Live {
                                 cursor_hash: 0,
                                 reset: true,
                             })
-                        } else if cache_events || cache_fresh {
+                        } else if cache_fresh
+                            || (cache_events
+                                && (complete
+                                    || after.is_some()
+                                    || history::cached_events_exist(
+                                        &source,
+                                        &cache_dir,
+                                        tool_content,
+                                    )))
+                        {
                             history::load_cached_page(&source, &cache_dir, tool_content, after)
                         } else {
                             let events = if complete {
@@ -2748,6 +2758,25 @@ impl Live {
         });
     }
 
+    fn warm_history_cursor(&mut self, session: SessionId, generation: u64) {
+        let Some(source) = self
+            .sessions
+            .get(&session)
+            .and_then(|entry| entry.source.clone())
+        else {
+            return;
+        };
+        let cache_dir = self.data.join("history-events");
+        self.tasks.spawn(async move {
+            let result = tokio::task::spawn_blocking(move || {
+                history::ensure_history_cursor(&source, &cache_dir, true)
+            })
+            .await
+            .unwrap_or_else(|_| Err("Could not read the session".into()));
+            Job::HistoryCursorWarm(session, generation, result)
+        });
+    }
+
     fn complete(&mut self, job: Job) {
         match job {
             Job::Login(account, rollback_on_err, result) => {
@@ -2786,6 +2815,8 @@ impl Live {
                 if self.history_generation.get(&session).copied() != Some(generation) {
                     return;
                 }
+                let warm_cursor =
+                    !complete && result.as_ref().is_ok_and(|page| page.cursor_hash == 0);
                 match result {
                     Ok(page) => self.emit(EngineEvent::History {
                         session,
@@ -2803,6 +2834,24 @@ impl Live {
                         });
                         self.notice(NoticeLevel::Warning, error);
                     }
+                }
+                if warm_cursor {
+                    self.warm_history_cursor(session, generation);
+                }
+            }
+            Job::HistoryCursorWarm(session, generation, result) => {
+                if self.history_generation.get(&session).copied() == Some(generation)
+                    && let Ok(Some(cursor)) = result
+                {
+                    self.emit(EngineEvent::History {
+                        session,
+                        events: Vec::new(),
+                        complete: false,
+                        base_seq: cursor.seq,
+                        next_seq: cursor.seq,
+                        cursor_hash: cursor.hash,
+                        reset: false,
+                    });
                 }
             }
             Job::HistoryBatchComplete => {}
@@ -3503,6 +3552,7 @@ mod tests {
         while let Some(job) = live.tasks.join_next().await {
             live.complete(job.unwrap());
         }
+        let mut initial_seen = false;
         let first = loop {
             match events.try_recv() {
                 Ok(EngineEvent::History {
@@ -3511,12 +3561,27 @@ mod tests {
                     cursor_hash,
                     reset,
                     ..
-                }) => break (items, next_seq, cursor_hash, reset),
+                }) if items.is_empty() && cursor_hash != 0 => {
+                    assert!(initial_seen);
+                    break (items, next_seq, cursor_hash, reset);
+                }
+                Ok(EngineEvent::History {
+                    events: items,
+                    cursor_hash,
+                    reset,
+                    ..
+                }) => {
+                    assert!(reset);
+                    assert_eq!(cursor_hash, 0);
+                    assert!(items.iter().any(
+                        |event| matches!(event, AgentEvent::UserMessage(text) if text == "question 0")
+                    ));
+                    initial_seen = true;
+                }
                 Ok(_) => continue,
                 Err(error) => panic!("missing initial history: {error}"),
             }
         };
-        assert!(first.3);
         assert_ne!(first.2, 0);
 
         use std::io::Write as _;

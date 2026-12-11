@@ -1,8 +1,12 @@
 use hl_core::HistoryCursor;
 use hl_engine::history::{Source, load_cached_page};
+use stats_alloc::{INSTRUMENTED_SYSTEM, Region};
 use std::fmt::Write as _;
 use std::fs;
 use std::time::Instant;
+
+#[global_allocator]
+static GLOBAL: &stats_alloc::StatsAlloc<std::alloc::System> = &INSTRUMENTED_SYSTEM;
 
 fn turn(index: usize, text: &str) -> String {
     let mut out = String::new();
@@ -75,13 +79,16 @@ fn main() {
         write!(appended, "{}", turn(4000 + round, &text)).unwrap();
         drop(appended);
         let started = Instant::now();
+        let region = Region::new(GLOBAL);
         let page = load_cached_page(&source, &cache, true, Some(cursor)).unwrap();
+        let allocated = region.change().bytes_allocated;
         println!(
-            "round={round} delta_events={} reset={} file_mib={:.1} elapsed_ms={:.3} peak_rss_mib={:.1}",
+            "round={round} delta_events={} reset={} file_mib={:.1} elapsed_ms={:.3} allocated_kib={:.1} peak_rss_mib={:.1}",
             page.events.len(),
             page.reset,
             fs::metadata(&path).unwrap().len() as f64 / (1024.0 * 1024.0),
             started.elapsed().as_secs_f64() * 1000.0,
+            allocated as f64 / 1024.0,
             peak_rss_kib() as f64 / 1024.0
         );
         cursor = HistoryCursor {
@@ -89,4 +96,16 @@ fn main() {
             hash: page.cursor_hash,
         };
     }
+
+    let started = Instant::now();
+    let region = Region::new(GLOBAL);
+    let full = load_cached_page(&source, &cache, true, None).unwrap();
+    let allocated = region.change().bytes_allocated;
+    println!(
+        "full_reload events={} elapsed_ms={:.3} allocated_mib={:.2} peak_rss_mib={:.1}",
+        full.events.len(),
+        started.elapsed().as_secs_f64() * 1000.0,
+        allocated as f64 / (1024.0 * 1024.0),
+        peak_rss_kib() as f64 / 1024.0
+    );
 }

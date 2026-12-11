@@ -284,7 +284,12 @@ impl Transcript {
                 });
             }
             AgentEvent::StatusNote(note) => self.items.push(Item::StatusNote(note.clone())),
-            AgentEvent::TurnEnded(reason) => self.items.push(Item::TurnEnd(*reason)),
+            AgentEvent::TurnEnded(reason) => {
+                if !matches!(self.items.last(), Some(Item::TurnEnd(existing)) if existing == reason)
+                {
+                    self.items.push(Item::TurnEnd(*reason));
+                }
+            }
             AgentEvent::Error(error) => self.items.push(Item::Error(error.clone())),
         }
     }

@@ -37,3 +37,6 @@ xxhash-rust.workspace = true
 [target.'cfg(target_os = "macos")'.dependencies]
 sha1.workspace = true
 unicode-normalization.workspace = true
+
+[dev-dependencies]
+stats_alloc = "0.1"

@@ -1181,6 +1181,7 @@ dependencies = [
  "sha1",
  "sha2",
  "sonic-rs",
+ "stats_alloc",
  "tempfile",
  "tokio",
  "tokio-tungstenite",
@@ -1331,8 +1332,8 @@ version = "0.1.0"
 dependencies = [
  "arboard",
  "base64 0.23.1",
- "bytes",
  "bincode",
+ "bytes",
  "chrono",
  "clap",
  "clap_complete",
