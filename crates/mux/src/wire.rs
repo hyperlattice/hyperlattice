@@ -21,13 +21,23 @@ pub const FRAME_SNAPSHOT_DELTA: u8 = 12;
 pub const FRAME_SNAPSHOT_DELTA_LZ4: u8 = 13;
 pub const FRAME_SNAPSHOT_ZSTD: u8 = 14;
 pub const FRAME_SNAPSHOT_DELTA_ZSTD: u8 = 15;
+pub const FRAME_OUTPUT_LZ4: u8 = 16;
+pub const FRAME_OUTPUT_V2: u8 = 17;
+pub const FRAME_OUTPUT_V2_LZ4: u8 = 18;
+pub const FRAME_OUTPUT_V2_ZSTD: u8 = 19;
+pub const FRAME_CAPTURE_BINARY: u8 = 20;
 
 pub const CAPABILITY_SNAPSHOT_LZ4: &str = "snapshot-lz4";
 pub const CAPABILITY_SNAPSHOT_ZSTD: &str = "snapshot-zstd";
 pub const CAPABILITY_SNAPSHOT_DELTA: &str = "snapshot-delta";
 pub const CAPABILITY_CAPTURE_ZSTD: &str = "capture-zstd";
+pub const CAPABILITY_CAPTURE_BINARY: &str = "capture-binary";
+pub const CAPABILITY_OUTPUT_LZ4: &str = "output-lz4";
+pub const CAPABILITY_OUTPUT_ZSTD: &str = "output-zstd";
+pub const CAPABILITY_OUTPUT_V2: &str = "output-v2";
 
 pub const MAX_FRAME: usize = 96 * 1024 * 1024;
+pub const MAX_OUTPUT_V2_UNCOMPRESSED: usize = 1024 * 1024;
 pub const MAX_CLIPBOARD_BYTES: usize = 8 * 1024 * 1024;
 pub const ZSTD_WINDOW_LOG: u32 = 14;
 
@@ -94,6 +104,8 @@ pub struct Hello {
 pub struct HelloOk {
     pub protocol: u16,
     pub server: String,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -294,6 +306,8 @@ pub enum Request {
     StreamPane {
         pane: String,
         session: Option<String>,
+        #[serde(default)]
+        compressed: bool,
     },
     SetClipboard {
         selection: String,
@@ -370,10 +384,14 @@ pub struct CreatedPane {
     pub revision: u64,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct CaptureResult {
     pub pane: PaneId,
     pub bytes_base64: String,
+    #[serde(default)]
+    pub binary: bool,
+    #[serde(skip)]
+    pub binary_bytes: Option<Bytes>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub encoding: Option<String>,
     pub status: crate::model::PaneStatus,
@@ -381,13 +399,61 @@ pub struct CaptureResult {
     pub revision: String,
     #[serde(default)]
     pub unchanged: bool,
+    #[serde(default)]
+    pub output_offset: Option<u64>,
+}
+
+impl Serialize for CaptureResult {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct as _;
+        let encoded_binary;
+        let bytes_base64 = if self.bytes_base64.is_empty()
+            && let Some(bytes) = &self.binary_bytes
+        {
+            encoded_binary = base64::engine::general_purpose::STANDARD.encode(bytes);
+            &encoded_binary
+        } else {
+            &self.bytes_base64
+        };
+        let field_count = 7 + usize::from(self.encoding.is_some());
+        let mut state = serializer.serialize_struct("CaptureResult", field_count)?;
+        state.serialize_field("pane", &self.pane)?;
+        state.serialize_field("bytes_base64", bytes_base64)?;
+        state.serialize_field("binary", &self.binary)?;
+        if let Some(encoding) = &self.encoding {
+            state.serialize_field("encoding", encoding)?;
+        }
+        state.serialize_field("status", &self.status)?;
+        state.serialize_field("revision", &self.revision)?;
+        state.serialize_field("unchanged", &self.unchanged)?;
+        state.serialize_field("output_offset", &self.output_offset)?;
+        state.end()
+    }
 }
 
 impl CaptureResult {
+    pub fn transport_len(&self) -> usize {
+        if self.binary {
+            self.binary_bytes
+                .as_ref()
+                .map(|bytes| bytes.len() + 13)
+                .unwrap_or(13)
+        } else {
+            self.bytes_base64.len()
+        }
+    }
+
     pub fn decode_bytes(&self) -> Option<Vec<u8>> {
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(&self.bytes_base64)
-            .ok()?;
+        let bytes = if let Some(bytes) = &self.binary_bytes {
+            bytes.to_vec()
+        } else {
+            base64::engine::general_purpose::STANDARD
+                .decode(&self.bytes_base64)
+                .ok()?
+        };
         match self.encoding.as_deref() {
             None | Some("identity") => Some(bytes),
             Some("lz4") => {
@@ -401,6 +467,18 @@ impl CaptureResult {
             _ => None,
         }
     }
+}
+
+pub fn encode_capture_binary(request_id: u64, bytes: &[u8]) -> Bytes {
+    let mut payload = Vec::with_capacity(8 + bytes.len());
+    payload.extend_from_slice(&request_id.to_be_bytes());
+    payload.extend_from_slice(bytes);
+    Bytes::from(payload)
+}
+
+pub fn decode_capture_binary(payload: &Bytes) -> Option<(u64, Bytes)> {
+    let request_id = u64::from_be_bytes(payload.get(..8)?.try_into().ok()?);
+    Some((request_id, payload.slice(8..)))
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -637,15 +715,53 @@ impl Frame {
     }
 }
 
+pub(crate) async fn write_two_parts<W>(
+    writer: &mut W,
+    header: &[u8],
+    payload: &[u8],
+) -> std::io::Result<()>
+where
+    W: AsyncWrite + Unpin + ?Sized,
+{
+    let mut header_pos = 0usize;
+    let mut payload_pos = 0usize;
+    while header_pos < header.len() || payload_pos < payload.len() {
+        let header_remaining = &header[header_pos..];
+        let payload_remaining = &payload[payload_pos..];
+        let mut parts = [std::io::IoSlice::new(&[]), std::io::IoSlice::new(&[])];
+        let mut part_count = 0usize;
+        if !header_remaining.is_empty() {
+            parts[part_count] = std::io::IoSlice::new(header_remaining);
+            part_count += 1;
+        }
+        if !payload_remaining.is_empty() {
+            parts[part_count] = std::io::IoSlice::new(payload_remaining);
+            part_count += 1;
+        }
+        let written = writer.write_vectored(&parts[..part_count]).await?;
+        if written == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "failed to write mux frame",
+            ));
+        }
+        let header_written = written.min(header_remaining.len());
+        header_pos += header_written;
+        payload_pos += written - header_written;
+    }
+    Ok(())
+}
+
 pub async fn write_frame<W>(writer: &mut W, frame: &Frame) -> std::io::Result<()>
 where
     W: AsyncWrite + Unpin + ?Sized,
 {
     let len = u32::try_from(frame.payload.len() + 1)
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "frame too large"))?;
-    writer.write_all(&len.to_le_bytes()).await?;
-    writer.write_u8(frame.kind).await?;
-    writer.write_all(&frame.payload).await?;
+    let mut header = [0_u8; 5];
+    header[..4].copy_from_slice(&len.to_le_bytes());
+    header[4] = frame.kind;
+    write_two_parts(writer, &header, &frame.payload).await?;
     writer.flush().await
 }
 
@@ -714,6 +830,30 @@ pub fn decode_output(payload: &Bytes) -> Option<(&str, Bytes)> {
     decode_input(payload)
 }
 
+pub fn encode_output_seq(pane: &PaneId, offset: u64, bytes: &[u8]) -> Bytes {
+    let id = pane.as_str().as_bytes();
+    let mut out = Vec::with_capacity(10 + id.len() + bytes.len());
+    out.extend_from_slice(&(id.len() as u16).to_le_bytes());
+    out.extend_from_slice(id);
+    out.extend_from_slice(&offset.to_le_bytes());
+    out.extend_from_slice(bytes);
+    Bytes::from(out)
+}
+
+pub fn decode_output_seq(payload: &Bytes) -> Option<(&str, u64, Bytes)> {
+    if payload.len() < 10 {
+        return None;
+    }
+    let len = usize::from(u16::from_le_bytes([payload[0], payload[1]]));
+    if payload.len() < 10 + len {
+        return None;
+    }
+    let id = std::str::from_utf8(&payload[2..2 + len]).ok()?;
+    let offset_start = 2 + len;
+    let offset = u64::from_le_bytes(payload[offset_start..offset_start + 8].try_into().ok()?);
+    Some((id, offset, payload.slice(offset_start + 8..)))
+}
+
 pub fn encode_event(event: &Event) -> std::io::Result<Frame> {
     Frame::json(FRAME_EVENT, event)
 }
@@ -721,6 +861,60 @@ pub fn encode_event(event: &Event) -> std::io::Result<Frame> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hello_capabilities_are_optional_for_older_clients() {
+        let hello: Hello =
+            serde_json::from_str("{\"token\":\"token\",\"protocol\":1,\"client\":\"old-client\"}")
+                .unwrap();
+        assert!(hello.capabilities.is_empty());
+    }
+
+    struct OneByteWriter {
+        bytes: Vec<u8>,
+    }
+
+    impl AsyncWrite for OneByteWriter {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            if buf.is_empty() {
+                return std::task::Poll::Ready(Ok(0));
+            }
+            self.bytes.push(buf[0]);
+            std::task::Poll::Ready(Ok(1))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn vectored_frames_survive_single_byte_partial_writes() {
+        let frame = Frame {
+            kind: FRAME_OUTPUT,
+            payload: Bytes::from_static(b"terminal-output"),
+        };
+        let mut writer = OneByteWriter { bytes: Vec::new() };
+        write_frame(&mut writer, &frame).await.unwrap();
+        let mut expected = ((frame.payload.len() + 1) as u32).to_le_bytes().to_vec();
+        expected.push(FRAME_OUTPUT);
+        expected.extend_from_slice(&frame.payload);
+        assert_eq!(writer.bytes, expected);
+    }
 
     #[test]
     fn pane_list_revisions_serialize_as_exact_strings() {

@@ -1,3 +1,4 @@
+use bytes::{Bytes, BytesMut};
 use std::sync::{Condvar, Mutex};
 
 pub(crate) const SHELL_OUTPUT_CREDIT: usize = 256 * 1024;
@@ -6,7 +7,7 @@ pub(crate) const IO_CHUNK_BYTES: usize = 32 * 1024;
 struct ShellFlowState {
     credit: usize,
     closed: bool,
-    buffers: Vec<Vec<u8>>,
+    buffers: Vec<BytesMut>,
 }
 
 pub(crate) struct ShellFlow {
@@ -59,23 +60,23 @@ impl ShellFlow {
         }
     }
 
-    pub(crate) fn buffer(&self) -> Vec<u8> {
+    pub(crate) fn buffer(&self) -> BytesMut {
         self.state
             .lock()
             .unwrap()
             .buffers
             .pop()
-            .unwrap_or_else(|| vec![0; IO_CHUNK_BYTES])
+            .unwrap_or_else(|| BytesMut::zeroed(IO_CHUNK_BYTES))
     }
 
-    pub(crate) fn finish(&self, bytes: Vec<u8>) {
+    pub(crate) fn finish(&self, bytes: Bytes) {
         let mut state = self.state.lock().unwrap();
         state.credit = (state.credit + bytes.len()).min(SHELL_OUTPUT_CREDIT);
         if bytes.len() == IO_CHUNK_BYTES
-            && bytes.capacity() >= IO_CHUNK_BYTES
             && state.buffers.len() < SHELL_OUTPUT_CREDIT / IO_CHUNK_BYTES
+            && let Ok(reclaimed) = bytes.try_into_mut()
         {
-            state.buffers.push(bytes);
+            state.buffers.push(reclaimed);
         }
         drop(state);
         self.available.notify_all();

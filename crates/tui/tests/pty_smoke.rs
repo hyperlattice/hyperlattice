@@ -658,3 +658,74 @@ fn setup_guides_a_first_sign_in_with_the_official_cli() {
     result.unwrap();
     assert!(home.join(".codex/auth.json").is_file());
 }
+
+#[test]
+#[ignore = "requires local sshd and hyperlattice installed in ~/.local/bin"]
+fn remote_mux_shell_streams_output_in_the_split_screen() {
+    let home = std::env::temp_dir().join(format!("hl-remote-pty-{}", uuid::Uuid::new_v4()));
+    let config = home.join("config");
+    let data = home.join("data");
+    let workspace = home.join("workspace");
+    fs::create_dir_all(&config).unwrap();
+    fs::create_dir_all(&data).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+    fs::write(
+        config.join("hosts.json"),
+        "[{\"name\":\"local\",\"endpoint\":\"ssh://localhost/127.0.0.1:7411\"}]",
+    )
+    .unwrap();
+
+    let pty = native_pty_system()
+        .openpty(PtySize {
+            rows: ROWS,
+            cols: COLS,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .expect("a pseudo terminal");
+    let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_hyperlattice"));
+    command.cwd(workspace);
+    command.env("COLORTERM", "truecolor");
+    #[cfg(not(windows))]
+    command.env("SHELL", "/bin/sh");
+    command.arg("--config-dir");
+    command.arg(config);
+    command.arg("--data-dir");
+    command.arg(data);
+    command.args(["--engine", "fake"]);
+    let mut child = pty.slave.spawn_command(command).expect("the binary starts");
+    drop(pty.slave);
+
+    let mut reader = pty.master.try_clone_reader().unwrap();
+    let (sender, output) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buffer = [0u8; 8192];
+        while let Ok(count) = reader.read(&mut buffer) {
+            if count == 0 || sender.send(buffer[..count].to_vec()).is_err() {
+                break;
+            }
+        }
+    });
+    let mut screen = Screen {
+        output,
+        input: pty.master.take_writer().unwrap(),
+        parser: vt100::Parser::new(ROWS, COLS, 0),
+        raw: Vec::new(),
+    };
+
+    let result = (|| {
+        screen.wait_for("≡  Workspace")?;
+        screen.send(b"/spawn --node local echo REMOTE_PANE_OK\r");
+        screen.wait_for("[local]")?;
+        screen.wait_for("REMOTE_PANE_OK")?;
+        screen.wait_until("the remote connection becomes live", |text| {
+            !text.contains("connecting") && !text.contains("reconnecting")
+        })?;
+        screen.send(b"echo REMOTE_INPUT_OK\r");
+        screen.wait_for("REMOTE_INPUT_OK")?;
+        Ok::<(), String>(())
+    })();
+    let _ = child.kill();
+    let _ = child.wait();
+    result.unwrap();
+}

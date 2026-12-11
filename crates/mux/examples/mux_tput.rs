@@ -82,10 +82,13 @@ async fn main() {
     let mut text_tail = Vec::new();
     while !done {
         match tokio::time::timeout(std::time::Duration::from_secs(30), outputs.recv()).await {
-            Ok(Some((pid, bytes))) => {
-                if pid != id {
+            Ok(Some(chunk)) => {
+                if chunk.pane != id {
                     continue;
                 }
+                let Some(bytes) = chunk.bytes() else {
+                    continue;
+                };
                 total += bytes.len();
                 text_tail.extend_from_slice(&bytes);
                 if text_tail.len() > 64 {

@@ -1345,6 +1345,7 @@ dependencies = [
  "hl-engine",
  "hl-mux",
  "image",
+ "lz4_flex",
  "memchr",
  "notify",
  "nucleo-matcher",
