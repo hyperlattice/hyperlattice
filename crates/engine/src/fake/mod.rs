@@ -1086,6 +1086,35 @@ impl World {
                     });
                 }
             }
+            EngineCommand::SyncBefore {
+                session,
+                before_seq,
+                after,
+                limit,
+                complete,
+                ..
+            } => {
+                if self.sessions.iter().any(|meta| meta.id == session) {
+                    let history = self.histories.get(&session).cloned().unwrap_or_default();
+                    let valid = after.seq as usize <= history.len();
+                    let end = if valid {
+                        (before_seq as usize).min(after.seq as usize)
+                    } else {
+                        0
+                    };
+                    let start = end.saturating_sub(limit.max(1));
+                    self.emit(EngineEvent::History {
+                        session,
+                        events: history[start..end].to_vec(),
+                        complete: complete || start == 0,
+                        base_seq: start as u64,
+                        next_seq: after.seq,
+                        cursor_hash: 0,
+                        reset: !valid,
+                        speculative_tail: false,
+                    });
+                }
+            }
             EngineCommand::LoadHistoryComplete { session }
             | EngineCommand::LoadHistoryUncached { session, .. } => {
                 if self.sessions.iter().any(|meta| meta.id == session) {

@@ -173,6 +173,14 @@ pub enum EngineCommand {
         tool_content: bool,
         complete: bool,
     },
+    SyncBefore {
+        session: SessionId,
+        before_seq: u64,
+        after: HistoryCursor,
+        limit: usize,
+        tool_content: bool,
+        complete: bool,
+    },
     LoadHistoryComplete {
         session: SessionId,
     },

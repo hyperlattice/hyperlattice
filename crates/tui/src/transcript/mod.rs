@@ -1801,10 +1801,22 @@ fn load_earlier(cx: &UpdateCx) -> Vec<Action> {
     {
         return Vec::new();
     }
-    vec![
-        Action::Effect(Effect::Engine(EngineCommand::LoadHistoryComplete {
+    let command = match (
+        cx.model.history_base_seq(session),
+        cx.model.history_cursor(session),
+    ) {
+        (Some(before_seq), Some(after)) if before_seq > 0 => EngineCommand::SyncBefore {
             session,
-        })),
+            before_seq,
+            after,
+            limit: 600,
+            tool_content: true,
+            complete: false,
+        },
+        _ => EngineCommand::LoadHistoryComplete { session },
+    };
+    vec![
+        Action::Effect(Effect::Engine(command)),
         Action::Notify(Notice {
             level: NoticeLevel::Info,
             text: "Loading earlier chat history…".into(),

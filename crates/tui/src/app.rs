@@ -1442,8 +1442,15 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
             vec![Action::Terminal(terminal::Msg::Run { cwd, command })]
         }
         Action::Effect(effect) => {
-            if let Effect::Engine(EngineCommand::LoadHistoryComplete { session }) = &effect {
-                state.history_loading.insert(*session);
+            let history_session = match &effect {
+                Effect::Engine(
+                    EngineCommand::LoadHistoryComplete { session }
+                    | EngineCommand::SyncBefore { session, .. },
+                ) => Some(*session),
+                _ => None,
+            };
+            if let Some(session) = history_session {
+                state.history_loading.insert(session);
             }
             if matches!(effect, Effect::SavePrefs) {
                 let mut prefs = Prefs::default();
@@ -5415,6 +5422,41 @@ mod tests {
             effect,
             Effect::Engine(EngineCommand::LoadHistoryComplete { .. })
         )));
+    }
+
+    #[test]
+    fn scrolling_to_the_top_uses_chunked_sync_when_a_cursor_is_available() {
+        let mut state = booted(100, 30);
+        let session = state.model.active.expect("active session");
+        state.history_complete.remove(&session);
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::History {
+                session,
+                events: vec![AgentEvent::UserMessage("recent".into())],
+                complete: false,
+                base_seq: 3,
+                next_seq: 6,
+                cursor_hash: 22,
+                reset: true,
+                speculative_tail: false,
+            }),
+        );
+
+        let effects = update(
+            &mut state,
+            Action::Command(Command::new("transcript.scrollToTop")),
+        );
+        assert!(effects.iter().any(|effect| matches!(
+            effect,
+            Effect::Engine(EngineCommand::SyncBefore {
+                session: requested,
+                before_seq: 3,
+                limit: 600,
+                ..
+            }) if *requested == session
+        )));
+        assert!(state.history_loading.contains(&session));
     }
 
     #[test]

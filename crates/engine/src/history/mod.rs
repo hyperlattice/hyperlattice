@@ -1239,6 +1239,50 @@ pub fn load_cached_page(
     })
 }
 
+pub fn load_cached_range_page(
+    source: &Source,
+    cache_dir: &Path,
+    tool_content: bool,
+    after: HistoryCursor,
+    before_seq: u64,
+    limit: usize,
+) -> Result<HistoryPage, String> {
+    let Some(cache_path) = journal_cache_path(source, cache_dir, tool_content) else {
+        return direct_history_page(source, tool_content);
+    };
+    let Some(_lock) = lock_journal(&cache_path) else {
+        return direct_history_page(source, tool_content);
+    };
+    let Some((cache, image)) = ensure_journal(source, cache_dir, tool_content)? else {
+        return direct_history_page(source, tool_content);
+    };
+    let total = image.header.event_count;
+    let valid_after =
+        after.seq <= total && journal_cursor(&cache, &image, after.seq).hash == after.hash;
+    if !valid_after {
+        return load_cached_page(source, cache_dir, tool_content, Some(after));
+    }
+    let end = before_seq.min(after.seq);
+    let limit = if limit == 0 {
+        MAX_EVENTS as u64
+    } else {
+        limit as u64
+    };
+    let start = end.saturating_sub(limit);
+    let Some(events) = read_journal_events(&cache, &image, start as usize, end as usize) else {
+        return direct_history_page(source, tool_content);
+    };
+    let speculative_tail = end == total && image.header.open_turn && !events.is_empty();
+    Ok(HistoryPage {
+        base_seq: start,
+        events,
+        next_seq: after.seq,
+        cursor_hash: after.hash,
+        reset: false,
+        speculative_tail,
+    })
+}
+
 pub fn bounded_history_page(mut page: HistoryPage) -> HistoryPage {
     if page.events.len() > MAX_EVENTS {
         let from = page.events.len() - MAX_EVENTS;
@@ -3187,6 +3231,37 @@ mod tests {
         }
         combined.extend(second.events);
         assert_eq!(combined, load_complete(&source, true).unwrap());
+    }
+
+    #[test]
+    fn cached_range_pages_return_the_requested_prefix_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let transcript = dir.path().join("chat.jsonl");
+        std::fs::write(
+            &transcript,
+            format!(
+                "{}{}{}{}",
+                codex_turn(0),
+                codex_turn(1),
+                codex_turn(2),
+                codex_turn(3)
+            ),
+        )
+        .unwrap();
+        let source = Source::Codex(transcript);
+        let cache_dir = dir.path().join("cache");
+        let first = load_cached_page(&source, &cache_dir, true, None).unwrap();
+        let cursor = HistoryCursor {
+            seq: first.next_seq,
+            hash: first.cursor_hash,
+        };
+        let page = load_cached_range_page(&source, &cache_dir, true, cursor, 6, 3).unwrap();
+        assert!(!page.reset);
+        assert!(!page.speculative_tail);
+        assert_eq!(page.base_seq, 3);
+        assert_eq!(page.next_seq, cursor.seq);
+        let full = load_complete(&source, true).unwrap();
+        assert_eq!(page.events, full[3..6]);
     }
 
     #[test]

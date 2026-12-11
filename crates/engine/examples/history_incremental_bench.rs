@@ -1,5 +1,5 @@
 use hl_core::HistoryCursor;
-use hl_engine::history::{Source, load_cached_page};
+use hl_engine::history::{Source, load_cached_page, load_cached_range_page};
 use stats_alloc::{INSTRUMENTED_SYSTEM, Region};
 use std::fmt::Write as _;
 use std::fs;
@@ -114,6 +114,26 @@ fn main() {
         noop.events.len(),
         started.elapsed().as_secs_f64() * 1000.0,
         noop_allocated as f64 / 1024.0
+    );
+
+    let started = Instant::now();
+    let region = Region::new(GLOBAL);
+    let backward = load_cached_range_page(
+        &source,
+        &cache,
+        true,
+        cursor,
+        cursor.seq.saturating_sub(600),
+        600,
+    )
+    .unwrap();
+    let backward_allocated = region.change().bytes_allocated;
+    println!(
+        "backward_chunk events={} base_seq={} elapsed_ms={:.3} allocated_kib={:.1}",
+        backward.events.len(),
+        backward.base_seq,
+        started.elapsed().as_secs_f64() * 1000.0,
+        backward_allocated as f64 / 1024.0
     );
 
     let started = Instant::now();

@@ -184,6 +184,7 @@ struct HistoryLoadOptions {
     prompt_commands: bool,
     complete: bool,
     after: Option<HistoryCursor>,
+    before: Option<(u64, usize)>,
 }
 
 struct Live {
@@ -1310,6 +1311,29 @@ impl Live {
                         prompt_commands: false,
                         complete,
                         after: Some(after),
+                        before: None,
+                    },
+                );
+            }
+            EngineCommand::SyncBefore {
+                session,
+                before_seq,
+                after,
+                limit,
+                tool_content,
+                complete,
+            } => {
+                self.load_history_inner(
+                    session,
+                    HistoryLoadOptions {
+                        truncate_turn: None,
+                        query: None,
+                        cache_events: true,
+                        tool_content,
+                        prompt_commands: false,
+                        complete,
+                        after: Some(after),
+                        before: Some((before_seq, limit)),
                     },
                 );
             }
@@ -1324,6 +1348,7 @@ impl Live {
                         prompt_commands: false,
                         complete: true,
                         after: None,
+                        before: None,
                     },
                 );
             }
@@ -1341,6 +1366,7 @@ impl Live {
                         prompt_commands: false,
                         complete: true,
                         after: None,
+                        before: None,
                     },
                 );
             }
@@ -1714,6 +1740,7 @@ impl Live {
                 prompt_commands: true,
                 complete: false,
                 after: None,
+                before: None,
             },
         );
     }
@@ -1729,6 +1756,7 @@ impl Live {
                 prompt_commands: true,
                 complete: false,
                 after: None,
+                before: None,
             },
         );
     }
@@ -1742,6 +1770,7 @@ impl Live {
             prompt_commands,
             complete,
             after,
+            before,
         } = options;
         if prompt_commands {
             self.emit_prompt_commands(session);
@@ -1793,7 +1822,18 @@ impl Live {
                                         tool_content,
                                     )))
                         {
-                            history::load_cached_page(&source, &cache_dir, tool_content, after)
+                            if let (Some(after), Some((before_seq, limit))) = (after, before) {
+                                history::load_cached_range_page(
+                                    &source,
+                                    &cache_dir,
+                                    tool_content,
+                                    after,
+                                    before_seq,
+                                    limit,
+                                )
+                            } else {
+                                history::load_cached_page(&source, &cache_dir, tool_content, after)
+                            }
                         } else {
                             let events = if complete {
                                 history::load_complete(&source, tool_content)
@@ -1823,7 +1863,7 @@ impl Live {
                             page.reset = true;
                             page.speculative_tail = false;
                         }
-                        if !complete {
+                        if !complete && before.is_none() {
                             page = history::bounded_history_page(page);
                         }
                         page
@@ -2827,7 +2867,8 @@ impl Live {
                     Ok(page) => self.emit(EngineEvent::History {
                         session,
                         events: page.events,
-                        complete,
+                        complete: complete
+                            || (!page.reset && page.base_seq == 0 && page.cursor_hash != 0),
                         base_seq: page.base_seq,
                         next_seq: page.next_seq,
                         cursor_hash: page.cursor_hash,
@@ -3619,14 +3660,15 @@ mod tests {
                     events: items,
                     base_seq,
                     next_seq,
+                    cursor_hash,
                     reset,
                     ..
-                }) => break (items, base_seq, next_seq, reset),
+                }) => break (items, base_seq, next_seq, cursor_hash, reset),
                 Ok(_) => continue,
                 Err(error) => panic!("missing history delta: {error}"),
             }
         };
-        assert!(!second.3);
+        assert!(!second.4);
         assert_eq!(second.1, first.1);
         assert!(second.2 > first.1);
         assert!(
@@ -3636,6 +3678,78 @@ mod tests {
         );
         assert!(
             !second.0.iter().any(
+                |event| matches!(event, AgentEvent::UserMessage(text) if text == "question 0")
+            )
+        );
+
+        live.handle(EngineCommand::SyncBefore {
+            session,
+            before_seq: 4,
+            after: HistoryCursor {
+                seq: second.2,
+                hash: second.3,
+            },
+            limit: 2,
+            tool_content: true,
+            complete: false,
+        });
+        while let Some(job) = live.tasks.join_next().await {
+            live.complete(job.unwrap());
+        }
+        let backward = loop {
+            match events.try_recv() {
+                Ok(EngineEvent::History {
+                    events: items,
+                    complete,
+                    base_seq,
+                    next_seq,
+                    reset,
+                    ..
+                }) => break (items, complete, base_seq, next_seq, reset),
+                Ok(_) => continue,
+                Err(error) => panic!("missing backward history: {error}"),
+            }
+        };
+        assert!(!backward.4);
+        assert!(!backward.1);
+        assert_eq!(backward.2, 2);
+        assert_eq!(backward.3, second.2);
+        assert!(
+            backward.0.iter().any(
+                |event| matches!(event, AgentEvent::UserMessage(text) if text == "question 1")
+            )
+        );
+
+        live.handle(EngineCommand::SyncBefore {
+            session,
+            before_seq: backward.2,
+            after: HistoryCursor {
+                seq: second.2,
+                hash: second.3,
+            },
+            limit: 2,
+            tool_content: true,
+            complete: false,
+        });
+        while let Some(job) = live.tasks.join_next().await {
+            live.complete(job.unwrap());
+        }
+        let beginning = loop {
+            match events.try_recv() {
+                Ok(EngineEvent::History {
+                    events: items,
+                    complete,
+                    base_seq,
+                    ..
+                }) => break (items, complete, base_seq),
+                Ok(_) => continue,
+                Err(error) => panic!("missing first history chunk: {error}"),
+            }
+        };
+        assert!(beginning.1);
+        assert_eq!(beginning.2, 0);
+        assert!(
+            beginning.0.iter().any(
                 |event| matches!(event, AgentEvent::UserMessage(text) if text == "question 0")
             )
         );

@@ -146,6 +146,7 @@ pub struct Model {
     pub notes: HashMap<SessionId, String>,
     pub transcripts: HashMap<SessionId, Transcript>,
     history_cursors: HashMap<SessionId, hl_core::HistoryCursor>,
+    history_base_seqs: HashMap<SessionId, u64>,
     pending_history_events: HashMap<SessionId, VecDeque<u64>>,
     speculative_history_tails: HashSet<SessionId>,
     pub prompt_commands: HashMap<SessionId, Vec<PromptCommand>>,
@@ -226,6 +227,7 @@ impl Model {
             notes: HashMap::new(),
             transcripts: HashMap::new(),
             history_cursors: HashMap::new(),
+            history_base_seqs: HashMap::new(),
             pending_history_events: HashMap::new(),
             speculative_history_tails: HashSet::new(),
             prompt_commands: HashMap::new(),
@@ -371,6 +373,9 @@ impl Model {
                 if let Some(cursor) = self.history_cursors.remove(&old) {
                     self.history_cursors.insert(id, cursor);
                 }
+                if let Some(base) = self.history_base_seqs.remove(&old) {
+                    self.history_base_seqs.insert(id, base);
+                }
                 if let Some(pending) = self.pending_history_events.remove(&old) {
                     self.pending_history_events.insert(id, pending);
                 }
@@ -392,6 +397,7 @@ impl Model {
             EngineEvent::SessionCleared { session } => {
                 self.transcripts.insert(session, Transcript::default());
                 self.history_cursors.remove(&session);
+                self.history_base_seqs.remove(&session);
                 self.pending_history_events.remove(&session);
                 self.speculative_history_tails.remove(&session);
                 self.token_usage.remove(&session);
@@ -413,6 +419,18 @@ impl Model {
                 if reset || !events.is_empty() {
                     self.remove_speculative_history_tail(session);
                 }
+                let backward_end = cursor_hash != 0
+                    && self
+                        .history_cursors
+                        .get(&session)
+                        .is_some_and(|cursor| cursor.seq == next_seq && cursor.hash == cursor_hash);
+                let backward = !reset
+                    && backward_end
+                    && self
+                        .history_base_seqs
+                        .get(&session)
+                        .is_some_and(|base| base_seq < *base)
+                    && self.transcripts.contains_key(&session);
                 let incremental = !reset
                     && cursor_hash != 0
                     && self
@@ -420,7 +438,18 @@ impl Model {
                         .get(&session)
                         .is_some_and(|cursor| cursor.seq == base_seq)
                     && self.transcripts.contains_key(&session);
-                if incremental {
+                if backward {
+                    let mut transcript = Transcript::default();
+                    for event in events {
+                        transcript.apply_owned(event);
+                    }
+                    let count = transcript.items.len();
+                    if let Some(existing) = self.transcripts.get_mut(&session) {
+                        self.history_prepend = Some((session, count));
+                        existing.prepend_items(transcript.items);
+                    }
+                    self.history_base_seqs.insert(session, base_seq);
+                } else if incremental {
                     if let Some(existing) = self.transcripts.get_mut(&session) {
                         let pending = self.pending_history_events.entry(session).or_default();
                         for event in events {
@@ -526,6 +555,9 @@ impl Model {
                 }
                 if speculative_tail {
                     self.speculative_history_tails.insert(session);
+                }
+                if cursor_hash != 0 && reset {
+                    self.history_base_seqs.insert(session, base_seq);
                 }
                 if cursor_hash != 0 {
                     self.history_cursors.insert(
@@ -719,6 +751,10 @@ impl Model {
         {
             transcript.items.pop();
         }
+    }
+
+    pub fn history_base_seq(&self, session: SessionId) -> Option<u64> {
+        self.history_base_seqs.get(&session).copied()
     }
 
     pub fn history_cursor(&self, session: SessionId) -> Option<hl_core::HistoryCursor> {
@@ -1493,6 +1529,45 @@ mod tests {
         };
         assert_eq!(count("live"), 1);
         assert_eq!(count("new"), 1);
+    }
+
+    #[test]
+    fn backward_history_delta_prepends_the_requested_chunk() {
+        let id = SessionId::from_u128(1);
+        let mut model = Model::new(Utc::now());
+        model.apply(EngineEvent::History {
+            session: id,
+            events: vec![AgentEvent::UserMessage("newer".into())],
+            complete: false,
+            base_seq: 3,
+            next_seq: 6,
+            cursor_hash: 22,
+            reset: true,
+            speculative_tail: false,
+        });
+        model.apply(EngineEvent::History {
+            session: id,
+            events: vec![
+                AgentEvent::UserMessage("oldest".into()),
+                AgentEvent::UserMessage("middle".into()),
+            ],
+            complete: false,
+            base_seq: 0,
+            next_seq: 6,
+            cursor_hash: 22,
+            reset: false,
+            speculative_tail: false,
+        });
+        let users: Vec<_> = model.transcripts[&id]
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                crate::transcript::Item::User(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(users, ["oldest", "middle", "newer"]);
+        assert_eq!(model.history_base_seq(id), Some(0));
     }
 
     #[test]
