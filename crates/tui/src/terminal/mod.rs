@@ -821,16 +821,12 @@ fn parse_attach_target(text: Option<&str>) -> Result<(String, String), String> {
     let mut parts = text.split_whitespace();
     let Some(host) = parts.next() else {
         return Err(
-            "Use /remote-attach <host> <session>, for example /remote-attach builder 7f3a.".into(),
+            "Use /remote-attach <host> [session], for example /remote-attach builder 7f3a.".into(),
         );
     };
-    let Some(session) = parts.next() else {
-        return Err(
-            "Use /remote-attach <host> <session>, for example /remote-attach builder 7f3a.".into(),
-        );
-    };
+    let session = parts.next().unwrap_or("");
     if parts.next().is_some() || host.contains('@') || session.contains('@') {
-        return Err("Use exactly two arguments: /remote-attach <host> <session>.".into());
+        return Err("Use at most two arguments: /remote-attach <host> [session].".into());
     }
     Ok((host.to_owned(), session.to_owned()))
 }
@@ -1298,7 +1294,7 @@ fn command(state: &mut State, command: &Command, cx: &UpdateCx) -> Vec<Action> {
                 .is_none_or(str::is_empty)
             {
                 return vec![Action::OpenPicker(Spec {
-                    title: "Attach to which remote mux session? Type `<host> <session>`.".into(),
+                    title: "Attach to which remote mux session? Type `<host> [session]`.".into(),
                     kind: Kind::Input {
                         initial: String::new(),
                     },
@@ -1317,7 +1313,11 @@ fn command(state: &mut State, command: &Command, cx: &UpdateCx) -> Vec<Action> {
                     })];
                 }
             };
-            let label = format!("{host}:{session}");
+            let label = if session.is_empty() {
+                host.clone()
+            } else {
+                format!("{host}:{session}")
+            };
             open_shell_pane(
                 state,
                 cx,
@@ -3514,7 +3514,10 @@ mod tests {
             ("builder".to_owned(), "7f3a".to_owned())
         );
         assert!(parse_attach_target(None).is_err());
-        assert!(parse_attach_target(Some("builder")).is_err());
+        assert_eq!(
+            parse_attach_target(Some("builder")).unwrap(),
+            ("builder".to_owned(), String::new())
+        );
         assert!(parse_attach_target(Some("builder 7f3a extra")).is_err());
     }
 

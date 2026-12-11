@@ -5439,7 +5439,7 @@ fn resolve_session(state: &Arc<ServerState>, target: Option<&str>) -> Result<Ses
     if inner.sessions.len() == 1 {
         return Ok(inner.sessions.values().next().unwrap().id.clone());
     }
-    Err(eyre!("no session selected"))
+    Err(eyre!("no session selected; specify a session"))
 }
 
 fn indexed_window_matches(session: &Session, target: &str) -> Option<Vec<usize>> {
@@ -5723,7 +5723,7 @@ fn session_inspection_revision(inner: &Inner, session: &Session) -> u64 {
 }
 
 fn inspect_session(state: &Arc<ServerState>, target: &str) -> Result<SessionInspection> {
-    let id = resolve_session(state, Some(target))?;
+    let id = resolve_session(state, (!target.is_empty()).then_some(target))?;
     let inner = state.inner.read().unwrap();
     let session = inner
         .sessions
@@ -5737,7 +5737,7 @@ fn inspect_session_conditional(
     target: &str,
     since_revision: u64,
 ) -> Result<SessionInspectionResult> {
-    let id = resolve_session(state, Some(target))?;
+    let id = resolve_session(state, (!target.is_empty()).then_some(target))?;
     let inner = state.inner.read().unwrap();
     let session = inner
         .sessions

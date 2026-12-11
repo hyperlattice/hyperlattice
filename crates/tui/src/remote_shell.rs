@@ -33,9 +33,13 @@ fn remote_target_missing(error: &eyre::Report) -> bool {
     text.contains("pane not found") || text.contains("session not found")
 }
 
+fn remote_attach_target_fatal(error: &eyre::Report) -> bool {
+    remote_target_missing(error) || error.to_string().contains("specify a session")
+}
+
 fn split_attach_host(host: &str) -> Option<(&str, &str)> {
     let (host, session) = host.split_once('@')?;
-    (!host.is_empty() && !session.is_empty() && !session.contains('@')).then_some((host, session))
+    (!host.is_empty() && !session.contains('@')).then_some((host, session))
 }
 
 fn endpoint_host(host: &str) -> &str {
@@ -299,6 +303,48 @@ async fn stream_existing_pane(
     Ok((connection, Some(initial), baseline.output_offset, status))
 }
 
+async fn inspect_session_for_attach(
+    client: &Arc<MuxClient>,
+    target: &str,
+) -> eyre::Result<hl_mux::model::SessionInspection> {
+    let result = client
+        .request(Request::InspectSession {
+            target: target.to_owned(),
+            since_revision: None,
+        })
+        .await;
+    match result {
+        Ok(Response::Session(inspection)) => Ok(inspection),
+        Ok(_) => eyre::bail!("unexpected remote session inspection response"),
+        Err(error) if target.is_empty() && error.to_string().contains("specify a session") => {
+            if let Ok(Response::Sessions(sessions)) = client.request(Request::ListSessions).await {
+                let choices = sessions
+                    .iter()
+                    .map(|session| {
+                        format!(
+                            "{} ({})",
+                            session.id.short(),
+                            session.label.as_deref().unwrap_or("unlabeled")
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                eyre::bail!(
+                    "remote host has {} sessions; specify a session{}",
+                    sessions.len(),
+                    if choices.is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {choices}")
+                    }
+                );
+            }
+            Err(error)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 async fn connect_remote(
     host: &str,
     cwd: Option<&PathBuf>,
@@ -343,15 +389,8 @@ async fn connect_remote(
     }
 
     if let Some(session_target) = attach_session {
-        let Response::Session(inspection) = client
-            .request(Request::InspectSession {
-                target: session_target.to_owned(),
-                since_revision: None,
-            })
-            .await?
-        else {
-            eyre::bail!("unexpected remote session inspection response");
-        };
+        let session_target = session_target.to_owned();
+        let inspection = inspect_session_for_attach(&client, &session_target).await?;
         let window = inspection
             .windows
             .iter()
@@ -609,6 +648,7 @@ async fn remote_shell_task(
     let attach_mode = split_attach_host(&host).is_some();
     let stream_position = Arc::new(AtomicU64::new(0));
     let mut reconnect_delay = Duration::from_millis(100);
+    let mut initial_connect_delay = Duration::from_millis(500);
     let mut reported_error = false;
     let mut attach_hinted = false;
     loop {
@@ -643,10 +683,10 @@ async fn remote_shell_task(
                         let _ = actions.send(Action::Terminal(shell::Msg::Exited(pane, None)));
                         break;
                     }
-                    if ids.is_none() && attach_mode && remote_target_missing(&error) {
+                    if ids.is_none() && attach_mode && remote_attach_target_fatal(&error) {
                         let _ = actions.send(Action::Notify(hl_core::Notice {
                             level: hl_core::NoticeLevel::Warning,
-                            text: format!("Remote session on {host} does not exist: {error}"),
+                            text: format!("Could not attach on {host}: {error}"),
                         }));
                         let _ = actions.send(Action::Terminal(shell::Msg::Exited(pane, None)));
                         break;
@@ -665,7 +705,9 @@ async fn remote_shell_task(
                         break;
                     }
                     if ids.is_none() {
-                        tokio::time::sleep(Duration::from_millis(500)).await;
+                        tokio::time::sleep(initial_connect_delay).await;
+                        initial_connect_delay =
+                            (initial_connect_delay * 2).min(Duration::from_secs(2));
                     } else {
                         tokio::time::sleep(reconnect_delay).await;
                         reconnect_delay = (reconnect_delay * 2).min(Duration::from_secs(2));
@@ -674,6 +716,7 @@ async fn remote_shell_task(
                 }
             };
         reconnect_delay = Duration::from_millis(100);
+        initial_connect_delay = Duration::from_millis(500);
         if ids.is_none() {
             ids = Some((connection.session.clone(), connection.pane.clone()));
         }
@@ -739,7 +782,40 @@ async fn remote_shell_task(
 mod tests {
     use super::*;
     use hl_mux::server::run_server;
-    use hl_mux::wire::SpawnRequest;
+    use hl_mux::wire::{CreatedSession, SpawnRequest};
+
+    fn sleep_spawn() -> SpawnRequest {
+        SpawnRequest {
+            argv: vec!["sleep".into(), "30".into()],
+            cwd: None,
+            keep_open: true,
+            resume: false,
+            shell: None,
+            shell_none: true,
+            interactive: false,
+            env: Vec::new(),
+            label: None,
+            scrollback: Some(0),
+            rows: None,
+            cols: None,
+            stream_output: true,
+        }
+    }
+
+    async fn create_sleep_session(client: &MuxClient, label: &str) -> CreatedSession {
+        let Response::CreatedSession(created) = client
+            .request(Request::NewSession {
+                label: Some(label.into()),
+                window_label: None,
+                spawn: sleep_spawn(),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        created
+    }
 
     #[test]
     fn full_stream_resync_rewinds_the_resume_position() {
@@ -844,7 +920,7 @@ mod tests {
         let pane = shell::PaneId::from_number(1);
         let mut remote = open_remote_shell(
             pane,
-            format!("local@{}", created.session_id),
+            "local@".to_owned(),
             None,
             24,
             80,
@@ -887,6 +963,58 @@ mod tests {
         assert_eq!(inspection.session.id, created.session_id);
         assert_eq!(inspection.panes.len(), 1);
         assert!(matches!(inspection.panes[0].status, PaneStatus::Running));
+    }
+
+    #[tokio::test]
+    async fn ambiguous_single_host_attach_exits_with_a_session_choice_error() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("mux");
+        std::fs::create_dir_all(&root).unwrap();
+        tokio::spawn(run_server(root.clone(), 4096));
+        let client = loop {
+            if let Ok(client) = MuxClient::connect_root(&root, false).await {
+                break client;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        create_sleep_session(&client, "one").await;
+        create_sleep_session(&client, "two").await;
+        let paths = Paths {
+            config: temp.path().join("config"),
+            data: temp.path().to_path_buf(),
+        };
+        let (actions, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let pane = shell::PaneId::from_number(1);
+        let task = tokio::spawn(remote_shell_task(
+            pane,
+            "local@".into(),
+            None,
+            actions,
+            paths,
+            Arc::new(RemoteShared::new(24, 80)),
+            Arc::new(ShellFlow::new()),
+        ));
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let mut saw_choice_error = false;
+        loop {
+            let Some(action) = received.recv().await else {
+                panic!("remote shell actions closed before exit");
+            };
+            if let Action::Notify(notice) = &action {
+                saw_choice_error |= notice.text.contains("specify a session")
+                    && notice.text.contains("one")
+                    && notice.text.contains("two");
+            }
+            if matches!(action, Action::Terminal(shell::Msg::Exited(id, None)) if id == pane) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "ambiguous remote attach did not exit"
+            );
+        }
+        assert!(saw_choice_error, "missing session-choice error");
+        task.await.unwrap();
     }
 
     #[tokio::test]
