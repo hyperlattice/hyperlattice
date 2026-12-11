@@ -247,6 +247,25 @@ fn write_owner_only(path: &Path, text: &str) -> Result<()> {
     Ok(())
 }
 
+fn desired_launchd_plist(paths: &Paths, args: &DaemonRunArgs) -> Result<String> {
+    let stdout = paths.data.join("daemon.log");
+    let stderr = paths.data.join("daemon.error.log");
+    Ok(launchd_plist(
+        LAUNCHD_LABEL,
+        &daemon_arguments(paths, args)?,
+        &stdout,
+        &stderr,
+    ))
+}
+
+fn launchd_plist_current(paths: &Paths, args: &DaemonRunArgs) -> Result<bool> {
+    let plist = launchd_agent_path()?;
+    let Ok(existing) = std::fs::read_to_string(&plist) else {
+        return Ok(false);
+    };
+    Ok(existing == desired_launchd_plist(paths, args)?)
+}
+
 fn install_launchd(paths: &Paths, args: &DaemonRunArgs, force: bool) -> Result<PathBuf> {
     if !cfg!(target_os = "macos") {
         bail!(
@@ -260,15 +279,7 @@ fn install_launchd(paths: &Paths, args: &DaemonRunArgs, force: bool) -> Result<P
             plist.display()
         );
     }
-    let stdout = paths.data.join("daemon.log");
-    let stderr = paths.data.join("daemon.error.log");
-    let text = launchd_plist(
-        LAUNCHD_LABEL,
-        &daemon_arguments(paths, args)?,
-        &stdout,
-        &stderr,
-    );
-    write_owner_only(&plist, &text)?;
+    write_owner_only(&plist, &desired_launchd_plist(paths, args)?)?;
     println!("installed {}", plist.display());
     Ok(plist)
 }
@@ -304,6 +315,10 @@ fn start_launchd(paths: &Paths, args: &DaemonRunArgs) -> Result<()> {
     let plist = launchd_agent_path()?;
     if !plist.exists() {
         install_launchd(paths, args, false)?;
+    } else if !launchd_plist_current(paths, args)? {
+        let _ = stop_launchd()?;
+        install_launchd(paths, args, true)?;
+        println!("updated {}", plist.display());
     }
     let domain = format!("gui/{}", user_id()?);
     let service = launchd_service_target()?;
@@ -361,7 +376,10 @@ async fn status(paths: &Paths, json: bool) -> Result<()> {
     } else {
         None
     };
-    let launchd_loaded = cfg!(target_os = "macos") && launchd_loaded();
+    #[cfg(target_os = "macos")]
+    let launchd_loaded = launchd_loaded();
+    #[cfg(not(target_os = "macos"))]
+    let launchd_loaded = false;
     let root = paths.data.join("mux");
     let server = match MuxClient::connect_root(&root, false).await {
         Ok(client) => match client.request(Request::ServerStatus).await {
@@ -702,7 +720,8 @@ async fn doctor(paths: &Paths, json: bool, fix: bool) -> Result<()> {
         ));
     }
 
-    if cfg!(target_os = "macos") {
+    #[cfg(target_os = "macos")]
+    {
         let installed = launchd_agent_path().ok().is_some_and(|path| path.exists());
         let loaded = launchd_loaded();
         match (installed, loaded) {

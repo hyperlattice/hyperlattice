@@ -619,17 +619,12 @@ pub fn select_auto_node(paths: &Paths) -> AutoNodeSelection {
     )
 }
 
-pub async fn nodes(
+async fn probe_node_reports(
     paths: &Paths,
-    json: bool,
     timeout: Duration,
     jobs: usize,
     autostart: bool,
-    cached: bool,
 ) -> Result<Vec<NodeReport>> {
-    if cached {
-        return cached_nodes(paths, json);
-    }
     let jobs = jobs.clamp(1, 64);
     let mut targets = vec![NodeTarget {
         index: 0,
@@ -669,7 +664,28 @@ pub async fn nodes(
         reports.push(result?);
     }
     reports.sort_by_key(|(index, _)| *index);
-    let reports: Vec<_> = reports.into_iter().map(|(_, report)| report).collect();
+    Ok(reports.into_iter().map(|(_, report)| report).collect())
+}
+
+pub(crate) async fn refresh_node_cache(paths: &Paths) -> Result<()> {
+    static REFRESH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _guard = REFRESH_LOCK.lock().await;
+    let reports = probe_node_reports(paths, Duration::from_secs(1), 16, false).await?;
+    write_node_cache(paths, &reports)
+}
+
+pub async fn nodes(
+    paths: &Paths,
+    json: bool,
+    timeout: Duration,
+    jobs: usize,
+    autostart: bool,
+    cached: bool,
+) -> Result<Vec<NodeReport>> {
+    if cached {
+        return cached_nodes(paths, json);
+    }
+    let reports = probe_node_reports(paths, timeout, jobs, autostart).await?;
     let _ = write_node_cache(paths, &reports);
     print_node_reports(&reports, json)?;
     Ok(reports)

@@ -1137,7 +1137,14 @@ fn shell_operation(
         } => {
             let mut host = host;
             if host.as_deref() == Some("auto") {
-                host = crate::hosts::select_auto_node(paths).host;
+                let selection = crate::hosts::select_auto_node(paths);
+                if !selection.fresh {
+                    let refresh_paths = paths.clone();
+                    tokio::spawn(async move {
+                        let _ = crate::hosts::refresh_node_cache(&refresh_paths).await;
+                    });
+                }
+                host = selection.host;
                 let _ = actions.send(Action::Terminal(shell::Msg::HostResolved {
                     pane,
                     host: host.clone(),
