@@ -17,14 +17,14 @@ use crate::wire::{
 use base64::Engine as _;
 use bytes::Bytes;
 use eyre::{Context as _, Result, bail, eyre};
-use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
+use portable_pty::{Child, ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BinaryHeap, HashMap};
 use std::io::{Read as _, Write as _};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, broadcast, mpsc, oneshot};
@@ -508,23 +508,21 @@ struct SavedTitle {
     window: TitlePart,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct TitleStack {
-    entries: [SavedTitle; TITLE_SLOTS],
+    entries: Vec<SavedTitle>,
     used: usize,
 }
 
-impl Default for TitleStack {
-    fn default() -> Self {
-        Self {
-            entries: std::array::from_fn(|_| SavedTitle::default()),
-            used: 0,
+impl TitleStack {
+    fn allocate_entries(&mut self) {
+        if self.entries.len() < TITLE_SLOTS {
+            self.entries.resize_with(TITLE_SLOTS, SavedTitle::default);
         }
     }
-}
 
-impl TitleStack {
     fn save(&mut self, position: u16, item: SavedTitle) {
+        self.allocate_entries();
         let index = if position == 0 {
             let index = self.used % TITLE_SLOTS;
             self.used = self.used.wrapping_add(1);
@@ -545,6 +543,7 @@ impl TitleStack {
         } else {
             ((usize::from(position) - 1) % TITLE_SLOTS, false)
         };
+        self.allocate_entries();
         let mut item = self.entries[index].clone();
         for offset in 1..TITLE_SLOTS {
             let fallback = &self.entries[(index + TITLE_SLOTS - offset) % TITLE_SLOTS];
@@ -623,13 +622,18 @@ fn clipboard_paste_payload(encoded: &str, selection: u8) -> bytes::Bytes {
     payload.push(b'\x07');
     payload.into()
 }
-struct PaneCallbacks {
-    replies: Vec<u8>,
-    reply_chunks: Vec<bytes::Bytes>,
+#[derive(Default)]
+struct TitleState {
     title: Option<Option<Vec<u8>>>,
     window_title: Option<Vec<u8>>,
     icon_title: Option<Vec<u8>>,
-    title_stack: TitleStack,
+    stack: TitleStack,
+}
+
+struct PaneCallbacks {
+    replies: Vec<u8>,
+    reply_chunks: Vec<bytes::Bytes>,
+    title_state: Option<Box<TitleState>>,
     resize: Option<(u16, u16)>,
     clipboard: SharedClipboard,
     copied: Option<(String, usize)>,
@@ -662,10 +666,7 @@ impl PaneCallbacks {
     fn new(clipboard: SharedClipboard) -> Self {
         Self {
             replies: Vec::new(),
-            title: None,
-            window_title: None,
-            icon_title: None,
-            title_stack: TitleStack::default(),
+            title_state: None,
             resize: None,
             clipboard,
             copied: None,
@@ -677,6 +678,31 @@ impl PaneCallbacks {
             program_status_reports: Vec::new(),
             program_activity_records: Vec::new(),
         }
+    }
+
+    fn title_state_mut(&mut self) -> &mut TitleState {
+        self.title_state.get_or_insert_with(Box::default)
+    }
+
+    fn take_title(&mut self) -> Option<Option<Vec<u8>>> {
+        self.title_state.as_mut()?.title.take()
+    }
+
+    fn current_icon_title_part(&self) -> TitlePart {
+        self.title_state.as_ref().map_or(TitlePart::Unset, |state| {
+            TitlePart::current(&state.icon_title)
+        })
+    }
+
+    fn current_window_title_part(&self) -> TitlePart {
+        self.title_state.as_ref().map_or(TitlePart::Unset, |state| {
+            TitlePart::current(&state.window_title)
+        })
+    }
+
+    #[cfg(test)]
+    fn title(&self) -> Option<Option<Vec<u8>>> {
+        self.title_state.as_ref()?.title.clone()
     }
 
     fn note_program_records_changed(&mut self) {
@@ -1007,7 +1033,11 @@ impl vt100::Callbacks for PaneCallbacks {
                     .extend_from_slice(format!("\x1b[9;{rows};{cols}t").as_bytes());
             } else if matches!(params, [[21]]) {
                 self.replies.extend_from_slice(b"\x1b]l");
-                if let Some(title) = &self.window_title {
+                if let Some(title) = self
+                    .title_state
+                    .as_ref()
+                    .and_then(|state| state.window_title.as_ref())
+                {
                     self.replies.extend_from_slice(title);
                 }
                 self.replies.extend_from_slice(b"\x1b\\");
@@ -1020,17 +1050,17 @@ impl vt100::Callbacks for PaneCallbacks {
                     .unwrap_or(0);
                 let item = SavedTitle {
                     icon: if matches!(mode, 0 | 1) {
-                        TitlePart::current(&self.icon_title)
+                        self.current_icon_title_part()
                     } else {
                         TitlePart::Missing
                     },
                     window: if matches!(mode, 0 | 2) {
-                        TitlePart::current(&self.window_title)
+                        self.current_window_title_part()
                     } else {
                         TitlePart::Missing
                     },
                 };
-                self.title_stack.save(position, item);
+                self.title_state_mut().stack.save(position, item);
             } else if matches!(params, [[23], [0..=2]] | [[23], [0..=2], [0..=10]]) {
                 let mode = params[1][0];
                 let position = params
@@ -1038,23 +1068,25 @@ impl vt100::Callbacks for PaneCallbacks {
                     .and_then(|param| param.first())
                     .copied()
                     .unwrap_or(0);
-                if let Some(item) = self.title_stack.restore(position) {
+                if let Some(item) = self.title_state_mut().stack.restore(position) {
                     if matches!(mode, 0 | 1) {
                         match item.icon {
-                            TitlePart::Unset => self.icon_title = None,
-                            TitlePart::Value(icon) => self.icon_title = Some(icon),
+                            TitlePart::Unset => self.title_state_mut().icon_title = None,
+                            TitlePart::Value(icon) => {
+                                self.title_state_mut().icon_title = Some(icon);
+                            }
                             TitlePart::Missing => {}
                         }
                     }
                     if matches!(mode, 0 | 2) {
                         match item.window {
                             TitlePart::Unset => {
-                                self.window_title = None;
-                                self.title = Some(None);
+                                self.title_state_mut().window_title = None;
+                                self.title_state_mut().title = Some(None);
                             }
                             TitlePart::Value(title) => {
-                                self.window_title = Some(title.clone());
-                                self.title = Some(Some(title));
+                                self.title_state_mut().window_title = Some(title.clone());
+                                self.title_state_mut().title = Some(Some(title));
                             }
                             TitlePart::Missing => {}
                         }
@@ -1077,12 +1109,13 @@ impl vt100::Callbacks for PaneCallbacks {
     }
 
     fn set_window_icon_name(&mut self, _: &mut vt100::Screen, icon_name: &[u8]) {
-        self.icon_title = Some(icon_name.to_vec());
+        self.title_state_mut().icon_title = Some(icon_name.to_vec());
     }
 
     fn set_window_title(&mut self, _: &mut vt100::Screen, title: &[u8]) {
-        self.window_title = Some(title.to_vec());
-        self.title = Some(Some(title.to_vec()));
+        let state = self.title_state_mut();
+        state.window_title = Some(title.to_vec());
+        state.title = Some(Some(title.to_vec()));
     }
 
     fn resize(&mut self, screen: &mut vt100::Screen, request: (u16, u16)) {
@@ -1428,6 +1461,11 @@ fn update_pane_activity_with_records(
     publish_pane_activity_events(state, pane, window.as_ref());
 }
 
+const PTY_READ_BYTES: usize = if cfg!(target_os = "macos") {
+    1024
+} else {
+    256 * 1024
+};
 const OUTPUT_BATCH_BYTES: usize = 64 * 1024;
 const OUTPUT_BATCH_IDLE: std::time::Duration = std::time::Duration::from_micros(250);
 
@@ -1435,12 +1473,10 @@ struct OutputBatchState {
     pending: Vec<u8>,
     pending_offset: Option<u64>,
     last_write: Option<std::time::Instant>,
-    closed: bool,
 }
 
 struct OutputBatch {
     state: Mutex<OutputBatchState>,
-    available: Condvar,
 }
 
 impl OutputBatch {
@@ -1450,9 +1486,7 @@ impl OutputBatch {
                 pending: Vec::new(),
                 pending_offset: None,
                 last_write: None,
-                closed: false,
             }),
-            available: Condvar::new(),
         }
     }
 }
@@ -1472,13 +1506,13 @@ struct PaneHandle {
     label: RwLock<Option<String>>,
     cwd: Option<String>,
     pid: Option<u32>,
-    argv: Vec<String>,
     command: CommandSpec,
     keep_open: bool,
     resume: bool,
     scrollback: Option<usize>,
     core: Arc<Mutex<PaneCore>>,
-    input: Mutex<Option<std::sync::mpsc::SyncSender<bytes::Bytes>>>,
+    input: Mutex<Option<SharedPaneInputWriter>>,
+    input_queue: std::sync::mpsc::SyncSender<PaneInputJob>,
     master: Mutex<Option<Box<dyn MasterPty + Send>>>,
     killer: Mutex<Option<Box<dyn ChildKiller + Send + Sync>>>,
     input_locked: AtomicBool,
@@ -1489,7 +1523,8 @@ struct PaneHandle {
     snapshot_epoch: Arc<AtomicU64>,
     output_lock: Mutex<()>,
     output_subscribers: Mutex<Vec<OutputSubscriber>>,
-    output_batch: Arc<OutputBatch>,
+    output_subscriber_count: AtomicUsize,
+    output_batch: OutputBatch,
     output_offset: AtomicU64,
 }
 
@@ -1498,9 +1533,9 @@ const OUTPUT_ZSTD_MIN_BYTES: usize = 4096;
 
 std::thread_local! {
     static OUTPUT_COMPRESSOR: std::cell::RefCell<(
-        lz4_flex::block::CompressTable,
+        Box<lz4_flex::block::CompressTable>,
         Vec<u8>,
-    )> = std::cell::RefCell::new((lz4_flex::block::CompressTable::default(), Vec::new()));
+    )> = std::cell::RefCell::new((Box::new(lz4_flex::block::CompressTable::default()), Vec::new()));
 }
 
 fn with_compressed_block<T>(bytes: &[u8], use_compressed: impl FnOnce(&[u8]) -> T) -> Option<T> {
@@ -1618,7 +1653,7 @@ impl PaneHandle {
             output_bytes: core.output_bytes,
             pid: self.pid,
             cwd: self.cwd.clone(),
-            command: self.argv.clone(),
+            command: self.command.argv.clone(),
             title: core.title.clone(),
             input_locked: self.input_locked.load(Ordering::Relaxed),
             output_subscribers: self.subscriber_count(),
@@ -1651,8 +1686,11 @@ impl PaneHandle {
         let Some(input) = input else {
             bail!("pane {} is closed", self.id);
         };
-        input
-            .try_send(bytes)
+        self.input_queue
+            .try_send(PaneInputJob {
+                writer: Arc::downgrade(&input),
+                bytes,
+            })
             .map_err(|_| eyre!("pane {} input queue is full or closed", self.id))
     }
 
@@ -1660,6 +1698,9 @@ impl PaneHandle {
         let offset = self
             .output_offset
             .fetch_add(bytes.len() as u64, Ordering::SeqCst);
+        if self.output_subscriber_count.load(Ordering::Relaxed) == 0 {
+            return;
+        }
         let mut publish_direct = false;
         let first_chunk;
         {
@@ -1685,9 +1726,6 @@ impl PaneHandle {
                 }
             }
         }
-        if first_chunk {
-            self.output_batch.available.notify_one();
-        }
         if publish_direct {
             self.publish_output_locked(bytes, offset);
         }
@@ -1704,14 +1742,11 @@ impl PaneHandle {
         }
     }
 
-    fn close_output_batch_locked(&self) {
-        self.output_batch.state.lock().unwrap().closed = true;
-        self.output_batch.available.notify_one();
-    }
-
     fn subscriber_count(&self) -> u32 {
         let mut subscribers = self.output_subscribers.lock().unwrap();
         subscribers.retain(|subscriber| !subscriber.sender.is_closed());
+        self.output_subscriber_count
+            .store(subscribers.len(), Ordering::Relaxed);
         u32::try_from(subscribers.len()).unwrap_or(u32::MAX)
     }
 
@@ -1720,6 +1755,8 @@ impl PaneHandle {
         subscribers
             .retain(|subscriber| !subscriber.sender.is_closed() && subscriber.id != outgoing.id);
         subscribers.push(outgoing);
+        self.output_subscriber_count
+            .store(subscribers.len(), Ordering::Relaxed);
     }
 
     /// Sends terminal output to subscribers. Callers must hold `output_lock` so
@@ -1727,6 +1764,8 @@ impl PaneHandle {
     fn publish_output_locked(&self, bytes: &[u8], offset: u64) {
         let mut subscribers = self.output_subscribers.lock().unwrap();
         subscribers.retain(|subscriber| !subscriber.sender.is_closed());
+        self.output_subscriber_count
+            .store(subscribers.len(), Ordering::Relaxed);
         if subscribers.is_empty() {
             return;
         }
@@ -2129,6 +2168,454 @@ impl Inner {
     }
 }
 
+type SharedPaneInputWriter = Arc<Mutex<Option<Box<dyn std::io::Write + Send>>>>;
+
+struct PaneInputJob {
+    writer: Weak<Mutex<Option<Box<dyn std::io::Write + Send>>>>,
+    bytes: bytes::Bytes,
+}
+
+fn spawn_input_lane(receiver: std::sync::mpsc::Receiver<PaneInputJob>) {
+    std::thread::spawn(move || {
+        for job in receiver {
+            let Some(writer) = job.writer.upgrade() else {
+                continue;
+            };
+            let mut guard = writer.lock().unwrap();
+            let Some(writer) = guard.as_mut() else {
+                continue;
+            };
+            if writer
+                .write_all(&job.bytes)
+                .and_then(|()| writer.flush())
+                .is_err()
+            {
+                *guard = None;
+            }
+        }
+    });
+}
+
+fn spawn_input_workers() -> Vec<std::sync::mpsc::SyncSender<PaneInputJob>> {
+    let lanes = std::thread::available_parallelism()
+        .map(|parallelism| parallelism.get())
+        .unwrap_or(2)
+        .clamp(2, 4);
+    (0..lanes)
+        .map(|_| {
+            let (sender, receiver) = std::sync::mpsc::sync_channel::<PaneInputJob>(1024);
+            spawn_input_lane(receiver);
+            sender
+        })
+        .collect()
+}
+
+fn input_lane(pane: &PaneId, lanes: usize) -> usize {
+    let hash = pane
+        .as_str()
+        .bytes()
+        .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+        });
+    (hash as usize) % lanes
+}
+
+struct PaneReaperRegistration {
+    child: Box<dyn Child + Send>,
+    pane: PaneId,
+    handle: Arc<PaneHandle>,
+    state: Arc<ServerState>,
+    keep_open: bool,
+}
+
+fn note_pane_exited(
+    state: &Arc<ServerState>,
+    handle: &Arc<PaneHandle>,
+    pane: &PaneId,
+    code: i32,
+    keep_open: bool,
+) {
+    let program_records = {
+        let mut core = handle.core.lock().unwrap();
+        if matches!(core.status, PaneStatus::Running) {
+            core.status = PaneStatus::Exited(code);
+        }
+        core.parser
+            .callbacks_mut()
+            .clear_transient_program_records();
+        take_program_status_change(&mut core)
+    };
+    handle.mark_dirty();
+    let session = handle.session_id();
+    bump_session_revision(state, &session);
+    let window = window_for_pane(state, &session, pane);
+    let activity_records = program_records
+        .as_ref()
+        .map(|change| change.activity_records.clone())
+        .unwrap_or_default();
+    if let Some(change) = program_records {
+        state.event_for(
+            "program_status_changed",
+            Some(&session),
+            window.as_ref(),
+            Some(pane),
+            serde_json::json!({"records": change.records, "reports": change.reports}),
+        );
+    }
+    update_pane_activity_with_records(state, handle, &activity_records);
+    state.event_for(
+        "pane_exited",
+        Some(&handle.session_id()),
+        window.as_ref(),
+        Some(pane),
+        serde_json::json!({"exit_status": code}),
+    );
+    state.note_persistent_mutation();
+    if !keep_open {
+        close_pane_by_id(state, pane, false);
+    }
+}
+
+fn spawn_pane_reaper() -> std::sync::mpsc::Sender<PaneReaperRegistration> {
+    let (sender, receiver) = std::sync::mpsc::channel::<PaneReaperRegistration>();
+    std::thread::spawn(move || {
+        let mut children = Vec::new();
+        loop {
+            match receiver.recv_timeout(Duration::from_millis(10)) {
+                Ok(registration) => children.push(registration),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) if children.is_empty() => {
+                    break;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {}
+            }
+            while let Ok(registration) = receiver.try_recv() {
+                children.push(registration);
+            }
+            let mut index = 0;
+            while index < children.len() {
+                let status = children[index].child.try_wait();
+                let exited = match status {
+                    Ok(Some(status)) => Some(status.exit_code() as i32),
+                    Ok(None) => None,
+                    Err(_) => Some(1),
+                };
+                let Some(code) = exited else {
+                    index += 1;
+                    continue;
+                };
+                let registration = children.swap_remove(index);
+                note_pane_exited(
+                    &registration.state,
+                    &registration.handle,
+                    &registration.pane,
+                    code,
+                    registration.keep_open,
+                );
+            }
+        }
+    });
+    sender
+}
+
+#[cfg(unix)]
+struct PaneOutputRegistration {
+    reader: std::fs::File,
+    pane: PaneId,
+    handle: Arc<PaneHandle>,
+    state: Arc<ServerState>,
+    input: Weak<Mutex<Option<Box<dyn std::io::Write + Send>>>>,
+}
+
+#[cfg(unix)]
+struct PaneOutputHub {
+    queues: Vec<std::sync::mpsc::Sender<PaneOutputRegistration>>,
+    wakes: Vec<rustix::fd::OwnedFd>,
+    pending: Vec<Arc<AtomicUsize>>,
+    next_lane: AtomicUsize,
+}
+
+#[cfg(unix)]
+impl PaneOutputHub {
+    fn register(
+        &self,
+        registration: PaneOutputRegistration,
+    ) -> Result<(), std::sync::mpsc::SendError<PaneOutputRegistration>> {
+        let lane = self.next_lane.fetch_add(1, Ordering::Relaxed) % self.queues.len();
+        self.queues[lane].send(registration)?;
+        if self.pending[lane].swap(1, Ordering::SeqCst) == 0 {
+            let _ = rustix::io::write(&self.wakes[lane], &[1]);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+fn flush_due_output_batches(registrations: &[PaneOutputRegistration]) -> Option<Duration> {
+    let mut wait = None;
+    for registration in registrations {
+        let (flush, remaining) = {
+            let batch = registration.handle.output_batch.state.lock().unwrap();
+            if batch.pending.is_empty() {
+                (false, None)
+            } else if let Some(last_write) = batch.last_write {
+                let elapsed = last_write.elapsed();
+                if elapsed >= OUTPUT_BATCH_IDLE {
+                    (true, None)
+                } else {
+                    (false, Some(OUTPUT_BATCH_IDLE - elapsed))
+                }
+            } else {
+                (false, None)
+            }
+        };
+        if flush {
+            let output_guard = registration.handle.output_lock.lock().unwrap();
+            registration.handle.flush_output_batch_locked();
+            drop(output_guard);
+        }
+        if let Some(remaining) = remaining {
+            wait = Some(wait.map_or(remaining, |wait: Duration| wait.min(remaining)));
+        }
+    }
+    wait
+}
+
+#[cfg(unix)]
+fn spawn_pane_output_lane(
+    receiver: std::sync::mpsc::Receiver<PaneOutputRegistration>,
+    wake_reader: rustix::fd::OwnedFd,
+    pending: Arc<AtomicUsize>,
+) {
+    std::thread::spawn(move || {
+        let mut registrations = Vec::new();
+        let mut bytes = vec![0_u8; PTY_READ_BYTES];
+        let mut wake_bytes = [0_u8; 128];
+        loop {
+            if registrations.is_empty() {
+                match receiver.recv() {
+                    Ok(registration) => registrations.push(registration),
+                    Err(_) => break,
+                }
+            }
+            pending.store(0, Ordering::SeqCst);
+            while let Ok(registration) = receiver.try_recv() {
+                registrations.push(registration);
+            }
+            let batch_wait = flush_due_output_batches(&registrations);
+            let timeout =
+                rustix::event::Timespec::try_from(batch_wait.unwrap_or(Duration::from_secs(3600)))
+                    .unwrap_or(rustix::event::Timespec {
+                        tv_sec: 0,
+                        tv_nsec: 10_000_000,
+                    });
+            let mut poll_fds = Vec::with_capacity(registrations.len() + 1);
+            poll_fds.push(rustix::event::PollFd::new(
+                &wake_reader,
+                rustix::event::PollFlags::IN,
+            ));
+            poll_fds.extend(registrations.iter().map(|registration| {
+                rustix::event::PollFd::new(&registration.reader, rustix::event::PollFlags::IN)
+            }));
+            if rustix::event::poll(&mut poll_fds, Some(&timeout)).is_err() {
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            }
+            let ready: Vec<usize> = poll_fds
+                .iter()
+                .enumerate()
+                .filter_map(|(index, poll_fd)| {
+                    let events = poll_fd.revents();
+                    events
+                        .intersects(
+                            rustix::event::PollFlags::IN
+                                | rustix::event::PollFlags::ERR
+                                | rustix::event::PollFlags::HUP
+                                | rustix::event::PollFlags::NVAL,
+                        )
+                        .then_some(index)
+                })
+                .collect();
+            for index in ready.into_iter().rev() {
+                if index == 0 {
+                    let _ = rustix::io::read(&wake_reader, &mut wake_bytes);
+                    continue;
+                }
+                let registration_index = index - 1;
+                let count = {
+                    let registration = &registrations[registration_index];
+                    rustix::io::read(&registration.reader, &mut bytes)
+                };
+                match count {
+                    Ok(count) if count > 0 => {
+                        let registration = &registrations[registration_index];
+                        process_pane_output(
+                            &registration.state,
+                            &registration.handle,
+                            &registration.pane,
+                            &registration.input,
+                            &bytes[..count],
+                        );
+                    }
+                    Ok(_) | Err(_) => {
+                        let registration = registrations.remove(registration_index);
+                        finish_pane_output(
+                            &registration.state,
+                            &registration.handle,
+                            &registration.pane,
+                        );
+                    }
+                }
+            }
+        }
+    });
+}
+
+#[cfg(unix)]
+fn spawn_pane_output_workers() -> PaneOutputHub {
+    let lanes = std::thread::available_parallelism()
+        .map(|parallelism| parallelism.get())
+        .unwrap_or(2)
+        .clamp(2, 8);
+    let mut queues = Vec::with_capacity(lanes);
+    let mut wakes = Vec::with_capacity(lanes);
+    let mut pending = Vec::with_capacity(lanes);
+    for _ in 0..lanes {
+        let (sender, receiver) = std::sync::mpsc::channel::<PaneOutputRegistration>();
+        let (wake_reader, wake) = rustix::pipe::pipe().expect("create pane output wake pipe");
+        let _ = rustix::io::fcntl_setfd(&wake_reader, rustix::io::FdFlags::CLOEXEC);
+        let _ = rustix::io::fcntl_setfd(&wake, rustix::io::FdFlags::CLOEXEC);
+        let lane_pending = Arc::new(AtomicUsize::new(0));
+        spawn_pane_output_lane(receiver, wake_reader, Arc::clone(&lane_pending));
+        queues.push(sender);
+        wakes.push(wake);
+        pending.push(lane_pending);
+    }
+    PaneOutputHub {
+        queues,
+        wakes,
+        pending,
+        next_lane: AtomicUsize::new(0),
+    }
+}
+
+fn process_pane_output(
+    state: &Arc<ServerState>,
+    handle: &Arc<PaneHandle>,
+    pane: &PaneId,
+    input: &Weak<Mutex<Option<Box<dyn std::io::Write + Send>>>>,
+    bytes: &[u8],
+) {
+    let output_guard = handle.output_lock.lock().unwrap();
+    handle.queue_output_locked(bytes);
+    let (replies, title, clipboard_copy, program_records) = {
+        let mut core = handle.core.lock().unwrap();
+        core.parser.process(bytes);
+        core.output_bytes += bytes.len() as u64;
+        core.last_output_at = Instant::now();
+        core.output_generation = core.output_generation.wrapping_add(1);
+        core.idle_reported = false;
+        let callbacks = core.parser.callbacks_mut();
+        let mut replies = std::mem::take(&mut callbacks.reply_chunks);
+        if !callbacks.replies.is_empty() {
+            replies.push(bytes::Bytes::from(std::mem::take(&mut callbacks.replies)));
+        }
+        let title = callbacks.take_title();
+        let resize = callbacks.resize.take();
+        let clipboard_copy = callbacks.copied.take();
+        let program_records = take_program_status_change(&mut core);
+        if let Some(title_update) = &title {
+            core.title = title_update
+                .as_ref()
+                .map(|title_bytes| String::from_utf8_lossy(title_bytes).into_owned());
+        }
+        if let Some((rows, cols)) = resize {
+            core.rows = rows;
+            core.cols = cols;
+            core.parser.screen_mut().set_size(rows, cols);
+        }
+        (replies, title, clipboard_copy, program_records)
+    };
+    drop(output_guard);
+    for reply in replies {
+        if let Some(input) = input.upgrade() {
+            let _ = handle.input_queue.try_send(PaneInputJob {
+                writer: Arc::downgrade(&input),
+                bytes: reply,
+            });
+        }
+    }
+    let activity_records = program_records
+        .as_ref()
+        .map(|change| change.activity_records.as_slice())
+        .unwrap_or(&[]);
+    update_pane_activity_with_records(state, handle, activity_records);
+    handle.mark_dirty();
+    if let Some(change) = program_records {
+        let session_id = handle.session_id();
+        let window = window_for_pane(state, &session_id, pane);
+        state.event_for(
+            "program_status_changed",
+            Some(&session_id),
+            window.as_ref(),
+            Some(pane),
+            serde_json::json!({"records": change.records, "reports": change.reports}),
+        );
+    }
+    if let Some(title) = title {
+        let session_id = handle.session_id();
+        let window = window_for_pane(state, &session_id, pane);
+        state.event_for(
+            "pane_title_changed",
+            Some(&session_id),
+            window.as_ref(),
+            Some(pane),
+            serde_json::json!({"title": title.as_ref().map(|bytes| String::from_utf8_lossy(bytes).into_owned())}),
+        );
+    }
+    if let Some((selection, byte_len)) = clipboard_copy {
+        let session_id = handle.session_id();
+        let window = window_for_pane(state, &session_id, pane);
+        state.event_for(
+            "clipboard_changed",
+            Some(&session_id),
+            window.as_ref(),
+            Some(pane),
+            serde_json::json!({"selection": selection, "byte_len": byte_len}),
+        );
+    }
+}
+
+fn finish_pane_output(state: &Arc<ServerState>, handle: &Arc<PaneHandle>, pane: &PaneId) {
+    let program_records = {
+        let mut core = handle.core.lock().unwrap();
+        core.parser
+            .callbacks_mut()
+            .clear_transient_program_records();
+        take_program_status_change(&mut core)
+    };
+    let activity_records = program_records
+        .as_ref()
+        .map(|change| change.activity_records.clone())
+        .unwrap_or_default();
+    if let Some(change) = program_records {
+        let session_id = handle.session_id();
+        let window = window_for_pane(state, &session_id, pane);
+        state.event_for(
+            "program_status_changed",
+            Some(&session_id),
+            window.as_ref(),
+            Some(pane),
+            serde_json::json!({"records": change.records, "reports": change.reports}),
+        );
+    }
+    update_pane_activity_with_records(state, handle, &activity_records);
+    let output_guard = handle.output_lock.lock().unwrap();
+    handle.flush_output_batch_locked();
+    handle.publish_output_locked(&[], handle.output_offset.load(Ordering::SeqCst));
+    drop(output_guard);
+}
+
 pub struct ServerState {
     root: PathBuf,
     inner: RwLock<Inner>,
@@ -2151,6 +2638,10 @@ pub struct ServerState {
     snapshot_frames: Mutex<HashMap<SessionId, (SnapshotCacheKey, bytes::Bytes)>>,
     completion_waiters: Mutex<CompletionWaiters>,
     next_completion_waiter: AtomicU64,
+    pane_reaper: std::sync::mpsc::Sender<PaneReaperRegistration>,
+    input_queues: Vec<std::sync::mpsc::SyncSender<PaneInputJob>>,
+    #[cfg(unix)]
+    output_queue: PaneOutputHub,
     runtime: Option<tokio::runtime::Handle>,
 }
 
@@ -2397,6 +2888,10 @@ impl ServerState {
             snapshot_frames: Mutex::new(HashMap::new()),
             completion_waiters: Mutex::new(CompletionWaiters::default()),
             next_completion_waiter: AtomicU64::new(1),
+            pane_reaper: spawn_pane_reaper(),
+            input_queues: spawn_input_workers(),
+            #[cfg(unix)]
+            output_queue: spawn_pane_output_workers(),
             runtime: tokio::runtime::Handle::try_current().ok(),
         }
     }
@@ -3935,11 +4430,23 @@ fn spawn_process_with_id(
             pixel_height: 0,
         })
         .map_err(|err| eyre!(err.to_string()))?;
-    let mut reader = pty
+    #[cfg(unix)]
+    let output_file = pty
         .master
-        .try_clone_reader()
-        .map_err(|err| eyre!(err.to_string()))?;
-    let mut writer = pty
+        .as_raw_fd()
+        .and_then(|fd| std::fs::File::open(format!("/dev/fd/{fd}")).ok());
+    #[cfg(not(unix))]
+    let output_file: Option<std::fs::File> = None;
+    let mut reader = if output_file.is_some() {
+        None
+    } else {
+        Some(
+            pty.master
+                .try_clone_reader()
+                .map_err(|err| eyre!(err.to_string()))?,
+        )
+    };
+    let writer = pty
         .master
         .take_writer()
         .map_err(|err| eyre!(err.to_string()))?;
@@ -3951,32 +4458,23 @@ fn spawn_process_with_id(
     if let Some(cwd) = &spawn.cwd {
         command.cwd(cwd);
     }
-    let mut child = pty
+    let child = pty
         .slave
         .spawn_command(command)
         .map_err(|err| eyre!(err.to_string()))?;
     drop(pty.slave);
     let pid = child.process_id();
     let killer = child.clone_killer();
-    let (input, input_rx) = std::sync::mpsc::sync_channel::<bytes::Bytes>(64);
-    std::thread::spawn(move || {
-        for bytes in input_rx {
-            if writer
-                .write_all(&bytes)
-                .and_then(|()| writer.flush())
-                .is_err()
-            {
-                break;
-            }
-        }
-    });
+    let input = Arc::new(Mutex::new(Some(writer)));
+    let read_input = Arc::downgrade(&input);
+    let output_subscribers: Vec<_> = stream_output.into_iter().collect();
+    let output_subscriber_count = output_subscribers.len();
     let handle = Arc::new(PaneHandle {
         id: id.clone(),
         session: RwLock::new(session.clone()),
         label: RwLock::new(spawn.label.clone()),
         cwd: spawn.cwd.clone(),
         pid,
-        argv: spawn.argv.clone(),
         command: command_spec,
         keep_open: spawn.keep_open,
         resume: spawn.resume,
@@ -4000,7 +4498,8 @@ fn spawn_process_with_id(
             last_activity: crate::model::PaneActivity::Running,
             pending_activity_events: Vec::new(),
         })),
-        input: Mutex::new(Some(input.clone())),
+        input: Mutex::new(Some(input)),
+        input_queue: state.input_queues[input_lane(&id, state.input_queues.len())].clone(),
         master: Mutex::new(Some(pty.master)),
         killer: Mutex::new(Some(killer)),
         input_locked: AtomicBool::new(false),
@@ -4010,212 +4509,73 @@ fn spawn_process_with_id(
         activity_publish_lock: Mutex::new(()),
         snapshot_epoch: Arc::clone(&state.snapshot_epoch),
         output_lock: Mutex::new(()),
-        output_subscribers: Mutex::new(stream_output.into_iter().collect()),
-        output_batch: Arc::new(OutputBatch::new()),
+        output_subscribers: Mutex::new(output_subscribers),
+        output_subscriber_count: AtomicUsize::new(output_subscriber_count),
+        output_batch: OutputBatch::new(),
         output_offset: AtomicU64::new(0),
-    });
-    let weak_for_flush = Arc::downgrade(&handle);
-    std::thread::spawn(move || {
-        loop {
-            let Some(handle) = weak_for_flush.upgrade() else {
-                break;
-            };
-            let batch = Arc::clone(&handle.output_batch);
-            {
-                let mut state = batch.state.lock().unwrap();
-                while state.pending.is_empty() && !state.closed {
-                    state = batch.available.wait(state).unwrap();
-                }
-                while !state.closed {
-                    let Some(last_write) = state.last_write else {
-                        break;
-                    };
-                    let elapsed = last_write.elapsed();
-                    if elapsed >= OUTPUT_BATCH_IDLE {
-                        break;
-                    }
-                    let wait = batch
-                        .available
-                        .wait_timeout(state, OUTPUT_BATCH_IDLE - elapsed)
-                        .unwrap();
-                    state = wait.0;
-                }
-            }
-            let output_guard = handle.output_lock.lock().unwrap();
-            handle.flush_output_batch_locked();
-            let closed = batch.state.lock().unwrap().closed;
-            if closed {
-                handle.publish_output_locked(&[], handle.output_offset.load(Ordering::SeqCst));
-                drop(output_guard);
-                break;
-            }
-            drop(output_guard);
-        }
     });
     state
         .idle_schedule
         .push(Instant::now() + state.idle_timeout, 0, handle.id.clone());
-    let read_core = Arc::clone(&handle.core);
-    let read_input = input.clone();
-    let pane_for_read = id.clone();
-    let handle_for_read = Arc::clone(&handle);
-    let state_for_read = Arc::clone(state);
-    std::thread::spawn(move || {
-        let mut bytes = vec![0_u8; 256 * 1024];
-        loop {
-            let count = match reader.read(&mut bytes) {
-                Ok(0) | Err(_) => break,
-                Ok(count) => count,
-            };
-            let output_guard = handle_for_read.output_lock.lock().unwrap();
-            handle_for_read.queue_output_locked(&bytes[..count]);
-            let (replies, title, clipboard_copy, program_records) = {
-                let mut core = read_core.lock().unwrap();
-                core.parser.process(&bytes[..count]);
-                core.output_bytes += count as u64;
-                core.last_output_at = Instant::now();
-                core.output_generation = core.output_generation.wrapping_add(1);
-                core.idle_reported = false;
-                let callbacks = core.parser.callbacks_mut();
-                let mut replies = std::mem::take(&mut callbacks.reply_chunks);
-                if !callbacks.replies.is_empty() {
-                    replies.push(bytes::Bytes::from(std::mem::take(&mut callbacks.replies)));
-                }
-                let title = callbacks.title.take();
-                let resize = callbacks.resize.take();
-                let clipboard_copy = callbacks.copied.take();
-                let program_records = take_program_status_change(&mut core);
-                if let Some(title_update) = &title {
-                    core.title = title_update
-                        .as_ref()
-                        .map(|title_bytes| String::from_utf8_lossy(title_bytes).into_owned());
-                }
-                if let Some((rows, cols)) = resize {
-                    core.rows = rows;
-                    core.cols = cols;
-                    core.parser.screen_mut().set_size(rows, cols);
-                }
-                (replies, title, clipboard_copy, program_records)
-            };
-            drop(output_guard);
-            for reply in replies {
-                let _ = read_input.send(reply);
-            }
-            let activity_records = program_records
-                .as_ref()
-                .map(|change| change.activity_records.as_slice())
-                .unwrap_or(&[]);
-            update_pane_activity_with_records(&state_for_read, &handle_for_read, activity_records);
-            handle_for_read.mark_dirty();
-            if let Some(change) = program_records {
-                let session_id = handle_for_read.session_id();
-                let window = window_for_pane(&state_for_read, &session_id, &pane_for_read);
-                state_for_read.event_for(
-                    "program_status_changed",
-                    Some(&session_id),
-                    window.as_ref(),
-                    Some(&pane_for_read),
-                    serde_json::json!({"records": change.records, "reports": change.reports}),
-                );
-            }
-            if let Some(title) = title {
-                let session_id = handle_for_read.session_id();
-                let window = window_for_pane(&state_for_read, &session_id, &pane_for_read);
-                state_for_read.event_for(
-                    "pane_title_changed",
-                    Some(&session_id),
-                    window.as_ref(),
-                    Some(&pane_for_read),
-                    serde_json::json!({"title": title.as_ref().map(|bytes| String::from_utf8_lossy(bytes).into_owned())}),
-                );
-            }
-            if let Some((selection, byte_len)) = clipboard_copy {
-                let session_id = handle_for_read.session_id();
-                let window = window_for_pane(&state_for_read, &session_id, &pane_for_read);
-                state_for_read.event_for(
-                    "clipboard_changed",
-                    Some(&session_id),
-                    window.as_ref(),
-                    Some(&pane_for_read),
-                    serde_json::json!({"selection": selection, "byte_len": byte_len}),
-                );
-            }
-        }
-        let program_records = {
-            let mut core = read_core.lock().unwrap();
-            core.parser
-                .callbacks_mut()
-                .clear_transient_program_records();
-            take_program_status_change(&mut core)
+    #[cfg(unix)]
+    if let Some(output_file) = output_file {
+        let registration = PaneOutputRegistration {
+            reader: output_file,
+            pane: id.clone(),
+            handle: Arc::clone(&handle),
+            state: Arc::clone(state),
+            input: read_input.clone(),
         };
-        let activity_records = program_records
-            .as_ref()
-            .map(|change| change.activity_records.clone())
-            .unwrap_or_default();
-        if let Some(change) = program_records {
-            let session_id = handle_for_read.session_id();
-            let window = window_for_pane(&state_for_read, &session_id, &pane_for_read);
-            state_for_read.event_for(
-                "program_status_changed",
-                Some(&session_id),
-                window.as_ref(),
-                Some(&pane_for_read),
-                serde_json::json!({"records": change.records, "reports": change.reports}),
-            );
-        }
-        update_pane_activity_with_records(&state_for_read, &handle_for_read, &activity_records);
-        let output_guard = handle_for_read.output_lock.lock().unwrap();
-        handle_for_read.close_output_batch_locked();
-        drop(output_guard);
-    });
-    let exit_core = Arc::clone(&handle.core);
-    let exit_pane = id.clone();
-    let exit_handle = Arc::clone(&handle);
-    let exit_state = Arc::clone(state);
-    let keep_open = spawn.keep_open;
-    std::thread::spawn(move || {
-        let status = child.wait();
-        let code = status.map(|status| status.exit_code() as i32).unwrap_or(1);
-        let program_records = {
-            let mut core = exit_core.lock().unwrap();
-            if matches!(core.status, PaneStatus::Running) {
-                core.status = PaneStatus::Exited(code);
+        match state.output_queue.register(registration) {
+            Ok(()) => {
+                reader = None;
             }
-            core.parser
-                .callbacks_mut()
-                .clear_transient_program_records();
-            take_program_status_change(&mut core)
-        };
-        exit_handle.mark_dirty();
-        let exit_session = exit_handle.session_id();
-        bump_session_revision(&exit_state, &exit_session);
-        let window = window_for_pane(&exit_state, &exit_session, &exit_pane);
-        let activity_records = program_records
-            .as_ref()
-            .map(|change| change.activity_records.clone())
-            .unwrap_or_default();
-        if let Some(change) = program_records {
-            exit_state.event_for(
-                "program_status_changed",
-                Some(&exit_session),
-                window.as_ref(),
-                Some(&exit_pane),
-                serde_json::json!({"records": change.records, "reports": change.reports}),
-            );
+            Err(registration) => {
+                reader = Some(Box::new(registration.0.reader));
+            }
         }
-        update_pane_activity_with_records(&exit_state, &exit_handle, &activity_records);
-        exit_state.event_for(
-            "pane_exited",
-            Some(&exit_handle.session_id()),
-            window.as_ref(),
-            Some(&exit_pane),
-            serde_json::json!({"exit_status": code}),
-        );
-        exit_state.note_persistent_mutation();
-        if !keep_open {
-            close_pane_by_id(&exit_state, &exit_pane, false);
-        }
-    });
+    }
+    if let Some(mut reader) = reader {
+        let pane_for_read = id.clone();
+        let handle_for_read = Arc::clone(&handle);
+        let state_for_read = Arc::clone(state);
+        std::thread::spawn(move || {
+            let mut bytes = vec![0_u8; PTY_READ_BYTES];
+            loop {
+                let count = match reader.read(&mut bytes) {
+                    Ok(0) | Err(_) => break,
+                    Ok(count) => count,
+                };
+                process_pane_output(
+                    &state_for_read,
+                    &handle_for_read,
+                    &pane_for_read,
+                    &read_input,
+                    &bytes[..count],
+                );
+            }
+            finish_pane_output(&state_for_read, &handle_for_read, &pane_for_read);
+        });
+    }
+    let registration = PaneReaperRegistration {
+        child,
+        pane: id.clone(),
+        handle: Arc::clone(&handle),
+        state: Arc::clone(state),
+        keep_open: spawn.keep_open,
+    };
+    if let Err(std::sync::mpsc::SendError(mut registration)) = state.pane_reaper.send(registration)
+    {
+        let state = Arc::clone(&registration.state);
+        let handle = Arc::clone(&registration.handle);
+        let pane = registration.pane.clone();
+        let keep_open = registration.keep_open;
+        std::thread::spawn(move || {
+            let status = registration.child.wait();
+            let code = status.map(|status| status.exit_code() as i32).unwrap_or(1);
+            note_pane_exited(&state, &handle, &pane, code, keep_open);
+        });
+    }
     Ok(handle)
 }
 
@@ -7513,14 +7873,14 @@ mod tests {
     fn window_titles_can_be_pushed_and_restored() {
         let mut parser = vt100::Parser::new_with_callbacks(4, 8, 0, PaneCallbacks::default());
         parser.process(b"\x1b]0;first\x07\x1b[22;2t\x1b]0;second\x07\x1b[23;2t");
-        assert_eq!(parser.callbacks().title, Some(Some(b"first".to_vec())));
+        assert_eq!(parser.callbacks().title(), Some(Some(b"first".to_vec())));
     }
 
     #[test]
     fn window_titles_support_terminfo_stack_parameters() {
         let mut parser = vt100::Parser::new_with_callbacks(4, 8, 0, PaneCallbacks::default());
         parser.process(b"\x1b]0;first\x07\x1b[22;2;0t\x1b]0;second\x07\x1b[23;2;0t");
-        assert_eq!(parser.callbacks().title, Some(Some(b"first".to_vec())));
+        assert_eq!(parser.callbacks().title(), Some(Some(b"first".to_vec())));
     }
 
     #[test]
@@ -7530,7 +7890,7 @@ mod tests {
             b"\x1b]2;first window\x07\x1b]1;first icon\x07\x1b[22;1t\x1b]1;second icon\x07\x1b]2;second window\x07\x1b[23;1t",
         );
         assert_eq!(
-            parser.callbacks().title,
+            parser.callbacks().title(),
             Some(Some(b"second window".to_vec()))
         );
     }
@@ -7539,7 +7899,7 @@ mod tests {
     fn unset_window_titles_restore_as_unset() {
         let mut parser = vt100::Parser::new_with_callbacks(4, 8, 0, PaneCallbacks::default());
         parser.process(b"\x1b[22;2t\x1b]0;temporary\x07\x1b[23;2t");
-        assert_eq!(parser.callbacks().title, Some(None));
+        assert_eq!(parser.callbacks().title(), Some(None));
     }
 
     #[test]
@@ -7548,7 +7908,17 @@ mod tests {
         for _ in 0..TITLE_SLOTS + 8 {
             parser.process(b"\x1b[22;2t");
         }
-        assert_eq!(parser.callbacks().title_stack.entries.len(), TITLE_SLOTS);
+        assert_eq!(
+            parser
+                .callbacks()
+                .title_state
+                .as_ref()
+                .unwrap()
+                .stack
+                .entries
+                .len(),
+            TITLE_SLOTS
+        );
     }
 
     #[test]
@@ -7558,7 +7928,7 @@ mod tests {
             b"\x1b]0;first\x07\x1b[22;2t\x1b]0;replacement\x07\x1b[22;2;1t\x1b]0;temporary\x07\x1b[23;2t",
         );
         assert_eq!(
-            parser.callbacks().title,
+            parser.callbacks().title(),
             Some(Some(b"replacement".to_vec()))
         );
     }
@@ -7570,7 +7940,7 @@ mod tests {
             b"\x1b]2;first window\x07\x1b]1;first icon\x07\x1b[22;0t\x1b]2;second window\x07\x1b]1;second icon\x07\x1b[22;0t\x1b[23;1t\x1b[23;2t",
         );
         assert_eq!(
-            parser.callbacks().title,
+            parser.callbacks().title(),
             Some(Some(b"first window".to_vec()))
         );
     }

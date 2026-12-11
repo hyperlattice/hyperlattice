@@ -100,7 +100,7 @@ impl<'a> ScrollbackRow<'a> {
 
 pub struct Screen {
     grid: crate::grid::Grid,
-    alternate_grid: crate::grid::Grid,
+    alternate_grid: Option<Box<crate::grid::Grid>>,
 
     attrs: crate::attrs::Attrs,
     saved_attrs: crate::attrs::Attrs,
@@ -124,7 +124,7 @@ impl Screen {
         grid.allocate_rows();
         Self {
             grid,
-            alternate_grid: crate::grid::Grid::new(size, 0),
+            alternate_grid: None,
 
             attrs: crate::attrs::Attrs::default(),
             saved_attrs: crate::attrs::Attrs::default(),
@@ -146,11 +146,18 @@ impl Screen {
             return;
         }
         let size = crate::grid::Size { rows, cols };
-        if self.grid.size() == size && self.alternate_grid.size() == size {
+        if self.grid.size() == size
+            && self
+                .alternate_grid
+                .as_ref()
+                .is_none_or(|grid| grid.size() == size)
+        {
             return;
         }
         self.grid.set_size(size);
-        self.alternate_grid.set_size(size);
+        if let Some(grid) = &mut self.alternate_grid {
+            grid.set_size(size);
+        }
     }
 
     /// Returns the current size of the terminal.
@@ -905,15 +912,23 @@ impl Screen {
 
     pub(crate) fn grid(&self) -> &crate::grid::Grid {
         if self.mode(MODE_ALTERNATE_SCREEN) {
-            &self.alternate_grid
+            self.alternate_grid
+                .as_deref()
+                .expect("alternate grid is allocated while active")
         } else {
             &self.grid
         }
     }
 
+    fn alternate_grid_mut(&mut self) -> &mut crate::grid::Grid {
+        let size = self.grid.size();
+        self.alternate_grid
+            .get_or_insert_with(|| Box::new(crate::grid::Grid::new(size, 0)))
+    }
+
     fn grid_mut(&mut self) -> &mut crate::grid::Grid {
         if self.mode(MODE_ALTERNATE_SCREEN) {
-            &mut self.alternate_grid
+            self.alternate_grid_mut()
         } else {
             &mut self.grid
         }
@@ -922,7 +937,7 @@ impl Screen {
     fn enter_alternate_grid(&mut self) {
         self.grid_mut().set_scrollback(0);
         self.set_mode(MODE_ALTERNATE_SCREEN);
-        self.alternate_grid.allocate_rows();
+        self.alternate_grid_mut().allocate_rows();
     }
 
     fn exit_alternate_grid(&mut self) {
@@ -931,7 +946,7 @@ impl Screen {
 
     fn save_cursor(&mut self) {
         if self.mode(MODE_ALTERNATE_SCREEN) {
-            self.alternate_grid.save_cursor();
+            self.alternate_grid_mut().save_cursor();
             self.alternate_saved_attrs = self.attrs;
         } else {
             self.grid.save_cursor();
@@ -941,7 +956,7 @@ impl Screen {
 
     fn restore_cursor(&mut self) {
         if self.mode(MODE_ALTERNATE_SCREEN) {
-            self.alternate_grid.restore_cursor();
+            self.alternate_grid_mut().restore_cursor();
             self.attrs = self.alternate_saved_attrs;
         } else {
             self.grid.restore_cursor();
@@ -1727,7 +1742,7 @@ impl Screen {
                 }
                 [1049] => {
                     self.decsc();
-                    self.alternate_grid.clear();
+                    self.alternate_grid_mut().clear();
                     self.enter_alternate_grid();
                 }
                 [2004] => self.set_mode(MODE_BRACKETED_PASTE),
