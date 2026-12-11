@@ -255,6 +255,20 @@ impl Screen {
         })
     }
 
+    /// Returns text contents and soft-wrap markers for retained scrollback rows,
+    /// newest first, without applying the screen's interactive scrollback offset.
+    pub fn scrollback_rows_detailed_rev(
+        &self,
+        start: u16,
+        width: u16,
+    ) -> impl Iterator<Item = (String, bool)> + '_ {
+        self.grid().scrollback_row_iter_rev().map(move |row| {
+            let mut contents = String::new();
+            row.write_contents(&mut contents, start, width, false);
+            (contents, row.wrapped())
+        })
+    }
+
     /// Returns whether each retained scrollback row has a cell beyond `width`,
     /// oldest first, without applying the screen's interactive scrollback offset.
     pub fn scrollback_rows_exceed(
@@ -750,6 +764,13 @@ impl Screen {
     pub fn scrollback_row_views(&self) -> impl Iterator<Item = ScrollbackRow<'_>> + '_ {
         self.grid()
             .scrollback_row_iter()
+            .map(|row| ScrollbackRow { row })
+    }
+
+    /// Iterates retained scrollback rows newest first without expanding unchanged prefixes.
+    pub fn scrollback_row_views_rev(&self) -> impl Iterator<Item = ScrollbackRow<'_>> + '_ {
+        self.grid()
+            .scrollback_row_iter_rev()
             .map(|row| ScrollbackRow { row })
     }
 
