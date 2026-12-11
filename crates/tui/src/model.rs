@@ -4,9 +4,9 @@ use crate::ui;
 use chrono::{DateTime, Utc};
 use hashbrown::{HashMap, HashSet};
 use hl_core::{
-    Account, AccountId, AgentEvent, Capabilities, EngineEvent, McpServerStatus, Project, ProjectId,
-    PromptCommand, SessionConfig, SessionGoal, SessionId, SessionMeta, SessionStatus, TokenSpend,
-    TokenUsage, UsageState,
+    Account, AccountId, AgentEvent, Capabilities, EngineEvent, McpServerStatus, NodeId, Project,
+    ProjectId, PromptCommand, SessionConfig, SessionGoal, SessionId, SessionMeta, SessionStatus,
+    TokenSpend, TokenUsage, UsageState,
 };
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -128,6 +128,13 @@ impl StatusMap {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteNode {
+    pub node: NodeId,
+    pub name: String,
+    pub connected: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Model {
     pub accounts: Vec<Account>,
@@ -151,6 +158,7 @@ pub struct Model {
     pub mcp: HashMap<AccountId, Vec<McpServerStatus>>,
     pub active: Option<SessionId>,
     pub workspace: Option<ProjectId>,
+    pub remote_node: Option<RemoteNode>,
     pub now: DateTime<Utc>,
     pub(crate) snapshot_loaded: bool,
     session_order_revision: u64,
@@ -228,6 +236,7 @@ impl Model {
             mcp: HashMap::new(),
             active: None,
             workspace: None,
+            remote_node: None,
             now,
             snapshot_loaded: false,
             session_order_revision: 0,
@@ -473,6 +482,17 @@ impl Model {
                     }
                 }
                 self.refresh_attention(session);
+            }
+            EngineEvent::RemoteNode {
+                node,
+                name,
+                connected,
+            } => {
+                self.remote_node = Some(RemoteNode {
+                    node,
+                    name,
+                    connected,
+                });
             }
             EngineEvent::Launch(_)
             | EngineEvent::LoginLink { .. }

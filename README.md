@@ -163,6 +163,22 @@ hyperlattice orchestrate events --tail 20
 
 `orchestrate status` and `ls` refresh worker state incrementally from the bounded execution logs rather than rescanning prior output. `read --json` prints raw execution events, while the default output renders the worker's assistant text. `read --diff` prints the worker worktree's current `git diff`, `attach` opens the worker's native provider CLI session (or the Hyperlattice interface for Hyperlattice workers), and `cancel` terminates a non-terminal worker. Use `--run` with a run id, unique id prefix, or run name when the current run is not the intended target. `--json` is available on the creation, listing, status, wait, cancel, read, and event surfaces. Structured workers receive `HYPERLATTICE_RUN_ID` and `HYPERLATTICE_WORKER_ID` in their environment.
 
+## Distributed engine daemon
+
+Hyperlattice can run its live engine as a persistent daemon and serve multiple interactive clients over TCP. The daemon keeps a stable node identity and token in the data directory, journals engine events with monotonic sequence numbers, compresses large frames, and replays only the events a reconnecting client missed.
+
+```sh
+hyperlattice daemon start --host 127.0.0.1 --port 7412 --node-name earth
+hyperlattice daemon status
+hyperlattice daemon connect-info
+hyperlattice daemon connect
+hyperlattice daemon stop
+```
+
+`connect-info --json` prints the endpoint, token, node id, node name, daemon pid, and Hyperlattice version. Token authentication is required for every client. `daemon connect` starts the local daemon if needed, reads its token automatically, and opens the interactive interface against it. Remote clients use `hyperlattice --engine-server tcp://host:port --engine-token <token>` or `HYPERLATTICE_ENGINE_TOKEN`. Daemon state files are written with owner-only permissions. The default listener is localhost-only; choose an explicit non-loopback `--host` only on a trusted private network or behind a secure tunnel. The interactive interface shows the node name in the header while connected and marks it as reconnecting after a network interruption.
+
+This is the first distributed-systems slice: engine commands and events are remote today, while terminal panes still use the separate multiplexor transport. Federated multi-node browsing, cross-machine split panes, handoff, discovery, and scheduling remain follow-up work.
+
 ## Terminal multiplexor
 
 Hyperlattice includes a persistent terminal multiplexor server. It keeps terminal programs running after the client exits, and normal CLI commands can create sessions, windows and panes, send input, resize terminals, inspect output, and attach or detach interactively.

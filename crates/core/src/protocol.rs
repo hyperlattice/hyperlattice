@@ -3,7 +3,7 @@ use crate::agent::{
     AgentEvent, McpServerStatus, PlanDecision, RevertScope, ReviewTarget, SessionGoal, TokenUsage,
 };
 use crate::capabilities::Capabilities;
-use crate::ids::{AccountId, ProjectId, RequestId, SessionId};
+use crate::ids::{AccountId, NodeId, ProjectId, RequestId, SessionId};
 use crate::orchestration::ContextUpdate;
 use crate::session::{Project, SessionConfig, SessionMeta, SessionStatus};
 use crate::usage::{TokenSpend, UsageState};
@@ -335,6 +335,11 @@ pub enum EngineEvent {
     TokenSpendComplete,
     ContextUpdated(ContextUpdate),
     Notice(Notice),
+    RemoteNode {
+        node: NodeId,
+        name: String,
+        connected: bool,
+    },
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

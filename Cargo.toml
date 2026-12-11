@@ -66,6 +66,7 @@ unicode-segmentation = "1"
 unicode-width = "0.2"
 uuid = { version = "1", features = ["v4", "v5", "serde"] }
 vt100 = "0.16"
+zstd = "0.13"
 
 [profile.dev.package."*"]
 opt-level = 1

@@ -147,6 +147,24 @@ fn left_items(model: &Model, layout: &Layout, theme: &Theme, area: Rect, limit: 
             GAP,
         );
     }
+    if let Some(remote) = &model.remote_node {
+        let label = if remote.connected {
+            format!("[{}]", remote.name)
+        } else {
+            format!("[{} reconnecting]", remote.name)
+        };
+        add(
+            label,
+            if remote.connected {
+                Role::Accent
+            } else {
+                Role::Warning
+            },
+            false,
+            None,
+            GAP,
+        );
+    }
     let Some(session) = model.active_session() else {
         add("Hyperlattice".into(), Role::HeaderTitle, true, None, GAP);
         return items;
@@ -264,6 +282,32 @@ mod tests {
         assert!(render(&state).starts_with(" Chats"));
         press(&mut state, "ctrl+b");
         assert!(render(&state).starts_with(" ≡  Workspace"));
+    }
+
+    #[test]
+    fn the_header_shows_remote_node_connection_state() {
+        let mut state = booted(120, 30);
+        let node = hl_core::NodeId::from_u128(42);
+        update(
+            &mut state,
+            Action::Engine(hl_core::EngineEvent::RemoteNode {
+                node,
+                name: "earth".into(),
+                connected: true,
+            }),
+        );
+        let header = render(&state).lines().next().unwrap().to_owned();
+        assert!(header.contains("[earth]"), "{header}");
+        update(
+            &mut state,
+            Action::Engine(hl_core::EngineEvent::RemoteNode {
+                node,
+                name: "earth".into(),
+                connected: false,
+            }),
+        );
+        let header = render(&state).lines().next().unwrap().to_owned();
+        assert!(header.contains("[earth reconnecting]"), "{header}");
     }
 
     #[test]
