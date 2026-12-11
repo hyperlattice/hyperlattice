@@ -1102,7 +1102,7 @@ impl World {
                     } else {
                         0
                     };
-                    let start = end.saturating_sub(limit.max(1));
+                    let start = end.saturating_sub((limit as usize).max(1));
                     self.emit(EngineEvent::History {
                         session,
                         events: history[start..end].to_vec(),

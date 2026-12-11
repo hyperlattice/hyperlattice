@@ -1333,7 +1333,7 @@ impl Live {
                         prompt_commands: false,
                         complete,
                         after: Some(after),
-                        before: Some((before_seq, limit)),
+                        before: Some((before_seq, limit as usize)),
                     },
                 );
             }

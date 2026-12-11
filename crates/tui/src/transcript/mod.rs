@@ -2398,7 +2398,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 }
                 _ => {}
             }
-            if upward && state.top == Some(0) {
+            if upward && state.top.is_some_and(|top| top <= usize::from(area.height)) {
                 return load_earlier(cx);
             }
         }

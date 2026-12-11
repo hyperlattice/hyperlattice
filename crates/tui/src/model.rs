@@ -416,9 +416,6 @@ impl Model {
                 reset,
                 speculative_tail,
             } => {
-                if reset || !events.is_empty() {
-                    self.remove_speculative_history_tail(session);
-                }
                 let backward_end = cursor_hash != 0
                     && self
                         .history_cursors
@@ -438,6 +435,9 @@ impl Model {
                         .get(&session)
                         .is_some_and(|cursor| cursor.seq == base_seq)
                     && self.transcripts.contains_key(&session);
+                if !backward && (reset || !events.is_empty()) {
+                    self.remove_speculative_history_tail(session);
+                }
                 if backward {
                     let mut transcript = Transcript::default();
                     for event in events {
@@ -548,9 +548,6 @@ impl Model {
                         if let Some(skip) = extension {
                             existing.extend_items(items.into_iter().skip(skip));
                         }
-                    }
-                    if reset {
-                        self.pending_history_events.remove(&session);
                     }
                 }
                 if speculative_tail {
@@ -1568,6 +1565,43 @@ mod tests {
             .collect();
         assert_eq!(users, ["oldest", "middle", "newer"]);
         assert_eq!(model.history_base_seq(id), Some(0));
+    }
+
+    #[test]
+    fn backward_history_delta_preserves_the_speculative_tail() {
+        let id = SessionId::from_u128(1);
+        let mut model = Model::new(Utc::now());
+        model.apply(EngineEvent::History {
+            session: id,
+            events: vec![
+                AgentEvent::UserMessage("newer".into()),
+                AgentEvent::TurnEnded(hl_core::StopReason::EndTurn),
+            ],
+            complete: false,
+            base_seq: 3,
+            next_seq: 6,
+            cursor_hash: 22,
+            reset: true,
+            speculative_tail: true,
+        });
+        model.apply(EngineEvent::History {
+            session: id,
+            events: vec![AgentEvent::UserMessage("older".into())],
+            complete: false,
+            base_seq: 2,
+            next_seq: 6,
+            cursor_hash: 22,
+            reset: false,
+            speculative_tail: false,
+        });
+        assert_eq!(
+            model.transcripts[&id]
+                .items
+                .iter()
+                .filter(|item| matches!(item, crate::transcript::Item::TurnEnd(_)))
+                .count(),
+            1
+        );
     }
 
     #[test]

@@ -1260,6 +1260,7 @@ pub fn load_cached_range_page(
     let valid_after =
         after.seq <= total && journal_cursor(&cache, &image, after.seq).hash == after.hash;
     if !valid_after {
+        drop(_lock);
         return load_cached_page(source, cache_dir, tool_content, Some(after));
     }
     let end = before_seq.min(after.seq);
@@ -3262,6 +3263,21 @@ mod tests {
         assert_eq!(page.next_seq, cursor.seq);
         let full = load_complete(&source, true).unwrap();
         assert_eq!(page.events, full[3..6]);
+
+        let invalid = load_cached_range_page(
+            &source,
+            &cache_dir,
+            true,
+            HistoryCursor {
+                seq: cursor.seq,
+                hash: 0,
+            },
+            6,
+            3,
+        )
+        .unwrap();
+        assert!(invalid.reset);
+        assert_eq!(invalid.events, full);
     }
 
     #[test]

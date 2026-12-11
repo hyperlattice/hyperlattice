@@ -177,7 +177,7 @@ pub enum EngineCommand {
         session: SessionId,
         before_seq: u64,
         after: HistoryCursor,
-        limit: usize,
+        limit: u32,
         tool_content: bool,
         complete: bool,
     },
