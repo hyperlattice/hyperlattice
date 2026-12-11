@@ -8257,6 +8257,23 @@ mod tests {
     }
 
     #[test]
+    fn repetitive_output_frames_compress_past_one_hundred_x() {
+        let payload = b"hyperlattice worker output line\n".repeat(2_048);
+        let frame = compressed_output_frame(&PaneId::new(), &payload).expect("frame compresses");
+        let (_, compressed) = crate::wire::decode_output(&frame.payload).expect("output frame");
+        assert!(
+            compressed.len() * 100 < payload.len(),
+            "compressed to {} of {} bytes",
+            compressed.len(),
+            payload.len()
+        );
+        let decoded =
+            crate::wire::decode_zstd_frame(&compressed, crate::wire::MAX_OUTPUT_ZSTD_BYTES)
+                .expect("compressed output decodes");
+        assert_eq!(decoded, payload);
+    }
+
+    #[test]
     fn tailscale_mesh_ips_match_only_cgnat_range() {
         assert!(tailscale_mesh_ip(&"100.64.0.2".parse().unwrap()));
         assert!(tailscale_mesh_ip(&"100.127.255.254".parse().unwrap()));

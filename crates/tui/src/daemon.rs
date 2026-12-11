@@ -258,6 +258,7 @@ fn desired_launchd_plist(paths: &Paths, args: &DaemonRunArgs) -> Result<String> 
     ))
 }
 
+#[cfg(target_os = "macos")]
 fn launchd_plist_current(paths: &Paths, args: &DaemonRunArgs) -> Result<bool> {
     let plist = launchd_agent_path()?;
     let Ok(existing) = std::fs::read_to_string(&plist) else {

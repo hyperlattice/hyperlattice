@@ -47,6 +47,8 @@ pub enum HostsCommand {
     Status { name: String },
     #[command(about = "Remove a named SSH or TCP mux host")]
     Remove { name: String },
+    #[command(about = "Attach this terminal to a session on a named remote node")]
+    Attach { name: String, session: String },
     #[command(about = "List mux sessions across the local and named remote nodes")]
     Sessions {
         #[arg(long)]
@@ -118,6 +120,18 @@ pub fn resolve(paths: &Paths, name: &str) -> Result<RemoteHost> {
         .get(name)
         .cloned()
         .ok_or_else(|| eyre!("remote host not found: {name}"))
+}
+
+#[doc(hidden)]
+pub fn connection_args(host: &RemoteHost) -> hl_mux::cli::ConnectionArgs {
+    hl_mux::cli::ConnectionArgs {
+        server: Some(host.endpoint.clone()),
+        token: host
+            .token
+            .clone()
+            .or_else(|| (host.tailscale && host.endpoint.starts_with("tcp://")).then(String::new)),
+        host: None,
+    }
 }
 
 fn validate_host_endpoint(endpoint: &str) -> Result<()> {
@@ -824,7 +838,7 @@ fn print_host_sessions(reports: &[HostSessionsReport], json: bool) -> Result<()>
         println!("{}", serde_json::to_string_pretty(&reports)?);
         return Ok(());
     }
-    println!("HOST\tNODE\tSESSION\tLABEL\tWINDOWS\tPANES\tENDPOINT");
+    println!("HOST\tNODE\tSESSION\tLABEL\tWINDOWS\tPANES\tATTACH");
     for report in reports {
         let node = report.node.as_ref().map_or_else(
             || "-".into(),
@@ -845,7 +859,11 @@ fn print_host_sessions(reports: &[HostSessionsReport], json: bool) -> Result<()>
                 session.label.as_deref().unwrap_or("-"),
                 session.windows,
                 session.panes,
-                report.endpoint,
+                if report.name == "local" {
+                    format!("hyperlattice mux attach {}", session.id)
+                } else {
+                    format!("hyperlattice hosts attach {} {}", report.name, session.id)
+                },
             );
         }
         if let Some(error) = &report.error {
@@ -1013,6 +1031,15 @@ pub async fn run(paths: &Paths, command: HostsCommand) -> Result<()> {
             save(paths, &hosts)?;
             println!("removed {name}");
         }
+        HostsCommand::Attach { name, session } => {
+            let remote = resolve(paths, &name)?;
+            hl_mux::cli::run_mux(
+                paths.data.join("mux"),
+                hl_mux::cli::MuxCommand::Attach { session },
+                connection_args(&remote),
+            )
+            .await?;
+        }
         HostsCommand::Sessions {
             json,
             timeout,
@@ -1156,6 +1183,8 @@ mod tests {
         .unwrap();
         assert_eq!(resolve(&paths, "tailscale-peer").unwrap().token, None,);
         assert!(resolve(&paths, "tailscale-peer").unwrap().tailscale);
+        let connection = connection_args(&resolve(&paths, "tailscale-peer").unwrap());
+        assert_eq!(connection.token.as_deref(), Some(""));
         run(
             &paths,
             HostsCommand::Remove {

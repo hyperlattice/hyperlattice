@@ -24,6 +24,13 @@ fn shell_spawn() -> SpawnRequest {
     }
 }
 
+fn quiet_spawn() -> SpawnRequest {
+    SpawnRequest {
+        argv: vec!["/bin/sleep".into(), "60".into()],
+        ..shell_spawn()
+    }
+}
+
 async fn server_client() -> (TempDir, MuxClient) {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().to_path_buf();
@@ -111,7 +118,7 @@ async fn conditional_session_inspection_skips_unchanged_payloads() {
         .request(Request::NewSession {
             label: Some("conditional-inspection".into()),
             window_label: None,
-            spawn: shell_spawn(),
+            spawn: quiet_spawn(),
         })
         .await
         .unwrap()
