@@ -4707,15 +4707,48 @@ fn parse_tailscale_whois(bytes: &[u8]) -> Option<String> {
         .get("UserProfile")
         .and_then(|profile| profile.get("LoginName"))
         .and_then(|login| login.as_str())
-        .or_else(|| {
-            value
-                .get("Node")
-                .and_then(|node| node.get("Name"))
-                .and_then(|name| name.as_str())
-        })
         .map(str::trim)
         .filter(|identity| !identity.is_empty())
         .map(str::to_owned)
+}
+
+fn parse_tailscale_owner(bytes: &[u8]) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    let user_id = value.get("Self")?.get("UserID")?.as_u64()?;
+    value
+        .get("User")?
+        .get(user_id.to_string())?
+        .get("LoginName")?
+        .as_str()
+        .map(str::trim)
+        .filter(|login| !login.is_empty())
+        .map(str::to_owned)
+}
+
+fn tailscale_admits(owner: &str, login: &str) -> bool {
+    owner.eq_ignore_ascii_case(login)
+}
+
+async fn tailscale_owner() -> Result<&'static str> {
+    static OWNER: tokio::sync::OnceCell<String> = tokio::sync::OnceCell::const_new();
+    let owner = OWNER
+        .get_or_try_init(|| async {
+            let query = tokio::process::Command::new(tailscale_binary())
+                .args(["status", "--json"])
+                .stdin(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .output();
+            let output = tokio::time::timeout(std::time::Duration::from_millis(3000), query)
+                .await
+                .map_err(|_| eyre!("tailscale status timed out"))??;
+            if !output.status.success() {
+                bail!("tailscale status failed");
+            }
+            parse_tailscale_owner(&output.stdout)
+                .ok_or_else(|| eyre!("tailscale status did not identify the daemon owner"))
+        })
+        .await?;
+    Ok(owner.as_str())
 }
 
 fn tailscale_binary() -> PathBuf {
@@ -4810,7 +4843,11 @@ where
             bail!("bad mux server token");
         }
         let ip = peer_addr.expect("tailscale peer address").ip();
-        tailscale_identity_value = Some(tailscale_identity(&state, ip).await?);
+        let identity = tailscale_identity(&state, ip).await?;
+        if !tailscale_admits(tailscale_owner().await?, &identity) {
+            bail!("tailscale peer {identity} is not the daemon owner");
+        }
+        tailscale_identity_value = Some(identity);
         auth_method = "tailscale";
     }
     if hello.protocol != crate::model::PROTOCOL_VERSION {
@@ -10688,10 +10725,24 @@ mod tests {
             Some("builder@example.com")
         );
         let node_only = br#"{"Node":{"Name":"workbox.tailnet.ts.net."}}"#;
-        assert_eq!(
-            parse_tailscale_whois(node_only).as_deref(),
-            Some("workbox.tailnet.ts.net.")
-        );
+        assert!(parse_tailscale_whois(node_only).is_none());
         assert!(parse_tailscale_whois(br"{}").is_none());
+    }
+
+    #[test]
+    fn tailscale_admits_only_the_daemon_owner() {
+        let status = br#"{
+            "Self": {"UserID": 42},
+            "User": {
+                "42": {"LoginName": "owner@example.com"},
+                "7": {"LoginName": "guest@example.com"}
+            }
+        }"#;
+        let owner = parse_tailscale_owner(status).unwrap();
+        assert_eq!(owner, "owner@example.com");
+        assert!(tailscale_admits(&owner, "Owner@example.com"));
+        assert!(!tailscale_admits(&owner, "guest@example.com"));
+        assert!(!tailscale_admits(&owner, "tagged-devices"));
+        assert!(parse_tailscale_owner(br#"{"Self":{"UserID":9},"User":{}}"#).is_none());
     }
 }
