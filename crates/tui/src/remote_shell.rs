@@ -3,7 +3,6 @@ use crate::hosts;
 use crate::paths::Paths;
 use crate::shell_flow::ShellFlow;
 use crate::terminal as shell;
-use base64::Engine as _;
 use hl_mux::client::MuxClient;
 use hl_mux::model::{PaneStatus, SessionId};
 use hl_mux::wire::{Request, Response, SpawnRequest};
@@ -255,7 +254,9 @@ async fn connect_remote(
         else {
             eyre::bail!("unexpected remote stream response");
         };
-        let bytes = base64::engine::general_purpose::STANDARD.decode(baseline.bytes_base64)?;
+        let bytes = baseline
+            .decode_bytes()
+            .ok_or_else(|| eyre::eyre!("invalid remote baseline encoding"))?;
         let end = baseline.end;
         let resumed = baseline.resumed;
         let status = match baseline.status {
@@ -298,6 +299,7 @@ async fn connect_remote(
                 rows: Some(rows),
                 cols: Some(cols),
                 stream_output: true,
+                resume: false,
             },
         })
         .await?
@@ -413,6 +415,7 @@ async fn inspect_exit_status(
         client.request(Request::InspectPane {
             target: connection.pane.to_string(),
             session: Some(connection.session.to_string()),
+            since_revision: None,
         }),
     )
     .await

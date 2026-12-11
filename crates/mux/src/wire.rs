@@ -1,7 +1,8 @@
 use crate::model::{
-    CaptureFormat, CommandSpec, Event, LayoutPreset, PaneId, PaneInfo, SessionId, SessionInfo,
-    SessionInspection, SplitDirection, WindowId, WindowInfo, WindowLayoutPreset,
+    CaptureFormat, CommandSpec, Event, LayoutPreset, PaneActivityInfo, PaneId, PaneInfo, SessionId,
+    SessionInfo, SessionInspection, SplitDirection, WindowId, WindowInfo, WindowLayoutPreset,
 };
+use base64::Engine as _;
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -15,9 +16,52 @@ pub const FRAME_SNAPSHOT: u8 = 7;
 pub const FRAME_EVENT: u8 = 8;
 pub const FRAME_DETACH: u8 = 9;
 pub const FRAME_OUTPUT: u8 = 10;
+pub const FRAME_SNAPSHOT_LZ4: u8 = 11;
+pub const FRAME_SNAPSHOT_DELTA: u8 = 12;
+pub const FRAME_SNAPSHOT_DELTA_LZ4: u8 = 13;
+pub const FRAME_SNAPSHOT_ZSTD: u8 = 14;
+pub const FRAME_SNAPSHOT_DELTA_ZSTD: u8 = 15;
+
+pub const CAPABILITY_SNAPSHOT_LZ4: &str = "snapshot-lz4";
+pub const CAPABILITY_SNAPSHOT_ZSTD: &str = "snapshot-zstd";
+pub const CAPABILITY_SNAPSHOT_DELTA: &str = "snapshot-delta";
+pub const CAPABILITY_CAPTURE_ZSTD: &str = "capture-zstd";
 
 pub const MAX_FRAME: usize = 96 * 1024 * 1024;
 pub const MAX_CLIPBOARD_BYTES: usize = 8 * 1024 * 1024;
+pub const ZSTD_WINDOW_LOG: u32 = 14;
+
+pub fn decode_zstd_frame_with(
+    decompressor: &mut zstd::bulk::Decompressor<'_>,
+    encoded: &[u8],
+    max_decoded: usize,
+) -> Option<Vec<u8>> {
+    if let Ok(Some(size)) = zstd::zstd_safe::get_frame_content_size(encoded) {
+        if size > max_decoded as u64 {
+            return None;
+        }
+        return decompressor.decompress(encoded, size as usize).ok();
+    }
+
+    use std::io::Read as _;
+    let decoder = zstd::stream::read::Decoder::new(encoded).ok()?;
+    let mut limited = decoder.take((max_decoded as u64).saturating_add(1));
+    let mut decoded = Vec::new();
+    limited.read_to_end(&mut decoded).ok()?;
+    if decoded.len() > max_decoded {
+        return None;
+    }
+    decoded.shrink_to_fit();
+    Some(decoded)
+}
+
+pub fn decode_zstd_frame(encoded: &[u8], max_decoded: usize) -> Option<Vec<u8>> {
+    decode_zstd_frame_with(
+        &mut zstd::bulk::Decompressor::new().ok()?,
+        encoded,
+        max_decoded,
+    )
+}
 
 pub const fn clipboard_encoded_len(decoded: usize) -> usize {
     decoded.div_ceil(3) * 4
@@ -42,6 +86,8 @@ pub struct Hello {
     pub token: String,
     pub protocol: u16,
     pub client: String,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -94,8 +140,13 @@ pub enum Request {
         spawn: SpawnRequest,
     },
     ListSessions,
+    ListSessionsConditional {
+        since_revision: u64,
+    },
     InspectSession {
         target: String,
+        #[serde(default)]
+        since_revision: Option<u64>,
     },
     KillSessions {
         targets: Vec<String>,
@@ -122,6 +173,11 @@ pub enum Request {
     },
     InspectPane {
         target: String,
+        session: Option<String>,
+        #[serde(default)]
+        since_revision: Option<u64>,
+    },
+    ListPaneActivities {
         session: Option<String>,
     },
     PaneCwd {
@@ -249,6 +305,8 @@ pub enum Request {
     },
     GetClipboard {
         selection: Option<String>,
+        #[serde(default)]
+        since_revision: Option<u64>,
     },
     ClearClipboard,
     AutomationAdd {
@@ -259,6 +317,9 @@ pub enum Request {
         command: Vec<String>,
     },
     AutomationList,
+    AutomationListConditional {
+        since_revision: u64,
+    },
     AutomationRemove {
         targets: Vec<String>,
     },
@@ -269,6 +330,8 @@ pub struct SpawnRequest {
     pub argv: Vec<String>,
     pub cwd: Option<String>,
     pub keep_open: bool,
+    #[serde(default)]
+    pub resume: bool,
     pub shell: Option<String>,
     pub shell_none: bool,
     pub interactive: bool,
@@ -315,11 +378,33 @@ pub struct CreatedPane {
 pub struct CaptureResult {
     pub pane: PaneId,
     pub bytes_base64: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encoding: Option<String>,
     pub status: crate::model::PaneStatus,
     #[serde(default)]
     pub revision: String,
     #[serde(default)]
     pub unchanged: bool,
+}
+
+impl CaptureResult {
+    pub fn decode_bytes(&self) -> Option<Vec<u8>> {
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(&self.bytes_base64)
+            .ok()?;
+        match self.encoding.as_deref() {
+            None | Some("identity") => Some(bytes),
+            Some("lz4") => {
+                let (size, _) = lz4_flex::block::uncompressed_size(&bytes).ok()?;
+                if size > MAX_FRAME {
+                    return None;
+                }
+                lz4_flex::block::decompress_size_prepended(&bytes).ok()
+            }
+            Some("zstd") => decode_zstd_frame(&bytes, MAX_FRAME),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -328,6 +413,19 @@ pub struct ClipboardContents {
     pub bytes_base64: String,
     pub byte_len: usize,
     pub updated_at: chrono::DateTime<chrono::Utc>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ClipboardResult {
+    #[serde(
+        serialize_with = "serialize_u64_token",
+        deserialize_with = "deserialize_u64_token"
+    )]
+    pub revision: u64,
+    #[serde(default)]
+    pub unchanged: bool,
+    #[serde(default)]
+    pub contents: Option<ClipboardContents>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AutomationInfo {
@@ -341,6 +439,32 @@ pub struct AutomationInfo {
     pub last_exit_status: Option<i32>,
     pub last_error: Option<String>,
 }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PaneInspectionResult {
+    #[serde(
+        serialize_with = "serialize_u64_token",
+        deserialize_with = "deserialize_u64_token"
+    )]
+    pub revision: u64,
+    #[serde(default)]
+    pub unchanged: bool,
+    #[serde(default)]
+    pub pane: Option<PaneInfo>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AutomationListResult {
+    #[serde(
+        serialize_with = "serialize_u64_token",
+        deserialize_with = "deserialize_u64_token"
+    )]
+    pub revision: u64,
+    #[serde(default)]
+    pub unchanged: bool,
+    #[serde(default)]
+    pub automations: Vec<AutomationInfo>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PaneCwdResult {
     pub pane: PaneId,
@@ -386,6 +510,32 @@ pub struct WindowListResult {
     pub unchanged: bool,
     #[serde(default)]
     pub windows: Vec<WindowInfo>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SessionInspectionResult {
+    #[serde(
+        serialize_with = "serialize_u64_token",
+        deserialize_with = "deserialize_u64_token"
+    )]
+    pub revision: u64,
+    #[serde(default)]
+    pub unchanged: bool,
+    #[serde(default)]
+    pub inspection: Option<SessionInspection>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SessionListResult {
+    #[serde(
+        serialize_with = "serialize_u64_token",
+        deserialize_with = "deserialize_u64_token"
+    )]
+    pub revision: u64,
+    #[serde(default)]
+    pub unchanged: bool,
+    #[serde(default)]
+    pub sessions: Vec<SessionInfo>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -461,23 +611,30 @@ pub enum Response {
     ServerStopped,
     CreatedSession(CreatedSession),
     Sessions(Vec<SessionInfo>),
+    SessionList(SessionListResult),
     Session(SessionInspection),
+    SessionInspection(SessionInspectionResult),
     CreatedPane(CreatedPane),
     Windows(Vec<WindowInfo>),
     WindowList(WindowListResult),
     Panes(Vec<PaneInfo>),
     PaneList(PaneListResult),
     Pane(PaneInfo),
+
+    PaneInspection(PaneInspectionResult),
+    PaneActivities(Vec<PaneActivityInfo>),
     PaneCwd(PaneCwdResult),
     Capture(CaptureResult),
     StreamPane(StreamPaneResult),
     Clipboard(ClipboardContents),
+    ClipboardPoll(ClipboardResult),
     Attach(AttachAccept),
     Wait(WaitResult),
     Renamed(RenameResult),
     EventsSubscribed,
     Automation(AutomationInfo),
     Automations(Vec<AutomationInfo>),
+    AutomationList(AutomationListResult),
     Done,
 }
 
