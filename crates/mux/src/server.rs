@@ -502,6 +502,7 @@ async fn run_server_with_node_and_idle_timeout(
         },
     ));
     restore_sessions(&state);
+    let _ = state.memory_bytes();
     spawn_session_store_worker(Arc::clone(&state));
     write_server_file(&root, &file)?;
     spawn_idle_monitor(&state);
@@ -2839,7 +2840,8 @@ pub struct ServerState {
     snapshot_frames: Mutex<HashMap<SessionId, (SnapshotCacheKey, bytes::Bytes)>>,
     completion_waiters: Mutex<CompletionWaiters>,
     next_completion_waiter: AtomicU64,
-    memory_cache: Mutex<Option<(std::time::Instant, u64)>>,
+    memory_cache: Arc<Mutex<Option<(std::time::Instant, u64)>>>,
+    memory_refreshing: Arc<AtomicBool>,
     session_viewports: Mutex<HashMap<SessionId, SessionViewport>>,
     tailscale_identities: TailscaleIdentityCache,
     runtime: Option<tokio::runtime::Handle>,
@@ -3084,7 +3086,8 @@ impl ServerState {
             snapshot_frames: Mutex::new(HashMap::new()),
             completion_waiters: Mutex::new(CompletionWaiters::default()),
             next_completion_waiter: AtomicU64::new(1),
-            memory_cache: Mutex::new(None),
+            memory_cache: Arc::new(Mutex::new(None)),
+            memory_refreshing: Arc::new(AtomicBool::new(false)),
             session_viewports: Mutex::new(HashMap::new()),
             tailscale_identities: Mutex::new(HashMap::new()),
             runtime: tokio::runtime::Handle::try_current().ok(),
@@ -3445,11 +3448,21 @@ impl ServerState {
         {
             return Some(bytes);
         }
-        let measured = rss_bytes();
-        if let Some(bytes) = measured {
-            *self.memory_cache.lock().unwrap() = Some((now, bytes));
+        if self
+            .memory_refreshing
+            .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            let cache = Arc::clone(&self.memory_cache);
+            let refreshing = Arc::clone(&self.memory_refreshing);
+            std::thread::spawn(move || {
+                if let Some(bytes) = rss_bytes() {
+                    *cache.lock().unwrap() = Some((std::time::Instant::now(), bytes));
+                }
+                refreshing.store(false, Ordering::Relaxed);
+            });
         }
-        measured.or(cached.map(|(_, bytes)| bytes))
+        cached.map(|(_, bytes)| bytes)
     }
 
     fn status(&self) -> ServerStatus {
@@ -8388,6 +8401,31 @@ mod tests {
         let first = first.recv().await.unwrap();
         let second = second.recv().await.unwrap();
         assert!(Arc::ptr_eq(&first, &second));
+    }
+
+    #[test]
+    fn stale_memory_is_returned_while_refreshing_in_the_background() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = ServerState::new(
+            temp.path().to_path_buf(),
+            ServerStateOptions {
+                endpoint: "test".into(),
+                token: "token".into(),
+                scrollback: 100,
+                started: chrono::Utc::now(),
+                node: NodeInfo::new("test"),
+                tailscale_auth: false,
+                resize_policy: ResizePolicy::ActiveClient,
+                idle_timeout: Duration::from_millis(30_000),
+            },
+        );
+        *state.memory_cache.lock().unwrap() = Some((
+            std::time::Instant::now() - std::time::Duration::from_secs(2),
+            1234,
+        ));
+        state.memory_refreshing.store(true, Ordering::Relaxed);
+        assert_eq!(state.memory_bytes(), Some(1234));
+        assert!(state.memory_refreshing.load(Ordering::Relaxed));
     }
 
     #[test]
