@@ -9,7 +9,7 @@ use hl_mux::wire::{Request, Response, SpawnRequest};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
@@ -784,8 +784,8 @@ async fn remote_shell_task(
                     continue;
                 }
             };
-        reconnect_delay = Duration::from_millis(100);
         initial_connect_delay = Duration::from_millis(500);
+        let connected_at = Instant::now();
         if ids.is_none() {
             ids = Some(connection.pane.clone());
         }
@@ -842,6 +842,12 @@ async fn remote_shell_task(
             WatchOutcome::Ended => break,
             WatchOutcome::Disconnected => {
                 shared.clear_connection(&client);
+                if connected_at.elapsed() >= Duration::from_secs(10) {
+                    reconnect_delay = Duration::from_millis(100);
+                } else {
+                    reconnect_delay = (reconnect_delay * 2).min(Duration::from_secs(2));
+                    tokio::time::sleep(reconnect_delay).await;
+                }
             }
         }
     }
