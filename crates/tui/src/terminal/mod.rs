@@ -3408,6 +3408,43 @@ mod tests {
     }
 
     #[test]
+    fn remote_reconnecting_state_is_visible_and_clears_when_live() {
+        let mut state = booted(160, 34);
+        let effects = update(
+            &mut state,
+            Action::Command(crate::commands::Command::with_arg(
+                "terminal.spawn",
+                "--node builder",
+            )),
+        );
+        let pane = effects
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::Terminal(Operation::Spawn { pane, .. }) => Some(*pane),
+                _ => None,
+            })
+            .unwrap();
+        update(
+            &mut state,
+            Action::Terminal(Msg::Connection {
+                pane,
+                connection: PaneConnection::Reconnecting,
+            }),
+        );
+        let rendered = render(&state);
+        assert!(rendered.contains("reconnecting"), "{rendered}");
+        update(
+            &mut state,
+            Action::Terminal(Msg::Connection {
+                pane,
+                connection: PaneConnection::Live,
+            }),
+        );
+        let rendered = render(&state);
+        assert!(!rendered.contains("reconnecting"), "{rendered}");
+    }
+
+    #[test]
     fn splitting_a_remote_shell_inherits_its_host() {
         let mut state = booted(160, 34);
         update(
