@@ -230,6 +230,8 @@ SSH transport authenticates with the local OpenSSH client. When no `--token` is 
 | `Ctrl+Shift+G` or `/grid <count>` | Split the right side into a grid of chats sized to the available space. `/orchestrate [pane]` marks a pane as the controller |
 | `Ctrl+Alt+D` | Split with a shell |
 | `/terminal` | Open a regular shell terminal tab |
+| `/cd <path>` | Change the chat's working folder |
+| `/move` | Move the chat to another project workspace |
 | `/research <topic>` | Ask for a research brief using LaTeX and diagrams where useful |
 | `/attach <path>` | Attach a file or folder to the next prompt |
 | `/recall <text>` | Search other chats, choose a match, and insert bounded relevant context into the current prompt |

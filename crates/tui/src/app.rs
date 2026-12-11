@@ -821,6 +821,7 @@ pub fn commands() -> Vec<CommandSpec> {
         ),
         ("session.pwd", "Session: show working directory"),
         ("session.cd", "Session: change working directory"),
+        ("session.move", "Session: move to another project"),
         (
             "session.init",
             "Session: initialize AGENTS.md / CLAUDE.md for this repo",
@@ -3939,6 +3940,35 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                 Purpose::DeleteSession(session),
             )]
         }),
+        "session.move" => target_session(state, &command)
+            .and_then(|session| state.model.session(session).map(|meta| (session, meta)))
+            .map(|(session, meta)| {
+                if state.model.turn_running(session) || composer::queued(&state.composer, session) > 0
+                {
+                    return vec![notice(
+                        NoticeLevel::Warning,
+                        "Wait until the session is idle with no queued prompts before moving it.",
+                    )];
+                }
+                let items: Vec<_> = state
+                    .model
+                    .projects_newest_first()
+                    .into_iter()
+                    .filter(|project| project.id != meta.project)
+                    .map(|project| {
+                        picker::Item::new(project.id.to_string(), &project.name)
+                            .detail(paths::display(&project.root))
+                    })
+                    .collect();
+                if items.is_empty() {
+                    return vec![notice(NoticeLevel::Info, "No other project is available.")];
+                }
+                vec![Action::OpenPicker(picker::Spec {
+                    title: format!("Move {:?} to project", meta.title),
+                    kind: picker::Kind::List(items),
+                    purpose: Purpose::MoveSession(session),
+                })]
+            }),
         "session.copyPath" => target_session(state, &command)
             .and_then(|session| state.model.session(session))
             .map(|meta| {
@@ -4552,6 +4582,10 @@ fn on_picked(state: &mut AppState, purpose: Purpose, value: String) -> Vec<Actio
             "sidebar.filterTag",
             value,
         ))],
+        Purpose::MoveSession(session) => value
+            .parse()
+            .map(|project| engine(EngineCommand::MoveSession { session, project }))
+            .unwrap_or_default(),
         Purpose::DeleteSession(session) if value == "delete" => {
             engine(EngineCommand::DeleteSession { session })
         }
@@ -6960,6 +6994,44 @@ mod tests {
         type_text(&mut state, "/resume");
         press(&mut state, "enter");
         assert!(render(&state).contains("resume-cache-renamed"));
+    }
+
+    #[test]
+    fn move_opens_project_picker_and_dispatches_the_move() {
+        let mut state = booted(120, 30);
+        let session = state.model.active.expect("active session");
+        let meta = state.model.session(session).expect("session").clone();
+        let project = state
+            .model
+            .projects_newest_first()
+            .into_iter()
+            .find(|project| project.id != meta.project)
+            .expect("another project")
+            .clone();
+
+        type_text(&mut state, "/move");
+        assert!(press(&mut state, "enter").is_empty());
+        let screen = render(&state);
+        assert!(screen.contains("Move"), "{screen}");
+        assert!(screen.contains(&project.name), "{screen}");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::Engine(EngineCommand::MoveSession {
+                session,
+                project: project.id,
+            })]
+        );
+
+        let mut moved = meta.clone();
+        moved.project = project.id;
+        moved.cwd = project.root.clone();
+        moved.branch = None;
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionUpserted(moved)),
+        );
+        assert_eq!(state.model.session(session).unwrap().project, project.id);
+        assert_eq!(state.model.session(session).unwrap().cwd, project.root);
     }
 
     #[test]

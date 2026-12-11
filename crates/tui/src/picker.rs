@@ -97,6 +97,7 @@ pub enum Purpose {
     UntagSession(SessionId),
     FilterTag,
     DeleteSession(SessionId),
+    MoveSession(SessionId),
     FinishWorktree(SessionId),
     RewindTurn {
         session: SessionId,

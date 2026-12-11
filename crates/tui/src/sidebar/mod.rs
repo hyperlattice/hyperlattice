@@ -812,6 +812,7 @@ fn menu_items(row: Row) -> &'static [(&'static str, &'static str)] {
         Row::Session(_) => &[
             ("Pin or unpin", "sidebar.pin"),
             ("Rename", "session.rename"),
+            ("Move to project", "session.move"),
             ("Snooze", "session.snooze"),
             ("Archive", "session.archive"),
             ("Delete", "session.delete"),
@@ -1994,7 +1995,7 @@ mod tests {
         update(&mut state, mouse(MouseButton::Left, 2));
         update(&mut state, mouse(MouseButton::Right, 3));
         assert!(render(&state).contains("Copy path"));
-        for _ in 0..5 {
+        for _ in 0..6 {
             press(&mut state, "down");
         }
         let path = state
