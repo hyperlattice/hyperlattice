@@ -1,4 +1,4 @@
-use hl_mux::model::{PaneId, PaneInfo, PaneStatus, SessionId, WindowId};
+use hl_mux::model::{PaneActivity, PaneId, PaneInfo, PaneStatus, SessionId, WindowId};
 use hl_mux::wire::{PaneListResult, Response};
 use stats_alloc::{INSTRUMENTED_SYSTEM, Region};
 use std::hint::black_box;
@@ -27,6 +27,8 @@ fn pane(index: usize) -> PaneInfo {
         ],
         title: Some(format!("worker {index} — running tests")),
         input_locked: false,
+        activity: PaneActivity::Unknown,
+        program_records: Vec::new(),
     }
 }
 

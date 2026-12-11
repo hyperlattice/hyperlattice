@@ -495,6 +495,56 @@ pub enum PaneStatus {
     Closed,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProgramState {
+    Idle,
+    Working,
+    Done,
+    Blocked,
+    Error,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProgramBlockedKind {
+    Permission,
+    Question,
+    Auth,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProgramStatusRecord {
+    pub id: String,
+    pub state: ProgramState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<ProgramBlockedKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, rename = "msg", skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PaneActivity {
+    #[default]
+    Unknown,
+    Running,
+    Idle,
+    Working,
+    WaitingForApproval,
+    WaitingForInput,
+    Done,
+    Error,
+    Exited,
+    Closed,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct CommandSpec {
     pub argv: Vec<String>,
@@ -536,6 +586,10 @@ pub struct PaneInfo {
     pub window: Option<WindowId>,
     pub label: Option<String>,
     pub status: PaneStatus,
+    #[serde(default)]
+    pub activity: PaneActivity,
+    #[serde(default)]
+    pub program_records: Vec<ProgramStatusRecord>,
     pub rows: u16,
     pub cols: u16,
     pub output_bytes: u64,
@@ -544,6 +598,18 @@ pub struct PaneInfo {
     pub command: Vec<String>,
     pub title: Option<String>,
     pub input_locked: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PaneActivityInfo {
+    pub id: PaneId,
+    pub session: SessionId,
+    pub window: Option<WindowId>,
+    pub status: PaneStatus,
+    #[serde(default)]
+    pub activity: PaneActivity,
+    #[serde(default)]
+    pub program_records: Vec<ProgramStatusRecord>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -694,5 +760,29 @@ mod tests {
         assert_eq!(rects.len(), 2);
         assert_eq!(rects[0].1.cols + rects[1].1.cols, 80);
         assert_eq!(rects[1].1.x, rects[0].1.cols + 1);
+    }
+    #[test]
+    fn pane_info_deserializes_without_activity_for_older_servers() {
+        let pane = PaneInfo {
+            id: PaneId::new(),
+            session: SessionId::new(),
+            window: None,
+            label: None,
+            status: PaneStatus::Running,
+            activity: PaneActivity::Working,
+            program_records: Vec::new(),
+            rows: 24,
+            cols: 80,
+            output_bytes: 0,
+            pid: None,
+            cwd: None,
+            command: Vec::new(),
+            title: None,
+            input_locked: false,
+        };
+        let mut value = serde_json::to_value(&pane).unwrap();
+        value.as_object_mut().unwrap().remove("activity");
+        let decoded: PaneInfo = serde_json::from_value(value).unwrap();
+        assert_eq!(decoded.activity, PaneActivity::Unknown);
     }
 }
