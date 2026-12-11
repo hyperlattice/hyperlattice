@@ -3,8 +3,8 @@ use chrono::Utc;
 use clap::{Subcommand, ValueEnum};
 use eyre::{Result, bail, eyre};
 use hl_core::{
-    ContextScope, HandoffRecord, OrchestrationRunId, ProjectId, VerificationStatus, WorkerId,
-    WorkerLabel,
+    ContextScope, ContextUpdateKind, HandoffRecord, OrchestrationRunId, ProjectId,
+    VerificationStatus, WorkerId, WorkerLabel,
 };
 use hl_engine::context::{ContextError, ContextStore, update_json};
 use std::borrow::Cow;
@@ -33,7 +33,8 @@ pub struct ContextScopeArgs {
 impl ContextScopeArgs {
     fn resolve(&self) -> Result<ContextScope> {
         if let Some(project) = &self.project {
-            let project = project.trim();
+            let trimmed = project.trim();
+            let project = trimmed.strip_prefix("project:").unwrap_or(trimmed);
             if project.is_empty() {
                 bail!("--project cannot be empty");
             }
@@ -85,6 +86,25 @@ impl From<CliVerificationStatus> for VerificationStatus {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum CliContextUpdateKind {
+    Brief,
+    Entry,
+    Handoff,
+    Ownership,
+}
+
+impl From<CliContextUpdateKind> for ContextUpdateKind {
+    fn from(value: CliContextUpdateKind) -> Self {
+        match value {
+            CliContextUpdateKind::Brief => Self::Brief,
+            CliContextUpdateKind::Entry => Self::Entry,
+            CliContextUpdateKind::Handoff => Self::Handoff,
+            CliContextUpdateKind::Ownership => Self::Ownership,
+        }
+    }
+}
+
 #[derive(Debug, Subcommand)]
 pub enum ContextCommand {
     #[command(about = "Print or update the shared run brief")]
@@ -95,11 +115,13 @@ pub enum ContextCommand {
         set: Option<String>,
         #[arg(
             long = "constraint",
+            requires = "set",
             help = "Constraint to include when setting the brief"
         )]
         constraints: Vec<String>,
         #[arg(
             long = "verify",
+            requires = "set",
             help = "Verification command to include when setting the brief"
         )]
         verification: Vec<String>,
@@ -151,12 +173,40 @@ pub enum ContextCommand {
         scope: ContextScopeArgs,
         #[arg(long, help = "Print machine-readable JSON")]
         json: bool,
+        #[arg(long, help = "Print key metadata without loading the value")]
+        metadata: bool,
     },
     #[command(about = "List shared context keys")]
     List {
         #[command(flatten)]
         scope: ContextScopeArgs,
         #[arg(long, help = "Print newline-delimited JSON")]
+        json: bool,
+        #[arg(
+            long,
+            requires = "json",
+            help = "Include full entry values in JSON output"
+        )]
+        values: bool,
+        #[arg(long, help = "Only list this exact key; repeat for multiple keys")]
+        key: Vec<String>,
+        #[arg(
+            long,
+            help = "Only list keys with this prefix; repeat for multiple prefixes"
+        )]
+        prefix: Vec<String>,
+        #[arg(long, help = "Resume listing after this key")]
+        after: Option<String>,
+        #[arg(long, help = "Maximum entries to print")]
+        limit: Option<usize>,
+        #[arg(long, help = "Print only the number of matching entries")]
+        count: bool,
+    },
+    #[command(about = "Print shared context statistics")]
+    Stats {
+        #[command(flatten)]
+        scope: ContextScopeArgs,
+        #[arg(long, help = "Print machine-readable JSON")]
         json: bool,
     },
     #[command(about = "Publish a structured worker handoff")]
@@ -199,6 +249,34 @@ pub enum ContextCommand {
         after: Option<u64>,
         #[arg(long, help = "Exit after printing currently available updates")]
         once: bool,
+        #[arg(
+            long,
+            value_enum,
+            help = "Only print this update kind; repeat for multiple kinds"
+        )]
+        kind: Vec<CliContextUpdateKind>,
+        #[arg(
+            long,
+            help = "Only print updates for this entry key; repeat for multiple keys"
+        )]
+        key: Vec<String>,
+        #[arg(
+            long,
+            help = "Only print updates for entry keys with this prefix; repeat for multiple prefixes"
+        )]
+        key_prefix: Vec<String>,
+        #[arg(
+            long,
+            help = "Only print handoff or ownership updates for this canonical worker UUID; repeat for multiple workers"
+        )]
+        worker: Vec<String>,
+        #[arg(long, help = "Only print the latest update for each subject")]
+        coalesce: bool,
+        #[arg(
+            long,
+            help = "Print the number of currently available matching updates and exit"
+        )]
+        count: bool,
         #[arg(long, default_value_t = 250, help = "Polling interval in milliseconds")]
         interval_ms: u64,
     },
@@ -218,6 +296,7 @@ fn context_worker(
     let explicit_id = explicit_id
         .map(|worker| {
             worker
+                .trim()
                 .parse::<WorkerId>()
                 .map_err(|error| eyre!("invalid worker id: {error}"))
         })
@@ -230,6 +309,7 @@ fn context_worker(
             .filter(|worker| !worker.trim().is_empty())
             .map(|worker| {
                 worker
+                    .trim()
                     .parse::<WorkerId>()
                     .map_err(|error| eyre!("invalid HYPERLATTICE_WORKER_ID: {error}"))
             })
@@ -360,10 +440,40 @@ fn parse_import_entry(line: &str) -> std::result::Result<(String, String), Strin
         .map_err(|error| error.to_string())
 }
 
+fn json_terminal_safe(value: &impl serde::Serialize) -> Result<String> {
+    let serialized = serde_json::to_string(value)?;
+    let mut safe = String::with_capacity(serialized.len());
+    for character in serialized.chars() {
+        if character == '\u{7f}' || matches!(character as u32, 0x80..=0x9f) {
+            safe.push_str(&format!("\\u{:04x}", character as u32));
+        } else {
+            safe.push(character);
+        }
+    }
+    Ok(safe)
+}
+
+fn write_json_entry(
+    result: std::io::Result<()>,
+    entry: &impl serde::Serialize,
+) -> std::io::Result<()> {
+    result.and_then(|()| {
+        let stdout = std::io::stdout();
+        let mut out = stdout.lock();
+        out.write_all(
+            json_terminal_safe(entry)
+                .map_err(std::io::Error::other)?
+                .as_bytes(),
+        )?;
+        out.write_all(b"\n")?;
+        out.flush()
+    })
+}
+
 fn print_json_line(value: &impl serde::Serialize) -> Result<()> {
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
-    serde_json::to_writer(&mut out, value)?;
+    out.write_all(json_terminal_safe(value)?.as_bytes())?;
     out.write_all(b"\n")?;
     out.flush()?;
     Ok(())
@@ -394,8 +504,25 @@ pub fn run(data_dir: PathBuf, command: ContextCommand) -> Result<()> {
             worker_id,
             json,
         } => commands::set(&mut store, key, value, scope, worker, worker_id, json),
-        ContextCommand::Get { key, scope, json } => commands::get(&mut store, key, scope, json),
-        ContextCommand::List { scope, json } => commands::list(&mut store, scope, json),
+        ContextCommand::Get {
+            key,
+            scope,
+            json,
+            metadata,
+        } => commands::get(&mut store, key, scope, json, metadata),
+        ContextCommand::List {
+            scope,
+            json,
+            values,
+            key,
+            prefix,
+            after,
+            limit,
+            count,
+        } => commands::list(
+            &mut store, scope, json, values, key, prefix, after, limit, count,
+        ),
+        ContextCommand::Stats { scope, json } => commands::stats(&mut store, scope, json),
         ContextCommand::Handoff {
             scope,
             summary,
@@ -414,10 +541,102 @@ pub fn run(data_dir: PathBuf, command: ContextCommand) -> Result<()> {
             json,
             after,
             once,
+            kind,
+            key,
+            key_prefix,
+            worker,
+            coalesce,
+            count,
             interval_ms,
-        } => commands::watch(&mut store, scope, json, after, once, interval_ms),
+        } => commands::watch(
+            &mut store,
+            scope,
+            json,
+            after,
+            once,
+            kind,
+            key,
+            key_prefix,
+            worker,
+            coalesce,
+            count,
+            interval_ms,
+        ),
         ContextCommand::Preamble { scope, max_bytes } => {
             commands::preamble(&mut store, scope, max_bytes)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Debug, Parser)]
+    struct TestCli {
+        #[command(subcommand)]
+        command: ContextCommand,
+    }
+
+    #[test]
+    fn brief_metadata_requires_setting_the_brief() {
+        let run = OrchestrationRunId::from_u128(42).to_string();
+        assert!(
+            TestCli::try_parse_from(
+                ["context", "brief", "--run", &run, "--constraint", "bounded",]
+            )
+            .is_err()
+        );
+        assert!(
+            TestCli::try_parse_from([
+                "context",
+                "brief",
+                "--run",
+                &run,
+                "--set",
+                "goal",
+                "--constraint",
+                "bounded",
+                "--verify",
+                "cargo test",
+            ])
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn project_scope_accepts_prefixed_uuid() {
+        let project = ProjectId::from_u128(4242);
+        let scope = ContextScopeArgs {
+            run: None,
+            project: Some(format!("project:{project}")),
+        };
+        assert_eq!(scope.resolve().unwrap(), ContextScope::Project(project));
+    }
+
+    #[test]
+    fn explicit_worker_id_is_trimmed() {
+        let worker = WorkerId::from_u128(4242);
+        let (_label, parsed) =
+            context_worker(Some("worker-a".to_owned()), Some(format!("  {worker}  "))).unwrap();
+        assert_eq!(parsed, worker);
+    }
+
+    #[test]
+    fn json_output_escapes_terminal_control_characters_without_changing_json() {
+        let encoded = json_terminal_safe(&serde_json::json!({
+            "value": "del\u{7f}c1\u{85}newline\n"
+        }))
+        .unwrap();
+        assert!(!encoded.contains('\u{7f}'), "{encoded}");
+        assert!(!encoded.contains('\u{85}'), "{encoded}");
+        assert!(encoded.contains("\\u007f"), "{encoded}");
+        assert!(encoded.contains("\\u0085"), "{encoded}");
+        let parsed: serde_json::Value = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(
+            parsed["value"].as_str().unwrap(),
+            "del\u{7f}c1\u{85}newline\n"
+        );
     }
 }

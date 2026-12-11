@@ -103,6 +103,18 @@ fn context_round_trips_across_isolated_worker_processes() {
     assert_ok(&output);
     assert_eq!(output.stdout, b"sqlite-backed\n");
 
+    let output = context(
+        dir.path(),
+        "reader",
+        &["get", "contract", "--run", RUN, "--metadata", "--json"],
+    );
+    assert_ok(&output);
+    let rows = json_lines(&output);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["key"], "contract");
+    assert_eq!(rows[0]["version"], 1);
+    assert!(rows[0].get("value").is_none());
+
     let output = context(dir.path(), "reader", &["list", "--run", RUN, "--json"]);
     assert_ok(&output);
     let rows = json_lines(&output);
@@ -120,6 +132,16 @@ fn context_round_trips_across_isolated_worker_processes() {
             .is_some_and(|worker| !worker.is_empty())
     );
     assert_ne!(rows[0]["author_worker"], rows[1]["author_worker"]);
+    assert!(rows.iter().all(|row| row.get("value").is_none()));
+
+    let output = context(
+        dir.path(),
+        "reader",
+        &["list", "--run", RUN, "--json", "--values"],
+    );
+    assert_ok(&output);
+    let rows = json_lines(&output);
+    assert_eq!(rows[0]["value"], "sqlite-backed");
 
     assert_ok(&context(
         dir.path(),
@@ -154,6 +176,29 @@ fn context_round_trips_across_isolated_worker_processes() {
     assert!(events.windows(2).all(|pair| {
         pair[0]["sequence"].as_u64().unwrap() < pair[1]["sequence"].as_u64().unwrap()
     }));
+
+    let output = context(dir.path(), "reader", &["stats", "--run", RUN, "--json"]);
+    assert_ok(&output);
+    let stats = json_lines(&output);
+    assert_eq!(stats.len(), 1);
+    assert_eq!(stats[0]["entries"], 2);
+    assert_eq!(stats[0]["handoffs"], 1);
+    assert_eq!(stats[0]["ownership"], 0);
+    assert_eq!(stats[0]["latest_sequence"], 4);
+    assert_eq!(stats[0]["has_brief"], true);
+    let output = context(
+        dir.path(),
+        "reader",
+        &[
+            "watch", "--run", RUN, "--after", "0", "--once", "--json", "--kind", "entry",
+        ],
+    );
+    assert_ok(&output);
+    let events = json_lines(&output);
+    assert_eq!(events.len(), 2);
+    assert!(events.iter().all(|event| event["kind"] == "entry"));
+    assert_eq!(events[0]["subject"], "contract");
+    assert_eq!(events[1]["subject"], "verification");
 }
 
 #[test]
@@ -260,6 +305,31 @@ fn symlinked_project_directory_matches_its_project_uuid() {
     );
     assert_ok(&output);
     assert_eq!(output.stdout, b"project\n");
+}
+
+#[test]
+fn watch_rejects_update_kinds_the_store_never_emits() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = context(
+        dir.path(),
+        "reader",
+        &[
+            "watch",
+            "--run",
+            RUN,
+            "--after",
+            "0",
+            "--once",
+            "--kind",
+            "run-created",
+        ],
+    );
+    assert_ne!(output.status.code(), Some(0));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("invalid value 'run-created'"),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]
@@ -564,4 +634,876 @@ fn import_rejects_duplicate_entry_fields() {
     let output = context(dir.path(), "reader", &["list", "--run", RUN]);
     assert_ok(&output);
     assert_eq!(output.stdout, b"");
+}
+
+#[test]
+fn list_can_filter_multiple_key_prefixes() {
+    let dir = tempfile::tempdir().unwrap();
+    for key in ["alpha-one", "beta", "alpha-two", "gamma"] {
+        assert_ok(&context(
+            dir.path(),
+            "worker-a",
+            &["set", key, "value", "--run", RUN],
+        ));
+    }
+
+    let output = context(
+        dir.path(),
+        "reader",
+        &[
+            "list", "--run", RUN, "--json", "--prefix", "alpha-o", "--prefix", "beta",
+        ],
+    );
+    assert_ok(&output);
+    let rows = json_lines(&output);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["key"], "alpha-one");
+    assert_eq!(rows[1]["key"], "beta");
+
+    let output = context(
+        dir.path(),
+        "reader",
+        &[
+            "list",
+            "--run",
+            RUN,
+            "--json",
+            "--prefix",
+            "alpha-o",
+            "--prefix",
+            "beta",
+            "--after",
+            "alpha-one",
+        ],
+    );
+    assert_ok(&output);
+    let rows = json_lines(&output);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["key"], "beta");
+}
+
+#[test]
+fn list_can_combine_exact_keys_and_prefixes() {
+    let dir = tempfile::tempdir().unwrap();
+    for key in ["alpha-one", "beta", "gamma", "gamma-extra"] {
+        assert_ok(&context(
+            dir.path(),
+            "worker-a",
+            &["set", key, "value", "--run", RUN],
+        ));
+    }
+
+    let output = context(
+        dir.path(),
+        "reader",
+        &[
+            "list", "--run", RUN, "--json", "--key", "gamma", "--prefix", "alpha",
+        ],
+    );
+    assert_ok(&output);
+    let rows = json_lines(&output);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["key"], "alpha-one");
+    assert_eq!(rows[1]["key"], "gamma");
+
+    let output = context(
+        dir.path(),
+        "reader",
+        &["list", "--run", RUN, "--json", "--key", "gamma"],
+    );
+    assert_ok(&output);
+    let rows = json_lines(&output);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["key"], "gamma");
+}
+
+#[test]
+fn list_can_page_full_values_by_exact_keys_and_prefixes() {
+    let dir = tempfile::tempdir().unwrap();
+    for key in ["alpha-one", "beta", "gamma", "gamma-extra"] {
+        assert_ok(&context(
+            dir.path(),
+            "worker-a",
+            &["set", key, &format!("value-{key}"), "--run", RUN],
+        ));
+    }
+
+    let output = context(
+        dir.path(),
+        "reader",
+        &[
+            "list", "--run", RUN, "--json", "--values", "--key", "gamma", "--prefix", "alpha",
+        ],
+    );
+    assert_ok(&output);
+    let rows = json_lines(&output);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["key"], "alpha-one");
+    assert_eq!(rows[0]["value"], "value-alpha-one");
+    assert_eq!(rows[1]["key"], "gamma");
+    assert_eq!(rows[1]["value"], "value-gamma");
+}
+
+#[test]
+fn list_can_count_exact_keys_and_prefixes() {
+    let dir = tempfile::tempdir().unwrap();
+    for key in ["alpha-one", "beta", "gamma", "gamma-extra"] {
+        assert_ok(&context(
+            dir.path(),
+            "worker-a",
+            &["set", key, "value", "--run", RUN],
+        ));
+    }
+
+    let output = context(
+        dir.path(),
+        "reader",
+        &[
+            "list", "--run", RUN, "--json", "--key", "gamma", "--prefix", "alpha", "--count",
+        ],
+    );
+    assert_ok(&output);
+    let rows = json_lines(&output);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["count"], 2);
+
+    let output = context(dir.path(), "reader", &["list", "--run", RUN, "--count"]);
+    assert_ok(&output);
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "4");
+}
+
+#[test]
+fn watch_can_coalesce_repeated_subjects() {
+    let dir = tempfile::tempdir().unwrap();
+    for (key, value) in [("alpha", "first"), ("alpha", "second"), ("beta", "value")] {
+        assert_ok(&context(
+            dir.path(),
+            "worker-a",
+            &["set", key, value, "--run", RUN],
+        ));
+    }
+
+    let output = context(
+        dir.path(),
+        "reader",
+        &[
+            "watch",
+            "--run",
+            RUN,
+            "--after",
+            "0",
+            "--once",
+            "--json",
+            "--coalesce",
+        ],
+    );
+    assert_ok(&output);
+    let events = json_lines(&output);
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0]["subject"], "alpha");
+    assert_eq!(events[1]["subject"], "beta");
+    assert!(events[0]["sequence"].as_u64().unwrap() < events[1]["sequence"].as_u64().unwrap());
+
+    let output = context(
+        dir.path(),
+        "reader",
+        &[
+            "watch",
+            "--run",
+            RUN,
+            "--after",
+            "2",
+            "--once",
+            "--json",
+            "--coalesce",
+        ],
+    );
+    assert_ok(&output);
+    let events = json_lines(&output);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["subject"], "beta");
+}
+
+#[test]
+fn watch_can_filter_one_entry_key() {
+    let dir = tempfile::tempdir().unwrap();
+    for (key, value) in [("alpha", "first"), ("beta", "value"), ("alpha", "second")] {
+        assert_ok(&context(
+            dir.path(),
+            "worker-a",
+            &["set", key, value, "--run", RUN],
+        ));
+    }
+
+    let output = context(
+        dir.path(),
+        "reader",
+        &[
+            "watch", "--run", RUN, "--after", "0", "--once", "--json", "--key", "alpha",
+        ],
+    );
+    assert_ok(&output);
+    let events = json_lines(&output);
+    assert_eq!(events.len(), 2);
+    assert!(events.iter().all(|event| event["subject"] == "alpha"));
+
+    let output = context(
+        dir.path(),
+        "reader",
+        &[
+            "watch",
+            "--run",
+            RUN,
+            "--after",
+            "0",
+            "--once",
+            "--json",
+            "--key",
+            "alpha",
+            "--coalesce",
+        ],
+    );
+    assert_ok(&output);
+    let events = json_lines(&output);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["sequence"], 3);
+
+    let output = context(
+        dir.path(),
+        "reader",
+        &[
+            "watch", "--run", RUN, "--after", "0", "--once", "--key", "alpha", "--kind", "brief",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("--key can only be combined with --kind entry"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn watch_can_filter_entry_key_prefixes() {
+    let dir = tempfile::tempdir().unwrap();
+    for (key, value) in [
+        ("alpha", "first"),
+        ("beta", "value"),
+        ("alpha", "second"),
+        ("alphabet", "value"),
+    ] {
+        assert_ok(&context(
+            dir.path(),
+            "worker-a",
+            &["set", key, value, "--run", RUN],
+        ));
+    }
+
+    let output = context(
+        dir.path(),
+        "reader",
+        &[
+            "watch",
+            "--run",
+            RUN,
+            "--after",
+            "0",
+            "--once",
+            "--json",
+            "--key-prefix",
+            "alpha",
+        ],
+    );
+    assert_ok(&output);
+    let events = json_lines(&output);
+    assert_eq!(events.len(), 3);
+    assert!(
+        events
+            .iter()
+            .all(|event| event["subject"].as_str().unwrap().starts_with("alpha"))
+    );
+
+    let output = context(
+        dir.path(),
+        "reader",
+        &[
+            "watch",
+            "--run",
+            RUN,
+            "--after",
+            "0",
+            "--once",
+            "--json",
+            "--key-prefix",
+            "alpha",
+            "--coalesce",
+        ],
+    );
+    assert_ok(&output);
+    let events = json_lines(&output);
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0]["subject"], "alpha");
+    assert_eq!(events[1]["subject"], "alphabet");
+}
+
+#[test]
+fn watch_can_filter_worker_handoffs() {
+    let dir = tempfile::tempdir().unwrap();
+    for (worker, summary) in [
+        ("worker-a", "first a"),
+        ("worker-b", "first b"),
+        ("worker-a", "second a"),
+    ] {
+        assert_ok(&context(
+            dir.path(),
+            worker,
+            &["handoff", "--run", RUN, "--summary", summary],
+        ));
+    }
+    let worker_a = test_worker_id("worker-a");
+
+    let output = context(
+        dir.path(),
+        "reader",
+        &[
+            "watch", "--run", RUN, "--after", "0", "--once", "--json", "--kind", "handoff",
+            "--worker", &worker_a,
+        ],
+    );
+    assert_ok(&output);
+    let events = json_lines(&output);
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0]["sequence"], 1);
+    assert_eq!(events[1]["sequence"], 3);
+    assert!(events.iter().all(|event| event["worker"] == worker_a));
+
+    let output = context(
+        dir.path(),
+        "reader",
+        &[
+            "watch",
+            "--run",
+            RUN,
+            "--after",
+            "0",
+            "--once",
+            "--json",
+            "--kind",
+            "handoff",
+            "--worker",
+            &worker_a,
+            "--coalesce",
+        ],
+    );
+    assert_ok(&output);
+    let events = json_lines(&output);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["sequence"], 3);
+
+    let output = context(
+        dir.path(),
+        "reader",
+        &[
+            "watch", "--run", RUN, "--after", "0", "--once", "--worker", &worker_a,
+        ],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("--worker requires --kind handoff or --kind ownership"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn watch_can_filter_multiple_entry_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    for (key, value) in [
+        ("alpha", "first"),
+        ("beta", "skip"),
+        ("gamma", "first"),
+        ("alpha", "second"),
+        ("gamma", "second"),
+    ] {
+        assert_ok(&context(
+            dir.path(),
+            "worker-a",
+            &["set", key, value, "--run", RUN],
+        ));
+    }
+
+    let output = context(
+        dir.path(),
+        "reader",
+        &[
+            "watch", "--run", RUN, "--after", "0", "--once", "--json", "--key", "alpha", "--key",
+            "gamma",
+        ],
+    );
+    assert_ok(&output);
+    let events = json_lines(&output);
+    assert_eq!(events.len(), 4);
+    assert_eq!(events[0]["sequence"], 1);
+    assert_eq!(events[1]["sequence"], 3);
+    assert_eq!(events[2]["sequence"], 4);
+    assert_eq!(events[3]["sequence"], 5);
+    assert!(
+        events
+            .iter()
+            .all(|event| { event["subject"] == "alpha" || event["subject"] == "gamma" })
+    );
+
+    let output = context(
+        dir.path(),
+        "reader",
+        &[
+            "watch",
+            "--run",
+            RUN,
+            "--after",
+            "0",
+            "--once",
+            "--json",
+            "--key",
+            "alpha",
+            "--key",
+            "gamma",
+            "--coalesce",
+        ],
+    );
+    assert_ok(&output);
+    let events = json_lines(&output);
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0]["sequence"], 4);
+    assert_eq!(events[1]["sequence"], 5);
+}
+
+#[test]
+fn watch_can_filter_multiple_update_kinds() {
+    let dir = tempfile::tempdir().unwrap();
+    assert_ok(&context(
+        dir.path(),
+        "lead",
+        &["brief", "--run", RUN, "--set", "goal"],
+    ));
+    assert_ok(&context(
+        dir.path(),
+        "worker-a",
+        &["set", "contract", "value", "--run", RUN],
+    ));
+    assert_ok(&context(
+        dir.path(),
+        "worker-a",
+        &["handoff", "--run", RUN, "--summary", "done"],
+    ));
+
+    let output = context(
+        dir.path(),
+        "reader",
+        &[
+            "watch", "--run", RUN, "--after", "0", "--once", "--json", "--kind", "entry", "--kind",
+            "handoff",
+        ],
+    );
+    assert_ok(&output);
+    let events = json_lines(&output);
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0]["sequence"], 2);
+    assert_eq!(events[0]["kind"], "entry");
+    assert_eq!(events[1]["sequence"], 3);
+    assert_eq!(events[1]["kind"], "handoff");
+
+    let output = context(
+        dir.path(),
+        "reader",
+        &[
+            "watch",
+            "--run",
+            RUN,
+            "--after",
+            "0",
+            "--once",
+            "--json",
+            "--kind",
+            "entry",
+            "--kind",
+            "handoff",
+            "--coalesce",
+        ],
+    );
+    assert_ok(&output);
+    let events = json_lines(&output);
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0]["sequence"], 2);
+    assert_eq!(events[1]["sequence"], 3);
+}
+
+#[test]
+fn watch_can_filter_multiple_worker_handoffs() {
+    let dir = tempfile::tempdir().unwrap();
+    for worker in ["worker-a", "worker-b", "worker-c", "worker-a", "worker-b"] {
+        assert_ok(&context(
+            dir.path(),
+            worker,
+            &["handoff", "--run", RUN, "--summary", "update"],
+        ));
+    }
+    let worker_a = test_worker_id("worker-a");
+    let worker_b = test_worker_id("worker-b");
+
+    let output = context(
+        dir.path(),
+        "reader",
+        &[
+            "watch", "--run", RUN, "--after", "0", "--once", "--json", "--kind", "handoff",
+            "--worker", &worker_a, "--worker", &worker_b,
+        ],
+    );
+    assert_ok(&output);
+    let events = json_lines(&output);
+    assert_eq!(events.len(), 4);
+    assert_eq!(events[0]["sequence"], 1);
+    assert_eq!(events[1]["sequence"], 2);
+    assert_eq!(events[2]["sequence"], 4);
+    assert_eq!(events[3]["sequence"], 5);
+    assert!(
+        events
+            .iter()
+            .all(|event| { event["worker"] == worker_a || event["worker"] == worker_b })
+    );
+
+    let output = context(
+        dir.path(),
+        "reader",
+        &[
+            "watch",
+            "--run",
+            RUN,
+            "--after",
+            "0",
+            "--once",
+            "--json",
+            "--kind",
+            "handoff",
+            "--worker",
+            &worker_a,
+            "--worker",
+            &worker_b,
+            "--coalesce",
+        ],
+    );
+    assert_ok(&output);
+    let events = json_lines(&output);
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0]["sequence"], 4);
+    assert_eq!(events[1]["sequence"], 5);
+}
+
+#[test]
+fn watch_can_filter_multiple_entry_key_prefixes() {
+    let dir = tempfile::tempdir().unwrap();
+    for (key, value) in [
+        ("alpha-one", "first"),
+        ("beta", "skip"),
+        ("alpha-two", "first"),
+        ("alpha-one", "second"),
+        ("alpha-two", "second"),
+    ] {
+        assert_ok(&context(
+            dir.path(),
+            "worker-a",
+            &["set", key, value, "--run", RUN],
+        ));
+    }
+
+    let output = context(
+        dir.path(),
+        "reader",
+        &[
+            "watch",
+            "--run",
+            RUN,
+            "--after",
+            "0",
+            "--once",
+            "--json",
+            "--key-prefix",
+            "alpha-o",
+            "--key-prefix",
+            "alpha-t",
+        ],
+    );
+    assert_ok(&output);
+    let events = json_lines(&output);
+    assert_eq!(events.len(), 4);
+    assert_eq!(events[0]["sequence"], 1);
+    assert_eq!(events[1]["sequence"], 3);
+    assert_eq!(events[2]["sequence"], 4);
+    assert_eq!(events[3]["sequence"], 5);
+
+    let output = context(
+        dir.path(),
+        "reader",
+        &[
+            "watch",
+            "--run",
+            RUN,
+            "--after",
+            "0",
+            "--once",
+            "--json",
+            "--key-prefix",
+            "alpha-o",
+            "--key-prefix",
+            "alpha-t",
+            "--coalesce",
+        ],
+    );
+    assert_ok(&output);
+    let events = json_lines(&output);
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0]["sequence"], 4);
+    assert_eq!(events[1]["sequence"], 5);
+}
+
+#[test]
+fn watch_can_filter_workers_across_handoff_and_ownership() {
+    use hl_core::{
+        ContextScope, HandoffRecord, OrchestrationRunId, OwnershipRecord, VerificationStatus,
+        WorkerLabel,
+    };
+    use hl_engine::context::ContextStore;
+
+    let dir = tempfile::tempdir().unwrap();
+    let scope = ContextScope::Run(OrchestrationRunId::from_u128(0x42));
+    {
+        let mut store = ContextStore::open(&dir.path().join("data")).unwrap();
+        for worker in ["worker-a", "worker-b", "worker-c"] {
+            let worker_id = test_worker_id(worker).parse().unwrap();
+            let label = WorkerLabel::new(worker);
+            store
+                .set_ownership(
+                    scope,
+                    &OwnershipRecord {
+                        worker: worker_id,
+                        label: label.clone(),
+                        worktree: Path::new("/tmp/worktree").to_path_buf(),
+                        branch: None,
+                        globs: vec![],
+                    },
+                )
+                .unwrap();
+            store
+                .record_handoff(
+                    scope,
+                    &HandoffRecord {
+                        worker: worker_id,
+                        summary: "update".into(),
+                        changed_files: vec![],
+                        branch: None,
+                        verification_status: VerificationStatus::Ok,
+                        open_questions: vec![],
+                        updated_at: chrono::Utc::now(),
+                    },
+                    &label,
+                )
+                .unwrap();
+        }
+    }
+    let worker_a = test_worker_id("worker-a");
+    let worker_b = test_worker_id("worker-b");
+
+    let output = context(
+        dir.path(),
+        "reader",
+        &[
+            "watch",
+            "--run",
+            RUN,
+            "--after",
+            "0",
+            "--once",
+            "--json",
+            "--kind",
+            "handoff",
+            "--kind",
+            "ownership",
+            "--worker",
+            &worker_a,
+            "--worker",
+            &worker_b,
+        ],
+    );
+    assert_ok(&output);
+    let events = json_lines(&output);
+    assert_eq!(events.len(), 4);
+    assert_eq!(events[0]["sequence"], 1);
+    assert_eq!(events[1]["sequence"], 2);
+    assert_eq!(events[2]["sequence"], 3);
+    assert_eq!(events[3]["sequence"], 4);
+    assert!(
+        events
+            .iter()
+            .all(|event| { event["worker"] == worker_a || event["worker"] == worker_b })
+    );
+    assert!(events.iter().any(|event| event["kind"] == "handoff"));
+    assert!(events.iter().any(|event| event["kind"] == "ownership"));
+
+    let output = context(
+        dir.path(),
+        "reader",
+        &[
+            "watch",
+            "--run",
+            RUN,
+            "--after",
+            "0",
+            "--once",
+            "--json",
+            "--kind",
+            "handoff",
+            "--kind",
+            "ownership",
+            "--worker",
+            &worker_a,
+            "--worker",
+            &worker_b,
+            "--coalesce",
+        ],
+    );
+    assert_ok(&output);
+    let events = json_lines(&output);
+    assert_eq!(events.len(), 4);
+}
+
+#[test]
+fn watch_can_combine_entry_keys_and_prefixes() {
+    let dir = tempfile::tempdir().unwrap();
+    for (key, value) in [
+        ("manual", "first"),
+        ("beta", "skip"),
+        ("alpha-one", "first"),
+        ("alpha-two", "first"),
+        ("manual", "second"),
+        ("alpha-one", "second"),
+    ] {
+        assert_ok(&context(
+            dir.path(),
+            "worker-a",
+            &["set", key, value, "--run", RUN],
+        ));
+    }
+
+    let output = context(
+        dir.path(),
+        "reader",
+        &[
+            "watch",
+            "--run",
+            RUN,
+            "--after",
+            "0",
+            "--once",
+            "--json",
+            "--key",
+            "manual",
+            "--key-prefix",
+            "alpha",
+        ],
+    );
+    assert_ok(&output);
+    let events = json_lines(&output);
+    assert_eq!(events.len(), 5);
+    assert_eq!(events[0]["sequence"], 1);
+    assert_eq!(events[1]["sequence"], 3);
+    assert_eq!(events[2]["sequence"], 4);
+    assert_eq!(events[3]["sequence"], 5);
+    assert_eq!(events[4]["sequence"], 6);
+
+    let output = context(
+        dir.path(),
+        "reader",
+        &[
+            "watch",
+            "--run",
+            RUN,
+            "--after",
+            "0",
+            "--once",
+            "--json",
+            "--key",
+            "manual",
+            "--key-prefix",
+            "alpha",
+            "--coalesce",
+        ],
+    );
+    assert_ok(&output);
+    let events = json_lines(&output);
+    assert_eq!(events.len(), 3);
+    assert_eq!(events[0]["sequence"], 4);
+    assert_eq!(events[1]["sequence"], 5);
+    assert_eq!(events[2]["sequence"], 6);
+}
+
+#[test]
+fn watch_can_count_filtered_updates() {
+    let dir = tempfile::tempdir().unwrap();
+    for (key, value) in [
+        ("alpha", "first"),
+        ("beta", "skip"),
+        ("alpha", "second"),
+        ("alpha-two", "value"),
+    ] {
+        assert_ok(&context(
+            dir.path(),
+            "worker-a",
+            &["set", key, value, "--run", RUN],
+        ));
+    }
+
+    let output = context(
+        dir.path(),
+        "reader",
+        &[
+            "watch",
+            "--run",
+            RUN,
+            "--after",
+            "0",
+            "--json",
+            "--key",
+            "alpha",
+            "--key-prefix",
+            "alpha-t",
+            "--count",
+        ],
+    );
+    assert_ok(&output);
+    let rows = json_lines(&output);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["count"], 3);
+
+    let output = context(
+        dir.path(),
+        "reader",
+        &[
+            "watch",
+            "--run",
+            RUN,
+            "--after",
+            "0",
+            "--json",
+            "--key",
+            "alpha",
+            "--key-prefix",
+            "alpha-t",
+            "--coalesce",
+            "--count",
+        ],
+    );
+    assert_ok(&output);
+    let rows = json_lines(&output);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["count"], 2);
 }

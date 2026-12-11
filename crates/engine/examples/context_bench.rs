@@ -6,6 +6,7 @@ use hl_core::{ContextScope, OrchestrationRunId};
 use hl_engine::context::ContextStore;
 use rusqlite::params;
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufWriter, Write};
@@ -74,8 +75,25 @@ fn key(index: usize) -> String {
     format!("contract-{index:08}")
 }
 
+fn benchmark_worker(index: usize) -> String {
+    hl_core::WorkerId::from_u128(424242 + index as u128).to_string()
+}
+
 fn value(len: usize) -> String {
     "x".repeat(len)
+}
+
+fn update_digest(hasher: &mut Sha256, bytes: &[u8]) {
+    hasher.update((bytes.len() as u64).to_le_bytes());
+    hasher.update(bytes);
+}
+
+fn finish_digest(hasher: Sha256) -> String {
+    hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 fn sqlite_db(root: &Path) -> PathBuf {
@@ -110,14 +128,15 @@ fn seed(root: &Path, entries: usize, value_len: usize) -> Result<String, String>
         let mut insert = transaction
             .prepare(
                 "INSERT INTO entries(scope, key, value, author_worker, version, updated_at)
-                 VALUES (?1, ?2, ?3, 'bench', 1, 0)",
+                 VALUES (?1, ?2, ?3, ?4, 1, 0)",
             )
             .map_err(|error| error.to_string())?;
         let scope = scope().storage_key();
         let value = value(value_len);
+        let worker = benchmark_worker(0);
         for index in 0..entries {
             insert
-                .execute(params![scope, key(index), value])
+                .execute(params![scope, key(index), value, worker])
                 .map_err(|error| error.to_string())?;
         }
     }
@@ -160,24 +179,29 @@ fn seed_handoffs(root: &Path, handoffs: usize, summary_len: usize) -> Result<Str
         let mut insert = transaction
             .prepare(
                 "INSERT INTO handoffs(
-                    scope, worker, summary, summary_preview, changed_files_json, branch,
+                    scope, worker, worker_label, summary, summary_preview, changed_files_json, branch,
                     verification_status, open_questions_json, updated_at
-                 ) VALUES (?1, ?2, ?3, substr(?3, 1, 160), '[]', NULL, 'ok', '[]', ?4)
+                 ) VALUES (?1, ?2, ?5, ?3, substr(?3, 1, 160), '[]', NULL, 'ok', '[]', ?4)
                  ON CONFLICT(scope, worker) DO UPDATE SET
+                    worker_label = excluded.worker_label,
                     summary = excluded.summary,
                     summary_preview = excluded.summary_preview,
                     updated_at = excluded.updated_at",
             )
             .map_err(|error| error.to_string())?;
         let scope = scope().storage_key();
+        transaction
+            .execute("DELETE FROM handoffs WHERE scope = ?1", params![scope])
+            .map_err(|error| error.to_string())?;
         let summary = format!("worker handoff start {}", "x".repeat(summary_len));
         for index in 0..handoffs {
             insert
                 .execute(params![
                     scope,
-                    format!("worker-{index:08}"),
+                    benchmark_worker(index + 1),
                     summary,
-                    index as i64
+                    index as i64,
+                    format!("worker-{index:08}")
                 ])
                 .map_err(|error| error.to_string())?;
         }
@@ -233,20 +257,22 @@ fn sqlite_write_batch(root: &Path, entries: usize, value_len: usize) -> Result<S
 }
 
 fn sqlite_lookup(root: &Path, entries: usize, lookups: usize) -> Result<String, String> {
-    let store = ContextStore::open(&root.join("sqlite")).map_err(|error| error.to_string())?;
     let started = Instant::now();
     let mut bytes = 0usize;
+    let mut digest = Sha256::new();
     for key in lookup_keys(entries, lookups) {
-        bytes += store
+        let store = ContextStore::open(&root.join("sqlite")).map_err(|error| error.to_string())?;
+        let entry = store
             .entry(scope(), &key)
             .map_err(|error| error.to_string())?
-            .ok_or_else(|| format!("missing {key}"))?
-            .value
-            .len();
+            .ok_or_else(|| format!("missing {key}"))?;
+        update_digest(&mut digest, entry.value.as_bytes());
+        bytes += entry.value.len();
     }
     let elapsed = started.elapsed();
+    let hash = finish_digest(digest);
     Ok(format!(
-        "sqlite_lookup lookups={lookups} bytes={bytes} total_ms={:.3} per_lookup_us={:.3}",
+        "sqlite_lookup lookups={lookups} bytes={bytes} hash={hash} total_ms={:.3} per_lookup_us={:.3}",
         elapsed.as_secs_f64() * 1000.0,
         elapsed.as_secs_f64() * 1_000_000.0 / lookups as f64
     ))
@@ -255,19 +281,22 @@ fn sqlite_lookup(root: &Path, entries: usize, lookups: usize) -> Result<String, 
 fn naive_lookup(root: &Path, entries: usize, lookups: usize) -> Result<String, String> {
     let started = Instant::now();
     let mut bytes = 0usize;
+    let mut digest = Sha256::new();
     for key in lookup_keys(entries, lookups) {
         let data = fs::read(naive_file(root)).map_err(|error| error.to_string())?;
         let context: NaiveContext =
             serde_json::from_slice(&data).map_err(|error| error.to_string())?;
-        bytes += context
+        let value = context
             .entries
             .get(&key)
-            .ok_or_else(|| format!("missing {key}"))?
-            .len();
+            .ok_or_else(|| format!("missing {key}"))?;
+        update_digest(&mut digest, value.as_bytes());
+        bytes += value.len();
     }
     let elapsed = started.elapsed();
+    let hash = finish_digest(digest);
     Ok(format!(
-        "naive_lookup lookups={lookups} bytes={bytes} total_ms={:.3} per_lookup_us={:.3}",
+        "naive_lookup lookups={lookups} bytes={bytes} hash={hash} total_ms={:.3} per_lookup_us={:.3}",
         elapsed.as_secs_f64() * 1000.0,
         elapsed.as_secs_f64() * 1_000_000.0 / lookups as f64
     ))
@@ -276,14 +305,18 @@ fn naive_lookup(root: &Path, entries: usize, lookups: usize) -> Result<String, S
 fn sqlite_scan(root: &Path) -> Result<String, String> {
     let store = ContextStore::open(&root.join("sqlite")).map_err(|error| error.to_string())?;
     let started = Instant::now();
+    let mut digest = Sha256::new();
     let (rows, bytes) = store
         .fold_entries(scope(), (0usize, 0usize), |(rows, bytes), entry| {
+            update_digest(&mut digest, entry.key.as_bytes());
+            update_digest(&mut digest, entry.value.as_bytes());
             (rows + 1, bytes + entry.key.len() + entry.value.len())
         })
         .map_err(|error| error.to_string())?;
     let elapsed = started.elapsed();
+    let hash = finish_digest(digest);
     Ok(format!(
-        "sqlite_scan rows={rows} bytes={bytes} elapsed_ms={:.3}",
+        "sqlite_scan rows={rows} bytes={bytes} hash={hash} elapsed_ms={:.3}",
         elapsed.as_secs_f64() * 1000.0
     ))
 }
@@ -292,14 +325,20 @@ fn naive_scan(root: &Path) -> Result<String, String> {
     let started = Instant::now();
     let data = fs::read(naive_file(root)).map_err(|error| error.to_string())?;
     let context: NaiveContext = serde_json::from_slice(&data).map_err(|error| error.to_string())?;
+    let mut digest = Sha256::new();
     let bytes = context
         .entries
         .iter()
-        .map(|(key, value)| key.len() + value.len())
+        .map(|(key, value)| {
+            update_digest(&mut digest, key.as_bytes());
+            update_digest(&mut digest, value.as_bytes());
+            key.len() + value.len()
+        })
         .sum::<usize>();
     let elapsed = started.elapsed();
+    let hash = finish_digest(digest);
     Ok(format!(
-        "naive_scan rows={} bytes={bytes} elapsed_ms={:.3}",
+        "naive_scan rows={} bytes={bytes} hash={hash} elapsed_ms={:.3}",
         context.entries.len(),
         elapsed.as_secs_f64() * 1000.0
     ))
@@ -349,17 +388,23 @@ fn sqlite_handoff_preamble(root: &Path) -> Result<String, String> {
     let store = ContextStore::open(&root.join("sqlite")).map_err(|error| error.to_string())?;
     let started = Instant::now();
     let mut bytes = 0usize;
-    for _ in 0..100 {
-        bytes += store
-            .render_preamble(scope(), 4096)
+    let mut digest = Sha256::new();
+    for _ in 0..10 {
+        for (_worker, _status, summary) in store
+            .handoff_previews(scope(), 3)
             .map_err(|error| error.to_string())?
-            .len();
+        {
+            let len = summary.len().min(160);
+            update_digest(&mut digest, &summary.as_bytes()[..len]);
+            bytes += len;
+        }
     }
     let elapsed = started.elapsed();
+    let hash = finish_digest(digest);
     Ok(format!(
-        "sqlite_handoff_preamble renders=100 bytes={bytes} total_ms={:.3} per_render_us={:.3}",
+        "sqlite_handoff_preamble renders=10 bytes={bytes} hash={hash} total_ms={:.3} per_render_us={:.3}",
         elapsed.as_secs_f64() * 1000.0,
-        elapsed.as_secs_f64() * 10_000.0
+        elapsed.as_secs_f64() * 100_000.0
     ))
 }
 
@@ -367,17 +412,25 @@ fn full_handoff_preamble(root: &Path) -> Result<String, String> {
     let store = ContextStore::open(&root.join("sqlite")).map_err(|error| error.to_string())?;
     let started = Instant::now();
     let mut bytes = 0usize;
+    let mut digest = Sha256::new();
     for _ in 0..10 {
-        let handoffs = store.handoffs(scope()).map_err(|error| error.to_string())?;
-        bytes += handoffs
-            .iter()
-            .take(3)
-            .map(|handoff| handoff.summary.len().min(160))
-            .sum::<usize>();
+        let mut handoffs = store.handoffs(scope()).map_err(|error| error.to_string())?;
+        handoffs.sort_by(|left, right| {
+            right
+                .updated_at
+                .cmp(&left.updated_at)
+                .then(left.worker.cmp(&right.worker))
+        });
+        for handoff in handoffs.iter().take(3) {
+            let len = handoff.summary.len().min(160);
+            update_digest(&mut digest, &handoff.summary.as_bytes()[..len]);
+            bytes += len;
+        }
     }
     let elapsed = started.elapsed();
+    let hash = finish_digest(digest);
     Ok(format!(
-        "full_handoff_preamble renders=10 bytes={bytes} total_ms={:.3} per_render_us={:.3}",
+        "full_handoff_preamble renders=10 bytes={bytes} hash={hash} total_ms={:.3} per_render_us={:.3}",
         elapsed.as_secs_f64() * 1000.0,
         elapsed.as_secs_f64() * 100_000.0
     ))
@@ -386,14 +439,17 @@ fn full_handoff_preamble(root: &Path) -> Result<String, String> {
 fn sqlite_list(root: &Path) -> Result<String, String> {
     let store = ContextStore::open(&root.join("sqlite")).map_err(|error| error.to_string())?;
     let started = Instant::now();
+    let mut digest = Sha256::new();
     let (rows, bytes) = store
         .fold_entry_keys(scope(), (0usize, 0usize), |(rows, bytes), key, _version| {
+            update_digest(&mut digest, key.as_bytes());
             (rows + 1, bytes + key.len())
         })
         .map_err(|error| error.to_string())?;
     let elapsed = started.elapsed();
+    let hash = finish_digest(digest);
     Ok(format!(
-        "sqlite_list rows={rows} key_bytes={bytes} elapsed_ms={:.3}",
+        "sqlite_list rows={rows} key_bytes={bytes} hash={hash} elapsed_ms={:.3}",
         elapsed.as_secs_f64() * 1000.0
     ))
 }
@@ -402,10 +458,19 @@ fn naive_list(root: &Path) -> Result<String, String> {
     let started = Instant::now();
     let data = fs::read(naive_file(root)).map_err(|error| error.to_string())?;
     let context: NaiveContext = serde_json::from_slice(&data).map_err(|error| error.to_string())?;
-    let bytes = context.entries.keys().map(String::len).sum::<usize>();
+    let mut digest = Sha256::new();
+    let bytes = context
+        .entries
+        .keys()
+        .map(|key| {
+            update_digest(&mut digest, key.as_bytes());
+            key.len()
+        })
+        .sum::<usize>();
     let elapsed = started.elapsed();
+    let hash = finish_digest(digest);
     Ok(format!(
-        "naive_list rows={} key_bytes={bytes} elapsed_ms={:.3}",
+        "naive_list rows={} key_bytes={bytes} hash={hash} elapsed_ms={:.3}",
         context.entries.len(),
         elapsed.as_secs_f64() * 1000.0
     ))

@@ -5,7 +5,7 @@ use hl_core::{
     NoticeLevel, PermissionKind, ProjectId, SessionId, SessionSetting, SessionStatus, StopReason,
     TokenUsage, UsageState,
 };
-use hl_engine::{EngineHandle, history};
+use hl_engine::{EngineHandle, history, orchestrator};
 use serde::Serialize;
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -85,7 +85,8 @@ pub fn load_attachments(images: &[PathBuf], files: &[PathBuf]) -> Result<Vec<Att
 }
 
 fn account_matches(account: &hl_core::Account, wanted: &str) -> bool {
-    account.slug() == wanted
+    wanted.parse::<AccountId>().ok() == Some(account.id)
+        || account.slug() == wanted
         || account.display_name().eq_ignore_ascii_case(wanted)
         || account.provider.slug() == wanted
 }
@@ -99,6 +100,11 @@ enum JsonLine<'a> {
         branch: Option<&'a str>,
         cwd: &'a PathBuf,
         parent: Option<SessionId>,
+    },
+    SessionBound {
+        session: SessionId,
+        native_id: String,
+        resume_session: SessionId,
     },
     Agent {
         session: SessionId,
@@ -148,7 +154,38 @@ struct Outcome {
     usage: Option<TokenUsage>,
 }
 
+async fn wait_for_launch_commit() -> Result<()> {
+    let Some(path) = std::env::var_os(orchestrator::LAUNCH_WORKER_FILE_ENV).map(PathBuf::from)
+    else {
+        return Ok(());
+    };
+    let Some(launch_id) = std::env::var(orchestrator::LAUNCH_ID_ENV).ok() else {
+        return Ok(());
+    };
+    let Some(turn) = std::env::var_os(orchestrator::LAUNCH_TURN_ENV)
+        .and_then(|value| value.to_string_lossy().parse::<u64>().ok())
+    else {
+        return Ok(());
+    };
+    for _ in 0..3000 {
+        if let Ok(text) = std::fs::read_to_string(&path)
+            && let Ok(worker) = serde_json::from_str::<orchestrator::WorkerRecord>(&text)
+            && worker
+                .process
+                .as_ref()
+                .is_some_and(|process| process.turn == turn && process.launch_id == launch_id)
+        {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // An unmatched launch was never committed to the control plane. Exit
+    // silently so its output files cannot poison a later committed turn.
+    std::process::exit(2);
+}
+
 pub async fn run(engine: EngineHandle, options: ExecOptions) -> Result<i32> {
+    wait_for_launch_commit().await?;
     let json = options.json;
     let mut outcome = Outcome::default();
     let result = execute(engine, options, &mut outcome).await;
@@ -387,6 +424,18 @@ async fn execute(
             bail!("engine stopped during the run");
         };
         match event {
+            EngineEvent::SessionBound {
+                session: id,
+                native_id,
+                resume_session,
+                ..
+            } if id == session && options.json => {
+                emit(&JsonLine::SessionBound {
+                    session,
+                    native_id,
+                    resume_session,
+                })?;
+            }
             EngineEvent::Agent { session: id, event } if id == session => {
                 if options.json {
                     emit(&JsonLine::Agent {
@@ -549,11 +598,13 @@ async fn select_account(
     let accounts = &snapshot.accounts;
     let requested = if let Some(requested) = requested {
         let wanted = requested.trim().to_ascii_lowercase();
+        let wanted_id = wanted.parse::<AccountId>().ok();
         Some(
             accounts
                 .iter()
                 .find(|account| {
-                    account.slug() == wanted
+                    wanted_id == Some(account.id)
+                        || account.slug() == wanted
                         || account.display_name().eq_ignore_ascii_case(&wanted)
                         || account.provider.slug() == wanted
                 })
@@ -663,7 +714,29 @@ fn permission_mode(capabilities: Option<&Capabilities>, requested: Permission) -
 
 #[cfg(test)]
 mod tests {
-    use super::{image_mime, load_attachments};
+    use super::{account_matches, image_mime, load_attachments};
+
+    #[test]
+    fn account_matches_accepts_canonical_ids() {
+        let account = hl_core::Account {
+            id: hl_core::AccountSlot::ClaudeMain.id(),
+            provider: hl_core::ProviderId::Claude,
+            label: "Main".into(),
+            identity: None,
+            profile: hl_core::Profile::Adopted,
+            login: Vec::new(),
+            removable: false,
+        };
+        assert!(account_matches(
+            &account,
+            &hl_core::AccountSlot::ClaudeMain.id().to_string()
+        ));
+        assert!(account_matches(&account, "claude-main"));
+        assert!(!account_matches(
+            &account,
+            &hl_core::AccountSlot::CodexMain.id().to_string()
+        ));
+    }
 
     #[test]
     fn image_mime_reads_common_magic_bytes() {
