@@ -705,6 +705,8 @@ struct PaneHandle {
     input_locked: AtomicBool,
     dirty: Arc<AtomicU64>,
     snapshot_epoch: Arc<AtomicU64>,
+    output_lock: Mutex<()>,
+    output_subscribers: Mutex<Vec<mpsc::Sender<Frame>>>,
 }
 
 impl PaneHandle {
@@ -742,6 +744,35 @@ impl PaneHandle {
         input
             .try_send(bytes)
             .map_err(|_| eyre!("pane {} input queue is full or closed", self.id))
+    }
+
+    fn subscribe_output(&self, outgoing: mpsc::Sender<Frame>) {
+        let mut subscribers = self.output_subscribers.lock().unwrap();
+        subscribers.retain(|sender| !sender.is_closed());
+        subscribers.push(outgoing);
+    }
+
+    /// Sends terminal output to subscribers. Callers must hold `output_lock` so
+    /// stream resynchronization cannot interleave a baseline with live output.
+    fn publish_output_locked(&self, bytes: &[u8]) {
+        let mut subscribers = self.output_subscribers.lock().unwrap();
+        subscribers.retain(|sender| !sender.is_closed());
+        if subscribers.is_empty() {
+            return;
+        }
+        let frame = Frame {
+            kind: wire::FRAME_OUTPUT,
+            payload: wire::encode_output(&self.id, bytes),
+        };
+        let senders = subscribers.clone();
+        drop(subscribers);
+        for sender in senders {
+            let _ = sender.blocking_send(frame.clone());
+        }
+        self.output_subscribers
+            .lock()
+            .unwrap()
+            .retain(|sender| !sender.is_closed());
     }
 
     fn mark_dirty(&self) {
@@ -1582,7 +1613,11 @@ async fn handle_request(
             label,
             window_label,
             spawn,
-        } => new_session(&state, label, window_label, spawn).map(Response::CreatedSession),
+        } => {
+            let stream_output = spawn.stream_output.then(|| outgoing.clone());
+            new_session(&state, label, window_label, spawn, stream_output)
+                .map(Response::CreatedSession)
+        }
         Request::ListSessions => Ok(Response::Sessions(list_sessions(&state))),
         Request::InspectSession { target } => {
             inspect_session(&state, &target).map(Response::Session)
@@ -1600,10 +1635,22 @@ async fn handle_request(
             new_window,
             focus,
             spawn,
-        } => create_pane(
-            &state, session, window, anchor, direction, ratio, new_window, focus, spawn,
-        )
-        .map(Response::CreatedPane),
+        } => {
+            let stream_output = spawn.stream_output.then(|| outgoing.clone());
+            create_pane(
+                &state,
+                session,
+                window,
+                anchor,
+                direction,
+                ratio,
+                new_window,
+                focus,
+                spawn,
+                stream_output,
+            )
+            .map(Response::CreatedPane)
+        }
         Request::ListWindows {
             session,
             since_revision,
@@ -1809,6 +1856,9 @@ async fn handle_request(
             subscribe_events(state, session, pane, window, all, kinds, outgoing)?;
             Ok(Response::EventsSubscribed)
         }
+        Request::StreamPane { pane, session } => {
+            stream_pane(&state, &pane, session.as_deref(), outgoing).map(Response::Capture)
+        }
         Request::AutomationAdd {
             name,
             event,
@@ -1962,6 +2012,7 @@ fn spawn_process(
     spawn: &crate::wire::SpawnRequest,
     rows: u16,
     cols: u16,
+    stream_output: Option<mpsc::Sender<Frame>>,
 ) -> Result<Arc<PaneHandle>> {
     let id = PaneId::new();
     let pty = native_pty_system()
@@ -2033,6 +2084,8 @@ fn spawn_process(
         input_locked: AtomicBool::new(false),
         dirty: Arc::new(AtomicU64::new(1)),
         snapshot_epoch: Arc::clone(&state.snapshot_epoch),
+        output_lock: Mutex::new(()),
+        output_subscribers: Mutex::new(stream_output.into_iter().collect()),
     });
     let read_core = Arc::clone(&handle.core);
     let read_input = input.clone();
@@ -2040,12 +2093,13 @@ fn spawn_process(
     let handle_for_read = Arc::clone(&handle);
     let state_for_read = Arc::clone(state);
     std::thread::spawn(move || {
-        let mut bytes = vec![0_u8; 4 * 1024];
+        let mut bytes = vec![0_u8; 32 * 1024];
         loop {
             let count = match reader.read(&mut bytes) {
                 Ok(0) | Err(_) => break,
                 Ok(count) => count,
             };
+            let output_guard = handle_for_read.output_lock.lock().unwrap();
             let (replies, title, clipboard_copy) = {
                 let mut core = read_core.lock().unwrap();
                 core.parser.process(&bytes[..count]);
@@ -2070,6 +2124,8 @@ fn spawn_process(
                 }
                 (replies, title, clipboard_copy)
             };
+            handle_for_read.publish_output_locked(&bytes[..count]);
+            drop(output_guard);
             for reply in replies {
                 let _ = read_input.send(reply);
             }
@@ -2097,6 +2153,9 @@ fn spawn_process(
                 );
             }
         }
+        let output_guard = handle_for_read.output_lock.lock().unwrap();
+        handle_for_read.publish_output_locked(&[]);
+        drop(output_guard);
     });
     let exit_core = Arc::clone(&handle.core);
     let exit_pane = id.clone();
@@ -2210,10 +2269,18 @@ fn new_session(
     label: Option<String>,
     window_label: Option<String>,
     spawn: crate::wire::SpawnRequest,
+    stream_output: Option<mpsc::Sender<Frame>>,
 ) -> Result<CreatedSession> {
     let session_id = SessionId::new();
     let window_id = WindowId::new();
-    let pane = spawn_process(state, &session_id, &spawn, DEFAULT_ROWS, DEFAULT_COLS)?;
+    let pane = spawn_process(
+        state,
+        &session_id,
+        &spawn,
+        spawn.rows.unwrap_or(DEFAULT_ROWS),
+        spawn.cols.unwrap_or(DEFAULT_COLS),
+        stream_output,
+    )?;
     let pane_id = pane.id.clone();
     let window = Window {
         id: window_id.clone(),
@@ -2657,12 +2724,20 @@ fn create_pane(
     new_window: bool,
     focus: bool,
     spawn: crate::wire::SpawnRequest,
+    stream_output: Option<mpsc::Sender<Frame>>,
 ) -> Result<CreatedPane> {
     if !(1..=99).contains(&ratio) {
         bail!("--ratio must be between 1 and 99");
     }
     let session_id = resolve_session(state, session_target.as_deref())?;
-    let pane = spawn_process(state, &session_id, &spawn, DEFAULT_ROWS, DEFAULT_COLS)?;
+    let pane = spawn_process(
+        state,
+        &session_id,
+        &spawn,
+        spawn.rows.unwrap_or(DEFAULT_ROWS),
+        spawn.cols.unwrap_or(DEFAULT_COLS),
+        stream_output,
+    )?;
     let pane_id = pane.id.clone();
     let (window_id, revision) = {
         let mut inner = state.inner.write().unwrap();
@@ -3665,6 +3740,27 @@ struct CaptureOptions {
     unwrap: bool,
     since_revision: Option<String>,
     lines: Option<usize>,
+}
+
+fn stream_pane(
+    state: &Arc<ServerState>,
+    pane_target: &str,
+    session_target: Option<&str>,
+    outgoing: mpsc::Sender<Frame>,
+) -> Result<wire::CaptureResult> {
+    let pane = resolve_pane(state, Some(pane_target), session_target)?;
+    let output_guard = pane.output_lock.lock().unwrap();
+    pane.subscribe_output(outgoing);
+    let core = pane.core.lock().unwrap();
+    let bytes = capture_vt_limited(core.parser.screen(), false, false, None);
+    drop(output_guard);
+    Ok(wire::CaptureResult {
+        pane: pane.id.clone(),
+        bytes_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
+        status: core.status.clone(),
+        revision: format!("stream:{}:{}", pane.id, pane.dirty.load(Ordering::Relaxed)),
+        unchanged: false,
+    })
 }
 
 fn capture(
