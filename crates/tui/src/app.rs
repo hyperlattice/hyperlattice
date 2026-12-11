@@ -21,7 +21,7 @@ use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -247,6 +247,8 @@ pub struct UpdateCx<'a> {
     pub themes: &'a [String],
     pub focus: Focus,
     pub active: Option<SessionId>,
+    pub history_complete: &'a HashSet<SessionId>,
+    pub history_loading: &'a HashSet<SessionId>,
     pub usage_show_remaining: bool,
 }
 
@@ -362,6 +364,8 @@ pub struct AppState {
     recall_hits: HashMap<SessionId, HistorySearchHit>,
     recall_query: Option<String>,
     last_global_search: Option<String>,
+    history_complete: HashSet<SessionId>,
+    history_loading: HashSet<SessionId>,
 }
 
 macro_rules! cx {
@@ -378,6 +382,8 @@ macro_rules! cx {
             themes: &$state.themes,
             focus: $state.focus,
             active: $state.model.active,
+            history_complete: &$state.history_complete,
+            history_loading: &$state.history_loading,
             usage_show_remaining: $state.usage_show_remaining,
         }
     };
@@ -454,6 +460,8 @@ impl AppState {
             recall_hits: HashMap::new(),
             recall_query: None,
             last_global_search: None,
+            history_complete: HashSet::new(),
+            history_loading: HashSet::new(),
         };
         state.relayout();
         state
@@ -1416,6 +1424,9 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
             vec![Action::Terminal(terminal::Msg::Run { cwd, command })]
         }
         Action::Effect(effect) => {
+            if let Effect::Engine(EngineCommand::LoadHistoryComplete { session }) = &effect {
+                state.history_loading.insert(*session);
+            }
             if matches!(effect, Effect::SavePrefs) {
                 let mut prefs = Prefs::default();
                 composer::write_prefs(&state.composer, &mut prefs);
@@ -1729,7 +1740,18 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
             state.select_created_session = false;
             state.pending_carry_draft = None;
         }
-        EngineEvent::History { session, .. } => touches_active = active == Some(*session),
+        EngineEvent::History {
+            session, complete, ..
+        } => {
+            touches_active = active == Some(*session);
+            state.history_loading.remove(session);
+            if *complete {
+                state.history_complete.insert(*session);
+            }
+        }
+        EngineEvent::HistoryError { session, .. } => {
+            state.history_loading.remove(session);
+        }
         EngineEvent::SessionCleared { session } => {
             state.context_alerts.remove(session);
         }
@@ -1873,7 +1895,9 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
         state.pending_recall_search = None;
         follow_ups.extend(open_recall_results(state, query, hits));
     }
-    if let EngineEvent::History { session, events } = &event
+    if let EngineEvent::History {
+        session, events, ..
+    } = &event
         && state
             .pending_recall_load
             .as_ref()
@@ -1913,6 +1937,11 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
         )
         || matches!(&event, EngineEvent::SessionUpserted(meta) if meta.archived);
     state.model.apply(event);
+    if let Some((session, _)) = state.model.take_history_prepend()
+        && active == Some(session)
+    {
+        follow_ups.push(Action::Transcript(transcript::Msg::HistoryPrepended));
+    }
     follow_ups.extend(apply_snooze_maintenance(state, check_due, attention_event));
     if let Some(session) = auto_verify_session
         && let Some(meta) = state.model.session(session)
@@ -5301,6 +5330,41 @@ mod tests {
     }
 
     #[test]
+    fn scrolling_to_the_top_loads_earlier_history_once() {
+        let mut state = booted(100, 30);
+        let session = state.model.active.expect("active session");
+        state.history_complete.remove(&session);
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::History {
+                session,
+                events: vec![AgentEvent::UserMessage("recent".into())],
+                complete: false,
+            }),
+        );
+
+        let effects = update(
+            &mut state,
+            Action::Command(Command::new("transcript.scrollToTop")),
+        );
+        assert!(effects.iter().any(|effect| matches!(
+            effect,
+            Effect::Engine(EngineCommand::LoadHistoryComplete { session: requested })
+                if *requested == session
+        )));
+        assert!(state.history_loading.contains(&session));
+
+        let effects = update(
+            &mut state,
+            Action::Command(Command::new("transcript.scrollToTop")),
+        );
+        assert!(!effects.iter().any(|effect| matches!(
+            effect,
+            Effect::Engine(EngineCommand::LoadHistoryComplete { .. })
+        )));
+    }
+
+    #[test]
     fn startup_opens_a_session_ready_for_input() {
         let state = booted(100, 30);
         let active = state.model.active_session().expect("a session is selected");
@@ -6337,6 +6401,7 @@ mod tests {
                     AgentEvent::UserMessage("old prompt".into()),
                     AgentEvent::TextDelta("old output".into()),
                 ],
+                complete: true,
             }),
         );
         assert!(!effects.contains(&Effect::SavePrefs));
@@ -6876,6 +6941,7 @@ mod tests {
                     AgentEvent::TextDelta("The missing token came from a stale profile.".into()),
                     AgentEvent::TurnEnded(StopReason::EndTurn),
                 ],
+                complete: true,
             }),
         );
         let draft = composer::draft_text(&state.composer).expect("recalled draft");

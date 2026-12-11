@@ -49,7 +49,11 @@ fn make_state(
     let events: Vec<AgentEvent> = (0..turns)
         .flat_map(|turn| turn_events(turn, tools_per_turn))
         .collect();
-    state.model.apply(EngineEvent::History { session, events });
+    state.model.apply(EngineEvent::History {
+        session,
+        events,
+        complete: true,
+    });
     assert_eq!(
         state.model.transcripts[&session].items.len(),
         turns * (tools_per_turn + 4),

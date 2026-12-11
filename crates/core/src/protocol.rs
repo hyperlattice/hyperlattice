@@ -167,6 +167,9 @@ pub enum EngineCommand {
     LoadHistory {
         session: SessionId,
     },
+    LoadHistoryComplete {
+        session: SessionId,
+    },
     LoadHistoryUncached {
         session: SessionId,
         tool_content: bool,
@@ -294,6 +297,8 @@ pub enum EngineEvent {
     History {
         session: SessionId,
         events: Vec<AgentEvent>,
+        #[serde(default)]
+        complete: bool,
     },
     HistoryError {
         session: SessionId,
