@@ -1,7 +1,7 @@
 use crate::app::{Action, UpdateCx, ViewCx};
 use crate::theme::Role;
 use crate::ui;
-use hl_core::{AccountId, LoginMethod, ProjectId, ProviderId, SessionId};
+use hl_core::{AccountId, LoginMethod, ProjectId, ProviderId, SessionId, fold_search_text};
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -29,8 +29,8 @@ pub struct Item {
     pub label: String,
     pub detail: String,
     search_label: Option<Box<str>>,
-    lower_label: Option<Box<str>>,
-    lower_detail: Option<Box<str>>,
+    folded_label: Option<Box<str>>,
+    folded_detail: Option<Box<str>>,
 }
 
 impl Item {
@@ -39,29 +39,29 @@ impl Item {
         Self {
             value: value.into(),
             search_label: None,
-            lower_label: lowercase_non_ascii(&label),
+            folded_label: folded_non_ascii(&label),
             label,
             detail: String::new(),
-            lower_detail: None,
+            folded_detail: None,
         }
     }
 
     pub fn detail(mut self, detail: impl Into<String>) -> Self {
         self.detail = detail.into();
-        self.lower_detail = lowercase_non_ascii(&self.detail);
+        self.folded_detail = folded_non_ascii(&self.detail);
         self
     }
 
     pub fn search(mut self, text: &str) -> Self {
         self.search_label = Some(text.into());
-        self.lower_label = lowercase_non_ascii(text);
+        self.folded_label = folded_non_ascii(text);
         self
     }
 
     fn matches(&self, query: &str) -> bool {
         let label = self.search_label.as_deref().unwrap_or(&self.label);
-        contains_case_insensitive(label, self.lower_label.as_deref(), query)
-            || contains_case_insensitive(&self.detail, self.lower_detail.as_deref(), query)
+        contains_case_insensitive(label, self.folded_label.as_deref(), query)
+            || contains_case_insensitive(&self.detail, self.folded_detail.as_deref(), query)
     }
 }
 
@@ -79,11 +79,15 @@ pub enum Purpose {
         project: ProjectId,
     },
     ResumeSession,
+    OpenSession,
     GlobalSearch,
     GlobalSearchResult,
     Recall,
     RecallResult,
     UnarchiveSession,
+    SnoozeSession(SessionId),
+    SnoozeCustomInput(SessionId),
+    WakeSession,
     ComparePrompt,
     Compare,
     RenameSession(SessionId),
@@ -93,6 +97,7 @@ pub enum Purpose {
     UntagSession(SessionId),
     FilterTag,
     DeleteSession(SessionId),
+    MoveSession(SessionId),
     FinishWorktree(SessionId),
     RewindTurn {
         session: SessionId,
@@ -190,8 +195,8 @@ pub struct State {
     open: Option<Open>,
 }
 
-fn lowercase_non_ascii(text: &str) -> Option<Box<str>> {
-    (!text.is_ascii()).then(|| text.to_lowercase().into_boxed_str())
+fn folded_non_ascii(text: &str) -> Option<Box<str>> {
+    (!text.is_ascii()).then(|| fold_search_text(text).into_boxed_str())
 }
 
 fn ascii_contains_case_insensitive(text: &str, query: &str) -> bool {
@@ -257,7 +262,7 @@ impl Open {
     }
 
     fn refilter(&mut self, narrowed: bool) {
-        let query = self.input.to_lowercase();
+        let query = fold_search_text(&self.input);
         if narrowed && query.is_ascii() && !query.is_empty() {
             let items = match &self.spec.kind {
                 Kind::List(items) => items.as_slice(),
@@ -549,7 +554,7 @@ mod tests {
     use super::{Item, Kind, Purpose, Spec};
     use crate::app::{Action, Effect, update};
     use crate::testing::{empty, press, render, type_text};
-    use hl_core::EngineCommand;
+    use hl_core::{EngineCommand, fold_search_text};
     use ratatui::crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 
     #[test]
@@ -608,12 +613,28 @@ mod tests {
     }
 
     #[test]
+    fn accented_items_match_unaccented_decomposed_and_curly_queries() {
+        let item = Item::new("cafe", "Créer sur Ada’s Mac");
+        for query in ["creer", "Cre\u{0301}er", "ada's", "ada’s"] {
+            assert!(item.matches(&fold_search_text(query)), "{query}");
+        }
+    }
+
+    #[test]
     fn ascii_items_do_not_duplicate_lowercase_search_text() {
         let item = Item::new("value", "Session title").detail("Project detail");
-        assert!(item.lower_label.is_none());
-        assert!(item.lower_detail.is_none());
+        assert!(item.folded_label.is_none());
+        assert!(item.folded_detail.is_none());
         assert!(item.matches("session"));
         assert!(item.matches("project"));
+    }
+
+    #[test]
+    fn non_ascii_items_match_unaccented_and_curly_apostrophe_queries() {
+        let accented = Item::new("value", "Créer une discussion");
+        assert!(accented.matches("creer"));
+        let curly = Item::new("value", "l’atelier");
+        assert!(curly.matches("l'atelier"));
     }
 
     #[test]

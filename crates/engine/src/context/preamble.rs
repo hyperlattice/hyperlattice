@@ -47,7 +47,7 @@ impl ContextStore {
                 let Some(row) = rows.next()? else {
                     break;
                 };
-                let worker = row.get::<_, String>(0)?;
+                let worker = sanitize_preamble_text(&row.get::<_, String>(0)?);
                 let globs = row.get::<_, String>(1)?;
                 if !wrote_ownership_header {
                     output.push("Owned paths:\n");
@@ -68,7 +68,7 @@ impl ContextStore {
                 let Some(row) = rows.next()? else {
                     break;
                 };
-                let worker = row.get::<_, String>(0)?;
+                let worker = sanitize_preamble_text(&row.get::<_, String>(0)?);
                 let globs_json = row.get::<_, String>(1)?;
                 let globs: Vec<String> = serde_json::from_str(&globs_json)?;
                 if !wrote_ownership_header {
@@ -80,7 +80,7 @@ impl ContextStore {
                     if index != 0 {
                         output.push(", ");
                     }
-                    output.push(glob);
+                    output.push(&sanitize_preamble_text(glob));
                 }
                 output.push("\n");
             }
@@ -91,7 +91,8 @@ impl ContextStore {
                 output.push("Recent handoffs:\n");
                 for (worker, status, summary) in handoffs {
                     output.push(&format!(
-                        "- {worker} [{}]: {summary}\n",
+                        "- {} [{}]: {summary}\n",
+                        sanitize_preamble_text(&worker),
                         status_name(status)
                     ));
                 }
