@@ -499,22 +499,26 @@ async fn remote_shell_task(
             pane,
             connection: shell::PaneConnection::Live,
         }));
-        let mut exact_resumed = false;
         if let Some(baseline) = baseline {
-            exact_resumed = baseline.resumed;
-            if !baseline.resumed {
-                output_position = baseline.end;
-            }
+            output_position = baseline.end;
             if !baseline.bytes.is_empty() {
-                let _ = actions.send(Action::Terminal(shell::Msg::Resync {
-                    pane,
-                    bytes: baseline.bytes,
-                }));
+                if baseline.resumed {
+                    if !flow.take_async(baseline.bytes.len()).await {
+                        break;
+                    }
+                    let _ = actions.send(Action::Terminal(shell::Msg::OutputShared {
+                        pane,
+                        bytes: bytes::Bytes::from(baseline.bytes),
+                    }));
+                } else {
+                    let _ = actions.send(Action::Terminal(shell::Msg::Resync {
+                        pane,
+                        bytes: baseline.bytes,
+                    }));
+                }
             }
         }
-        if !exact_resumed
-            && let Some(status) = initial_status.and_then(|status| u32::try_from(status).ok())
-        {
+        if let Some(status) = initial_status.and_then(|status| u32::try_from(status).ok()) {
             let _ = actions.send(Action::Terminal(shell::Msg::Exited(pane, Some(status))));
             let _ = actions.send(Action::Terminal(shell::Msg::Drained(pane)));
             break;

@@ -4620,6 +4620,73 @@ async fn stream_pane_resynchronizes_existing_output_then_streams_live_bytes() {
 }
 
 #[tokio::test]
+async fn stream_pane_exact_resume_returns_missing_output_in_response() {
+    let (temp, client) = server_client().await;
+    let root = temp.path().to_path_buf();
+    let mut outputs = client.outputs();
+    let mut spawn = shell_spawn();
+    spawn.argv = vec![
+        "/bin/bash".into(),
+        "-c".into(),
+        "printf alpha; sleep 1; printf beta; sleep 2".into(),
+    ];
+    spawn.stream_output = true;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("stream-exact-response".into()),
+            window_label: None,
+            spawn,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let pane = created.pane_ids[0].to_string();
+    let session = created.session_id.to_string();
+    let mut position = 0_u64;
+    let mut seen = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !String::from_utf8_lossy(&seen).contains("alpha") {
+        assert!(Instant::now() < deadline, "missing alpha output");
+        let (id, end, bytes) = tokio::time::timeout(Duration::from_secs(1), outputs.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if id != pane || bytes.is_empty() {
+            continue;
+        }
+        position = end;
+        seen.extend_from_slice(&bytes);
+    }
+    assert_eq!(position, 5);
+    drop(client);
+    tokio::time::sleep(Duration::from_millis(1400)).await;
+
+    let client = MuxClient::connect_root(&root, false).await.unwrap();
+    let mut outputs = client.outputs();
+    let Response::StreamPane(resume) = client
+        .request(Request::StreamPane {
+            pane: pane.clone(),
+            session: Some(session),
+            after: Some(position),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert!(resume.resumed, "server did not exact-resume: {resume:?}");
+    let replay = resume.decode_bytes().unwrap();
+    assert_eq!(replay, b"beta");
+    assert_eq!(resume.end, position + replay.len() as u64);
+    assert!(
+        outputs.try_recv().is_err(),
+        "exact replay should be response-local, not a live output frame"
+    );
+}
+
+#[tokio::test]
 async fn stream_pane_exact_resume_replays_only_missing_output() {
     let (_temp, client) = server_client().await;
     let mut outputs = client.outputs();

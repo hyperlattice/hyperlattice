@@ -1,4 +1,3 @@
-use base64::Engine as _;
 use hl_mux::client::MuxClient;
 use hl_mux::server::run_server;
 use hl_mux::wire::{Request, Response, SpawnRequest};
@@ -36,7 +35,7 @@ async fn stream(
     pane: &str,
     session: &str,
     after: Option<u64>,
-) -> (Duration, usize, bool) {
+) -> (Duration, usize, usize, bool) {
     let started = Instant::now();
     let Response::StreamPane(result) = client
         .request(Request::StreamPane {
@@ -49,11 +48,26 @@ async fn stream(
     else {
         panic!("unexpected response");
     };
-    let decoded = base64::engine::general_purpose::STANDARD
-        .decode(&result.bytes_base64)
-        .unwrap();
+    let decoded = result.decode_bytes().unwrap();
+    let logical_bytes = decoded.len();
     std::hint::black_box(decoded);
-    (started.elapsed(), result.bytes_base64.len(), result.resumed)
+    (
+        started.elapsed(),
+        logical_bytes,
+        result.bytes_base64.len(),
+        result.resumed,
+    )
+}
+
+fn warm_parser_interner() {
+    let mut parser = vt100::Parser::new(24, 80, 0);
+    parser.process(b"warmup \x1b[31mcolor\x1b[0m\n");
+    std::hint::black_box(parser.screen().contents());
+}
+
+fn median_duration(mut values: Vec<Duration>) -> Duration {
+    values.sort();
+    values[values.len() / 2]
 }
 
 fn parser_memory_bytes(scrollback: usize, output: &[u8]) -> usize {
@@ -71,7 +85,8 @@ async fn main() {
     let rounds = std::env::args()
         .nth(1)
         .and_then(|value| value.parse::<usize>().ok())
-        .unwrap_or(30);
+        .unwrap_or(30)
+        .max(1);
     let missed_bytes = std::env::args()
         .nth(2)
         .and_then(|value| value.parse::<u64>().ok())
@@ -145,6 +160,7 @@ async fn main() {
         parser_output
             .extend_from_slice(format!("line-{line:04}-abcdefghijklmnopqrstuvwxyz\n").as_bytes());
     }
+    warm_parser_interner();
     let memory_0 = parser_memory_bytes(0, &parser_output);
     let journal_len = parser_output.len().min(64 * 1024);
     let journal_sample = &parser_output[parser_output.len() - journal_len..];
@@ -153,22 +169,27 @@ async fn main() {
         .unwrap_or(journal_len);
     let memory_2000 = parser_memory_bytes(2000, &parser_output);
 
-    let mut capture_time = Duration::ZERO;
-    let mut resume_time = Duration::ZERO;
+    let mut capture_times = Vec::with_capacity(rounds);
+    let mut resume_times = Vec::with_capacity(rounds);
     let mut capture_bytes = 0_usize;
+    let mut capture_wire_bytes = 0_usize;
     let mut resume_bytes = 0_usize;
+    let mut resume_wire_bytes = 0_usize;
     let mut replay_bytes = 0_usize;
     for _ in 0..rounds {
-        let (elapsed, bytes, resumed) = stream(&client, &pane, &session, None).await;
+        let (elapsed, bytes, wire_bytes, resumed) = stream(&client, &pane, &session, None).await;
         assert!(!resumed);
-        capture_time += elapsed;
+        capture_times.push(elapsed);
         capture_bytes += bytes;
+        capture_wire_bytes += wire_bytes;
     }
     for _ in 0..rounds {
-        let (elapsed, bytes, resumed) = stream(&client, &pane, &session, Some(after)).await;
+        let (elapsed, bytes, wire_bytes, resumed) =
+            stream(&client, &pane, &session, Some(after)).await;
         assert!(resumed);
-        resume_time += elapsed;
+        resume_times.push(elapsed);
         resume_bytes += bytes;
+        resume_wire_bytes += wire_bytes;
         while let Ok((id, end, bytes)) = outputs.try_recv() {
             if id == pane && end > after && !bytes.is_empty() {
                 replay_bytes += bytes.len();
@@ -184,6 +205,14 @@ async fn main() {
         memory_0,
         memory_2000 as f64 / memory_0.max(1) as f64
     );
+    let compressed_sample = zstd::bulk::compress(journal_sample, 1).unwrap();
+    let mut decompress_floor = Duration::MAX;
+    for _ in 0..rounds.min(100) {
+        let started = Instant::now();
+        std::hint::black_box(zstd::bulk::decompress(&compressed_sample, journal_len).unwrap());
+        decompress_floor = decompress_floor.min(started.elapsed());
+    }
+    println!("zstd-decompress-floor {journal_len}B={decompress_floor:?}");
     println!(
         "remote-journal-memory logical={}B compressed~={}B reduction={:.1}x combined-reduction={:.1}x",
         journal_len,
@@ -191,22 +220,28 @@ async fn main() {
         journal_len as f64 / journal_compressed.max(1) as f64,
         memory_2000 as f64 / (memory_0 + journal_compressed).max(1) as f64
     );
-    let capture_avg = capture_time / rounds as u32;
-    let resume_avg = resume_time / rounds as u32;
+    let capture_avg = median_duration(capture_times);
+    let resume_avg = median_duration(resume_times);
     let ping_avg = ping_floor;
     let capture_work = capture_avg.saturating_sub(ping_avg).as_secs_f64();
     let resume_work = resume_avg.saturating_sub(ping_avg).as_secs_f64();
     println!(
-        "reconnect-time capture={:?} exact-resume={:?} speedup={:.1}x incremental-work-speedup={:.1}x",
+        "reconnect-time-median capture={:?} exact-resume={:?} speedup={:.1}x incremental-work-speedup={:.1}x",
         capture_avg,
         resume_avg,
         capture_avg.as_secs_f64() / resume_avg.as_secs_f64().max(0.000001),
         capture_work / resume_work.max(0.000001)
     );
     println!(
-        "reconnect-bytes capture={}B exact-resume+replay={}B reduction={:.1}x",
+        "reconnect-logical-bytes capture={}B exact-resume+replay={}B reduction={:.1}x",
         capture_bytes / rounds,
         (resume_bytes + replay_bytes) / rounds,
         (capture_bytes / rounds) as f64 / ((resume_bytes + replay_bytes) / rounds).max(1) as f64
+    );
+    println!(
+        "reconnect-transport-bytes capture={}B exact-resume={}B reduction={:.1}x",
+        capture_wire_bytes / rounds,
+        resume_wire_bytes / rounds,
+        (capture_wire_bytes / rounds) as f64 / (resume_wire_bytes / rounds).max(1) as f64
     );
 }

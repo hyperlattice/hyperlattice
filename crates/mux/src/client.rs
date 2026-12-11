@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::io::AsyncWriteExt as _;
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncWrite, BufReader};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 type PendingRequests = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Response, String>>>>>;
@@ -172,6 +172,7 @@ impl MuxClient {
         let read_outputs = Arc::clone(&outputs);
         let read_snapshots = snapshots.clone();
         let read_task = tokio::spawn(async move {
+            let mut reader = BufReader::with_capacity(1024, reader);
             let mut current_snapshot = None;
             let mut zstd_decompressor = None;
             loop {

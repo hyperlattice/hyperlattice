@@ -682,9 +682,18 @@ where
 {
     let len = u32::try_from(frame.payload.len() + 1)
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "frame too large"))?;
-    writer.write_all(&len.to_le_bytes()).await?;
-    writer.write_u8(frame.kind).await?;
-    writer.write_all(&frame.payload).await?;
+    let mut header = [0_u8; 5];
+    header[..4].copy_from_slice(&len.to_le_bytes());
+    header[4] = frame.kind;
+    if frame.payload.len() <= 8 * 1024 {
+        let mut bytes = Vec::with_capacity(5 + frame.payload.len());
+        bytes.extend_from_slice(&header);
+        bytes.extend_from_slice(&frame.payload);
+        writer.write_all(&bytes).await?;
+    } else {
+        writer.write_all(&header).await?;
+        writer.write_all(&frame.payload).await?;
+    }
     writer.flush().await
 }
 

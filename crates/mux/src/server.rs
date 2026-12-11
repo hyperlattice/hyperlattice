@@ -3033,7 +3033,8 @@ fn rss_bytes() -> Option<u64> {
 
 async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result<()> {
     stream.set_nodelay(true)?;
-    let (mut reader, mut writer) = tokio::io::split(stream);
+    let (reader, mut writer) = tokio::io::split(stream);
+    let mut reader = tokio::io::BufReader::with_capacity(1024, reader);
     const MAX_HELLO_FRAME: usize = 16 * 1024;
     let hello_frame = tokio::time::timeout(
         std::time::Duration::from_secs(10),
@@ -3099,6 +3100,29 @@ async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result
         match frame.kind {
             wire::FRAME_REQUEST => {
                 let envelope: RequestEnvelope = frame.parse_json()?;
+                let inline = matches!(envelope.op, Request::Ping | Request::StreamPane { .. });
+                if inline {
+                    let response = match handle_request(
+                        Arc::clone(&state),
+                        envelope.op,
+                        outgoing.clone(),
+                        snapshot_lz4,
+                        snapshot_zstd,
+                        snapshot_delta,
+                        capture_zstd,
+                    )
+                    .await
+                    {
+                        Ok(response) => ResponseEnvelope::ok(envelope.request_id, response),
+                        Err(error) => {
+                            ResponseEnvelope::error(envelope.request_id, error.to_string())
+                        }
+                    };
+                    if let Ok(frame) = Frame::json(wire::FRAME_RESPONSE, &response) {
+                        let _ = outgoing.send(frame).await;
+                    }
+                    continue;
+                }
                 let state = Arc::clone(&state);
                 let outgoing = outgoing.clone();
                 tokio::spawn(async move {
@@ -3508,8 +3532,15 @@ async fn handle_request_inner(
             pane,
             session,
             after,
-        } => stream_pane(&state, &pane, session.as_deref(), after, outgoing)
-            .map(Response::StreamPane),
+        } => stream_pane(
+            &state,
+            &pane,
+            session.as_deref(),
+            after,
+            outgoing,
+            capture_zstd,
+        )
+        .map(Response::StreamPane),
         Request::AutomationAdd {
             name,
             event,
@@ -5806,24 +5837,16 @@ struct CaptureOptions {
     zstd: bool,
 }
 
-fn replay_frame_after(
-    pane: &PaneId,
-    journal: &OutputJournal,
-    position: u64,
-    end: u64,
-) -> Option<Frame> {
+fn replay_bytes_after(journal: &OutputJournal, position: u64, end: u64) -> Vec<u8> {
     if position >= end {
-        return None;
+        return Vec::new();
     }
     let parts = journal.parts_after(position);
-    if parts.is_empty() {
-        return None;
+    let mut bytes = Vec::with_capacity(parts.iter().map(|part| part.len()).sum());
+    for part in parts {
+        bytes.extend_from_slice(&part);
     }
-    let part_refs = parts.iter().map(|part| part.as_ref()).collect::<Vec<_>>();
-    Some(Frame {
-        kind: wire::FRAME_OUTPUT,
-        payload: wire::encode_output_parts(pane, end, &part_refs),
-    })
+    bytes
 }
 
 fn stream_pane(
@@ -5832,6 +5855,7 @@ fn stream_pane(
     session_target: Option<&str>,
     after: Option<u64>,
     outgoing: mpsc::Sender<Frame>,
+    capture_zstd: bool,
 ) -> Result<wire::StreamPaneResult> {
     let pane = resolve_pane(state, Some(pane_target), session_target)?;
     let output_guard = pane.output_lock.lock().unwrap();
@@ -5843,37 +5867,28 @@ fn stream_pane(
     let resumed = after.is_some_and(|after| {
         after >= available_from && after <= end && (after == end || !core.output_journal.is_empty())
     });
-    let mut exact_replay_failed = false;
     let status = core.status.clone();
-    if resumed {
-        let position = after.unwrap_or(0);
-        if let Some(frame) = replay_frame_after(&pane.id, &core.output_journal, position, end)
-            && outgoing.try_send(frame).is_err()
-        {
-            exact_replay_failed = true;
-        }
-        if matches!(status, PaneStatus::Exited(_) | PaneStatus::Closed) {
-            let eof = Frame {
-                kind: wire::FRAME_OUTPUT,
-                payload: wire::encode_output(&pane.id, end, &[]),
-            };
-            if outgoing.try_send(eof).is_err() {
-                exact_replay_failed = true;
-            }
-        }
-    }
-    let resumed = resumed && !exact_replay_failed;
     let bytes = if resumed {
-        Vec::new()
+        replay_bytes_after(&core.output_journal, after.unwrap_or(0), end)
     } else {
         capture_vt_limited(core.parser.screen(), false, false, None)
     };
     drop(core);
     drop(output_guard);
+    let mut encoding = None;
+    let mut payload = bytes;
+    if capture_zstd
+        && payload.len() >= 4096
+        && let Some(compressed) = compress_capture_zstd(&payload)
+        && compressed.len() < payload.len()
+    {
+        encoding = Some("zstd".into());
+        payload = compressed;
+    }
     Ok(wire::StreamPaneResult {
         pane: pane.id.clone(),
-        bytes_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
-        encoding: None,
+        bytes_base64: base64::engine::general_purpose::STANDARD.encode(payload),
+        encoding,
         status,
         end,
         available_from,
