@@ -87,6 +87,7 @@ struct RemoteSharedState {
     cols: u16,
     applied_size: Option<(u16, u16)>,
     closed: bool,
+    kill_requested: bool,
 }
 
 pub(crate) struct RemoteShared {
@@ -104,6 +105,7 @@ impl RemoteShared {
                 cols,
                 applied_size: None,
                 closed: false,
+                kill_requested: false,
             }),
             changed: Condvar::new(),
         }
@@ -195,6 +197,14 @@ impl RemoteShared {
     fn closed(&self) -> bool {
         self.state.lock().unwrap().closed
     }
+
+    fn request_kill(&self) {
+        self.state.lock().unwrap().kill_requested = true;
+    }
+
+    fn kill_requested(&self) -> bool {
+        self.state.lock().unwrap().kill_requested
+    }
 }
 
 pub(crate) struct RemoteShell {
@@ -231,27 +241,31 @@ impl RemoteShell {
     }
 
     pub fn kill(&self) {
-        if let Some(connection) = self.shared.connection() {
-            claimed_local_panes()
-                .lock()
-                .unwrap()
-                .remove(&connection.pane);
-            tokio::spawn(async move {
-                let _ = connection
-                    .client
-                    .request(Request::ClosePanes {
-                        targets: vec![connection.pane.to_string()],
-                        session: Some(connection.session.to_string()),
-                    })
-                    .await;
-            });
-        }
+        let Some(connection) = self.shared.connection() else {
+            self.shared.request_kill();
+            return;
+        };
+        claimed_local_panes()
+            .lock()
+            .unwrap()
+            .remove(&connection.pane);
+        tokio::spawn(async move {
+            let _ = connection
+                .client
+                .request(Request::ClosePanes {
+                    targets: vec![connection.pane.to_string()],
+                    session: Some(connection.session.to_string()),
+                })
+                .await;
+        });
     }
 
     pub fn close(&mut self) {
         let kill = self.kill_on_close;
         let connection = self.shared.close();
-        self.task.abort();
+        if !self.shared.kill_requested() {
+            self.task.abort();
+        }
         if kill && let Some(connection) = connection {
             tokio::spawn(async move {
                 let _ = connection
@@ -1155,7 +1169,7 @@ async fn remote_shell_task(
     let mut reconnect_delay = Duration::from_millis(100);
     let mut reported_error = false;
     loop {
-        if shared.closed() {
+        if shared.closed() && !shared.kill_requested() {
             break;
         }
         let state = if ids.is_some() {
@@ -1182,6 +1196,9 @@ async fn remote_shell_task(
             match established {
                 Ok(established) => established,
                 Err(error) => {
+                    if shared.closed() {
+                        break;
+                    }
                     let fatal = ids.is_none() && fatal_remote_setup_error(&error);
                     if ids.is_none() && !reported_error {
                         let _ = actions.send(Action::Notify(hl_core::Notice {
@@ -1212,6 +1229,19 @@ async fn remote_shell_task(
                     continue;
                 }
             };
+        if shared.closed() && shared.kill_requested() {
+            claimed_local_panes()
+                .lock()
+                .unwrap()
+                .remove(&connection.pane);
+            let _ = client
+                .request(Request::ClosePanes {
+                    targets: vec![connection.pane.to_string()],
+                    session: Some(connection.session.to_string()),
+                })
+                .await;
+            break;
+        }
         reconnect_delay = Duration::from_millis(100);
         if ids.is_none() {
             ids = Some((connection.session.clone(), connection.pane.clone()));
