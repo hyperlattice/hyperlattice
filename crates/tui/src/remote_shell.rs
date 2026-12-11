@@ -388,6 +388,7 @@ async fn probe_auto_host(
 
 struct AutoHostSelection {
     name: String,
+    score: AutoHostScore,
     client: Arc<MuxClient>,
 }
 
@@ -450,12 +451,13 @@ async fn select_auto_host(
             eyre::eyre!("`--node auto` could not reach any registered host; run `hyperlattice hosts status <name>`")
         }
     })?;
-    let (_, _, client) = probes
+    let (_, score, client) = probes
         .into_iter()
         .find(|(name, _, _)| name == &selected)
         .expect("selected host probe exists");
     Ok(AutoHostSelection {
         name: selected,
+        score,
         client,
     })
 }
@@ -954,7 +956,12 @@ async fn remote_shell_task(
                 }));
                 let _ = actions.send(Action::Notify(hl_core::Notice {
                     level: hl_core::NoticeLevel::Info,
-                    text: format!("Auto-selected remote host '{}'.", selected.name),
+                    text: format!(
+                        "Auto-selected remote host '{}' ({} panes, {}ms).",
+                        selected.name,
+                        selected.score.panes,
+                        selected.score.latency_micros / 1000
+                    ),
                 }));
                 warmed_auto_client = Some(selected.client);
                 selected.name
