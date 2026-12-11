@@ -1328,7 +1328,9 @@ impl Row {
 
     pub fn write_contents(&self, contents: &mut String, start: u16, width: u16, wrapping: bool) {
         let plain_bytes = match &self.storage {
-            RowStorage::Plain(bytes) => Some(bytes.as_slice()),
+            RowStorage::Plain(bytes) => {
+                Some(&bytes[..plain_logical_len(bytes, self.dirty, self.fresh_len)])
+            }
             RowStorage::StyledPlain { bytes, .. } if !self.dirty => Some(&bytes[..]),
             _ => None,
         };
