@@ -369,11 +369,11 @@ pub fn server_executable_is_companion() -> bool {
         .is_some_and(|current| current != server_executable())
 }
 
-pub async fn start_detached(root: &Path) -> Result<()> {
+pub async fn start_detached(root: &Path) -> Result<u32> {
     start_detached_with_listen(root, ListenOptions::default()).await
 }
 
-pub async fn start_detached_with_listen(root: &Path, listen: ListenOptions) -> Result<()> {
+pub async fn start_detached_with_listen(root: &Path, listen: ListenOptions) -> Result<u32> {
     std::fs::create_dir_all(root)?;
     let exe = server_executable();
     let log = std::fs::OpenOptions::new()
@@ -403,8 +403,7 @@ pub async fn start_detached_with_listen(root: &Path, listen: ListenOptions) -> R
         .stdout(std::process::Stdio::from(log))
         .stderr(std::process::Stdio::from(err));
     let child = command.spawn()?;
-    eprintln!("started mux server pid {}", child.id());
-    Ok(())
+    Ok(child.id())
 }
 
 #[derive(Clone)]

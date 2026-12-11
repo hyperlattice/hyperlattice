@@ -31,7 +31,6 @@ use ratatui::crossterm::event::{
 use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, SetTitle, disable_raw_mode, enable_raw_mode,
-    supports_keyboard_enhancement,
 };
 use rayon::prelude::*;
 use std::collections::{HashMap, VecDeque};
@@ -57,7 +56,7 @@ const SIZE_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_IMPORT_FILE_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_DISCOVERY_FILE_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_BATCH: usize = 512;
-const FRAME_INTERVAL: Duration = Duration::from_millis(33);
+const FRAME_INTERVAL: Duration = Duration::from_millis(16);
 const INLINE_SHELL_TIMEOUT: Duration = Duration::from_secs(30);
 const INLINE_SHELL_OUTPUT_LIMIT: usize = 64 * 1024;
 const VERIFICATION_SHELL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
@@ -184,13 +183,15 @@ fn enter_modes() -> io::Result<()> {
         EnableMouseCapture,
         EnableBracketedPaste
     )?;
-    if supports_keyboard_enhancement().unwrap_or(false) {
-        execute!(
-            stdout(),
-            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
-        )?;
-        KEYBOARD_ENHANCED.store(true, Ordering::SeqCst);
-    }
+    // Push the enhancement flags unconditionally: terminals without
+    // support ignore the sequence, and querying first blocks startup for
+    // the full detection timeout (up to two seconds) on every terminal
+    // that does not answer.
+    execute!(
+        stdout(),
+        PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+    )?;
+    KEYBOARD_ENHANCED.store(true, Ordering::SeqCst);
     Ok(())
 }
 
