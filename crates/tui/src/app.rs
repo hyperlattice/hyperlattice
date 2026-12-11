@@ -4038,10 +4038,10 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                 })]
             }),
         "session.handoff" => command.target.or(state.model.active).map(|session| {
-            if state.model.turn_running(session) || composer::queued(&state.composer, session) > 0 {
+            if composer::queued(&state.composer, session) > 0 {
                 return vec![notice(
                     NoticeLevel::Warning,
-                    "Wait until the session is idle with no queued prompts before handing it off.",
+                    "Wait until queued prompts have been sent before handing off this session.",
                 )];
             }
             let Some(node) = command
@@ -4051,17 +4051,36 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                 .filter(|node| !node.is_empty())
                 .map(str::to_owned)
             else {
-                let items: Vec<_> = state
+                let mut items: Vec<_> = state
                     .model
                     .remote_peers
                     .values()
                     .filter(|peer| peer.connected)
                     .map(|peer| {
-                        picker::Item::new(peer.name.clone(), &peer.name)
-                            .detail(format!("{} chats", peer.sessions.len()))
+                        let mut detail = vec![format!("{} chats", peer.sessions.len())];
+                        if let Some(load) = &peer.load {
+                            if load.active_turns > 0 {
+                                detail.push(format!("{} active", load.active_turns));
+                            }
+                            if let Some(cpu) = load.cpu_load {
+                                detail.push(format!("{:.0}% cpu", cpu * 100.0));
+                            }
+                            if let Some(memory) = load.memory_available_bytes {
+                                detail.push(format!(
+                                    "{:.1} GiB free",
+                                    memory as f64 / 1024_f64.powi(3)
+                                ));
+                            }
+                        }
+                        picker::Item::new(peer.name.clone(), &peer.name).detail(detail.join(" · "))
                     })
                     .collect();
-                if items.is_empty() {
+                items.insert(
+                    0,
+                    picker::Item::new("auto", "auto")
+                        .detail("best compatible node with capacity"),
+                );
+                if items.len() == 1 {
                     return vec![notice(
                         NoticeLevel::Info,
                         "Usage: /handoff <node>. No online federated nodes are visible yet.",
@@ -4072,6 +4091,48 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                     kind: picker::Kind::List(items),
                     purpose: Purpose::HandoffSession(session),
                 })];
+            };
+            let node = if node == "auto" {
+                let Some(meta) = state.model.session(session) else {
+                    return vec![notice(NoticeLevel::Warning, "The session is unavailable.")];
+                };
+                let provider = state
+                    .model
+                    .account(meta.account)
+                    .map(|account| account.provider.slug().to_owned());
+                let repository = state
+                    .model
+                    .project(meta.project)
+                    .map(|project| project.name.clone());
+                let nodes: Vec<_> = state
+                    .model
+                    .remote_peers
+                    .values()
+                    .filter(|peer| peer.connected)
+                    .filter_map(|peer| {
+                        Some(hl_core::NodeStatus {
+                            node: peer.node,
+                            name: hl_core::NodeName::new(&peer.name),
+                            capabilities: peer.capabilities.clone()?,
+                            load: peer.load.clone().unwrap_or_default(),
+                            online: true,
+                        })
+                    })
+                    .collect();
+                let constraints = hl_core::PlacementConstraints {
+                    provider,
+                    repository,
+                    ..hl_core::PlacementConstraints::default()
+                };
+                let Some(node) = hl_core::place_node(&nodes, &constraints) else {
+                    return vec![notice(
+                        NoticeLevel::Warning,
+                        "No online federated node has capacity for this session's provider and project.",
+                    )];
+                };
+                node.name.to_string()
+            } else {
+                node
             };
             vec![
                 Action::Effect(Effect::Engine(EngineCommand::HandoffSession {
@@ -7430,6 +7491,58 @@ mod tests {
     }
 
     #[test]
+    fn handoff_auto_selects_a_compatible_node_with_capacity() {
+        let mut state = booted(120, 30);
+        let session = state.model.active.expect("active session");
+        let meta = state.model.session(session).unwrap();
+        let provider = state
+            .model
+            .account(meta.account)
+            .unwrap()
+            .provider
+            .slug()
+            .to_owned();
+        let repository = state.model.project(meta.project).unwrap().name.clone();
+        let capabilities = hl_core::NodeCapabilities {
+            repositories: vec![repository],
+            providers: vec![provider.clone()],
+            max_concurrency: 4,
+            ..hl_core::NodeCapabilities::default()
+        };
+        for (node, name, active_turns) in [
+            (hl_core::NodeId::from_u128(91), "busy", 4_usize),
+            (hl_core::NodeId::from_u128(92), "mars", 0_usize),
+        ] {
+            update(
+                &mut state,
+                Action::Engine(EngineEvent::PeerNode {
+                    node,
+                    name: name.into(),
+                    connected: true,
+                    sessions: Vec::new(),
+                    capabilities: Some(capabilities.clone()),
+                    load: Some(hl_core::NodeLoad {
+                        active_turns,
+                        sessions: 1,
+                        provider_headroom: [(provider.clone(), 1.0)].into_iter().collect(),
+                        ..hl_core::NodeLoad::default()
+                    }),
+                }),
+            );
+        }
+        type_text(&mut state, "/handoff auto");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::Engine(EngineCommand::HandoffSession {
+                session,
+                node: "mars".into(),
+            })],
+            "{}",
+            render(&state)
+        );
+    }
+
+    #[test]
     fn handoff_without_a_node_opens_the_federated_node_picker() {
         let mut state = booted(120, 30);
         let session = state.model.active.expect("active session");
@@ -7441,7 +7554,12 @@ mod tests {
                 connected: true,
                 sessions: Vec::new(),
                 capabilities: None,
-                load: None,
+                load: Some(hl_core::NodeLoad {
+                    active_turns: 2,
+                    cpu_load: Some(0.5),
+                    memory_available_bytes: Some(8 * 1024_u64.pow(3)),
+                    ..hl_core::NodeLoad::default()
+                }),
             }),
         );
         type_text(&mut state, "/handoff");
@@ -7449,6 +7567,9 @@ mod tests {
         let screen = render(&state);
         assert!(screen.contains("Hand off chat to node"), "{screen}");
         assert!(screen.contains("mars"), "{screen}");
+        assert!(screen.contains("2 active"), "{screen}");
+        assert!(screen.contains("8.0 GiB free"), "{screen}");
+        assert!(press(&mut state, "down").is_empty());
         assert_eq!(
             press(&mut state, "enter"),
             vec![Effect::Engine(EngineCommand::HandoffSession {

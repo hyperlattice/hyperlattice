@@ -2,7 +2,9 @@ use crate::hosts;
 use crate::paths::Paths;
 use clap::{Args, Subcommand};
 use eyre::{Result, bail};
-use hl_core::{NodeId, NodeName, NodeStatus, PlacementConstraints, place_node, placement_score};
+use hl_core::{
+    NodeId, NodeName, NodeStatus, PlacementConstraints, SessionId, place_node, placement_score,
+};
 use hl_engine::live::LiveOptions;
 use hl_engine::remote::{self, DaemonFile, DaemonPeer, EngineServerFrame, ListenOptions};
 use serde_json::json;
@@ -130,6 +132,8 @@ pub enum DaemonCommand {
         )]
         session: Option<String>,
     },
+    #[command(about = "Hand off an idle local session to a federated daemon node")]
+    Handoff { session: SessionId, node: String },
     #[command(about = "Choose the least-loaded daemon node matching placement constraints")]
     Place {
         #[command(flatten)]
@@ -1024,6 +1028,20 @@ pub async fn run(paths: &Paths, adopt: bool, command: DaemonCommand) -> Result<(
                 println!("node={}", file.node);
                 println!("node_name={}", file.node_name);
             }
+            Ok(())
+        }
+        DaemonCommand::Handoff { session, node } => {
+            let file = read_file(paths)?;
+            remote::send_remote_command(
+                &file.endpoint,
+                &file.token,
+                hl_core::EngineCommand::HandoffSession {
+                    session,
+                    node: node.clone(),
+                },
+            )
+            .await?;
+            println!("handoff of {session} to {node} requested");
             Ok(())
         }
         DaemonCommand::Place { placement, json } => {

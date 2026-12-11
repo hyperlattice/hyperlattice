@@ -338,6 +338,13 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 KeyCode::Home => state.cursor = 0,
                 KeyCode::End => state.cursor = limit,
                 KeyCode::Enter => return vec![Action::Command(Command::new("settings.apply"))],
+                KeyCode::Char('d') if page == Page::Nodes => {
+                    state.open = None;
+                    return vec![Action::Effect(Effect::RunInTerminal {
+                        cwd: None,
+                        command: "hyperlattice daemon discover --add".into(),
+                    })];
+                }
                 KeyCode::Char('r') if page == Page::Accounts => {
                     return vec![Action::Command(Command::new("usage.refresh"))];
                 }
@@ -495,6 +502,7 @@ pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
     let hint = match page {
         Page::Theme | Page::Defaults => "Enter apply   ·   Tab next page   ·   Esc close",
         Page::Keybindings => "Enter rebind   ·   Tab next page   ·   Esc close",
+        Page::Nodes => "Enter open   ·   d discover   ·   Tab next page   ·   Esc close",
         _ => "Tab next page   ·   Esc close",
     };
     buf.set_stringn(
@@ -844,6 +852,17 @@ mod tests {
         assert!(
             screen.contains("running  hyperlattice  —  distributed shell"),
             "{screen}"
+        );
+        assert!(screen.contains("d discover"), "{screen}");
+        let effects = press(&mut state, "d");
+        assert!(effects.iter().any(|effect| matches!(
+            effect,
+            Effect::Terminal(Operation::Write { bytes, .. })
+                if String::from_utf8_lossy(bytes).contains("hyperlattice daemon discover --add")
+        )));
+        update(
+            &mut state,
+            Action::Command(Command::new("settings.openNodes")),
         );
         press(&mut state, "down");
         let effects = press(&mut state, "enter");

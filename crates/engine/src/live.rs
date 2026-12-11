@@ -212,6 +212,12 @@ struct Live {
     events: mpsc::UnboundedSender<EngineEvent>,
 }
 
+fn prompt_with_handoff_context(context: &str, prompt: String) -> String {
+    format!(
+        "This chat was handed off from another machine. Use the compact transcript below as prior conversation context; do not repeat it unless asked.\n\n{context}\n\n---\n\nUser's first prompt after handoff:\n{prompt}"
+    )
+}
+
 const HANDOFF_CONTEXT_CHARS: usize = 12_000;
 
 fn truncate_chars(text: &str, limit: usize) -> String {
@@ -259,6 +265,12 @@ fn compact_handoff_context(events: &[AgentEvent]) -> Option<String> {
                 text.push_str(command.trim());
                 text.push('\n');
             }
+            AgentEvent::Compacted { summary, .. } => {
+                flush_assistant(&mut text, &mut assistant);
+                text.push_str("Compacted context: ");
+                text.push_str(summary.trim());
+                text.push('\n');
+            }
             AgentEvent::Error(error) => {
                 flush_assistant(&mut text, &mut assistant);
                 text.push_str("Error: ");
@@ -269,13 +281,15 @@ fn compact_handoff_context(events: &[AgentEvent]) -> Option<String> {
         }
     }
     flush_assistant(&mut text, &mut assistant);
-    let compact = if text.len() <= HANDOFF_CONTEXT_CHARS {
+    let text_chars = text.chars().count();
+    let compact = if text_chars <= HANDOFF_CONTEXT_CHARS {
         text
     } else {
         let head = truncate_chars(&text, 2_000);
         let tail = tail_chars(&text, HANDOFF_CONTEXT_CHARS - 2_500);
-        let omitted = text.len().saturating_sub(head.len() + tail.len());
-        format!("{head}\n[...{omitted} bytes of earlier transcript omitted...]\n{tail}")
+        let kept = head.chars().count() + tail.chars().count();
+        let omitted = text_chars.saturating_sub(kept);
+        format!("{head}\n[...{omitted} characters of earlier transcript omitted...]\n{tail}")
     };
     (!compact.trim().is_empty()).then_some(compact)
 }
@@ -2016,16 +2030,17 @@ impl Live {
         let cwd = entry.meta.cwd.clone();
         let native_id = entry.native.clone();
         let fork = entry.fork.clone();
-        let control = match (self.resume_contexts.remove(&session), control) {
-            (Some(context), SessionControl::Prompt { text, attachments }) => {
-                SessionControl::Prompt {
-                    text: format!(
-                        "This chat was handed off from another machine. Use the compact transcript below as prior conversation context; do not repeat it unless asked.\n\n{context}\n\n---\n\nUser's first prompt after handoff:\n{text}"
-                    ),
-                    attachments,
+        let control = match control {
+            SessionControl::Prompt { text, attachments } => {
+                match self.resume_contexts.remove(&session) {
+                    Some(context) => SessionControl::Prompt {
+                        text: prompt_with_handoff_context(&context, text),
+                        attachments,
+                    },
+                    None => SessionControl::Prompt { text, attachments },
                 }
             }
-            (_, control) => control,
+            control => control,
         };
         self.emit(EngineEvent::SessionUpserted(meta));
         self.emit(EngineEvent::SessionStatus {
@@ -3370,17 +3385,28 @@ mod tests {
             AgentEvent::TextDelta("I ".into()),
             AgentEvent::TextDelta("found the regression".into()),
             AgentEvent::ThoughtDelta("private reasoning".into()),
+            AgentEvent::Compacted {
+                summary: "earlier implementation decisions".into(),
+                before_tokens: None,
+                after_tokens: None,
+            },
             AgentEvent::TurnEnded(hl_core::StopReason::EndTurn),
         ];
         let context = compact_handoff_context(&events).unwrap();
         assert!(context.contains("User: fix the distributed daemon"));
         assert!(context.contains("Assistant: I found the regression"));
         assert!(!context.contains("private reasoning"));
+        assert!(context.contains("Compacted context: earlier implementation decisions"));
 
-        let long = vec![AgentEvent::UserMessage("x".repeat(20_000))];
+        let long = vec![AgentEvent::UserMessage("é".repeat(20_000))];
         let compact = compact_handoff_context(&long).unwrap();
-        assert!(compact.len() <= HANDOFF_CONTEXT_CHARS + 128);
+        assert!(compact.chars().count() <= HANDOFF_CONTEXT_CHARS + 128);
         assert!(compact.contains("omitted"));
+
+        let prompt = prompt_with_handoff_context(&context, "continue".into());
+        assert!(prompt.contains("compact transcript"));
+        assert!(prompt.contains("Assistant: I found the regression"));
+        assert!(prompt.ends_with("User's first prompt after handoff:\ncontinue"));
     }
 
     fn profiles() -> (tempfile::TempDir, Profiles) {
