@@ -4485,26 +4485,6 @@ fn target_state(
             pane.id.as_str().to_owned(),
         ));
     }
-    if target.len() == 6 {
-        let mut seen = Vec::new();
-        if let Some(ids) = inner.tombstone_target_index.get(target) {
-            for id in ids {
-                if seen.contains(id) {
-                    continue;
-                }
-                seen.push(id.clone());
-                if let Some(tombstone) = inner.tombstones.get(id) {
-                    return Some((tombstone.kind.clone(), tombstone.status, true, id.clone()));
-                }
-            }
-        }
-    } else {
-        for (id, tombstone) in &inner.tombstones {
-            if matches_id(id, target) {
-                return Some((tombstone.kind.clone(), tombstone.status, true, id.clone()));
-            }
-        }
-    }
     if let Some(session) = inner.sessions.get(target) {
         return Some((
             "session".into(),
@@ -4535,6 +4515,18 @@ fn target_state(
                     false,
                     session.windows[*index].id.as_str().to_owned(),
                 ));
+            }
+        }
+        let mut seen = Vec::new();
+        if let Some(ids) = inner.tombstone_target_index.get(target) {
+            for id in ids {
+                if seen.contains(id) {
+                    continue;
+                }
+                seen.push(id.clone());
+                if let Some(tombstone) = inner.tombstones.get(id) {
+                    return Some((tombstone.kind.clone(), tombstone.status, true, id.clone()));
+                }
             }
         }
         return None;
