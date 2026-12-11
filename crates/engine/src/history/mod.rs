@@ -659,6 +659,7 @@ fn put_journal_u64(bytes: &mut [u8], at: usize, value: u64) {
 }
 
 const JOURNAL_HEADER_FIELDS_BYTES: usize = 64;
+const JOURNAL_IO_BUFFER_BYTES: usize = 64 * 1024;
 
 fn encode_journal_header(header: JournalHeader) -> [u8; JOURNAL_HEADER_FIELDS_BYTES] {
     let mut bytes = [0; JOURNAL_HEADER_FIELDS_BYTES];
@@ -854,8 +855,10 @@ fn write_journal_index(
     entries: &[JournalIndexEntry],
 ) -> std::io::Result<()> {
     for entry in entries {
-        writer.write_all(&entry.offset.to_le_bytes())?;
-        writer.write_all(&entry.hash.to_le_bytes())?;
+        let mut bytes = [0; JOURNAL_INDEX_ENTRY_BYTES];
+        bytes[..8].copy_from_slice(&entry.offset.to_le_bytes());
+        bytes[8..].copy_from_slice(&entry.hash.to_le_bytes());
+        writer.write_all(&bytes)?;
     }
     Ok(())
 }
@@ -1087,8 +1090,12 @@ fn rebuild_journal(
         .map_err(|error| std::io::Error::other(error.to_string()))
         .and_then(|_| {
             let mut index_temporary = tempfile::NamedTempFile::new_in(cache)?;
-            write_journal_index(&mut index_temporary, &entries)?;
-            std::io::Write::flush(&mut index_temporary)?;
+            {
+                let mut writer =
+                    BufWriter::with_capacity(JOURNAL_IO_BUFFER_BYTES, &mut index_temporary);
+                write_journal_index(&mut writer, &entries)?;
+                std::io::Write::flush(&mut writer)?;
+            }
             index_temporary
                 .persist(&index_path)
                 .map_err(|error| std::io::Error::other(error.to_string()))?;
