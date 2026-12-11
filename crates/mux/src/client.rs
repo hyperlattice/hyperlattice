@@ -347,7 +347,34 @@ pub struct MuxClient {
     events: broadcast::Sender<Event>,
     outputs: Arc<OutputHub>,
     snapshots: watch::Sender<Option<Snapshot>>,
-    _read_task: tokio::task::JoinHandle<()>,
+    server_capabilities: Vec<String>,
+    read_task: tokio::task::JoinHandle<()>,
+}
+
+#[cfg(unix)]
+async fn connect_local_unix(socket: &Path, token: &str) -> Result<MuxClient> {
+    let stream = tokio::time::timeout(
+        std::time::Duration::from_millis(500),
+        tokio::net::UnixStream::connect(socket),
+    )
+    .await??;
+    let (reader, writer) = tokio::io::split(stream);
+    let transport = Transport {
+        reader: Box::new(reader),
+        writer: Box::new(writer),
+        _child: None,
+    };
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        MuxClient::connect_transport(transport, token),
+    )
+    .await?
+}
+
+impl Drop for MuxClient {
+    fn drop(&mut self) {
+        self.read_task.abort();
+    }
 }
 
 impl MuxClient {
@@ -356,6 +383,15 @@ impl MuxClient {
             ensure_server(root).await?;
         }
         let file = read_server_file(root).ok_or_else(|| eyre!("mux server is not running"))?;
+        #[cfg(unix)]
+        {
+            let socket = root.join("control.sock");
+            if socket.exists()
+                && let Ok(client) = connect_local_unix(&socket, &file.token).await
+            {
+                return Ok(client);
+            }
+        }
         Self::connect(&file.endpoint, &file.token).await
     }
 
@@ -415,6 +451,8 @@ impl MuxClient {
                         wire::CAPABILITY_OUTPUT_ZSTD.into(),
                         wire::CAPABILITY_OUTPUT_V2.into(),
                         wire::CAPABILITY_OUTPUT_V3.into(),
+                        wire::CAPABILITY_STREAM_RESUME.into(),
+                        wire::CAPABILITY_STREAM_BINARY.into(),
                         wire::CAPABILITY_SNAPSHOT_LZ4.into(),
                         wire::CAPABILITY_SNAPSHOT_ZSTD.into(),
                         wire::CAPABILITY_SNAPSHOT_DELTA.into(),
@@ -505,6 +543,16 @@ impl MuxClient {
                                 read_pending_inputs.lock().unwrap().remove(&sequence)
                         {
                             let _ = sender.send(false);
+                        }
+                    }
+                    wire::FRAME_STREAM_RESPONSE => {
+                        if let Some((request_id, capture)) =
+                            wire::decode_stream_response(&frame.payload)
+                        {
+                            let sender = read_pending.lock().unwrap().remove(&request_id);
+                            if let Some(sender) = sender {
+                                let _ = sender.send(Ok(Response::Capture(capture)));
+                            }
                         }
                     }
                     wire::FRAME_CAPTURE_BINARY => {
@@ -794,7 +842,8 @@ impl MuxClient {
             events,
             outputs,
             snapshots,
-            _read_task: read_task,
+            server_capabilities,
+            read_task,
         })
     }
 
@@ -821,6 +870,12 @@ impl MuxClient {
             }
             _ => Err(eyre!("unexpected mux ping response")),
         }
+    }
+
+    pub fn supports_capability(&self, capability: &str) -> bool {
+        self.server_capabilities
+            .iter()
+            .any(|server| server == capability)
     }
 
     pub async fn request(&self, op: Request) -> Result<Response> {

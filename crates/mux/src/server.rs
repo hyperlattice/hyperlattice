@@ -1,8 +1,9 @@
 use crate::journal::{EventJournal, EventJournalEntry, EventJournalOptions, journal_file};
 use crate::model::{
-    CaptureFormat, CommandSpec, DEFAULT_COLS, DEFAULT_ROWS, Event, Layout, PaneActivityInfo,
-    PaneId, PaneInfo, PaneStatus, Rect, SessionId, SessionInfo, SessionInspection, SplitAxis,
-    SplitDirection, WindowId, WindowInfo, WindowLayoutPreset, even_layout, layout_rects,
+    CaptureFormat, CommandSpec, DEFAULT_COLS, DEFAULT_ROWS, Event, Layout, NodeId, NodeInfo,
+    PaneActivityInfo, PaneId, PaneInfo, PaneStatus, Rect, SessionId, SessionInfo,
+    SessionInspection, SplitAxis, SplitDirection, WindowId, WindowInfo, WindowLayoutPreset,
+    even_layout, layout_rects,
 };
 use crate::render::{
     Snapshot, SnapshotPane, capture_html_limited, capture_text_limited, capture_vt_limited,
@@ -27,6 +28,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
+use tokio::io::{AsyncRead, AsyncWrite};
+#[cfg(unix)]
+use tokio::net::UnixListener;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, broadcast, mpsc, oneshot};
 use uuid::Uuid;
@@ -217,10 +221,30 @@ fn load_session_records(root: &Path) -> Vec<StoredSessionFile> {
     sessions
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum ResizePolicy {
+    #[default]
+    ActiveClient,
+    Smallest,
+    Fixed,
+}
+
+impl ResizePolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ActiveClient => "active-client",
+            Self::Smallest => "smallest",
+            Self::Fixed => "fixed",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ListenOptions {
     pub host: std::net::IpAddr,
     pub port: u16,
+    pub tailscale_auth: bool,
+    pub resize_policy: ResizePolicy,
 }
 
 impl Default for ListenOptions {
@@ -228,8 +252,154 @@ impl Default for ListenOptions {
         Self {
             host: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
             port: 0,
+            tailscale_auth: false,
+            resize_policy: ResizePolicy::ActiveClient,
         }
     }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct NodeOptions {
+    pub name: Option<String>,
+    pub tags: Vec<String>,
+}
+
+impl NodeOptions {
+    pub fn with_env_fallback(mut self) -> Self {
+        if self.name.is_none() {
+            self.name = std::env::var("HYPERLATTICE_NODE_NAME").ok();
+        }
+        if self.tags.is_empty()
+            && let Some(tags) = std::env::var("HYPERLATTICE_NODE_TAGS").ok()
+        {
+            self.tags = tags
+                .split(',')
+                .map(str::trim)
+                .filter(|tag| !tag.is_empty())
+                .map(str::to_owned)
+                .collect();
+        }
+        self
+    }
+}
+
+pub fn node_file(root: &Path) -> PathBuf {
+    root.join("node.json")
+}
+
+fn valid_node_name(name: &str) -> bool {
+    !name.is_empty() && name.chars().count() <= 64 && name.chars().all(|ch| !ch.is_control())
+}
+
+fn normalize_tags(tags: &[String]) -> Vec<String> {
+    let mut normalized = Vec::new();
+    for tag in tags {
+        let tag = tag.trim().to_ascii_lowercase();
+        if !tag.is_empty()
+            && tag.len() <= 64
+            && tag
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+            && !normalized.contains(&tag)
+        {
+            normalized.push(tag);
+        }
+    }
+    normalized.sort();
+    normalized
+}
+
+fn command_output_text(program: &str, args: &[&str]) -> Option<String> {
+    let output = std::process::Command::new(program)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    (!text.is_empty()).then_some(text)
+}
+
+pub fn default_node_name() -> String {
+    if let Some(name) = std::env::var_os("HYPERLATTICE_NODE_NAME")
+        .map(|value| value.to_string_lossy().trim().to_owned())
+        .filter(|name| valid_node_name(name))
+    {
+        return name;
+    }
+    if let Some(name) = std::env::var_os("HOSTNAME")
+        .map(|value| value.to_string_lossy().trim().to_owned())
+        .filter(|name| valid_node_name(name))
+    {
+        return name;
+    }
+    if cfg!(target_os = "macos")
+        && let Some(name) = command_output_text("scutil", &["--get", "LocalHostName"])
+            .filter(|name| valid_node_name(name))
+    {
+        return name;
+    }
+    if let Some(name) = command_output_text("hostname", &[]).filter(|name| valid_node_name(name)) {
+        return name;
+    }
+    if let Some(name) = std::env::var_os("COMPUTERNAME")
+        .map(|value| value.to_string_lossy().trim().to_owned())
+        .filter(|name| valid_node_name(name))
+    {
+        return name;
+    }
+    "node".into()
+}
+
+fn write_json_owner_only(path: &Path, value: &impl Serialize) -> Result<()> {
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_vec_pretty(value)?)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+    }
+    std::fs::rename(tmp, path)?;
+    Ok(())
+}
+
+pub fn load_or_create_node(root: &Path, options: NodeOptions) -> Result<NodeInfo> {
+    let options = options.with_env_fallback();
+    let path = node_file(root);
+    let stored = std::fs::read(&path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<NodeInfo>(&bytes).ok());
+    let mut node = stored.unwrap_or_else(|| NodeInfo {
+        id: NodeId::new(),
+        name: default_node_name(),
+        os: std::env::consts::OS.into(),
+        arch: std::env::consts::ARCH.into(),
+        tags: Vec::new(),
+    });
+    let original = node.clone();
+    if let Some(name) = options
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| valid_node_name(name))
+    {
+        node.name = name.to_owned();
+    }
+    if !options.tags.is_empty() {
+        node.tags = normalize_tags(&options.tags);
+    }
+    node.os = std::env::consts::OS.into();
+    node.arch = std::env::consts::ARCH.into();
+    let mut capability_tags = vec![node.os.clone(), node.arch.clone()];
+    capability_tags.extend(node.tags.iter().cloned());
+    node.tags = normalize_tags(&capability_tags);
+    if node != original || !path.exists() {
+        write_json_owner_only(&path, &node)?;
+    }
+    Ok(node)
 }
 
 pub async fn run_server(root: PathBuf, scrollback: usize) -> Result<()> {
@@ -251,8 +421,25 @@ pub async fn run_server_with_listen(
     scrollback: usize,
     listen: ListenOptions,
 ) -> Result<()> {
+    run_server_with_node(root, scrollback, listen, NodeOptions::default()).await
+}
+
+pub async fn run_server_with_node(
+    root: PathBuf,
+    scrollback: usize,
+    listen: ListenOptions,
+    node_options: NodeOptions,
+) -> Result<()> {
     detach_from_spawning_session();
-    run_server_with_idle_timeout(root, scrollback, listen, configured_idle_timeout()).await
+    run_server_inner(
+        root,
+        scrollback,
+        listen,
+        node_options,
+        configured_idle_timeout(),
+        EventJournalOptions::default(),
+    )
+    .await
 }
 
 #[doc(hidden)]
@@ -266,6 +453,7 @@ pub async fn run_server_with_idle_timeout(
         root,
         scrollback,
         listen,
+        NodeOptions::default(),
         idle_timeout,
         EventJournalOptions::default(),
     )
@@ -278,12 +466,30 @@ pub async fn run_server_with_event_journal(
     listen: ListenOptions,
     event_journal: EventJournalOptions,
 ) -> Result<()> {
+    run_server_with_node_and_event_journal(
+        root,
+        scrollback,
+        listen,
+        NodeOptions::default(),
+        event_journal,
+    )
+    .await
+}
+
+pub async fn run_server_with_node_and_event_journal(
+    root: PathBuf,
+    scrollback: usize,
+    listen: ListenOptions,
+    node_options: NodeOptions,
+    event_journal: EventJournalOptions,
+) -> Result<()> {
     event_journal.validate().map_err(|error| eyre!(error))?;
     detach_from_spawning_session();
     run_server_inner(
         root,
         scrollback,
         listen,
+        node_options,
         configured_idle_timeout(),
         event_journal,
     )
@@ -299,20 +505,53 @@ pub async fn run_server_with_idle_timeout_and_event_journal(
     event_journal: EventJournalOptions,
 ) -> Result<()> {
     event_journal.validate().map_err(|error| eyre!(error))?;
-    run_server_inner(root, scrollback, listen, idle_timeout, event_journal).await
+    run_server_inner(
+        root,
+        scrollback,
+        listen,
+        NodeOptions::default(),
+        idle_timeout,
+        event_journal,
+    )
+    .await
 }
 
 async fn run_server_inner(
     root: PathBuf,
     scrollback: usize,
     listen: ListenOptions,
+    node_options: NodeOptions,
     idle_timeout: Duration,
     event_journal: EventJournalOptions,
 ) -> Result<()> {
     std::fs::create_dir_all(&root)
         .with_context(|| format!("could not create {}", root.display()))?;
+    let node = load_or_create_node(&root, node_options)?;
     let listener = TcpListener::bind((listen.host, listen.port)).await?;
     let endpoint = format!("tcp://{}", listener.local_addr()?);
+    #[cfg(unix)]
+    let unix_socket = root.join("control.sock");
+    #[cfg(unix)]
+    let unix_listener = {
+        if unix_socket.exists() {
+            let _ = std::fs::remove_file(&unix_socket);
+        }
+        match UnixListener::bind(&unix_socket) {
+            Ok(listener) => {
+                use std::os::unix::fs::PermissionsExt as _;
+                let _ =
+                    std::fs::set_permissions(&unix_socket, std::fs::Permissions::from_mode(0o600));
+                Some(listener)
+            }
+            Err(error) => {
+                tracingless_eprintln(format_args!(
+                    "mux Unix socket unavailable at {}: {error}\n",
+                    unix_socket.display()
+                ));
+                None
+            }
+        }
+    };
     let file = ServerFile {
         pid: std::process::id(),
         endpoint: endpoint.clone(),
@@ -322,14 +561,20 @@ async fn run_server_inner(
     };
     let state = Arc::new(ServerState::new_with_event_journal(
         root.clone(),
-        endpoint,
-        file.token.clone(),
-        scrollback,
-        file.started,
-        idle_timeout,
+        ServerStateOptions {
+            endpoint,
+            token: file.token.clone(),
+            scrollback,
+            started: file.started,
+            node,
+            tailscale_auth: listen.tailscale_auth,
+            resize_policy: listen.resize_policy,
+            idle_timeout,
+        },
         event_journal,
     ));
     restore_sessions(&state);
+    let _ = state.memory_bytes();
     spawn_session_store_worker(Arc::clone(&state));
     write_server_file(&root, &file)?;
     spawn_idle_monitor(&state);
@@ -340,15 +585,47 @@ async fn run_server_inner(
         shutdown.notified().await;
         accept_state.persist_automations();
         let _ = std::fs::remove_file(server_file(&shutdown_root));
+        #[cfg(unix)]
+        let _ = std::fs::remove_file(shutdown_root.join("control.sock"));
         drop(accept_state);
     });
+    let tailscale_auth = listen.tailscale_auth;
     loop {
+        #[cfg(unix)]
+        if let Some(unix_listener) = unix_listener.as_ref() {
+            tokio::select! {
+                accepted = listener.accept() => {
+                    let (stream, peer_addr) = accepted?;
+                    stream.set_nodelay(true)?;
+                    let state = Arc::clone(&state);
+                    tokio::spawn(async move {
+                        if let Err(error) = handle_connection(stream, state, tailscale_auth, Some(peer_addr)).await {
+                            tracingless_eprintln(format_args!("mux client error: {error}\n"));
+                        }
+                    });
+                }
+                accepted = unix_listener.accept() => {
+                    let (stream, _) = accepted?;
+                    let state = Arc::clone(&state);
+                    tokio::spawn(async move {
+                        if let Err(error) = handle_connection(stream, state, tailscale_auth, None).await {
+                            tracingless_eprintln(format_args!("mux client error: {error}\n"));
+                        }
+                    });
+                }
+                () = state.shutdown.notified() => {
+                    break;
+                }
+            }
+            continue;
+        }
         tokio::select! {
             accepted = listener.accept() => {
-                let (stream, _) = accepted?;
+                let (stream, peer_addr) = accepted?;
+                stream.set_nodelay(true)?;
                 let state = Arc::clone(&state);
                 tokio::spawn(async move {
-                    if let Err(error) = handle_connection(stream, state).await {
+                    if let Err(error) = handle_connection(stream, state, tailscale_auth, Some(peer_addr)).await {
                         tracingless_eprintln(format_args!("mux client error: {error}\n"));
                     }
                 });
@@ -376,6 +653,8 @@ async fn run_server_inner(
         pane.close();
     }
     let _ = std::fs::remove_file(server_file(&root));
+    #[cfg(unix)]
+    let _ = std::fs::remove_file(root.join("control.sock"));
     Ok(())
 }
 
@@ -424,7 +703,15 @@ pub async fn start_detached(root: &Path) -> Result<u32> {
 }
 
 pub async fn start_detached_with_listen(root: &Path, listen: ListenOptions) -> Result<u32> {
-    start_detached_inner(root, listen, None).await
+    start_detached_with_node(root, listen, NodeOptions::default()).await
+}
+
+pub async fn start_detached_with_node(
+    root: &Path,
+    listen: ListenOptions,
+    node: NodeOptions,
+) -> Result<u32> {
+    start_detached_inner(root, listen, node, None).await
 }
 
 pub async fn start_detached_with_event_journal(
@@ -432,13 +719,24 @@ pub async fn start_detached_with_event_journal(
     listen: ListenOptions,
     event_journal: EventJournalOptions,
 ) -> Result<u32> {
+    start_detached_with_node_and_event_journal(root, listen, NodeOptions::default(), event_journal)
+        .await
+}
+
+pub async fn start_detached_with_node_and_event_journal(
+    root: &Path,
+    listen: ListenOptions,
+    node: NodeOptions,
+    event_journal: EventJournalOptions,
+) -> Result<u32> {
     event_journal.validate().map_err(|error| eyre!(error))?;
-    start_detached_inner(root, listen, Some(event_journal)).await
+    start_detached_inner(root, listen, node, Some(event_journal)).await
 }
 
 async fn start_detached_inner(
     root: &Path,
     listen: ListenOptions,
+    node: NodeOptions,
     event_journal: Option<EventJournalOptions>,
 ) -> Result<u32> {
     std::fs::create_dir_all(root)?;
@@ -470,6 +768,18 @@ async fn start_detached_inner(
             .arg(event_journal.capacity_events.to_string())
             .arg("--event-journal-bytes")
             .arg(event_journal.capacity_bytes.to_string());
+    }
+    if listen.tailscale_auth {
+        command.arg("--tailscale-auth");
+    }
+    command
+        .arg("--resize-policy")
+        .arg(listen.resize_policy.as_str());
+    if let Some(name) = node.name {
+        command.arg("--node-name").arg(name);
+    }
+    for tag in node.tags {
+        command.arg("--node-tag").arg(tag);
     }
     command
         .env("HYPERLATTICE_MUX_DETACHED", "1")
@@ -1349,6 +1659,183 @@ struct FormattedRowsCache {
     lines: Vec<bytes::Bytes>,
 }
 
+const STREAM_JOURNAL_BYTES: usize = 64 * 1024;
+
+#[derive(Default)]
+struct StreamJournal {
+    chunks: VecDeque<StreamJournalChunk>,
+    tail: bytes::BytesMut,
+    start: u64,
+    len: usize,
+    front_skip: usize,
+    enabled: bool,
+}
+
+std::thread_local! {
+    static OUTPUT_ZSTD_DECOMPRESSOR: std::cell::RefCell<
+        Option<zstd::bulk::Decompressor<'static>>,
+    > = const { std::cell::RefCell::new(None) };
+}
+
+fn decode_stream_journal_zstd(bytes: &[u8], len: usize) -> Option<Vec<u8>> {
+    OUTPUT_ZSTD_DECOMPRESSOR.with(|decompressor| {
+        let mut decompressor = decompressor.borrow_mut();
+        if decompressor.is_none() {
+            *decompressor = zstd::bulk::Decompressor::new().ok();
+        }
+        wire::decode_zstd_frame_with(decompressor.as_mut()?, bytes, len)
+    })
+}
+
+enum StreamJournalChunk {
+    Raw(Bytes),
+    Compressed { bytes: Bytes, len: usize },
+}
+
+impl StreamJournalChunk {
+    fn len(&self) -> usize {
+        match self {
+            Self::Raw(bytes) => bytes.len(),
+            Self::Compressed { len, .. } => *len,
+        }
+    }
+
+    fn compressed_or_raw(bytes: Bytes) -> Self {
+        if bytes.len() >= 2048 {
+            let compressed =
+                with_compressed_zstd_block(&bytes, OUTPUT_ZSTD_COMPRESSION_LEVEL, |compressed| {
+                    (compressed.len() * 4 < bytes.len() * 3)
+                        .then(|| Bytes::copy_from_slice(compressed))
+                })
+                .flatten();
+            if let Some(compressed) = compressed {
+                return Self::Compressed {
+                    bytes: compressed,
+                    len: bytes.len(),
+                };
+            }
+        }
+        Self::Raw(bytes)
+    }
+
+    fn bytes_after(&self, skip: usize) -> Option<Bytes> {
+        match self {
+            Self::Raw(bytes) => (skip < bytes.len()).then(|| bytes.slice(skip..)),
+            Self::Compressed { bytes, len } => {
+                if skip >= *len {
+                    return None;
+                }
+                decode_stream_journal_zstd(bytes, *len)
+                    .map(|decoded| Bytes::from(decoded).slice(skip..))
+            }
+        }
+    }
+}
+
+impl StreamJournal {
+    fn enable(&mut self, start: u64) {
+        if !self.enabled {
+            self.enabled = true;
+            self.start = start;
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn flush_tail(&mut self) {
+        if !self.tail.is_empty() {
+            self.chunks.push_back(StreamJournalChunk::compressed_or_raw(
+                self.tail.split().freeze(),
+            ));
+        }
+    }
+
+    fn push(&mut self, start: u64, bytes: &[u8]) {
+        const INLINE_CHUNK_BYTES: usize = 1024;
+        const TAIL_BLOCK_BYTES: usize = 4096;
+
+        if !self.enabled || bytes.is_empty() {
+            return;
+        }
+        let len = bytes.len();
+        if self.len == 0 {
+            self.start = start;
+        } else if self.start + self.len as u64 != start {
+            self.chunks.clear();
+            self.tail.clear();
+            self.len = 0;
+            self.front_skip = 0;
+            self.start = start;
+        }
+        if len < INLINE_CHUNK_BYTES {
+            self.tail.extend_from_slice(bytes);
+            if self.tail.len() >= TAIL_BLOCK_BYTES {
+                self.flush_tail();
+            }
+        } else {
+            self.flush_tail();
+            self.chunks.push_back(StreamJournalChunk::compressed_or_raw(
+                Bytes::copy_from_slice(bytes),
+            ));
+        }
+        self.len += len;
+        if self.len <= STREAM_JOURNAL_BYTES {
+            return;
+        }
+        let excess = self.len - STREAM_JOURNAL_BYTES;
+        self.len -= excess;
+        self.start += excess as u64;
+        let mut skip = self.front_skip + excess;
+        while let Some(front) = self.chunks.front() {
+            let front_len = front.len();
+            if front_len > skip {
+                break;
+            }
+            skip -= front_len;
+            self.chunks.pop_front();
+        }
+        if self.chunks.is_empty() {
+            self.front_skip = 0;
+            let drop_len = skip.min(self.tail.len());
+            let _ = self.tail.split_to(drop_len);
+        } else {
+            self.front_skip = skip;
+        }
+    }
+
+    fn available_from(&self, end: u64) -> u64 {
+        if self.len == 0 { end } else { self.start }
+    }
+
+    fn parts_after(&self, after: u64) -> Vec<Bytes> {
+        let mut skip = after
+            .saturating_sub(self.start)
+            .saturating_add(self.front_skip as u64);
+        let mut parts = Vec::new();
+        for chunk in &self.chunks {
+            let chunk_len = chunk.len() as u64;
+            if skip >= chunk_len {
+                skip -= chunk_len;
+                continue;
+            }
+            let index = skip as usize;
+            skip = 0;
+            if let Some(bytes) = chunk.bytes_after(index) {
+                parts.push(bytes);
+            }
+        }
+        if !self.tail.is_empty() {
+            let tail_len = self.tail.len() as u64;
+            if skip < tail_len {
+                parts.push(Bytes::copy_from_slice(&self.tail[skip as usize..]));
+            }
+        }
+        parts
+    }
+}
+
 struct PaneCore {
     parser: vt100::Parser<PaneCallbacks>,
     status: PaneStatus,
@@ -1603,6 +2090,13 @@ impl<T> PaneMutex<T> {
 }
 
 #[derive(Clone)]
+struct OutputSendTarget {
+    sender: mpsc::Sender<Frame>,
+    lz4: bool,
+    zstd: bool,
+    v2: bool,
+}
+
 struct OutputSubscriber {
     id: String,
     sender: mpsc::Sender<Frame>,
@@ -1610,6 +2104,8 @@ struct OutputSubscriber {
     zstd: bool,
     v2: bool,
     v3: bool,
+    rows: Option<u16>,
+    cols: Option<u16>,
 }
 
 const OUTPUT_JOURNAL_BYTES: usize = 64 * 1024;
@@ -1746,6 +2242,7 @@ struct PaneHandle {
     output_subscriber_count: AtomicUsize,
     output_batch_pending: AtomicBool,
     output_pooled: bool,
+    stream_journal: PaneMutex<StreamJournal>,
     output_journal: Mutex<OutputJournal>,
     output_offset: AtomicU64,
 }
@@ -2007,7 +2504,9 @@ impl PaneHandle {
         let offset = self
             .output_offset
             .fetch_add(bytes.len() as u64, Ordering::SeqCst);
-        if self.output_subscriber_count.load(Ordering::Relaxed) == 0 {
+        if self.output_subscriber_count.load(Ordering::Relaxed) == 0
+            && !self.stream_journal.lock().unwrap().enabled
+        {
             return;
         }
         let mut publish_direct = false;
@@ -2071,8 +2570,23 @@ impl PaneHandle {
         u32::try_from(subscribers.len()).unwrap_or(u32::MAX)
     }
 
-    fn subscribe_output(&self, outgoing: OutputSubscriber) {
+    fn subscribe_output(&self, mut outgoing: OutputSubscriber) {
+        self.stream_journal
+            .lock()
+            .unwrap()
+            .enable(self.output_offset.load(Ordering::SeqCst));
         let mut subscribers = self.output_subscribers.lock().unwrap();
+        if let Some(existing) = subscribers
+            .iter()
+            .find(|subscriber| subscriber.id == outgoing.id)
+        {
+            if outgoing.rows.is_none() {
+                outgoing.rows = existing.rows;
+            }
+            if outgoing.cols.is_none() {
+                outgoing.cols = existing.cols;
+            }
+        }
         subscribers
             .retain(|subscriber| !subscriber.sender.is_closed() && subscriber.id != outgoing.id);
         subscribers.push(outgoing);
@@ -2080,9 +2594,70 @@ impl PaneHandle {
             .store(subscribers.len(), Ordering::Relaxed);
     }
 
+    fn note_client_size(&self, client: &str, rows: u16, cols: u16) -> (u16, u16) {
+        let mut subscribers = self.output_subscribers.lock().unwrap();
+        subscribers.retain(|subscriber| !subscriber.sender.is_closed());
+        for subscriber in subscribers.iter_mut() {
+            if subscriber.id == client {
+                subscriber.rows = Some(rows);
+                subscriber.cols = Some(cols);
+            }
+        }
+        let mut smallest = (rows, cols);
+        for subscriber in subscribers.iter() {
+            if let (Some(rows), Some(cols)) = (subscriber.rows, subscriber.cols) {
+                smallest.0 = smallest.0.min(rows);
+                smallest.1 = smallest.1.min(cols);
+            }
+        }
+        smallest
+    }
+
+    fn remove_output_client(&self, client: &str) -> bool {
+        let mut subscribers = self.output_subscribers.lock().unwrap();
+        let before = subscribers.len();
+        subscribers.retain(|subscriber| subscriber.id != client);
+        before != subscribers.len()
+    }
+
+    fn smallest_subscribed_size(&self) -> Option<(u16, u16)> {
+        let mut subscribers = self.output_subscribers.lock().unwrap();
+        subscribers.retain(|subscriber| !subscriber.sender.is_closed());
+        let mut smallest = None::<(u16, u16)>;
+        for subscriber in subscribers.iter() {
+            if let (Some(rows), Some(cols)) = (subscriber.rows, subscriber.cols) {
+                smallest = Some(match smallest {
+                    Some((min_rows, min_cols)) => (min_rows.min(rows), min_cols.min(cols)),
+                    None => (rows, cols),
+                });
+            }
+        }
+        smallest
+    }
+
+    fn resize_for_client(
+        &self,
+        policy: ResizePolicy,
+        client: &str,
+        rows: u16,
+        cols: u16,
+    ) -> Result<()> {
+        let smallest = self.note_client_size(client, rows, cols);
+        let target = match policy {
+            ResizePolicy::ActiveClient => (rows, cols),
+            ResizePolicy::Smallest => smallest,
+            ResizePolicy::Fixed => {
+                let core = self.core.lock().unwrap();
+                (core.rows, core.cols)
+            }
+        };
+        self.resize(target.0, target.1)
+    }
+
     /// Sends terminal output to subscribers. Callers must hold `output_lock` so
     /// stream resynchronization cannot interleave a baseline with live output.
     fn publish_output_locked(&self, bytes: &[u8], offset: u64) {
+        self.stream_journal.lock().unwrap().push(offset, bytes);
         let mut subscribers = self.output_subscribers.lock().unwrap();
         subscribers.retain(|subscriber| !subscriber.sender.is_closed());
         self.output_subscriber_count
@@ -2185,7 +2760,15 @@ impl PaneHandle {
                 }
             }
         }
-        let senders = subscribers.clone();
+        let senders = subscribers
+            .iter()
+            .map(|subscriber| OutputSendTarget {
+                sender: subscriber.sender.clone(),
+                lz4: subscriber.lz4,
+                zstd: subscriber.zstd,
+                v2: subscriber.v2,
+            })
+            .collect::<Vec<_>>();
         drop(subscribers);
         for subscriber in senders {
             // Keep one bulk slot available so the lossless end-of-stream frame does not
@@ -2538,6 +3121,9 @@ impl Inner {
         }
     }
 }
+
+type TailscaleIdentityCache =
+    Mutex<HashMap<std::net::IpAddr, (std::time::Instant, std::result::Result<String, String>)>>;
 
 struct AttachmentSize {
     session: SessionId,
@@ -2955,8 +3541,20 @@ fn finish_pane_output(state: &Arc<ServerState>, handle: &Arc<PaneHandle>, pane: 
     drop(output);
 }
 
+struct ServerStateOptions {
+    endpoint: String,
+    token: String,
+    scrollback: usize,
+    started: chrono::DateTime<chrono::Utc>,
+    node: NodeInfo,
+    tailscale_auth: bool,
+    resize_policy: ResizePolicy,
+    idle_timeout: Duration,
+}
+
 pub struct ServerState {
     root: PathBuf,
+    node: NodeInfo,
     inner: RwLock<Inner>,
     automations: Arc<RwLock<BTreeMap<String, crate::wire::AutomationInfo>>>,
     automation_inflight: Arc<AtomicUsize>,
@@ -2964,10 +3562,13 @@ pub struct ServerState {
     shutdown: Arc<Notify>,
     endpoint: String,
     token: String,
+    tailscale_auth: bool,
+    resize_policy: ResizePolicy,
     scrollback: usize,
     started: chrono::DateTime<chrono::Utc>,
     clipboard: SharedClipboard,
     persisted_revisions: Mutex<HashMap<SessionId, u64>>,
+    session_info_revision_cache: Mutex<HashMap<SessionId, (u64, u64)>>,
     persist_lock: Mutex<()>,
     persist_notify: Notify,
     event_journal: Mutex<EventJournal>,
@@ -2982,6 +3583,9 @@ pub struct ServerState {
     pane_reaper: std::sync::mpsc::Sender<PaneReaperRegistration>,
     #[cfg(unix)]
     output_queue: PaneOutputHub,
+    memory_cache: Arc<Mutex<Option<(std::time::Instant, u64)>>>,
+    memory_refreshing: Arc<AtomicBool>,
+    tailscale_identities: TailscaleIdentityCache,
     runtime: Option<tokio::runtime::Handle>,
 }
 
@@ -3188,19 +3792,21 @@ fn configured_idle_timeout() -> Duration {
 }
 
 impl ServerState {
+    #[cfg(test)]
+    fn new(root: PathBuf, options: ServerStateOptions) -> Self {
+        Self::new_with_event_journal(root, options, EventJournalOptions::default())
+    }
+
     fn new_with_event_journal(
         root: PathBuf,
-        endpoint: String,
-        token: String,
-        scrollback: usize,
-        started: chrono::DateTime<chrono::Utc>,
-        idle_timeout: Duration,
+        options: ServerStateOptions,
         event_journal_options: EventJournalOptions,
     ) -> Self {
         let (events, _) = broadcast::channel(1024);
         let automations = load_automations(&root);
         Self {
             root: root.clone(),
+            node: options.node,
             inner: RwLock::new(Inner {
                 sessions: HashMap::new(),
                 session_target_index: SessionTargetIndex::default(),
@@ -3215,12 +3821,15 @@ impl ServerState {
             automation_inflight: Arc::new(AtomicUsize::new(0)),
             events,
             shutdown: Arc::new(Notify::new()),
-            endpoint,
-            token,
-            scrollback,
-            started,
+            endpoint: options.endpoint,
+            token: options.token,
+            tailscale_auth: options.tailscale_auth,
+            resize_policy: options.resize_policy,
+            scrollback: options.scrollback,
+            started: options.started,
             clipboard: Arc::new(RwLock::new(ClipboardStore::default())),
             persisted_revisions: Mutex::new(HashMap::new()),
+            session_info_revision_cache: Mutex::new(HashMap::new()),
             persist_lock: Mutex::new(()),
             persist_notify: Notify::new(),
             event_journal: Mutex::new(EventJournal::open_with_options(
@@ -3228,7 +3837,7 @@ impl ServerState {
                 event_journal_options,
             )),
             idle_schedule: IdleSchedule::default(),
-            idle_timeout,
+            idle_timeout: options.idle_timeout,
             snapshot_epoch: Arc::new(AtomicU64::new(1)),
             snapshot_frames: Mutex::new(HashMap::new()),
             completion_waiters: Mutex::new(CompletionWaiters::default()),
@@ -3238,6 +3847,9 @@ impl ServerState {
             pane_reaper: spawn_pane_reaper(),
             #[cfg(unix)]
             output_queue: spawn_pane_output_workers(),
+            memory_cache: Arc::new(Mutex::new(None)),
+            memory_refreshing: Arc::new(AtomicBool::new(false)),
+            tailscale_identities: Mutex::new(HashMap::new()),
             runtime: tokio::runtime::Handle::try_current().ok(),
         }
     }
@@ -3585,32 +4197,67 @@ impl ServerState {
         }
     }
 
+    fn memory_bytes(&self) -> Option<u64> {
+        const MEMORY_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(1);
+        let now = std::time::Instant::now();
+        let cached = *self.memory_cache.lock().unwrap();
+        if let Some((at, bytes)) = cached
+            && now.duration_since(at) < MEMORY_CACHE_TTL
+        {
+            return Some(bytes);
+        }
+        if self
+            .memory_refreshing
+            .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            let cache = Arc::clone(&self.memory_cache);
+            let refreshing = Arc::clone(&self.memory_refreshing);
+            std::thread::spawn(move || {
+                if let Some(bytes) = rss_bytes() {
+                    *cache.lock().unwrap() = Some((std::time::Instant::now(), bytes));
+                }
+                refreshing.store(false, Ordering::Relaxed);
+            });
+        }
+        cached.map(|(_, bytes)| bytes)
+    }
+
     fn status(&self) -> ServerStatus {
+        let memory_bytes = self.memory_bytes();
         let inner = self.inner.read().unwrap();
         let journal = self.event_journal.lock().unwrap();
+        let mut capabilities = vec![
+            "pane_scrollback".into(),
+            "conditional_capture".into(),
+            "tail_capture".into(),
+            "node_identity".into(),
+            "session_restore".into(),
+            "event_journal".into(),
+            "event_sync".into(),
+            wire::CAPABILITY_CONDITIONAL_SESSION_LISTS.into(),
+            wire::CAPABILITY_STREAM_ATTACH.into(),
+            "conditional_session_inspection".into(),
+            "conditional_clipboard".into(),
+            "conditional_automation_lists".into(),
+            "conditional_pane_inspection".into(),
+            "program_status".into(),
+            "pane_status_fanin".into(),
+            "resize_policies".into(),
+            "pane_activity_events".into(),
+            wire::CAPABILITY_SNAPSHOT_LZ4.into(),
+            wire::CAPABILITY_SNAPSHOT_ZSTD.into(),
+            wire::CAPABILITY_SNAPSHOT_DELTA.into(),
+            wire::CAPABILITY_CAPTURE_ZSTD.into(),
+            wire::CAPABILITY_EVENT_BATCH_ZSTD.into(),
+        ];
+        if self.tailscale_auth {
+            capabilities.push(wire::CAPABILITY_TAILSCALE_AUTH.into());
+        }
         ServerStatus {
             version: env!("CARGO_PKG_VERSION").into(),
-            capabilities: vec![
-                "pane_scrollback".into(),
-                "conditional_capture".into(),
-                "tail_capture".into(),
-                "session_restore".into(),
-                "event_journal".into(),
-                "event_sync".into(),
-                "conditional_session_lists".into(),
-                "conditional_session_inspection".into(),
-                "conditional_clipboard".into(),
-                "conditional_automation_lists".into(),
-                "conditional_pane_inspection".into(),
-                "program_status".into(),
-                "pane_status_fanin".into(),
-                "pane_activity_events".into(),
-                wire::CAPABILITY_SNAPSHOT_LZ4.into(),
-                wire::CAPABILITY_SNAPSHOT_ZSTD.into(),
-                wire::CAPABILITY_SNAPSHOT_DELTA.into(),
-                wire::CAPABILITY_CAPTURE_ZSTD.into(),
-                wire::CAPABILITY_EVENT_BATCH_ZSTD.into(),
-            ],
+            capabilities,
+            node: Some(self.node.clone()),
             pid: std::process::id(),
             endpoint: self.endpoint.clone(),
             os: std::env::consts::OS.into(),
@@ -3629,7 +4276,8 @@ impl ServerState {
                     })
                     .count(),
             ),
-            memory_bytes: rss_bytes(),
+            memory_bytes,
+            resize_policy: Some(self.resize_policy.as_str().into()),
             started: self.started,
             event_journal: Some(EventJournalStatus {
                 oldest_sequence: journal.oldest_sequence(),
@@ -3982,7 +4630,7 @@ fn rss_bytes() -> Option<u64> {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct ClientCapabilities {
     output_lz4: bool,
     output_zstd: bool,
@@ -3994,6 +4642,7 @@ struct ClientCapabilities {
     capture_zstd: bool,
     capture_binary: bool,
     event_batch_zstd: bool,
+    stream_binary: bool,
 }
 
 impl ClientCapabilities {
@@ -4029,12 +4678,115 @@ impl ClientCapabilities {
             event_batch_zstd: capabilities
                 .iter()
                 .any(|capability| capability == wire::CAPABILITY_EVENT_BATCH_ZSTD),
+            stream_binary: capabilities
+                .iter()
+                .any(|capability| capability == wire::CAPABILITY_STREAM_BINARY),
         }
     }
 }
 
-async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result<()> {
-    stream.set_nodelay(true)?;
+fn tailscale_mesh_ip(ip: &std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(ip) => tailscale_mesh_ipv4(ip),
+        std::net::IpAddr::V6(ip) => {
+            ip.to_ipv4_mapped()
+                .as_ref()
+                .is_some_and(tailscale_mesh_ipv4)
+                || ip.segments()[..3] == [0xfd7a, 0x115c, 0xa1e0]
+        }
+    }
+}
+
+fn tailscale_mesh_ipv4(ip: &std::net::Ipv4Addr) -> bool {
+    ip.octets()[0] == 100 && (ip.octets()[1] & 0xc0) == 64
+}
+
+fn parse_tailscale_whois(bytes: &[u8]) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    value
+        .get("UserProfile")
+        .and_then(|profile| profile.get("LoginName"))
+        .and_then(|login| login.as_str())
+        .or_else(|| {
+            value
+                .get("Node")
+                .and_then(|node| node.get("Name"))
+                .and_then(|name| name.as_str())
+        })
+        .map(str::trim)
+        .filter(|identity| !identity.is_empty())
+        .map(str::to_owned)
+}
+
+fn tailscale_binary() -> PathBuf {
+    for candidate in [
+        "/opt/homebrew/bin/tailscale",
+        "/usr/local/bin/tailscale",
+        "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+    ] {
+        let path = PathBuf::from(candidate);
+        if path.exists() {
+            return path;
+        }
+    }
+    "tailscale".into()
+}
+
+async fn tailscale_whois(ip: std::net::IpAddr) -> Result<String> {
+    static WHOIS_PERMITS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+    let _permit = WHOIS_PERMITS
+        .acquire()
+        .await
+        .map_err(|_| eyre!("tailscale whois concurrency limiter closed"))?;
+    let query = tokio::process::Command::new(tailscale_binary())
+        .args(["whois", "--json", &ip.to_string()])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .output();
+    let output = tokio::time::timeout(std::time::Duration::from_millis(1500), query)
+        .await
+        .map_err(|_| eyre!("tailscale whois timed out"))??;
+    if !output.status.success() {
+        bail!(
+            "tailscale whois failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    parse_tailscale_whois(&output.stdout)
+        .ok_or_else(|| eyre!("tailscale whois did not identify {ip}"))
+}
+
+async fn tailscale_identity(state: &ServerState, ip: std::net::IpAddr) -> Result<String> {
+    const POSITIVE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+    const NEGATIVE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+    if let Some((at, cached)) = state.tailscale_identities.lock().unwrap().get(&ip).cloned() {
+        let ttl = if cached.is_ok() {
+            POSITIVE_TTL
+        } else {
+            NEGATIVE_TTL
+        };
+        if at.elapsed() < ttl {
+            return cached.map_err(|error| eyre!(error));
+        }
+    }
+    let result = tailscale_whois(ip).await.map_err(|error| error.to_string());
+    let mut cache = state.tailscale_identities.lock().unwrap();
+    if cache.len() >= 256 {
+        cache.clear();
+    }
+    cache.insert(ip, (std::time::Instant::now(), result.clone()));
+    result.map_err(|error| eyre!(error))
+}
+
+async fn handle_connection<T>(
+    stream: T,
+    state: Arc<ServerState>,
+    tailscale_auth: bool,
+    peer_addr: Option<SocketAddr>,
+) -> Result<()>
+where
+    T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let (mut reader, mut writer) = tokio::io::split(stream);
     const MAX_HELLO_FRAME: usize = 16 * 1024;
     let hello_frame = tokio::time::timeout(
@@ -4048,8 +4800,18 @@ async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result
         bail!("first frame was not hello");
     }
     let hello: wire::Hello = hello_frame.parse_json()?;
+    let mut auth_method = "token";
+    let mut tailscale_identity_value = None::<String>;
     if hello.token != state.token {
-        bail!("bad mux server token");
+        let tailscale_peer = peer_addr
+            .map(|address| address.ip())
+            .is_some_and(|ip| tailscale_auth && tailscale_mesh_ip(&ip));
+        if !tailscale_peer {
+            bail!("bad mux server token");
+        }
+        let ip = peer_addr.expect("tailscale peer address").ip();
+        tailscale_identity_value = Some(tailscale_identity(&state, ip).await?);
+        auth_method = "tailscale";
     }
     if hello.protocol != crate::model::PROTOCOL_VERSION {
         bail!("unsupported mux protocol {}", hello.protocol);
@@ -4061,27 +4823,39 @@ async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result
         None,
         None,
         None,
-        serde_json::json!({"client": client_id}),
+        serde_json::json!({
+            "client": client_id,
+            "auth": auth_method,
+            "tailscale_identity": tailscale_identity_value,
+        }),
     );
+    let mut server_capabilities = vec![
+        wire::CAPABILITY_SNAPSHOT_LZ4.into(),
+        wire::CAPABILITY_SNAPSHOT_ZSTD.into(),
+        wire::CAPABILITY_SNAPSHOT_DELTA.into(),
+        wire::CAPABILITY_CAPTURE_ZSTD.into(),
+        wire::CAPABILITY_CAPTURE_BINARY.into(),
+        wire::CAPABILITY_OUTPUT_LZ4.into(),
+        wire::CAPABILITY_OUTPUT_ZSTD.into(),
+        wire::CAPABILITY_OUTPUT_V2.into(),
+        wire::CAPABILITY_OUTPUT_V3.into(),
+        wire::CAPABILITY_INPUT_V2.into(),
+        wire::CAPABILITY_INPUT_LZ4.into(),
+        wire::CAPABILITY_EVENT_BATCH_ZSTD.into(),
+        wire::CAPABILITY_STREAM_RESUME.into(),
+        wire::CAPABILITY_STREAM_BINARY.into(),
+        wire::CAPABILITY_CONDITIONAL_SESSION_LISTS.into(),
+        wire::CAPABILITY_STREAM_ATTACH.into(),
+    ];
+    if tailscale_auth {
+        server_capabilities.push(wire::CAPABILITY_TAILSCALE_AUTH.into());
+    }
     let ok = Frame::json(
         wire::FRAME_HELLO_OK,
         &wire::HelloOk {
             protocol: crate::model::PROTOCOL_VERSION,
             server: env!("CARGO_PKG_VERSION").into(),
-            capabilities: vec![
-                wire::CAPABILITY_SNAPSHOT_LZ4.into(),
-                wire::CAPABILITY_SNAPSHOT_ZSTD.into(),
-                wire::CAPABILITY_SNAPSHOT_DELTA.into(),
-                wire::CAPABILITY_CAPTURE_ZSTD.into(),
-                wire::CAPABILITY_CAPTURE_BINARY.into(),
-                wire::CAPABILITY_OUTPUT_LZ4.into(),
-                wire::CAPABILITY_OUTPUT_ZSTD.into(),
-                wire::CAPABILITY_OUTPUT_V2.into(),
-                wire::CAPABILITY_OUTPUT_V3.into(),
-                wire::CAPABILITY_INPUT_V2.into(),
-                wire::CAPABILITY_INPUT_LZ4.into(),
-                wire::CAPABILITY_EVENT_BATCH_ZSTD.into(),
-            ],
+            capabilities: server_capabilities,
         },
     )?;
     wire::write_frame(&mut writer, &ok).await?;
@@ -4120,11 +4894,22 @@ async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result
         match frame.kind {
             wire::FRAME_REQUEST => {
                 let envelope: RequestEnvelope = frame.parse_json()?;
-                if matches!(envelope.op, Request::Ping) {
-                    let response = ResponseEnvelope::ok(envelope.request_id, Response::Pong);
-                    if let Ok(frame) = Frame::json(wire::FRAME_RESPONSE, &response) {
-                        let _ = control_outgoing.send(frame).await;
-                    }
+                if matches!(envelope.op, Request::Ping | Request::StreamPane { .. }) {
+                    let result = handle_request(
+                        Arc::clone(&state),
+                        envelope.op,
+                        bulk_outgoing.clone(),
+                        client_id.clone(),
+                        capabilities,
+                    )
+                    .await;
+                    send_response_frame(
+                        control_outgoing.clone(),
+                        capabilities,
+                        envelope.request_id,
+                        result,
+                    )
+                    .await;
                     continue;
                 }
                 let state = Arc::clone(&state);
@@ -4132,33 +4917,21 @@ async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result
                 let control_outgoing = control_outgoing.clone();
                 let client_id = client_id.clone();
                 tokio::spawn(async move {
-                    let mut response = match handle_request(
+                    let result = handle_request(
                         state,
                         envelope.op,
                         bulk_outgoing,
                         client_id.clone(),
                         capabilities,
                     )
-                    .await
-                    {
-                        Ok(response) => ResponseEnvelope::ok(envelope.request_id, response),
-                        Err(error) => {
-                            ResponseEnvelope::error(envelope.request_id, error.to_string())
-                        }
-                    };
-                    let binary_capture = capabilities
-                        .capture_binary
-                        .then(|| response.response.as_mut().and_then(extract_binary_capture));
-                    if let Some(Some(bytes)) = binary_capture {
-                        let frame = Frame {
-                            kind: wire::FRAME_CAPTURE_BINARY,
-                            payload: wire::encode_capture_binary(envelope.request_id, &bytes),
-                        };
-                        let _ = control_outgoing.send(frame).await;
-                    }
-                    if let Ok(frame) = Frame::json(wire::FRAME_RESPONSE, &response) {
-                        let _ = control_outgoing.send(frame).await;
-                    }
+                    .await;
+                    send_response_frame(
+                        control_outgoing,
+                        capabilities,
+                        envelope.request_id,
+                        result,
+                    )
+                    .await;
                 });
             }
             wire::FRAME_INPUT => {
@@ -4221,6 +4994,7 @@ async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result
     drop(bulk_outgoing);
     writer_task.abort();
     let _ = writer_task.await;
+    remove_client_output_subscriptions(&state, &client_id);
     state.event_for(
         "client_disconnected",
         None,
@@ -4265,6 +5039,55 @@ fn request_updates_session_store(op: &Request) -> bool {
     )
 }
 
+async fn send_response_frame(
+    outgoing: mpsc::Sender<Frame>,
+    capabilities: ClientCapabilities,
+    request_id: u64,
+    result: Result<Response>,
+) {
+    let mut response = match result {
+        Ok(response) => ResponseEnvelope::ok(request_id, response),
+        Err(error) => ResponseEnvelope::error(request_id, error.to_string()),
+    };
+    if capabilities.stream_binary
+        && let Some(Response::Capture(capture)) = response.response.as_ref()
+        && capture.output_offset.is_some()
+        && capture.available_from.is_some()
+        && let Some(frame) = wire::encode_stream_response(request_id, capture)
+    {
+        let _ = outgoing.send(frame).await;
+        return;
+    }
+    let binary_capture = capabilities
+        .capture_binary
+        .then(|| response.response.as_mut().and_then(extract_binary_capture));
+    if let Some(Some(bytes)) = binary_capture {
+        let frame = Frame {
+            kind: wire::FRAME_CAPTURE_BINARY,
+            payload: wire::encode_capture_binary(request_id, &bytes),
+        };
+        let _ = outgoing.send(frame).await;
+    }
+    if let Ok(frame) = Frame::json(wire::FRAME_RESPONSE, &response) {
+        let _ = outgoing.send(frame).await;
+    }
+}
+
+fn remove_client_output_subscriptions(state: &Arc<ServerState>, client_id: &str) {
+    let panes: Vec<Arc<PaneHandle>> = {
+        let inner = state.inner.read().unwrap();
+        inner.panes.values().cloned().collect()
+    };
+    for pane in panes {
+        if pane.remove_output_client(client_id)
+            && state.resize_policy == ResizePolicy::Smallest
+            && let Some((rows, cols)) = pane.smallest_subscribed_size()
+        {
+            let _ = pane.resize(rows, cols);
+        }
+    }
+}
+
 const BINARY_CAPTURE_MIN_BYTES: usize = 1024;
 
 fn extract_binary_capture(response: &mut Response) -> Option<Bytes> {
@@ -4305,13 +5128,15 @@ async fn handle_request_inner(
     client_id: String,
     capabilities: ClientCapabilities,
 ) -> Result<Response> {
-    let output_subscriber = || OutputSubscriber {
+    let output_subscriber = |rows: Option<u16>, cols: Option<u16>| OutputSubscriber {
         id: client_id.clone(),
         sender: outgoing.clone(),
         lz4: capabilities.output_lz4,
         zstd: capabilities.output_zstd,
         v2: capabilities.output_v2,
         v3: capabilities.output_v3,
+        rows,
+        cols,
     };
     match op {
         Request::Ping => Ok(Response::Pong),
@@ -4327,7 +5152,9 @@ async fn handle_request_inner(
             window_label,
             spawn,
         } => {
-            let stream_output = spawn.stream_output.then(&output_subscriber);
+            let stream_output = spawn
+                .stream_output
+                .then(|| output_subscriber(spawn.rows, spawn.cols));
             new_session(&state, label, window_label, spawn, stream_output)
                 .map(Response::CreatedSession)
         }
@@ -4360,7 +5187,9 @@ async fn handle_request_inner(
             focus,
             spawn,
         } => {
-            let stream_output = spawn.stream_output.then(&output_subscriber);
+            let stream_output = spawn
+                .stream_output
+                .then(|| output_subscriber(spawn.rows, spawn.cols));
             create_pane(
                 &state,
                 session,
@@ -4517,7 +5346,7 @@ async fn handle_request_inner(
             cols,
         } => {
             let pane = resolve_pane(&state, Some(&pane), session.as_deref())?;
-            pane.resize(rows, cols)?;
+            pane.resize_for_client(state.resize_policy, &client_id, rows, cols)?;
             Ok(Response::Done)
         }
         Request::ResizeSplit {
@@ -4609,16 +5438,20 @@ async fn handle_request_inner(
         Request::StreamPane {
             pane,
             session,
+            rows,
+            cols,
             compressed,
             since_output_offset,
+            after,
         } => stream_pane(
             &state,
             &pane,
             session.as_deref(),
-            output_subscriber(),
+            output_subscriber(rows, cols),
             compressed,
             capabilities.capture_zstd,
             since_output_offset,
+            after,
         )
         .map(Response::Capture),
         Request::AutomationAdd {
@@ -4951,6 +5784,7 @@ fn spawn_process_with_id(
         }
     });
     let read_input = input.clone();
+    let journal_output = stream_output.is_some();
     let output_subscribers: Vec<_> = stream_output.into_iter().collect();
     let output_subscriber_count = output_subscribers.len();
     let handle = Arc::new(PaneHandle {
@@ -4995,9 +5829,13 @@ fn spawn_process_with_id(
         output_subscriber_count: AtomicUsize::new(output_subscriber_count),
         output_batch_pending: AtomicBool::new(false),
         output_pooled,
+        stream_journal: PaneMutex::new(StreamJournal::default()),
         output_journal: Mutex::new(OutputJournal::new()),
         output_offset: AtomicU64::new(0),
     });
+    if journal_output {
+        handle.stream_journal.lock().unwrap().enable(0);
+    }
     state
         .idle_schedule
         .push(Instant::now() + state.idle_timeout, 0, handle.id.clone());
@@ -5207,31 +6045,50 @@ fn new_session(
     })
 }
 
+fn session_info(session: &Session) -> SessionInfo {
+    let pane_ids = session
+        .windows
+        .iter()
+        .flat_map(|window| window.layout.pane_ids())
+        .collect::<Vec<_>>();
+    SessionInfo {
+        id: session.id.clone(),
+        label: session.label.clone(),
+        windows: session.windows.len(),
+        panes: pane_ids.len(),
+        pane_ids,
+    }
+}
+
 fn list_sessions(state: &Arc<ServerState>) -> Vec<SessionInfo> {
     let inner = state.inner.read().unwrap();
-    inner
-        .sessions
-        .values()
-        .map(|session| SessionInfo {
-            id: session.id.clone(),
-            label: session.label.clone(),
-            windows: session.windows.len(),
-            panes: session
-                .windows
-                .iter()
-                .map(|window| window.layout.pane_ids().len())
-                .sum(),
-        })
-        .collect()
+    inner.sessions.values().map(session_info).collect()
+}
+
+fn session_list_entry_revision(
+    cache: &mut HashMap<SessionId, (u64, u64)>,
+    session: &Session,
+) -> u64 {
+    if let Some((revision, cached)) = cache.get(&session.id)
+        && *revision == session.revision
+    {
+        return *cached;
+    }
+    let cached = session_info_revision(session);
+    cache.insert(session.id.clone(), (session.revision, cached));
+    cached
 }
 
 fn list_sessions_conditional(state: &Arc<ServerState>, since_revision: u64) -> SessionListResult {
     let inner = state.inner.read().unwrap();
     let mut revision = 0xcbf29ce484222325_u64;
     revision = mux_list_mix_u64(revision, inner.sessions.len() as u64);
+    let mut cache = state.session_info_revision_cache.lock().unwrap();
+    cache.retain(|id, _| inner.sessions.contains_key(id));
     for session in inner.sessions.values() {
-        revision = revision.wrapping_add(session_info_revision(session));
+        revision = revision.wrapping_add(session_list_entry_revision(&mut cache, session));
     }
+    drop(cache);
     if since_revision == revision {
         return SessionListResult {
             revision,
@@ -5239,20 +6096,7 @@ fn list_sessions_conditional(state: &Arc<ServerState>, since_revision: u64) -> S
             sessions: Vec::new(),
         };
     }
-    let sessions = inner
-        .sessions
-        .values()
-        .map(|session| SessionInfo {
-            id: session.id.clone(),
-            label: session.label.clone(),
-            windows: session.windows.len(),
-            panes: session
-                .windows
-                .iter()
-                .map(|window| window.layout.pane_ids().len())
-                .sum(),
-        })
-        .collect();
+    let sessions = inner.sessions.values().map(session_info).collect();
     SessionListResult {
         revision,
         unchanged: false,
@@ -5328,7 +6172,7 @@ fn resolve_session(state: &Arc<ServerState>, target: Option<&str>) -> Result<Ses
     if inner.sessions.len() == 1 {
         return Ok(inner.sessions.values().next().unwrap().id.clone());
     }
-    Err(eyre!("no session selected"))
+    Err(eyre!("no session selected; specify a session"))
 }
 
 fn indexed_window_matches(session: &Session, target: &str) -> Option<Vec<usize>> {
@@ -5567,12 +6411,7 @@ fn build_session_inspection(
         }
     }
     SessionInspection {
-        session: SessionInfo {
-            id: session.id.clone(),
-            label: session.label.clone(),
-            windows: session.windows.len(),
-            panes: windows.iter().map(|window| window.panes.len()).sum(),
-        },
+        session: session_info(session),
         active_window: session
             .windows
             .get(session.active_window)
@@ -5616,7 +6455,7 @@ fn session_inspection_revision(inner: &Inner, session: &Session) -> u64 {
 }
 
 fn inspect_session(state: &Arc<ServerState>, target: &str) -> Result<SessionInspection> {
-    let id = resolve_session(state, Some(target))?;
+    let id = resolve_session(state, (!target.is_empty()).then_some(target))?;
     let inner = state.inner.read().unwrap();
     let session = inner
         .sessions
@@ -5634,7 +6473,7 @@ fn inspect_session_conditional(
     target: &str,
     since_revision: u64,
 ) -> Result<SessionInspectionResult> {
-    let id = resolve_session(state, Some(target))?;
+    let id = resolve_session(state, (!target.is_empty()).then_some(target))?;
     let inner = state.inner.read().unwrap();
     let session = inner
         .sessions
@@ -5933,11 +6772,13 @@ fn session_info_revision(session: &Session) -> u64 {
     revision = mux_list_mix_bytes(revision, session.id.as_str().as_bytes());
     revision = mux_list_mix_optional_str(revision, session.label.as_deref());
     revision = mux_list_mix_u64(revision, session.windows.len() as u64);
-    let panes: usize = session
-        .windows
-        .iter()
-        .map(|window| window.layout.pane_ids().len())
-        .sum();
+    let mut panes = 0usize;
+    for window in &session.windows {
+        for pane in window.layout.pane_ids() {
+            panes += 1;
+            revision = mux_list_mix_bytes(revision, pane.as_str().as_bytes());
+        }
+    }
     mux_list_mix_u64(revision, panes as u64)
 }
 
@@ -6801,12 +7642,15 @@ fn resolve_pane_with_window(
     Ok(pane)
 }
 
-fn compress_capture_zstd(payload: &[u8]) -> Option<Vec<u8>> {
-    let mut compressor = snapshot_zstd_compressor()?;
+fn compress_capture_zstd_with(
+    compressor: &mut zstd::bulk::Compressor<'static>,
+    payload: &[u8],
+) -> Option<Vec<u8>> {
     let mut compressed = Vec::with_capacity(payload.len().saturating_sub(1));
     compressor
         .compress_to_buffer(payload, &mut compressed)
         .ok()?;
+    compressed.shrink_to_fit();
     Some(compressed)
 }
 
@@ -6833,6 +7677,10 @@ fn compress_stream_capture_bytes(
     (bytes, None)
 }
 
+fn compress_capture_zstd(payload: &[u8]) -> Option<Vec<u8>> {
+    compress_capture_zstd_with(&mut snapshot_zstd_compressor()?, payload)
+}
+
 struct CaptureOptions {
     format: CaptureFormat,
     trim: bool,
@@ -6850,20 +7698,49 @@ fn stream_pane(
     compress: bool,
     zstd: bool,
     since_output_offset: Option<u64>,
+    after: Option<u64>,
 ) -> Result<wire::CaptureResult> {
-    let pane = resolve_pane(state, Some(pane_target), session_target)?;
+    let resize = outgoing.rows.zip(outgoing.cols);
+    let client_id = outgoing.id.clone();
+    let pane_target = (!pane_target.is_empty()).then_some(pane_target);
+    let session_target = session_target.filter(|target| !target.is_empty());
+    let pane = resolve_pane(state, pane_target, session_target)?;
+    if let Some((rows, cols)) = resize {
+        pane.resize_for_client(state.resize_policy, &client_id, rows, cols)?;
+    }
     let mut output = pane.output_lock.lock().unwrap();
     pane.flush_output_batch_locked(&mut output);
     pane.subscribe_output(outgoing);
     let core = pane.core.lock().unwrap();
     let current_output_offset = core.output_bytes;
-    let incremental = since_output_offset.and_then(|since| {
+    let (available_from, resumed, resumed_bytes) = {
+        let journal = pane.stream_journal.lock().unwrap();
+        let available_from = journal.available_from(current_output_offset);
+        let resumed = after.is_some_and(|after| {
+            after >= available_from
+                && after <= current_output_offset
+                && (after == current_output_offset || !journal.is_empty())
+        });
+        let resumed_bytes = after.filter(|_| resumed).map(|after| {
+            let mut bytes = Vec::new();
+            for part in journal.parts_after(after) {
+                bytes.extend_from_slice(&part);
+            }
+            bytes
+        });
+        (available_from, resumed, resumed_bytes)
+    };
+    let status = core.status.clone();
+    let incremental = since_output_offset.filter(|_| !resumed).and_then(|since| {
         pane.output_journal
             .lock()
             .unwrap()
             .bytes_since(since, current_output_offset)
     });
-    let (bytes, encoding, output_delta) = if let Some(bytes) = incremental {
+    let (bytes, encoding, output_delta) = if let Some(bytes) = resumed_bytes {
+        let (bytes, encoding) = compress_stream_capture_bytes(bytes, compress, zstd);
+        (bytes, encoding, false)
+    } else if let Some(bytes) = incremental {
         let (incremental_bytes, incremental_encoding) =
             compress_stream_capture_bytes(bytes, compress, zstd);
         if incremental_bytes.len() <= OUTPUT_INCREMENTAL_COMPARE_BYTES {
@@ -6883,6 +7760,7 @@ fn stream_pane(
         let (bytes, encoding) = compress_stream_capture_bytes(bytes, compress, zstd);
         (bytes, encoding, false)
     };
+    drop(core);
     drop(output);
     Ok(wire::CaptureResult {
         pane: pane.id.clone(),
@@ -6890,11 +7768,13 @@ fn stream_pane(
         binary: false,
         binary_bytes: Some(Bytes::from(bytes)),
         encoding,
-        status: core.status.clone(),
+        status,
         revision: format!("stream:{}:{}", pane.id, pane.dirty.load(Ordering::Relaxed)),
         unchanged: false,
         output_offset: Some(current_output_offset),
         output_delta,
+        available_from: Some(available_from),
+        resumed,
     })
 }
 
@@ -6969,6 +7849,8 @@ fn capture(
         unchanged,
         output_offset: Some(core.output_bytes),
         output_delta: false,
+        available_from: None,
+        resumed: false,
     })
 }
 
@@ -7333,11 +8215,25 @@ fn resize_window_panes(state: &Arc<ServerState>, session_id: &SessionId, window_
 fn active_attachment_size(
     attachments: &BTreeMap<u64, AttachmentSize>,
     session: &SessionId,
+    policy: ResizePolicy,
 ) -> Option<(u16, u16)> {
-    attachments
-        .iter()
-        .rfind(|(_, attachment)| attachment.session == *session)
-        .map(|(_, attachment)| (attachment.rows, attachment.cols))
+    let mut matching = attachments
+        .values()
+        .filter(|attachment| attachment.session == *session);
+    match policy {
+        ResizePolicy::ActiveClient => matching
+            .next_back()
+            .map(|attachment| (attachment.rows, attachment.cols)),
+        ResizePolicy::Smallest => matching.fold(None, |smallest, attachment| {
+            Some(match smallest {
+                Some((rows, cols)) => (attachment.rows.min(rows), attachment.cols.min(cols)),
+                None => (attachment.rows, attachment.cols),
+            })
+        }),
+        ResizePolicy::Fixed => matching
+            .next()
+            .map(|attachment| (attachment.rows, attachment.cols)),
+    }
 }
 
 fn apply_active_attachment_size(
@@ -7345,7 +8241,7 @@ fn apply_active_attachment_size(
     session: &SessionId,
     attachments: &BTreeMap<u64, AttachmentSize>,
 ) -> Result<()> {
-    if let Some((rows, cols)) = active_attachment_size(attachments, session) {
+    if let Some((rows, cols)) = active_attachment_size(attachments, session, state.resize_policy) {
         apply_window_size(state, session, rows, cols)?;
     }
     Ok(())
@@ -7395,7 +8291,7 @@ fn resize_attachment(
     rows: u16,
     cols: u16,
 ) -> Result<()> {
-    let session = resolve_session(state, Some(target))?;
+    let session = resolve_session(state, (!target.is_empty()).then_some(target))?;
     let mut attachments = state.attachments.lock().unwrap();
     let updated = if let Some((_, attachment)) = attachments
         .iter_mut()
@@ -7423,7 +8319,7 @@ fn attach(
     cols: u16,
     client: &str,
 ) -> Result<(AttachAccept, u64)> {
-    let session_id = resolve_session(state, Some(target))?;
+    let session_id = resolve_session(state, (!target.is_empty()).then_some(target))?;
     let attachment_id = register_attachment(state, session_id.clone(), client, rows, cols)?;
     let inner = state.inner.read().unwrap();
     let session = inner
@@ -8704,11 +9600,16 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let state = Arc::new(ServerState::new_with_event_journal(
             temp.path().to_path_buf(),
-            "test".into(),
-            "token".into(),
-            100,
-            chrono::Utc::now(),
-            Duration::from_millis(30_000),
+            ServerStateOptions {
+                endpoint: "test".into(),
+                token: "token".into(),
+                scrollback: 100,
+                started: chrono::Utc::now(),
+                node: NodeInfo::new("test"),
+                tailscale_auth: false,
+                resize_policy: ResizePolicy::ActiveClient,
+                idle_timeout: Duration::from_millis(30_000),
+            },
             crate::journal::EventJournalOptions::default(),
         ));
         let mut first = state.events.subscribe();
@@ -8727,15 +9628,45 @@ mod tests {
     }
 
     #[test]
+    fn stale_memory_is_returned_while_refreshing_in_the_background() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = ServerState::new(
+            temp.path().to_path_buf(),
+            ServerStateOptions {
+                endpoint: "test".into(),
+                token: "token".into(),
+                scrollback: 100,
+                started: chrono::Utc::now(),
+                node: NodeInfo::new("test"),
+                tailscale_auth: false,
+                resize_policy: ResizePolicy::ActiveClient,
+                idle_timeout: Duration::from_millis(30_000),
+            },
+        );
+        *state.memory_cache.lock().unwrap() = Some((
+            std::time::Instant::now() - std::time::Duration::from_secs(2),
+            1234,
+        ));
+        state.memory_refreshing.store(true, Ordering::Relaxed);
+        assert_eq!(state.memory_bytes(), Some(1234));
+        assert!(state.memory_refreshing.load(Ordering::Relaxed));
+    }
+
+    #[test]
     fn snapshot_frames_are_shared_by_session_dirty_version() {
         let temp = tempfile::tempdir().unwrap();
         let state = Arc::new(ServerState::new_with_event_journal(
             temp.path().to_path_buf(),
-            "test".into(),
-            "token".into(),
-            100,
-            chrono::Utc::now(),
-            Duration::from_millis(30_000),
+            ServerStateOptions {
+                endpoint: "test".into(),
+                token: "token".into(),
+                scrollback: 100,
+                started: chrono::Utc::now(),
+                node: NodeInfo::new("test"),
+                tailscale_auth: false,
+                resize_policy: ResizePolicy::ActiveClient,
+                idle_timeout: Duration::from_millis(30_000),
+            },
             crate::journal::EventJournalOptions::default(),
         ));
         let session = SessionId::new();
@@ -9062,6 +9993,69 @@ mod tests {
             reported.as_deref().map(Path::new),
             std::fs::canonicalize(&cwd).ok().as_deref()
         );
+    }
+
+    #[test]
+    fn stream_journal_keeps_a_bounded_contiguous_tail() {
+        let mut journal = StreamJournal::default();
+        journal.enable(0);
+        journal.push(0, &vec![b'a'; 40_000]);
+        journal.push(40_000, &vec![b'b'; 40_000]);
+        assert_eq!(journal.available_from(80_000), 14_464);
+        let parts = journal.parts_after(32_000);
+        assert_eq!(parts.iter().map(|part| part.len()).sum::<usize>(), 48_000);
+        assert!(parts.concat()[..8_000].iter().all(|byte| *byte == b'a'));
+        assert!(parts.concat()[8_000..].iter().all(|byte| *byte == b'b'));
+    }
+
+    #[test]
+    fn stream_journal_coalesces_small_chunks_in_order() {
+        let mut journal = StreamJournal::default();
+        journal.enable(3);
+        journal.push(3, b"abc");
+        journal.push(6, b"def");
+        journal.push(9, b"ghij");
+        let parts = journal.parts_after(4);
+        assert_eq!(parts.concat(), b"bcdefghij");
+    }
+
+    #[test]
+    fn stream_journal_compresses_large_repetitive_chunks() {
+        let mut journal = StreamJournal::default();
+        journal.enable(0);
+        journal.push(0, &vec![b'a'; 40_000]);
+        assert!(
+            journal
+                .chunks
+                .iter()
+                .any(|chunk| matches!(chunk, StreamJournalChunk::Compressed { .. }))
+        );
+        assert_eq!(journal.parts_after(20_000).concat(), vec![b'a'; 20_000]);
+    }
+
+    #[test]
+    fn stream_journal_restarts_after_a_sequence_gap() {
+        let mut journal = StreamJournal::default();
+        journal.enable(0);
+        journal.push(0, b"0123456789");
+        journal.push(105, b"abcde");
+        assert_eq!(journal.available_from(110), 105);
+        assert_eq!(journal.parts_after(106).concat(), b"bcde");
+    }
+
+    #[test]
+    fn compressible_output_frames_use_zstd_with_large_savings() {
+        let pane = PaneId::new();
+        let bytes = vec![b'x'; 4096];
+        let frame = compressed_output_v2_frame(&pane, 7, &bytes, OutputCompression::Zstd).unwrap();
+        assert_eq!(frame.kind, wire::FRAME_OUTPUT_V2_ZSTD);
+        let (id, offset, compressed) = wire::decode_output_seq(&frame.payload).unwrap();
+        assert_eq!(id, pane.as_str());
+        assert_eq!(offset, 7);
+        assert!(compressed.len() * 100 < bytes.len());
+        let decoded = wire::decode_zstd_frame(&compressed, wire::MAX_OUTPUT_ZSTD_BYTES).unwrap();
+        assert_eq!(decoded, bytes);
+        assert!(compressed_output_v2_frame(&pane, 7, b"small", OutputCompression::Zstd).is_none());
     }
 
     #[test]
@@ -9467,11 +10461,16 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let state = std::sync::Arc::new(ServerState::new_with_event_journal(
             temp.path().to_path_buf(),
-            "tcp://127.0.0.1:1".into(),
-            "token".into(),
-            100,
-            chrono::Utc::now(),
-            Duration::from_millis(30_000),
+            ServerStateOptions {
+                endpoint: "tcp://127.0.0.1:1".into(),
+                token: "token".into(),
+                scrollback: 100,
+                started: chrono::Utc::now(),
+                node: NodeInfo::new("test"),
+                tailscale_auth: false,
+                resize_policy: ResizePolicy::ActiveClient,
+                idle_timeout: Duration::from_millis(30_000),
+            },
             crate::journal::EventJournalOptions::default(),
         ));
         let pane: PaneId = "pane:test".parse().unwrap();
@@ -9526,11 +10525,16 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let state = std::sync::Arc::new(ServerState::new_with_event_journal(
             temp.path().to_path_buf(),
-            "tcp://127.0.0.1:1".into(),
-            "token".into(),
-            100,
-            chrono::Utc::now(),
-            Duration::from_millis(30_000),
+            ServerStateOptions {
+                endpoint: "tcp://127.0.0.1:1".into(),
+                token: "token".into(),
+                scrollback: 100,
+                started: chrono::Utc::now(),
+                node: NodeInfo::new("test"),
+                tailscale_auth: false,
+                resize_policy: ResizePolicy::ActiveClient,
+                idle_timeout: Duration::from_millis(30_000),
+            },
             crate::journal::EventJournalOptions::default(),
         ));
         let before = state.events.receiver_count();
@@ -9631,5 +10635,63 @@ mod tests {
                 .flatten()
                 .all(|id| inner.tombstones.contains_key(id))
         );
+    }
+
+    #[test]
+    fn repetitive_output_frames_compress_past_one_hundred_x() {
+        let payload = b"hyperlattice worker output line\n".repeat(2_048);
+        let frame =
+            compressed_output_v2_frame(&PaneId::new(), 0, &payload, OutputCompression::Zstd)
+                .expect("frame compresses");
+        let (_, _, compressed) =
+            crate::wire::decode_output_seq(&frame.payload).expect("output frame");
+        assert!(
+            compressed.len() * 100 < payload.len(),
+            "compressed to {} of {} bytes",
+            compressed.len(),
+            payload.len()
+        );
+        let decoded =
+            crate::wire::decode_zstd_frame(&compressed, crate::wire::MAX_OUTPUT_ZSTD_BYTES)
+                .expect("compressed output decodes");
+        assert_eq!(decoded, payload);
+        let compressed_vec = compress_capture_zstd(&payload).expect("capture compresses");
+        assert!(
+            compressed_vec.capacity() * 100 < payload.len(),
+            "compressed allocation keeps {} bytes of capacity for {} input bytes",
+            compressed_vec.capacity(),
+            payload.len()
+        );
+    }
+
+    #[test]
+    fn tailscale_mesh_ips_match_only_cgnat_range() {
+        assert!(tailscale_mesh_ip(&"100.64.0.2".parse().unwrap()));
+        assert!(tailscale_mesh_ip(&"100.127.255.254".parse().unwrap()));
+        assert!(!tailscale_mesh_ip(&"100.63.255.255".parse().unwrap()));
+        assert!(!tailscale_mesh_ip(&"100.128.0.1".parse().unwrap()));
+        assert!(!tailscale_mesh_ip(&"127.0.0.1".parse().unwrap()));
+        assert!(tailscale_mesh_ip(&"::ffff:100.64.0.2".parse().unwrap()));
+        assert!(!tailscale_mesh_ip(&"::ffff:100.128.0.1".parse().unwrap()));
+        assert!(tailscale_mesh_ip(&"fd7a:115c:a1e0::1".parse().unwrap()));
+        assert!(!tailscale_mesh_ip(&"fd7a:115c:a1e1::1".parse().unwrap()));
+    }
+
+    #[test]
+    fn tailscale_whois_prefers_login_name() {
+        let sample = br#"{
+            "Node": {"Name": "workbox.tailnet.ts.net."},
+            "UserProfile": {"LoginName": "builder@example.com"}
+        }"#;
+        assert_eq!(
+            parse_tailscale_whois(sample).as_deref(),
+            Some("builder@example.com")
+        );
+        let node_only = br#"{"Node":{"Name":"workbox.tailnet.ts.net."}}"#;
+        assert_eq!(
+            parse_tailscale_whois(node_only).as_deref(),
+            Some("workbox.tailnet.ts.net.")
+        );
+        assert!(parse_tailscale_whois(br"{}").is_none());
     }
 }

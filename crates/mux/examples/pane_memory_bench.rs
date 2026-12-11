@@ -12,7 +12,7 @@ fn net_heap_bytes(stats: Stats) -> usize {
     stats.bytes_allocated - stats.bytes_deallocated
 }
 
-fn shell_spawn() -> SpawnRequest {
+fn shell_spawn(stream_output: bool) -> SpawnRequest {
     SpawnRequest {
         argv: vec!["/bin/bash".into()],
         cwd: None,
@@ -26,7 +26,7 @@ fn shell_spawn() -> SpawnRequest {
         scrollback: Some(0),
         rows: Some(24),
         cols: Some(80),
-        stream_output: false,
+        stream_output,
     }
 }
 
@@ -68,6 +68,9 @@ async fn main() {
         .and_then(|value| value.parse::<usize>().ok())
         .unwrap_or(100)
         .max(2);
+    let stream_output = std::env::args()
+        .nth(2)
+        .is_some_and(|value| value == "stream");
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().to_path_buf();
     tokio::spawn(run_server(root.clone(), 1000));
@@ -76,7 +79,7 @@ async fn main() {
         .request(Request::NewSession {
             label: None,
             window_label: None,
-            spawn: shell_spawn(),
+            spawn: shell_spawn(stream_output),
         })
         .await
         .unwrap()
@@ -85,9 +88,7 @@ async fn main() {
     };
     let session = created.session_id.to_string();
     tokio::time::sleep(Duration::from_millis(200)).await;
-    let before = server_memory(&client).await;
-    let before_threads = process_threads();
-    let heap_region = Region::new(GLOBAL_ALLOCATOR);
+    let before = process_memory(server.id());
     for _ in 1..panes {
         let Response::CreatedPane(_) = client
             .request(Request::CreatePane {
@@ -98,7 +99,7 @@ async fn main() {
                 ratio: 50,
                 new_window: false,
                 focus: false,
-                spawn: shell_spawn(),
+                spawn: shell_spawn(stream_output),
             })
             .await
             .unwrap()
@@ -114,7 +115,7 @@ async fn main() {
     let heap_stats = heap_region.change();
     let heap_delta = net_heap_bytes(heap_stats) as u64;
     println!(
-        "panes={panes} before={before}B after={after}B delta={delta}B per-added-pane={}B heap-delta={heap_delta}B heap-per-added-pane={}B threads={before_threads}->{after_threads} heap-stats={heap_stats:?}",
+        "panes={panes} stream={stream_output} before={before}B after={after}B delta={delta}B per-added-pane={}B heap-delta={heap_delta}B heap-per-added-pane={}B threads={before_threads}->{after_threads} heap-stats={heap_stats:?}",
         delta / measured,
         heap_delta / measured
     );

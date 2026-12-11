@@ -266,8 +266,11 @@ async fn stream_baseline_round(
             .request(Request::StreamPane {
                 pane: pane.to_string(),
                 session: Some(session.clone()),
+                rows: None,
+                cols: None,
                 compressed,
                 since_output_offset: None,
+                after: None,
             })
             .await
             .unwrap()
@@ -307,8 +310,11 @@ async fn stream_baseline_round(
             .request(Request::StreamPane {
                 pane: pane.to_string(),
                 session: Some(session.clone()),
+                rows: None,
+                cols: None,
                 compressed: true,
                 since_output_offset: Some(output_offset - catchup_gap),
+                after: None,
             })
             .await
             .unwrap()
