@@ -38,6 +38,7 @@ pub const CAPABILITY_OUTPUT_ZSTD: &str = "output-zstd";
 pub const CAPABILITY_OUTPUT_V2: &str = "output-v2";
 pub const CAPABILITY_STREAM_RESUME: &str = "stream-resume-v1";
 pub const CAPABILITY_STREAM_BINARY: &str = "stream-binary-v1";
+pub const CAPABILITY_TAILSCALE_AUTH: &str = "tailscale_auth";
 
 pub const MAX_FRAME: usize = 96 * 1024 * 1024;
 pub const MAX_OUTPUT_V2_UNCOMPRESSED: usize = 1024 * 1024;

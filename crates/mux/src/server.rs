@@ -3489,7 +3489,7 @@ impl ServerState {
             wire::CAPABILITY_CAPTURE_ZSTD.into(),
         ];
         if self.tailscale_auth {
-            capabilities.push("tailscale_auth".into());
+            capabilities.push(wire::CAPABILITY_TAILSCALE_AUTH.into());
         }
         ServerStatus {
             version: env!("CARGO_PKG_VERSION").into(),
@@ -4028,23 +4028,27 @@ where
             "tailscale_identity": tailscale_identity_value,
         }),
     );
+    let mut server_capabilities = vec![
+        wire::CAPABILITY_SNAPSHOT_LZ4.into(),
+        wire::CAPABILITY_SNAPSHOT_ZSTD.into(),
+        wire::CAPABILITY_SNAPSHOT_DELTA.into(),
+        wire::CAPABILITY_CAPTURE_ZSTD.into(),
+        wire::CAPABILITY_CAPTURE_BINARY.into(),
+        wire::CAPABILITY_OUTPUT_LZ4.into(),
+        wire::CAPABILITY_OUTPUT_ZSTD.into(),
+        wire::CAPABILITY_OUTPUT_V2.into(),
+        wire::CAPABILITY_STREAM_RESUME.into(),
+        wire::CAPABILITY_STREAM_BINARY.into(),
+    ];
+    if tailscale_auth {
+        server_capabilities.push(wire::CAPABILITY_TAILSCALE_AUTH.into());
+    }
     let ok = Frame::json(
         wire::FRAME_HELLO_OK,
         &wire::HelloOk {
             protocol: crate::model::PROTOCOL_VERSION,
             server: env!("CARGO_PKG_VERSION").into(),
-            capabilities: vec![
-                wire::CAPABILITY_SNAPSHOT_LZ4.into(),
-                wire::CAPABILITY_SNAPSHOT_ZSTD.into(),
-                wire::CAPABILITY_SNAPSHOT_DELTA.into(),
-                wire::CAPABILITY_CAPTURE_ZSTD.into(),
-                wire::CAPABILITY_CAPTURE_BINARY.into(),
-                wire::CAPABILITY_OUTPUT_LZ4.into(),
-                wire::CAPABILITY_OUTPUT_ZSTD.into(),
-                wire::CAPABILITY_OUTPUT_V2.into(),
-                wire::CAPABILITY_STREAM_RESUME.into(),
-                wire::CAPABILITY_STREAM_BINARY.into(),
-            ],
+            capabilities: server_capabilities,
         },
     )?;
     wire::write_frame(&mut writer, &ok).await?;
