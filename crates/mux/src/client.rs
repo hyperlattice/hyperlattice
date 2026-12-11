@@ -7,7 +7,7 @@ use crate::wire::{self, Frame, Request, RequestEnvelope, Response, ResponseEnvel
 use bytes::Bytes;
 use eyre::{Result, bail, eyre};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -27,18 +27,22 @@ struct Transport {
 
 const OUTPUT_QUEUE_FRAMES: usize = 16;
 
+type OutputMessage = (Arc<str>, Bytes);
+
 struct OutputHub {
-    subscribers: Mutex<Vec<mpsc::Sender<(String, Bytes)>>>,
+    subscribers: Mutex<Vec<mpsc::Sender<OutputMessage>>>,
+    panes: Mutex<HashSet<Arc<str>>>,
 }
 
 impl OutputHub {
     fn new() -> Self {
         Self {
             subscribers: Mutex::new(Vec::new()),
+            panes: Mutex::new(HashSet::new()),
         }
     }
 
-    fn subscribe(&self) -> mpsc::Receiver<(String, Bytes)> {
+    fn subscribe(&self) -> mpsc::Receiver<OutputMessage> {
         let (sender, receiver) = mpsc::channel(OUTPUT_QUEUE_FRAMES);
         let mut subscribers = self.subscribers.lock().unwrap();
         subscribers.retain(|sender| !sender.is_closed());
@@ -55,9 +59,22 @@ impl OutputHub {
         if senders.is_empty() {
             return;
         }
+        let pane = {
+            let mut panes = self.panes.lock().unwrap();
+            if panes.len() >= 256 && !panes.contains(pane) {
+                panes.clear();
+            }
+            if let Some(existing) = panes.get(pane) {
+                existing.clone()
+            } else {
+                let interned: Arc<str> = Arc::from(pane);
+                panes.insert(interned.clone());
+                interned
+            }
+        };
         let mut failed = false;
         for sender in senders {
-            failed |= sender.send((pane.to_owned(), bytes.clone())).await.is_err();
+            failed |= sender.send((pane.clone(), bytes.clone())).await.is_err();
         }
         if failed {
             self.subscribers
@@ -265,9 +282,18 @@ impl MuxClient {
                         }
                     }
                     wire::FRAME_OUTPUT_ZSTD => {
+                        if zstd_decompressor.is_none() {
+                            zstd_decompressor = zstd::bulk::Decompressor::new().ok();
+                        }
                         if let Some((pane, compressed)) = wire::decode_output(&frame.payload)
                             && let Some(bytes) =
-                                wire::decode_zstd_frame(&compressed, wire::MAX_OUTPUT_ZSTD_BYTES)
+                                zstd_decompressor.as_mut().and_then(|decompressor| {
+                                    wire::decode_zstd_frame_with(
+                                        decompressor,
+                                        &compressed,
+                                        wire::MAX_OUTPUT_ZSTD_BYTES,
+                                    )
+                                })
                         {
                             read_outputs.send(pane, Bytes::from(bytes)).await;
                         }
@@ -342,7 +368,7 @@ impl MuxClient {
         self.events.subscribe()
     }
 
-    pub fn outputs(&self) -> mpsc::Receiver<(String, Bytes)> {
+    pub fn outputs(&self) -> mpsc::Receiver<OutputMessage> {
         self.outputs.subscribe()
     }
 
@@ -843,7 +869,7 @@ pub async fn ensure_server(root: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{connection_info_token, parse_ssh_endpoint, write_private_file};
+    use super::{OutputHub, connection_info_token, parse_ssh_endpoint, write_private_file};
 
     #[test]
     fn parses_ssh_mux_endpoints() {
@@ -875,6 +901,19 @@ mod tests {
             parse_ssh_endpoint("ssh://[2001:db8::10]").unwrap(),
             ("2001:db8::10".into(), None, "127.0.0.1:7411".into())
         );
+    }
+
+    #[tokio::test]
+    async fn repeated_output_pane_names_share_one_allocation() {
+        let hub = OutputHub::new();
+        let mut outputs = hub.subscribe();
+        hub.send("pane-test", bytes::Bytes::from_static(b"one"))
+            .await;
+        hub.send("pane-test", bytes::Bytes::from_static(b"two"))
+            .await;
+        let (first, _) = outputs.recv().await.unwrap();
+        let (second, _) = outputs.recv().await.unwrap();
+        assert!(std::sync::Arc::ptr_eq(&first, &second));
     }
 
     #[cfg(unix)]

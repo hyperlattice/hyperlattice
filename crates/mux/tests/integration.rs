@@ -170,6 +170,176 @@ async fn smallest_resize_policy_uses_the_smallest_attached_client() {
 }
 
 #[tokio::test]
+async fn active_client_resize_policy_uses_the_latest_attached_client() {
+    let (_temp, root, first) = server_client_with_listen(ListenOptions::default()).await;
+    let second = MuxClient::connect_root(&root, false).await.unwrap();
+    let Response::CreatedSession(created) = first
+        .request(Request::NewSession {
+            label: Some("active-attach".into()),
+            window_label: None,
+            spawn: quiet_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let pane = created.pane_ids[0].to_string();
+    let Response::Attach(_) = first
+        .request(Request::Attach {
+            session: session.clone(),
+            rows: 40,
+            cols: 120,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected attach response");
+    };
+    let Response::Attach(_) = second
+        .request(Request::Attach {
+            session: session.clone(),
+            rows: 20,
+            cols: 80,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected attach response");
+    };
+    assert_eq!(pane_size(&first, &session, &pane).await, (20, 80));
+    first
+        .request(Request::AttachResize {
+            session: session.clone(),
+            rows: 30,
+            cols: 100,
+        })
+        .await
+        .unwrap();
+    assert_eq!(pane_size(&first, &session, &pane).await, (30, 100));
+}
+
+#[tokio::test]
+async fn smallest_resize_policy_applies_to_interactive_attach_clients() {
+    let listen = ListenOptions {
+        resize_policy: ResizePolicy::Smallest,
+        ..ListenOptions::default()
+    };
+    let (_temp, root, first) = server_client_with_listen(listen).await;
+    let second = MuxClient::connect_root(&root, false).await.unwrap();
+    let Response::CreatedSession(created) = first
+        .request(Request::NewSession {
+            label: Some("smallest-attach".into()),
+            window_label: None,
+            spawn: quiet_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let pane = created.pane_ids[0].to_string();
+    let Response::Attach(_) = first
+        .request(Request::Attach {
+            session: session.clone(),
+            rows: 40,
+            cols: 120,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected attach response");
+    };
+    assert_eq!(pane_size(&first, &session, &pane).await, (40, 120));
+
+    let Response::Attach(_) = second
+        .request(Request::Attach {
+            session: session.clone(),
+            rows: 20,
+            cols: 80,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected attach response");
+    };
+    assert_eq!(pane_size(&first, &session, &pane).await, (20, 80));
+
+    first
+        .request(Request::AttachResize {
+            session: session.clone(),
+            rows: 30,
+            cols: 100,
+        })
+        .await
+        .unwrap();
+    assert_eq!(pane_size(&first, &session, &pane).await, (20, 80));
+
+    drop(second);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if pane_size(&first, &session, &pane).await == (30, 100) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "attached viewport did not grow after the small client disconnected"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
+async fn fixed_resize_policy_keeps_the_first_attached_viewport() {
+    let listen = ListenOptions {
+        resize_policy: ResizePolicy::Fixed,
+        ..ListenOptions::default()
+    };
+    let (_temp, root, first) = server_client_with_listen(listen).await;
+    let second = MuxClient::connect_root(&root, false).await.unwrap();
+    let Response::CreatedSession(created) = first
+        .request(Request::NewSession {
+            label: Some("fixed-attach".into()),
+            window_label: None,
+            spawn: quiet_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let pane = created.pane_ids[0].to_string();
+    let Response::Attach(_) = first
+        .request(Request::Attach {
+            session: session.clone(),
+            rows: 40,
+            cols: 120,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected attach response");
+    };
+    assert_eq!(pane_size(&first, &session, &pane).await, (40, 120));
+
+    let Response::Attach(_) = second
+        .request(Request::Attach {
+            session: session.clone(),
+            rows: 20,
+            cols: 80,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected attach response");
+    };
+    assert_eq!(pane_size(&first, &session, &pane).await, (40, 120));
+}
+
+#[tokio::test]
 async fn fixed_resize_policy_keeps_the_server_viewport() {
     let listen = ListenOptions {
         resize_policy: ResizePolicy::Fixed,
@@ -4717,7 +4887,7 @@ async fn streamed_output_arrives_as_ordered_binary_frames() {
             .await
             .unwrap()
             .unwrap();
-        if id != pane {
+        if id.as_ref() != pane {
             continue;
         }
         if bytes.is_empty() {
@@ -4835,7 +5005,7 @@ async fn stream_pane_resynchronizes_existing_output_then_streams_live_bytes() {
             .await
             .unwrap()
             .unwrap();
-        if id == pane.to_string() && !bytes.is_empty() {
+        if id.as_ref() == pane.as_str() && !bytes.is_empty() {
             streamed.extend_from_slice(&bytes);
             if String::from_utf8_lossy(&streamed).contains("live-stream-output") {
                 break;

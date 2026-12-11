@@ -2188,6 +2188,18 @@ impl Inner {
 type TailscaleIdentityCache =
     Mutex<HashMap<std::net::IpAddr, (std::time::Instant, std::result::Result<String, String>)>>;
 
+struct SessionViewportClient {
+    client: Arc<str>,
+    rows: u16,
+    cols: u16,
+}
+
+#[derive(Default)]
+struct SessionViewport {
+    clients: Vec<SessionViewportClient>,
+    fixed_size: Option<(u16, u16)>,
+}
+
 struct ServerStateOptions {
     endpoint: String,
     token: String,
@@ -2225,6 +2237,7 @@ pub struct ServerState {
     completion_waiters: Mutex<CompletionWaiters>,
     next_completion_waiter: AtomicU64,
     memory_cache: Mutex<Option<(std::time::Instant, u64)>>,
+    session_viewports: Mutex<HashMap<SessionId, SessionViewport>>,
     tailscale_identities: TailscaleIdentityCache,
     runtime: Option<tokio::runtime::Handle>,
 }
@@ -2469,6 +2482,7 @@ impl ServerState {
             completion_waiters: Mutex::new(CompletionWaiters::default()),
             next_completion_waiter: AtomicU64::new(1),
             memory_cache: Mutex::new(None),
+            session_viewports: Mutex::new(HashMap::new()),
             tailscale_identities: Mutex::new(HashMap::new()),
             runtime: tokio::runtime::Handle::try_current().ok(),
         }
@@ -3489,7 +3503,83 @@ fn request_updates_session_store(op: &Request) -> bool {
     )
 }
 
-fn remove_client_output_subscriptions(state: &ServerState, client_id: &str) {
+fn viewport_size_for_client(
+    state: &ServerState,
+    session_id: &SessionId,
+    client_id: &str,
+    rows: u16,
+    cols: u16,
+) -> (u16, u16) {
+    let mut viewports = state.session_viewports.lock().unwrap();
+    let viewport = viewports.entry(session_id.clone()).or_default();
+    if let Some(client) = viewport
+        .clients
+        .iter_mut()
+        .find(|client| client.client.as_ref() == client_id)
+    {
+        client.rows = rows;
+        client.cols = cols;
+    } else {
+        viewport.clients.push(SessionViewportClient {
+            client: Arc::from(client_id),
+            rows,
+            cols,
+        });
+    }
+    match state.resize_policy {
+        ResizePolicy::ActiveClient => (rows, cols),
+        ResizePolicy::Smallest => viewport
+            .clients
+            .iter()
+            .fold((rows, cols), |smallest, client| {
+                (smallest.0.min(client.rows), smallest.1.min(client.cols))
+            }),
+        ResizePolicy::Fixed => {
+            if viewport.fixed_size.is_none() {
+                viewport.fixed_size = Some((rows, cols));
+            }
+            viewport.fixed_size.expect("fixed viewport initialized")
+        }
+    }
+}
+
+fn remove_client_viewports(state: &Arc<ServerState>, client_id: &str) {
+    let resize = {
+        let mut viewports = state.session_viewports.lock().unwrap();
+        let mut resize = Vec::new();
+        for (session_id, viewport) in viewports.iter_mut() {
+            let before = viewport.clients.len();
+            viewport
+                .clients
+                .retain(|client| client.client.as_ref() != client_id);
+            if before != viewport.clients.len()
+                && state.resize_policy == ResizePolicy::Smallest
+                && let Some((rows, cols)) =
+                    viewport
+                        .clients
+                        .iter()
+                        .fold(None::<(u16, u16)>, |smallest, client| {
+                            Some(match smallest {
+                                Some((rows, cols)) => {
+                                    (rows.min(client.rows), cols.min(client.cols))
+                                }
+                                None => (client.rows, client.cols),
+                            })
+                        })
+            {
+                resize.push((session_id.clone(), rows, cols));
+            }
+        }
+        viewports
+            .retain(|_, viewport| !viewport.clients.is_empty() || viewport.fixed_size.is_some());
+        resize
+    };
+    for (session_id, rows, cols) in resize {
+        let _ = apply_window_size(state, &session_id, rows, cols);
+    }
+}
+
+fn remove_client_output_subscriptions(state: &Arc<ServerState>, client_id: &str) {
     let panes: Vec<Arc<PaneHandle>> = {
         let inner = state.inner.read().unwrap();
         inner.panes.values().cloned().collect()
@@ -3502,6 +3592,7 @@ fn remove_client_output_subscriptions(state: &ServerState, client_id: &str) {
             let _ = pane.resize(rows, cols);
         }
     }
+    remove_client_viewports(state, client_id);
 }
 
 async fn handle_request(
@@ -3775,7 +3866,7 @@ async fn handle_request_inner(
             rows,
             cols,
         } => {
-            let accepted = attach(&state, &session, rows, cols)?;
+            let accepted = attach(&state, &session, rows, cols, client_id)?;
             tokio::spawn(render_attached(
                 Arc::clone(&state),
                 accepted.session.clone(),
@@ -3791,12 +3882,9 @@ async fn handle_request_inner(
             rows,
             cols,
         } => {
-            apply_window_size(
-                &state,
-                &resolve_session(&state, Some(&session))?,
-                rows,
-                cols,
-            )?;
+            let session_id = resolve_session(&state, Some(&session))?;
+            let (rows, cols) = viewport_size_for_client(&state, &session_id, client_id, rows, cols);
+            apply_window_size(&state, &session_id, rows, cols)?;
             Ok(Response::Done)
         }
         Request::Wait {
@@ -4978,6 +5066,7 @@ fn kill_sessions(state: &Arc<ServerState>, targets: &[String]) -> Result<()> {
         };
         if removed.is_some() {
             state.remove_snapshot_frame(&id);
+            state.session_viewports.lock().unwrap().remove(&id);
             state.event_for(
                 "session_destroyed",
                 Some(&id),
@@ -6590,8 +6679,15 @@ fn resize_window_panes(state: &Arc<ServerState>, session_id: &SessionId, window_
     }
 }
 
-fn attach(state: &Arc<ServerState>, target: &str, rows: u16, cols: u16) -> Result<AttachAccept> {
+fn attach(
+    state: &Arc<ServerState>,
+    target: &str,
+    rows: u16,
+    cols: u16,
+    client_id: &str,
+) -> Result<AttachAccept> {
     let session_id = resolve_session(state, Some(target))?;
+    let (rows, cols) = viewport_size_for_client(state, &session_id, client_id, rows, cols);
     apply_window_size(state, &session_id, rows, cols)?;
     let inner = state.inner.read().unwrap();
     let session = inner

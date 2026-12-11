@@ -217,7 +217,7 @@ async fn connect_remote(
     paths: &Paths,
 ) -> eyre::Result<(
     Arc<MuxClient>,
-    mpsc::Receiver<(String, bytes::Bytes)>,
+    mpsc::Receiver<(std::sync::Arc<str>, bytes::Bytes)>,
     RemoteConnection,
     Option<Vec<u8>>,
     Option<i32>,
@@ -300,7 +300,7 @@ async fn watch_remote(
     pane: shell::PaneId,
     client: Arc<MuxClient>,
     connection: &RemoteConnection,
-    mut outputs: mpsc::Receiver<(String, bytes::Bytes)>,
+    mut outputs: mpsc::Receiver<(std::sync::Arc<str>, bytes::Bytes)>,
     actions: ActionSender,
     flow: Arc<ShellFlow>,
 ) -> WatchOutcome {
@@ -313,7 +313,7 @@ async fn watch_remote(
             output = outputs.recv() => {
                 match output {
                     Some((id, bytes)) => {
-                        if id != pane_id {
+                        if id.as_ref() != pane_id {
                             continue;
                         }
                         if bytes.is_empty() {

@@ -635,10 +635,11 @@ pub fn select_auto_node(paths: &Paths, required_tag: Option<&str>) -> AutoNodeSe
         .filter(|report| report.online)
         .filter(|report| {
             required_tag.is_none_or(|tag| {
-                report
-                    .node
-                    .as_ref()
-                    .is_some_and(|node| node.tags.iter().any(|node_tag| node_tag == tag))
+                report.node.as_ref().is_some_and(|node| {
+                    node.tags
+                        .iter()
+                        .any(|node_tag| node_tag.eq_ignore_ascii_case(tag))
+                })
             })
         })
         .filter(|report| {
@@ -869,7 +870,7 @@ fn print_host_sessions(reports: &[HostSessionsReport], json: bool) -> Result<()>
         if report.online && report.sessions.is_empty() {
             println!(
                 "{}\t{}\t-\t(no sessions)\t-\t-\t{}",
-                report.name, node, report.endpoint
+                host, node, report.endpoint
             );
         }
         for session in &report.sessions {
@@ -881,17 +882,13 @@ fn print_host_sessions(reports: &[HostSessionsReport], json: bool) -> Result<()>
                 session.label.as_deref().unwrap_or("-"),
                 session.windows,
                 session.panes,
-                if report.name == "local" {
-                    format!("hyperlattice mux attach {}", session.id)
-                } else {
-                    format!("hyperlattice hosts attach {} {}", report.name, session.id)
-                },
+                format_args!("hyperlattice hosts attach {} {}", report.name, session.id),
             );
         }
         if let Some(error) = &report.error {
             println!(
                 "{}\t{}\t-\terror: {}\t-\t-\t{}",
-                report.name, node, error, report.endpoint
+                host, node, error, report.endpoint
             );
         }
     }
@@ -1117,11 +1114,16 @@ pub async fn run(paths: &Paths, command: HostsCommand) -> Result<()> {
             println!("removed {name}");
         }
         HostsCommand::Attach { name, session } => {
-            let remote = resolve(paths, &name)?;
+            let connection = if name == "local" {
+                hl_mux::cli::ConnectionArgs::default()
+            } else {
+                let remote = resolve(paths, &name)?;
+                connection_args(&remote)
+            };
             hl_mux::cli::run_mux(
                 paths.data.join("mux"),
                 hl_mux::cli::MuxCommand::Attach { session },
-                connection_args(&remote),
+                connection,
             )
             .await?;
         }
@@ -1431,6 +1433,10 @@ mod tests {
         .unwrap();
         assert_eq!(
             select_auto_node(&paths, Some("gpu")).host.as_deref(),
+            Some("builder")
+        );
+        assert_eq!(
+            select_auto_node(&paths, Some("GPU")).host.as_deref(),
             Some("builder")
         );
         assert_eq!(select_auto_node(&paths, Some("macos")).host, None);
