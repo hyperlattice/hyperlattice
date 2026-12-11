@@ -319,18 +319,15 @@ fn best_auto_host(candidates: Vec<(String, AutoHostScore)>) -> Option<String> {
         .map(|(name, _)| name)
 }
 
-async fn probe_auto_host(name: String, endpoint: String) -> Option<(String, AutoHostScore)> {
+async fn probe_auto_host(
+    name: String,
+    endpoint: String,
+) -> Option<(String, AutoHostScore, Arc<MuxClient>)> {
     let client = tokio::time::timeout(Duration::from_secs(4), connect_ssh_shared(&endpoint))
         .await
         .ok()?
         .ok()?;
-    let latency = tokio::time::timeout(
-        Duration::from_secs(2),
-        client.ping_coalesced(Duration::ZERO),
-    )
-    .await
-    .ok()?
-    .ok()?;
+    let started = std::time::Instant::now();
     let Response::ServerStatus(status) = tokio::time::timeout(
         Duration::from_secs(2),
         client.request(Request::ServerStatus),
@@ -341,16 +338,23 @@ async fn probe_auto_host(name: String, endpoint: String) -> Option<(String, Auto
     else {
         return None;
     };
+    let latency = started.elapsed();
     Some((
         name,
         AutoHostScore {
             panes: status.panes,
             latency_micros: latency.as_micros().min(u128::from(u64::MAX)) as u64,
         },
+        client,
     ))
 }
 
-async fn select_auto_host(paths: &Paths) -> eyre::Result<String> {
+struct AutoHostSelection {
+    name: String,
+    client: Arc<MuxClient>,
+}
+
+async fn select_auto_host(paths: &Paths) -> eyre::Result<AutoHostSelection> {
     let hosts = hosts::load(paths)?;
     if hosts.is_empty() {
         eyre::bail!(
@@ -376,8 +380,22 @@ async fn select_auto_host(paths: &Paths) -> eyre::Result<String> {
             None => break,
         }
     }
-    best_auto_host(probes).ok_or_else(|| {
+    let selected = best_auto_host(
+        probes
+            .iter()
+            .map(|(name, score, _)| (name.clone(), *score))
+            .collect(),
+    )
+    .ok_or_else(|| {
         eyre::eyre!("`--node auto` could not reach any registered host; run `hyperlattice hosts status <name>`")
+    })?;
+    let (_, _, client) = probes
+        .into_iter()
+        .find(|(name, _, _)| name == &selected)
+        .expect("selected host probe exists");
+    Ok(AutoHostSelection {
+        name: selected,
+        client,
     })
 }
 
@@ -863,18 +881,20 @@ async fn remote_shell_task(
     shared: Arc<RemoteShared>,
     flow: Arc<ShellFlow>,
 ) {
+    let mut warmed_auto_client = None;
     let host = if host == "auto" {
         match select_auto_host(&paths).await {
             Ok(selected) => {
                 let _ = actions.send(Action::Terminal(shell::Msg::Host {
                     pane,
-                    host: selected.clone(),
+                    host: selected.name.clone(),
                 }));
                 let _ = actions.send(Action::Notify(hl_core::Notice {
                     level: hl_core::NoticeLevel::Info,
-                    text: format!("Auto-selected remote host '{selected}'."),
+                    text: format!("Auto-selected remote host '{}'.", selected.name),
                 }));
-                selected
+                warmed_auto_client = Some(selected.client);
+                selected.name
             }
             Err(error) => {
                 let _ = actions.send(Action::Notify(hl_core::Notice {
@@ -913,6 +933,7 @@ async fn remote_shell_task(
             pane,
             connection: state,
         }));
+        let keep_auto_probe_warm = warmed_auto_client.take();
         let established = connect_remote(
             &host,
             cwd.as_ref(),
@@ -922,6 +943,7 @@ async fn remote_shell_task(
             &paths,
         )
         .await;
+        drop(keep_auto_probe_warm);
         let (client, outputs, connection, baseline, output_offset, baseline_delta, initial_status) =
             match established {
                 Ok(established) => established,
@@ -1035,7 +1057,10 @@ mod tests {
             config: temp.path().join("config"),
             data: temp.path().join("data"),
         };
-        let error = select_auto_host(&paths).await.unwrap_err().to_string();
+        let error = match select_auto_host(&paths).await {
+            Err(error) => error.to_string(),
+            Ok(_) => panic!("auto selection without hosts unexpectedly succeeded"),
+        };
         assert!(error.contains("hyperlattice hosts add"));
     }
 
@@ -1057,7 +1082,7 @@ mod tests {
             serde_json::to_vec(&hosts).unwrap(),
         )
         .unwrap();
-        assert_eq!(select_auto_host(&paths).await.unwrap(), "local");
+        assert_eq!(select_auto_host(&paths).await.unwrap().name, "local");
     }
 
     #[test]
