@@ -1,6 +1,7 @@
 use serde_json::Value;
+use std::io::Write as _;
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 const RUN: &str = "00000000-0000-0000-0000-000000000042";
 
@@ -26,6 +27,30 @@ fn context(dir: &Path, worker: &str, args: &[&str]) -> Output {
         .env("HYPERLATTICE_WORKER_ID", test_worker_id(worker))
         .output()
         .unwrap()
+}
+
+fn context_with_stdin(dir: &Path, worker: &str, args: &[&str], input: &str) -> Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_hyperlattice"))
+        .arg("--config-dir")
+        .arg(dir.join("config"))
+        .arg("--data-dir")
+        .arg(dir.join("data"))
+        .arg("context")
+        .args(args)
+        .env("HYPERLATTICE_WORKER_LABEL", worker)
+        .env("HYPERLATTICE_WORKER_ID", test_worker_id(worker))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
 }
 
 fn assert_ok(output: &Output) {
@@ -469,6 +494,150 @@ fn context_rejects_missing_run_and_invalid_keys() {
         stderr.contains("context key cannot contain control characters"),
         "{stderr}"
     );
+}
+
+#[test]
+fn import_streams_ndjson_entries_from_stdin() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = concat!(
+        "{\"key\":\"contract\",\"value\":\"sqlite\",\"ignored\":true}\n",
+        "{\"key\":\"verification\",\"value\":\"passing\"}\n"
+    );
+    let output = context_with_stdin(
+        dir.path(),
+        "worker-a",
+        &["import", "--run", RUN, "--json"],
+        input,
+    );
+    assert_ok(&output);
+    let rows = json_lines(&output);
+    assert_eq!(rows[0]["imported"], 2);
+
+    let output = context(dir.path(), "reader", &["get", "contract", "--run", RUN]);
+    assert_ok(&output);
+    assert_eq!(output.stdout, b"sqlite\n");
+    let output = context(dir.path(), "reader", &["get", "verification", "--run", RUN]);
+    assert_ok(&output);
+    assert_eq!(output.stdout, b"passing\n");
+}
+
+#[test]
+fn import_rejects_malformed_json_atomically() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = concat!(
+        "{\"key\":\"first\",\"value\":\"rolled-back\"}\n",
+        "not json\n"
+    );
+    let output = context_with_stdin(dir.path(), "worker-a", &["import", "--run", RUN], input);
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("import line 2"), "{stderr}");
+
+    let output = context(dir.path(), "reader", &["list", "--run", RUN]);
+    assert_ok(&output);
+    assert_eq!(output.stdout, b"");
+}
+
+#[test]
+fn import_reads_round_tripped_list_output_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = tempfile::tempdir().unwrap();
+    assert_ok(&context(
+        source.path(),
+        "worker-a",
+        &["set", "contract", "sqlite", "--run", RUN],
+    ));
+    let exported = context(
+        source.path(),
+        "reader",
+        &["list", "--run", RUN, "--json", "--values"],
+    );
+    assert_ok(&exported);
+    let file = dir.path().join("entries.ndjson");
+    std::fs::write(&file, &exported.stdout).unwrap();
+
+    let file_arg = file.to_string_lossy().into_owned();
+    let output = context(
+        dir.path(),
+        "worker-b",
+        &["import", "--run", RUN, "--file", &file_arg],
+    );
+    assert_ok(&output);
+    let output = context(dir.path(), "reader", &["get", "contract", "--run", RUN]);
+    assert_ok(&output);
+    assert_eq!(output.stdout, b"sqlite\n");
+}
+
+#[test]
+fn import_rejects_positional_array_entries() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = context_with_stdin(
+        dir.path(),
+        "worker-a",
+        &["import", "--run", RUN],
+        "[\"contract\",\"wrong-shape\"]\n",
+    );
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("invalid context entry JSON"), "{stderr}");
+    let output = context(dir.path(), "reader", &["list", "--run", RUN]);
+    assert_ok(&output);
+    assert_eq!(output.stdout, b"");
+}
+
+#[test]
+fn paused_import_input_does_not_hold_the_context_write_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut import = Command::new(env!("CARGO_BIN_EXE_hyperlattice"))
+        .arg("--config-dir")
+        .arg(dir.path().join("config"))
+        .arg("--data-dir")
+        .arg(dir.path().join("data"))
+        .arg("context")
+        .args(["import", "--run", RUN])
+        .env("HYPERLATTICE_WORKER_LABEL", "importer")
+        .env("HYPERLATTICE_WORKER_ID", test_worker_id("importer"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    import
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"{\"key\":\"imported\",\"value\":\"done\"}\n")
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(100));
+
+    assert_ok(&context(
+        dir.path(),
+        "writer",
+        &["set", "other", "write", "--run", RUN],
+    ));
+    drop(import.stdin.take());
+    let output = import.wait_with_output().unwrap();
+    assert_ok(&output);
+    let output = context(dir.path(), "reader", &["get", "imported", "--run", RUN]);
+    assert_ok(&output);
+    assert_eq!(output.stdout, b"done\n");
+}
+
+#[test]
+fn import_rejects_duplicate_entry_fields() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = context_with_stdin(
+        dir.path(),
+        "worker-a",
+        &["import", "--run", RUN],
+        "{\"key\":\"contract\",\"key\":\"other\",\"value\":\"ambiguous\"}\n",
+    );
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("duplicate field"), "{stderr}");
+    let output = context(dir.path(), "reader", &["list", "--run", RUN]);
+    assert_ok(&output);
+    assert_eq!(output.stdout, b"");
 }
 
 #[test]

@@ -289,6 +289,21 @@ impl ContextStore {
         entries: impl IntoIterator<Item = (String, String)>,
         author_worker: Option<&WorkerId>,
     ) -> Result<usize> {
+        self.try_set_entries(
+            scope,
+            entries
+                .into_iter()
+                .map(Ok::<(String, String), ContextError>),
+            author_worker,
+        )
+    }
+
+    pub fn try_set_entries(
+        &mut self,
+        scope: ContextScope,
+        entries: impl IntoIterator<Item = Result<(String, String)>>,
+        author_worker: Option<&WorkerId>,
+    ) -> Result<usize> {
         if author_worker.is_some_and(|worker| worker.0.is_nil()) {
             return Err(invalid("entry author worker cannot be the nil UUID"));
         }
@@ -308,7 +323,8 @@ impl ContextStore {
                     updated_at = excluded.updated_at",
             )?;
             let (mut insert, mut latest) = prepare_event_inserter(&transaction)?;
-            for (key, value) in entries {
+            for entry in entries {
+                let (key, value) = entry?;
                 validate_key(&key)?;
                 upsert.execute(params![scope_key, key, value, author.as_deref(), now])?;
                 insert_prepared_event(

@@ -6,9 +6,10 @@ use hl_core::{
     ContextScope, ContextUpdateKind, HandoffRecord, OrchestrationRunId, ProjectId,
     VerificationStatus, WorkerId, WorkerLabel,
 };
-use hl_engine::context::{ContextStore, update_json};
+use hl_engine::context::{ContextError, ContextStore, update_json};
 use std::borrow::Cow;
-use std::io::Write;
+use std::fmt;
+use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -124,6 +125,25 @@ pub enum ContextCommand {
             help = "Verification command to include when setting the brief"
         )]
         verification: Vec<String>,
+        #[arg(long, help = "Print machine-readable JSON")]
+        json: bool,
+    },
+    #[command(about = "Import newline-delimited JSON context entries")]
+    Import {
+        #[command(flatten)]
+        scope: ContextScopeArgs,
+        #[arg(long, help = "Read entries from this file instead of standard input")]
+        file: Option<PathBuf>,
+        #[arg(
+            long,
+            help = "Author worker label (defaults to HYPERLATTICE_WORKER_LABEL)"
+        )]
+        worker: Option<String>,
+        #[arg(
+            long,
+            help = "Canonical worker UUID (defaults to HYPERLATTICE_WORKER_ID)"
+        )]
+        worker_id: Option<String>,
         #[arg(long, help = "Print machine-readable JSON")]
         json: bool,
     },
@@ -359,6 +379,67 @@ fn truncate_bytes(value: &str, max_bytes: usize) -> &str {
     &value[..end]
 }
 
+struct ImportEntry {
+    key: String,
+    value: String,
+}
+
+impl<'de> serde::Deserialize<'de> for ImportEntry {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct ImportEntryVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for ImportEntryVisitor {
+            type Value = ImportEntry;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a context entry object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut key = None;
+                let mut value = None;
+                while let Some(field) = map.next_key::<String>()? {
+                    match field.as_str() {
+                        "key" => {
+                            if key.is_some() {
+                                return Err(serde::de::Error::duplicate_field("key"));
+                            }
+                            key = Some(map.next_value()?);
+                        }
+                        "value" => {
+                            if value.is_some() {
+                                return Err(serde::de::Error::duplicate_field("value"));
+                            }
+                            value = Some(map.next_value()?);
+                        }
+                        _ => {
+                            map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(ImportEntry {
+                    key: key.ok_or_else(|| serde::de::Error::missing_field("key"))?,
+                    value: value.ok_or_else(|| serde::de::Error::missing_field("value"))?,
+                })
+            }
+        }
+
+        deserializer.deserialize_map(ImportEntryVisitor)
+    }
+}
+
+fn parse_import_entry(line: &str) -> std::result::Result<(String, String), String> {
+    serde_json::from_str::<ImportEntry>(line)
+        .map(|entry| (entry.key, entry.value))
+        .map_err(|error| error.to_string())
+}
+
 fn json_terminal_safe(value: &impl serde::Serialize) -> Result<String> {
     let serialized = serde_json::to_string(value)?;
     let mut safe = String::with_capacity(serialized.len());
@@ -408,6 +489,13 @@ pub fn run(data_dir: PathBuf, command: ContextCommand) -> Result<()> {
             verification,
             json,
         } => commands::brief(&mut store, scope, set, constraints, verification, json),
+        ContextCommand::Import {
+            scope,
+            file,
+            worker,
+            worker_id,
+            json,
+        } => commands::import(&mut store, scope, file, worker, worker_id, json),
         ContextCommand::Set {
             key,
             value,

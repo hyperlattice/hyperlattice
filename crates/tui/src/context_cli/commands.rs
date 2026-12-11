@@ -57,6 +57,80 @@ pub(super) fn brief(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub(super) fn import(
+    store: &mut ContextStore,
+    scope: ContextScopeArgs,
+    file: Option<PathBuf>,
+    worker: Option<String>,
+    worker_id: Option<String>,
+    json: bool,
+) -> Result<()> {
+    let scope = scope.resolve()?;
+    let (_label, worker_id) = context_worker(worker, worker_id)?;
+    let stdin = std::io::stdin();
+    let mut stdin = stdin.lock();
+    let mut file = file
+        .map(|path| {
+            std::fs::File::open(&path)
+                .map(BufReader::new)
+                .map_err(|error| {
+                    eyre!(
+                        "cannot open context import file {}: {error}",
+                        path.display()
+                    )
+                })
+        })
+        .transpose()?;
+    let input: &mut dyn BufRead = if let Some(file) = file.as_mut() {
+        file
+    } else {
+        &mut stdin
+    };
+    let mut spool = tempfile::NamedTempFile::new()
+        .map_err(|error| eyre!("cannot create context import spool: {error}"))?;
+    std::io::copy(input, spool.as_file_mut())
+        .map_err(|error| eyre!("cannot spool context import input: {error}"))?;
+    spool
+        .as_file_mut()
+        .flush()
+        .map_err(|error| eyre!("cannot spool context import input: {error}"))?;
+    let input = BufReader::new(
+        spool
+            .reopen()
+            .map_err(|error| eyre!("cannot reread context import input: {error}"))?,
+    );
+    let entries = input.lines().enumerate().filter_map(|(index, line)| {
+        let line = match line {
+            Ok(line) => line,
+            Err(error) => {
+                return Some(Err(ContextError::InvalidInput(format!(
+                    "cannot read context import line {}: {error}",
+                    index + 1
+                ))));
+            }
+        };
+        if line.trim().is_empty() {
+            return None;
+        }
+        Some(parse_import_entry(&line).map_err(|error| {
+            ContextError::InvalidInput(format!(
+                "invalid context entry JSON on import line {}: {error}",
+                index + 1
+            ))
+        }))
+    });
+    let imported = store
+        .try_set_entries(scope, entries, Some(&worker_id))
+        .map_err(|error| eyre!("{error}"))?;
+    if json {
+        print_json_line(&serde_json::json!({ "imported": imported }))?;
+    } else {
+        println!("Imported {imported} context entries");
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn set(
     store: &mut ContextStore,
     key: String,
