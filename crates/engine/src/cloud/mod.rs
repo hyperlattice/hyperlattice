@@ -2,6 +2,7 @@ mod backend;
 mod cli;
 mod client;
 mod directory;
+mod fleet;
 mod tail;
 mod types;
 
@@ -12,6 +13,7 @@ pub use cli::{
 };
 pub use client::{CloudError, DevinCloudApi, SessionsSyncStats, WorkerPollOutcome};
 pub use directory::{CloudSessionDirectory, CloudSessionSummary};
+pub use fleet::CloudFleetDriver;
 pub use tail::{
     CloudWorkerCache, CloudWorkerCacheSet, MessagePageMetadata, MessagePageParser,
     MessageParseError, MessageTail, TailMessage, TailStats, WorkerStatusSnapshot,
