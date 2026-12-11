@@ -1,5 +1,5 @@
 use crate::client::MuxClient;
-use crate::render::{Snapshot, decode_snapshot};
+use crate::render::Snapshot;
 use crate::wire::{Request, Response, SpawnRequest};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use crossterm::{cursor, event, execute, terminal};
@@ -58,9 +58,7 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
     // A fast server can publish the first frame before this receiver is
     // created. Consume any already-current frame explicitly; otherwise an idle
     // session would never produce a later version for changed() to observe.
-    if let Some(payload) = snapshots.borrow_and_update().clone()
-        && let Some(snapshot) = decode_snapshot(&payload)
-    {
+    if let Some(snapshot) = snapshots.borrow_and_update().clone() {
         draw(&snapshot, latest.as_ref())?;
         latest = Some(snapshot);
     }
@@ -73,12 +71,10 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
                 if changed.is_err() {
                     break;
                 }
-                let payload = snapshots.borrow_and_update().clone();
-                if let Some(payload) = payload
-                    && let Some(snapshot) = decode_snapshot(&payload) {
-                        draw(&snapshot, latest.as_ref())?;
-                        latest = Some(snapshot);
-                    }
+                if let Some(snapshot) = snapshots.borrow_and_update().clone() {
+                    draw(&snapshot, latest.as_ref())?;
+                    latest = Some(snapshot);
+                }
             }
             key = events.next() => {
                 match key {
@@ -157,6 +153,7 @@ async fn handle_prefix(
                         argv: Vec::new(),
                         cwd: None,
                         keep_open: false,
+                        resume: false,
                         shell: None,
                         shell_none: false,
                         interactive: false,
