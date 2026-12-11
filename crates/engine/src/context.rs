@@ -63,6 +63,7 @@ impl From<rusqlite::types::FromSqlError> for ContextError {
 }
 
 pub(super) const PREAMBLE_HANDOFF_LIMIT: usize = 3;
+pub(super) const PREAMBLE_PROJECTION_PREVIEW_BYTES: usize = 4096;
 
 pub(super) fn deterministic_worker_id(label: &WorkerLabel) -> WorkerId {
     WorkerId(uuid::Uuid::new_v5(
@@ -133,6 +134,181 @@ mod write;
 
 #[allow(unused_imports)]
 use migrate::{table_exists, table_has_column};
+
+struct PreambleBrief {
+    goal: String,
+    constraints: String,
+    verification_commands: String,
+}
+
+pub(super) fn sanitize_preamble_text(text: &str) -> String {
+    text.chars()
+        .map(|character| {
+            if character.is_control() {
+                '\u{fffd}'
+            } else {
+                character
+            }
+        })
+        .collect()
+}
+
+pub(super) fn byte_preview(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    let mut end = max_bytes;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_owned()
+}
+
+pub(super) fn command_lines_preview(commands: &[String], max_bytes: usize) -> String {
+    let mut rendered = String::new();
+    for command in commands {
+        rendered.push_str("- ");
+        rendered.push_str(&sanitize_preamble_text(command));
+        rendered.push('\n');
+        if rendered.len() >= max_bytes {
+            break;
+        }
+    }
+    byte_preview(&rendered, max_bytes)
+}
+
+pub(super) fn joined_preview<S: AsRef<str>>(values: &[S], max_bytes: usize) -> String {
+    let mut rendered = String::new();
+    for (index, value) in values.iter().enumerate() {
+        if index != 0 {
+            rendered.push_str(", ");
+        }
+        rendered.push_str(&sanitize_preamble_text(value.as_ref()));
+        if rendered.len() >= max_bytes {
+            break;
+        }
+    }
+    byte_preview(&rendered, max_bytes)
+}
+
+pub(super) fn migration_applied(connection: &Connection, name: &str) -> Result<bool> {
+    Ok(connection
+        .prepare_cached("SELECT 1 FROM context_migrations WHERE name = ?1")?
+        .query_row(params![name], |_| Ok(()))
+        .optional()?
+        .is_some())
+}
+
+pub(super) fn projection_column_exists(
+    transaction: &Transaction<'_>,
+    table: &str,
+    column: &str,
+) -> Result<bool> {
+    let mut statement = transaction.prepare(&format!("PRAGMA table_info({table})"))?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        if row.get::<_, String>(1)? == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+pub(super) fn ensure_projection_previews(connection: &mut Connection) -> Result<()> {
+    const MIGRATION: &str = "preamble_projection_previews_v2";
+    if migration_applied(connection, MIGRATION)? {
+        return Ok(());
+    }
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    for (table, column, definition) in [
+        ("briefs", "goal_preview", "TEXT NOT NULL DEFAULT ''"),
+        (
+            "briefs",
+            "constraints_preview_json",
+            "TEXT NOT NULL DEFAULT ''",
+        ),
+        (
+            "briefs",
+            "verification_preview_json",
+            "TEXT NOT NULL DEFAULT ''",
+        ),
+        (
+            "ownership",
+            "owned_globs_preview_json",
+            "TEXT NOT NULL DEFAULT ''",
+        ),
+    ] {
+        if !projection_column_exists(&transaction, table, column)? {
+            transaction.execute_batch(&format!(
+                "ALTER TABLE {table} ADD COLUMN {column} {definition}"
+            ))?;
+        }
+    }
+
+    let briefs = {
+        let mut statement = transaction
+            .prepare("SELECT scope, goal, constraints_json, verification_json FROM briefs")?;
+        let mut rows = statement.query([])?;
+        let mut rows_out = Vec::new();
+        while let Some(row) = rows.next()? {
+            let constraints: Vec<String> = serde_json::from_str(&row.get::<_, String>(2)?)?;
+            let verification: Vec<String> = serde_json::from_str(&row.get::<_, String>(3)?)?;
+            rows_out.push((
+                row.get::<_, String>(0)?,
+                byte_preview(
+                    &sanitize_preamble_text(&row.get::<_, String>(1)?),
+                    PREAMBLE_PROJECTION_PREVIEW_BYTES,
+                ),
+                command_lines_preview(&constraints, PREAMBLE_PROJECTION_PREVIEW_BYTES),
+                command_lines_preview(&verification, PREAMBLE_PROJECTION_PREVIEW_BYTES),
+            ));
+        }
+        rows_out
+    };
+    {
+        let mut update = transaction.prepare(
+            "UPDATE briefs
+             SET goal_preview = ?2,
+                 constraints_preview_json = ?3,
+                 verification_preview_json = ?4
+             WHERE scope = ?1",
+        )?;
+        for (scope, goal, constraints, verification) in briefs {
+            update.execute(params![scope, goal, constraints, verification])?;
+        }
+    }
+
+    let ownership_rows = {
+        let mut statement =
+            transaction.prepare("SELECT scope, worker, owned_globs_json FROM ownership")?;
+        let mut rows = statement.query([])?;
+        let mut rows_out = Vec::new();
+        while let Some(row) = rows.next()? {
+            let globs: Vec<String> = serde_json::from_str(&row.get::<_, String>(2)?)?;
+            rows_out.push((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                joined_preview(&globs, PREAMBLE_PROJECTION_PREVIEW_BYTES),
+            ));
+        }
+        rows_out
+    };
+    {
+        let mut update = transaction.prepare(
+            "UPDATE ownership SET owned_globs_preview_json = ?3
+             WHERE scope = ?1 AND worker = ?2",
+        )?;
+        for (scope, worker, preview) in ownership_rows {
+            update.execute(params![scope, worker, preview])?;
+        }
+    }
+    transaction.execute(
+        "INSERT OR IGNORE INTO context_migrations(name, applied_at) VALUES (?1, ?2)",
+        params![MIGRATION, now_ms()],
+    )?;
+    transaction.commit()?;
+    Ok(())
+}
 
 pub(super) fn replace_latest_event_projection(transaction: &Transaction<'_>) -> Result<()> {
     transaction.execute("DELETE FROM context_latest_events", [])?;
@@ -478,20 +654,45 @@ pub(super) fn handoff_preview(summary: &str) -> String {
     inline_text(&summary.chars().take(160).collect::<String>())
 }
 
-pub(super) fn push_bounded(output: &mut String, text: &str, max_bytes: usize) {
-    let remaining = max_bytes.saturating_sub(output.len());
-    if remaining == 0 {
-        return;
+struct BoundedOutput {
+    output: String,
+    max_bytes: usize,
+    truncated: bool,
+}
+
+impl BoundedOutput {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            output: String::with_capacity(max_bytes.min(4096)),
+            max_bytes,
+            truncated: max_bytes == 0,
+        }
     }
-    if text.len() <= remaining {
-        output.push_str(text);
-        return;
+
+    fn is_open(&self) -> bool {
+        !self.truncated && self.output.len() < self.max_bytes
     }
-    let mut end = remaining;
-    while !text.is_char_boundary(end) {
-        end -= 1;
+
+    fn push(&mut self, text: &str) {
+        if !self.is_open() {
+            return;
+        }
+        let remaining = self.max_bytes - self.output.len();
+        if text.len() <= remaining {
+            self.output.push_str(text);
+        } else {
+            let mut end = remaining;
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            self.output.push_str(&text[..end]);
+            self.truncated = true;
+        }
     }
-    output.push_str(&text[..end]);
+
+    fn finish(self) -> String {
+        self.output
+    }
 }
 
 pub(super) fn status_name(status: VerificationStatus) -> &'static str {
@@ -1112,6 +1313,205 @@ mod tests {
         let store = ContextStore::open(dir.path()).unwrap();
         let preamble = store.render_preamble(scope(), 4096).unwrap();
         assert!(preamble.contains("legacy [ok]: repair me"), "{preamble}");
+    }
+
+    #[test]
+    fn preamble_projections_render_the_same_bytes_as_full_records() {
+        let (_dir, mut store) = store();
+        let scope = scope();
+        let constraints: Vec<String> = (0..100)
+            .map(|index| format!("constraint-{index:03}-padding"))
+            .collect();
+        let verification: Vec<String> = (0..100)
+            .map(|index| format!("verify-{index:03}-padding"))
+            .collect();
+        store
+            .set_brief(scope, "exact goal", &constraints, &verification)
+            .unwrap();
+        let globs: Vec<String> = (0..400)
+            .map(|index| format!("src/area-{index:03}/**"))
+            .collect();
+        store
+            .set_ownership(
+                scope,
+                &OwnershipRecord {
+                    worker: deterministic_worker_id(&WorkerLabel::new("worker-a")),
+                    label: WorkerLabel::new("worker-a"),
+                    worktree: PathBuf::from("/tmp/worktree"),
+                    branch: None,
+                    globs: shared_texts(&globs),
+                },
+            )
+            .unwrap();
+
+        let mut expected = format!("# Shared context\nScope: {scope}\nGoal: exact goal\n");
+        expected.push_str("Constraints:\n");
+        for constraint in &constraints {
+            expected.push_str(&format!("- {constraint}\n"));
+        }
+        expected.push_str("Verification commands:\n");
+        for command in &verification {
+            expected.push_str(&format!("- {command}\n"));
+        }
+        expected.push_str("Owned paths:\n");
+        expected.push_str(&format!("- worker-a: {}\n", globs.join(", ")));
+        assert!(expected.len() > 8192);
+
+        for max_bytes in [4096, 8192] {
+            let preamble = store.render_preamble(scope, max_bytes).unwrap();
+            assert_eq!(preamble.len(), max_bytes);
+            assert!(
+                expected.starts_with(&preamble),
+                "rendered preamble diverged from full-record output"
+            );
+        }
+    }
+
+    #[test]
+    fn merge_brief_without_optional_sections_omits_empty_preamble_sections() {
+        let (_dir, mut store) = store();
+        let scope = scope();
+        let brief = store.merge_brief(scope, "goal only", None, None).unwrap();
+        assert!(brief.constraints.is_empty());
+        assert!(brief.verification_commands.is_empty());
+        let preamble = store.render_preamble(scope, 4096).unwrap();
+        assert!(!preamble.contains("Constraints:"), "{preamble}");
+        assert!(!preamble.contains("Verification commands:"), "{preamble}");
+        assert!(!preamble.contains("[]"), "{preamble}");
+    }
+
+    #[test]
+    fn utf8_budget_cut_stops_rendering_instead_of_splicing_sections() {
+        let (_dir, mut store) = store();
+        let scope = scope();
+        store
+            .set_brief(
+                scope,
+                "goal",
+                &["constraint-é".to_owned()],
+                &["verify".to_owned()],
+            )
+            .unwrap();
+
+        let full = store.render_preamble(scope, 8192).unwrap();
+        let multibyte_start = full
+            .char_indices()
+            .find(|(_, character)| !character.is_ascii())
+            .map(|(index, _)| index)
+            .unwrap();
+        let max_bytes = multibyte_start + 1;
+        let preamble = store.render_preamble(scope, max_bytes).unwrap();
+        assert_eq!(preamble, full[..multibyte_start]);
+        assert!(!preamble.contains("Verification commands:"), "{preamble}");
+    }
+
+    #[test]
+    fn filled_larger_preamble_does_not_decode_unused_ownership_rows() {
+        let (_dir, mut store) = store();
+        let scope = scope();
+        store
+            .set_brief(scope, &"goal-padding".repeat(1000), &[], &[])
+            .unwrap();
+        store
+            .connection
+            .execute(
+                "INSERT INTO ownership(
+                    scope, worker, worker_label, worktree_path, branch, owned_globs_json,
+                    owned_globs_preview_json, updated_at
+                 ) VALUES (?1, '00000000-0000-0000-0000-000000000001', 'worker-a', '/tmp/worktree', NULL, 'not-json', '', 1)",
+                params![scope.storage_key()],
+            )
+            .unwrap();
+
+        let preamble = store.render_preamble(scope, 8192).unwrap();
+        assert!(preamble.len() <= 8192);
+        assert!(preamble.starts_with("# Shared context\n"));
+    }
+
+    #[test]
+    fn preamble_previews_preserve_repeated_spaces() {
+        let (_dir, mut store) = store();
+        store
+            .set_brief(
+                scope(),
+                "exact whitespace",
+                &[],
+                &["printf 'a  b'".to_owned()],
+            )
+            .unwrap();
+        store
+            .set_ownership(
+                scope(),
+                &OwnershipRecord {
+                    worker: deterministic_worker_id(&WorkerLabel::new("worker-a")),
+                    label: WorkerLabel::new("worker-a"),
+                    worktree: PathBuf::from("/tmp/worktree"),
+                    branch: None,
+                    globs: vec!["src/two  spaces/**".into()],
+                },
+            )
+            .unwrap();
+        let preamble = store.render_preamble(scope(), 4096).unwrap();
+        assert!(preamble.contains("printf 'a  b'"), "{preamble}");
+        assert!(preamble.contains("src/two  spaces/**"), "{preamble}");
+    }
+
+    #[test]
+    fn existing_briefs_and_ownership_are_migrated_for_preamble_previews() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = dir.path().join("context.sqlite3");
+        {
+            let connection = Connection::open(&database).unwrap();
+            connection
+                .execute_batch(
+                    "CREATE TABLE briefs (
+                        scope TEXT PRIMARY KEY,
+                        goal TEXT NOT NULL,
+                        constraints_json TEXT NOT NULL,
+                        verification_json TEXT NOT NULL,
+                        updated_at INTEGER NOT NULL
+                    ) STRICT, WITHOUT ROWID;
+                    CREATE TABLE ownership (
+                        scope TEXT NOT NULL,
+                        worker TEXT NOT NULL,
+                        worker_label TEXT NOT NULL,
+                        worktree_path TEXT NOT NULL,
+                        branch TEXT,
+                        owned_globs_json TEXT NOT NULL,
+                        updated_at INTEGER NOT NULL,
+                        PRIMARY KEY (scope, worker)
+                    ) STRICT, WITHOUT ROWID;",
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO briefs(scope, goal, constraints_json, verification_json, updated_at)
+                     VALUES (?1, 'legacy goal', '[\"legacy constraint\"]', '[\"legacy verify\"]', 1)",
+                    params![scope().storage_key()],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO ownership(scope, worker, worker_label, worktree_path, branch, owned_globs_json, updated_at)
+                     VALUES (?1, '00000000-0000-0000-0000-000000000001', 'legacy-worker', '/tmp/worktree', NULL, '[\"legacy/**\"]', 1)",
+                    params![scope().storage_key()],
+                )
+                .unwrap();
+        }
+        let store = ContextStore::open(dir.path()).unwrap();
+        let preamble = store.render_preamble(scope(), 4096).unwrap();
+        assert!(preamble.contains("legacy goal"), "{preamble}");
+        assert!(preamble.contains("legacy constraint"), "{preamble}");
+        assert!(preamble.contains("legacy verify"), "{preamble}");
+        assert!(preamble.contains("legacy-worker: legacy/**"), "{preamble}");
+        assert_eq!(
+            store.brief(scope()).unwrap().unwrap().goal.as_ref(),
+            "legacy goal"
+        );
+        assert_eq!(
+            store.ownership(scope()).unwrap()[0].globs[0].as_ref(),
+            "legacy/**"
+        );
     }
 
     #[test]

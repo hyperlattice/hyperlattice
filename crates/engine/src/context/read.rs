@@ -1769,6 +1769,24 @@ impl ContextStore {
         Ok(sequence.unwrap_or(0) as u64)
     }
 
+    pub(super) fn preamble_brief(&self, scope: ContextScope) -> Result<Option<PreambleBrief>> {
+        self.connection
+            .prepare_cached(
+                "SELECT goal_preview, constraints_preview_json, verification_preview_json
+                 FROM briefs INDEXED BY briefs_scope_preamble
+                 WHERE scope = ?1",
+            )?
+            .query_row(params![scope.storage_key()], |row| {
+                Ok(PreambleBrief {
+                    goal: row.get(0)?,
+                    constraints: row.get(1)?,
+                    verification_commands: row.get(2)?,
+                })
+            })
+            .optional()
+            .map_err(Into::into)
+    }
+
     pub fn handoff_previews(
         &self,
         scope: ContextScope,
@@ -1793,5 +1811,64 @@ impl ContextStore {
             Ok((worker, parse_status(&status)?, inline_text(&summary)))
         })
         .collect()
+    }
+
+    pub(super) fn render_full_brief(
+        &self,
+        scope: ContextScope,
+        output: &mut BoundedOutput,
+    ) -> Result<()> {
+        let scope_key = scope.storage_key();
+        let Some(goal) = self
+            .connection
+            .prepare_cached("SELECT substr(goal, 1, ?2) FROM briefs WHERE scope = ?1")?
+            .query_row(params![scope_key, output.max_bytes as i64], |row| {
+                row.get::<_, String>(0)
+            })
+            .optional()?
+        else {
+            return Ok(());
+        };
+        output.push("Goal: ");
+        output.push(&sanitize_preamble_text(&goal));
+        output.push("\n");
+        if !output.is_open() {
+            return Ok(());
+        }
+
+        let constraints_json: String = self
+            .connection
+            .prepare_cached("SELECT constraints_json FROM briefs WHERE scope = ?1")?
+            .query_row(params![scope_key], |row| row.get(0))?;
+        let constraints: Vec<String> = serde_json::from_str(&constraints_json)?;
+        if !constraints.is_empty() {
+            output.push("Constraints:\n");
+            for constraint in &constraints {
+                output.push("- ");
+                output.push(&sanitize_preamble_text(constraint));
+                output.push("\n");
+                if !output.is_open() {
+                    return Ok(());
+                }
+            }
+        }
+
+        let verification_json: String = self
+            .connection
+            .prepare_cached("SELECT verification_json FROM briefs WHERE scope = ?1")?
+            .query_row(params![scope_key], |row| row.get(0))?;
+        let verification_commands: Vec<String> = serde_json::from_str(&verification_json)?;
+        if !verification_commands.is_empty() {
+            output.push("Verification commands:\n");
+            for command in &verification_commands {
+                output.push("- ");
+                output.push(&sanitize_preamble_text(command));
+                output.push("\n");
+                if !output.is_open() {
+                    return Ok(());
+                }
+            }
+        }
+        Ok(())
     }
 }

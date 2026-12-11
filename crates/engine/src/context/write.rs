@@ -48,8 +48,11 @@ impl ContextStore {
             "CREATE TABLE IF NOT EXISTS briefs (
                 scope TEXT PRIMARY KEY,
                 goal TEXT NOT NULL,
+                goal_preview TEXT NOT NULL DEFAULT '',
                 constraints_json TEXT NOT NULL,
+                constraints_preview_json TEXT NOT NULL DEFAULT '',
                 verification_json TEXT NOT NULL,
+                verification_preview_json TEXT NOT NULL DEFAULT '',
                 updated_at INTEGER NOT NULL
             ) STRICT, WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS entries (
@@ -81,6 +84,7 @@ impl ContextStore {
                 worktree_path TEXT NOT NULL,
                 branch TEXT,
                 owned_globs_json TEXT NOT NULL,
+                owned_globs_preview_json TEXT NOT NULL DEFAULT '',
                 updated_at INTEGER NOT NULL,
                 PRIMARY KEY (scope, worker)
             ) STRICT, WITHOUT ROWID;
@@ -128,9 +132,14 @@ impl ContextStore {
         migrate_context_schema(&mut connection)?;
         ensure_canonical_event_workers(&mut connection)?;
         ensure_latest_event_projection(&mut connection)?;
+        ensure_projection_previews(&mut connection)?;
         connection.execute_batch(
             "CREATE INDEX IF NOT EXISTS handoffs_scope_preamble
-                ON handoffs(scope, updated_at DESC, worker, worker_label, verification_status, summary_preview);",
+                ON handoffs(scope, updated_at DESC, worker, worker_label, verification_status, summary_preview);
+            CREATE INDEX IF NOT EXISTS briefs_scope_preamble
+                ON briefs(scope, goal_preview, constraints_preview_json, verification_preview_json);
+            CREATE INDEX IF NOT EXISTS ownership_scope_preamble
+                ON ownership(scope, worker, owned_globs_preview_json);",
         )?;
         Ok(Self { connection })
     }
@@ -148,17 +157,40 @@ impl ContextStore {
         let scope_key = scope.storage_key();
         let now = now_ms();
         let constraints_json = serde_json::to_string(constraints)?;
+        let constraints_preview_json =
+            command_lines_preview(constraints, PREAMBLE_PROJECTION_PREVIEW_BYTES);
         let verification_json = serde_json::to_string(verification_commands)?;
+        let verification_preview_json =
+            command_lines_preview(verification_commands, PREAMBLE_PROJECTION_PREVIEW_BYTES);
+        let goal_preview = byte_preview(
+            &sanitize_preamble_text(goal),
+            PREAMBLE_PROJECTION_PREVIEW_BYTES,
+        );
         let transaction = self.connection.transaction()?;
         transaction.execute(
-            "INSERT INTO briefs(scope, goal, constraints_json, verification_json, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)
+            "INSERT INTO briefs(
+                scope, goal, goal_preview, constraints_json, constraints_preview_json,
+                verification_json, verification_preview_json, updated_at
+             )
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT(scope) DO UPDATE SET
                 goal = excluded.goal,
+                goal_preview = excluded.goal_preview,
                 constraints_json = excluded.constraints_json,
+                constraints_preview_json = excluded.constraints_preview_json,
                 verification_json = excluded.verification_json,
+                verification_preview_json = excluded.verification_preview_json,
                 updated_at = excluded.updated_at",
-            params![scope_key, goal, constraints_json, verification_json, now],
+            params![
+                scope_key,
+                goal,
+                goal_preview,
+                constraints_json,
+                constraints_preview_json,
+                verification_json,
+                verification_preview_json,
+                now
+            ],
         )?;
         insert_event(
             &transaction,
@@ -190,19 +222,45 @@ impl ContextStore {
         let scope_key = scope.storage_key();
         let now = now_ms();
         let constraints_json = constraints.map(serde_json::to_string).transpose()?;
+        let constraints_preview_json = constraints
+            .map(|commands| command_lines_preview(commands, PREAMBLE_PROJECTION_PREVIEW_BYTES));
         let verification_json = verification_commands
             .map(serde_json::to_string)
             .transpose()?;
+        let verification_preview_json = verification_commands
+            .map(|commands| command_lines_preview(commands, PREAMBLE_PROJECTION_PREVIEW_BYTES));
+        let goal_preview = byte_preview(
+            &sanitize_preamble_text(goal),
+            PREAMBLE_PROJECTION_PREVIEW_BYTES,
+        );
         let transaction = self.connection.transaction()?;
         transaction.execute(
-            "INSERT INTO briefs(scope, goal, constraints_json, verification_json, updated_at)
-             VALUES (?1, ?2, COALESCE(?3, '[]'), COALESCE(?4, '[]'), ?5)
+            "INSERT INTO briefs(
+                scope, goal, goal_preview, constraints_json, constraints_preview_json,
+                verification_json, verification_preview_json, updated_at
+             )
+             VALUES (
+                ?1, ?2, ?3, COALESCE(?4, '[]'), COALESCE(?5, ''),
+                COALESCE(?6, '[]'), COALESCE(?7, ''), ?8
+             )
              ON CONFLICT(scope) DO UPDATE SET
                 goal = excluded.goal,
-                constraints_json = COALESCE(?3, briefs.constraints_json),
-                verification_json = COALESCE(?4, briefs.verification_json),
+                goal_preview = excluded.goal_preview,
+                constraints_json = COALESCE(?4, briefs.constraints_json),
+                constraints_preview_json = COALESCE(?5, briefs.constraints_preview_json),
+                verification_json = COALESCE(?6, briefs.verification_json),
+                verification_preview_json = COALESCE(?7, briefs.verification_preview_json),
                 updated_at = excluded.updated_at",
-            params![scope_key, goal, constraints_json, verification_json, now],
+            params![
+                scope_key,
+                goal,
+                goal_preview,
+                constraints_json,
+                constraints_preview_json,
+                verification_json,
+                verification_preview_json,
+                now
+            ],
         )?;
         insert_event(
             &transaction,
@@ -419,17 +477,22 @@ impl ContextStore {
         let scope_key = scope.storage_key();
         let now = now_ms();
         let globs_json = serde_json::to_string(&ownership.globs)?;
+        let globs_preview_json =
+            joined_preview(&ownership.globs, PREAMBLE_PROJECTION_PREVIEW_BYTES);
         let worker = ownership.worker.to_string();
         let transaction = self.connection.transaction()?;
         transaction.execute(
             "INSERT INTO ownership(
-                scope, worker, worker_label, worktree_path, branch, owned_globs_json, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                scope, worker, worker_label, worktree_path, branch, owned_globs_json,
+                owned_globs_preview_json, updated_at
+             )
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT(scope, worker) DO UPDATE SET
                 worker_label = excluded.worker_label,
                 worktree_path = excluded.worktree_path,
                 branch = excluded.branch,
                 owned_globs_json = excluded.owned_globs_json,
+                owned_globs_preview_json = excluded.owned_globs_preview_json,
                 updated_at = excluded.updated_at",
             params![
                 scope_key,
@@ -438,6 +501,7 @@ impl ContextStore {
                 ownership.worktree.to_string_lossy().into_owned(),
                 ownership.branch.as_deref(),
                 globs_json,
+                globs_preview_json,
                 now
             ],
         )?;
