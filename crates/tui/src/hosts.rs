@@ -190,7 +190,13 @@ pub(crate) async fn connect_remote_host(host: &RemoteHost, autostart: bool) -> R
     let token = host
         .token
         .clone()
-        .or_else(|| std::env::var("HYPERLATTICE_MUX_TOKEN").ok())
+        .or_else(|| {
+            if host.tailscale {
+                None
+            } else {
+                std::env::var("HYPERLATTICE_MUX_TOKEN").ok()
+            }
+        })
         .unwrap_or_default();
     MuxClient::connect(&host.endpoint, &token).await
 }
