@@ -326,6 +326,8 @@ pub struct SpawnRequest {
     pub cols: Option<u16>,
     #[serde(default)]
     pub stream_output: bool,
+    #[serde(default)]
+    pub client_terminal: bool,
 }
 
 impl SpawnRequest {
@@ -556,9 +558,30 @@ where
 {
     let len = u32::try_from(frame.payload.len() + 1)
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "frame too large"))?;
-    writer.write_all(&len.to_le_bytes()).await?;
-    writer.write_u8(frame.kind).await?;
-    writer.write_all(&frame.payload).await?;
+    let len = len.to_le_bytes();
+    let kind = [frame.kind];
+    if writer.is_write_vectored() {
+        let total = len.len() + kind.len() + frame.payload.len();
+        let mut written = 0;
+        let mut storage = [
+            std::io::IoSlice::new(&len),
+            std::io::IoSlice::new(&kind),
+            std::io::IoSlice::new(&frame.payload),
+        ];
+        let mut slices = &mut storage[..];
+        while written < total {
+            let count = writer.write_vectored(slices).await?;
+            if count == 0 {
+                return Err(std::io::ErrorKind::WriteZero.into());
+            }
+            written += count;
+            std::io::IoSlice::advance_slices(&mut slices, count);
+        }
+    } else {
+        writer.write_all(&len).await?;
+        writer.write_all(&kind).await?;
+        writer.write_all(&frame.payload).await?;
+    }
     writer.flush().await
 }
 

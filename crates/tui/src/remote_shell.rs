@@ -110,6 +110,47 @@ impl RemoteShared {
     }
 }
 
+pub(crate) struct LocalMuxShell {
+    pub input: Option<std::sync::mpsc::SyncSender<Vec<u8>>>,
+    pub input_queued: Arc<AtomicUsize>,
+    shared: Arc<RemoteShared>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl LocalMuxShell {
+    pub fn resize(&self, rows: u16, cols: u16) {
+        self.shared.resize(rows, cols);
+        if let Some(connection) = self.shared.connection() {
+            tokio::spawn(async move {
+                let _ = connection
+                    .client
+                    .request(Request::ResizePane {
+                        pane: connection.pane.to_string(),
+                        session: Some(connection.session.to_string()),
+                        rows,
+                        cols,
+                    })
+                    .await;
+            });
+        }
+    }
+
+    pub fn close(&mut self) {
+        let connection = self.shared.close();
+        self.task.abort();
+        if let Some(connection) = connection {
+            tokio::spawn(async move {
+                let _ = connection
+                    .client
+                    .request(Request::KillSessions {
+                        targets: vec![connection.session.to_string()],
+                    })
+                    .await;
+            });
+        }
+    }
+}
+
 pub(crate) struct RemoteShell {
     pub input: Option<std::sync::mpsc::SyncSender<Vec<u8>>>,
     pub input_queued: Arc<AtomicUsize>,
@@ -152,6 +193,30 @@ impl RemoteShell {
     }
 }
 
+fn spawn_input_writer(
+    shared: Arc<RemoteShared>,
+    queued: std::sync::mpsc::Receiver<Vec<u8>>,
+    input_queued: Arc<AtomicUsize>,
+    runtime: tokio::runtime::Handle,
+) {
+    std::thread::spawn(move || {
+        for bytes in queued {
+            input_queued.fetch_sub(1, Ordering::Relaxed);
+            loop {
+                let Some(connection) = shared.wait_connection() else {
+                    return;
+                };
+                let client = Arc::clone(&connection.client);
+                let result = runtime.block_on(connection.client.input(&connection.pane, &bytes));
+                if result.is_ok() {
+                    break;
+                }
+                shared.clear_connection(&client);
+            }
+        }
+    });
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn open_remote_shell(
     pane: shell::PaneId,
@@ -167,25 +232,12 @@ pub(crate) fn open_remote_shell(
     let shared = Arc::new(RemoteShared::new(rows, cols));
     let (input, queued) = std::sync::mpsc::sync_channel::<Vec<u8>>(queue_chunks);
     let input_queued = Arc::new(AtomicUsize::new(0));
-    let runtime = tokio::runtime::Handle::current();
-    let input_shared = Arc::clone(&shared);
-    let writer_queued = Arc::clone(&input_queued);
-    std::thread::spawn(move || {
-        for bytes in queued {
-            writer_queued.fetch_sub(1, Ordering::Relaxed);
-            loop {
-                let Some(connection) = input_shared.wait_connection() else {
-                    return;
-                };
-                let client = Arc::clone(&connection.client);
-                let result = runtime.block_on(connection.client.input(&connection.pane, &bytes));
-                if result.is_ok() {
-                    break;
-                }
-                input_shared.clear_connection(&client);
-            }
-        }
-    });
+    spawn_input_writer(
+        Arc::clone(&shared),
+        queued,
+        Arc::clone(&input_queued),
+        tokio::runtime::Handle::current(),
+    );
     let task_shared = Arc::clone(&shared);
     let task = tokio::spawn(remote_shell_task(
         pane,
@@ -201,6 +253,149 @@ pub(crate) fn open_remote_shell(
         input_queued,
         shared,
         task,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn open_local_mux_shell(
+    pane: shell::PaneId,
+    cwd: Option<PathBuf>,
+    rows: u16,
+    cols: u16,
+    mux_root: PathBuf,
+    actions: ActionSender,
+    queue_chunks: usize,
+    flow: Arc<ShellFlow>,
+) -> LocalMuxShell {
+    let shared = Arc::new(RemoteShared::new(rows, cols));
+    let (input, queued) = std::sync::mpsc::sync_channel::<Vec<u8>>(queue_chunks);
+    let input_queued = Arc::new(AtomicUsize::new(0));
+    spawn_input_writer(
+        Arc::clone(&shared),
+        queued,
+        Arc::clone(&input_queued),
+        tokio::runtime::Handle::current(),
+    );
+    let task = tokio::spawn(local_mux_shell_task(
+        pane,
+        cwd,
+        rows,
+        cols,
+        mux_root,
+        actions,
+        Arc::clone(&shared),
+        flow,
+    ));
+    LocalMuxShell {
+        input: Some(input),
+        input_queued,
+        shared,
+        task,
+    }
+}
+
+async fn connect_local_mux(
+    cwd: Option<&PathBuf>,
+    rows: u16,
+    cols: u16,
+    mux_root: &std::path::Path,
+    host: &str,
+) -> eyre::Result<(
+    Arc<MuxClient>,
+    mpsc::Receiver<(String, bytes::Bytes)>,
+    RemoteConnection,
+)> {
+    let client = Arc::new(MuxClient::connect_root(mux_root, true).await?);
+    let outputs = client.outputs();
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some(format!("hyperlattice-terminal-{host}")),
+            window_label: None,
+            spawn: SpawnRequest {
+                argv: Vec::new(),
+                cwd: cwd.map(|path| path.display().to_string()),
+                keep_open: true,
+                resume: false,
+                shell: None,
+                shell_none: false,
+                interactive: false,
+                env: Vec::new(),
+                label: Some(format!("terminal {host}")),
+                scrollback: Some(0),
+                rows: Some(rows),
+                cols: Some(cols),
+                stream_output: true,
+                client_terminal: true,
+            },
+        })
+        .await?
+    else {
+        eyre::bail!("unexpected local mux spawn response");
+    };
+    let pane = created
+        .pane_ids
+        .first()
+        .cloned()
+        .ok_or_else(|| eyre::eyre!("local mux did not create a pane"))?;
+    let connection = RemoteConnection {
+        client: Arc::clone(&client),
+        session: created.session_id,
+        pane,
+    };
+    Ok((client, outputs, connection))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn local_mux_shell_task(
+    pane: shell::PaneId,
+    cwd: Option<PathBuf>,
+    rows: u16,
+    cols: u16,
+    mux_root: PathBuf,
+    actions: ActionSender,
+    shared: Arc<RemoteShared>,
+    flow: Arc<ShellFlow>,
+) {
+    let _ = actions.send(Action::Terminal(shell::Msg::Connection {
+        pane,
+        connection: shell::PaneConnection::Connecting,
+    }));
+    let host = pane.number().to_string();
+    let established = connect_local_mux(cwd.as_ref(), rows, cols, &mux_root, &host).await;
+    let (client, outputs, connection) = match established {
+        Ok(established) => established,
+        Err(error) => {
+            let _ = actions.send(Action::Notify(hl_core::Notice {
+                level: hl_core::NoticeLevel::Warning,
+                text: format!(
+                    "Could not open a mux-backed shell: {error}. Set HYPERLATTICE_SHELL_BACKEND=direct to use direct terminals."
+                ),
+            }));
+            let _ = actions.send(Action::Terminal(shell::Msg::Exited(pane, None)));
+            let _ = actions.send(Action::Terminal(shell::Msg::Drained(pane)));
+            return;
+        }
+    };
+    shared.set_connection(connection.clone());
+    let _ = actions.send(Action::Terminal(shell::Msg::Connection {
+        pane,
+        connection: shell::PaneConnection::Live,
+    }));
+    if matches!(
+        watch_remote(
+            pane,
+            Arc::clone(&client),
+            &connection,
+            outputs,
+            actions.clone(),
+            flow,
+        )
+        .await,
+        WatchOutcome::Disconnected
+    ) && !shared.closed()
+    {
+        let _ = actions.send(Action::Terminal(shell::Msg::Exited(pane, None)));
+        let _ = actions.send(Action::Terminal(shell::Msg::Drained(pane)));
     }
 }
 
@@ -277,6 +472,7 @@ async fn connect_remote(
                 rows: Some(rows),
                 cols: Some(cols),
                 stream_output: true,
+                client_terminal: false,
                 resume: false,
             },
         })

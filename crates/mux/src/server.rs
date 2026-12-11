@@ -162,6 +162,7 @@ impl StoredPane {
             rows: None,
             cols: None,
             stream_output: false,
+            client_terminal: false,
         }
     }
 }
@@ -860,7 +861,7 @@ fn ansi_palette_color(index: u8) -> (u8, u8, u8) {
 }
 
 struct PaneCore {
-    parser: vt100::Parser<PaneCallbacks>,
+    parser: Option<vt100::Parser<PaneCallbacks>>,
     status: PaneStatus,
     rows: u16,
     cols: u16,
@@ -973,7 +974,9 @@ impl PaneHandle {
             }
             core.rows = rows;
             core.cols = cols;
-            core.parser.screen_mut().set_size(rows, cols);
+            if let Some(parser) = core.parser.as_mut() {
+                parser.screen_mut().set_size(rows, cols);
+            }
             self.dirty.fetch_add(1, Ordering::Relaxed);
         }
         if let Some(master) = self.master.lock().unwrap().as_ref() {
@@ -2047,6 +2050,77 @@ fn rss_bytes() -> Option<u64> {
     }
 }
 
+const OUTPUT_BATCH_BYTES: usize = 32 * 1024;
+const OUTPUT_BATCH_DELAY: std::time::Duration = std::time::Duration::from_micros(100);
+
+fn drain_output_batch(
+    pane: &str,
+    chunks: &mut Vec<bytes::Bytes>,
+    len: &mut usize,
+    receiver: &mut mpsc::Receiver<Frame>,
+) -> Option<Frame> {
+    loop {
+        match receiver.try_recv() {
+            Ok(next) => {
+                let append =
+                    wire::decode_output(&next.payload).and_then(|(next_pane, next_bytes)| {
+                        (!next_bytes.is_empty()
+                            && next_pane == pane
+                            && *len + next_bytes.len() <= OUTPUT_BATCH_BYTES)
+                            .then_some(next_bytes)
+                    });
+                if let Some(next_bytes) = append {
+                    *len += next_bytes.len();
+                    chunks.push(next_bytes);
+                } else {
+                    return Some(next);
+                }
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+async fn batch_output_frame(
+    first: Frame,
+    receiver: &mut mpsc::Receiver<Frame>,
+) -> (Frame, Option<Frame>) {
+    let Some((pane, first_bytes)) = wire::decode_output(&first.payload) else {
+        return (first, None);
+    };
+    if first_bytes.is_empty() || first_bytes.len() >= OUTPUT_BATCH_BYTES {
+        return (first, None);
+    }
+    let pane = pane.to_owned();
+    let mut len = first_bytes.len();
+    let mut chunks = vec![first_bytes];
+    let mut pending = drain_output_batch(&pane, &mut chunks, &mut len, receiver);
+    if pending.is_none() && len < OUTPUT_BATCH_BYTES {
+        let deadline = std::time::Instant::now() + OUTPUT_BATCH_DELAY;
+        while std::time::Instant::now() < deadline {
+            tokio::task::yield_now().await;
+            pending = drain_output_batch(&pane, &mut chunks, &mut len, receiver);
+            if pending.is_some() || len >= OUTPUT_BATCH_BYTES {
+                break;
+            }
+        }
+    }
+    if chunks.len() == 1 {
+        return (first, pending);
+    }
+    let mut payload = bytes::BytesMut::with_capacity(len);
+    for chunk in chunks {
+        payload.extend_from_slice(&chunk);
+    }
+    (
+        Frame {
+            kind: wire::FRAME_OUTPUT,
+            payload: wire::encode_output(&PaneId::from_str_lenient(&pane), &payload),
+        },
+        pending,
+    )
+}
+
 async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result<()> {
     stream.set_nodelay(true)?;
     let (mut reader, mut writer) = tokio::io::split(stream);
@@ -2103,7 +2177,21 @@ async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result
 
     let (outgoing, mut outgoing_rx) = mpsc::channel::<Frame>(256);
     let writer_task = tokio::spawn(async move {
-        while let Some(frame) = outgoing_rx.recv().await {
+        let mut pending = None;
+        loop {
+            let Some(frame) = (match pending.take() {
+                Some(frame) => Some(frame),
+                None => outgoing_rx.recv().await,
+            }) else {
+                break;
+            };
+            let frame = if frame.kind == wire::FRAME_OUTPUT {
+                let (frame, next) = batch_output_frame(frame, &mut outgoing_rx).await;
+                pending = next;
+                frame
+            } else {
+                frame
+            };
             if wire::write_frame(&mut writer, &frame).await.is_err() {
                 break;
             }
@@ -2729,12 +2817,14 @@ fn spawn_process_with_id(
         resume: spawn.resume,
         scrollback: spawn.scrollback,
         core: Arc::new(Mutex::new(PaneCore {
-            parser: vt100::Parser::new_with_callbacks(
-                rows,
-                cols,
-                spawn.scrollback.unwrap_or(state.scrollback),
-                PaneCallbacks::new(Arc::clone(&state.clipboard)),
-            ),
+            parser: (!spawn.client_terminal).then(|| {
+                vt100::Parser::new_with_callbacks(
+                    rows,
+                    cols,
+                    spawn.scrollback.unwrap_or(state.scrollback),
+                    PaneCallbacks::new(Arc::clone(&state.clipboard)),
+                )
+            }),
             status: PaneStatus::Running,
             rows,
             cols,
@@ -2766,16 +2856,28 @@ fn spawn_process_with_id(
             let output_guard = handle_for_read.output_lock.lock().unwrap();
             let (replies, title, clipboard_copy) = {
                 let mut core = read_core.lock().unwrap();
-                core.parser.process(&bytes[..count]);
-                core.output_bytes += count as u64;
-                let callbacks = core.parser.callbacks_mut();
-                let mut replies = std::mem::take(&mut callbacks.reply_chunks);
-                if !callbacks.replies.is_empty() {
-                    replies.push(bytes::Bytes::from(std::mem::take(&mut callbacks.replies)));
+                if let Some(parser) = core.parser.as_mut() {
+                    parser.process(&bytes[..count]);
                 }
-                let title = callbacks.title.take();
-                let resize = callbacks.resize.take();
-                let clipboard_copy = callbacks.copied.take();
+                core.output_bytes += count as u64;
+                let (replies, title, resize, clipboard_copy) = core
+                    .parser
+                    .as_mut()
+                    .map(|parser| {
+                        let callbacks = parser.callbacks_mut();
+                        let mut replies = std::mem::take(&mut callbacks.reply_chunks);
+                        if !callbacks.replies.is_empty() {
+                            replies
+                                .push(bytes::Bytes::from(std::mem::take(&mut callbacks.replies)));
+                        }
+                        (
+                            replies,
+                            callbacks.title.take(),
+                            callbacks.resize.take(),
+                            callbacks.copied.take(),
+                        )
+                    })
+                    .unwrap_or_default();
                 if let Some(title_update) = &title {
                     core.title = title_update
                         .as_ref()
@@ -2784,7 +2886,9 @@ fn spawn_process_with_id(
                 if let Some((rows, cols)) = resize {
                     core.rows = rows;
                     core.cols = cols;
-                    core.parser.screen_mut().set_size(rows, cols);
+                    if let Some(parser) = core.parser.as_mut() {
+                        parser.screen_mut().set_size(rows, cols);
+                    }
                 }
                 (replies, title, clipboard_copy)
             };
@@ -4429,7 +4533,10 @@ fn stream_pane(
     let output_guard = pane.output_lock.lock().unwrap();
     pane.subscribe_output(outgoing);
     let core = pane.core.lock().unwrap();
-    let bytes = capture_vt_limited(core.parser.screen(), false, false, None);
+    let Some(parser) = core.parser.as_ref() else {
+        bail!("pane {} output is rendered client-side", pane.id);
+    };
+    let bytes = capture_vt_limited(parser.screen(), false, false, None);
     drop(output_guard);
     Ok(wire::CaptureResult {
         pane: pane.id.clone(),
@@ -4479,16 +4586,23 @@ fn capture(
         lines.map_or("all".into(), |lines| lines.to_string())
     );
     let unchanged = since_revision.as_deref() == Some(revision.as_str());
+    if !unchanged && core.parser.is_none() {
+        bail!("pane {} output is rendered client-side", pane.id);
+    }
     let bytes = if unchanged {
         Vec::new()
     } else {
         match format {
             CaptureFormat::Text => {
-                capture_text_limited(core.parser.screen(), trim, unwrap, lines).into_bytes()
+                capture_text_limited(core.parser.as_ref().unwrap().screen(), trim, unwrap, lines)
+                    .into_bytes()
             }
-            CaptureFormat::Vt => capture_vt_limited(core.parser.screen(), trim, unwrap, lines),
+            CaptureFormat::Vt => {
+                capture_vt_limited(core.parser.as_ref().unwrap().screen(), trim, unwrap, lines)
+            }
             CaptureFormat::Html => {
-                capture_html_limited(core.parser.screen(), trim, unwrap, lines).into_bytes()
+                capture_html_limited(core.parser.as_ref().unwrap().screen(), trim, unwrap, lines)
+                    .into_bytes()
             }
         }
     };
@@ -5765,12 +5879,17 @@ fn build_snapshot(
                 rows.clone()
             }
             _ => {
-                let rows = pane_rows(core.parser.screen(), core.cols, core.rows);
+                let rows = core.parser.as_ref().map_or_else(Vec::new, |parser| {
+                    pane_rows(parser.screen(), core.cols, core.rows)
+                });
                 core.formatted_rows = Some((pane_dirty, core.rows, core.cols, rows.clone()));
                 rows
             }
         };
-        let (cursor_row, cursor_col) = core.parser.screen().cursor_position();
+        let (cursor_row, cursor_col) = core
+            .parser
+            .as_ref()
+            .map_or((0, 0), |parser| parser.screen().cursor_position());
         panes.push(SnapshotPane {
             id: pane_id.clone(),
             rect,
@@ -5778,7 +5897,10 @@ fn build_snapshot(
             status: core.status.clone(),
             cursor_row,
             cursor_col,
-            cursor_visible: !core.parser.screen().hide_cursor(),
+            cursor_visible: core
+                .parser
+                .as_ref()
+                .is_some_and(|parser| !parser.screen().hide_cursor()),
             input_locked: handle.input_locked.load(Ordering::Relaxed),
             rows,
         });

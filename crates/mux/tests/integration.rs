@@ -21,6 +21,7 @@ fn shell_spawn() -> SpawnRequest {
         rows: None,
         cols: None,
         stream_output: false,
+        client_terminal: false,
     }
 }
 
@@ -176,11 +177,13 @@ async fn conditional_window_lists_skip_unchanged_payloads() {
 #[tokio::test]
 async fn conditional_pane_lists_skip_unchanged_payloads() {
     let (_temp, client) = server_client().await;
+    let mut spawn = shell_spawn();
+    spawn.argv = vec!["/bin/bash".into(), "-c".into(), "sleep 30".into()];
     let Response::CreatedSession(created) = client
         .request(Request::NewSession {
             label: Some("conditional-pane-list".into()),
             window_label: None,
-            spawn: shell_spawn(),
+            spawn,
         })
         .await
         .unwrap()
@@ -736,6 +739,7 @@ async fn wait_reports_command_exit_status() {
         rows: None,
         cols: None,
         stream_output: false,
+        client_terminal: false,
     };
     let Response::CreatedSession(created) = client
         .request(Request::NewSession {
@@ -780,6 +784,7 @@ async fn exited_pane_waits_resolve_through_indexed_tombstone_targets() {
         rows: None,
         cols: None,
         stream_output: false,
+        client_terminal: false,
     };
     let Response::CreatedSession(created) = client
         .request(Request::NewSession {
@@ -3286,6 +3291,7 @@ os.write(1, data.hex().encode())
                 rows: None,
                 cols: None,
                 stream_output: false,
+                client_terminal: false,
             },
         })
         .await
@@ -3800,4 +3806,61 @@ async fn stream_pane_resynchronizes_existing_output_then_streams_live_bytes() {
             }
         }
     }
+}
+
+#[tokio::test]
+async fn client_terminal_panes_stream_without_server_side_capture() {
+    let (_temp, client) = server_client().await;
+    let mut outputs = client.outputs();
+    let mut spawn = shell_spawn();
+    spawn.stream_output = true;
+    spawn.client_terminal = true;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("client-terminal".into()),
+            window_label: None,
+            spawn,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let pane = created.pane_ids[0].clone();
+    let session = created.session_id.to_string();
+    client
+        .input(&pane, b"echo client-terminal-marker\n")
+        .await
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut streamed = Vec::new();
+    loop {
+        assert!(Instant::now() < deadline, "missing client terminal output");
+        let (id, bytes) = tokio::time::timeout(Duration::from_secs(1), outputs.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if id == pane.to_string() && !bytes.is_empty() {
+            streamed.extend_from_slice(&bytes);
+            if String::from_utf8_lossy(&streamed).contains("client-terminal-marker") {
+                break;
+            }
+        }
+    }
+
+    let error = client
+        .request(Request::Capture {
+            pane: Some(pane.to_string()),
+            session: Some(session),
+            window: None,
+            format: hl_mux::model::CaptureFormat::Text,
+            trim: true,
+            unwrap: false,
+            since_revision: None,
+            lines: None,
+        })
+        .await
+        .expect_err("client-terminal capture should fail");
+    assert!(error.to_string().contains("rendered client-side"));
 }

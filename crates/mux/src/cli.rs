@@ -368,6 +368,7 @@ impl SpawnArgs {
             rows: None,
             cols: None,
             stream_output: false,
+            client_terminal: false,
         }
     }
 }
@@ -1970,6 +1971,7 @@ mod tests {
                     rows: None,
                     cols: None,
                     stream_output: false,
+                    client_terminal: false,
                 },
             })
             .await

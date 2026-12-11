@@ -1,8 +1,10 @@
 use hl_mux::client::MuxClient;
+use hl_mux::model::PaneId;
 use hl_mux::server::run_server;
 use hl_mux::wire::{Request, Response, SpawnRequest};
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use std::io::{Read as _, Write as _};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 fn write_command(bytes: usize, mode: &str) -> String {
@@ -14,31 +16,41 @@ fn write_command(bytes: usize, mode: &str) -> String {
     }
 }
 
-fn shell_spawn(client_terminal: bool) -> SpawnRequest {
+fn shell_spawn(stream_output: bool) -> SpawnRequest {
     SpawnRequest {
         argv: vec!["/bin/bash".into()],
+        cwd: None,
+        keep_open: true,
+        resume: false,
+        shell: None,
         shell_none: true,
+        interactive: false,
+        env: Vec::new(),
+        label: None,
         scrollback: Some(0),
-        client_terminal,
-        ..Default::default()
+        rows: Some(24),
+        cols: Some(80),
+        stream_output,
+        client_terminal: stream_output,
     }
 }
 
-async fn connect(root: &std::path::Path) -> MuxClient {
-    loop {
+async fn connect(root: &Path) -> MuxClient {
+    for _ in 0..100 {
         if let Ok(client) = MuxClient::connect_root(root, false).await {
             return client;
         }
-        tokio::time::sleep(Duration::from_millis(5)).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    panic!("mux server did not start");
 }
 
-async fn spawn_shell(client: &MuxClient, client_terminal: bool) -> (String, hl_mux::model::PaneId) {
+async fn spawn_shell(client: &MuxClient, stream_output: bool) -> (String, PaneId) {
     let Response::CreatedSession(created) = client
         .request(Request::NewSession {
-            label: Some("output-stream-bench".into()),
+            label: None,
             window_label: None,
-            spawn: shell_spawn(client_terminal),
+            spawn: shell_spawn(stream_output),
         })
         .await
         .unwrap()
@@ -88,24 +100,25 @@ async fn measure_stream(
     bytes: usize,
     mode: &str,
 ) -> (Duration, usize) {
-    let (session, pane) = spawn_shell(client, true).await;
-    let mut subscription = stream_client
-        .subscribe_output(&pane, Some(session.clone()), Some(0))
-        .await
-        .unwrap();
+    let mut outputs = stream_client.outputs();
+    let (session, pane) = spawn_shell(stream_client, true).await;
+    let pane_id = pane.to_string();
     let command = write_command(bytes, mode);
     let started = Instant::now();
     client.input(&pane, command.as_bytes()).await.unwrap();
     let mut received = 0usize;
     let mut chunks = 0usize;
     while received < bytes {
-        let Some(chunk) = tokio::time::timeout(Duration::from_secs(1), subscription.stream.recv())
+        let Some((id, output)) = tokio::time::timeout(Duration::from_secs(2), outputs.recv())
             .await
             .expect("timed out waiting for output chunk")
         else {
             panic!("output stream ended early after {received} bytes");
         };
-        received += chunk.bytes.len();
+        if id != pane_id || output.is_empty() {
+            continue;
+        }
+        received += output.len();
         chunks += 1;
     }
     let elapsed = started.elapsed();
@@ -157,7 +170,7 @@ async fn main() {
         .unwrap_or(16 * 1024 * 1024);
     let mode = std::env::args().nth(2).unwrap_or_else(|| "lines".into());
     let temp = tempfile::tempdir().unwrap();
-    let root = temp.path().to_path_buf();
+    let root: PathBuf = temp.path().to_path_buf();
     tokio::spawn(run_server(root.clone(), 1000));
     let client = connect(&root).await;
     let direct = measure_direct(bytes, &mode);

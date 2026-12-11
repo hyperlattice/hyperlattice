@@ -20,6 +20,7 @@ fn shell_spawn(scrollback: usize) -> SpawnRequest {
         rows: None,
         cols: None,
         stream_output: false,
+        client_terminal: false,
     }
 }
 

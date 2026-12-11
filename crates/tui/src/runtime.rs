@@ -6,7 +6,7 @@ use crate::paths::Launch;
 use crate::paths::Paths;
 use crate::prefs::Prefs;
 use crate::prompt_history;
-use crate::remote_shell::{RemoteShell, open_remote_shell};
+use crate::remote_shell::{LocalMuxShell, RemoteShell, open_local_mux_shell, open_remote_shell};
 use crate::shell_flow::{IO_CHUNK_BYTES, ShellFlow};
 use crate::theme::{ColorDepth, Theme};
 use crate::{
@@ -970,6 +970,7 @@ struct ShellProcess {
     killer: Option<Box<dyn ChildKiller + Send + Sync>>,
     master: Option<Box<dyn MasterPty + Send>>,
     remote: Option<RemoteShell>,
+    local_mux: Option<LocalMuxShell>,
     flow: Arc<ShellFlow>,
     exited: bool,
     drained: bool,
@@ -980,6 +981,9 @@ impl Drop for ShellProcess {
         self.flow.close();
         if let Some(remote) = &mut self.remote {
             remote.close();
+        }
+        if let Some(local_mux) = &mut self.local_mux {
+            local_mux.close();
         }
         if let Some(killer) = &mut self.killer {
             let _ = killer.kill();
@@ -1116,10 +1120,19 @@ fn open_shell(
         killer: Some(killer),
         master: Some(pty.master),
         remote: None,
+        local_mux: None,
         flow,
         exited: false,
         drained: false,
     })
+}
+
+fn prefer_mux_shell() -> bool {
+    match std::env::var("HYPERLATTICE_SHELL_BACKEND").as_deref() {
+        Ok("direct") => false,
+        Ok("mux") => true,
+        _ => cfg!(target_os = "macos") && tokio::runtime::Handle::try_current().is_ok(),
+    }
 }
 
 fn shell_operation(
@@ -1159,6 +1172,41 @@ fn shell_operation(
                         killer: None,
                         master: None,
                         remote: Some(remote),
+                        local_mux: None,
+                        flow,
+                        exited: false,
+                        drained: false,
+                    },
+                );
+                return None;
+            }
+            if prefer_mux_shell() {
+                let flow = Arc::new(ShellFlow::new());
+                let local_mux = open_local_mux_shell(
+                    pane,
+                    cwd,
+                    rows,
+                    cols,
+                    paths.data.join("mux"),
+                    actions.clone(),
+                    SHELL_INPUT_QUEUE_CHUNKS,
+                    Arc::clone(&flow),
+                );
+                let input = local_mux.input.clone();
+                let input_queued = Arc::clone(&local_mux.input_queued);
+                let _ = actions.send(Action::Terminal(shell::Msg::Backend {
+                    pane,
+                    backend: shell::ShellBackend::Mux,
+                }));
+                shells.insert(
+                    pane,
+                    ShellProcess {
+                        input,
+                        input_queued,
+                        killer: None,
+                        master: None,
+                        remote: None,
+                        local_mux: Some(local_mux),
                         flow,
                         exited: false,
                         drained: false,
@@ -1181,6 +1229,10 @@ fn shell_operation(
             let shell = shells.get(&pane)?;
             if let Some(remote) = &shell.remote {
                 remote.resize(rows, cols);
+                return None;
+            }
+            if let Some(local_mux) = &shell.local_mux {
+                local_mux.resize(rows, cols);
                 return None;
             }
             shell
@@ -3435,6 +3487,7 @@ mod tests {
             killer: None,
             master: None,
             remote: None,
+            local_mux: None,
             flow: Arc::new(ShellFlow::new()),
             exited: false,
             drained: false,
@@ -3491,6 +3544,70 @@ mod tests {
             Some(format!("Shell {} input queue is full", pane.number()))
         );
         assert!(receiver.try_recv().is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn local_mux_shell_streams_output_and_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let pane = shell::PaneId::from_number(1);
+        let (actions, mut inbox) = mpsc::unbounded_channel();
+        let flow = Arc::new(ShellFlow::new());
+        let mux_root = dir.path().join("mux");
+        tokio::spawn(hl_mux::server::run_server(mux_root.clone(), 1000));
+        for _ in 0..100 {
+            if hl_mux::client::MuxClient::connect_root(&mux_root, false)
+                .await
+                .is_ok()
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let process = open_local_mux_shell(
+            pane,
+            None,
+            24,
+            80,
+            mux_root,
+            actions,
+            SHELL_INPUT_QUEUE_CHUNKS,
+            Arc::clone(&flow),
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        process.input_queued.fetch_add(1, Ordering::Relaxed);
+        process
+            .input
+            .as_ref()
+            .unwrap()
+            .send(b"echo mux-local-test\nexit\n".to_vec())
+            .unwrap();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut output = Vec::new();
+        let mut exited = false;
+        while std::time::Instant::now() < deadline && !exited {
+            let Some(action) = inbox.recv().await else {
+                break;
+            };
+            match action {
+                Action::Terminal(shell::Msg::Output { bytes, len, .. }) => {
+                    output.extend_from_slice(&bytes[..len]);
+                    flow.finish(vec![0; len]);
+                }
+                Action::Terminal(shell::Msg::Exited(_, status)) => {
+                    assert_eq!(status, Some(0));
+                    exited = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            String::from_utf8_lossy(&output).contains("mux-local-test"),
+            "missing mux shell output: {}",
+            String::from_utf8_lossy(&output)
+        );
+        assert!(exited, "mux shell did not exit");
     }
 
     #[test]

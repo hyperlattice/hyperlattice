@@ -163,6 +163,7 @@ async fn handle_prefix(
                         rows: None,
                         cols: None,
                         stream_output: false,
+                        client_terminal: false,
                     },
                 })
                 .await?;

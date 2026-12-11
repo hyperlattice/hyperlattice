@@ -58,6 +58,12 @@ pub enum PaneConnection {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShellBackend {
+    Direct,
+    Mux,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PaneView {
     pub id: PaneId,
     pub kind: PaneKind,
@@ -116,6 +122,7 @@ struct Pane {
     label: Option<String>,
     cwd: Option<PathBuf>,
     host: Option<String>,
+    backend: Option<ShellBackend>,
     connection: PaneConnection,
     scrollback: usize,
     parser: Option<vt100::Parser<Replies>>,
@@ -175,6 +182,7 @@ impl State {
             label: None,
             cwd: cx.model.active_session().map(|session| session.cwd.clone()),
             host: None,
+            backend: None,
             connection: PaneConnection::Local,
             scrollback: SCROLLBACK,
             parser: None,
@@ -233,6 +241,10 @@ pub enum Msg {
     Connection {
         pane: PaneId,
         connection: PaneConnection,
+    },
+    Backend {
+        pane: PaneId,
+        backend: ShellBackend,
     },
     Exited(PaneId, Option<u32>),
     Drained(PaneId),
@@ -1770,6 +1782,11 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 pane.connection = connection;
             }
         }
+        Msg::Backend { pane, backend } => {
+            if let Some(pane) = state.by_id(pane) {
+                pane.backend = Some(backend);
+            }
+        }
         Msg::Exited(pane, status) => {
             let visible = state.open
                 && state
@@ -2027,6 +2044,16 @@ fn key_bytes(key: KeyEvent, application_cursor: bool) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
+fn shell_host_note(host: Option<&String>, backend: Option<ShellBackend>) -> String {
+    if let Some(host) = host {
+        format!(" [{host}]")
+    } else if backend == Some(ShellBackend::Mux) {
+        " [local]".to_owned()
+    } else {
+        String::new()
+    }
+}
+
 fn pane_name(pane: &Pane, cx: &ViewCx) -> String {
     match pane.kind {
         PaneKind::Shell => pane
@@ -2154,10 +2181,7 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
         ""
     };
     let active_label = pane_name(shell, cx);
-    let host = shell
-        .host
-        .as_ref()
-        .map_or_else(String::new, |host| format!(" [{host}]"));
+    let host = shell_host_note(shell.host.as_ref(), shell.backend);
     let connection = match shell.connection {
         PaneConnection::Connecting => " · connecting…",
         PaneConnection::Reconnecting => " · reconnecting…",
@@ -2263,10 +2287,7 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
                 "○"
             };
             let name = pane_name(pane, cx);
-            let host_note = pane
-                .host
-                .as_ref()
-                .map_or_else(String::new, |host| format!(" [{host}]"));
+            let host_note = shell_host_note(pane.host.as_ref(), pane.backend);
             let connection_note = match pane.connection {
                 PaneConnection::Connecting => " · connecting…",
                 PaneConnection::Reconnecting => " · reconnecting…",
@@ -3610,6 +3631,7 @@ mod tests {
                 cwd: None,
                 parser: None,
                 host: None,
+                backend: None,
                 connection: PaneConnection::Local,
                 scrollback: 0,
                 ended: false,
