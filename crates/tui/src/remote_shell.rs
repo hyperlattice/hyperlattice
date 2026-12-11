@@ -562,6 +562,10 @@ async fn remote_shell_task(
                         }));
                         reported_error = true;
                     }
+                    if ids.is_none() && hosts::resolve(&paths, &host).is_err() {
+                        let _ = actions.send(Action::Terminal(shell::Msg::Exited(pane, None)));
+                        break;
+                    }
                     if ids.is_none() {
                         tokio::time::sleep(Duration::from_millis(500)).await;
                     } else {
@@ -630,6 +634,41 @@ mod tests {
     use super::*;
     use hl_mux::server::run_server;
     use hl_mux::wire::SpawnRequest;
+
+    #[tokio::test]
+    async fn unregistered_remote_host_exits_instead_of_retrying_forever() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config: temp.path().join("config"),
+            data: temp.path().join("data"),
+        };
+        let (actions, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let pane = shell::PaneId::from_number(1);
+        let task = tokio::spawn(remote_shell_task(
+            pane,
+            "missing-node".into(),
+            None,
+            actions,
+            paths,
+            Arc::new(RemoteShared::new(24, 80)),
+            Arc::new(ShellFlow::new()),
+        ));
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let exited = loop {
+            let Some(action) = received.recv().await else {
+                panic!("remote shell actions closed before exit");
+            };
+            if matches!(action, Action::Terminal(shell::Msg::Exited(id, None)) if id == pane) {
+                break true;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "unregistered remote host did not exit"
+            );
+        };
+        assert!(exited);
+        task.await.unwrap();
+    }
 
     #[tokio::test]
     async fn congested_output_resynchronizes_instead_of_blocking_the_remote_shell() {
