@@ -564,13 +564,8 @@ impl Model {
                 speculative_tail,
                 has_more,
             } => {
-                let backward_end = cursor_hash != 0
-                    && self
-                        .history_cursors
-                        .get(&session)
-                        .is_some_and(|cursor| cursor.seq == next_seq && cursor.hash == cursor_hash);
                 let backward = !reset
-                    && backward_end
+                    && cursor_hash != 0
                     && self
                         .history_base_seqs
                         .get(&session)
@@ -729,7 +724,7 @@ impl Model {
                         .and_modify(|base| *base = (*base).min(base_seq))
                         .or_insert(base_seq);
                 }
-                if cursor_hash != 0 && (backward || reset || incremental || base_seq == 0) {
+                if cursor_hash != 0 && (reset || incremental || (!backward && base_seq == 0)) {
                     self.history_cursors.insert(
                         session,
                         hl_core::HistoryCursor {
@@ -2079,6 +2074,59 @@ mod tests {
             .collect();
         assert_eq!(users, ["oldest", "middle", "newer"]);
         assert_eq!(model.history_base_seq(id), Some(0));
+    }
+
+    #[test]
+    fn backward_history_is_still_applied_after_the_forward_cursor_advances() {
+        let id = SessionId::from_u128(1);
+        let mut model = Model::new(Utc::now());
+        model.apply(EngineEvent::History {
+            session: id,
+            events: vec![AgentEvent::UserMessage("newer".into())],
+            complete: false,
+            base_seq: 3,
+            next_seq: 6,
+            cursor_hash: 22,
+            reset: true,
+            speculative_tail: false,
+            has_more: false,
+        });
+        model.apply(EngineEvent::History {
+            session: id,
+            events: vec![AgentEvent::UserMessage("live tail".into())],
+            complete: false,
+            base_seq: 6,
+            next_seq: 8,
+            cursor_hash: 88,
+            reset: false,
+            speculative_tail: false,
+            has_more: false,
+        });
+        model.apply(EngineEvent::History {
+            session: id,
+            events: vec![AgentEvent::UserMessage("older".into())],
+            complete: false,
+            base_seq: 0,
+            next_seq: 6,
+            cursor_hash: 22,
+            reset: false,
+            speculative_tail: false,
+            has_more: false,
+        });
+        let users: Vec<_> = model.transcripts[&id]
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                crate::transcript::Item::User(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(users, ["older", "newer", "live tail"]);
+        assert_eq!(model.history_base_seq(id), Some(0));
+        assert_eq!(
+            model.history_cursor(id),
+            Some(hl_core::HistoryCursor { seq: 8, hash: 88 })
+        );
     }
 
     #[test]
