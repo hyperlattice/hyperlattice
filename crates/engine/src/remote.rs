@@ -1122,9 +1122,11 @@ impl Hub {
 
     fn replay(&self, after_seq: Option<u64>) -> Result<(u64, Vec<Arc<JournalEntry>>)> {
         let journal = self.journal.read().unwrap();
-        let mut replay = journal.replay(after_seq);
+        let journal_reset = after_seq.is_some_and(|after_seq| after_seq > journal.latest_seq());
+        let effective_after = if journal_reset { None } else { after_seq };
+        let mut replay = journal.replay(effective_after);
         let missing_state_base = self.snapshot_ready.load(Ordering::Relaxed)
-            && match after_seq {
+            && match effective_after {
                 Some(after_seq) => journal
                     .entries
                     .front()
@@ -1132,7 +1134,8 @@ impl Hub {
                 None => !journal.entries.is_empty() && !journal.starts_with_snapshot(),
             };
         if missing_state_base {
-            let first_seq = after_seq.map_or(1, |after_seq| after_seq.saturating_add(1).max(1));
+            let first_seq =
+                effective_after.map_or(1, |after_seq| after_seq.saturating_add(1).max(1));
             let mut recovery = vec![EngineEvent::Snapshot(self.snapshot())];
             let mut statuses: Vec<_> = self
                 .session_status
@@ -1595,8 +1598,12 @@ fn spawn_peer_watcher(
                     error.to_string(),
                 ),
             }
+            let reconnecting = current
+                .as_ref()
+                .is_none_or(|(_, _, connected, _)| !connected);
+            let delay = if reconnecting { 3 } else { 10 };
             tokio::select! {
-                () = tokio::time::sleep(Duration::from_secs(10)) => {}
+                () = tokio::time::sleep(Duration::from_secs(delay)) => {}
                 () = hub.shutdown.notified() => return,
             }
         }
@@ -2326,8 +2333,14 @@ async fn remote_client_loop(
         backoff = Duration::from_millis(200);
         let (node, node_name) = match hello {
             EngineServerFrame::HelloOk {
-                node_name, node, ..
+                node_name,
+                node,
+                latest_seq,
+                ..
             } => {
+                if after_seq.is_some_and(|seen| seen > latest_seq) {
+                    after_seq = None;
+                }
                 let _ = events.send(EngineEvent::RemoteNode {
                     node,
                     name: node_name.clone(),
@@ -2819,6 +2832,64 @@ mod tests {
         assert_eq!(journal.latest_seq(), 2);
         assert_eq!(journal.replay(None).len(), 1);
         assert_eq!(journal.replay(Some(1)).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn reconnect_after_a_journal_reset_receives_the_full_snapshot() {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let endpoint = format!("tcp://{}", listener.local_addr().unwrap());
+        let (server_commands, _engine_inbox) = mpsc::unbounded_channel();
+        let (engine_outbox, engine_events) = mpsc::unbounded_channel();
+        let server = tokio::spawn(serve_remote_engine(
+            listener,
+            "token".into(),
+            NodeId::from_u128(13),
+            "test-node".into(),
+            EngineHandle {
+                commands: server_commands,
+                events: engine_events,
+            },
+        ));
+        tokio::task::yield_now().await;
+        engine_outbox
+            .send(EngineEvent::Snapshot(Snapshot::default()))
+            .unwrap();
+        for _ in 0..50 {
+            if let Ok(EngineServerFrame::HelloOk { latest_seq, .. }) =
+                ping_remote(&endpoint, "token").await
+                && latest_seq >= 1
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let mut stream = TcpStream::connect(endpoint.strip_prefix("tcp://").unwrap())
+            .await
+            .unwrap();
+        write_frame(
+            &mut stream,
+            &EngineClientFrame::Hello {
+                token: "token".into(),
+                protocol: REMOTE_ENGINE_PROTOCOL,
+                client: "test".into(),
+                client_id: "reconnect-after-reset".into(),
+                after_seq: Some(100),
+            },
+        )
+        .await
+        .unwrap();
+        let _hello = read_frame(&mut stream).await.unwrap().unwrap();
+        let payload = read_frame(&mut stream).await.unwrap().unwrap();
+        let EngineServerFrame::Event { seq, event } =
+            decode_frame::<EngineServerFrame>(&payload).unwrap()
+        else {
+            panic!("expected a replayed snapshot after a journal reset");
+        };
+        assert_eq!(seq, 1);
+        assert!(matches!(event, EngineEvent::Snapshot(_)));
+        server.abort();
     }
 
     #[tokio::test]
