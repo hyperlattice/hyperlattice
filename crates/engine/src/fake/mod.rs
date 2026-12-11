@@ -8,9 +8,9 @@ use crate::EngineHandle;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use hl_core::{
     AccountId, AgentEvent, Capabilities, EngineCommand, EngineEvent, HistorySearchHit,
-    McpServerStatus, McpState, Notice, NoticeLevel, PlanDecision, Project, SessionConfig,
-    SessionGoal, SessionId, SessionMeta, SessionSetting, SessionStatus, StopReason, SubagentInfo,
-    TokenUsage, ToolStatus, UsageState, event_matches_search,
+    McpServerStatus, McpState, Notice, NoticeLevel, PlanDecision, Project, ProjectId,
+    SessionConfig, SessionGoal, SessionId, SessionMeta, SessionSetting, SessionStatus, StopReason,
+    SubagentInfo, TokenUsage, ToolStatus, UsageState, event_matches_search,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -333,6 +333,32 @@ impl World {
         self.emit(EngineEvent::TokenUsage { session, usage });
     }
 
+    fn create_session(&mut self, account: AccountId, project: ProjectId, cwd: Option<PathBuf>) {
+        let Some(root) = self
+            .projects
+            .iter()
+            .find(|candidate| candidate.id == project)
+            .map(|project| project.root.clone())
+        else {
+            return self.warn("The project no longer exists.");
+        };
+        let session = SessionMeta {
+            id: SessionId::random(),
+            account,
+            project,
+            title: NEW_SESSION_TITLE.into(),
+            cwd: cwd.unwrap_or(root),
+            branch: Some("main".into()),
+            updated_at: self.tick(),
+            archived: false,
+            worktree: false,
+            parent: None,
+        };
+        self.sessions.push(session.clone());
+        self.emit(EngineEvent::SessionUpserted(session.clone()));
+        self.emit_default_config(&session);
+    }
+
     fn handle(&mut self, command: EngineCommand) {
         match command {
             EngineCommand::AddProject { root } => {
@@ -345,7 +371,15 @@ impl World {
                     root,
                     name,
                 };
-                self.projects.push(project.clone());
+                if let Some(existing) = self
+                    .projects
+                    .iter_mut()
+                    .find(|candidate| candidate.id == project.id)
+                {
+                    *existing = project.clone();
+                } else {
+                    self.projects.push(project.clone());
+                }
                 self.emit(EngineEvent::ProjectUpserted(project));
             }
             EngineCommand::RemoveProject { project } => {
@@ -364,29 +398,14 @@ impl World {
                 self.emit(EngineEvent::ProjectRemoved(project));
             }
             EngineCommand::CreateSession { account, project } => {
-                let Some(root) = self
-                    .projects
-                    .iter()
-                    .find(|candidate| candidate.id == project)
-                    .map(|project| project.root.clone())
-                else {
-                    return self.warn("The project no longer exists.");
-                };
-                let session = SessionMeta {
-                    id: SessionId::random(),
-                    account,
-                    project,
-                    title: NEW_SESSION_TITLE.into(),
-                    cwd: root,
-                    branch: Some("main".into()),
-                    updated_at: self.tick(),
-                    archived: false,
-                    worktree: false,
-                    parent: None,
-                };
-                self.sessions.push(session.clone());
-                self.emit(EngineEvent::SessionUpserted(session.clone()));
-                self.emit_default_config(&session);
+                self.create_session(account, project, None);
+            }
+            EngineCommand::CreateSessionIn {
+                account,
+                project,
+                cwd,
+            } => {
+                self.create_session(account, project, Some(cwd));
             }
             EngineCommand::CreateWorktreeSession {
                 account,
@@ -548,6 +567,26 @@ impl World {
                 self.emit(EngineEvent::Notice(Notice {
                     level: NoticeLevel::Info,
                     text: format!("Working directory changed to {}.", cwd.display()),
+                }));
+            }
+            EngineCommand::MoveSession { session, project } => {
+                let Some(root) = self
+                    .projects
+                    .iter()
+                    .find(|candidate| candidate.id == project)
+                    .map(|project| project.root.clone())
+                else {
+                    return self.warn("The project no longer exists.");
+                };
+                self.update_session(session, |meta| {
+                    meta.project = project;
+                    meta.cwd = root.clone();
+                    meta.branch = None;
+                    meta.worktree = false;
+                });
+                self.emit(EngineEvent::Notice(Notice {
+                    level: NoticeLevel::Info,
+                    text: format!("Chat moved to {}.", root.display()),
                 }));
             }
             EngineCommand::SwitchAccount { session, account } => {
@@ -1543,6 +1582,45 @@ mod tests {
                 .any(|hit| hit.session == target && hit.snippet.is_some()),
             "{hits:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn moving_a_session_switches_it_to_the_project_workspace() {
+        let mut engine = spawn(options());
+        let EngineEvent::Snapshot(snapshot) = next_matching(&mut engine, |event| {
+            matches!(event, EngineEvent::Snapshot(_))
+        })
+        .await
+        else {
+            unreachable!()
+        };
+        let session = snapshot.sessions[0].id;
+        let project = snapshot
+            .projects
+            .iter()
+            .find(|project| project.id != snapshot.sessions[0].project)
+            .expect("a second project")
+            .clone();
+
+        engine
+            .commands
+            .send(EngineCommand::MoveSession {
+                session,
+                project: project.id,
+            })
+            .unwrap();
+        let EngineEvent::SessionUpserted(updated) = next_matching(
+            &mut engine,
+            |event| matches!(event, EngineEvent::SessionUpserted(meta) if meta.id == session),
+        )
+        .await
+        else {
+            unreachable!()
+        };
+        assert_eq!(updated.project, project.id);
+        assert_eq!(updated.cwd, project.root);
+        assert_eq!(updated.branch, None);
+        assert!(!updated.worktree);
     }
 
     #[tokio::test]
