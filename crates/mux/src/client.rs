@@ -265,6 +265,7 @@ impl MuxClient {
                 let transport = open_transport(endpoint).await?;
                 let client = Self::connect_transport(transport, &token).await?;
                 save_ssh_connection_cache(endpoint, &token, cached_ssh_forward_socket(endpoint));
+                warm_ssh_forward_cache(endpoint, &token);
                 Ok(client)
             }
         }
@@ -656,6 +657,41 @@ fn canonicalize_loopback_remote(remote: String) -> String {
     }
 }
 
+fn save_ssh_forward_socket(endpoint: &str, token: &str, socket: PathBuf) {
+    let Some(path) = ssh_connection_cache_file() else {
+        return;
+    };
+    let mut cache: BTreeMap<String, SshConnectionCache> = std::fs::read(&path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default();
+    let Some(entry) = cache.get_mut(endpoint) else {
+        return;
+    };
+    if entry.token != token {
+        return;
+    }
+    entry.forward_socket = Some(socket);
+    entry.updated_at = chrono::Utc::now().timestamp();
+    let Ok(bytes) = serde_json::to_vec(&cache) else {
+        return;
+    };
+    let tmp = path.with_extension("json.tmp");
+    if write_private_file(&tmp, &bytes).is_ok() {
+        let _ = std::fs::rename(tmp, path);
+    }
+}
+
+fn warm_ssh_forward_cache(endpoint: &str, token: &str) {
+    let endpoint = endpoint.to_owned();
+    let token = token.to_owned();
+    tokio::spawn(async move {
+        if let Some(socket) = ensure_ssh_forward(&endpoint, None).await {
+            save_ssh_forward_socket(&endpoint, &token, socket);
+        }
+    });
+}
+
 async fn connect_ssh_once(endpoint: &str) -> Result<MuxClient> {
     if let Some(cached) = load_ssh_connection_cache(endpoint)
         && let Ok(client) = connect_ssh_cached(endpoint, &cached).await
@@ -672,6 +708,7 @@ async fn connect_ssh_once(endpoint: &str) -> Result<MuxClient> {
     let (token, transport) = tokio::try_join!(discovery, transport)?;
     let client = MuxClient::connect_transport(transport, &token).await?;
     save_ssh_connection_cache(endpoint, &token, cached_ssh_forward_socket(endpoint));
+    warm_ssh_forward_cache(endpoint, &token);
     Ok(client)
 }
 
@@ -999,15 +1036,17 @@ async fn ensure_ssh_forward(endpoint: &str, cached_socket: Option<&Path>) -> Opt
     {
         return Some(socket.to_path_buf());
     }
-    if !ensure_ssh_control_master(&target, ssh_port.as_deref()).await {
-        return None;
-    }
-
     let socket = ssh_forward_socket(endpoint)?;
     if !request_ssh_forward(&target, ssh_port.as_deref(), &remote, &socket).await {
+        if !ensure_ssh_control_master(&target, ssh_port.as_deref()).await {
+            return None;
+        }
         let _ = std::fs::remove_file(&socket);
         if !request_ssh_forward(&target, ssh_port.as_deref(), &remote, &socket).await {
-            return None;
+            let _ = std::fs::remove_file(&socket);
+            if !request_ssh_forward(&target, ssh_port.as_deref(), &remote, &socket).await {
+                return None;
+            }
         }
     }
     for _ in 0..20 {

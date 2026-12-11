@@ -18,6 +18,7 @@ const PING_INTERVAL: Duration = Duration::from_secs(5);
 const PING_MIN_TIMEOUT: Duration = Duration::from_secs(3);
 const PING_MAX_TIMEOUT: Duration = Duration::from_secs(15);
 const RESYNC_TIMEOUT: Duration = Duration::from_secs(10);
+const INPUT_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const RESYNC_PENDING_WIRE_BYTES: usize = 128 * 1024;
 
 fn adaptive_ping_timeout(round_trip: Duration) -> Duration {
@@ -211,7 +212,14 @@ pub(crate) fn open_remote_shell(
                     return;
                 };
                 let client = Arc::clone(&connection.client);
-                let result = runtime.block_on(connection.client.input(&connection.pane, &bytes));
+                let result = runtime.block_on(async {
+                    tokio::time::timeout(
+                        INPUT_WRITE_TIMEOUT,
+                        connection.client.input(&connection.pane, &bytes),
+                    )
+                    .await
+                    .unwrap_or_else(|_| Err(eyre::eyre!("remote input write timed out")))
+                });
                 if result.is_ok() {
                     break;
                 }
