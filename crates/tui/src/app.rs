@@ -2137,6 +2137,10 @@ fn resolve_requested_session(sessions: &[&SessionMeta], requested: &str) -> Opti
     (matches.len() == 1).then(|| matches[0])
 }
 
+pub(crate) fn chat_session_settled(state: &AppState) -> bool {
+    state.model.snapshot_loaded && !state.select_created_session
+}
+
 fn select_session(state: &mut AppState, session: SessionId) -> Vec<Action> {
     if state.model.session(session).is_none() {
         return Vec::new();

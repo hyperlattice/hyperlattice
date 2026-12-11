@@ -487,7 +487,8 @@ async fn event_loop(
             let _ = hl_mux::client::MuxClient::connect_root(&root, true).await;
         });
     }
-    let mut last_layout = restore_shell_layout(paths, actions);
+    let mut pending_restore = read_shell_layout(paths);
+    let mut last_layout = pending_restore.as_ref().map(|(_, bytes)| bytes.clone());
     let mut redraw = true;
     let mut last_title = "Hyperlattice".to_owned();
     let mut last_draw = None::<Instant>;
@@ -582,7 +583,17 @@ async fn event_loop(
                 Err(_) => break,
             }
         }
-        write_shell_layout(paths, state, &mut last_layout);
+        if pending_restore.is_none() {
+            write_shell_layout(paths, state, &mut last_layout);
+        } else if app::chat_session_settled(state)
+            && let Some((count, _)) = pending_restore.take()
+        {
+            for _ in 0..count {
+                let _ = actions.send(Action::Command(crate::commands::Command::new(
+                    "terminal.newShell",
+                )));
+            }
+        }
         for effect in effects {
             let failure = match effect {
                 Effect::Alert => io::stdout()
@@ -1108,17 +1119,12 @@ fn write_shell_layout(paths: &Paths, state: &AppState, last: &mut Option<Vec<u8>
     }
 }
 
-fn restore_shell_layout(paths: &Paths, actions: &ActionSender) -> Option<Vec<u8>> {
+fn read_shell_layout(paths: &Paths) -> Option<(usize, Vec<u8>)> {
     let path = shell_layout_path(paths)?;
     let bytes = std::fs::read(&path).ok()?;
     let saved = serde_json::from_slice::<serde_json::Value>(&bytes).ok()?;
     let count = saved["shells"].as_array().map_or(0, Vec::len);
-    for _ in 0..count {
-        let _ = actions.send(Action::Command(crate::commands::Command::new(
-            "terminal.newShell",
-        )));
-    }
-    Some(bytes)
+    Some((count, bytes))
 }
 
 fn interactive_shell_args(shell: &Path) -> &'static [&'static str] {
