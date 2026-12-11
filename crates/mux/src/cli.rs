@@ -4,7 +4,8 @@ use crate::model::{
     CaptureFormat, PaneActivity, PaneStatus, ProgramState, SplitDirection, WindowLayoutPreset,
 };
 use crate::server::{
-    ListenOptions, read_server_file, run_server_with_listen, start_detached_with_listen,
+    ListenOptions, read_server_file, run_server_with_event_journal,
+    start_detached_with_event_journal,
 };
 #[cfg(unix)]
 use crate::server::{server_executable, server_executable_is_companion};
@@ -652,12 +653,20 @@ pub enum ServerCommand {
         host: IpAddr,
         #[arg(long, default_value_t = 0)]
         port: u16,
+        #[arg(long, value_parser = crate::journal::parse_nonzero_usize, default_value_t = crate::journal::EVENT_JOURNAL_CAPACITY)]
+        event_journal_events: usize,
+        #[arg(long, value_parser = crate::journal::parse_byte_size, default_value = "16MiB")]
+        event_journal_bytes: usize,
     },
     Start {
         #[arg(long, default_value_t = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))]
         host: IpAddr,
         #[arg(long, default_value_t = 0)]
         port: u16,
+        #[arg(long, value_parser = crate::journal::parse_nonzero_usize, default_value_t = crate::journal::EVENT_JOURNAL_CAPACITY)]
+        event_journal_events: usize,
+        #[arg(long, value_parser = crate::journal::parse_byte_size, default_value = "16MiB")]
+        event_journal_bytes: usize,
     },
     Status {
         #[arg(long)]
@@ -679,11 +688,17 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand, connection: ConnectionA
                 scrollback,
                 host,
                 port,
+                event_journal_events,
+                event_journal_bytes,
             },
     } = command
     {
         let root = server_root.unwrap_or(root);
         let listen = ListenOptions { host, port };
+        let event_journal = crate::journal::EventJournalOptions {
+            capacity_events: event_journal_events,
+            capacity_bytes: event_journal_bytes,
+        };
         #[cfg(unix)]
         if server_executable_is_companion() {
             use std::os::unix::process::CommandExt as _;
@@ -696,16 +711,34 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand, connection: ConnectionA
                 .arg(host.to_string())
                 .arg("--port")
                 .arg(port.to_string())
+                .arg("--event-journal-events")
+                .arg(event_journal.capacity_events.to_string())
+                .arg("--event-journal-bytes")
+                .arg(event_journal.capacity_bytes.to_string())
                 .exec();
             return Err(error.into());
         }
-        return run_server_with_listen(root, scrollback, listen).await;
+        return run_server_with_event_journal(root, scrollback, listen, event_journal).await;
     }
     if let MuxCommand::Server {
-        command: ServerCommand::Start { host, port },
+        command:
+            ServerCommand::Start {
+                host,
+                port,
+                event_journal_events,
+                event_journal_bytes,
+            },
     } = command
     {
-        start_detached_with_listen(&root, ListenOptions { host, port }).await?;
+        start_detached_with_event_journal(
+            &root,
+            ListenOptions { host, port },
+            crate::journal::EventJournalOptions {
+                capacity_events: event_journal_events,
+                capacity_bytes: event_journal_bytes,
+            },
+        )
+        .await?;
         return Ok(());
     }
     let autostart = !matches!(

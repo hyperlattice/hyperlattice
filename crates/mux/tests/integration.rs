@@ -1,6 +1,9 @@
 use base64::Engine as _;
 use hl_mux::client::MuxClient;
-use hl_mux::server::{ListenOptions, run_server, run_server_with_idle_timeout};
+use hl_mux::server::{
+    ListenOptions, run_server, run_server_with_idle_timeout,
+    run_server_with_idle_timeout_and_event_journal,
+};
 use hl_mux::wire::{Request, Response, SpawnRequest};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -4834,6 +4837,104 @@ async fn event_journal_survives_server_restart() {
         if event.kind == "session_created" {
             assert_eq!(event.session, Some(created.session_id.clone()));
             assert!(event.sequence <= latest_before_restart);
+            break;
+        }
+    }
+}
+
+#[tokio::test]
+async fn configured_event_journal_capacity_survives_restart() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().to_path_buf();
+    let options = hl_mux::journal::EventJournalOptions {
+        capacity_events: 2,
+        capacity_bytes: hl_mux::journal::EVENT_JOURNAL_MEMORY_BYTES,
+    };
+    let server = tokio::spawn(run_server_with_idle_timeout_and_event_journal(
+        root.clone(),
+        100,
+        ListenOptions::default(),
+        Duration::from_secs(30),
+        options,
+    ));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let client = loop {
+        if let Ok(client) = MuxClient::connect_root(&root, false).await {
+            break client;
+        }
+        assert!(Instant::now() < deadline, "server did not start");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    client
+        .request(Request::NewSession {
+            label: Some("journal-configured".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap();
+    let Response::ServerStatus(status) = client.request(Request::ServerStatus).await.unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let journal = status.event_journal.unwrap();
+    assert_eq!(journal.capacity_events, 2);
+    assert!(journal.retained_events <= 2);
+    let latest_before_restart = journal.latest_sequence;
+    client.request(Request::ServerStop).await.unwrap();
+    drop(client);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while hl_mux::server::read_server_file(&root).is_some() {
+        assert!(Instant::now() < deadline, "server did not stop");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    server.abort();
+
+    tokio::spawn(run_server_with_idle_timeout_and_event_journal(
+        root.clone(),
+        100,
+        ListenOptions::default(),
+        Duration::from_secs(30),
+        options,
+    ));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let client = loop {
+        if let Ok(client) = MuxClient::connect_root(&root, false).await {
+            break client;
+        }
+        assert!(Instant::now() < deadline, "server did not restart");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    let Response::ServerStatus(status) = client.request(Request::ServerStatus).await.unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let journal = status.event_journal.unwrap();
+    assert_eq!(journal.capacity_events, 2);
+    assert!(journal.retained_events <= 2);
+    assert!(journal.latest_sequence >= latest_before_restart);
+
+    let mut events = client.events();
+    client
+        .request(Request::SubscribeEvents {
+            session: None,
+            pane: None,
+            window: None,
+            all: true,
+            kinds: Vec::new(),
+            since_seq: Some(0),
+        })
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        assert!(Instant::now() < deadline, "missing configured journal sync");
+        let event = tokio::time::timeout(Duration::from_millis(250), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if event.kind == "sync_reset" {
+            assert_eq!(event.data["requested_after_seq"], serde_json::json!(0));
             break;
         }
     }

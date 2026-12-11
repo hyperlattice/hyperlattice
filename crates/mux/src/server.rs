@@ -1,4 +1,4 @@
-use crate::journal::{EventJournal, EventJournalEntry, journal_file};
+use crate::journal::{EventJournal, EventJournalEntry, EventJournalOptions, journal_file};
 use crate::model::{
     CaptureFormat, CommandSpec, DEFAULT_COLS, DEFAULT_ROWS, Event, Layout, PaneActivityInfo,
     PaneId, PaneInfo, PaneStatus, Rect, SessionId, SessionInfo, SessionInspection, SplitAxis,
@@ -251,6 +251,52 @@ pub async fn run_server_with_idle_timeout(
     listen: ListenOptions,
     idle_timeout: Duration,
 ) -> Result<()> {
+    run_server_inner(
+        root,
+        scrollback,
+        listen,
+        idle_timeout,
+        EventJournalOptions::default(),
+    )
+    .await
+}
+
+pub async fn run_server_with_event_journal(
+    root: PathBuf,
+    scrollback: usize,
+    listen: ListenOptions,
+    event_journal: EventJournalOptions,
+) -> Result<()> {
+    event_journal.validate().map_err(|error| eyre!(error))?;
+    run_server_inner(
+        root,
+        scrollback,
+        listen,
+        configured_idle_timeout(),
+        event_journal,
+    )
+    .await
+}
+
+#[doc(hidden)]
+pub async fn run_server_with_idle_timeout_and_event_journal(
+    root: PathBuf,
+    scrollback: usize,
+    listen: ListenOptions,
+    idle_timeout: Duration,
+    event_journal: EventJournalOptions,
+) -> Result<()> {
+    event_journal.validate().map_err(|error| eyre!(error))?;
+    run_server_inner(root, scrollback, listen, idle_timeout, event_journal).await
+}
+
+async fn run_server_inner(
+    root: PathBuf,
+    scrollback: usize,
+    listen: ListenOptions,
+    idle_timeout: Duration,
+    event_journal: EventJournalOptions,
+) -> Result<()> {
     std::fs::create_dir_all(&root)
         .with_context(|| format!("could not create {}", root.display()))?;
     let listener = TcpListener::bind((listen.host, listen.port)).await?;
@@ -262,13 +308,14 @@ pub async fn run_server_with_idle_timeout(
         version: env!("CARGO_PKG_VERSION").into(),
         started: chrono::Utc::now(),
     };
-    let state = Arc::new(ServerState::new(
+    let state = Arc::new(ServerState::new_with_event_journal(
         root.clone(),
         endpoint,
         file.token.clone(),
         scrollback,
         file.started,
         idle_timeout,
+        event_journal,
     ));
     restore_sessions(&state);
     spawn_session_store_worker(Arc::clone(&state));
@@ -366,6 +413,23 @@ pub async fn start_detached(root: &Path) -> Result<()> {
 }
 
 pub async fn start_detached_with_listen(root: &Path, listen: ListenOptions) -> Result<()> {
+    start_detached_inner(root, listen, None).await
+}
+
+pub async fn start_detached_with_event_journal(
+    root: &Path,
+    listen: ListenOptions,
+    event_journal: EventJournalOptions,
+) -> Result<()> {
+    event_journal.validate().map_err(|error| eyre!(error))?;
+    start_detached_inner(root, listen, Some(event_journal)).await
+}
+
+async fn start_detached_inner(
+    root: &Path,
+    listen: ListenOptions,
+    event_journal: Option<EventJournalOptions>,
+) -> Result<()> {
     std::fs::create_dir_all(root)?;
     let exe = server_executable();
     let log = std::fs::OpenOptions::new()
@@ -389,6 +453,13 @@ pub async fn start_detached_with_listen(root: &Path, listen: ListenOptions) -> R
         .arg(listen.host.to_string())
         .arg("--port")
         .arg(listen.port.to_string());
+    if let Some(event_journal) = event_journal {
+        command
+            .arg("--event-journal-events")
+            .arg(event_journal.capacity_events.to_string())
+            .arg("--event-journal-bytes")
+            .arg(event_journal.capacity_bytes.to_string());
+    }
     command
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::from(log))
@@ -2341,13 +2412,14 @@ fn configured_idle_timeout() -> Duration {
 }
 
 impl ServerState {
-    fn new(
+    fn new_with_event_journal(
         root: PathBuf,
         endpoint: String,
         token: String,
         scrollback: usize,
         started: chrono::DateTime<chrono::Utc>,
         idle_timeout: Duration,
+        event_journal_options: EventJournalOptions,
     ) -> Self {
         let (events, _) = broadcast::channel(1024);
         let automations = load_automations(&root);
@@ -2374,7 +2446,10 @@ impl ServerState {
             persisted_revisions: Mutex::new(HashMap::new()),
             persist_lock: Mutex::new(()),
             persist_notify: Notify::new(),
-            event_journal: Mutex::new(EventJournal::open(&journal_file(&root))),
+            event_journal: Mutex::new(EventJournal::open_with_options(
+                &journal_file(&root),
+                event_journal_options,
+            )),
             idle_schedule: IdleSchedule::default(),
             idle_timeout,
             snapshot_epoch: Arc::new(AtomicU64::new(1)),
@@ -7675,13 +7750,14 @@ mod tests {
     #[tokio::test]
     async fn event_broadcasts_share_one_event_allocation() {
         let temp = tempfile::tempdir().unwrap();
-        let state = Arc::new(ServerState::new(
+        let state = Arc::new(ServerState::new_with_event_journal(
             temp.path().to_path_buf(),
             "test".into(),
             "token".into(),
             100,
             chrono::Utc::now(),
             Duration::from_millis(30_000),
+            crate::journal::EventJournalOptions::default(),
         ));
         let mut first = state.events.subscribe();
         let mut second = state.events.subscribe();
@@ -7694,13 +7770,14 @@ mod tests {
     #[test]
     fn snapshot_frames_are_shared_by_session_dirty_version() {
         let temp = tempfile::tempdir().unwrap();
-        let state = Arc::new(ServerState::new(
+        let state = Arc::new(ServerState::new_with_event_journal(
             temp.path().to_path_buf(),
             "test".into(),
             "token".into(),
             100,
             chrono::Utc::now(),
             Duration::from_millis(30_000),
+            crate::journal::EventJournalOptions::default(),
         ));
         let session = SessionId::new();
         let snapshot = Snapshot {
@@ -8404,13 +8481,14 @@ mod tests {
     #[test]
     fn numeric_window_short_ids_resolve_before_positions() {
         let temp = tempfile::tempdir().unwrap();
-        let state = std::sync::Arc::new(ServerState::new(
+        let state = std::sync::Arc::new(ServerState::new_with_event_journal(
             temp.path().to_path_buf(),
             "tcp://127.0.0.1:1".into(),
             "token".into(),
             100,
             chrono::Utc::now(),
             Duration::from_millis(30_000),
+            crate::journal::EventJournalOptions::default(),
         ));
         let pane: PaneId = "pane:test".parse().unwrap();
         let window: WindowId = "window:00000000-0000-0000-0000-000000123456"
@@ -8462,13 +8540,14 @@ mod tests {
     #[tokio::test]
     async fn subscriptions_stop_when_client_channel_closes() {
         let temp = tempfile::tempdir().unwrap();
-        let state = std::sync::Arc::new(ServerState::new(
+        let state = std::sync::Arc::new(ServerState::new_with_event_journal(
             temp.path().to_path_buf(),
             "tcp://127.0.0.1:1".into(),
             "token".into(),
             100,
             chrono::Utc::now(),
             Duration::from_millis(30_000),
+            crate::journal::EventJournalOptions::default(),
         ));
         let before = state.events.receiver_count();
         let (outgoing, incoming) = mpsc::channel(1);

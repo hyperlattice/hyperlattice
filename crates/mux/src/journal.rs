@@ -12,6 +12,81 @@ pub const EVENT_JOURNAL_MEMORY_BYTES: usize = 16 * 1024 * 1024;
 const EVENT_JOURNAL_READ_BYTES: u64 = 32 * 1024 * 1024;
 const MIN_BYTE_RETAINED_EVENTS: usize = 1;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EventJournalOptions {
+    pub capacity_events: usize,
+    pub capacity_bytes: usize,
+}
+
+impl Default for EventJournalOptions {
+    fn default() -> Self {
+        Self {
+            capacity_events: EVENT_JOURNAL_CAPACITY,
+            capacity_bytes: EVENT_JOURNAL_MEMORY_BYTES,
+        }
+    }
+}
+
+impl EventJournalOptions {
+    pub fn validate(self) -> Result<(), String> {
+        if self.capacity_events == 0 {
+            return Err("event journal event capacity must be at least 1".into());
+        }
+        if self.capacity_bytes == 0 {
+            return Err("event journal byte capacity must be at least 1".into());
+        }
+        Ok(())
+    }
+}
+
+pub fn parse_byte_size(value: &str) -> Result<usize, String> {
+    let lower = value.trim().to_ascii_lowercase();
+    let factors = [
+        ("kib", 1024_usize),
+        ("mib", 1024_usize.pow(2)),
+        ("gib", 1024_usize.pow(3)),
+        ("kb", 1_000_usize),
+        ("mb", 1_000_usize.pow(2)),
+        ("gb", 1_000_usize.pow(3)),
+        ("k", 1024_usize),
+        ("m", 1024_usize.pow(2)),
+        ("g", 1024_usize.pow(3)),
+        ("b", 1_usize),
+    ];
+    for (suffix, factor) in factors {
+        if lower.ends_with(suffix) {
+            let digits = lower[..lower.len() - suffix.len()].trim();
+            let amount = digits
+                .parse::<usize>()
+                .map_err(|_| format!("invalid byte size `{value}`"))?;
+            let bytes = amount
+                .checked_mul(factor)
+                .ok_or_else(|| format!("byte size `{value}` is too large"))?;
+            if bytes == 0 {
+                return Err("byte size must be at least 1".into());
+            }
+            return Ok(bytes);
+        }
+    }
+    let bytes = lower
+        .parse::<usize>()
+        .map_err(|_| format!("invalid byte size `{value}`"))?;
+    if bytes == 0 {
+        return Err("byte size must be at least 1".into());
+    }
+    Ok(bytes)
+}
+
+pub fn parse_nonzero_usize(value: &str) -> Result<usize, String> {
+    let parsed = value
+        .parse::<usize>()
+        .map_err(|_| format!("invalid integer `{value}`"))?;
+    if parsed == 0 {
+        return Err("value must be at least 1".into());
+    }
+    Ok(parsed)
+}
+
 #[derive(Clone, Debug)]
 pub struct EventJournalEntry {
     pub sequence: u64,
@@ -140,11 +215,19 @@ pub struct EventJournal {
 
 impl EventJournal {
     pub fn in_memory() -> Self {
-        Self::new(EVENT_JOURNAL_CAPACITY, EVENT_JOURNAL_MEMORY_BYTES)
+        Self::with_options(EventJournalOptions::default())
+    }
+
+    pub fn with_options(options: EventJournalOptions) -> Self {
+        Self::new(options.capacity_events, options.capacity_bytes)
     }
 
     pub fn open(path: &Path) -> Self {
-        let mut journal = Self::new(EVENT_JOURNAL_CAPACITY, EVENT_JOURNAL_MEMORY_BYTES);
+        Self::open_with_options(path, EventJournalOptions::default())
+    }
+
+    pub fn open_with_options(path: &Path, options: EventJournalOptions) -> Self {
+        let mut journal = Self::with_options(options);
         journal.load(path);
         journal.path = Some(path.to_path_buf());
         if let Err(error) = journal.rewrite_storage() {
@@ -542,6 +625,40 @@ mod tests {
             sync.entries[0].pane.as_ref().unwrap(),
             sync.entries[1].pane.as_ref().unwrap()
         ));
+    }
+
+    #[test]
+    fn configured_journal_capacities_are_applied() {
+        let mut journal = EventJournal::with_options(EventJournalOptions {
+            capacity_events: 2,
+            capacity_bytes: EVENT_JOURNAL_MEMORY_BYTES,
+        });
+        for index in 0..4 {
+            journal
+                .publish(Event::new(format!("event-{index}")))
+                .unwrap();
+        }
+        assert_eq!(journal.capacity_events(), 2);
+        assert_eq!(journal.retained_events(), 2);
+        assert_eq!(journal.oldest_sequence(), 3);
+    }
+
+    #[test]
+    fn byte_sizes_parse_decimal_binary_and_plain_values() {
+        assert_eq!(parse_byte_size("4096").unwrap(), 4096);
+        assert_eq!(parse_byte_size("4KiB").unwrap(), 4096);
+        assert_eq!(parse_byte_size("16MiB").unwrap(), 16 * 1024 * 1024);
+        assert_eq!(parse_byte_size("1MB").unwrap(), 1_000_000);
+        assert!(parse_byte_size("nope").is_err());
+        assert!(parse_byte_size("0").is_err());
+        assert!(
+            EventJournalOptions {
+                capacity_events: 0,
+                capacity_bytes: 1,
+            }
+            .validate()
+            .is_err()
+        );
     }
 
     #[cfg(unix)]
