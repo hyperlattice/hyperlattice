@@ -3567,6 +3567,7 @@ const SLASH_NAMES: &[(&str, &str)] = &[
     ("changelog", "app.changelog"),
     ("terminal", "terminal.newShell"),
     ("chat", "chat.toggle"),
+    ("status-title", "app.statusTitle"),
     ("grid", "terminal.grid"),
     ("broadcast", "terminal.broadcast"),
     ("spawn", "terminal.spawn"),

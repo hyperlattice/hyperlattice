@@ -86,6 +86,12 @@ pub enum Item {
     TurnEnd(StopReason),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PendingPrompt {
+    Permission,
+    Input,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct PermissionPrompt {
     pub id: RequestId,
@@ -896,6 +902,32 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
             }
         }
         out
+    }
+
+    pub fn pending_prompt(&self) -> Option<PendingPrompt> {
+        for item in self.items.iter().rev() {
+            match item {
+                Item::Permission(prompt) if prompt.answer.is_none() => {
+                    return Some(PendingPrompt::Permission);
+                }
+                Item::Question(prompt) if prompt.answers.is_none() => {
+                    return Some(PendingPrompt::Input);
+                }
+                Item::PlanProposal(proposal) if proposal.decision.is_none() => {
+                    return Some(PendingPrompt::Input);
+                }
+                Item::Permission(_)
+                | Item::Question(_)
+                | Item::PlanProposal(_)
+                | Item::TurnEnd(_)
+                | Item::Error(_)
+                | Item::User(_) => {
+                    return None;
+                }
+                _ => {}
+            }
+        }
+        None
     }
 
     pub fn pending_permission(&self) -> Option<&PermissionPrompt> {
