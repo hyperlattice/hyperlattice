@@ -105,6 +105,82 @@ async fn direct_input_frames_reach_panes() {
 }
 
 #[tokio::test]
+async fn binary_capture_transport_preserves_large_compressed_baselines() {
+    let (_temp, client) = server_client().await;
+    let mut spawn = shell_spawn();
+    spawn.argv = vec![
+        "python3".into(),
+        "-c".into(),
+        "import sys;sys.stdout.write(''.join('worker-%02d request id=%08x duration=%dms status=%s\\n' % (i%32,(i*1103515245+12345)&0xffffffff,8+i%97,'retry' if i%11==0 else 'ok') for i in range(512)))".into(),
+    ];
+    spawn.keep_open = true;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("binary-capture".into()),
+            window_label: None,
+            spawn,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let pane = created.pane_ids[0].clone();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let Response::Capture(capture) = client
+            .request(Request::Capture {
+                pane: Some(pane.to_string()),
+                session: Some(created.session_id.to_string()),
+                window: None,
+                format: hl_mux::model::CaptureFormat::Vt,
+                trim: false,
+                unwrap: false,
+                since_revision: None,
+                lines: None,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        if String::from_utf8_lossy(&capture.decode_bytes().unwrap()).contains("worker-00") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "missing binary capture output");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let Response::Capture(baseline) = client
+        .request(Request::StreamPane {
+            pane: pane.to_string(),
+            session: Some(created.session_id.to_string()),
+            compressed: true,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert!(
+        baseline.binary,
+        "large capture did not use binary transport"
+    );
+    assert!(baseline.bytes_base64.is_empty());
+    assert!(baseline.binary_bytes.is_some());
+    assert!(matches!(baseline.encoding.as_deref(), Some("lz4" | "zstd")));
+    let decoded = baseline.decode_bytes().unwrap();
+    assert!(String::from_utf8_lossy(&decoded).contains("worker-00"));
+    let json = serde_json::to_value(&baseline).unwrap();
+    assert!(
+        json["bytes_base64"]
+            .as_str()
+            .is_some_and(|encoded| !encoded.is_empty()),
+        "binary captures should still serialize capture bytes as base64"
+    );
+}
+
+#[tokio::test]
 async fn conditional_session_inspection_skips_unchanged_payloads() {
     let (_temp, client) = server_client().await;
     let Response::CreatedSession(created) = client

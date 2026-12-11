@@ -3141,6 +3141,10 @@ async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result
             .capabilities
             .iter()
             .any(|capability| capability == wire::CAPABILITY_CAPTURE_ZSTD),
+        capture_binary: hello
+            .capabilities
+            .iter()
+            .any(|capability| capability == wire::CAPABILITY_CAPTURE_BINARY),
     };
     let client_id = uuid::Uuid::new_v4().to_string();
     state.event_for(
@@ -3160,6 +3164,7 @@ async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result
                 wire::CAPABILITY_SNAPSHOT_ZSTD.into(),
                 wire::CAPABILITY_SNAPSHOT_DELTA.into(),
                 wire::CAPABILITY_CAPTURE_ZSTD.into(),
+                wire::CAPABILITY_CAPTURE_BINARY.into(),
                 wire::CAPABILITY_OUTPUT_LZ4.into(),
                 wire::CAPABILITY_OUTPUT_ZSTD.into(),
                 wire::CAPABILITY_OUTPUT_V2.into(),
@@ -3185,7 +3190,7 @@ async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result
                 let outgoing = outgoing.clone();
                 let client_id = client_id.clone();
                 tokio::spawn(async move {
-                    let response = match handle_request(
+                    let mut response = match handle_request(
                         state,
                         envelope.op,
                         outgoing.clone(),
@@ -3199,6 +3204,16 @@ async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result
                             ResponseEnvelope::error(envelope.request_id, error.to_string())
                         }
                     };
+                    let binary_capture = capabilities
+                        .capture_binary
+                        .then(|| response.response.as_mut().and_then(extract_binary_capture));
+                    if let Some(Some(bytes)) = binary_capture {
+                        let frame = Frame {
+                            kind: wire::FRAME_CAPTURE_BINARY,
+                            payload: wire::encode_capture_binary(envelope.request_id, &bytes),
+                        };
+                        let _ = outgoing.send(frame).await;
+                    }
                     if let Ok(frame) = Frame::json(wire::FRAME_RESPONSE, &response) {
                         let _ = outgoing.send(frame).await;
                     }
@@ -3275,6 +3290,24 @@ struct ClientCapabilities {
     snapshot_zstd: bool,
     snapshot_delta: bool,
     capture_zstd: bool,
+    capture_binary: bool,
+}
+
+const BINARY_CAPTURE_MIN_BYTES: usize = 1024;
+
+fn extract_binary_capture(response: &mut Response) -> Option<Bytes> {
+    let Response::Capture(capture) = response else {
+        return None;
+    };
+    if capture.binary {
+        return None;
+    }
+    let len = capture.binary_bytes.as_ref().map(|bytes| bytes.len())?;
+    if len < BINARY_CAPTURE_MIN_BYTES || len + 8 > wire::MAX_FRAME {
+        return None;
+    }
+    capture.binary = true;
+    capture.binary_bytes.take()
 }
 
 async fn handle_request(
@@ -5942,7 +5975,9 @@ fn stream_pane(
     drop(output_guard);
     Ok(wire::CaptureResult {
         pane: pane.id.clone(),
-        bytes_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
+        bytes_base64: String::new(),
+        binary: false,
+        binary_bytes: Some(Bytes::from(bytes)),
         encoding,
         status: core.status.clone(),
         revision: format!("stream:{}:{}", pane.id, pane.dirty.load(Ordering::Relaxed)),
@@ -6013,7 +6048,9 @@ fn capture(
     }
     Ok(wire::CaptureResult {
         pane: pane.id.clone(),
-        bytes_base64: base64::engine::general_purpose::STANDARD.encode(payload),
+        bytes_base64: String::new(),
+        binary: false,
+        binary_bytes: Some(Bytes::from(payload)),
         encoding,
         status: core.status.clone(),
         revision,

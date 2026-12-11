@@ -25,11 +25,13 @@ pub const FRAME_OUTPUT_LZ4: u8 = 16;
 pub const FRAME_OUTPUT_V2: u8 = 17;
 pub const FRAME_OUTPUT_V2_LZ4: u8 = 18;
 pub const FRAME_OUTPUT_V2_ZSTD: u8 = 19;
+pub const FRAME_CAPTURE_BINARY: u8 = 20;
 
 pub const CAPABILITY_SNAPSHOT_LZ4: &str = "snapshot-lz4";
 pub const CAPABILITY_SNAPSHOT_ZSTD: &str = "snapshot-zstd";
 pub const CAPABILITY_SNAPSHOT_DELTA: &str = "snapshot-delta";
 pub const CAPABILITY_CAPTURE_ZSTD: &str = "capture-zstd";
+pub const CAPABILITY_CAPTURE_BINARY: &str = "capture-binary";
 pub const CAPABILITY_OUTPUT_LZ4: &str = "output-lz4";
 pub const CAPABILITY_OUTPUT_ZSTD: &str = "output-zstd";
 pub const CAPABILITY_OUTPUT_V2: &str = "output-v2";
@@ -382,10 +384,14 @@ pub struct CreatedPane {
     pub revision: u64,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct CaptureResult {
     pub pane: PaneId,
     pub bytes_base64: String,
+    #[serde(default)]
+    pub binary: bool,
+    #[serde(skip)]
+    pub binary_bytes: Option<Bytes>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub encoding: Option<String>,
     pub status: crate::model::PaneStatus,
@@ -397,11 +403,57 @@ pub struct CaptureResult {
     pub output_offset: Option<u64>,
 }
 
+impl Serialize for CaptureResult {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct as _;
+        let encoded_binary;
+        let bytes_base64 = if self.bytes_base64.is_empty()
+            && let Some(bytes) = &self.binary_bytes
+        {
+            encoded_binary = base64::engine::general_purpose::STANDARD.encode(bytes);
+            &encoded_binary
+        } else {
+            &self.bytes_base64
+        };
+        let field_count = 7 + usize::from(self.encoding.is_some());
+        let mut state = serializer.serialize_struct("CaptureResult", field_count)?;
+        state.serialize_field("pane", &self.pane)?;
+        state.serialize_field("bytes_base64", bytes_base64)?;
+        state.serialize_field("binary", &self.binary)?;
+        if let Some(encoding) = &self.encoding {
+            state.serialize_field("encoding", encoding)?;
+        }
+        state.serialize_field("status", &self.status)?;
+        state.serialize_field("revision", &self.revision)?;
+        state.serialize_field("unchanged", &self.unchanged)?;
+        state.serialize_field("output_offset", &self.output_offset)?;
+        state.end()
+    }
+}
+
 impl CaptureResult {
+    pub fn transport_len(&self) -> usize {
+        if self.binary {
+            self.binary_bytes
+                .as_ref()
+                .map(|bytes| bytes.len() + 13)
+                .unwrap_or(13)
+        } else {
+            self.bytes_base64.len()
+        }
+    }
+
     pub fn decode_bytes(&self) -> Option<Vec<u8>> {
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(&self.bytes_base64)
-            .ok()?;
+        let bytes = if let Some(bytes) = &self.binary_bytes {
+            bytes.to_vec()
+        } else {
+            base64::engine::general_purpose::STANDARD
+                .decode(&self.bytes_base64)
+                .ok()?
+        };
         match self.encoding.as_deref() {
             None | Some("identity") => Some(bytes),
             Some("lz4") => {
@@ -415,6 +467,18 @@ impl CaptureResult {
             _ => None,
         }
     }
+}
+
+pub fn encode_capture_binary(request_id: u64, bytes: &[u8]) -> Bytes {
+    let mut payload = Vec::with_capacity(8 + bytes.len());
+    payload.extend_from_slice(&request_id.to_be_bytes());
+    payload.extend_from_slice(bytes);
+    Bytes::from(payload)
+}
+
+pub fn decode_capture_binary(payload: &Bytes) -> Option<(u64, Bytes)> {
+    let request_id = u64::from_be_bytes(payload.get(..8)?.try_into().ok()?);
+    Some((request_id, payload.slice(8..)))
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

@@ -203,7 +203,7 @@ async fn polling_round(
         if !capture.unchanged {
             frames += 1;
             let decoded = capture.decode_bytes().unwrap();
-            memory_bytes += capture.bytes_base64.len() + decoded.len();
+            memory_bytes += capture.transport_len() + decoded.len();
             output_bytes.replace(decoded.len());
             if String::from_utf8_lossy(&decoded).contains(marker) {
                 break started.elapsed();
@@ -271,17 +271,29 @@ async fn stream_baseline_round(
         else {
             panic!("unexpected response");
         };
-        let encoded = base64::engine::general_purpose::STANDARD
-            .decode(&baseline.bytes_base64)
-            .unwrap();
+        let encoded_len = baseline
+            .binary_bytes
+            .as_ref()
+            .map(|bytes| bytes.len())
+            .unwrap_or_else(|| {
+                base64::engine::general_purpose::STANDARD
+                    .decode(&baseline.bytes_base64)
+                    .unwrap()
+                    .len()
+            });
+        let transport_len = if baseline.binary {
+            encoded_len + 13
+        } else {
+            baseline.bytes_base64.len()
+        };
         if compressed {
             assert!(matches!(baseline.encoding.as_deref(), Some("lz4" | "zstd")));
-            compressed_wire = baseline.bytes_base64.len();
-            compressed_bytes = encoded.len();
+            compressed_wire = transport_len;
+            compressed_bytes = encoded_len;
             decompressed_bytes = baseline.decode_bytes().unwrap().len();
         } else {
             assert!(baseline.encoding.is_none());
-            widths.push(baseline.bytes_base64.len());
+            widths.push(transport_len);
         }
     }
     let _ = client

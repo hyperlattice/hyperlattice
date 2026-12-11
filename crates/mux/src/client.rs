@@ -290,6 +290,7 @@ impl MuxClient {
                         wire::CAPABILITY_SNAPSHOT_ZSTD.into(),
                         wire::CAPABILITY_SNAPSHOT_DELTA.into(),
                         wire::CAPABILITY_CAPTURE_ZSTD.into(),
+                        wire::CAPABILITY_CAPTURE_BINARY.into(),
                     ],
                 },
             )?,
@@ -312,6 +313,7 @@ impl MuxClient {
         let read_task = tokio::spawn(async move {
             let mut current_snapshot = None;
             let mut zstd_decompressor = None;
+            let mut binary_captures = HashMap::new();
             loop {
                 let frame = match wire::read_frame(&mut reader).await {
                     Ok(Some(frame)) => frame,
@@ -319,7 +321,12 @@ impl MuxClient {
                 };
                 match frame.kind {
                     wire::FRAME_RESPONSE => {
-                        if let Ok(envelope) = frame.parse_json::<ResponseEnvelope>() {
+                        if let Ok(mut envelope) = frame.parse_json::<ResponseEnvelope>() {
+                            if let Some(Response::Capture(capture)) = envelope.response.as_mut()
+                                && capture.binary
+                            {
+                                capture.binary_bytes = binary_captures.remove(&envelope.request_id);
+                            }
                             let sender = read_pending.lock().unwrap().remove(&envelope.request_id);
                             if let Some(sender) = sender {
                                 let result = match (envelope.response, envelope.error) {
@@ -329,6 +336,13 @@ impl MuxClient {
                                 };
                                 let _ = sender.send(result);
                             }
+                        }
+                    }
+                    wire::FRAME_CAPTURE_BINARY => {
+                        if let Some((request_id, bytes)) =
+                            wire::decode_capture_binary(&frame.payload)
+                        {
+                            binary_captures.insert(request_id, bytes);
                         }
                     }
                     wire::FRAME_EVENT => {
