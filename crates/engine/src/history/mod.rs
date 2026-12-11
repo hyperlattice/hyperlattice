@@ -916,6 +916,25 @@ fn read_journal_event(
     bincode::deserialize(&bytes).ok()
 }
 
+struct LimitedHashReader<'a, R> {
+    inner: &'a mut R,
+    remaining: usize,
+    hash: xxhash_rust::xxh3::Xxh3,
+}
+
+impl<R: Read> Read for LimitedHashReader<'_, R> {
+    fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+        if self.remaining == 0 {
+            return Ok(0);
+        }
+        let limit = bytes.len().min(self.remaining);
+        let read = self.inner.read(&mut bytes[..limit])?;
+        self.hash.update(&bytes[..read]);
+        self.remaining -= read;
+        Ok(read)
+    }
+}
+
 fn read_journal_events(
     cache: &Path,
     image: &JournalImage,
@@ -925,11 +944,14 @@ fn read_journal_events(
     let count = end.saturating_sub(start);
     let mut events = Vec::with_capacity(count + usize::from(image.header.open_turn));
     if count > 0 {
-        let start_offset = if start == 0 {
-            JOURNAL_HEADER_BYTES as u64
+        let entries =
+            read_index_entries(cache, start as u64, count as u64, image.header.index_offset)?;
+        let mut chain_hash = if start == 0 {
+            journal_chain_seed()
         } else {
-            read_index_entry(cache, start as u64 + 1, image.header.index_offset)?.offset
+            read_index_entry(cache, start as u64, image.header.index_offset)?.hash
         };
+        let start_offset = entries.first()?.offset;
         let file = std::fs::File::open(journal_events_path(cache)).ok()?;
         let remaining = file
             .metadata()
@@ -939,15 +961,31 @@ fn read_journal_events(
         let capacity = usize::try_from(remaining.clamp(4 * 1024, 64 * 1024)).unwrap_or(64 * 1024);
         let mut reader = BufReader::with_capacity(capacity, file);
         reader.seek(SeekFrom::Start(start_offset)).ok()?;
-        for _ in 0..count {
+        let mut position = start_offset;
+        for entry in entries {
+            if entry.offset != position {
+                return None;
+            }
             let mut len = [0; 4];
             reader.read_exact(&mut len).ok()?;
             let len = u32::from_le_bytes(len) as usize;
-            if len > JOURNAL_MAX_EVENT_BYTES {
+            if len > JOURNAL_MAX_EVENT_BYTES
+                || entry.offset + 4 + len as u64 > image.header.index_offset
+            {
                 return None;
             }
-            let mut limited = reader.by_ref().take(len as u64);
-            events.push(bincode::deserialize_from(&mut limited).ok()?);
+            let mut limited = LimitedHashReader {
+                inner: &mut reader,
+                remaining: len,
+                hash: xxhash_rust::xxh3::Xxh3::with_seed(chain_hash),
+            };
+            let event: AgentEvent = bincode::deserialize_from(&mut limited).ok()?;
+            if limited.remaining != 0 || limited.hash.digest() != entry.hash {
+                return None;
+            }
+            chain_hash = entry.hash;
+            position = entry.offset + 4 + len as u64;
+            events.push(event);
         }
     }
     if count > 0
@@ -3683,6 +3721,40 @@ mod tests {
                 |event| matches!(event, AgentEvent::UserMessage(text) if text == "question 0")
             )
         );
+    }
+
+    #[test]
+    fn corrupt_journal_events_fall_back_to_the_source_transcript() {
+        let dir = tempfile::tempdir().unwrap();
+        let transcript = dir.path().join("chat.jsonl");
+        let contents = (0..100).map(codex_turn).collect::<String>();
+        std::fs::write(&transcript, contents).unwrap();
+        let source = Source::Codex(transcript);
+        let cache_dir = dir.path().join("cache");
+        load_cached_page(&source, &cache_dir, true, None).unwrap();
+
+        let cache = journal_cache_path(&source, &cache_dir, true).unwrap();
+        let image = read_journal_image(&cache).unwrap();
+        use std::io::{Seek as _, Write as _};
+        let events_path = journal_events_path(&cache);
+        let bytes = std::fs::read(&events_path).unwrap();
+        let needle = b"answer 99";
+        let corrupt_at = bytes
+            .windows(needle.len())
+            .position(|window| window == needle)
+            .expect("journal event text")
+            + 1;
+        assert!(corrupt_at < image.header.index_offset as usize);
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&events_path)
+            .unwrap();
+        file.seek(SeekFrom::Start(corrupt_at as u64)).unwrap();
+        file.write_all(&[bytes[corrupt_at] ^ 1]).unwrap();
+        drop(file);
+
+        let page = load_cached_page(&source, &cache_dir, true, None).unwrap();
+        assert_eq!(page.events, load(&source).unwrap());
     }
 
     #[test]
