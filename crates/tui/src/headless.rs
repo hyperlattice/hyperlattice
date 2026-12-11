@@ -36,6 +36,7 @@ pub struct ExecOptions {
     pub output_last_message: Option<PathBuf>,
     pub json: bool,
     pub prefs_path: PathBuf,
+    pub remote_repository: Option<String>,
 }
 
 fn image_mime(data: &[u8]) -> Option<&'static str> {
@@ -204,9 +205,34 @@ pub async fn run(engine: EngineHandle, options: ExecOptions) -> Result<i32> {
     )
 }
 
+fn remote_project_root(
+    snapshot: &hl_core::Snapshot,
+    cwd: &std::path::Path,
+    repository: Option<&str>,
+) -> Option<PathBuf> {
+    let wanted = repository?.trim();
+    if wanted.is_empty() {
+        return None;
+    }
+    let matches: Vec<_> = snapshot
+        .projects
+        .iter()
+        .filter(|project| project.name == wanted || project.id.to_string() == wanted)
+        .collect();
+    match matches.as_slice() {
+        [project] => return Some(project.root.clone()),
+        [] => return None,
+        _ => {}
+    }
+    matches
+        .into_iter()
+        .find(|project| project.root == cwd)
+        .map(|project| project.root.clone())
+}
+
 async fn execute(
     mut engine: EngineHandle,
-    options: ExecOptions,
+    mut options: ExecOptions,
     outcome: &mut Outcome,
 ) -> Result<i32> {
     let snapshot = timeout(Duration::from_secs(30), async {
@@ -220,6 +246,13 @@ async fn execute(
     })
     .await
     .map_err(|_| eyre!("engine startup timed out"))??;
+    if let Some(root) = remote_project_root(
+        &snapshot,
+        &options.cwd,
+        options.remote_repository.as_deref(),
+    ) {
+        options.cwd = root;
+    }
     let wanted = options
         .account
         .as_deref()
@@ -720,7 +753,28 @@ fn permission_mode(capabilities: Option<&Capabilities>, requested: Permission) -
 #[cfg(test)]
 mod tests {
     use super::{account_matches, image_mime, load_attachments};
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn remote_project_root_uses_a_unique_matching_project() {
+        let project = hl_core::Project {
+            id: hl_core::ProjectId::from_u128(90),
+            root: PathBuf::from("/remote/website"),
+            name: "website".into(),
+        };
+        let snapshot = hl_core::Snapshot {
+            projects: vec![project.clone()],
+            ..hl_core::Snapshot::default()
+        };
+        assert_eq!(
+            super::remote_project_root(&snapshot, Path::new("/local/website"), Some("website")),
+            Some(PathBuf::from("/remote/website"))
+        );
+        assert_eq!(
+            super::remote_project_root(&snapshot, Path::new("/local/website"), Some("missing")),
+            None
+        );
+    }
 
     #[tokio::test]
     async fn execute_ignores_remote_metadata_before_the_snapshot() {
@@ -757,6 +811,7 @@ mod tests {
                 output_last_message: None,
                 json: true,
                 prefs_path: PathBuf::from("prefs.json"),
+                remote_repository: None,
             },
             &mut outcome,
         )

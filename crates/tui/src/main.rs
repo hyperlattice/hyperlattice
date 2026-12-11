@@ -2540,6 +2540,7 @@ async fn run_cli(mut args: Args) -> Result<()> {
                         output_last_message: None,
                         json,
                         prefs_path: paths.prefs(),
+                        remote_repository: None,
                     },
                 )
                 .await;
@@ -2707,6 +2708,13 @@ async fn run_cli(mut args: Args) -> Result<()> {
                 output_last_message: output_last_message.clone(),
                 json,
                 prefs_path: paths.prefs(),
+                remote_repository: remote_engine.as_ref().map(|_| {
+                    placement.repository.clone().unwrap_or_else(|| {
+                        cwd.file_name()
+                            .map(|name| name.to_string_lossy().into_owned())
+                            .unwrap_or_default()
+                    })
+                }),
             };
             if sessions.len() <= 1 {
                 let code =
