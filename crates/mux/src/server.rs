@@ -216,11 +216,30 @@ fn load_session_records(root: &Path) -> Vec<StoredSessionFile> {
     sessions
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum ResizePolicy {
+    #[default]
+    ActiveClient,
+    Smallest,
+    Fixed,
+}
+
+impl ResizePolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ActiveClient => "active-client",
+            Self::Smallest => "smallest",
+            Self::Fixed => "fixed",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ListenOptions {
     pub host: std::net::IpAddr,
     pub port: u16,
     pub tailscale_auth: bool,
+    pub resize_policy: ResizePolicy,
 }
 
 impl Default for ListenOptions {
@@ -229,6 +248,7 @@ impl Default for ListenOptions {
             host: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
             port: 0,
             tailscale_auth: false,
+            resize_policy: ResizePolicy::ActiveClient,
         }
     }
 }
@@ -450,6 +470,7 @@ async fn run_server_with_node_and_idle_timeout(
             started: file.started,
             node,
             tailscale_auth: listen.tailscale_auth,
+            resize_policy: listen.resize_policy,
             idle_timeout,
         },
     ));
@@ -583,6 +604,9 @@ pub async fn start_detached_with_node(
     if listen.tailscale_auth {
         command.arg("--tailscale-auth");
     }
+    command
+        .arg("--resize-policy")
+        .arg(listen.resize_policy.as_str());
     if let Some(name) = node.name {
         command.arg("--node-name").arg(name);
     }
@@ -1623,6 +1647,9 @@ fn update_pane_activity_with_records(
 struct OutputSubscriber {
     sender: mpsc::Sender<Frame>,
     zstd: bool,
+    client: Arc<str>,
+    rows: Option<u16>,
+    cols: Option<u16>,
 }
 
 struct PaneHandle {
@@ -1732,13 +1759,82 @@ impl PaneHandle {
             .map_err(|_| eyre!("pane {} input queue is full or closed", self.id))
     }
 
-    fn subscribe_output(&self, outgoing: mpsc::Sender<Frame>, zstd: bool) {
+    fn subscribe_output(
+        &self,
+        outgoing: mpsc::Sender<Frame>,
+        zstd: bool,
+        client: &str,
+        size: Option<(u16, u16)>,
+    ) {
         let mut subscribers = self.output_subscribers.lock().unwrap();
         subscribers.retain(|subscriber| !subscriber.sender.is_closed());
         subscribers.push(OutputSubscriber {
             sender: outgoing,
             zstd,
+            client: Arc::from(client),
+            rows: size.map(|size| size.0),
+            cols: size.map(|size| size.1),
         });
+    }
+
+    fn note_client_size(&self, client: &str, rows: u16, cols: u16) -> (u16, u16) {
+        let mut subscribers = self.output_subscribers.lock().unwrap();
+        subscribers.retain(|subscriber| !subscriber.sender.is_closed());
+        for subscriber in subscribers.iter_mut() {
+            if subscriber.client.as_ref() == client {
+                subscriber.rows = Some(rows);
+                subscriber.cols = Some(cols);
+            }
+        }
+        let mut smallest = (rows, cols);
+        for subscriber in subscribers.iter() {
+            if let (Some(rows), Some(cols)) = (subscriber.rows, subscriber.cols) {
+                smallest.0 = smallest.0.min(rows);
+                smallest.1 = smallest.1.min(cols);
+            }
+        }
+        smallest
+    }
+
+    fn remove_output_client(&self, client: &str) -> bool {
+        let mut subscribers = self.output_subscribers.lock().unwrap();
+        let before = subscribers.len();
+        subscribers.retain(|subscriber| subscriber.client.as_ref() != client);
+        before != subscribers.len()
+    }
+
+    fn smallest_subscribed_size(&self) -> Option<(u16, u16)> {
+        let mut subscribers = self.output_subscribers.lock().unwrap();
+        subscribers.retain(|subscriber| !subscriber.sender.is_closed());
+        let mut smallest = None::<(u16, u16)>;
+        for subscriber in subscribers.iter() {
+            if let (Some(rows), Some(cols)) = (subscriber.rows, subscriber.cols) {
+                smallest = Some(match smallest {
+                    Some((min_rows, min_cols)) => (min_rows.min(rows), min_cols.min(cols)),
+                    None => (rows, cols),
+                });
+            }
+        }
+        smallest
+    }
+
+    fn resize_for_client(
+        &self,
+        policy: ResizePolicy,
+        client: &str,
+        rows: u16,
+        cols: u16,
+    ) -> Result<()> {
+        let smallest = self.note_client_size(client, rows, cols);
+        let target = match policy {
+            ResizePolicy::ActiveClient => (rows, cols),
+            ResizePolicy::Smallest => smallest,
+            ResizePolicy::Fixed => {
+                let core = self.core.lock().unwrap();
+                (core.rows, core.cols)
+            }
+        };
+        self.resize(target.0, target.1)
     }
 
     /// Sends terminal output to subscribers. Callers must hold `output_lock` so
@@ -2099,6 +2195,7 @@ struct ServerStateOptions {
     started: chrono::DateTime<chrono::Utc>,
     node: NodeInfo,
     tailscale_auth: bool,
+    resize_policy: ResizePolicy,
     idle_timeout: Duration,
 }
 
@@ -2113,6 +2210,7 @@ pub struct ServerState {
     endpoint: String,
     token: String,
     tailscale_auth: bool,
+    resize_policy: ResizePolicy,
     scrollback: usize,
     started: chrono::DateTime<chrono::Utc>,
     clipboard: SharedClipboard,
@@ -2356,6 +2454,7 @@ impl ServerState {
             endpoint: options.endpoint,
             token: options.token,
             tailscale_auth: options.tailscale_auth,
+            resize_policy: options.resize_policy,
             scrollback: options.scrollback,
             started: options.started,
             clipboard: Arc::new(RwLock::new(ClipboardStore::default())),
@@ -2752,6 +2851,7 @@ impl ServerState {
             "conditional_pane_inspection".into(),
             "program_status".into(),
             "pane_status_fanin".into(),
+            "resize_policies".into(),
             "pane_activity_events".into(),
             wire::CAPABILITY_SNAPSHOT_LZ4.into(),
             wire::CAPABILITY_SNAPSHOT_ZSTD.into(),
@@ -2770,6 +2870,7 @@ impl ServerState {
             sessions: inner.sessions.len(),
             panes: inner.panes.len(),
             memory_bytes,
+            resize_policy: Some(self.resize_policy.as_str().into()),
             started: self.started,
         }
     }
@@ -3304,16 +3405,22 @@ async fn handle_connection(
                 let envelope: RequestEnvelope = frame.parse_json()?;
                 let state = Arc::clone(&state);
                 let outgoing = outgoing.clone();
+                let client_id = client_id.clone();
                 tokio::spawn(async move {
-                    let response =
-                        match handle_request(state, envelope.op, outgoing.clone(), capabilities)
-                            .await
-                        {
-                            Ok(response) => ResponseEnvelope::ok(envelope.request_id, response),
-                            Err(error) => {
-                                ResponseEnvelope::error(envelope.request_id, error.to_string())
-                            }
-                        };
+                    let response = match handle_request(
+                        state,
+                        envelope.op,
+                        outgoing.clone(),
+                        capabilities,
+                        &client_id,
+                    )
+                    .await
+                    {
+                        Ok(response) => ResponseEnvelope::ok(envelope.request_id, response),
+                        Err(error) => {
+                            ResponseEnvelope::error(envelope.request_id, error.to_string())
+                        }
+                    };
                     if let Ok(frame) = Frame::json(wire::FRAME_RESPONSE, &response) {
                         let _ = outgoing.send(frame).await;
                     }
@@ -3337,6 +3444,7 @@ async fn handle_connection(
     drop(outgoing);
     writer_task.abort();
     let _ = writer_task.await;
+    remove_client_output_subscriptions(&state, &client_id);
     state.event_for(
         "client_disconnected",
         None,
@@ -3381,14 +3489,31 @@ fn request_updates_session_store(op: &Request) -> bool {
     )
 }
 
+fn remove_client_output_subscriptions(state: &ServerState, client_id: &str) {
+    let panes: Vec<Arc<PaneHandle>> = {
+        let inner = state.inner.read().unwrap();
+        inner.panes.values().cloned().collect()
+    };
+    for pane in panes {
+        if pane.remove_output_client(client_id)
+            && state.resize_policy == ResizePolicy::Smallest
+            && let Some((rows, cols)) = pane.smallest_subscribed_size()
+        {
+            let _ = pane.resize(rows, cols);
+        }
+    }
+}
+
 async fn handle_request(
     state: Arc<ServerState>,
     op: Request,
     outgoing: mpsc::Sender<Frame>,
     capabilities: ClientCapabilities,
+    client_id: &str,
 ) -> Result<Response> {
     let updates_session_store = request_updates_session_store(&op);
-    let response = handle_request_inner(Arc::clone(&state), op, outgoing, capabilities).await;
+    let response =
+        handle_request_inner(Arc::clone(&state), op, outgoing, capabilities, client_id).await;
     if updates_session_store && response.is_ok() {
         state.note_persistent_mutation();
     }
@@ -3400,6 +3525,7 @@ async fn handle_request_inner(
     op: Request,
     outgoing: mpsc::Sender<Frame>,
     capabilities: ClientCapabilities,
+    client_id: &str,
 ) -> Result<Response> {
     match op {
         Request::Ping => Ok(Response::Pong),
@@ -3418,6 +3544,9 @@ async fn handle_request_inner(
             let stream_output = spawn.stream_output.then(|| OutputSubscriber {
                 sender: outgoing.clone(),
                 zstd: capabilities.output_zstd,
+                client: Arc::from(client_id),
+                rows: spawn.rows,
+                cols: spawn.cols,
             });
             new_session(&state, label, window_label, spawn, stream_output)
                 .map(Response::CreatedSession)
@@ -3454,6 +3583,9 @@ async fn handle_request_inner(
             let stream_output = spawn.stream_output.then(|| OutputSubscriber {
                 sender: outgoing.clone(),
                 zstd: capabilities.output_zstd,
+                client: Arc::from(client_id),
+                rows: spawn.rows,
+                cols: spawn.cols,
             });
             create_pane(
                 &state,
@@ -3611,7 +3743,7 @@ async fn handle_request_inner(
             cols,
         } => {
             let pane = resolve_pane(&state, Some(&pane), session.as_deref())?;
-            pane.resize(rows, cols)?;
+            pane.resize_for_client(state.resize_policy, client_id, rows, cols)?;
             Ok(Response::Done)
         }
         Request::ResizeSplit {
@@ -3700,9 +3832,12 @@ async fn handle_request_inner(
             &state,
             &pane,
             session.as_deref(),
-            rows.zip(cols),
-            capabilities.capture_zstd,
-            capabilities.output_zstd,
+            StreamOptions {
+                resize: rows.zip(cols),
+                client_id,
+                capture_zstd: capabilities.capture_zstd,
+                output_zstd: capabilities.output_zstd,
+            },
             outgoing,
         )
         .map(Response::Capture),
@@ -5979,21 +6114,32 @@ struct CaptureOptions {
     zstd: bool,
 }
 
+struct StreamOptions<'a> {
+    resize: Option<(u16, u16)>,
+    client_id: &'a str,
+    capture_zstd: bool,
+    output_zstd: bool,
+}
+
 fn stream_pane(
     state: &Arc<ServerState>,
     pane_target: &str,
     session_target: Option<&str>,
-    resize: Option<(u16, u16)>,
-    zstd: bool,
-    output_zstd: bool,
+    options: StreamOptions<'_>,
     outgoing: mpsc::Sender<Frame>,
 ) -> Result<wire::CaptureResult> {
+    let StreamOptions {
+        resize,
+        client_id,
+        capture_zstd: zstd,
+        output_zstd,
+    } = options;
     let pane = resolve_pane(state, Some(pane_target), session_target)?;
-    if let Some((rows, cols)) = resize {
-        pane.resize(rows, cols)?;
-    }
     let output_guard = pane.output_lock.lock().unwrap();
-    pane.subscribe_output(outgoing, output_zstd);
+    pane.subscribe_output(outgoing, output_zstd, client_id, resize);
+    if let Some((rows, cols)) = resize {
+        pane.resize_for_client(state.resize_policy, client_id, rows, cols)?;
+    }
     let core = pane.core.lock().unwrap();
     let bytes = capture_vt_limited(core.parser.screen(), false, false, None);
     drop(output_guard);
@@ -7403,6 +7549,7 @@ mod tests {
                 started: chrono::Utc::now(),
                 node: NodeInfo::new("test"),
                 tailscale_auth: false,
+                resize_policy: ResizePolicy::ActiveClient,
                 idle_timeout: Duration::from_millis(30_000),
             },
         ));
@@ -7426,6 +7573,7 @@ mod tests {
                 started: chrono::Utc::now(),
                 node: NodeInfo::new("test"),
                 tailscale_auth: false,
+                resize_policy: ResizePolicy::ActiveClient,
                 idle_timeout: Duration::from_millis(30_000),
             },
         ));
@@ -8154,6 +8302,7 @@ mod tests {
                 started: chrono::Utc::now(),
                 node: NodeInfo::new("test"),
                 tailscale_auth: false,
+                resize_policy: ResizePolicy::ActiveClient,
                 idle_timeout: Duration::from_millis(30_000),
             },
         ));
@@ -8216,6 +8365,7 @@ mod tests {
                 started: chrono::Utc::now(),
                 node: NodeInfo::new("test"),
                 tailscale_auth: false,
+                resize_policy: ResizePolicy::ActiveClient,
                 idle_timeout: Duration::from_millis(30_000),
             },
         ));

@@ -76,7 +76,13 @@ pub struct MuxClient {
     events: broadcast::Sender<Event>,
     outputs: Arc<OutputHub>,
     snapshots: watch::Sender<Option<Snapshot>>,
-    _read_task: tokio::task::JoinHandle<()>,
+    read_task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for MuxClient {
+    fn drop(&mut self) {
+        self.read_task.abort();
+    }
 }
 
 impl MuxClient {
@@ -282,7 +288,7 @@ impl MuxClient {
             events,
             outputs,
             snapshots,
-            _read_task: read_task,
+            read_task,
         })
     }
 

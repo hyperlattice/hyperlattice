@@ -1,6 +1,6 @@
 use base64::Engine as _;
 use hl_mux::client::MuxClient;
-use hl_mux::server::{ListenOptions, run_server, run_server_with_idle_timeout};
+use hl_mux::server::{ListenOptions, ResizePolicy, run_server, run_server_with_idle_timeout};
 use hl_mux::wire::{Request, Response, SpawnRequest};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -62,6 +62,148 @@ async fn server_client_with_idle_timeout(idle_timeout: Duration) -> (TempDir, Mu
         assert!(Instant::now() < deadline, "server did not start");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+}
+
+async fn server_client_with_listen(listen: ListenOptions) -> (TempDir, PathBuf, MuxClient) {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().to_path_buf();
+    tokio::spawn(run_server_with_idle_timeout(
+        root.clone(),
+        100,
+        listen,
+        Duration::from_millis(30_000),
+    ));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(client) = MuxClient::connect_root(&root, false).await {
+            return (temp, root, client);
+        }
+        assert!(Instant::now() < deadline, "server did not start");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+fn sized_stream_spawn(rows: u16, cols: u16) -> SpawnRequest {
+    SpawnRequest {
+        rows: Some(rows),
+        cols: Some(cols),
+        stream_output: true,
+        ..quiet_spawn()
+    }
+}
+
+async fn pane_size(client: &MuxClient, session: &str, pane: &str) -> (u16, u16) {
+    let Response::Pane(info) = client
+        .request(Request::InspectPane {
+            target: pane.into(),
+            session: Some(session.into()),
+            since_revision: None,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected pane response");
+    };
+    (info.rows, info.cols)
+}
+
+#[tokio::test]
+async fn smallest_resize_policy_uses_the_smallest_attached_client() {
+    let listen = ListenOptions {
+        resize_policy: ResizePolicy::Smallest,
+        ..ListenOptions::default()
+    };
+    let (_temp, root, first) = server_client_with_listen(listen).await;
+    let second = MuxClient::connect_root(&root, false).await.unwrap();
+    let Response::CreatedSession(created) = first
+        .request(Request::NewSession {
+            label: Some("smallest-resize".into()),
+            window_label: None,
+            spawn: sized_stream_spawn(40, 120),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let pane = created.pane_ids[0].to_string();
+    assert_eq!(pane_size(&first, &session, &pane).await, (40, 120));
+
+    let Response::Capture(_) = second
+        .request(Request::StreamPane {
+            pane: pane.clone(),
+            session: Some(session.clone()),
+            rows: Some(20),
+            cols: Some(80),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected stream response");
+    };
+    assert_eq!(pane_size(&first, &session, &pane).await, (20, 80));
+
+    first
+        .request(Request::ResizePane {
+            pane: pane.clone(),
+            session: Some(session.clone()),
+            rows: 30,
+            cols: 100,
+        })
+        .await
+        .unwrap();
+    assert_eq!(pane_size(&first, &session, &pane).await, (20, 80));
+
+    drop(second);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if pane_size(&first, &session, &pane).await == (30, 100) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "smallest viewport did not grow after the small client disconnected"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
+async fn fixed_resize_policy_keeps_the_server_viewport() {
+    let listen = ListenOptions {
+        resize_policy: ResizePolicy::Fixed,
+        ..ListenOptions::default()
+    };
+    let (_temp, root, first) = server_client_with_listen(listen).await;
+    let second = MuxClient::connect_root(&root, false).await.unwrap();
+    let Response::CreatedSession(created) = first
+        .request(Request::NewSession {
+            label: Some("fixed-resize".into()),
+            window_label: None,
+            spawn: sized_stream_spawn(40, 120),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let pane = created.pane_ids[0].to_string();
+
+    let Response::Capture(_) = second
+        .request(Request::StreamPane {
+            pane: pane.clone(),
+            session: Some(session.clone()),
+            rows: Some(20),
+            cols: Some(80),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected stream response");
+    };
+    assert_eq!(pane_size(&first, &session, &pane).await, (40, 120));
 }
 
 #[tokio::test]
@@ -1178,6 +1320,7 @@ async fn configured_listener_accepts_remote_style_clients() {
             host: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
             port,
             tailscale_auth: true,
+            resize_policy: ResizePolicy::ActiveClient,
         },
     ));
     let deadline = Instant::now() + Duration::from_secs(5);

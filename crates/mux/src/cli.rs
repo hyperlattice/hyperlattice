@@ -4,7 +4,8 @@ use crate::model::{
     CaptureFormat, PaneActivity, PaneStatus, ProgramState, SplitDirection, WindowLayoutPreset,
 };
 use crate::server::{
-    ListenOptions, NodeOptions, read_server_file, run_server_with_node, start_detached_with_node,
+    ListenOptions, NodeOptions, ResizePolicy, read_server_file, run_server_with_node,
+    start_detached_with_node,
 };
 #[cfg(unix)]
 use crate::server::{server_executable, server_executable_is_companion};
@@ -633,6 +634,13 @@ pub enum ServerCommand {
             help = "Allow Tailscale peers on this tailnet to authenticate with whois instead of a token"
         )]
         tailscale_auth: bool,
+        #[arg(
+            long,
+            value_enum,
+            default_value_t = ResizePolicy::ActiveClient,
+            help = "How competing attached clients resize shared panes"
+        )]
+        resize_policy: ResizePolicy,
         #[arg(long, help = "Human-friendly name advertised by this mux node")]
         node_name: Option<String>,
         #[arg(long, help = "Capability tag advertised by this mux node; repeatable")]
@@ -648,6 +656,13 @@ pub enum ServerCommand {
             help = "Allow Tailscale peers on this tailnet to authenticate with whois instead of a token"
         )]
         tailscale_auth: bool,
+        #[arg(
+            long,
+            value_enum,
+            default_value_t = ResizePolicy::ActiveClient,
+            help = "How competing attached clients resize shared panes"
+        )]
+        resize_policy: ResizePolicy,
         #[arg(long, help = "Human-friendly name advertised by this mux node")]
         node_name: Option<String>,
         #[arg(long, help = "Capability tag advertised by this mux node; repeatable")]
@@ -674,6 +689,7 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand, connection: ConnectionA
                 host,
                 port,
                 tailscale_auth,
+                resize_policy,
                 node_name,
                 node_tag,
             },
@@ -684,6 +700,7 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand, connection: ConnectionA
             host,
             port,
             tailscale_auth,
+            resize_policy,
         };
         let node = NodeOptions {
             name: node_name,
@@ -705,6 +722,7 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand, connection: ConnectionA
             if tailscale_auth {
                 command.arg("--tailscale-auth");
             }
+            command.arg("--resize-policy").arg(resize_policy.as_str());
             if let Some(name) = &node.name {
                 command.arg("--node-name").arg(name);
             }
@@ -722,6 +740,7 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand, connection: ConnectionA
                 host,
                 port,
                 tailscale_auth,
+                resize_policy,
                 node_name,
                 node_tag,
             },
@@ -737,6 +756,7 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand, connection: ConnectionA
                 host,
                 port,
                 tailscale_auth,
+                resize_policy,
             },
             node,
         )

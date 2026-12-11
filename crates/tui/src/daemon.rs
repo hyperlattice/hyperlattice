@@ -2,7 +2,7 @@ use crate::paths::Paths;
 use clap::{Args, Subcommand};
 use eyre::{Context as _, Result, bail, eyre};
 use hl_mux::client::MuxClient;
-use hl_mux::server::{ListenOptions, NodeOptions};
+use hl_mux::server::{ListenOptions, NodeOptions, ResizePolicy};
 use hl_mux::wire::{Request, Response, ServerStatus};
 use serde::Serialize;
 use std::io::{Read as _, Seek as _, SeekFrom};
@@ -28,6 +28,13 @@ pub struct DaemonRunArgs {
         help = "Allow Tailscale peers on this tailnet to authenticate with whois instead of a token"
     )]
     pub tailscale_auth: bool,
+    #[arg(
+        long,
+        value_enum,
+        default_value_t = ResizePolicy::ActiveClient,
+        help = "How competing attached clients resize shared panes"
+    )]
+    pub resize_policy: ResizePolicy,
 }
 
 #[derive(Debug, Subcommand)]
@@ -96,6 +103,7 @@ fn listen_options(args: &DaemonRunArgs) -> ListenOptions {
         host: args.host,
         port: args.port,
         tailscale_auth: args.tailscale_auth,
+        resize_policy: args.resize_policy,
     }
 }
 
@@ -213,6 +221,8 @@ fn daemon_arguments(paths: &Paths, args: &DaemonRunArgs) -> Result<Vec<PathBuf>>
     if args.tailscale_auth {
         arguments.push(PathBuf::from("--tailscale-auth"));
     }
+    arguments.push(PathBuf::from("--resize-policy"));
+    arguments.push(PathBuf::from(args.resize_policy.as_str()));
     if let Some(name) = &args.node_name {
         arguments.push(PathBuf::from("--node-name"));
         arguments.push(PathBuf::from(name));
@@ -911,6 +921,7 @@ mod tests {
             node_name: Some("Roy's Mac".into()),
             node_tag: vec!["macos".into()],
             tailscale_auth: true,
+            resize_policy: ResizePolicy::Smallest,
         };
         let argv = daemon_arguments(&paths, &args).unwrap();
         assert!(argv.iter().any(|arg| arg == Path::new("daemon")));
@@ -924,6 +935,7 @@ mod tests {
         assert!(plist.contains("RunAtLoad"));
         assert!(plist.contains("Roy&apos;s Mac"));
         assert!(plist.contains("--node-tag"));
+        assert!(plist.contains("smallest"));
     }
 
     #[test]

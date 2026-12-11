@@ -33,6 +33,15 @@ async fn main() -> eyre::Result<()> {
             }
         } else if arg == "--tailscale-auth" {
             listen.tailscale_auth = true;
+        } else if arg == "--resize-policy" {
+            if let Some(value) = args.next() {
+                listen.resize_policy = match value.to_string_lossy().as_ref() {
+                    "active-client" => hl_mux::server::ResizePolicy::ActiveClient,
+                    "smallest" => hl_mux::server::ResizePolicy::Smallest,
+                    "fixed" => hl_mux::server::ResizePolicy::Fixed,
+                    _ => return Err(eyre::eyre!("invalid --resize-policy")),
+                };
+            }
         } else if arg == "--node-name" {
             node.name = args
                 .next()
