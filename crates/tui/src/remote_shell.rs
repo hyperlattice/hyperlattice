@@ -507,6 +507,10 @@ async fn inspect_exit_status(
     }
 }
 
+fn fatal_remote_setup_error(error: &eyre::Error) -> bool {
+    error.to_string().starts_with("remote host not found:")
+}
+
 async fn remote_shell_task(
     pane: shell::PaneId,
     host: String,
@@ -537,12 +541,25 @@ async fn remote_shell_task(
             match established {
                 Ok(established) => established,
                 Err(error) => {
+                    let fatal = ids.is_none() && fatal_remote_setup_error(&error);
                     if ids.is_none() && !reported_error {
                         let _ = actions.send(Action::Notify(hl_core::Notice {
                             level: hl_core::NoticeLevel::Warning,
                             text: format!("Could not open remote shell on {host}: {error}"),
                         }));
                         reported_error = true;
+                    }
+                    if fatal {
+                        let text = format!(
+                            "Remote host '{host}' is not registered.\r\nRun `hyperlattice hosts add {host} ssh://...` to configure it.\r\n"
+                        );
+                        let _ = actions.send(Action::Terminal(shell::Msg::Resync {
+                            pane,
+                            bytes: text.into_bytes(),
+                        }));
+                        let _ = actions.send(Action::Terminal(shell::Msg::Exited(pane, Some(1))));
+                        let _ = actions.send(Action::Terminal(shell::Msg::Drained(pane)));
+                        break;
                     }
                     if ids.is_none() {
                         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -594,6 +611,46 @@ mod tests {
     use super::*;
     use hl_mux::server::run_server;
     use hl_mux::wire::SpawnRequest;
+
+    #[tokio::test]
+    async fn unregistered_remote_host_fails_visibly_instead_of_retrying_forever() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config: temp.path().join("config"),
+            data: temp.path().join("data"),
+        };
+        let (actions, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let pane = shell::PaneId::from_number(1);
+        remote_shell_task(
+            pane,
+            "missing-builder".into(),
+            None,
+            actions,
+            paths,
+            Arc::new(RemoteShared::new(24, 80)),
+            Arc::new(ShellFlow::new()),
+        )
+        .await;
+
+        let mut terminal_error = None;
+        let mut exit_status = None;
+        let mut drained = false;
+        while let Some(action) = received.recv().await {
+            match action {
+                Action::Terminal(shell::Msg::Resync { bytes, .. }) => {
+                    terminal_error = Some(String::from_utf8_lossy(&bytes).into_owned());
+                }
+                Action::Terminal(shell::Msg::Exited(_, status)) => exit_status = status,
+                Action::Terminal(shell::Msg::Drained(_)) => drained = true,
+                _ => {}
+            }
+        }
+        let terminal_error = terminal_error.expect("missing inline terminal error");
+        assert!(terminal_error.contains("missing-builder"));
+        assert!(terminal_error.contains("hyperlattice hosts add"));
+        assert_eq!(exit_status, Some(1));
+        assert!(drained);
+    }
 
     #[tokio::test]
     async fn congested_output_resynchronizes_instead_of_blocking_the_remote_shell() {
