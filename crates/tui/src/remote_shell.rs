@@ -510,10 +510,16 @@ async fn watch_remote(
                         if let Some(title) = event.data.get("title").and_then(|title| title.as_str())
                             && !title.trim().is_empty()
                         {
-                            let _ = actions.send(Action::Terminal(shell::Msg::Label {
-                                pane,
-                                label: title.to_owned(),
-                            }));
+                            let label = title
+                                .chars()
+                                .filter(|character| !character.is_control())
+                                .collect::<String>();
+                            if !label.is_empty() {
+                                let _ = actions.send(Action::Terminal(shell::Msg::Label {
+                                    pane,
+                                    label,
+                                }));
+                            }
                         }
                     }
                     Err(broadcast::error::RecvError::Closed) => return WatchOutcome::Disconnected,

@@ -855,6 +855,8 @@ async fn connect_ssh_once(endpoint: &str) -> Result<MuxClient> {
     }
 
     if let Ok((proxy, token)) = open_ssh_proxy_transport(endpoint).await {
+        // Open the direct channel before dropping the proxy so it can reuse the
+        // proxy's SSH control master instead of paying for another handshake.
         let direct = open_transport(endpoint).await;
         drop(proxy);
         if let Ok(transport) = direct
