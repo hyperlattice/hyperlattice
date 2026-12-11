@@ -10,14 +10,19 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
 const PING_INTERVAL: Duration = Duration::from_secs(5);
-const PING_TIMEOUT: Duration = Duration::from_secs(3);
+const PING_MIN_TIMEOUT: Duration = Duration::from_secs(3);
+const PING_MAX_TIMEOUT: Duration = Duration::from_secs(15);
 const RESYNC_TIMEOUT: Duration = Duration::from_secs(10);
 const RESYNC_PENDING_WIRE_BYTES: usize = 128 * 1024;
+
+fn adaptive_ping_timeout(round_trip: Duration) -> Duration {
+    (round_trip * 3 + Duration::from_secs(1)).clamp(PING_MIN_TIMEOUT, PING_MAX_TIMEOUT)
+}
 
 #[derive(Clone)]
 struct RemoteConnection {
@@ -30,6 +35,7 @@ struct RemoteSharedState {
     connection: Option<RemoteConnection>,
     rows: u16,
     cols: u16,
+    applied_size: Option<(u16, u16)>,
     closed: bool,
 }
 
@@ -45,6 +51,7 @@ impl RemoteShared {
                 connection: None,
                 rows,
                 cols,
+                applied_size: None,
                 closed: false,
             }),
             changed: Condvar::new(),
@@ -89,9 +96,25 @@ impl RemoteShared {
         self.changed.notify_all();
     }
 
-    fn resize(&self, rows: u16, cols: u16) {
-        self.state.lock().unwrap().rows = rows;
-        self.state.lock().unwrap().cols = cols;
+    fn resize(&self, rows: u16, cols: u16) -> bool {
+        let mut state = self.state.lock().unwrap();
+        if (state.rows, state.cols) != (rows, cols) {
+            state.applied_size = None;
+        }
+        state.rows = rows;
+        state.cols = cols;
+        state.applied_size != Some((rows, cols))
+    }
+
+    fn applied_size(&self) -> Option<(u16, u16)> {
+        self.state.lock().unwrap().applied_size
+    }
+
+    fn mark_size_applied_if_current(&self, rows: u16, cols: u16) {
+        let mut state = self.state.lock().unwrap();
+        if (state.rows, state.cols) == (rows, cols) {
+            state.applied_size = Some((rows, cols));
+        }
     }
 
     fn size(&self) -> (u16, u16) {
@@ -122,10 +145,13 @@ pub(crate) struct RemoteShell {
 
 impl RemoteShell {
     pub fn resize(&self, rows: u16, cols: u16) {
-        self.shared.resize(rows, cols);
+        if !self.shared.resize(rows, cols) {
+            return;
+        }
         if let Some(connection) = self.shared.connection() {
+            let shared = Arc::clone(&self.shared);
             tokio::spawn(async move {
-                let _ = connection
+                if connection
                     .client
                     .request(Request::ResizePane {
                         pane: connection.pane.to_string(),
@@ -133,7 +159,11 @@ impl RemoteShell {
                         rows,
                         cols,
                     })
-                    .await;
+                    .await
+                    .is_ok()
+                {
+                    shared.mark_size_applied_if_current(rows, cols);
+                }
             });
         }
     }
@@ -234,14 +264,17 @@ async fn connect_remote(
     let outputs = client.outputs();
     let (rows, cols) = shared.size();
     if let Some((session, pane)) = ids {
-        client
-            .request(Request::ResizePane {
-                pane: pane.to_string(),
-                session: Some(session.to_string()),
-                rows,
-                cols,
-            })
-            .await?;
+        if shared.applied_size() != Some((rows, cols)) {
+            client
+                .request(Request::ResizePane {
+                    pane: pane.to_string(),
+                    session: Some(session.to_string()),
+                    rows,
+                    cols,
+                })
+                .await?;
+            shared.mark_size_applied_if_current(rows, cols);
+        }
         let Response::Capture(baseline) = client
             .request(Request::StreamPane {
                 pane: pane.to_string(),
@@ -310,6 +343,7 @@ async fn connect_remote(
         session: created.session_id,
         pane,
     };
+    shared.mark_size_applied_if_current(rows, cols);
     Ok((client, outputs, connection, None, Some(0), false, None))
 }
 
@@ -333,6 +367,7 @@ async fn watch_remote(
     *latest_output_offset = initial_output_offset;
     let mut ping = tokio::time::interval(PING_INTERVAL);
     ping.tick().await;
+    let mut ping_round_trip = Duration::from_secs(2);
     loop {
         tokio::select! {
             output = outputs.recv() => {
@@ -445,14 +480,16 @@ async fn watch_remote(
                 }
             }
             _ = ping.tick() => {
+                let started = Instant::now();
                 let request = connection.client.request(Request::Ping);
                 let healthy = matches!(
-                    tokio::time::timeout(PING_TIMEOUT, request).await,
+                    tokio::time::timeout(adaptive_ping_timeout(ping_round_trip), request).await,
                     Ok(Ok(Response::Pong))
                 );
                 if !healthy {
                     return WatchOutcome::Disconnected;
                 }
+                ping_round_trip = (ping_round_trip * 3 + started.elapsed()) / 4;
             }
         }
     }
@@ -747,6 +784,35 @@ mod tests {
     use super::*;
     use hl_mux::server::run_server;
     use hl_mux::wire::SpawnRequest;
+
+    #[test]
+    fn ping_timeout_adapts_to_slow_links_with_bounds() {
+        assert_eq!(
+            adaptive_ping_timeout(Duration::from_millis(10)),
+            Duration::from_secs(3)
+        );
+        assert_eq!(
+            adaptive_ping_timeout(Duration::from_secs(4)),
+            Duration::from_secs(13)
+        );
+        assert_eq!(
+            adaptive_ping_timeout(Duration::from_secs(30)),
+            Duration::from_secs(15)
+        );
+    }
+
+    #[test]
+    fn remote_resize_tracking_deduplicates_unchanged_sizes() {
+        let shared = RemoteShared::new(24, 80);
+        assert!(shared.resize(24, 80));
+        shared.mark_size_applied_if_current(24, 80);
+        assert!(!shared.resize(24, 80));
+        assert!(shared.resize(25, 80));
+        shared.mark_size_applied_if_current(24, 80);
+        assert_eq!(shared.applied_size(), None);
+        shared.mark_size_applied_if_current(25, 80);
+        assert_eq!(shared.applied_size(), Some((25, 80)));
+    }
 
     #[tokio::test]
     async fn unregistered_remote_host_fails_visibly_instead_of_retrying_forever() {

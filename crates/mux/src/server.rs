@@ -1598,6 +1598,7 @@ struct PaneHandle {
 
 const OUTPUT_COMPRESSION_MIN_BYTES: usize = 64;
 const OUTPUT_ZSTD_MIN_BYTES: usize = 4096;
+const OUTPUT_ZSTD_COMPRESSION_LEVEL: i32 = 1;
 
 const OUTPUT_COMPRESSION_POOL_WORKERS: usize = 8;
 const OUTPUT_COMPRESSION_SCRATCH_KEEP_BYTES: usize = 256 * 1024;
@@ -1752,10 +1753,12 @@ fn compressed_output_v2_frame(
             kind: wire::FRAME_OUTPUT_V2_LZ4,
             payload: wire::encode_output_seq(pane, offset, compressed),
         }),
-        OutputCompression::Zstd => with_compressed_zstd_block(bytes, 5, |compressed| Frame {
-            kind: wire::FRAME_OUTPUT_V2_ZSTD,
-            payload: wire::encode_output_seq(pane, offset, compressed),
-        }),
+        OutputCompression::Zstd => {
+            with_compressed_zstd_block(bytes, OUTPUT_ZSTD_COMPRESSION_LEVEL, |compressed| Frame {
+                kind: wire::FRAME_OUTPUT_V2_ZSTD,
+                payload: wire::encode_output_seq(pane, offset, compressed),
+            })
+        }
     }
 }
 
@@ -1964,7 +1967,9 @@ impl PaneHandle {
         let senders = subscribers.clone();
         drop(subscribers);
         for subscriber in senders {
-            if subscriber.v2 && !bytes.is_empty() && subscriber.sender.capacity() == 0 {
+            // Keep one bulk slot available so the lossless end-of-stream frame does not
+            // block terminal output publication behind droppable data frames.
+            if subscriber.v2 && !bytes.is_empty() && subscriber.sender.capacity() <= 1 {
                 continue;
             }
             let frame = if subscriber.v2 {
@@ -6157,7 +6162,9 @@ fn compress_stream_capture_bytes(
     if zstd
         && bytes.len() >= OUTPUT_ZSTD_MIN_BYTES
         && let Some(compressed) =
-            with_compressed_zstd_block(&bytes, 5, |compressed| compressed.to_vec())
+            with_compressed_zstd_block(&bytes, OUTPUT_ZSTD_COMPRESSION_LEVEL, |compressed| {
+                compressed.to_vec()
+            })
     {
         return (compressed, Some("zstd".into()));
     }

@@ -59,7 +59,7 @@ enum OutputData {
     Raw(Bytes),
     Compressed {
         codec: OutputCompression,
-        compressed: Bytes,
+        compressed: std::sync::Arc<Mutex<Option<Bytes>>>,
         decompressed: std::sync::Arc<std::sync::OnceLock<Option<Bytes>>>,
     },
 }
@@ -105,7 +105,7 @@ impl OutputChunk {
             uncompressed_len,
             data: OutputData::Compressed {
                 codec,
-                compressed,
+                compressed: std::sync::Arc::new(Mutex::new(Some(compressed))),
                 decompressed: std::sync::Arc::new(std::sync::OnceLock::new()),
             },
             wire_bytes,
@@ -129,16 +129,26 @@ impl OutputChunk {
                 codec,
                 compressed,
                 decompressed,
-            } => decompressed
-                .get_or_init(|| match codec {
-                    OutputCompression::Lz4 => {
-                        lz4_flex::block::decompress_size_prepended(compressed)
-                            .ok()
-                            .map(Bytes::from)
-                    }
-                    OutputCompression::Zstd => decode_output_zstd(compressed).map(Bytes::from),
-                })
-                .clone(),
+            } => {
+                if let Some(cached) = decompressed.get() {
+                    cached.clone()
+                } else {
+                    let compressed_bytes = compressed.lock().unwrap().clone()?;
+                    let decoded = match codec {
+                        OutputCompression::Lz4 => {
+                            lz4_flex::block::decompress_size_prepended(&compressed_bytes)
+                                .ok()
+                                .map(Bytes::from)
+                        }
+                        OutputCompression::Zstd => {
+                            decode_output_zstd(&compressed_bytes).map(Bytes::from)
+                        }
+                    };
+                    let _ = decompressed.set(decoded);
+                    compressed.lock().unwrap().take();
+                    decompressed.get()?.clone()
+                }
+            }
         }?;
         (bytes.len() == self.uncompressed_len).then_some(bytes)
     }
