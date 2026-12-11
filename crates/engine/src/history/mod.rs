@@ -15,8 +15,9 @@ use serde::de::value::MapAccessDeserializer;
 use serde::de::{Deserialize, DeserializeOwned, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::fmt;
+use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -631,20 +632,20 @@ struct JournalState {
     cache: PathBuf,
     image: JournalImage,
     appended_base: u64,
-    appended: VecDeque<AgentEvent>,
+    appended: Vec<AgentEvent>,
 }
 
 // Newly written events are retained only for the bounded page being served;
 // unbounded catch-ups must not defeat streaming memory bounds.
-fn remember_appended_event(appended: &mut VecDeque<AgentEvent>, event: AgentEvent) {
+fn remember_appended_event(appended: &mut Vec<AgentEvent>, event: AgentEvent) {
     if appended.len() == JOURNAL_REPLAY_EVENTS {
-        appended.pop_front();
+        appended.drain(..1);
     }
-    appended.push_back(event);
+    appended.push(event);
 }
 
 fn replay_appended_events(
-    mut appended: VecDeque<AgentEvent>,
+    mut appended: Vec<AgentEvent>,
     appended_base: u64,
     start: u64,
     end: u64,
@@ -657,7 +658,7 @@ fn replay_appended_events(
     let end_index = usize::try_from(end - appended_base).ok()?;
     appended.truncate(end_index);
     appended.drain(..start_index);
-    Some(Vec::from(appended))
+    Some(appended)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1176,10 +1177,10 @@ fn update_journal_incrementally(
     image: JournalImage,
     tool_content: bool,
     target_event_count: Option<u64>,
-) -> Result<Option<(JournalImage, u64, VecDeque<AgentEvent>)>, String> {
+) -> Result<Option<(JournalImage, u64, Vec<AgentEvent>)>, String> {
     let count = image.header.event_count;
     if target_event_count.is_some_and(|target| target < count) {
-        return Ok(Some((image, count, VecDeque::new())));
+        return Ok(Some((image, count, Vec::new())));
     }
     let event_limit = target_event_count
         .map(|target| usize::try_from(target.saturating_sub(count)).unwrap_or(usize::MAX));
@@ -1237,7 +1238,7 @@ fn update_journal_incrementally(
     }
 
     let mut entries = Vec::new();
-    let mut appended = VecDeque::new();
+    let mut appended = Vec::new();
     let mut position = image.header.index_offset;
     let mut chain_hash = tail_entry.map_or_else(journal_chain_seed, |entry| entry.hash);
     let mut write_error = None;
@@ -1301,7 +1302,7 @@ fn update_journal_incrementally(
         return Ok(None);
     }
     if end == image.header.parsed_offset {
-        return Ok(Some((image, count, VecDeque::new())));
+        return Ok(Some((image, count, Vec::new())));
     }
     if write_journal_index(&mut index_file, &entries)
         .and_then(|()| index_file.flush())
@@ -1382,7 +1383,7 @@ fn ensure_journal(
                 cache,
                 image,
                 appended_base: image.header.event_count,
-                appended: VecDeque::new(),
+                appended: Vec::new(),
             }));
         }
         let refresh_target = target_event_count.map(|target| {
@@ -1409,7 +1410,7 @@ fn ensure_journal(
             cache,
             image,
             appended_base: image.header.event_count,
-            appended: VecDeque::new(),
+            appended: Vec::new(),
         }),
     )
 }
@@ -1641,6 +1642,14 @@ fn bounded_history_events(events: Vec<AgentEvent>) -> Vec<AgentEvent> {
     .events
 }
 
+fn hex_bytes(bytes: &[u8]) -> String {
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
+}
+
 fn event_cache_key(kind: &str, path: &Path, tool_content: bool) -> String {
     let mut hash = Sha256::new();
     hash.update(b"hyperlattice-history-journal-v4\0");
@@ -1648,25 +1657,29 @@ fn event_cache_key(kind: &str, path: &Path, tool_content: bool) -> String {
     hash.update([0]);
     hash.update([u8::from(tool_content)]);
     hash.update(path.as_os_str().as_encoded_bytes());
-    hash.finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    hex_bytes(&hash.finalize())
 }
 
-pub fn cached_events_fresh(source: &Source, cache_dir: &Path, tool_content: bool) -> bool {
+fn cached_journal_lag(source: &Source, cache_dir: &Path, tool_content: bool) -> Option<u64> {
     let (kind, path) = match source {
         Source::Codex(path) => ("codex", path),
         Source::Claude(path) => ("claude", path),
-        Source::Devin { .. } | Source::Cursor { .. } => return false,
+        Source::Devin { .. } | Source::Cursor { .. } => return None,
     };
-    let Some(length) = std::fs::metadata(path).ok().map(|metadata| metadata.len()) else {
-        return false;
-    };
+    let length = std::fs::metadata(path).ok()?.len();
     let cache = cache_dir.join(event_cache_key(kind, path, tool_content));
-    read_journal_image(&cache).is_some_and(|image| {
-        image.header.parsed_offset == length && journal_prefix_valid(path, image.header)
+    read_journal_image(&cache).and_then(|image| {
+        (length >= image.header.parsed_offset && journal_prefix_valid(path, image.header))
+            .then_some(length - image.header.parsed_offset)
     })
+}
+
+pub fn cached_events_fresh(source: &Source, cache_dir: &Path, tool_content: bool) -> bool {
+    cached_journal_lag(source, cache_dir, tool_content) == Some(0)
+}
+
+pub fn cached_events_lag(source: &Source, cache_dir: &Path, tool_content: bool) -> Option<u64> {
+    cached_journal_lag(source, cache_dir, tool_content)
 }
 
 fn journal_tail_page(cache: &Path, image: &JournalImage) -> Option<HistoryPage> {
@@ -1775,10 +1788,7 @@ fn search_cache_key(kind: &str, path: &Path) -> String {
     hash.update(kind.as_bytes());
     hash.update([0]);
     hash.update(path.as_os_str().as_encoded_bytes());
-    hash.finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    hex_bytes(&hash.finalize())
 }
 
 fn search_filter_set(filter: &mut [u8; SEARCH_FILTER_BYTES], pair: &[u8]) {

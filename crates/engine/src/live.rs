@@ -176,6 +176,8 @@ struct PendingRevert {
     turn: usize,
 }
 
+const MAX_INLINE_JOURNAL_CATCHUP_BYTES: u64 = 1024 * 1024;
+
 struct HistoryLoadOptions {
     truncate_turn: Option<usize>,
     query: Option<String>,
@@ -1812,8 +1814,11 @@ impl Live {
                 let cache_dir = self.data.join("history-events");
                 self.tasks.spawn(async move {
                     let result = tokio::task::spawn_blocking(move || {
-                        let cache_fresh =
-                            history::cached_events_fresh(&source, &cache_dir, tool_content);
+                        let cache_lag =
+                            history::cached_events_lag(&source, &cache_dir, tool_content);
+                        let cache_fresh = cache_lag == Some(0);
+                        let cache_close =
+                            cache_lag.is_some_and(|lag| lag <= MAX_INLINE_JOURNAL_CATCHUP_BYTES);
                         let skip = !cache_fresh
                             && query.as_deref().is_some_and(|query| {
                                 let path = match &source {
@@ -1833,7 +1838,7 @@ impl Live {
                                 speculative_tail: false,
                                 has_more: false,
                             })
-                        } else if cache_fresh && !complete && after.is_none() && before.is_none() {
+                        } else if cache_close && !complete && after.is_none() && before.is_none() {
                             match history::ensure_history_tail_page(
                                 &source,
                                 &cache_dir,
@@ -3815,6 +3820,83 @@ mod tests {
                 }
                 Ok(_) => continue,
                 Err(error) => panic!("missing warmed cursor history: {error}"),
+            }
+        }
+        assert!(!live.cursor_warm_pending.contains_key(&session));
+    }
+
+    #[tokio::test]
+    async fn small_journal_catchup_returns_a_cursor_on_initial_load() {
+        let (data, mut live, mut events, _notices) =
+            test_live(mock_connector(Vec::new(), |_, _| async move {}));
+        let dir = tempfile::tempdir().unwrap();
+        let transcript = dir.path().join("chat.jsonl");
+        let turn = |index: usize| {
+            format!(
+                concat!(
+                    "{{\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"question {index}\"}}]}}}}\n",
+                    "{{\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{{\"type\":\"output_text\",\"text\":\"answer {index}\"}}]}}}}\n"
+                ),
+                index = index
+            )
+        };
+        std::fs::write(&transcript, turn(0)).unwrap();
+        let source = Source::Codex(transcript.clone());
+        history::ensure_history_tail_page(&source, &data.path().join("history-events"), true)
+            .unwrap()
+            .unwrap();
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&transcript)
+            .unwrap();
+        write!(file, "{}", turn(1)).unwrap();
+        drop(file);
+
+        let session = SessionId::random();
+        let account = AccountSlot::CodexMain.id();
+        live.sessions.insert(
+            session,
+            Entry {
+                meta: SessionMeta {
+                    id: session,
+                    account,
+                    project: ProjectId::random(),
+                    title: "sync".into(),
+                    cwd: dir.path().to_owned(),
+                    branch: None,
+                    updated_at: Utc::now(),
+                    archived: false,
+                    worktree: false,
+                    parent: None,
+                },
+                account,
+                native: None,
+                source: Some(source),
+                fork: None,
+                history_cutoff: None,
+            },
+        );
+
+        live.handle(EngineCommand::LoadHistory { session });
+        while let Some(job) = live.tasks.join_next().await {
+            live.complete(job.unwrap());
+        }
+        loop {
+            match events.try_recv() {
+                Ok(EngineEvent::History {
+                    events: items,
+                    cursor_hash,
+                    ..
+                }) => {
+                    assert_ne!(cursor_hash, 0);
+                    assert!(items.iter().any(
+                        |event| matches!(event, AgentEvent::UserMessage(text) if text == "question 1")
+                    ));
+                    break;
+                }
+                Ok(_) => continue,
+                Err(error) => panic!("missing cached initial history: {error}"),
             }
         }
         assert!(!live.cursor_warm_pending.contains_key(&session));
