@@ -2367,6 +2367,8 @@ mod tests {
                 tags: Vec::new(),
                 repos: Vec::new(),
                 engine_endpoint: Some("ssh://user@example.com/127.0.0.1:9999".into()),
+                token: None,
+                tailscale: false,
             }])
             .unwrap(),
         )
