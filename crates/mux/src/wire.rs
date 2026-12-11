@@ -14,6 +14,8 @@ pub const FRAME_INPUT: u8 = 5;
 pub const FRAME_SNAPSHOT: u8 = 7;
 pub const FRAME_EVENT: u8 = 8;
 pub const FRAME_DETACH: u8 = 9;
+pub const FRAME_OUTPUT: u8 = 10;
+pub const FRAME_OUTPUT_END: u8 = 11;
 
 pub const MAX_FRAME: usize = 96 * 1024 * 1024;
 pub const MAX_CLIPBOARD_BYTES: usize = 8 * 1024 * 1024;
@@ -209,6 +211,18 @@ pub enum Request {
         rows: u16,
         cols: u16,
     },
+    SubscribeOutput {
+        pane: String,
+        session: Option<String>,
+        subscriber: String,
+        #[serde(default)]
+        after_seq: Option<u64>,
+    },
+    UnsubscribeOutput {
+        pane: String,
+        session: Option<String>,
+        subscriber: String,
+    },
     AttachResize {
         session: String,
         rows: u16,
@@ -255,7 +269,7 @@ pub enum Request {
     },
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct SpawnRequest {
     pub argv: Vec<String>,
     pub cwd: Option<String>,
@@ -267,6 +281,12 @@ pub struct SpawnRequest {
     pub label: Option<String>,
     #[serde(default)]
     pub scrollback: Option<usize>,
+    #[serde(default)]
+    pub rows: Option<u16>,
+    #[serde(default)]
+    pub cols: Option<u16>,
+    #[serde(default)]
+    pub client_terminal: bool,
 }
 
 impl SpawnRequest {
@@ -442,6 +462,7 @@ pub enum Response {
     Wait(WaitResult),
     Renamed(RenameResult),
     EventsSubscribed,
+    OutputSubscribed,
     Automation(AutomationInfo),
     Automations(Vec<AutomationInfo>),
     Done,
@@ -536,6 +557,39 @@ pub fn decode_input(payload: &Bytes) -> Option<(&str, Bytes)> {
     }
     let id = std::str::from_utf8(&payload[2..2 + len]).ok()?;
     Some((id, payload.slice(2 + len..)))
+}
+
+pub fn encode_output(pane: &PaneId, seq: u64, bytes: &[u8]) -> Bytes {
+    let id = pane.as_str().as_bytes();
+    let mut out = Vec::with_capacity(2 + id.len() + 8 + bytes.len());
+    out.extend_from_slice(&(id.len() as u16).to_le_bytes());
+    out.extend_from_slice(id);
+    out.extend_from_slice(&seq.to_le_bytes());
+    out.extend_from_slice(bytes);
+    Bytes::from(out)
+}
+
+pub fn decode_output(payload: &Bytes) -> Option<(&str, u64, Bytes)> {
+    if payload.len() < 10 {
+        return None;
+    }
+    let len = usize::from(u16::from_le_bytes([payload[0], payload[1]]));
+    if payload.len() < 2 + len + 8 {
+        return None;
+    }
+    let id = std::str::from_utf8(&payload[2..2 + len]).ok()?;
+    let seq_at = 2 + len;
+    let seq = u64::from_le_bytes(payload[seq_at..seq_at + 8].try_into().ok()?);
+    Some((id, seq, payload.slice(seq_at + 8..)))
+}
+
+pub fn encode_output_end(pane: &PaneId) -> Bytes {
+    encode_input(pane, &[])
+}
+
+pub fn decode_output_end(payload: &Bytes) -> Option<&str> {
+    let (id, rest) = decode_input(payload)?;
+    rest.is_empty().then_some(id)
 }
 
 pub fn encode_event(event: &Event) -> std::io::Result<Frame> {

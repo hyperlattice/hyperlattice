@@ -47,7 +47,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use tokio::time::{Instant, timeout};
 
 const TICK: Duration = Duration::from_millis(200);
@@ -465,6 +465,7 @@ async fn event_loop(
         input,
     } = channels;
     let mut shells = HashMap::<shell::PaneId, ShellProcess>::new();
+    let mux_root = paths.data.join("mux");
     let mut redraw = true;
     let mut last_title = "Hyperlattice".to_owned();
     let mut last_draw = None::<Instant>;
@@ -587,7 +588,9 @@ async fn event_loop(
                     });
                     result.err()
                 }
-                Effect::Terminal(operation) => shell_operation(&mut shells, actions, operation),
+                Effect::Terminal(operation) => {
+                    shell_operation(&mut shells, actions, operation, &mux_root)
+                }
                 Effect::Review(request) => {
                     let actions = actions.clone();
                     tokio::task::spawn_blocking(move || {
@@ -968,6 +971,7 @@ struct ShellFlowState {
 struct ShellFlow {
     state: Mutex<ShellFlowState>,
     available: Condvar,
+    available_async: Notify,
 }
 
 impl ShellFlow {
@@ -979,6 +983,7 @@ impl ShellFlow {
                 buffers: Vec::new(),
             }),
             available: Condvar::new(),
+            available_async: Notify::new(),
         }
     }
 
@@ -1003,6 +1008,30 @@ impl ShellFlow {
             .unwrap_or_else(|| vec![0; IO_CHUNK_BYTES])
     }
 
+    fn try_take(&self, bytes: usize) -> bool {
+        let mut state = self.state.lock().unwrap();
+        if state.closed {
+            return false;
+        }
+        if state.credit < bytes {
+            return false;
+        }
+        state.credit -= bytes;
+        true
+    }
+
+    async fn take_async(&self, bytes: usize) -> bool {
+        loop {
+            if self.try_take(bytes) {
+                return true;
+            }
+            if self.state.lock().unwrap().closed {
+                return false;
+            }
+            self.available_async.notified().await;
+        }
+    }
+
     fn finish(&self, bytes: Vec<u8>) {
         let mut state = self.state.lock().unwrap();
         state.credit = (state.credit + bytes.len()).min(SHELL_OUTPUT_CREDIT);
@@ -1014,6 +1043,7 @@ impl ShellFlow {
         }
         drop(state);
         self.available.notify_all();
+        self.available_async.notify_one();
     }
 
     fn close(&self) {
@@ -1021,6 +1051,7 @@ impl ShellFlow {
         state.closed = true;
         drop(state);
         self.available.notify_all();
+        self.available_async.notify_one();
     }
 }
 
@@ -1032,6 +1063,7 @@ struct ShellProcess {
     input_queued: Arc<std::sync::atomic::AtomicUsize>,
     killer: Option<Box<dyn ChildKiller + Send + Sync>>,
     master: Option<Box<dyn MasterPty + Send>>,
+    mux: Option<MuxShellProcess>,
     flow: Arc<ShellFlow>,
     exited: bool,
     drained: bool,
@@ -1042,6 +1074,9 @@ impl Drop for ShellProcess {
         self.flow.close();
         if let Some(killer) = &mut self.killer {
             let _ = killer.kill();
+        }
+        if let Some(mux) = &self.mux {
+            let _ = mux.commands.send(MuxShellCommand::Close);
         }
     }
 }
@@ -1086,6 +1121,256 @@ fn interactive_shell_args(shell: &Path) -> &'static [&'static str] {
         return &["-l"];
     }
     &[]
+}
+
+enum MuxShellCommand {
+    Write(Vec<u8>),
+    Resize { rows: u16, cols: u16 },
+    Close,
+}
+
+struct MuxShellProcess {
+    commands: mpsc::UnboundedSender<MuxShellCommand>,
+    _task: tokio::task::JoinHandle<()>,
+}
+
+fn prefer_mux_shell() -> bool {
+    match std::env::var("HYPERLATTICE_SHELL_BACKEND").as_deref() {
+        Ok("direct") => false,
+        Ok("mux") => true,
+        _ => cfg!(target_os = "macos") && tokio::runtime::Handle::try_current().is_ok(),
+    }
+}
+
+fn mux_shell_error(actions: &ActionSender, pane: shell::PaneId, error: impl std::fmt::Display) {
+    let message = format!("mux shell failed: {error}\r\n").into_bytes();
+    let len = message.len();
+    let _ = actions.send(Action::Terminal(shell::Msg::Output {
+        pane,
+        bytes: message,
+        len,
+    }));
+    let _ = actions.send(Action::Terminal(shell::Msg::Exited(pane, None)));
+    let _ = actions.send(Action::Terminal(shell::Msg::Drained(pane)));
+}
+
+struct MuxShellConfig {
+    pane: shell::PaneId,
+    cwd: Option<PathBuf>,
+    rows: u16,
+    cols: u16,
+    mux_root: PathBuf,
+    actions: ActionSender,
+    input_queued: Arc<std::sync::atomic::AtomicUsize>,
+    flow: Arc<ShellFlow>,
+}
+
+async fn mux_shell_actor(
+    config: MuxShellConfig,
+    mut commands: mpsc::UnboundedReceiver<MuxShellCommand>,
+) {
+    let MuxShellConfig {
+        pane,
+        cwd,
+        rows,
+        cols,
+        mux_root,
+        actions,
+        input_queued,
+        flow,
+    } = config;
+    let client = match hl_mux::client::MuxClient::connect_root(&mux_root, true).await {
+        Ok(client) => Arc::new(client),
+        Err(error) => {
+            mux_shell_error(&actions, pane, error);
+            return;
+        }
+    };
+    let spawn = hl_mux::wire::SpawnRequest {
+        cwd: cwd.as_ref().map(|path| path.display().to_string()),
+        keep_open: true,
+        label: Some(format!("terminal {}", pane.number())),
+        scrollback: Some(0),
+        rows: Some(rows),
+        cols: Some(cols),
+        client_terminal: true,
+        ..Default::default()
+    };
+    let created = match client
+        .request(hl_mux::wire::Request::NewSession {
+            label: Some(format!("hyperlattice-terminal-{}", pane.number())),
+            window_label: None,
+            spawn,
+        })
+        .await
+    {
+        Ok(hl_mux::wire::Response::CreatedSession(created)) => created,
+        Ok(_) => {
+            mux_shell_error(&actions, pane, "unexpected mux spawn response");
+            return;
+        }
+        Err(error) => {
+            mux_shell_error(&actions, pane, error);
+            return;
+        }
+    };
+    let Some(mux_pane) = created.pane_ids.first().cloned() else {
+        mux_shell_error(&actions, pane, "mux spawn returned no pane");
+        return;
+    };
+    let mux_session = created.session_id.to_string();
+    let stream_client = match hl_mux::client::MuxClient::connect_root(&mux_root, true).await {
+        Ok(client) => client,
+        Err(error) => {
+            mux_shell_error(&actions, pane, error);
+            return;
+        }
+    };
+    let subscription = match stream_client
+        .subscribe_output(&mux_pane, Some(mux_session.clone()), Some(0))
+        .await
+    {
+        Ok(subscription) => subscription,
+        Err(error) => {
+            mux_shell_error(&actions, pane, error);
+            return;
+        }
+    };
+    let mut output = subscription.stream;
+    let subscriber = subscription.subscriber;
+    {
+        let client = Arc::clone(&client);
+        let mux_pane = mux_pane.to_string();
+        let mux_session = mux_session.clone();
+        let actions = actions.clone();
+        tokio::spawn(async move {
+            let status = match client
+                .request(hl_mux::wire::Request::Wait {
+                    target: mux_pane,
+                    session: Some(mux_session),
+                    timeout_ms: None,
+                })
+                .await
+            {
+                Ok(hl_mux::wire::Response::Wait(result)) => result
+                    .exit_status
+                    .and_then(|status| u32::try_from(status).ok()),
+                _ => None,
+            };
+            let _ = actions.send(Action::Terminal(shell::Msg::Exited(pane, status)));
+        });
+    }
+
+    let mut output_open = true;
+    let mut close_requested = false;
+    loop {
+        tokio::select! {
+            command = commands.recv() => {
+                match command {
+                    Some(MuxShellCommand::Write(bytes)) => {
+                        input_queued.fetch_sub(1, Ordering::Relaxed);
+                        if client.input(&mux_pane, &bytes).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(MuxShellCommand::Resize { rows, cols }) => {
+                        let _ = client
+                            .request(hl_mux::wire::Request::ResizePane {
+                                pane: mux_pane.to_string(),
+                                session: Some(mux_session.clone()),
+                                rows,
+                                cols,
+                            })
+                            .await;
+                    }
+                    Some(MuxShellCommand::Close) => {
+                        close_requested = true;
+                        break;
+                    }
+                    None => {
+                        close_requested = true;
+                        break;
+                    }
+                }
+            }
+            chunk = output.recv(), if output_open => {
+                match chunk {
+                    Some(chunk) => {
+                        let len = chunk.bytes.len();
+                        if len == 0 {
+                            continue;
+                        }
+                        if !flow.take_async(len).await {
+                            break;
+                        }
+                        let bytes = chunk.bytes.to_vec();
+                        if actions
+                            .send(Action::Terminal(shell::Msg::Output { pane, bytes, len }))
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    None => {
+                        output_open = false;
+                        let _ = actions.send(Action::Terminal(shell::Msg::Drained(pane)));
+                    }
+                }
+            }
+        }
+    }
+    if close_requested {
+        let _ = client
+            .request(hl_mux::wire::Request::KillSessions {
+                targets: vec![mux_session.clone()],
+            })
+            .await;
+    }
+    let _ = stream_client
+        .unsubscribe_output(&mux_pane, Some(mux_session), subscriber)
+        .await;
+}
+
+fn open_mux_shell(
+    pane: shell::PaneId,
+    cwd: Option<&Path>,
+    rows: u16,
+    cols: u16,
+    mux_root: &Path,
+    actions: &ActionSender,
+) -> Result<ShellProcess, String> {
+    if tokio::runtime::Handle::try_current().is_err() {
+        return Err("mux shell backend requires a Tokio runtime".into());
+    }
+    let flow = Arc::new(ShellFlow::new());
+    let input_queued = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (commands, receiver) = mpsc::unbounded_channel();
+    let task = tokio::spawn(mux_shell_actor(
+        MuxShellConfig {
+            pane,
+            cwd: cwd.map(Path::to_path_buf),
+            rows,
+            cols,
+            mux_root: mux_root.to_path_buf(),
+            actions: actions.clone(),
+            input_queued: Arc::clone(&input_queued),
+            flow: Arc::clone(&flow),
+        },
+        receiver,
+    ));
+    Ok(ShellProcess {
+        input: None,
+        input_queued,
+        killer: None,
+        master: None,
+        mux: Some(MuxShellProcess {
+            commands,
+            _task: task,
+        }),
+        flow,
+        exited: false,
+        drained: false,
+    })
 }
 
 fn open_shell(
@@ -1174,16 +1459,61 @@ fn open_shell(
         input_queued,
         killer: Some(killer),
         master: Some(pty.master),
+        mux: None,
         flow,
         exited: false,
         drained: false,
     })
 }
 
+fn write_shell_input(pane: shell::PaneId, shell: &ShellProcess, bytes: Vec<u8>) -> Option<String> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let needed = bytes.len().div_ceil(SHELL_INPUT_CHUNK_BYTES);
+    let queued = shell.input_queued.load(Ordering::Relaxed);
+    if needed > SHELL_INPUT_QUEUE_CHUNKS || queued + needed > SHELL_INPUT_QUEUE_CHUNKS {
+        return Some(format!("Shell {} input queue is full", pane.number()));
+    }
+    shell.input_queued.fetch_add(needed, Ordering::Relaxed);
+    let mut sent = 0;
+    for chunk in bytes.chunks(SHELL_INPUT_CHUNK_BYTES) {
+        let accepted = if let Some(mux) = &shell.mux {
+            mux.commands
+                .send(MuxShellCommand::Write(chunk.to_vec()))
+                .is_ok()
+        } else if let Some(input) = &shell.input {
+            match input.try_send(chunk.to_vec()) {
+                Ok(()) => true,
+                Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                    shell
+                        .input_queued
+                        .fetch_sub(needed - sent, Ordering::Relaxed);
+                    return Some(format!("Shell {} input queue is full", pane.number()));
+                }
+                Err(std::sync::mpsc::TrySendError::Disconnected(_)) => false,
+            }
+        } else {
+            false
+        };
+        if !accepted {
+            break;
+        }
+        sent += 1;
+    }
+    if sent < needed {
+        shell
+            .input_queued
+            .fetch_sub(needed - sent, Ordering::Relaxed);
+    }
+    None
+}
+
 fn shell_operation(
     shells: &mut HashMap<shell::PaneId, ShellProcess>,
     actions: &ActionSender,
     operation: shell::Operation,
+    mux_root: &Path,
 ) -> Option<String> {
     match operation {
         shell::Operation::Spawn {
@@ -1191,49 +1521,46 @@ fn shell_operation(
             cwd,
             rows,
             cols,
-        } => match open_shell(pane, cwd.as_deref(), pty_size(rows, cols), actions) {
-            Ok(process) => {
-                shells.insert(pane, process);
-                None
-            }
-            Err(err) => {
-                let _ = actions.send(Action::Terminal(shell::Msg::Exited(pane, None)));
-                Some(format!("Could not start a shell: {err}"))
-            }
-        },
-        shell::Operation::Resize { pane, rows, cols } => shells
-            .get(&pane)
-            .and_then(|shell| shell.master.as_ref())
-            .and_then(|master| master.resize(pty_size(rows, cols)).err())
-            .map(|err| format!("Could not resize the shell: {err}")),
-        shell::Operation::Write { pane, bytes } => {
-            if bytes.is_empty() {
-                return None;
-            }
-            let chunks = bytes.chunks(SHELL_INPUT_CHUNK_BYTES);
-            let needed = chunks.len();
-            if let Some(shell) = shells.get(&pane)
-                && let Some(input) = &shell.input
-            {
-                let queued = shell.input_queued.load(Ordering::Relaxed);
-                if needed > SHELL_INPUT_QUEUE_CHUNKS || queued + needed > SHELL_INPUT_QUEUE_CHUNKS {
-                    return Some(format!("Shell {} input queue is full", pane.number()));
-                }
-                let mut accepted = 0;
-                for chunk in chunks {
-                    match input.try_send(chunk.to_vec()) {
-                        Ok(()) => accepted += 1,
-                        Err(std::sync::mpsc::TrySendError::Full(_)) => {
-                            shell.input_queued.fetch_add(accepted, Ordering::Relaxed);
-                            return Some(format!("Shell {} input queue is full", pane.number()));
-                        }
-                        Err(std::sync::mpsc::TrySendError::Disconnected(_)) => break,
+        } => {
+            let process = if prefer_mux_shell() {
+                open_mux_shell(pane, cwd.as_deref(), rows, cols, mux_root, actions)
+            } else {
+                open_shell(pane, cwd.as_deref(), pty_size(rows, cols), actions)
+            };
+            match process {
+                Ok(process) => {
+                    if process.mux.is_some() {
+                        let _ = actions.send(Action::Terminal(shell::Msg::Backend {
+                            pane,
+                            backend: shell::ShellBackend::Mux,
+                        }));
                     }
+                    shells.insert(pane, process);
+                    None
                 }
-                shell.input_queued.fetch_add(accepted, Ordering::Relaxed);
+                Err(err) => {
+                    let _ = actions.send(Action::Terminal(shell::Msg::Exited(pane, None)));
+                    Some(format!("Could not start a shell: {err}"))
+                }
             }
-            None
         }
+        shell::Operation::Resize { pane, rows, cols } => shells.get(&pane).and_then(|shell| {
+            if let Some(mux) = &shell.mux {
+                return mux
+                    .commands
+                    .send(MuxShellCommand::Resize { rows, cols })
+                    .err()
+                    .map(|_| "Could not queue the shell resize".to_owned());
+            }
+            shell
+                .master
+                .as_ref()
+                .and_then(|master| master.resize(pty_size(rows, cols)).err())
+                .map(|err| format!("Could not resize the shell: {err}"))
+        }),
+        shell::Operation::Write { pane, bytes } => shells
+            .get(&pane)
+            .and_then(|shell| write_shell_input(pane, shell, bytes)),
         shell::Operation::Acknowledge { pane, bytes } => {
             if let Some(shell) = shells.get(&pane) {
                 shell.flow.finish(bytes);
@@ -3417,6 +3744,65 @@ mod tests {
         assert_eq!(mode & 0o777, 0o600, "{mode:o}");
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mux_shell_streams_output_and_exit() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("mux");
+        tokio::spawn(hl_mux::server::run_server(root.clone(), 100));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if hl_mux::client::MuxClient::connect_root(&root, false)
+                .await
+                .is_ok()
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "mux server did not start"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        let pane = shell::PaneId::from_number(9);
+        let (actions, mut inbox) = mpsc::unbounded_channel();
+        let process = open_mux_shell(pane, None, 24, 80, &root, &actions).unwrap();
+        assert_eq!(
+            write_shell_input(pane, &process, b"echo mux-shell-test\nexit\n".to_vec()),
+            None
+        );
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let mut output = Vec::new();
+            let mut exited = false;
+            while !String::from_utf8_lossy(&output).contains("mux-shell-test") || !exited {
+                let Some(action) = inbox.recv().await else {
+                    panic!("action channel closed");
+                };
+                match action {
+                    Action::Terminal(shell::Msg::Output {
+                        pane: output_pane,
+                        bytes,
+                        len,
+                    }) => {
+                        assert_eq!(output_pane, pane);
+                        output.extend_from_slice(&bytes[..len.min(bytes.len())]);
+                    }
+                    Action::Terminal(shell::Msg::Exited(exited_pane, status)) => {
+                        assert_eq!(exited_pane, pane);
+                        assert_eq!(status, Some(0));
+                        exited = true;
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for mux shell output");
+        drop(process);
+    }
+
     #[test]
     fn interactive_shell_args_match_the_shell_platform_behavior() {
         assert_eq!(
@@ -3450,6 +3836,7 @@ mod tests {
             input_queued: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             killer: None,
             master: None,
+            mux: None,
             flow: Arc::new(ShellFlow::new()),
             exited: false,
             drained: false,
@@ -3470,6 +3857,7 @@ mod tests {
                     pane,
                     bytes: input.clone(),
                 },
+                Path::new("/tmp"),
             ),
             None
         );
@@ -3489,7 +3877,8 @@ mod tests {
             shell_operation(
                 &mut shells,
                 &actions,
-                shell::Operation::Write { pane, bytes: input }
+                shell::Operation::Write { pane, bytes: input },
+                Path::new("/tmp"),
             ),
             Some(format!("Shell {} input queue is full", pane.number()))
         );

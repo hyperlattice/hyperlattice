@@ -50,6 +50,12 @@ pub enum PaneKind {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShellBackend {
+    Direct,
+    Mux,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PaneView {
     pub id: PaneId,
     pub kind: PaneKind,
@@ -107,6 +113,7 @@ struct Pane {
     label: Option<String>,
     cwd: Option<PathBuf>,
     parser: Option<vt100::Parser<Replies>>,
+    backend: Option<ShellBackend>,
     ended: bool,
     pending_input: Vec<String>,
     search_query: Option<String>,
@@ -163,6 +170,7 @@ impl State {
             label: None,
             cwd: cx.model.active_session().map(|session| session.cwd.clone()),
             parser: None,
+            backend: None,
             ended: false,
             pending_input: Vec::new(),
             search_query: None,
@@ -213,6 +221,10 @@ pub enum Msg {
     },
     Exited(PaneId, Option<u32>),
     Drained(PaneId),
+    Backend {
+        pane: PaneId,
+        backend: ShellBackend,
+    },
     Bind {
         pane: PaneId,
         session: Option<SessionId>,
@@ -1670,6 +1682,11 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     }));
                 }
                 return actions;
+            }
+        }
+        Msg::Backend { pane, backend } => {
+            if let Some(pane) = state.by_id(pane) {
+                pane.backend = Some(backend);
             }
         }
         Msg::Exited(pane, status) => {
@@ -3414,6 +3431,7 @@ mod tests {
                 label: None,
                 cwd: None,
                 parser: None,
+                backend: None,
                 ended: false,
                 pending_input: Vec::new(),
                 search_query: None,

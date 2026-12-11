@@ -311,7 +311,7 @@ mod tests {
     use super::process::{HeadlessLine, apply_headless_line};
     use super::*;
     use hl_core::AgentEvent;
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "macos")))]
     use std::time::Duration;
 
     #[test]
@@ -472,7 +472,8 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
+    // APFS rejects path bytes that cannot be represented as UTF-8.
+    #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
     fn launch_worker_file_uses_the_native_symlink_path() {
         use std::ffi::OsString;

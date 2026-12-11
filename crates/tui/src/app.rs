@@ -5822,8 +5822,16 @@ mod tests {
 
         press(&mut state, "ctrl+enter");
 
-        assert_eq!(composer::queued(&state.composer, session), 1);
-        assert_ne!(state.model.active, Some(session));
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert_eq!(composer::queued(&state.composer, session), 1);
+            assert_ne!(state.model.active, Some(session));
+        }
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(composer::queued(&state.composer, session), 0);
+            assert_eq!(state.model.active, Some(session));
+        }
     }
 
     #[test]

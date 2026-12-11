@@ -17,6 +17,9 @@ fn shell_spawn() -> SpawnRequest {
         env: Vec::new(),
         label: None,
         scrollback: None,
+        rows: None,
+        cols: None,
+        client_terminal: false,
     }
 }
 
@@ -738,6 +741,9 @@ async fn wait_reports_command_exit_status() {
         env: Vec::new(),
         label: Some("waiter".into()),
         scrollback: None,
+        rows: None,
+        cols: None,
+        client_terminal: false,
     };
     let Response::CreatedSession(created) = client
         .request(Request::NewSession {
@@ -778,6 +784,9 @@ async fn exited_pane_waits_resolve_through_indexed_tombstone_targets() {
         env: Vec::new(),
         label: None,
         scrollback: None,
+        rows: None,
+        cols: None,
+        client_terminal: false,
     };
     let Response::CreatedSession(created) = client
         .request(Request::NewSession {
@@ -3008,6 +3017,9 @@ os.write(1, data.hex().encode())
                 env: Vec::new(),
                 label: None,
                 scrollback: None,
+                rows: None,
+                cols: None,
+                client_terminal: false,
             },
         })
         .await
@@ -3254,4 +3266,138 @@ async fn capture_lines_returns_only_the_tail() {
         assert!(Instant::now() < deadline, "missing tail output: {text}");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+#[tokio::test]
+async fn output_streams_are_ordered_replayable_and_sized() {
+    let (_temp, client) = server_client().await;
+    let mut spawn = shell_spawn();
+    spawn.rows = Some(31);
+    spawn.cols = Some(97);
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("output-stream".into()),
+            window_label: None,
+            spawn,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let pane = created.pane_ids[0].clone();
+    let session = created.session_id.to_string();
+
+    let Response::Pane(info) = client
+        .request(Request::InspectPane {
+            target: pane.to_string(),
+            session: Some(session.clone()),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert_eq!((info.rows, info.cols), (31, 97));
+
+    client
+        .input(&pane, b"echo output-replay-marker\n")
+        .await
+        .unwrap();
+    let mut replay = client
+        .subscribe_output(&pane, Some(session.clone()), Some(0))
+        .await
+        .unwrap();
+    let replayed = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut bytes = Vec::new();
+        let mut last_seq = 0;
+        while !String::from_utf8_lossy(&bytes).contains("output-replay-marker") {
+            let chunk = replay.stream.recv().await.expect("output stream ended");
+            assert!(chunk.seq > last_seq, "output sequence regressed");
+            last_seq = chunk.seq;
+            bytes.extend_from_slice(&chunk.bytes);
+        }
+        bytes
+    })
+    .await
+    .expect("timed out waiting for replayed output");
+    assert!(String::from_utf8_lossy(&replayed).contains("output-replay-marker"));
+    client
+        .unsubscribe_output(&pane, Some(session.clone()), replay.subscriber)
+        .await
+        .unwrap();
+
+    let mut live = client
+        .subscribe_output(&pane, Some(session), None)
+        .await
+        .unwrap();
+    client
+        .input(&pane, b"echo output-live-marker\n")
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut bytes = Vec::new();
+        while !String::from_utf8_lossy(&bytes).contains("output-live-marker") {
+            let chunk = live.stream.recv().await.expect("output stream ended");
+            bytes.extend_from_slice(&chunk.bytes);
+        }
+    })
+    .await
+    .expect("timed out waiting for live output");
+}
+
+#[tokio::test]
+async fn client_terminal_panes_stream_without_server_side_capture() {
+    let (_temp, client) = server_client().await;
+    let mut spawn = shell_spawn();
+    spawn.client_terminal = true;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("client-terminal".into()),
+            window_label: None,
+            spawn,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let pane = created.pane_ids[0].clone();
+    let session = created.session_id.to_string();
+    let mut subscription = client
+        .subscribe_output(&pane, Some(session.clone()), Some(0))
+        .await
+        .unwrap();
+    client
+        .input(&pane, b"echo client-terminal-marker\n")
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut bytes = Vec::new();
+        while !String::from_utf8_lossy(&bytes).contains("client-terminal-marker") {
+            let chunk = subscription
+                .stream
+                .recv()
+                .await
+                .expect("output stream ended");
+            bytes.extend_from_slice(&chunk.bytes);
+        }
+    })
+    .await
+    .expect("timed out waiting for client terminal output");
+
+    let error = client
+        .request(Request::Capture {
+            pane: Some(pane.to_string()),
+            session: Some(session),
+            window: None,
+            format: hl_mux::model::CaptureFormat::Text,
+            trim: true,
+            unwrap: false,
+            since_revision: None,
+            lines: None,
+        })
+        .await
+        .expect_err("client-terminal capture should fail");
+    assert!(error.to_string().contains("rendered client-side"));
 }

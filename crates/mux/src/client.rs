@@ -10,9 +10,21 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::io::AsyncWriteExt as _;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::{broadcast, oneshot, watch};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 type PendingRequests = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Response, String>>>>>;
+type OutputSubscribers = Arc<Mutex<HashMap<String, mpsc::Sender<OutputChunk>>>>;
+
+#[derive(Clone, Debug)]
+pub struct OutputChunk {
+    pub seq: u64,
+    pub bytes: Bytes,
+}
+
+pub struct OutputSubscription {
+    pub subscriber: String,
+    pub stream: mpsc::Receiver<OutputChunk>,
+}
 type TransportReader = Box<dyn AsyncRead + Unpin + Send>;
 type TransportWriter = Box<dyn AsyncWrite + Unpin + Send>;
 
@@ -29,6 +41,7 @@ pub struct MuxClient {
     next: AtomicU64,
     events: broadcast::Sender<Event>,
     snapshots: watch::Sender<Option<Bytes>>,
+    output_subscribers: OutputSubscribers,
     _read_task: tokio::task::JoinHandle<()>,
 }
 
@@ -111,6 +124,8 @@ impl MuxClient {
         let read_pending = Arc::clone(&pending);
         let read_events = events.clone();
         let read_snapshots = snapshots.clone();
+        let output_subscribers: OutputSubscribers = Arc::new(Mutex::new(HashMap::new()));
+        let read_output_subscribers = Arc::clone(&output_subscribers);
         let read_task = tokio::spawn(async move {
             loop {
                 let frame = match wire::read_frame(&mut reader).await {
@@ -139,6 +154,21 @@ impl MuxClient {
                     wire::FRAME_SNAPSHOT => {
                         read_snapshots.send_replace(Some(frame.payload));
                     }
+                    wire::FRAME_OUTPUT => {
+                        if let Some((pane, seq, bytes)) = wire::decode_output(&frame.payload) {
+                            let sender = read_output_subscribers.lock().unwrap().get(pane).cloned();
+                            if let Some(sender) = sender
+                                && sender.send(OutputChunk { seq, bytes }).await.is_err()
+                            {
+                                read_output_subscribers.lock().unwrap().remove(pane);
+                            }
+                        }
+                    }
+                    wire::FRAME_OUTPUT_END => {
+                        if let Some(pane) = wire::decode_output_end(&frame.payload) {
+                            read_output_subscribers.lock().unwrap().remove(pane);
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -154,6 +184,7 @@ impl MuxClient {
             next: AtomicU64::new(1),
             events,
             snapshots,
+            output_subscribers,
             _read_task: read_task,
         })
     }
@@ -191,6 +222,59 @@ impl MuxClient {
         writer.write_all(&header).await?;
         writer.write_all(bytes).await?;
         writer.flush().await?;
+        Ok(())
+    }
+
+    /// Subscribes to raw pane output. `Some(seq)` replays journaled chunks after
+    /// `seq`; `None` starts at live output only.
+    pub async fn subscribe_output(
+        &self,
+        pane: &PaneId,
+        session: Option<String>,
+        after_seq: Option<u64>,
+    ) -> Result<OutputSubscription> {
+        const OUTPUT_CHUNKS: usize = 128;
+        let key = pane.as_str().to_owned();
+        if self.output_subscribers.lock().unwrap().contains_key(&key) {
+            bail!("pane {} already has an output subscription", pane);
+        }
+        let (sender, stream) = mpsc::channel(OUTPUT_CHUNKS);
+        let subscriber = uuid::Uuid::new_v4().to_string();
+        self.output_subscribers
+            .lock()
+            .unwrap()
+            .insert(key.clone(), sender);
+        let response = self
+            .request(Request::SubscribeOutput {
+                pane: pane.to_string(),
+                session,
+                subscriber: subscriber.clone(),
+                after_seq,
+            })
+            .await;
+        if let Err(error) = response {
+            self.output_subscribers.lock().unwrap().remove(&key);
+            return Err(error);
+        }
+        Ok(OutputSubscription { subscriber, stream })
+    }
+
+    pub async fn unsubscribe_output(
+        &self,
+        pane: &PaneId,
+        session: Option<String>,
+        subscriber: String,
+    ) -> Result<()> {
+        self.output_subscribers
+            .lock()
+            .unwrap()
+            .remove(pane.as_str());
+        self.request(Request::UnsubscribeOutput {
+            pane: pane.to_string(),
+            session,
+            subscriber,
+        })
+        .await?;
         Ok(())
     }
 

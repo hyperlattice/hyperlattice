@@ -16,7 +16,7 @@ use base64::Engine as _;
 use eyre::{Context as _, Result, bail, eyre};
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{Read as _, Write as _};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -681,14 +681,35 @@ fn ansi_palette_color(index: u8) -> (u8, u8, u8) {
     }
 }
 
+#[derive(Clone)]
+struct OutputChunk {
+    seq: u64,
+    bytes: bytes::Bytes,
+}
+
+struct OutputSubscriber {
+    token: String,
+    sender: mpsc::Sender<OutputChunk>,
+}
+
+const OUTPUT_JOURNAL_BYTES: usize = 64 * 1024;
+const OUTPUT_SUBSCRIPTION_CHUNKS: usize = 128;
+const OUTPUT_BATCH_BYTES: usize = 32 * 1024;
+const OUTPUT_BATCH_DELAY: std::time::Duration = std::time::Duration::from_micros(200);
+const OUTPUT_BURST_WINDOW: std::time::Duration = std::time::Duration::from_millis(2);
+
 struct PaneCore {
-    parser: vt100::Parser<PaneCallbacks>,
+    parser: Option<vt100::Parser<PaneCallbacks>>,
     status: PaneStatus,
     rows: u16,
     cols: u16,
     output_bytes: u64,
     title: Option<String>,
     formatted_rows: Option<(u64, u16, u16, Vec<bytes::Bytes>)>,
+    output_seq: u64,
+    output_journal: VecDeque<OutputChunk>,
+    output_journal_bytes: usize,
+    output_subscribers: Vec<OutputSubscriber>,
 }
 
 struct PaneHandle {
@@ -760,7 +781,9 @@ impl PaneHandle {
             }
             core.rows = rows;
             core.cols = cols;
-            core.parser.screen_mut().set_size(rows, cols);
+            if let Some(parser) = core.parser.as_mut() {
+                parser.screen_mut().set_size(rows, cols);
+            }
             self.dirty.fetch_add(1, Ordering::Relaxed);
         }
         if let Some(master) = self.master.lock().unwrap().as_ref() {
@@ -1413,6 +1436,7 @@ impl ServerState {
                 "pane_scrollback".into(),
                 "conditional_capture".into(),
                 "tail_capture".into(),
+                "output_stream".into(),
             ],
             pid: std::process::id(),
             endpoint: self.endpoint.clone(),
@@ -1735,6 +1759,30 @@ async fn handle_request(
             pane.resize(rows, cols)?;
             Ok(Response::Done)
         }
+        Request::SubscribeOutput {
+            pane,
+            session,
+            subscriber,
+            after_seq,
+        } => {
+            subscribe_output(
+                &state,
+                pane,
+                session,
+                subscriber,
+                after_seq.unwrap_or(u64::MAX),
+                outgoing,
+            )?;
+            Ok(Response::OutputSubscribed)
+        }
+        Request::UnsubscribeOutput {
+            pane,
+            session,
+            subscriber,
+        } => {
+            unsubscribe_output(&state, pane, session, subscriber)?;
+            Ok(Response::Done)
+        }
         Request::ResizeSplit {
             pane,
             session,
@@ -1905,6 +1953,160 @@ async fn handle_request(
     }
 }
 
+fn subscribe_output(
+    state: &Arc<ServerState>,
+    pane: String,
+    session: Option<String>,
+    subscriber: String,
+    after_seq: u64,
+    outgoing: mpsc::Sender<Frame>,
+) -> Result<()> {
+    if subscriber.is_empty() || subscriber.len() > 128 {
+        bail!("output subscriber token must be 1-128 bytes");
+    }
+    let pane_handle = resolve_pane(state, Some(&pane), session.as_deref())?;
+    let (sender, receiver) = mpsc::channel(OUTPUT_SUBSCRIPTION_CHUNKS);
+    let pane_id = pane_handle.id.clone();
+    let journal = {
+        let mut core = pane_handle.core.lock().unwrap();
+        if core
+            .output_subscribers
+            .iter()
+            .any(|existing| existing.token == subscriber)
+        {
+            bail!(
+                "output subscriber already exists for pane {}",
+                pane_handle.id
+            );
+        }
+        core.output_subscribers.push(OutputSubscriber {
+            token: subscriber,
+            sender,
+        });
+        core.output_journal
+            .iter()
+            .filter(|chunk| chunk.seq > after_seq)
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    tokio::spawn(forward_output_subscription(
+        pane_id, receiver, outgoing, journal,
+    ));
+    Ok(())
+}
+
+fn output_frame(pane: &PaneId, chunks: &[OutputChunk]) -> Frame {
+    if let [chunk] = chunks {
+        return Frame {
+            kind: wire::FRAME_OUTPUT,
+            payload: wire::encode_output(pane, chunk.seq, &chunk.bytes),
+        };
+    }
+    let len = chunks.iter().map(|chunk| chunk.bytes.len()).sum();
+    let mut bytes = bytes::BytesMut::with_capacity(len);
+    for chunk in chunks {
+        bytes.extend_from_slice(&chunk.bytes);
+    }
+    Frame {
+        kind: wire::FRAME_OUTPUT,
+        payload: wire::encode_output(pane, chunks.last().map_or(0, |chunk| chunk.seq), &bytes),
+    }
+}
+
+fn drain_output_batch(
+    batch: &mut Vec<OutputChunk>,
+    len: &mut usize,
+    receiver: &mut mpsc::Receiver<OutputChunk>,
+) {
+    while *len < OUTPUT_BATCH_BYTES {
+        match receiver.try_recv() {
+            Ok(chunk) => {
+                *len += chunk.bytes.len();
+                batch.push(chunk);
+            }
+            Err(_) => break,
+        }
+    }
+}
+
+async fn take_output_batch(
+    first: OutputChunk,
+    receiver: &mut mpsc::Receiver<OutputChunk>,
+    burst: bool,
+) -> Vec<OutputChunk> {
+    let mut batch = vec![first];
+    let mut len = batch[0].bytes.len();
+    drain_output_batch(&mut batch, &mut len, receiver);
+    if burst && len < OUTPUT_BATCH_BYTES {
+        let deadline = std::time::Instant::now() + OUTPUT_BATCH_DELAY;
+        while std::time::Instant::now() < deadline {
+            drain_output_batch(&mut batch, &mut len, receiver);
+            if len >= OUTPUT_BATCH_BYTES {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        drain_output_batch(&mut batch, &mut len, receiver);
+    }
+    batch
+}
+
+async fn forward_output_subscription(
+    pane: PaneId,
+    mut receiver: mpsc::Receiver<OutputChunk>,
+    outgoing: mpsc::Sender<Frame>,
+    journal: Vec<OutputChunk>,
+) {
+    let mut journal = VecDeque::from(journal);
+    while !journal.is_empty() {
+        let mut batch = Vec::new();
+        let mut len = 0;
+        while len < OUTPUT_BATCH_BYTES {
+            let Some(chunk) = journal.pop_front() else {
+                break;
+            };
+            len += chunk.bytes.len();
+            batch.push(chunk);
+        }
+        if outgoing.send(output_frame(&pane, &batch)).await.is_err() {
+            return;
+        }
+    }
+    let mut last_sent = std::time::Instant::now()
+        .checked_sub(OUTPUT_BURST_WINDOW)
+        .unwrap_or_else(std::time::Instant::now);
+    while let Some(chunk) = receiver.recv().await {
+        let burst = last_sent.elapsed() < OUTPUT_BURST_WINDOW;
+        let batch = take_output_batch(chunk, &mut receiver, burst).await;
+        if outgoing.send(output_frame(&pane, &batch)).await.is_err() {
+            return;
+        }
+        last_sent = std::time::Instant::now();
+    }
+    let frame = Frame {
+        kind: wire::FRAME_OUTPUT_END,
+        payload: wire::encode_output_end(&pane),
+    };
+    let _ = outgoing.send(frame).await;
+}
+
+fn unsubscribe_output(
+    state: &Arc<ServerState>,
+    pane: String,
+    session: Option<String>,
+    subscriber: String,
+) -> Result<()> {
+    let pane_handle = resolve_pane(state, Some(&pane), session.as_deref())?;
+    let mut core = pane_handle.core.lock().unwrap();
+    let before = core.output_subscribers.len();
+    core.output_subscribers
+        .retain(|existing| existing.token != subscriber);
+    if core.output_subscribers.len() == before {
+        bail!("output subscriber not found for pane {}", pane_handle.id);
+    }
+    Ok(())
+}
+
 fn valid_clipboard_selection(selection: &str) -> bool {
     !selection.is_empty()
         && selection.len() <= 16
@@ -1963,6 +2165,8 @@ fn spawn_process(
     rows: u16,
     cols: u16,
 ) -> Result<Arc<PaneHandle>> {
+    let rows = spawn.rows.filter(|rows| *rows > 0).unwrap_or(rows);
+    let cols = spawn.cols.filter(|cols| *cols > 0).unwrap_or(cols);
     let id = PaneId::new();
     let pty = native_pty_system()
         .openpty(PtySize {
@@ -2014,18 +2218,24 @@ fn spawn_process(
         pid,
         argv: spawn.argv.clone(),
         core: Arc::new(Mutex::new(PaneCore {
-            parser: vt100::Parser::new_with_callbacks(
-                rows,
-                cols,
-                spawn.scrollback.unwrap_or(state.scrollback),
-                PaneCallbacks::new(Arc::clone(&state.clipboard)),
-            ),
+            parser: (!spawn.client_terminal).then(|| {
+                vt100::Parser::new_with_callbacks(
+                    rows,
+                    cols,
+                    spawn.scrollback.unwrap_or(state.scrollback),
+                    PaneCallbacks::new(Arc::clone(&state.clipboard)),
+                )
+            }),
             status: PaneStatus::Running,
             rows,
             cols,
             output_bytes: 0,
             title: None,
             formatted_rows: None,
+            output_seq: 0,
+            output_journal: VecDeque::new(),
+            output_journal_bytes: 0,
+            output_subscribers: Vec::new(),
         })),
         input: Mutex::new(Some(input.clone())),
         master: Mutex::new(Some(pty.master)),
@@ -2040,24 +2250,53 @@ fn spawn_process(
     let handle_for_read = Arc::clone(&handle);
     let state_for_read = Arc::clone(state);
     std::thread::spawn(move || {
-        let mut bytes = vec![0_u8; 4 * 1024];
+        let mut bytes = vec![0_u8; 32 * 1024];
         loop {
             let count = match reader.read(&mut bytes) {
                 Ok(0) | Err(_) => break,
                 Ok(count) => count,
             };
-            let (replies, title, clipboard_copy) = {
+            let (replies, title, clipboard_copy, output) = {
                 let mut core = read_core.lock().unwrap();
-                core.parser.process(&bytes[..count]);
-                core.output_bytes += count as u64;
-                let callbacks = core.parser.callbacks_mut();
-                let mut replies = std::mem::take(&mut callbacks.reply_chunks);
-                if !callbacks.replies.is_empty() {
-                    replies.push(bytes::Bytes::from(std::mem::take(&mut callbacks.replies)));
+                if let Some(parser) = core.parser.as_mut() {
+                    parser.process(&bytes[..count]);
                 }
-                let title = callbacks.title.take();
-                let resize = callbacks.resize.take();
-                let clipboard_copy = callbacks.copied.take();
+                core.output_bytes += count as u64;
+                core.output_seq += 1;
+                let output = OutputChunk {
+                    seq: core.output_seq,
+                    bytes: bytes::Bytes::copy_from_slice(&bytes[..count]),
+                };
+                core.output_journal_bytes += output.bytes.len();
+                core.output_journal.push_back(output.clone());
+                while core.output_journal_bytes > OUTPUT_JOURNAL_BYTES
+                    && core.output_journal.len() > 1
+                {
+                    if let Some(dropped) = core.output_journal.pop_front() {
+                        core.output_journal_bytes -= dropped.bytes.len();
+                    }
+                }
+                core.output_subscribers
+                    .retain(|subscriber| !subscriber.sender.is_closed());
+                let output = (!core.output_subscribers.is_empty()).then_some(output);
+                let (mut replies, title, resize, clipboard_copy) = core
+                    .parser
+                    .as_mut()
+                    .map(|parser| {
+                        let callbacks = parser.callbacks_mut();
+                        let mut replies = std::mem::take(&mut callbacks.reply_chunks);
+                        if !callbacks.replies.is_empty() {
+                            replies
+                                .push(bytes::Bytes::from(std::mem::take(&mut callbacks.replies)));
+                        }
+                        (
+                            replies,
+                            callbacks.title.take(),
+                            callbacks.resize.take(),
+                            callbacks.copied.take(),
+                        )
+                    })
+                    .unwrap_or_default();
                 if let Some(title_update) = &title {
                     core.title = title_update
                         .as_ref()
@@ -2066,12 +2305,37 @@ fn spawn_process(
                 if let Some((rows, cols)) = resize {
                     core.rows = rows;
                     core.cols = cols;
-                    core.parser.screen_mut().set_size(rows, cols);
+                    if let Some(parser) = core.parser.as_mut() {
+                        parser.screen_mut().set_size(rows, cols);
+                    }
                 }
-                (replies, title, clipboard_copy)
+                if !core.output_subscribers.is_empty() {
+                    replies.clear();
+                }
+                (replies, title, clipboard_copy, output)
             };
             for reply in replies {
                 let _ = read_input.send(reply);
+            }
+            if let Some(output) = output {
+                let subscribers = {
+                    let core = read_core.lock().unwrap();
+                    core.output_subscribers
+                        .iter()
+                        .map(|subscriber| subscriber.sender.clone())
+                        .collect::<Vec<_>>()
+                };
+                let mut failed = false;
+                for subscriber in subscribers {
+                    if subscriber.blocking_send(output.clone()).is_err() {
+                        failed = true;
+                    }
+                }
+                if failed {
+                    let mut core = read_core.lock().unwrap();
+                    core.output_subscribers
+                        .retain(|subscriber| !subscriber.sender.is_closed());
+                }
             }
             handle_for_read.mark_dirty();
             if let Some(title) = title {
@@ -2097,6 +2361,7 @@ fn spawn_process(
                 );
             }
         }
+        read_core.lock().unwrap().output_subscribers.clear();
     });
     let exit_core = Arc::clone(&handle.core);
     let exit_pane = id.clone();
@@ -3568,7 +3833,9 @@ fn close_pane_by_id(state: &Arc<ServerState>, pane_id: &PaneId, explicit: bool) 
         let removed = inner.panes.remove(pane_id);
         if let Some(removed) = removed {
             inner.unindex_pane(&removed);
-            let status = removed.core.lock().unwrap().status.clone();
+            let mut removed_core = removed.core.lock().unwrap();
+            removed_core.output_subscribers.clear();
+            let status = removed_core.status.clone();
             let code = match status {
                 PaneStatus::Exited(code) => Some(code),
                 _ => None,
@@ -3707,13 +3974,16 @@ fn capture(
     let bytes = if unchanged {
         Vec::new()
     } else {
+        let Some(parser) = core.parser.as_ref() else {
+            bail!("pane {} output is rendered client-side", pane.id);
+        };
         match format {
             CaptureFormat::Text => {
-                capture_text_limited(core.parser.screen(), trim, unwrap, lines).into_bytes()
+                capture_text_limited(parser.screen(), trim, unwrap, lines).into_bytes()
             }
-            CaptureFormat::Vt => capture_vt_limited(core.parser.screen(), trim, unwrap, lines),
+            CaptureFormat::Vt => capture_vt_limited(parser.screen(), trim, unwrap, lines),
             CaptureFormat::Html => {
-                capture_html_limited(core.parser.screen(), trim, unwrap, lines).into_bytes()
+                capture_html_limited(parser.screen(), trim, unwrap, lines).into_bytes()
             }
         }
     };
@@ -4904,12 +5174,20 @@ fn build_snapshot(
                 rows.clone()
             }
             _ => {
-                let rows = pane_rows(core.parser.screen(), core.cols, core.rows);
+                let rows = core
+                    .parser
+                    .as_ref()
+                    .map(|parser| pane_rows(parser.screen(), core.cols, core.rows))
+                    .unwrap_or_default();
                 core.formatted_rows = Some((pane_dirty, core.rows, core.cols, rows.clone()));
                 rows
             }
         };
-        let (cursor_row, cursor_col) = core.parser.screen().cursor_position();
+        let (cursor_row, cursor_col) = core
+            .parser
+            .as_ref()
+            .map(|parser| parser.screen().cursor_position())
+            .unwrap_or((0, 0));
         panes.push(SnapshotPane {
             id: pane_id.clone(),
             rect,
@@ -4917,7 +5195,10 @@ fn build_snapshot(
             status: core.status.clone(),
             cursor_row,
             cursor_col,
-            cursor_visible: !core.parser.screen().hide_cursor(),
+            cursor_visible: core
+                .parser
+                .as_ref()
+                .is_some_and(|parser| !parser.screen().hide_cursor()),
             input_locked: handle.input_locked.load(Ordering::Relaxed),
             rows,
         });
