@@ -586,12 +586,14 @@ async fn event_loop(
         if pending_restore.is_none() {
             write_shell_layout(paths, state, &mut last_layout);
         } else if app::chat_session_settled(state)
-            && let Some((count, _)) = pending_restore.take()
+            && let Some((cwds, _)) = pending_restore.take()
         {
-            for _ in 0..count {
-                let _ = actions.send(Action::Command(crate::commands::Command::new(
-                    "terminal.newShell",
-                )));
+            for cwd in cwds {
+                let command = match cwd {
+                    Some(cwd) => crate::commands::Command::with_arg("terminal.newShell", cwd),
+                    None => crate::commands::Command::new("terminal.newShell"),
+                };
+                let _ = actions.send(Action::Command(command));
             }
         }
         for effect in effects {
@@ -1119,12 +1121,20 @@ fn write_shell_layout(paths: &Paths, state: &AppState, last: &mut Option<Vec<u8>
     }
 }
 
-fn read_shell_layout(paths: &Paths) -> Option<(usize, Vec<u8>)> {
+fn read_shell_layout(paths: &Paths) -> Option<(Vec<Option<String>>, Vec<u8>)> {
     let path = shell_layout_path(paths)?;
     let bytes = std::fs::read(&path).ok()?;
     let saved = serde_json::from_slice::<serde_json::Value>(&bytes).ok()?;
-    let count = saved["shells"].as_array().map_or(0, Vec::len);
-    Some((count, bytes))
+    let cwds = saved["shells"]
+        .as_array()
+        .map(|shells| {
+            shells
+                .iter()
+                .map(|cwd| cwd.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    Some((cwds, bytes))
 }
 
 fn interactive_shell_args(shell: &Path) -> &'static [&'static str] {

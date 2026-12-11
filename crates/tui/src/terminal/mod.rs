@@ -1341,6 +1341,11 @@ fn command(state: &mut State, command: &Command, cx: &UpdateCx) -> Vec<Action> {
             };
             state.open = true;
             state.add_tab(cx, kind);
+            if let Some(cwd) = command.arg.as_deref().filter(|arg| !arg.is_empty())
+                && let Some(pane) = state.active()
+            {
+                pane.cwd = Some(PathBuf::from(cwd));
+            }
             actions.push(terminal_hint());
         }
         "terminal.stopAll" => {
