@@ -81,6 +81,10 @@ pub fn commands() -> Vec<CommandSpec> {
         ("review.refresh", "Git changes: refresh"),
         ("review.patch", "Git changes: open the selected patch"),
         (
+            "review.attach",
+            "Git changes: attach the selected file to the draft",
+        ),
+        (
             "review.toggleSource",
             "Git changes: switch between Git and session diffs",
         ),
@@ -119,6 +123,19 @@ fn dispatch(id: &str) -> Vec<Action> {
     vec![Action::Command(Command::new(id))]
 }
 
+fn selected_path(open: &Review, cx: &UpdateCx) -> Option<PathBuf> {
+    match open.source {
+        Source::Git => open
+            .files
+            .get(open.selected)
+            .map(|file| open.cwd.join(&file.path)),
+        Source::Session => cx
+            .model
+            .active_transcript()
+            .and_then(|t| t.diffs().get(open.selected).map(|d| open.cwd.join(&d.path))),
+    }
+}
+
 pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
     match msg {
         Msg::Command(command) if command.id == "review.open" => {
@@ -149,6 +166,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 KeyCode::Char('u') => "review.unstage",
                 KeyCode::Char('d') => "review.discard",
                 KeyCode::Char('e') => "review.edit",
+                KeyCode::Char('a') => "review.attach",
                 KeyCode::Char('c') => return dispatch("git.commit"),
                 KeyCode::Char('P') => return dispatch("git.push"),
                 KeyCode::Char('p') => return dispatch("git.pr"),
@@ -276,18 +294,23 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 };
                 Query::Discard(file.path.clone())
             }
+            "review.attach" => {
+                return selected_path(open, cx)
+                    .map(|path| {
+                        vec![
+                            Action::Composer(crate::composer::Msg::Attach(
+                                hl_core::Attachment::File(path.clone()),
+                            )),
+                            Action::Notify(hl_core::Notice {
+                                level: hl_core::NoticeLevel::Success,
+                                text: format!("Attached {} to the draft.", display_path(&path)),
+                            }),
+                        ]
+                    })
+                    .unwrap_or_default();
+            }
             "review.edit" => {
-                let path = match open.source {
-                    Source::Git => open
-                        .files
-                        .get(open.selected)
-                        .map(|file| open.cwd.join(&file.path)),
-                    Source::Session => cx
-                        .model
-                        .active_transcript()
-                        .and_then(|t| t.diffs().get(open.selected).map(|d| open.cwd.join(&d.path))),
-                };
-                return path
+                return selected_path(open, cx)
                     .map(|path| Action::Effect(Effect::OpenInEditor(path)))
                     .into_iter()
                     .collect();
@@ -492,9 +515,11 @@ pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
     }
     let help = match (&open.source, &open.page) {
         (Source::Git, Page::Files) => {
-            "Enter diff · s stage · u unstage · d discard · c commit · P push · p PR · e edit · Tab session diffs · Esc close"
+            "Enter diff · a attach · s stage · u unstage · d discard · c commit · P push · p PR · e edit · Tab session diffs · Esc close"
         }
-        (Source::Session, Page::Files) => "Enter diff · e edit · Tab Git changes · Esc close",
+        (Source::Session, Page::Files) => {
+            "Enter diff · a attach · e edit · Tab Git changes · Esc close"
+        }
         (_, Page::Patch { .. }) => "Arrows scroll · r refresh · Esc files",
     };
     buf.set_stringn(
@@ -603,6 +628,24 @@ mod tests {
         press(&mut app, "esc");
         press(&mut app, "esc");
         assert!(!render(&app).contains("Git changes [Working tree]"));
+    }
+
+    #[test]
+    fn attach_adds_the_selected_file_to_the_draft() {
+        let (mut app, request) = open_review();
+        load_files(&mut app, request.id);
+        press(&mut app, "a");
+        press(&mut app, "esc");
+        assert_eq!(
+            press(&mut app, "enter"),
+            vec![Effect::Engine(hl_core::EngineCommand::Prompt {
+                session: app.model.active.unwrap(),
+                text: String::new(),
+                attachments: vec![hl_core::Attachment::File(PathBuf::from(
+                    "/repo/src/main.rs"
+                ))],
+            })]
+        );
     }
 
     #[test]

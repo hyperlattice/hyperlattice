@@ -1,0 +1,204 @@
+#![allow(unused_imports)]
+use super::*;
+use hl_core::WorkerLabel;
+use rusqlite::{Connection, Transaction, TransactionBehavior, params};
+use std::path::{Path, PathBuf};
+
+pub(super) fn table_exists(connection: &Connection, table: &str) -> Result<bool> {
+    connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+            params![table],
+            |row| row.get(0),
+        )
+        .map_err(Into::into)
+}
+
+pub(super) fn table_has_column(connection: &Connection, table: &str, column: &str) -> Result<bool> {
+    let mut statement = connection.prepare(&format!("PRAGMA table_info({table})"))?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        if row.get::<_, String>(1)? == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+pub(super) fn migrate_context_schema(connection: &mut Connection) -> Result<()> {
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let version: i64 = transaction.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if version >= 3 {
+        transaction.commit()?;
+        return Ok(());
+    }
+    migrate_step_11ee5e66(&transaction, version)?;
+    migrate_step_a981f196(&transaction, version)?;
+    migrate_step_15fd2911(&transaction, version)?;
+    migrate_step_90045424(&transaction, version)?;
+    if table_exists(&transaction, "handoffs")? {
+        transaction.execute_batch(
+            "DROP INDEX IF EXISTS handoffs_scope_preamble;
+             CREATE INDEX handoffs_scope_preamble
+                ON handoffs(scope, updated_at DESC, worker, worker_label, verification_status, summary_preview);",
+        )?;
+    }
+    transaction.pragma_update(None, "user_version", 3)?;
+    transaction.commit()?;
+    Ok(())
+}
+
+#[allow(unused_variables)]
+fn migrate_step_11ee5e66(transaction: &Transaction<'_>, version: i64) -> Result<()> {
+    if table_exists(transaction, "handoffs")? {
+        if !table_has_column(transaction, "handoffs", "summary_preview")? {
+            transaction.execute_batch(
+                "ALTER TABLE handoffs ADD COLUMN summary_preview TEXT NOT NULL DEFAULT '';",
+            )?;
+        }
+        if !table_has_column(transaction, "handoffs", "worker_label")? {
+            transaction.execute_batch(
+                "ALTER TABLE handoffs ADD COLUMN worker_label TEXT NOT NULL DEFAULT '';",
+            )?;
+        }
+        let workers: Vec<(String, String, String)> = {
+            let mut statement =
+                transaction.prepare("SELECT scope, worker, worker_label FROM handoffs")?;
+            let rows = statement.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?;
+            rows.collect::<std::result::Result<_, _>>()?
+        };
+        for (scope, worker, worker_label) in workers {
+            let canonical = worker.parse::<uuid::Uuid>().is_ok();
+            let label = if worker_label.is_empty() {
+                worker.clone()
+            } else {
+                worker_label
+            };
+            let worker_id = if canonical {
+                worker.clone()
+            } else {
+                deterministic_worker_id(&WorkerLabel::new(&label)).to_string()
+            };
+            transaction.execute(
+                "UPDATE handoffs SET worker = ?3, worker_label = ?4
+                 WHERE scope = ?1 AND worker = ?2",
+                params![scope, worker, worker_id, label],
+            )?;
+        }
+        transaction.execute(
+            "UPDATE handoffs SET summary_preview = substr(summary, 1, 160)
+             WHERE summary_preview = '' AND summary <> ''",
+            [],
+        )?;
+    }
+    Ok(())
+}
+
+#[allow(unused_variables)]
+fn migrate_step_a981f196(transaction: &Transaction<'_>, version: i64) -> Result<()> {
+    if table_exists(transaction, "ownership")? {
+        if !table_has_column(transaction, "ownership", "worker_label")? {
+            transaction.execute_batch(
+                "ALTER TABLE ownership ADD COLUMN worker_label TEXT NOT NULL DEFAULT '';",
+            )?;
+        }
+        let workers: Vec<(String, String, String, Option<String>)> = {
+            let mut statement = transaction
+                .prepare("SELECT scope, worker, worker_label, worktree_path FROM ownership")?;
+            let rows = statement.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                ))
+            })?;
+            rows.collect::<std::result::Result<_, _>>()?
+        };
+        for (scope, worker, worker_label, worktree) in workers {
+            if worktree.is_none() {
+                return Err(invalid(
+                    "cannot migrate ownership row without a worktree path to the canonical schema",
+                ));
+            }
+            let canonical = worker.parse::<uuid::Uuid>().is_ok();
+            let label = if worker_label.is_empty() {
+                worker.clone()
+            } else {
+                worker_label
+            };
+            let worker_id = if canonical {
+                worker.clone()
+            } else {
+                deterministic_worker_id(&WorkerLabel::new(&label)).to_string()
+            };
+            transaction.execute(
+                "UPDATE ownership SET worker = ?3, worker_label = ?4
+                 WHERE scope = ?1 AND worker = ?2",
+                params![scope, worker, worker_id, label],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+#[allow(unused_variables)]
+fn migrate_step_15fd2911(transaction: &Transaction<'_>, version: i64) -> Result<()> {
+    if table_exists(transaction, "entries")? {
+        let entries: Vec<(String, String, String)> = {
+            let mut statement = transaction.prepare(
+                "SELECT scope, key, author_worker FROM entries WHERE author_worker IS NOT NULL",
+            )?;
+            let rows = statement.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?;
+            rows.collect::<std::result::Result<_, _>>()?
+        };
+        for (scope, key, worker) in entries {
+            if worker.parse::<uuid::Uuid>().is_ok() {
+                continue;
+            }
+            let worker_id = deterministic_worker_id(&WorkerLabel::new(&worker)).to_string();
+            transaction.execute(
+                "UPDATE entries SET author_worker = ?3 WHERE scope = ?1 AND key = ?2",
+                params![scope, key, worker_id],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+#[allow(unused_variables)]
+fn migrate_step_90045424(transaction: &Transaction<'_>, version: i64) -> Result<()> {
+    if table_exists(transaction, "context_events")? {
+        let events: Vec<(i64, String)> = {
+            let mut statement = transaction
+                .prepare("SELECT id, worker FROM context_events WHERE worker IS NOT NULL")?;
+            let rows = statement.query_map([], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })?;
+            rows.collect::<std::result::Result<_, _>>()?
+        };
+        for (id, worker) in events {
+            if worker.parse::<uuid::Uuid>().is_ok() {
+                continue;
+            }
+            let worker_id = deterministic_worker_id(&WorkerLabel::new(&worker)).to_string();
+            transaction.execute(
+                "UPDATE context_events SET worker = ?2 WHERE id = ?1",
+                params![id, worker_id],
+            )?;
+        }
+    }
+    Ok(())
+}

@@ -4,13 +4,13 @@ use crate::keymap::{Binding, KeyCombo, Keymap, When, WhenContext};
 use crate::layout::{self, Layout, LayoutInput};
 use crate::model::{Attention, Model};
 use crate::picker::{self, Purpose, ReviewInputKind, SettingKind};
-use crate::prefs::Prefs;
+use crate::prefs::{Prefs, PromptStashEntry};
 use crate::theme::{Role, Theme};
 use crate::{
     composer, dialog, header, help, inspector, notices, palette, paths, review, settings, sidebar,
     terminal, transcript, tree, ui,
 };
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Local, TimeZone, Utc};
 use hl_core::{
     Account, AccountId, AgentEvent, Attachment, EngineCommand, EngineEvent, HistorySearchHit,
     LoginMethod, NativeLaunch, Notice, NoticeLevel, PermissionKind, PlanDecision, ProjectId,
@@ -21,7 +21,7 @@ use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -40,6 +40,7 @@ pub enum Action {
     Key(KeyEvent),
     Mouse(MouseEvent),
     Paste(String),
+    PasteInline(String),
     Resize(u16, u16),
     Tick(DateTime<Utc>),
     Engine(EngineEvent),
@@ -62,6 +63,10 @@ pub enum Action {
     Retarget(Option<terminal::PaneId>),
     SelectSession(SessionId),
     StatusNote(String),
+    StartChat {
+        text: String,
+        attachments: Vec<Attachment>,
+    },
     SubmitPrompt {
         session: SessionId,
         text: String,
@@ -111,6 +116,7 @@ pub enum Action {
     },
     Notify(Notice),
     Clipboard(Clip),
+    InlineClipboard(Clip),
     ClipboardHistoryLoaded(Vec<ClipboardEntry>),
     ThemeLoaded {
         name: String,
@@ -122,6 +128,7 @@ pub enum Action {
         themes: Vec<String>,
         prefs: Box<Prefs>,
     },
+    SetUsageShowRemaining(bool),
     SessionImported {
         title: String,
         cwd: PathBuf,
@@ -168,11 +175,18 @@ pub enum GitAction {
 pub enum Effect {
     Alert,
     Engine(EngineCommand),
+    CreateScratchSession {
+        account: AccountId,
+    },
     Quit,
     CopyText(String),
     ReadClipboard,
+    ReadClipboardInline,
+    PasteClipboardText(String),
     LoadClipboardHistory,
     SavePrefs,
+    ReadPromptStashImages(PromptStashEntry),
+    PrunePromptStashImages,
     LoadPromptHistory,
     AppendPromptHistory(String),
     ClearPromptHistory,
@@ -217,6 +231,10 @@ pub enum Effect {
         session: SessionId,
         cwd: PathBuf,
     },
+    ValidateAttachmentPaths {
+        session: SessionId,
+        paths: Vec<PathBuf>,
+    },
     Launch(NativeLaunch),
 }
 
@@ -229,6 +247,9 @@ pub struct UpdateCx<'a> {
     pub themes: &'a [String],
     pub focus: Focus,
     pub active: Option<SessionId>,
+    pub history_complete: &'a HashSet<SessionId>,
+    pub history_loading: &'a HashSet<SessionId>,
+    pub usage_show_remaining: bool,
 }
 
 pub struct ViewCx<'a> {
@@ -240,6 +261,7 @@ pub struct ViewCx<'a> {
     pub keymap: &'a Keymap,
     pub focus: Focus,
     pub active: Option<SessionId>,
+    pub usage_show_remaining: bool,
 }
 
 macro_rules! active_lookups {
@@ -282,6 +304,12 @@ struct PendingGlobalSearch {
 }
 
 #[derive(Clone, Debug)]
+struct PendingPrompt {
+    text: String,
+    attachments: Vec<Attachment>,
+}
+
+#[derive(Clone, Debug)]
 struct PendingRecallLoad {
     session: SessionId,
     query: String,
@@ -310,17 +338,19 @@ pub struct AppState {
     pub notices: notices::State,
     pub help: help::State,
     pub tree: tree::State,
+    usage_show_remaining: bool,
     target: Option<terminal::PaneId>,
     main_session: Option<SessionId>,
     idle_transcript: transcript::State,
     idle_composer: composer::State,
     chat_open: bool,
+    status_title: bool,
     theme_pref: Option<String>,
     restore_session: Option<SessionId>,
     requested_session: Option<String>,
     select_created_session: bool,
     pending_new_title: Option<String>,
-    pending_side_prompt: Option<String>,
+    pending_side_prompt: Option<PendingPrompt>,
     compare: Option<Compare>,
     pending_carry_draft: Option<String>,
     focus_after_permission: Option<Focus>,
@@ -334,6 +364,8 @@ pub struct AppState {
     recall_hits: HashMap<SessionId, HistorySearchHit>,
     recall_query: Option<String>,
     last_global_search: Option<String>,
+    history_complete: HashSet<SessionId>,
+    history_loading: HashSet<SessionId>,
 }
 
 macro_rules! cx {
@@ -350,6 +382,9 @@ macro_rules! cx {
             themes: &$state.themes,
             focus: $state.focus,
             active: $state.model.active,
+            history_complete: &$state.history_complete,
+            history_loading: &$state.history_loading,
+            usage_show_remaining: $state.usage_show_remaining,
         }
     };
 }
@@ -376,6 +411,7 @@ impl AppState {
         model.apply_tag_prefs(&options.prefs);
         model.apply_note_prefs(&options.prefs);
         let chat_open = options.prefs.chat_open;
+        let status_title = options.prefs.status_title;
         let mut state = Self {
             model,
             theme: options.theme,
@@ -398,11 +434,13 @@ impl AppState {
             notices: notices::State::default(),
             help: help::State::default(),
             tree: tree::State::default(),
+            usage_show_remaining: options.prefs.usage_show_remaining,
             target: None,
             main_session: None,
             idle_transcript,
             idle_composer,
             chat_open,
+            status_title,
             theme_pref: options.prefs.theme,
             restore_session: options.prefs.last_session,
             requested_session: options.requested_session,
@@ -422,6 +460,8 @@ impl AppState {
             recall_hits: HashMap::new(),
             recall_query: None,
             last_global_search: None,
+            history_complete: HashSet::new(),
+            history_loading: HashSet::new(),
         };
         state.relayout();
         state
@@ -436,7 +476,9 @@ impl AppState {
             },
             theme: self.theme_pref.clone(),
             chat_open: self.chat_open,
+            status_title: self.status_title,
             auto_verify: self.auto_verify.clone(),
+            usage_show_remaining: self.usage_show_remaining,
             ..Prefs::default()
         };
         sidebar::write_prefs(&self.sidebar, &mut prefs);
@@ -610,6 +652,122 @@ enum Stop {
     Pane(terminal::PaneId),
 }
 
+fn window_title_part(text: &str) -> String {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Ansi {
+        Normal,
+        Escape,
+        Csi,
+        Osc,
+        OscEscape,
+    }
+
+    fn push_visible(clean: &mut String, character: char) {
+        if character.is_control() || character.is_whitespace() {
+            if !clean.is_empty() && !clean.ends_with(' ') {
+                clean.push(' ');
+            }
+        } else {
+            clean.push(character);
+        }
+    }
+
+    let mut mode = Ansi::Normal;
+    let mut clean = String::new();
+    let mut visible = 0usize;
+    for character in text.chars() {
+        if visible == 72 {
+            break;
+        }
+        match mode {
+            Ansi::Normal => {
+                if character == '\u{1b}' {
+                    mode = Ansi::Escape;
+                } else {
+                    let before = clean.len();
+                    push_visible(&mut clean, character);
+                    visible += usize::from(clean.len() != before);
+                }
+            }
+            Ansi::Escape => {
+                mode = match character {
+                    '[' => Ansi::Csi,
+                    ']' => Ansi::Osc,
+                    _ => Ansi::Normal,
+                };
+            }
+            Ansi::Csi => {
+                if ('@'..='~').contains(&character) {
+                    mode = Ansi::Normal;
+                }
+            }
+            Ansi::Osc => {
+                if character == '\u{7}' {
+                    mode = Ansi::Normal;
+                } else if character == '\u{1b}' {
+                    mode = Ansi::OscEscape;
+                }
+            }
+            Ansi::OscEscape => {
+                mode = if character == '\\' {
+                    Ansi::Normal
+                } else {
+                    Ansi::Osc
+                };
+            }
+        }
+    }
+    while clean.ends_with(' ') {
+        clean.pop();
+    }
+    clean
+}
+
+pub fn window_title(state: &AppState) -> String {
+    if !state.status_title {
+        return "Hyperlattice".to_owned();
+    }
+    let Some(session) = state.model.active_session() else {
+        return "Hyperlattice".to_owned();
+    };
+    let transcript = state.model.active_transcript();
+    let waiting = state.model.attention_pending.contains(&session.id)
+        || state.model.status_of(session.id) == SessionStatus::WaitingPermission;
+    let status = if !waiting {
+        if state.model.turn_running(session.id) {
+            Some("Working")
+        } else {
+            None
+        }
+    } else {
+        match transcript.and_then(|transcript| transcript.pending_prompt()) {
+            Some(transcript::PendingPrompt::Permission) => Some("Needs approval"),
+            Some(transcript::PendingPrompt::Input) => Some("Needs your input"),
+            None => Some("Needs approval"),
+        }
+    };
+    let thread = window_title_part(&session.title);
+    let thread = if thread.is_empty() {
+        "Untitled chat".to_owned()
+    } else {
+        thread
+    };
+    let project = state
+        .model
+        .project(session.project)
+        .map(|project| window_title_part(&project.name))
+        .unwrap_or_default();
+    let context = if project.is_empty() {
+        thread
+    } else {
+        format!("{thread} - {project}")
+    };
+    match status {
+        Some(status) => format!("{status}: {context} - Hyperlattice"),
+        None => format!("{context} - Hyperlattice"),
+    }
+}
+
 pub fn commands() -> Vec<CommandSpec> {
     let mut commands = [
         ("app.quit", "Quit Hyperlattice"),
@@ -623,7 +781,9 @@ pub fn commands() -> Vec<CommandSpec> {
             "Show Hyperlattice version and feature summary",
         ),
         ("chat.toggle", "Chat: collapse or expand the side chat pane"),
+        ("app.statusTitle", "Window title: show chat status and name"),
         ("session.new", "Session: new session"),
+        ("session.newScratch", "Session: new scratch session"),
         (
             "session.newWorktree",
             "Session: new session in an isolated Git worktree",
@@ -636,6 +796,8 @@ pub fn commands() -> Vec<CommandSpec> {
         ("session.fork", "Session: fork into a new branch session"),
         ("session.clone", "Session: clone active session"),
         ("session.side", "Session: open a side chat"),
+        ("session.parent", "Session: open the parent chat"),
+        ("session.children", "Session: open a linked child chat"),
         (
             "session.compare",
             "Session: compare one prompt across every signed-in account",
@@ -669,6 +831,7 @@ pub fn commands() -> Vec<CommandSpec> {
         ),
         ("session.pwd", "Session: show working directory"),
         ("session.cd", "Session: change working directory"),
+        ("session.move", "Session: move to another project"),
         (
             "session.init",
             "Session: initialize AGENTS.md / CLAUDE.md for this repo",
@@ -702,6 +865,8 @@ pub fn commands() -> Vec<CommandSpec> {
         ("session.note", "Session: view, set, or clear note"),
         ("session.untag", "Session: remove tag"),
         ("session.name", "Session: view or set session display name"),
+        ("session.snooze", "Session: snooze"),
+        ("session.wake", "Session: wake a snoozed chat"),
         ("session.archive", "Session: archive"),
         ("session.unarchive", "Session: restore an archived chat"),
         ("session.delete", "Session: delete"),
@@ -858,6 +1023,50 @@ fn retarget(state: &mut AppState, target: Option<terminal::PaneId>) -> Vec<Actio
     actions
 }
 
+fn attention_agent_event(event: &AgentEvent) -> bool {
+    !matches!(
+        event,
+        AgentEvent::TextItemStarted
+            | AgentEvent::PermissionResolved { .. }
+            | AgentEvent::TurnEnded(_)
+    )
+}
+
+fn apply_snooze_maintenance(
+    state: &mut AppState,
+    check_due: bool,
+    attention_event: Option<(SessionId, sidebar::AttentionEvent)>,
+) -> Vec<Action> {
+    let mut changed = false;
+    let mut woke_count = 0;
+    if check_due {
+        let due = sidebar::wake_due(&mut state.sidebar, &state.model);
+        changed |= due.changed();
+        woke_count += due.woke.len();
+    }
+    if let Some((session, event)) = attention_event
+        && sidebar::wake_for_attention_change(&mut state.sidebar, &state.model, session, event)
+    {
+        changed = true;
+        woke_count += 1;
+    }
+    let mut actions = Vec::new();
+    if changed {
+        actions.push(Action::Effect(Effect::SavePrefs));
+    }
+    if woke_count > 0 {
+        actions.push(notice(
+            NoticeLevel::Info,
+            if woke_count == 1 {
+                "A snoozed chat woke.".to_owned()
+            } else {
+                format!("{woke_count} snoozed chats woke.")
+            },
+        ));
+    }
+    actions
+}
+
 fn run(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) {
     let mut queue = VecDeque::from([action]);
     while let Some(action) = queue.pop_front() {
@@ -871,14 +1080,16 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
     match action {
         Action::Key(key) => on_key(state, key),
         Action::Mouse(mouse) => on_mouse(state, mouse),
-        Action::Paste(text) => on_paste(state, text),
+        Action::Paste(text) | Action::PasteInline(text) => on_paste(state, text),
         Action::Resize(width, height) => {
             state.size = (width, height);
             Vec::new()
         }
         Action::Tick(now) => {
             state.model.now = now;
-            notices::update(&mut state.notices, notices::Msg::Tick, &cx!(state))
+            let mut actions = notices::update(&mut state.notices, notices::Msg::Tick, &cx!(state));
+            actions.extend(apply_snooze_maintenance(state, true, None));
+            actions
         }
         Action::Engine(event) => on_engine(state, event),
         Action::Command(command) => on_command(state, command),
@@ -930,6 +1141,7 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
             vec![Action::Transcript(transcript::Msg::Follow)]
         }
         Action::SelectSession(session) => select_session(state, session),
+        Action::StartChat { text, attachments } => start_session(state, text, attachments),
         Action::SubmitPrompt {
             session,
             text,
@@ -1126,8 +1338,11 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
         Action::Notify(notice) => {
             notices::update(&mut state.notices, notices::Msg::Push(notice), &cx!(state))
         }
-        Action::Clipboard(Clip::Text(text)) => on_paste(state, text),
-        Action::Clipboard(Clip::Image(attachment)) => {
+        Action::Clipboard(Clip::Text(text)) | Action::InlineClipboard(Clip::Text(text)) => {
+            on_paste(state, text)
+        }
+        Action::Clipboard(Clip::Image(attachment))
+        | Action::InlineClipboard(Clip::Image(attachment)) => {
             vec![Action::Composer(composer::Msg::Attach(attachment))]
         }
         Action::ClipboardHistoryLoaded(entries) => open_clipboard_history(entries),
@@ -1160,6 +1375,8 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
             state.model.apply_tag_prefs(&prefs);
             state.model.apply_note_prefs(&prefs);
             state.chat_open = prefs.chat_open;
+            state.status_title = prefs.status_title;
+            state.usage_show_remaining = prefs.usage_show_remaining;
             state.auto_verify = prefs.auto_verify;
             vec![notice(
                 NoticeLevel::Success,
@@ -1199,10 +1416,17 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
             }));
             Vec::new()
         }
+        Action::SetUsageShowRemaining(show_remaining) => {
+            state.usage_show_remaining = show_remaining;
+            Vec::new()
+        }
         Action::Effect(Effect::RunInTerminal { cwd, command }) => {
             vec![Action::Terminal(terminal::Msg::Run { cwd, command })]
         }
         Action::Effect(effect) => {
+            if let Effect::Engine(EngineCommand::LoadHistoryComplete { session }) = &effect {
+                state.history_loading.insert(*session);
+            }
             if matches!(effect, Effect::SavePrefs) {
                 let mut prefs = Prefs::default();
                 composer::write_prefs(&state.composer, &mut prefs);
@@ -1414,6 +1638,17 @@ fn open_clipboard_history(entries: Vec<ClipboardEntry>) -> Vec<Action> {
     })]
 }
 
+pub(crate) fn paste_targets_composer(state: &AppState) -> bool {
+    !picker::captures_input(&state.picker)
+        && !settings::captures_input(&state.settings)
+        && !dialog::captures_input(&state.dialog)
+        && !palette::captures_input(&state.palette)
+        && !review::captures_input(&state.review)
+        && !inspector::captures_input(&state.inspector)
+        && !tree::captures_input(&state.tree)
+        && state.focus != Focus::Terminal
+}
+
 fn on_paste(state: &mut AppState, text: String) -> Vec<Action> {
     vec![if picker::captures_input(&state.picker) {
         Action::Picker(picker::Msg::Paste(text))
@@ -1488,11 +1723,11 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
                     },
                 )));
             }
-            if let Some(text) = state.pending_side_prompt.take() {
+            if let Some(prompt) = state.pending_side_prompt.take() {
                 follow_ups.push(Action::SubmitPrompt {
                     session: meta.id,
-                    text,
-                    attachments: Vec::new(),
+                    text: prompt.text,
+                    attachments: prompt.attachments,
                 });
             }
             if let Some(draft) = state.pending_carry_draft.take() {
@@ -1505,7 +1740,18 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
             state.select_created_session = false;
             state.pending_carry_draft = None;
         }
-        EngineEvent::History { session, .. } => touches_active = active == Some(*session),
+        EngineEvent::History {
+            session, complete, ..
+        } => {
+            touches_active = active == Some(*session);
+            state.history_loading.remove(session);
+            if *complete {
+                state.history_complete.insert(*session);
+            }
+        }
+        EngineEvent::HistoryError { session, .. } => {
+            state.history_loading.remove(session);
+        }
         EngineEvent::SessionCleared { session } => {
             state.context_alerts.remove(session);
         }
@@ -1649,7 +1895,9 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
         state.pending_recall_search = None;
         follow_ups.extend(open_recall_results(state, query, hits));
     }
-    if let EngineEvent::History { session, events } = &event
+    if let EngineEvent::History {
+        session, events, ..
+    } = &event
         && state
             .pending_recall_load
             .as_ref()
@@ -1670,7 +1918,31 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
             format!("Could not recall that chat: {error}"),
         ));
     }
+    let attention_event = match &event {
+        EngineEvent::Agent { session, event } if attention_agent_event(event) => {
+            Some((*session, sidebar::AttentionEvent::Activity))
+        }
+        EngineEvent::History { session, .. } => {
+            Some((*session, sidebar::AttentionEvent::Hydration))
+        }
+        EngineEvent::SessionStatus { session, .. } => {
+            Some((*session, sidebar::AttentionEvent::Status))
+        }
+        _ => None,
+    };
+    let check_due = is_snapshot
+        || matches!(
+            &event,
+            EngineEvent::SessionRemoved(_) | EngineEvent::SessionReplaced { .. }
+        )
+        || matches!(&event, EngineEvent::SessionUpserted(meta) if meta.archived);
     state.model.apply(event);
+    if let Some((session, _)) = state.model.take_history_prepend()
+        && active == Some(session)
+    {
+        follow_ups.push(Action::Transcript(transcript::Msg::HistoryPrepended));
+    }
+    follow_ups.extend(apply_snooze_maintenance(state, check_due, attention_event));
     if let Some(session) = auto_verify_session
         && let Some(meta) = state.model.session(session)
         && state.auto_verify.iter().any(|cwd| cwd == &meta.cwd)
@@ -1709,7 +1981,10 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
                     let restored = state
                         .restore_session
                         .take()
-                        .filter(|session| state.model.session(*session).is_some())
+                        .filter(|session| {
+                            state.model.session(*session).is_some()
+                                && !sidebar::is_snoozed(&state.sidebar, *session)
+                        })
                         .or_else(|| {
                             sidebar::sessions_in_order(&state.sidebar, &state.model)
                                 .first()
@@ -1860,6 +2135,36 @@ fn login_input_title(method: LoginMethod) -> String {
         "Paste the API key or token, then press Enter".into()
     } else {
         "Type the profile folder path, then press Enter".into()
+    }
+}
+
+fn start_session(state: &mut AppState, text: String, attachments: Vec<Attachment>) -> Vec<Action> {
+    let anchor = state
+        .main_session
+        .or(state.model.active)
+        .and_then(|id| state.model.session(id));
+    let project = anchor
+        .map(|session| session.project)
+        .filter(|project| visible_project(state, *project))
+        .or(state
+            .model
+            .workspace
+            .filter(|project| visible_project(state, *project)))
+        .or_else(|| first_visible_project(state));
+    let account = settings::default_account(&state.settings)
+        .or(anchor.map(|session| session.account))
+        .or_else(|| state.model.session_accounts().next().map(|a| a.id));
+    match (project, account) {
+        (Some(project), Some(account)) => {
+            state.select_created_session = true;
+            let text = text.trim().to_owned();
+            state.pending_side_prompt = (!text.is_empty() || !attachments.is_empty())
+                .then_some(PendingPrompt { text, attachments });
+            vec![Action::Effect(Effect::Engine(
+                EngineCommand::CreateSession { account, project },
+            ))]
+        }
+        _ => vec![Action::Command(Command::new("session.new"))],
     }
 }
 
@@ -2036,8 +2341,11 @@ fn compare_command(state: &mut AppState, prompt: Option<&str>) -> Vec<Action> {
         picker::Item::new("start", format!("Start {count} chats")).detail("one per account below"),
     ];
     items.extend(accounts.iter().map(|account| {
-        picker::Item::new("cancel", format!("  · {}", account.display_name()))
-            .detail(state.model.usage_summary(account.id))
+        picker::Item::new("cancel", format!("  · {}", account.display_name())).detail(
+            state
+                .model
+                .usage_summary(account.id, state.usage_show_remaining),
+        )
     }));
     state.compare = Some(Compare {
         project,
@@ -2459,6 +2767,300 @@ fn finish_recall(
     ]
 }
 
+fn snooze_deadline(value: &str, now: DateTime<Utc>) -> Option<Option<DateTime<Utc>>> {
+    if value == "indefinite" {
+        return Some(None);
+    }
+    if value == "tomorrow" {
+        let date = now.with_timezone(&Local).date_naive().succ_opt()?;
+        let naive = date.and_hms_opt(9, 0, 0)?;
+        let local = Local.from_local_datetime(&naive).single()?;
+        return Some(Some(local.with_timezone(&Utc)));
+    }
+    let seconds = value.parse::<i64>().ok()?;
+    if seconds <= 0 {
+        return None;
+    }
+    Some(Some(now + chrono::Duration::seconds(seconds)))
+}
+
+fn local_datetime(date: chrono::NaiveDate, hour: u32, minute: u32) -> Option<DateTime<Utc>> {
+    let naive = date.and_hms_opt(hour, minute, 0)?;
+    Some(
+        Local
+            .from_local_datetime(&naive)
+            .single()?
+            .with_timezone(&Utc),
+    )
+}
+
+/// Parses a custom snooze duration or time such as `90m`, `1h30m`, `2 hours`,
+/// `9pm`, `21:30`, `tomorrow 8am`, or `2026-12-10 18:00`.
+fn parse_custom_snooze(input: &str, now: DateTime<Utc>) -> Option<Option<DateTime<Utc>>> {
+    let text = input.trim().to_lowercase();
+    if text.is_empty() {
+        return None;
+    }
+    if matches!(
+        text.as_str(),
+        "indefinite" | "indefinitely" | "forever" | "manual"
+    ) {
+        return Some(None);
+    }
+    let now_local = now.with_timezone(&Local).naive_local();
+    let today = now_local.date();
+
+    let time_of_day = |hour: u32, minute: u32| -> Option<DateTime<Utc>> {
+        let mut date = today;
+        let mut deadline = local_datetime(date, hour, minute)?;
+        if deadline <= now {
+            date = date.succ_opt()?;
+            deadline = local_datetime(date, hour, minute)?;
+        }
+        Some(deadline)
+    };
+
+    fn split_digits(value: &str) -> (&str, &str) {
+        let rest = value.trim_start_matches(|c: char| c.is_ascii_digit());
+        value.split_at(value.len() - rest.len())
+    }
+    let split_digits = split_digits as fn(&str) -> (&str, &str);
+    let parse_clock = |value: &str| -> Option<(u32, u32)> {
+        let value = value.trim().replace(' ', "");
+        let apply_meridiem = |mut hour: u32, suffix: &str| -> Option<u32> {
+            match suffix {
+                "am" => {
+                    if !(1..=12).contains(&hour) {
+                        return None;
+                    }
+                    if hour == 12 {
+                        hour = 0;
+                    }
+                }
+                "pm" => {
+                    if !(1..=12).contains(&hour) {
+                        return None;
+                    }
+                    if hour < 12 {
+                        hour += 12;
+                    }
+                }
+                "" => {}
+                _ => return None,
+            }
+            (hour < 24).then_some(hour)
+        };
+        if let Some((hour, minute)) = value.split_once(':') {
+            let (digits, suffix) = split_digits(minute);
+            let minute: u32 = digits.parse().ok()?;
+            let hour: u32 = hour.parse().ok()?;
+            if minute > 59 {
+                return None;
+            }
+            let hour = apply_meridiem(hour, suffix)?;
+            return Some((hour, minute));
+        }
+        let (digits, suffix) = split_digits(&value);
+        if digits.is_empty()
+            || suffix.is_empty()
+            || !suffix.chars().all(|c| c.is_ascii_alphabetic())
+        {
+            return None;
+        }
+        if !matches!(suffix, "am" | "pm") {
+            return None;
+        }
+        let hour: u32 = digits.parse().ok()?;
+        Some((apply_meridiem(hour, suffix)?, 0))
+    };
+
+    if let Some(rest) = text.strip_prefix("tomorrow") {
+        let (hour, minute) = if rest.trim().is_empty() {
+            (9, 0)
+        } else {
+            parse_clock(rest)?
+        };
+        return Some(Some(local_datetime(today.succ_opt()?, hour, minute)?));
+    }
+
+    if let Some((hour, minute)) = parse_clock(&text) {
+        return Some(Some(time_of_day(hour, minute)?));
+    }
+
+    if text.chars().next().is_some_and(|c| c.is_ascii_digit()) && text.len() >= 10 {
+        let mut parts = text.splitn(2, ' ');
+        if let Ok(date) = chrono::NaiveDate::parse_from_str(parts.next().unwrap_or(""), "%Y-%m-%d")
+        {
+            let (hour, minute) = match parts.next().map(str::trim) {
+                None | Some("") => (9, 0),
+                Some(clock) => parse_clock(clock)?,
+            };
+            let deadline = local_datetime(date, hour, minute)?;
+            return (deadline > now).then_some(Some(deadline));
+        }
+    }
+
+    let mut seconds = 0i64;
+    let mut digits = String::new();
+    let mut unit = String::new();
+    let mut consumed = false;
+    let mut flush = |digits: &mut String, unit: &mut String| -> Option<()> {
+        if digits.is_empty() {
+            return None;
+        }
+        let amount: i64 = digits.parse().ok()?;
+        let factor = match unit.trim() {
+            "s" | "sec" | "secs" | "second" | "seconds" => 1,
+            "m" | "min" | "mins" | "minute" | "minutes" => 60,
+            "h" | "hr" | "hrs" | "hour" | "hours" => 3600,
+            "d" | "day" | "days" => 86400,
+            "w" | "week" | "weeks" => 604800,
+            _ => return None,
+        };
+        seconds = seconds.checked_add(amount.checked_mul(factor)?)?;
+        digits.clear();
+        unit.clear();
+        Some(())
+    };
+    for c in text.chars() {
+        if c.is_ascii_digit() {
+            if !unit.is_empty() && !digits.is_empty() {
+                flush(&mut digits, &mut unit)?;
+                consumed = true;
+            }
+            digits.push(c);
+        } else if c.is_whitespace() {
+            continue;
+        } else if c.is_ascii_alphabetic() {
+            unit.push(c);
+        } else {
+            return None;
+        }
+    }
+    flush(&mut digits, &mut unit)?;
+    if !consumed && seconds == 0 || seconds <= 0 {
+        return None;
+    }
+    let delta = chrono::Duration::try_seconds(seconds)?;
+    Some(Some(now.checked_add_signed(delta)?))
+}
+
+fn deadline_detail(until: Option<DateTime<Utc>>) -> String {
+    until.map_or_else(
+        || "Wake manually or when attention arrives".to_owned(),
+        |until| format!("Until {}", until.format("%Y-%m-%d %H:%M UTC")),
+    )
+}
+
+fn snooze_picker(state: &AppState, session: SessionId) -> Vec<Action> {
+    if state
+        .model
+        .session(session)
+        .is_none_or(|meta| meta.archived)
+    {
+        return vec![notice(
+            NoticeLevel::Info,
+            "Choose an active chat before snoozing.",
+        )];
+    }
+    let now = state.model.now;
+    let options = [
+        ("3600", "For 1 hour"),
+        ("10800", "For 3 hours"),
+        ("tomorrow", "Tomorrow morning"),
+        ("custom", "Custom duration or time"),
+        ("indefinite", "Indefinitely"),
+    ];
+    let items = options
+        .iter()
+        .map(|(value, label)| {
+            let detail = snooze_deadline(value, now)
+                .map(deadline_detail)
+                .unwrap_or_default();
+            picker::Item::new(*value, *label).detail(detail)
+        })
+        .collect();
+    vec![Action::OpenPicker(picker::Spec {
+        title: "Snooze this chat".into(),
+        kind: picker::Kind::List(items),
+        purpose: Purpose::SnoozeSession(session),
+    })]
+}
+
+fn finish_snooze(
+    state: &mut AppState,
+    session: SessionId,
+    until: Option<DateTime<Utc>>,
+) -> Vec<Action> {
+    if state
+        .model
+        .session(session)
+        .is_none_or(|meta| meta.archived)
+    {
+        return vec![notice(
+            NoticeLevel::Info,
+            "That chat is no longer available.",
+        )];
+    }
+    sidebar::snooze(&mut state.sidebar, &state.model, session, until);
+    let mut actions = vec![
+        Action::Effect(Effect::SavePrefs),
+        notice(
+            NoticeLevel::Success,
+            format!("Snoozed the chat. {}", deadline_detail(until)),
+        ),
+    ];
+    if state.model.active == Some(session)
+        && let Some(next) = sidebar::sessions_in_order(&state.sidebar, &state.model)
+            .first()
+            .copied()
+    {
+        actions.push(Action::SelectSession(next));
+    }
+    actions
+}
+
+fn wake_session(state: &mut AppState, session: SessionId) -> Vec<Action> {
+    if sidebar::wake(&mut state.sidebar, session) {
+        vec![
+            Action::Effect(Effect::SavePrefs),
+            notice(NoticeLevel::Success, "Woke the chat."),
+        ]
+    } else {
+        vec![notice(NoticeLevel::Info, "That chat is not snoozed.")]
+    }
+}
+
+fn wake_picker(state: &AppState) -> Vec<Action> {
+    let items: Vec<_> = sidebar::snoozed_sessions(&state.sidebar)
+        .into_iter()
+        .filter_map(|(session, until)| {
+            let meta = state.model.session(session)?;
+            let project = state
+                .model
+                .project(meta.project)
+                .map(|project| project.name.as_str())
+                .unwrap_or_default();
+            let detail = match deadline_detail(until) {
+                deadline if project.is_empty() => deadline,
+                deadline => format!("{project} · {deadline}"),
+            };
+            Some(picker::Item::new(session.to_string(), &meta.title).detail(detail))
+        })
+        .collect();
+    if items.is_empty() {
+        return vec![notice(NoticeLevel::Info, "No snoozed chats.")];
+    }
+    vec![Action::OpenPicker(picker::Spec {
+        title: "Wake a snoozed chat".into(),
+        kind: picker::Kind::Search {
+            items: items.into(),
+            initial: String::new(),
+        },
+        purpose: Purpose::WakeSession,
+    })]
+}
+
 fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
     let engine = |command: EngineCommand| Action::Effect(Effect::Engine(command));
     let sessions = || sidebar::sessions_in_order(&state.sidebar, &state.model);
@@ -2492,6 +3094,20 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
             }
             Some(out)
         }
+        "app.statusTitle" => {
+            state.status_title = !state.status_title;
+            Some(vec![
+                Action::Effect(Effect::SavePrefs),
+                notice(
+                    NoticeLevel::Success,
+                    if state.status_title {
+                        "Window title now shows chat status and name."
+                    } else {
+                        "Window title no longer shows chat status."
+                    },
+                ),
+            ])
+        }
         "app.changelog" => Some(vec![notice(
             NoticeLevel::Info,
             format!(
@@ -2499,6 +3115,23 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                 env!("CARGO_PKG_VERSION")
             ),
         )]),
+        "session.newScratch" => {
+            let account = settings::default_account(&state.settings)
+                .or_else(|| state.model.active_session().map(|session| session.account))
+                .or_else(|| state.model.session_accounts().next().map(|account| account.id));
+            match account {
+                Some(account) => {
+                    state.select_created_session = true;
+                    Some(vec![Action::Effect(Effect::CreateScratchSession {
+                        account,
+                    })])
+                }
+                None => Some(vec![notice(
+                    NoticeLevel::Warning,
+                    "No account is available.",
+                )]),
+            }
+        }
         "session.new" => {
             let explicit_project = command
                 .arg
@@ -2525,7 +3158,7 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                     .into_iter()
                     .map(|account| {
                         picker::Item::new(account.id.to_string(), account.display_name())
-                            .detail(state.model.usage_summary(account.id))
+                            .detail(state.model.usage_summary(account.id, state.usage_show_remaining))
                     })
                     .collect();
                 vec![Action::OpenPicker(picker::Spec {
@@ -2535,33 +3168,11 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                 })]
             })
         }
-        "session.start" => {
-            let anchor = state
-                .main_session
-                .or(state.model.active)
-                .and_then(|id| state.model.session(id));
-            let project = anchor
-                .map(|session| session.project)
-                .filter(|project| visible_project(state, *project))
-                .or(state.model.workspace.filter(|project| visible_project(state, *project)))
-                .or_else(|| first_visible_project(state));
-            let account = settings::default_account(&state.settings)
-                .or(anchor.map(|session| session.account))
-                .or_else(|| state.model.session_accounts().next().map(|a| a.id));
-            Some(match (project, account) {
-                (Some(project), Some(account)) => {
-                    state.select_created_session = true;
-                    state.pending_side_prompt = command
-                        .arg
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|text| !text.is_empty())
-                        .map(str::to_owned);
-                    vec![engine(EngineCommand::CreateSession { account, project })]
-                }
-                _ => vec![Action::Command(Command::new("session.new"))],
-            })
-        }
+        "session.start" => Some(start_session(
+            state,
+            command.arg.unwrap_or_default(),
+            Vec::new(),
+        )),
         "session.finishWorktree" => target_session(state, &command).and_then(|session| {
             let meta = state.model.session(session)?;
             if !meta.worktree {
@@ -2601,7 +3212,7 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                 .into_iter()
                 .map(|account| {
                     picker::Item::new(account.id.to_string(), account.display_name())
-                        .detail(state.model.usage_summary(account.id))
+                        .detail(state.model.usage_summary(account.id, state.usage_show_remaining))
                 })
                 .collect();
             vec![Action::OpenPicker(picker::Spec {
@@ -2655,9 +3266,49 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .map(str::to_owned);
+                .map(|text| PendingPrompt {
+                    text: text.to_owned(),
+                    attachments: Vec::new(),
+                });
             vec![engine(EngineCommand::CreateSideSession { parent })]
         }),
+        "session.parent" => target_session(state, &command)
+            .and_then(|session| state.model.session(session))
+            .map(|meta| match meta.parent {
+                Some(parent) if state.model.session(parent).is_some() => {
+                    vec![Action::SelectSession(parent)]
+                }
+                Some(_) => vec![notice(
+                    NoticeLevel::Warning,
+                    "The parent chat no longer exists.",
+                )],
+                None => vec![notice(NoticeLevel::Info, "This chat has no parent.")],
+            }),
+        "session.children" => target_session(state, &command)
+            .and_then(|session| state.model.session(session).map(|meta| (session, meta)))
+            .map(|(session, meta)| {
+                let mut children: Vec<_> = state
+                    .model
+                    .sessions()
+                    .filter(|child| child.parent == Some(session) && !child.archived)
+                    .collect();
+                children.sort_by_key(|child| std::cmp::Reverse(child.updated_at));
+                if children.is_empty() {
+                    return vec![notice(NoticeLevel::Info, "This chat has no child chats.")];
+                }
+                let items = children.into_iter().map(|child| {
+                    picker::Item::new(child.id.to_string(), &child.title)
+                        .detail(format!("{} ago", ui::age(state.model.now, child.updated_at)))
+                });
+                vec![Action::OpenPicker(picker::Spec {
+                    title: format!("Child chats of {}", meta.title),
+                    kind: picker::Kind::Search {
+                        items: items.collect(),
+                        initial: String::new(),
+                    },
+                    purpose: Purpose::OpenSession,
+                })]
+            }),
         "session.name" => command_session_meta(state, &command).map(|meta| {
             if let Some(title) = command.arg.filter(|arg| !arg.trim().is_empty()) {
                 vec![engine(EngineCommand::RenameSession {
@@ -3250,6 +3901,17 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                 })]
             }),
         },
+        "session.snooze" => target_session(state, &command).map(|session| snooze_picker(state, session)),
+        "session.wake" => match &command.arg {
+            Some(arg) => Some(match arg.parse::<SessionId>() {
+                Ok(session) => wake_session(state, session),
+                Err(_) => vec![notice(
+                    NoticeLevel::Warning,
+                    "Usage: /wake [chat id]",
+                )],
+            }),
+            None => Some(wake_picker(state)),
+        },
         "session.archive" => target_session(state, &command)
             .map(|session| vec![engine(EngineCommand::ArchiveSession { session })]),
         "session.unarchive" => match &command.arg {
@@ -3327,6 +3989,35 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                 Purpose::DeleteSession(session),
             )]
         }),
+        "session.move" => target_session(state, &command)
+            .and_then(|session| state.model.session(session).map(|meta| (session, meta)))
+            .map(|(session, meta)| {
+                if state.model.turn_running(session) || composer::queued(&state.composer, session) > 0
+                {
+                    return vec![notice(
+                        NoticeLevel::Warning,
+                        "Wait until the session is idle with no queued prompts before moving it.",
+                    )];
+                }
+                let items: Vec<_> = state
+                    .model
+                    .projects_newest_first()
+                    .into_iter()
+                    .filter(|project| project.id != meta.project)
+                    .map(|project| {
+                        picker::Item::new(project.id.to_string(), &project.name)
+                            .detail(paths::display(&project.root))
+                    })
+                    .collect();
+                if items.is_empty() {
+                    return vec![notice(NoticeLevel::Info, "No other project is available.")];
+                }
+                vec![Action::OpenPicker(picker::Spec {
+                    title: format!("Move {:?} to project", meta.title),
+                    kind: picker::Kind::List(items),
+                    purpose: Purpose::MoveSession(session),
+                })]
+            }),
         "session.copyPath" => target_session(state, &command)
             .and_then(|session| state.model.session(session))
             .map(|meta| {
@@ -3761,7 +4452,7 @@ fn on_picked(state: &mut AppState, purpose: Purpose, value: String) -> Vec<Actio
             Action::Effect(Effect::CopyText(value)),
             notice(NoticeLevel::Success, "Copied to clipboard."),
         ],
-        Purpose::ClipboardHistory => on_paste(state, value),
+        Purpose::ClipboardHistory => vec![Action::Effect(Effect::PasteClipboardText(value))],
         Purpose::RebindKey { command, arg, when } if !value.is_empty() => {
             let combo = match KeyCombo::parse(&value) {
                 Ok(combo) => combo,
@@ -3842,13 +4533,42 @@ fn on_picked(state: &mut AppState, purpose: Purpose, value: String) -> Vec<Actio
             .ok()
             .map(|session| start_recall_load(state, session))
             .unwrap_or_default(),
-        Purpose::GlobalSearchResult | Purpose::ResumeSession => {
+        Purpose::GlobalSearchResult | Purpose::ResumeSession | Purpose::OpenSession => {
             vec![Action::Command(Command::with_arg("session.select", value))]
         }
         Purpose::UnarchiveSession => value
             .parse::<SessionId>()
             .ok()
             .map(|session| engine(EngineCommand::UnarchiveSession { session }))
+            .unwrap_or_default(),
+        Purpose::SnoozeSession(session) if value == "custom" => {
+            vec![Action::OpenPicker(picker::Spec {
+                title: "Snooze until — e.g. 90m, 2h, 1h30m, 9pm, tomorrow 8am, 2026-12-10 18:00"
+                    .into(),
+                kind: picker::Kind::Input {
+                    initial: String::new(),
+                },
+                purpose: Purpose::SnoozeCustomInput(session),
+            })]
+        }
+        Purpose::SnoozeSession(session) => snooze_deadline(&value, state.model.now)
+            .map(|until| finish_snooze(state, session, until))
+            .unwrap_or_default(),
+        Purpose::SnoozeCustomInput(session) => match parse_custom_snooze(&value, state.model.now) {
+            Some(until) => finish_snooze(state, session, until),
+            None if value.trim().is_empty() => Vec::new(),
+            None => vec![notice(
+                NoticeLevel::Warning,
+                format!(
+                    "Could not parse a snooze time from {:?}; try 90m, 2h, 9pm, or tomorrow 8am.",
+                    value.trim()
+                ),
+            )],
+        },
+        Purpose::WakeSession => value
+            .parse::<SessionId>()
+            .ok()
+            .map(|session| wake_session(state, session))
             .unwrap_or_default(),
         Purpose::RenameSession(session) if !value.is_empty() => {
             engine(EngineCommand::RenameSession {
@@ -3911,6 +4631,10 @@ fn on_picked(state: &mut AppState, purpose: Purpose, value: String) -> Vec<Actio
             "sidebar.filterTag",
             value,
         ))],
+        Purpose::MoveSession(session) => value
+            .parse()
+            .map(|project| engine(EngineCommand::MoveSession { session, project }))
+            .unwrap_or_default(),
         Purpose::DeleteSession(session) if value == "delete" => {
             engine(EngineCommand::DeleteSession { session })
         }
@@ -4211,7 +4935,9 @@ fn account_picker_items(state: &AppState) -> Vec<picker::Item> {
             } else {
                 format!("  {}", account.display_name())
             };
-            let usage = state.model.usage_summary(account.id);
+            let usage = state
+                .model
+                .usage_summary(account.id, state.usage_show_remaining);
             let detail = match &account.identity {
                 Some(identity) => match &identity.plan {
                     Some(plan) => format!("{usage}  ·  {plan}"),
@@ -4397,6 +5123,7 @@ pub fn view(state: &AppState, frame: &mut Frame) {
         keymap: &state.keymap,
         focus: state.focus,
         active: state.model.active,
+        usage_show_remaining: state.usage_show_remaining,
     };
     let buf = frame.buffer_mut();
     buf.set_style(layout.area, state.theme.pair(Role::Text, Role::Bg));
@@ -4503,8 +5230,84 @@ pub fn view(state: &AppState, frame: &mut Frame) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::{booted, press, render, type_text};
+    use crate::testing::{booted, press, render, type_text, with_prefs};
+    use chrono::Timelike;
     use hl_core::{AgentQuestion, RequestId};
+
+    #[test]
+    fn status_window_title_leads_with_attention_thread_and_project() {
+        let mut state = booted(100, 30);
+        state.status_title = true;
+        let session = state
+            .model
+            .sessions()
+            .find(|session| session.title == "fix-auth-bug")
+            .expect("fixture session")
+            .id;
+        update(&mut state, Action::SelectSession(session));
+        assert_eq!(
+            window_title(&state),
+            "Needs approval: fix-auth-bug - api - Hyperlattice"
+        );
+    }
+
+    #[test]
+    fn status_window_title_distinguishes_questions_and_handles_empty_names() {
+        let mut state = booted(100, 30);
+        state.status_title = true;
+        let session = state.model.active.unwrap();
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::QuestionRequest {
+                    id: RequestId::new("question-1"),
+                    title: "Question".into(),
+                    questions: vec![AgentQuestion {
+                        header: "Choice".into(),
+                        question: "Continue?".into(),
+                        options: Vec::new(),
+                        multi_select: false,
+                    }],
+                },
+            }),
+        );
+        assert!(window_title(&state).starts_with("Needs your input: Workspace - "));
+
+        let mut meta = state.model.session(session).unwrap().clone();
+        meta.title = "\u{1b}]0;bad\u{7}".into();
+        state.model.apply(EngineEvent::SessionUpserted(meta));
+        assert!(window_title(&state).starts_with("Needs your input: Untitled chat - "));
+    }
+
+    #[test]
+    fn status_window_title_marks_running_chats_and_sanitizes_names() {
+        let mut state = booted(100, 30);
+        state.status_title = true;
+        let session = state.model.active.unwrap();
+        state.model.status.insert(session, SessionStatus::Running);
+        let mut meta = state.model.session(session).unwrap().clone();
+        meta.title = "unsafe \u{1b}]0;bad\u{7} title\nname".into();
+        state.model.apply(EngineEvent::SessionUpserted(meta));
+        let title = window_title(&state);
+        assert!(title.starts_with("Working: unsafe title name - "));
+        assert!(!title.chars().any(char::is_control));
+    }
+
+    #[test]
+    fn status_window_title_toggle_persists_and_can_be_disabled() {
+        let mut state = booted(100, 30);
+        assert_eq!(window_title(&state), "Hyperlattice");
+        let effects = update(&mut state, Action::Command(Command::new("app.statusTitle")));
+        assert!(effects.contains(&Effect::SavePrefs));
+        assert!(state.status_title);
+        assert!(state.prefs().status_title);
+        assert!(window_title(&state).ends_with("- Hyperlattice"));
+
+        update(&mut state, Action::Command(Command::new("app.statusTitle")));
+        assert!(!state.status_title);
+        assert_eq!(window_title(&state), "Hyperlattice");
+    }
 
     #[test]
     fn token_usage_warns_as_context_fills() {
@@ -4542,6 +5345,41 @@ mod tests {
             Action::Engine(EngineEvent::SessionCleared { session }),
         );
         assert!(!state.context_alerts.contains_key(&session));
+    }
+
+    #[test]
+    fn scrolling_to_the_top_loads_earlier_history_once() {
+        let mut state = booted(100, 30);
+        let session = state.model.active.expect("active session");
+        state.history_complete.remove(&session);
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::History {
+                session,
+                events: vec![AgentEvent::UserMessage("recent".into())],
+                complete: false,
+            }),
+        );
+
+        let effects = update(
+            &mut state,
+            Action::Command(Command::new("transcript.scrollToTop")),
+        );
+        assert!(effects.iter().any(|effect| matches!(
+            effect,
+            Effect::Engine(EngineCommand::LoadHistoryComplete { session: requested })
+                if *requested == session
+        )));
+        assert!(state.history_loading.contains(&session));
+
+        let effects = update(
+            &mut state,
+            Action::Command(Command::new("transcript.scrollToTop")),
+        );
+        assert!(!effects.iter().any(|effect| matches!(
+            effect,
+            Effect::Engine(EngineCommand::LoadHistoryComplete { .. })
+        )));
     }
 
     #[test]
@@ -4655,9 +5493,57 @@ mod tests {
         );
         assert!(screen.contains("newest clipboard text"), "{screen}");
 
-        press(&mut state, "enter");
-        assert!(render(&state).contains("newest clipboard text"));
+        let effects = press(&mut state, "enter");
+        assert_eq!(
+            effects,
+            vec![Effect::PasteClipboardText("newest clipboard text".into())]
+        );
         assert!(!picker::captures_input(&state.picker));
+        update(&mut state, Action::Paste("newest clipboard text".into()));
+        assert!(render(&state).contains("newest clipboard text"));
+    }
+
+    #[test]
+    fn a_new_chat_started_with_only_a_large_paste_keeps_the_attachment() {
+        let mut state = booted(100, 30);
+        state.model.active = None;
+        update(
+            &mut state,
+            Action::Composer(composer::Msg::LargePaste {
+                path: PathBuf::from("/tmp/pasted.txt"),
+                bytes: 32 * 1024,
+            }),
+        );
+        let effects = press(&mut state, "enter");
+        let [Effect::Engine(EngineCommand::CreateSession { account, project })] = effects[..]
+        else {
+            panic!("expected one CreateSession, got {effects:?}");
+        };
+        let id = SessionId::from_u128(0xF02);
+        let created = hl_core::SessionMeta {
+            id,
+            account,
+            project,
+            title: "Pasted text".into(),
+            cwd: PathBuf::from("/tmp"),
+            branch: None,
+            updated_at: state.model.now,
+            archived: false,
+            worktree: false,
+            parent: None,
+        };
+        let effects = update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionUpserted(created)),
+        );
+        assert!(
+            effects.contains(&Effect::Engine(EngineCommand::Prompt {
+                session: id,
+                text: String::new(),
+                attachments: vec![Attachment::File(PathBuf::from("/tmp/pasted.txt"))],
+            })),
+            "{effects:?}"
+        );
     }
 
     #[test]
@@ -4920,6 +5806,17 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_alt_n_creates_a_scratch_session_with_the_current_account() {
+        let mut state = booted(100, 30);
+        let account = state.model.active_session().unwrap().account;
+
+        let effects = press(&mut state, "ctrl+alt+n");
+
+        assert_eq!(effects, vec![Effect::CreateScratchSession { account }]);
+        assert!(state.select_created_session);
+    }
+
+    #[test]
     fn a_new_session_asks_for_an_account_and_is_selected_when_it_arrives() {
         let mut state = booted(100, 30);
         press(&mut state, "alt+2");
@@ -5170,6 +6067,7 @@ mod tests {
                 id: RequestId::new("inbox-permission"),
                 tool_call: None,
                 title: "Run cargo test".into(),
+                detail: None,
                 options: Vec::new(),
             },
         );
@@ -5336,6 +6234,359 @@ mod tests {
         assert_eq!(state.model.active, Some(background));
         assert!(state.layout.chat_shown);
         assert!(!state.model.unread.contains(&background));
+    }
+
+    #[test]
+    fn snooze_hides_a_chat_persists_it_and_selects_another_chat() {
+        let mut state = booted(100, 30);
+        let session = state.model.active.unwrap();
+        type_text(&mut state, "/snooze");
+        press(&mut state, "enter");
+        assert!(render(&state).contains("Snooze this chat"));
+
+        let effects = press(&mut state, "enter");
+        assert!(effects.contains(&Effect::SavePrefs));
+        assert!(sidebar::is_snoozed(&state.sidebar, session));
+        assert!(!sidebar::sessions_in_order(&state.sidebar, &state.model).contains(&session));
+        assert_ne!(state.model.active, Some(session));
+        assert!(state.prefs().snoozed_sessions.contains_key(&session));
+    }
+
+    #[test]
+    fn wake_restores_a_snoozed_chat_through_the_picker() {
+        let mut state = booted(100, 30);
+        let session = state.model.active.unwrap();
+        type_text(&mut state, "/snooze");
+        press(&mut state, "enter");
+        press(&mut state, "enter");
+        assert!(sidebar::is_snoozed(&state.sidebar, session));
+
+        type_text(&mut state, "/wake");
+        press(&mut state, "enter");
+        assert!(render(&state).contains("Wake a snoozed chat"));
+        let effects = press(&mut state, "enter");
+        assert!(effects.contains(&Effect::SavePrefs));
+        assert!(!sidebar::is_snoozed(&state.sidebar, session));
+        assert!(sidebar::sessions_in_order(&state.sidebar, &state.model).contains(&session));
+    }
+
+    #[test]
+    fn tomorrow_morning_snooze_uses_nine_am_the_next_day() {
+        let now = DateTime::parse_from_rfc3339("2026-11-29T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let until = snooze_deadline("tomorrow", now).unwrap().unwrap();
+        let local = until.with_timezone(&Local);
+        assert_eq!(local.format("%H:%M").to_string(), "09:00");
+        assert_eq!(
+            local.date_naive(),
+            now.with_timezone(&Local).date_naive().succ_opt().unwrap()
+        );
+    }
+
+    #[test]
+    fn attention_wakes_a_snoozed_chat_before_its_deadline() {
+        let mut state = booted(100, 30);
+        let background = sidebar::sessions_in_order(&state.sidebar, &state.model)[1];
+        update(
+            &mut state,
+            Action::Command(Command::with_arg("session.snooze", background.to_string())),
+        );
+        press(&mut state, "enter");
+        assert!(sidebar::is_snoozed(&state.sidebar, background));
+
+        let effects = update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session: background,
+                event: AgentEvent::TextDelta("more".into()),
+            }),
+        );
+        assert!(effects.contains(&Effect::SavePrefs));
+        assert!(!sidebar::is_snoozed(&state.sidebar, background));
+        assert!(sidebar::sessions_in_order(&state.sidebar, &state.model).contains(&background));
+    }
+
+    #[test]
+    fn existing_attention_does_not_immediately_wake_a_snoozed_chat() {
+        let mut state = booted(100, 30);
+        let session = SessionId::from_u128(0xC01);
+        assert!(state.model.attention(session).is_some());
+        update(
+            &mut state,
+            Action::Command(Command::with_arg("session.snooze", session.to_string())),
+        );
+        press(&mut state, "enter");
+        assert!(sidebar::is_snoozed(&state.sidebar, session));
+
+        let now = state.model.now;
+        let effects = update(&mut state, Action::Tick(now));
+        assert!(!effects.contains(&Effect::SavePrefs));
+        assert!(sidebar::is_snoozed(&state.sidebar, session));
+
+        let effects = update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::Error(hl_core::ProviderError {
+                    message: "new failure".into(),
+                    retryable: false,
+                }),
+            }),
+        );
+        assert!(effects.contains(&Effect::SavePrefs));
+        assert!(!sidebar::is_snoozed(&state.sidebar, session));
+    }
+
+    #[test]
+    fn startup_ticks_do_not_prune_snoozes_or_restore_them_as_active() {
+        let session = SessionId::from_u128(0xC10);
+        let mut prefs = Prefs {
+            last_session: Some(session),
+            ..Prefs::default()
+        };
+        prefs.snoozed_sessions.insert(
+            session,
+            crate::prefs::SnoozedSession {
+                until: None,
+                attention: crate::prefs::SnoozeAttention::default(),
+            },
+        );
+        let mut state = with_prefs(100, 30, prefs);
+        let now = state.model.now;
+        let effects = update(&mut state, Action::Tick(now));
+        assert!(!effects.contains(&Effect::SavePrefs));
+        assert!(sidebar::is_snoozed(&state.sidebar, session));
+
+        for event in hl_engine::fake::fixture(crate::testing::now()).startup_events() {
+            update(&mut state, Action::Engine(event));
+        }
+        assert!(sidebar::is_snoozed(&state.sidebar, session));
+        assert_ne!(state.model.active, Some(session));
+    }
+
+    #[test]
+    fn unread_output_present_before_snooze_does_not_wake_when_the_turn_ends() {
+        let mut state = booted(100, 30);
+        let session = SessionId::from_u128(0xC10);
+        state.model.unread.insert(session);
+        state.model.status.insert(session, SessionStatus::Running);
+        update(
+            &mut state,
+            Action::Command(Command::with_arg("session.snooze", session.to_string())),
+        );
+        press(&mut state, "enter");
+        assert!(sidebar::is_snoozed(&state.sidebar, session));
+
+        let effects = update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionStatus {
+                session,
+                status: SessionStatus::Idle,
+            }),
+        );
+        assert!(!effects.contains(&Effect::SavePrefs));
+        assert!(sidebar::is_snoozed(&state.sidebar, session));
+
+        let effects = update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::TextDelta("new output".into()),
+            }),
+        );
+        assert!(effects.contains(&Effect::SavePrefs));
+        assert!(!sidebar::is_snoozed(&state.sidebar, session));
+    }
+
+    #[test]
+    fn hydrating_history_that_predates_snooze_does_not_wake_without_a_loaded_baseline() {
+        let mut state = booted(100, 30);
+        let session = SessionId::from_u128(0xC10);
+        assert!(!state.model.transcripts.contains_key(&session));
+        update(
+            &mut state,
+            Action::Command(Command::with_arg("session.snooze", session.to_string())),
+        );
+        press(&mut state, "enter");
+        assert!(sidebar::is_snoozed(&state.sidebar, session));
+
+        let effects = update(
+            &mut state,
+            Action::Engine(EngineEvent::History {
+                session,
+                events: vec![
+                    AgentEvent::UserMessage("old prompt".into()),
+                    AgentEvent::TextDelta("old output".into()),
+                ],
+                complete: true,
+            }),
+        );
+        assert!(!effects.contains(&Effect::SavePrefs));
+        assert!(sidebar::is_snoozed(&state.sidebar, session));
+
+        let effects = update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::TextDelta("new output".into()),
+            }),
+        );
+        assert!(effects.contains(&Effect::SavePrefs));
+        assert!(!sidebar::is_snoozed(&state.sidebar, session));
+    }
+
+    #[test]
+    fn custom_snooze_parses_durations_times_and_dates() {
+        let now = crate::testing::now();
+        assert_eq!(
+            parse_custom_snooze("90m", now),
+            Some(Some(now + chrono::Duration::minutes(90)))
+        );
+        assert_eq!(
+            parse_custom_snooze("1h30m", now),
+            Some(Some(now + chrono::Duration::minutes(90)))
+        );
+        assert_eq!(
+            parse_custom_snooze("2 hours", now),
+            Some(Some(now + chrono::Duration::hours(2)))
+        );
+        assert_eq!(
+            parse_custom_snooze("1 day", now),
+            Some(Some(now + chrono::Duration::days(1)))
+        );
+        assert_eq!(
+            parse_custom_snooze("10 minutes", now),
+            Some(Some(now + chrono::Duration::minutes(10)))
+        );
+        assert_eq!(
+            parse_custom_snooze("1 hour 30m", now),
+            Some(Some(now + chrono::Duration::minutes(90)))
+        );
+        assert_eq!(
+            parse_custom_snooze("2 hours 30 minutes", now),
+            Some(Some(now + chrono::Duration::minutes(150)))
+        );
+        assert_eq!(parse_custom_snooze("indefinitely", now), Some(None));
+        assert_eq!(parse_custom_snooze("garbage", now), None);
+        assert_eq!(parse_custom_snooze("90", now), None);
+        assert_eq!(parse_custom_snooze("", now), None);
+        assert_eq!(parse_custom_snooze("0am", now), None);
+        assert_eq!(parse_custom_snooze("13pm", now), None);
+        assert_eq!(parse_custom_snooze("23am", now), None);
+        assert_eq!(parse_custom_snooze("2020-01-01", now), None);
+        assert_eq!(parse_custom_snooze("1000000000000 weeks", now), None);
+        assert_eq!(
+            parse_custom_snooze("12pm", now).map(|d| d.map(|d| d > now)),
+            Some(Some(true))
+        );
+
+        let Some(Some(evening)) = parse_custom_snooze("9pm", now) else {
+            panic!("9pm parses");
+        };
+        assert!(evening > now);
+        let local = evening.with_timezone(&Local);
+        assert_eq!(local.time().hour(), 21);
+        assert_eq!(local.time().minute(), 0);
+
+        let Some(Some(clock)) = parse_custom_snooze("21:30", now) else {
+            panic!("21:30 parses");
+        };
+        assert!(clock > now);
+        assert_eq!(clock.with_timezone(&Local).time().minute(), 30);
+
+        let Some(Some(tomorrow)) = parse_custom_snooze("tomorrow 8am", now) else {
+            panic!("tomorrow 8am parses");
+        };
+        let tomorrow_local = tomorrow.with_timezone(&Local);
+        assert_eq!(tomorrow_local.time().hour(), 8);
+        assert!(tomorrow > now);
+
+        let Some(Some(date)) = parse_custom_snooze("2099-12-10 18:00", now) else {
+            panic!("iso date parses");
+        };
+        let date_local = date.with_timezone(&Local);
+        assert_eq!(date_local.date_naive().to_string(), "2099-12-10");
+        assert_eq!(date_local.time().hour(), 18);
+    }
+
+    #[test]
+    fn custom_snooze_input_flows_to_a_deadline() {
+        let mut state = booted(100, 30);
+        let session = state.model.active.unwrap();
+        type_text(&mut state, "/snooze");
+        press(&mut state, "enter");
+        press(&mut state, "down");
+        press(&mut state, "down");
+        press(&mut state, "down");
+        press(&mut state, "enter");
+        assert!(render(&state).contains("Snooze until"));
+
+        type_text(&mut state, "90m");
+        let effects = press(&mut state, "enter");
+        assert!(effects.contains(&Effect::SavePrefs));
+        assert!(sidebar::is_snoozed(&state.sidebar, session));
+        let until = sidebar::snoozed_sessions(&state.sidebar)
+            .into_iter()
+            .find(|(id, _)| *id == session)
+            .and_then(|(_, until)| until);
+        assert_eq!(until, Some(state.model.now + chrono::Duration::minutes(90)));
+
+        let mut state = booted(100, 30);
+        type_text(&mut state, "/snooze");
+        press(&mut state, "enter");
+        press(&mut state, "down");
+        press(&mut state, "down");
+        press(&mut state, "down");
+        press(&mut state, "enter");
+        type_text(&mut state, "garbage");
+        press(&mut state, "enter");
+        assert!(render(&state).contains("Could not parse a snooze time"));
+        assert!(!sidebar::is_snoozed(&state.sidebar, session));
+    }
+
+    #[test]
+    fn invalid_wake_arguments_show_a_usage_warning() {
+        let mut state = booted(100, 30);
+        type_text(&mut state, "/wake nope");
+        press(&mut state, "enter");
+        assert!(render(&state).contains("Usage: /wake [chat id]"));
+    }
+
+    #[test]
+    fn existing_attention_baseline_survives_restart_without_waking() {
+        let session = SessionId::from_u128(0xC01);
+        let mut original = booted(100, 30);
+        update(
+            &mut original,
+            Action::Command(Command::with_arg("session.snooze", session.to_string())),
+        );
+        press(&mut original, "enter");
+        assert!(sidebar::is_snoozed(&original.sidebar, session));
+        let mut prefs = original.prefs();
+        prefs.last_session = Some(session);
+
+        let mut restarted = with_prefs(100, 30, prefs);
+        for event in hl_engine::fake::fixture(crate::testing::now()).startup_events() {
+            update(&mut restarted, Action::Engine(event));
+        }
+        assert!(sidebar::is_snoozed(&restarted.sidebar, session));
+        assert_ne!(restarted.model.active, Some(session));
+    }
+
+    #[test]
+    fn a_snoozed_chat_wakes_at_its_deadline() {
+        let mut state = booted(100, 30);
+        let session = state.model.active.unwrap();
+        type_text(&mut state, "/snooze");
+        press(&mut state, "enter");
+        press(&mut state, "enter");
+        assert!(sidebar::is_snoozed(&state.sidebar, session));
+
+        let deadline_passed = state.model.now + chrono::Duration::hours(2);
+        let effects = update(&mut state, Action::Tick(deadline_passed));
+        assert!(effects.contains(&Effect::SavePrefs));
+        assert!(!sidebar::is_snoozed(&state.sidebar, session));
     }
 
     #[test]
@@ -5708,6 +6959,7 @@ mod tests {
                     AgentEvent::TextDelta("The missing token came from a stale profile.".into()),
                     AgentEvent::TurnEnded(StopReason::EndTurn),
                 ],
+                complete: true,
             }),
         );
         let draft = composer::draft_text(&state.composer).expect("recalled draft");
@@ -5828,6 +7080,44 @@ mod tests {
         type_text(&mut state, "/resume");
         press(&mut state, "enter");
         assert!(render(&state).contains("resume-cache-renamed"));
+    }
+
+    #[test]
+    fn move_opens_project_picker_and_dispatches_the_move() {
+        let mut state = booted(120, 30);
+        let session = state.model.active.expect("active session");
+        let meta = state.model.session(session).expect("session").clone();
+        let project = state
+            .model
+            .projects_newest_first()
+            .into_iter()
+            .find(|project| project.id != meta.project)
+            .expect("another project")
+            .clone();
+
+        type_text(&mut state, "/move");
+        assert!(press(&mut state, "enter").is_empty());
+        let screen = render(&state);
+        assert!(screen.contains("Move"), "{screen}");
+        assert!(screen.contains(&project.name), "{screen}");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::Engine(EngineCommand::MoveSession {
+                session,
+                project: project.id,
+            })]
+        );
+
+        let mut moved = meta.clone();
+        moved.project = project.id;
+        moved.cwd = project.root.clone();
+        moved.branch = None;
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionUpserted(moved)),
+        );
+        assert_eq!(state.model.session(session).unwrap().project, project.id);
+        assert_eq!(state.model.session(session).unwrap().cwd, project.root);
     }
 
     #[test]
@@ -6110,6 +7400,66 @@ mod tests {
             e,
             Effect::SaveKeybinding { key, .. } if key == "f9"
         )));
+    }
+
+    #[test]
+    fn lineage_commands_open_parent_and_child_chats() {
+        let mut state = booted(120, 30);
+        let parent = state.model.active.expect("active session");
+        let parent_meta = state.model.session(parent).unwrap().clone();
+        let mut older = parent_meta.clone();
+        older.id = SessionId::from_u128(0x201);
+        older.title = "Older child".into();
+        older.parent = Some(parent);
+        older.updated_at = parent_meta.updated_at + chrono::Duration::seconds(1);
+        let mut newer = parent_meta.clone();
+        newer.id = SessionId::from_u128(0x202);
+        newer.title = "Newer child".into();
+        newer.parent = Some(parent);
+        newer.updated_at = parent_meta.updated_at + chrono::Duration::seconds(2);
+        for child in [older.clone(), newer.clone()] {
+            update(
+                &mut state,
+                Action::Engine(EngineEvent::SessionUpserted(child)),
+            );
+        }
+
+        type_text(&mut state, "/children");
+        press(&mut state, "enter");
+        let screen = render(&state);
+        assert!(screen.contains("Child chats"), "{screen}");
+        assert!(screen.contains("Newer child"), "{screen}");
+        assert!(screen.contains("Older child"), "{screen}");
+        press(&mut state, "enter");
+        assert_eq!(state.model.active, Some(newer.id));
+
+        type_text(&mut state, "/parent");
+        press(&mut state, "enter");
+        assert_eq!(state.model.active, Some(parent));
+    }
+
+    #[test]
+    fn lineage_commands_report_missing_links() {
+        let mut state = booted(120, 30);
+        let parent = state.model.active.expect("active session");
+        type_text(&mut state, "/parent");
+        press(&mut state, "enter");
+        assert!(render(&state).contains("This chat has no parent."));
+        type_text(&mut state, "/children");
+        press(&mut state, "enter");
+        assert!(render(&state).contains("This chat has no child chats."));
+
+        let mut orphan = state.model.session(parent).unwrap().clone();
+        orphan.id = SessionId::from_u128(0x211);
+        orphan.parent = Some(SessionId::from_u128(0xDEAD));
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionUpserted(orphan.clone())),
+        );
+        update(&mut state, Action::SelectSession(orphan.id));
+        type_text(&mut state, "/parent");
+        press(&mut state, "enter");
+        assert!(render(&state).contains("The parent chat no longer exists."));
     }
 
     #[test]

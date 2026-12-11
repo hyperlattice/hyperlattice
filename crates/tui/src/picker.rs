@@ -1,7 +1,7 @@
 use crate::app::{Action, UpdateCx, ViewCx};
 use crate::theme::Role;
 use crate::ui;
-use hl_core::{AccountId, LoginMethod, ProjectId, ProviderId, SessionId};
+use hl_core::{AccountId, LoginMethod, ProjectId, ProviderId, SessionId, fold_search_text};
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -79,11 +79,15 @@ pub enum Purpose {
         project: ProjectId,
     },
     ResumeSession,
+    OpenSession,
     GlobalSearch,
     GlobalSearchResult,
     Recall,
     RecallResult,
     UnarchiveSession,
+    SnoozeSession(SessionId),
+    SnoozeCustomInput(SessionId),
+    WakeSession,
     ComparePrompt,
     Compare,
     RenameSession(SessionId),
@@ -93,6 +97,7 @@ pub enum Purpose {
     UntagSession(SessionId),
     FilterTag,
     DeleteSession(SessionId),
+    MoveSession(SessionId),
     FinishWorktree(SessionId),
     RewindTurn {
         session: SessionId,
@@ -191,7 +196,7 @@ pub struct State {
 }
 
 fn lowercase_non_ascii(text: &str) -> Option<Box<str>> {
-    (!text.is_ascii()).then(|| text.to_lowercase().into_boxed_str())
+    (!text.is_ascii()).then(|| fold_search_text(text).into_boxed_str())
 }
 
 fn ascii_contains_case_insensitive(text: &str, query: &str) -> bool {
@@ -257,7 +262,7 @@ impl Open {
     }
 
     fn refilter(&mut self, narrowed: bool) {
-        let query = self.input.to_lowercase();
+        let query = fold_search_text(&self.input);
         if narrowed && query.is_ascii() && !query.is_empty() {
             let items = match &self.spec.kind {
                 Kind::List(items) => items.as_slice(),
@@ -614,6 +619,14 @@ mod tests {
         assert!(item.lower_detail.is_none());
         assert!(item.matches("session"));
         assert!(item.matches("project"));
+    }
+
+    #[test]
+    fn non_ascii_items_match_unaccented_and_curly_apostrophe_queries() {
+        let accented = Item::new("value", "Créer une discussion");
+        assert!(accented.matches("creer"));
+        let curly = Item::new("value", "l’atelier");
+        assert!(curly.matches("l'atelier"));
     }
 
     #[test]

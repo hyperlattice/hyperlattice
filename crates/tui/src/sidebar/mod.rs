@@ -2,24 +2,41 @@ use crate::app::{Action, Effect, Focus, UpdateCx, ViewCx};
 use crate::commands::{Command, CommandSpec};
 use crate::model::{Model, StatusMark, normalize_tag};
 use crate::picker::{self, Kind, Purpose, Spec};
-use crate::prefs::Prefs;
+use crate::prefs::{Prefs, SnoozeAttention};
 use crate::{theme::Role, ui};
 use hl_core::{
     AccountId, AccountSlot, EngineCommand, Notice, NoticeLevel, ProjectId, SessionId,
     SessionStatus, UsageState,
 };
+use hl_engine::history;
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Margin, Rect};
 use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use unicode_width::UnicodeWidthStr;
 
 const INITIAL_SESSIONS: usize = 10;
+const RECENT_FILTER_LIMIT: usize = 10;
 const ARCHIVE_READ: &str = "archive-read";
+
+fn project_pref_contains(set: &HashSet<ProjectId>, project: &hl_core::Project) -> bool {
+    set.contains(&project.id) || set.contains(&history::legacy_project_id(&project.root))
+}
+
+fn remove_project_pref(set: &mut HashSet<ProjectId>, project: &hl_core::Project) {
+    set.remove(&project.id);
+    set.remove(&history::legacy_project_id(&project.root));
+}
+
+#[derive(Clone, Debug)]
+struct Snooze {
+    until: Option<chrono::DateTime<chrono::Utc>>,
+    attention: SnoozeAttention,
+}
 
 #[derive(Clone, Debug)]
 pub struct State {
@@ -30,11 +47,13 @@ pub struct State {
     pinned_projects: HashSet<ProjectId>,
     archived_projects: HashSet<ProjectId>,
     pinned: HashSet<SessionId>,
+    snoozed: HashMap<SessionId, Snooze>,
     tag_filter: Option<String>,
     menu: Option<Menu>,
     usage_offset: usize,
     by_account: bool,
     filter: String,
+    recent_chat_filters: Vec<String>,
     shape_revision: u64,
     rows_cache: RefCell<Option<RowsCache>>,
     order_cache: RefCell<Option<OrderCache>>,
@@ -51,11 +70,13 @@ impl Default for State {
             pinned_projects: HashSet::new(),
             archived_projects: HashSet::new(),
             pinned: HashSet::new(),
+            snoozed: HashMap::new(),
             tag_filter: None,
             menu: None,
             usage_offset: 0,
             by_account: false,
             filter: String::new(),
+            recent_chat_filters: Vec::new(),
             shape_revision: 0,
             rows_cache: RefCell::new(None),
             order_cache: RefCell::new(None),
@@ -195,7 +216,10 @@ fn sessions_in_order_filtered(
     model: &Model,
     apply_filter: bool,
 ) -> Vec<hl_core::SessionId> {
-    let keep = |session: SessionId| !apply_filter || matches_filter(state, model, session);
+    let keep = |session: SessionId| {
+        !state.snoozed.contains_key(&session)
+            && (!apply_filter || matches_filter(state, model, session))
+    };
     if state.by_account {
         let mut sessions: Vec<_> = model
             .sessions()
@@ -251,14 +275,15 @@ fn uncached_rows(state: &State, model: &Model) -> Vec<Row> {
     let text_filtering = !query.is_empty();
     let filtering = text_filtering || state.tag_filter.is_some();
     let matches = |session: &hl_core::SessionMeta| {
-        (!text_filtering
-            || filter_case(&session.title).contains(&query)
-            || model
-                .project(session.project)
-                .is_some_and(|project| filter_case(&project.name).contains(&query))
-            || model
-                .account(session.account)
-                .is_some_and(|account| filter_case(&account.display_name()).contains(&query)))
+        !state.snoozed.contains_key(&session.id)
+            && (!text_filtering
+                || filter_case(&session.title).contains(&query)
+                || model
+                    .project(session.project)
+                    .is_some_and(|project| filter_case(&project.name).contains(&query))
+                || model
+                    .account(session.account)
+                    .is_some_and(|account| filter_case(&account.display_name()).contains(&query)))
             && matches_filter(state, model, session.id)
     };
     let mut rows = Vec::new();
@@ -312,8 +337,33 @@ fn uncached_rows(state: &State, model: &Model) -> Vec<Row> {
             continue;
         }
         rows.push(Row::Project(project.id));
-        if state.collapsed.contains(&project.id) {
+        if project_pref_contains(&state.collapsed, project) {
             continue;
+        }
+        if state.pinned.is_empty()
+            && !state.snoozed.is_empty()
+            && !state.expanded.contains(&project.id)
+        {
+            let mut has_more = false;
+            for (visible, session) in sessions
+                .into_iter()
+                .filter(|session| !state.snoozed.contains_key(&session.id))
+                .enumerate()
+            {
+                if visible == INITIAL_SESSIONS {
+                    has_more = true;
+                    break;
+                }
+                rows.push(Row::Session(session.id));
+            }
+            if has_more {
+                rows.push(Row::More(project.id));
+            }
+            continue;
+        }
+        let mut sessions = sessions;
+        if !state.snoozed.is_empty() {
+            sessions.retain(|session| !state.snoozed.contains_key(&session.id));
         }
         let (sessions, pinned) = if state.pinned.is_empty() {
             (sessions, 0)
@@ -326,7 +376,8 @@ fn uncached_rows(state: &State, model: &Model) -> Vec<Row> {
             (sessions, pinned)
         };
         let initial = pinned.max(INITIAL_SESSIONS);
-        let show_more = sessions.len() > initial && !state.expanded.contains(&project.id);
+        let show_more =
+            sessions.len() > initial && !project_pref_contains(&state.expanded, project);
         let limit = if show_more { initial } else { sessions.len() };
         rows.extend(
             sessions
@@ -361,6 +412,178 @@ fn rows(state: &State, model: &Model) -> Rc<Vec<Row>> {
     rows
 }
 
+fn attention_snapshot(model: &Model, session: SessionId) -> SnoozeAttention {
+    let transcript = model.transcripts.get(&session);
+    SnoozeAttention {
+        unread: model.unread.contains(&session),
+        waiting: model.attention_pending.contains(&session)
+            || model.status_of(session) == SessionStatus::WaitingPermission,
+        failed: model.status_of(session) == SessionStatus::Failed,
+        transcript_loaded: transcript.is_some(),
+        transcript_items: transcript.map_or(0, |transcript| transcript.items.len()),
+        errors: transcript.map_or(0, |transcript| {
+            transcript
+                .items
+                .iter()
+                .filter(|item| matches!(item, crate::transcript::Item::Error(_)))
+                .count()
+        }),
+        permission: transcript
+            .and_then(|transcript| transcript.pending_permission())
+            .map(|prompt| prompt.id.to_string()),
+        question: transcript
+            .and_then(|transcript| transcript.pending_question())
+            .map(|prompt| prompt.id.to_string()),
+        plan: transcript
+            .and_then(|transcript| transcript.pending_plan())
+            .map(|prompt| prompt.proposal.id.to_string()),
+    }
+}
+
+fn new_attention_evidence(before: &SnoozeAttention, current: &SnoozeAttention) -> bool {
+    let transcript_evidence = before.transcript_loaded
+        && (current.transcript_items > before.transcript_items
+            || current.errors > before.errors
+            || (current.permission != before.permission && current.permission.is_some())
+            || (current.question != before.question && current.question.is_some())
+            || (current.plan != before.plan && current.plan.is_some()));
+    transcript_evidence
+        || (!before.unread && current.unread)
+        || (!before.waiting && current.waiting)
+        || (!before.failed && current.failed)
+}
+
+pub fn snooze(
+    state: &mut State,
+    model: &Model,
+    session: SessionId,
+    until: Option<chrono::DateTime<chrono::Utc>>,
+) {
+    state.snoozed.insert(
+        session,
+        Snooze {
+            until,
+            attention: attention_snapshot(model, session),
+        },
+    );
+    state.shape_revision += 1;
+}
+
+pub fn wake(state: &mut State, session: SessionId) -> bool {
+    let woke = state.snoozed.remove(&session).is_some();
+    if woke {
+        state.shape_revision += 1;
+    }
+    woke
+}
+
+pub(crate) fn is_snoozed(state: &State, session: SessionId) -> bool {
+    state.snoozed.contains_key(&session)
+}
+
+pub fn snoozed_sessions(state: &State) -> Vec<(SessionId, Option<chrono::DateTime<chrono::Utc>>)> {
+    let mut sessions: Vec<_> = state
+        .snoozed
+        .iter()
+        .map(|(id, snooze)| (*id, snooze.until))
+        .collect();
+    sessions.sort_unstable();
+    sessions
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AttentionEvent {
+    Activity,
+    Hydration,
+    Status,
+}
+
+pub fn wake_for_attention_change(
+    state: &mut State,
+    model: &Model,
+    session: SessionId,
+    event: AttentionEvent,
+) -> bool {
+    let Some(snooze) = state.snoozed.get(&session) else {
+        return false;
+    };
+    if model.session(session).is_none_or(|meta| meta.archived) {
+        return false;
+    }
+    let evidence = match event {
+        AttentionEvent::Activity => true,
+        AttentionEvent::Hydration => {
+            let current = attention_snapshot(model, session);
+            new_attention_evidence(&snooze.attention, &current)
+        }
+        AttentionEvent::Status => {
+            (!snooze.attention.waiting
+                && (model.attention_pending.contains(&session)
+                    || model.status_of(session) == SessionStatus::WaitingPermission))
+                || (!snooze.attention.failed && model.status_of(session) == SessionStatus::Failed)
+                || (!snooze.attention.unread && model.unread.contains(&session))
+        }
+    };
+    if !evidence {
+        return false;
+    }
+    state.snoozed.remove(&session);
+    state.shape_revision += 1;
+    true
+}
+
+pub(crate) struct WakeDue {
+    pub woke: Vec<SessionId>,
+    pub pruned: Vec<SessionId>,
+}
+
+impl WakeDue {
+    pub(crate) fn changed(&self) -> bool {
+        !self.woke.is_empty() || !self.pruned.is_empty()
+    }
+}
+
+pub fn wake_due(state: &mut State, model: &Model) -> WakeDue {
+    let mut result = WakeDue {
+        woke: Vec::new(),
+        pruned: Vec::new(),
+    };
+    if state.snoozed.is_empty() {
+        return result;
+    }
+    let now = model.now;
+    state.snoozed.retain(|session, snooze| {
+        let Some(meta) = model.session(*session) else {
+            if model.snapshot_loaded {
+                result.pruned.push(*session);
+                return false;
+            }
+            return true;
+        };
+        if meta.archived {
+            result.pruned.push(*session);
+            return false;
+        }
+        if snooze.until.is_some_and(|until| until <= now) {
+            result.woke.push(*session);
+            return false;
+        }
+        true
+    });
+    if result.changed() {
+        state.shape_revision += 1;
+    }
+    result
+}
+
+pub(crate) fn earliest_snooze_deadline(state: &State) -> Option<chrono::DateTime<chrono::Utc>> {
+    state
+        .snoozed
+        .values()
+        .filter_map(|snooze| snooze.until)
+        .min()
+}
+
 pub fn commands() -> Vec<CommandSpec> {
     [
         ("sidebar.toggle", "Sidebar: show or hide"),
@@ -379,12 +602,17 @@ pub fn commands() -> Vec<CommandSpec> {
             "sidebar.archivedProjects",
             "Sidebar: restore an archived project",
         ),
+        ("sidebar.rename", "Sidebar: rename the selected chat"),
         ("sidebar.context", "Sidebar: open the context menu"),
         (
             "sidebar.group",
             "Sidebar: switch between projects and accounts",
         ),
         ("sidebar.filter", "Sidebar: filter chats"),
+        (
+            "sidebar.filterHistory",
+            "Sidebar: apply or clear recent chat filters",
+        ),
         ("sidebar.clearFilter", "Sidebar: clear the chat filter"),
         ("sidebar.archiveRead", "Sidebar: archive read idle chats"),
         ("sidebar.filterTag", "Sidebar: filter chats by tag"),
@@ -408,7 +636,21 @@ pub fn apply_prefs(state: &mut State, prefs: &Prefs) {
     state.pinned_projects = prefs.pinned_projects.iter().copied().collect();
     state.archived_projects = prefs.archived_projects.iter().copied().collect();
     state.pinned = prefs.pinned_sessions.iter().copied().collect();
+    state.snoozed = prefs
+        .snoozed_sessions
+        .iter()
+        .map(|(session, snooze)| {
+            (
+                *session,
+                Snooze {
+                    until: snooze.until,
+                    attention: snooze.attention.clone(),
+                },
+            )
+        })
+        .collect();
     state.by_account = prefs.sidebar_by_account;
+    state.recent_chat_filters = normalize_filter_history(prefs.recent_chat_filters.iter().cloned());
     state.shape_revision += 1;
 }
 
@@ -422,7 +664,21 @@ pub fn write_prefs(state: &State, prefs: &mut Prefs) {
     prefs.archived_projects.sort_unstable();
     prefs.pinned_sessions = state.pinned.iter().copied().collect();
     prefs.pinned_sessions.sort_unstable();
+    prefs.snoozed_sessions = state
+        .snoozed
+        .iter()
+        .map(|(session, snooze)| {
+            (
+                *session,
+                crate::prefs::SnoozedSession {
+                    until: snooze.until,
+                    attention: snooze.attention.clone(),
+                },
+            )
+        })
+        .collect();
     prefs.sidebar_by_account = state.by_account;
+    prefs.recent_chat_filters = state.recent_chat_filters.clone();
 }
 
 fn cmd(id: &str, arg: impl ToString) -> Action {
@@ -636,6 +892,8 @@ fn menu_items(row: Row) -> &'static [(&'static str, &'static str)] {
         Row::Session(_) => &[
             ("Pin or unpin", "sidebar.pin"),
             ("Rename", "session.rename"),
+            ("Move to project", "session.move"),
+            ("Snooze", "session.snooze"),
             ("Archive", "session.archive"),
             ("Delete", "session.delete"),
             ("Copy path", "session.copyPath"),
@@ -704,21 +962,56 @@ fn update_menu(state: &mut State, msg: &Msg, cx: &UpdateCx, menu: Menu) -> Optio
     Some(Vec::new())
 }
 
+fn normalize_filter_history(filters: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut normalized = Vec::new();
+    for filter in filters {
+        let filter = filter.trim();
+        if filter.is_empty() || normalized.iter().any(|known| known == filter) {
+            continue;
+        }
+        normalized.push(filter.to_owned());
+        if normalized.len() == RECENT_FILTER_LIMIT {
+            break;
+        }
+    }
+    normalized
+}
+
+fn remember_filter(state: &mut State, value: &str) -> bool {
+    let value = value.trim();
+    if value.is_empty()
+        || state
+            .recent_chat_filters
+            .first()
+            .is_some_and(|first| first == value)
+    {
+        return false;
+    }
+    state.recent_chat_filters.retain(|known| known != value);
+    state.recent_chat_filters.insert(0, value.to_owned());
+    state.recent_chat_filters.truncate(RECENT_FILTER_LIMIT);
+    true
+}
+
 fn set_filter(state: &mut State, value: &str) -> Vec<Action> {
     let value = value.trim().to_owned();
     let clearing = value.is_empty();
+    let remember = !clearing && remember_filter(state, &value);
     if state.filter != value {
         state.filter = value;
         state.shape_revision += 1;
         state.cursor = None;
     }
+    let mut actions = Vec::new();
     if clearing {
-        return vec![Action::Notify(Notice {
+        actions.push(Action::Notify(Notice {
             level: NoticeLevel::Info,
             text: "Cleared the chat filter.".into(),
-        })];
+        }));
+    } else if remember {
+        actions.push(Action::Effect(Effect::SavePrefs));
     }
-    Vec::new()
+    actions
 }
 
 pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
@@ -890,6 +1183,15 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     },
                 })];
             }
+            "sidebar.rename" => {
+                if let Some(Row::Session(session)) = rows.get(selected) {
+                    return vec![cmd("session.rename", *session)];
+                }
+                return vec![notify(
+                    NoticeLevel::Info,
+                    "Select a chat before renaming it.",
+                )];
+            }
             "sidebar.pin" => {
                 let session = command
                     .arg
@@ -939,7 +1241,14 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     } else {
                         state.cursor = Some(Row::Project(project));
                         if state.filter.is_empty() {
-                            if !state.collapsed.remove(&project) {
+                            let collapsed = cx.model.project(project).is_some_and(|record| {
+                                project_pref_contains(&state.collapsed, record)
+                            });
+                            if collapsed {
+                                if let Some(record) = cx.model.project(project) {
+                                    remove_project_pref(&mut state.collapsed, record);
+                                }
+                            } else {
                                 state.collapsed.insert(project);
                             }
                             state.shape_revision += 1;
@@ -963,6 +1272,28 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     },
                 })];
             }
+            "sidebar.filterHistory" => {
+                if state.recent_chat_filters.is_empty() {
+                    return vec![Action::Notify(Notice {
+                        level: NoticeLevel::Info,
+                        text: "No recent chat filters yet.".into(),
+                    })];
+                }
+                let mut items: Vec<_> = state
+                    .recent_chat_filters
+                    .iter()
+                    .map(|query| picker::Item::new(query.clone(), query))
+                    .collect();
+                items.push(picker::Item::new("", "Clear filter history"));
+                return vec![Action::OpenPicker(Spec {
+                    title: "Recent chat filters".into(),
+                    kind: Kind::List(items),
+                    purpose: Purpose::Module {
+                        owner: "sidebar",
+                        tag: "filter-history".into(),
+                    },
+                })];
+            }
             "sidebar.archiveRead" => return confirm_archive_read(state, cx),
             "sidebar.context" if cx.layout.sidebar.is_some() => {
                 if let Some(&target) = rows.get(selected)
@@ -977,6 +1308,19 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             _ => {}
         },
         Msg::Picked { tag, value } => {
+            if tag == "filter-history" {
+                if !value.is_empty() {
+                    return set_filter(state, &value);
+                }
+                state.recent_chat_filters.clear();
+                return vec![
+                    Action::Effect(Effect::SavePrefs),
+                    Action::Notify(Notice {
+                        level: NoticeLevel::Info,
+                        text: "Cleared the recent chat filter history.".into(),
+                    }),
+                ];
+            }
             if tag == "filter" {
                 return set_filter(state, &value);
             }
@@ -1034,7 +1378,10 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                             .map(|meta| Row::Account(meta.account));
                     }
                 } else if let Some(project) = project {
-                    let collapsed = state.collapsed.contains(&project);
+                    let collapsed = cx
+                        .model
+                        .project(project)
+                        .is_some_and(|record| project_pref_contains(&state.collapsed, record));
                     if collapsed == (key.code == KeyCode::Right) {
                         return vec![cmd("sidebar.expand", project)];
                     }
@@ -1272,7 +1619,8 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
             }
             Row::Project(project) => {
                 if let Some(project) = cx.model.project(project) {
-                    let caret = if state.filter.is_empty() && state.collapsed.contains(&project.id)
+                    let caret = if state.filter.is_empty()
+                        && project_pref_contains(&state.collapsed, project)
                     {
                         '▸'
                     } else {
@@ -1483,7 +1831,9 @@ fn view_usage(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
                         cx.model.usage.get(&account.id),
                         Some(UsageState::Stale { .. })
                     );
-                let [filled, track] = ui::meter(window.used_pct, 5, theme);
+                let (display_pct, _) = ui::usage_display(window.used_pct, cx.usage_show_remaining);
+                let [filled, track] =
+                    ui::meter_with_role(display_pct, 5, theme, ui::usage_role(window.used_pct));
                 let reset = ui::reset_at(cx.model.now, window)
                     .map(|at| ui::until_short(cx.model.now, at))
                     .unwrap_or_default();
@@ -1493,7 +1843,7 @@ fn view_usage(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
                     Span::styled(
                         format!(
                             " {:>4}",
-                            format!("{}{:.0}%", if stale { "~" } else { "" }, window.used_pct)
+                            format!("{}{:.0}%", if stale { "~" } else { "" }, display_pct)
                         ),
                         theme.fg(ui::usage_role(window.used_pct)),
                     ),
@@ -1503,7 +1853,7 @@ fn view_usage(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
             }
             Some(_) => {}
             None => {
-                let summary = cx.model.usage_summary(account.id);
+                let summary = cx.model.usage_summary(account.id, cx.usage_show_remaining);
                 let room = area.right().saturating_sub(label_end + 1);
                 let width = (summary.chars().count() as u16).min(room);
                 buf.set_stringn(
@@ -1541,11 +1891,29 @@ pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
 
 #[cfg(test)]
 mod tests {
-    use super::{INITIAL_SESSIONS, Row, rows, sessions_in_order};
+    use super::{INITIAL_SESSIONS, Row, rows, sessions_in_order, snooze};
+    #[cfg(target_os = "macos")]
+    use super::{project_pref_contains, remove_project_pref};
     use crate::app::{Action, Effect, update};
     use crate::commands::Command;
     use crate::testing::{booted, press, render, type_text};
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn legacy_project_ids_still_match_unicode_project_state() {
+        let root = std::path::PathBuf::from("/tmp/e\u{301}");
+        let project = hl_core::Project {
+            id: hl_engine::history::project_id(&root),
+            root: root.clone(),
+            name: "project".into(),
+        };
+        let mut saved = std::collections::HashSet::new();
+        saved.insert(hl_engine::history::legacy_project_id(&root));
+        assert!(project_pref_contains(&saved, &project));
+        remove_project_pref(&mut saved, &project);
+        assert!(saved.is_empty());
+    }
 
     #[test]
     fn verification_results_show_a_session_badge() {
@@ -1573,6 +1941,14 @@ mod tests {
             },
         );
         assert!(row(&state).contains('✓'));
+    }
+
+    #[test]
+    fn snoozed_chats_leave_the_default_project_rows() {
+        let mut state = booted(100, 30);
+        let session = state.model.active.unwrap();
+        snooze(&mut state.sidebar, &state.model, session, None);
+        assert!(!rows(&state.sidebar, &state.model).contains(&Row::Session(session)));
     }
 
     #[test]
@@ -1621,6 +1997,68 @@ mod tests {
         press(&mut state, "enter");
         assert!(render(&state).contains("pricing-table"));
         assert!(render(&state).contains("deploy-preview"));
+    }
+
+    #[test]
+    fn recent_chat_filters_are_remembered_reapplied_and_cleared() {
+        let mut state = booted(100, 30);
+        press(&mut state, "ctrl+b");
+
+        type_text(&mut state, "/filter pricing");
+        assert_eq!(press(&mut state, "enter"), vec![Effect::SavePrefs]);
+        type_text(&mut state, "/filter deploy");
+        assert_eq!(press(&mut state, "enter"), vec![Effect::SavePrefs]);
+        assert_eq!(state.prefs().recent_chat_filters, ["deploy", "pricing"]);
+
+        type_text(&mut state, "/recent-filters");
+        press(&mut state, "enter");
+        let screen = render(&state);
+        assert!(screen.contains("Recent chat filters"), "{screen}");
+        assert!(screen.contains("deploy"), "{screen}");
+        assert!(screen.contains("pricing"), "{screen}");
+        press(&mut state, "down");
+        assert_eq!(press(&mut state, "enter"), vec![Effect::SavePrefs]);
+        assert!(render(&state).contains("pricing-table"));
+        assert!(!render(&state).contains("deploy-preview"));
+        assert_eq!(state.prefs().recent_chat_filters, ["pricing", "deploy"]);
+
+        type_text(&mut state, "/recent-filters");
+        press(&mut state, "enter");
+        press(&mut state, "down");
+        press(&mut state, "down");
+        assert_eq!(press(&mut state, "enter"), vec![Effect::SavePrefs]);
+        assert!(state.prefs().recent_chat_filters.is_empty());
+
+        type_text(&mut state, "/recent-filters");
+        press(&mut state, "enter");
+        assert!(render(&state).contains("No recent chat filters yet"));
+    }
+
+    #[test]
+    fn recent_filter_preferences_are_trimmed_deduplicated_and_capped() {
+        let prefs = crate::prefs::Prefs {
+            recent_chat_filters: [
+                " filter-0 ".to_owned(),
+                "filter-1".into(),
+                "filter-1".into(),
+                "   ".into(),
+            ]
+            .into_iter()
+            .chain((2..12).map(|index| format!(" filter-{index} ")))
+            .collect(),
+            ..crate::prefs::Prefs::default()
+        };
+        let mut sidebar = crate::sidebar::State::default();
+        crate::sidebar::apply_prefs(&mut sidebar, &prefs);
+        let mut written = crate::prefs::Prefs::default();
+        crate::sidebar::write_prefs(&sidebar, &mut written);
+        assert_eq!(written.recent_chat_filters.len(), 10);
+        assert_eq!(written.recent_chat_filters[0], "filter-0");
+        let unique: std::collections::HashSet<_> = written.recent_chat_filters.iter().collect();
+        assert_eq!(unique.len(), written.recent_chat_filters.len());
+        assert!(written.recent_chat_filters.iter().all(|filter| {
+            !filter.starts_with(' ') && !filter.ends_with(' ') && filter != "filter-10"
+        }));
     }
 
     #[test]
@@ -1779,7 +2217,7 @@ mod tests {
         update(&mut state, mouse(MouseButton::Left, 2));
         update(&mut state, mouse(MouseButton::Right, 3));
         assert!(render(&state).contains("Copy path"));
-        for _ in 0..4 {
+        for _ in 0..6 {
             press(&mut state, "down");
         }
         let path = state
@@ -1940,6 +2378,31 @@ mod tests {
         assert!(sessions_in_order(&state.sidebar, &state.model).contains(&website_session));
         assert!(state.prefs().archived_projects.is_empty());
         assert!(render(&state).contains("Unarchived project website."));
+    }
+
+    #[test]
+    fn f2_renames_the_focused_sidebar_chat() {
+        let mut state = booted(100, 30);
+        press(&mut state, "ctrl+b");
+        state.focus = crate::app::Focus::Sidebar;
+        let active = state.model.active.unwrap();
+        let (row, title) = rows(&state.sidebar, &state.model)
+            .iter()
+            .filter_map(|row| match row {
+                Row::Session(session) if *session != active => {
+                    Some((*row, state.model.session(*session).unwrap().title.clone()))
+                }
+                _ => None,
+            })
+            .next()
+            .unwrap();
+        state.sidebar.cursor = Some(row);
+
+        press(&mut state, "f2");
+
+        assert!(crate::picker::captures_input(&state.picker));
+        assert!(render(&state).contains("Rename session"));
+        assert!(render(&state).contains(&title));
     }
 
     #[test]
