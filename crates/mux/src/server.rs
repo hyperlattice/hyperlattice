@@ -869,7 +869,7 @@ struct PaneCore {
     formatted_rows: Option<(u64, u16, u16, Vec<bytes::Bytes>)>,
 }
 
-const OUTPUT_BATCH_BYTES: usize = 32 * 1024;
+const OUTPUT_BATCH_BYTES: usize = 64 * 1024;
 const OUTPUT_BATCH_IDLE: std::time::Duration = std::time::Duration::from_micros(250);
 
 struct OutputBatchState {
@@ -942,6 +942,17 @@ fn compressed_output_frame(kind: u8, payload: &Bytes, fallback: &Frame) -> Frame
     }
 }
 
+fn compressed_output_v2_frame(pane: &PaneId, offset: u64, bytes: &[u8]) -> Option<Frame> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let compressed = lz4_flex::block::compress_prepend_size(bytes);
+    (compressed.len() < bytes.len()).then(|| Frame {
+        kind: wire::FRAME_OUTPUT_V2_LZ4,
+        payload: wire::encode_output_seq(pane, offset, &compressed),
+    })
+}
+
 impl PaneHandle {
     fn session_id(&self) -> SessionId {
         self.session.read().unwrap().clone()
@@ -983,7 +994,7 @@ impl PaneHandle {
         let offset = self
             .output_offset
             .fetch_add(bytes.len() as u64, Ordering::SeqCst);
-        let mut publish = None;
+        let mut publish_direct = false;
         let first_chunk;
         {
             let mut batch = self.output_batch.state.lock().unwrap();
@@ -991,37 +1002,39 @@ impl PaneHandle {
             if first_chunk {
                 batch.pending_offset = Some(offset);
             }
-            batch.last_write = Some(std::time::Instant::now());
-            if first_chunk && bytes.len() >= OUTPUT_BATCH_BYTES {
-                publish = Some((offset, bytes.to_vec()));
+            let now = std::time::Instant::now();
+            let continuation = batch
+                .last_write
+                .is_some_and(|last_write| now.duration_since(last_write) < OUTPUT_BATCH_IDLE);
+            batch.last_write = Some(now);
+            if first_chunk && (!continuation || bytes.len() >= OUTPUT_BATCH_BYTES) {
+                publish_direct = true;
             } else {
                 batch.pending.extend_from_slice(bytes);
                 if batch.pending.len() >= OUTPUT_BATCH_BYTES {
-                    let pending_offset = batch.pending_offset.take().unwrap_or(offset);
-                    publish = Some((pending_offset, std::mem::take(&mut batch.pending)));
+                    let pending_offset = batch.pending_offset.unwrap_or(offset);
+                    self.publish_output_locked(&batch.pending, pending_offset);
+                    batch.pending.clear();
+                    batch.pending_offset = None;
                 }
             }
         }
         if first_chunk {
             self.output_batch.available.notify_one();
         }
-        if let Some((offset, bytes)) = publish {
-            self.publish_output_locked(&bytes, offset);
+        if publish_direct {
+            self.publish_output_locked(bytes, offset);
         }
     }
 
     fn flush_output_batch_locked(&self) {
-        let pending = {
-            let mut batch = self.output_batch.state.lock().unwrap();
-            batch
-                .pending_offset
-                .take()
-                .map(|offset| (offset, std::mem::take(&mut batch.pending)))
-        };
-        if let Some((offset, pending)) = pending
-            && !pending.is_empty()
+        let mut batch = self.output_batch.state.lock().unwrap();
+        if let Some(offset) = batch.pending_offset
+            && !batch.pending.is_empty()
         {
-            self.publish_output_locked(&pending, offset);
+            self.publish_output_locked(&batch.pending, offset);
+            batch.pending.clear();
+            batch.pending_offset = None;
         }
     }
 
@@ -1045,44 +1058,57 @@ impl PaneHandle {
         if subscribers.is_empty() {
             return;
         }
-        let legacy_payload = wire::encode_output(&self.id, bytes);
-        let legacy_frame = Frame {
-            kind: wire::FRAME_OUTPUT,
-            payload: legacy_payload.clone(),
-        };
-        let sequenced_payload = wire::encode_output_seq(&self.id, offset, bytes);
-        let sequenced_frame = Frame {
-            kind: wire::FRAME_OUTPUT_V2,
-            payload: sequenced_payload.clone(),
-        };
-        let compressible = !bytes.is_empty() && subscribers.iter().any(|subscriber| subscriber.lz4);
-        let legacy_compressed = compressible.then(|| {
-            compressed_output_frame(wire::FRAME_OUTPUT_LZ4, &legacy_payload, &legacy_frame)
+        let has_legacy = subscribers.iter().any(|subscriber| !subscriber.v2);
+        let has_v2 = subscribers.iter().any(|subscriber| subscriber.v2);
+        let legacy_frame = has_legacy.then(|| {
+            let payload = wire::encode_output(&self.id, bytes);
+            Frame {
+                kind: wire::FRAME_OUTPUT,
+                payload,
+            }
         });
-        let sequenced_compressed = compressible.then(|| {
-            compressed_output_frame(
-                wire::FRAME_OUTPUT_V2_LZ4,
-                &sequenced_payload,
-                &sequenced_frame,
-            )
+        let legacy_compressed = (legacy_frame.is_some()
+            && !bytes.is_empty()
+            && subscribers
+                .iter()
+                .any(|subscriber| !subscriber.v2 && subscriber.lz4))
+        .then(|| {
+            let frame = legacy_frame.as_ref().unwrap();
+            compressed_output_frame(wire::FRAME_OUTPUT_LZ4, &frame.payload, frame)
+        });
+        let sequenced_compressed = (has_v2
+            && !bytes.is_empty()
+            && subscribers
+                .iter()
+                .any(|subscriber| subscriber.v2 && subscriber.lz4))
+        .then(|| compressed_output_v2_frame(&self.id, offset, bytes))
+        .flatten();
+        let sequenced_frame = (has_v2
+            && (sequenced_compressed.is_none()
+                || subscribers
+                    .iter()
+                    .any(|subscriber| subscriber.v2 && !subscriber.lz4)))
+        .then(|| Frame {
+            kind: wire::FRAME_OUTPUT_V2,
+            payload: wire::encode_output_seq(&self.id, offset, bytes),
         });
         let senders = subscribers.clone();
         drop(subscribers);
         for subscriber in senders {
             let frame = if subscriber.v2 {
-                if subscriber.lz4 {
-                    sequenced_compressed
-                        .clone()
-                        .unwrap_or_else(|| sequenced_frame.clone())
+                if subscriber.lz4
+                    && let Some(frame) = &sequenced_compressed
+                {
+                    frame.clone()
                 } else {
-                    sequenced_frame.clone()
+                    sequenced_frame.as_ref().unwrap().clone()
                 }
-            } else if subscriber.lz4 {
-                legacy_compressed
-                    .clone()
-                    .unwrap_or_else(|| legacy_frame.clone())
+            } else if subscriber.lz4
+                && let Some(frame) = &legacy_compressed
+            {
+                frame.clone()
             } else {
-                legacy_frame.clone()
+                legacy_frame.as_ref().unwrap().clone()
             };
             if subscriber.v2 && !bytes.is_empty() {
                 let _ = subscriber.sender.try_send(frame);

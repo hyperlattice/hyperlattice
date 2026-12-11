@@ -102,7 +102,8 @@ async fn streaming_round(client: &MuxClient, lines: usize, marker: &str, burst: 
     }
     client.input(&pane, b"x\n").await.unwrap();
     let started = Instant::now();
-    let mut output = Vec::new();
+    let mut tail = Vec::with_capacity(128);
+    let mut output_bytes = 0usize;
     let mut memory_bytes = 0usize;
     let mut frames = 0usize;
     let elapsed = loop {
@@ -114,8 +115,22 @@ async fn streaming_round(client: &MuxClient, lines: usize, marker: &str, burst: 
         }
         frames += 1;
         memory_bytes += chunk.wire_bytes;
-        output.extend_from_slice(&chunk.bytes);
-        if String::from_utf8_lossy(&output).contains(marker) {
+        if std::env::var_os("HL_STREAM_BENCH_TRACE").is_some() {
+            eprintln!(
+                "chunk t={:?} offset={:?} len={} wire={}",
+                started.elapsed(),
+                chunk.offset,
+                chunk.bytes.len(),
+                chunk.wire_bytes
+            );
+        }
+        output_bytes += chunk.bytes.len();
+        tail.extend_from_slice(&chunk.bytes);
+        if tail.len() > 128 {
+            let extra = tail.len() - 128;
+            tail.drain(..extra);
+        }
+        if String::from_utf8_lossy(&tail).contains(marker) {
             break started.elapsed();
         }
     };
@@ -128,7 +143,7 @@ async fn streaming_round(client: &MuxClient, lines: usize, marker: &str, burst: 
         elapsed,
         memory_bytes,
         frames,
-        output_bytes: output.len(),
+        output_bytes,
     }
 }
 
@@ -189,6 +204,81 @@ async fn polling_round(
     }
 }
 
+async fn wait_for_capture_text(
+    client: &MuxClient,
+    pane: &hl_mux::model::PaneId,
+    session: &str,
+    marker: &str,
+) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let capture = capture(client, pane, session, None).await;
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(&capture.bytes_base64)
+            .unwrap();
+        if String::from_utf8_lossy(&decoded).contains(marker) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "missing capture text {marker}");
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+}
+
+async fn stream_baseline_round(
+    client: &MuxClient,
+    lines: usize,
+    marker: &str,
+) -> (usize, usize, usize, usize) {
+    let spawn = output_spawn(lines + 128, lines, true, false);
+    let (session, pane) = create_pane(client, "baseline-bench", spawn).await;
+    wait_for_capture_text(client, &pane, &session, "READY").await;
+    client.input(&pane, b"x\n").await.unwrap();
+    wait_for_capture_text(client, &pane, &session, marker).await;
+
+    let mut widths = Vec::new();
+    let mut compressed_wire = 0usize;
+    let mut compressed_bytes = 0usize;
+    let mut decompressed_bytes = 0usize;
+    for compressed in [false, true] {
+        let Response::Capture(baseline) = client
+            .request(Request::StreamPane {
+                pane: pane.to_string(),
+                session: Some(session.clone()),
+                compressed,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        let encoded = base64::engine::general_purpose::STANDARD
+            .decode(&baseline.bytes_base64)
+            .unwrap();
+        if compressed {
+            assert!(baseline.compressed);
+            compressed_wire = baseline.bytes_base64.len();
+            compressed_bytes = encoded.len();
+            decompressed_bytes = lz4_flex::block::decompress_size_prepended(&encoded)
+                .unwrap()
+                .len();
+        } else {
+            assert!(!baseline.compressed);
+            widths.push(baseline.bytes_base64.len());
+        }
+    }
+    let _ = client
+        .request(Request::KillSessions {
+            targets: vec![session],
+        })
+        .await;
+    (
+        widths[0],
+        compressed_wire,
+        compressed_bytes,
+        decompressed_bytes,
+    )
+}
+
 #[tokio::main]
 async fn main() {
     let lines = std::env::args()
@@ -219,6 +309,8 @@ async fn main() {
         burst,
     )
     .await;
+    let (raw_baseline, compressed_baseline, compressed_bytes, decompressed_bytes) =
+        stream_baseline_round(&client, lines, &marker).await;
     println!(
         "lines={lines} poll-interval={interval_ms}ms mode={}",
         if burst { "burst" } else { "loop" }
@@ -234,6 +326,14 @@ async fn main() {
         streamed.memory_bytes,
         polled.memory_bytes,
         polled.memory_bytes as f64 / streamed.memory_bytes.max(1) as f64
+    );
+    println!(
+        "resync-baseline raw-wire={}B compressed-wire={}B reduction={:.1}x compressed-bytes={}B decompressed={}B",
+        raw_baseline,
+        compressed_baseline,
+        raw_baseline as f64 / compressed_baseline.max(1) as f64,
+        compressed_bytes,
+        decompressed_bytes
     );
     println!(
         "frames stream={} poll-captures={} output-bytes stream={} poll-final-capture={}",
