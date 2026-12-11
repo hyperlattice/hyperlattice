@@ -48,6 +48,8 @@ pub struct Hello {
 pub struct HelloOk {
     pub protocol: u16,
     pub server: String,
+    #[serde(default)]
+    pub node: Option<NodeInfo>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -568,6 +570,23 @@ pub fn decode_input(payload: &Bytes) -> Option<(&str, Bytes)> {
     }
     let id = std::str::from_utf8(&payload[2..2 + len]).ok()?;
     Some((id, payload.slice(2 + len..)))
+}
+
+pub fn output_payload_bytes_offset(pane: &PaneId) -> usize {
+    2 + pane.as_str().len() + 8
+}
+
+pub fn encode_output_parts(pane: &PaneId, end: u64, parts: &[&[u8]]) -> Bytes {
+    let id = pane.as_str().as_bytes();
+    let bytes_len = parts.iter().map(|part| part.len()).sum::<usize>();
+    let mut out = Vec::with_capacity(2 + id.len() + 8 + bytes_len);
+    out.extend_from_slice(&(id.len() as u16).to_le_bytes());
+    out.extend_from_slice(id);
+    out.extend_from_slice(&end.to_le_bytes());
+    for part in parts {
+        out.extend_from_slice(part);
+    }
+    Bytes::from(out)
 }
 
 pub fn encode_output(pane: &PaneId, end: u64, bytes: &[u8]) -> Bytes {

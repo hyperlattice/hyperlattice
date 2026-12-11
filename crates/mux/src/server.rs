@@ -682,48 +682,54 @@ fn ansi_palette_color(index: u8) -> (u8, u8, u8) {
 }
 
 const OUTPUT_JOURNAL_BYTES: usize = 64 * 1024;
-const OUTPUT_JOURNAL_CHUNKS: usize = 256;
-
-#[derive(Clone)]
-struct OutputChunk {
-    end: u64,
-    bytes: bytes::Bytes,
-}
 
 #[derive(Default)]
 struct OutputJournal {
-    chunks: VecDeque<OutputChunk>,
-    bytes: usize,
+    bytes: VecDeque<u8>,
+    start: u64,
 }
 
 impl OutputJournal {
     fn is_empty(&self) -> bool {
-        self.chunks.is_empty()
+        self.bytes.is_empty()
     }
 
-    fn push(&mut self, end: u64, bytes: bytes::Bytes) {
-        self.bytes += bytes.len();
-        self.chunks.push_back(OutputChunk { end, bytes });
-        while self.bytes > OUTPUT_JOURNAL_BYTES || self.chunks.len() > OUTPUT_JOURNAL_CHUNKS {
-            let Some(chunk) = self.chunks.pop_front() else {
-                break;
-            };
-            self.bytes = self.bytes.saturating_sub(chunk.bytes.len());
+    fn push(&mut self, end: u64, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        let chunk_start = end.saturating_sub(bytes.len() as u64);
+        if self.bytes.is_empty() {
+            self.start = chunk_start;
+        } else if self.start + self.bytes.len() as u64 != chunk_start {
+            self.bytes.clear();
+            self.start = chunk_start;
+        }
+        self.bytes.extend(bytes.iter().copied());
+        if self.bytes.len() > OUTPUT_JOURNAL_BYTES {
+            let excess = self.bytes.len() - OUTPUT_JOURNAL_BYTES;
+            self.bytes.drain(..excess);
+            self.start += excess as u64;
         }
     }
 
-    fn since(&self, after: u64) -> Vec<OutputChunk> {
-        self.chunks
-            .iter()
-            .filter(|chunk| chunk.end > after)
-            .cloned()
-            .collect()
+    fn available_from(&self, end: u64) -> u64 {
+        if self.bytes.is_empty() {
+            end
+        } else {
+            self.start
+        }
     }
 
-    fn available_from(&self, end: u64) -> u64 {
-        self.chunks.front().map_or(end, |chunk| {
-            chunk.end.saturating_sub(chunk.bytes.len() as u64)
-        })
+    fn slices_after(&self, after: u64) -> (&[u8], &[u8]) {
+        let index = after.saturating_sub(self.start) as usize;
+        let (front, back) = self.bytes.as_slices();
+        if index < front.len() {
+            (&front[index..], back)
+        } else {
+            let back_index = index.saturating_sub(front.len());
+            (&back[back_index..], &[])
+        }
     }
 }
 
@@ -808,6 +814,10 @@ impl PaneHandle {
     /// Sends terminal output to subscribers. Callers must hold `output_lock` so
     /// stream resynchronization cannot interleave a baseline with live output.
     fn publish_output_locked(&self, end: u64, bytes: &[u8]) {
+        self.publish_output_payload_locked(wire::encode_output(&self.id, end, bytes));
+    }
+
+    fn publish_output_payload_locked(&self, payload: bytes::Bytes) {
         let mut subscribers = self.output_subscribers.lock().unwrap();
         subscribers.retain(|sender| !sender.is_closed());
         if subscribers.is_empty() {
@@ -815,7 +825,7 @@ impl PaneHandle {
         }
         let frame = Frame {
             kind: wire::FRAME_OUTPUT,
-            payload: wire::encode_output(&self.id, end, bytes),
+            payload,
         };
         let senders = subscribers.clone();
         drop(subscribers);
@@ -1622,6 +1632,7 @@ async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result
         &wire::HelloOk {
             protocol: crate::model::PROTOCOL_VERSION,
             server: env!("CARGO_PKG_VERSION").into(),
+            node: Some(state.node.clone()),
         },
     )?;
     wire::write_frame(&mut writer, &ok).await?;
@@ -2202,16 +2213,25 @@ fn spawn_process(
                 Ok(count) => count,
             };
             let output_guard = handle_for_read.output_lock.lock().unwrap();
-            let (replies, title, clipboard_copy, stream_chunk, output_end) = {
+            let subscribers_active = {
+                let mut subscribers = handle_for_read.output_subscribers.lock().unwrap();
+                subscribers.retain(|sender| !sender.is_closed());
+                !subscribers.is_empty()
+            };
+            let (replies, title, clipboard_copy, output_payload) = {
                 let mut core = read_core.lock().unwrap();
                 core.parser.process(&bytes[..count]);
-                core.output_bytes += count as u64;
-                let stream_chunk = core.stream_output.then(|| {
-                    let chunk = bytes::Bytes::copy_from_slice(&bytes[..count]);
-                    let end = core.output_bytes;
-                    core.output_journal.push(end, chunk.clone());
-                    chunk
-                });
+                let output_end = core.output_bytes + count as u64;
+                let output_payload = (core.stream_output || subscribers_active)
+                    .then(|| wire::encode_output(&pane_for_read, output_end, &bytes[..count]));
+                if core.stream_output {
+                    let offset = wire::output_payload_bytes_offset(&pane_for_read);
+                    core.output_journal.push(
+                        output_end,
+                        &output_payload.as_ref().expect("stream output payload")[offset..],
+                    );
+                }
+                core.output_bytes = output_end;
                 let callbacks = core.parser.callbacks_mut();
                 let mut replies = std::mem::take(&mut callbacks.reply_chunks);
                 if !callbacks.replies.is_empty() {
@@ -2230,18 +2250,10 @@ fn spawn_process(
                     core.cols = cols;
                     core.parser.screen_mut().set_size(rows, cols);
                 }
-                (
-                    replies,
-                    title,
-                    clipboard_copy,
-                    stream_chunk,
-                    core.output_bytes,
-                )
+                (replies, title, clipboard_copy, output_payload)
             };
-            if let Some(chunk) = stream_chunk {
-                handle_for_read.publish_output_locked(output_end, &chunk);
-            } else {
-                handle_for_read.publish_output_locked(output_end, &bytes[..count]);
+            if let Some(output_payload) = output_payload {
+                handle_for_read.publish_output_payload_locked(output_payload);
             }
             drop(output_guard);
             for reply in replies {
@@ -3861,22 +3873,23 @@ struct CaptureOptions {
     lines: Option<usize>,
 }
 
-fn replay_frame_after(pane: &PaneId, chunk: &OutputChunk, position: u64) -> Option<(u64, Frame)> {
-    if chunk.end <= position {
+fn replay_frame_after(
+    pane: &PaneId,
+    journal: &OutputJournal,
+    position: u64,
+    end: u64,
+) -> Option<Frame> {
+    if position >= end {
         return None;
     }
-    let start = chunk.end.saturating_sub(chunk.bytes.len() as u64);
-    let skip = position.saturating_sub(start).min(chunk.bytes.len() as u64) as usize;
-    if skip >= chunk.bytes.len() {
+    let (first, second) = journal.slices_after(position);
+    if first.is_empty() && second.is_empty() {
         return None;
     }
-    Some((
-        chunk.end,
-        Frame {
-            kind: wire::FRAME_OUTPUT,
-            payload: wire::encode_output(pane, chunk.end, &chunk.bytes[skip..]),
-        },
-    ))
+    Some(Frame {
+        kind: wire::FRAME_OUTPUT,
+        payload: wire::encode_output_parts(pane, end, &[first, second]),
+    })
 }
 
 fn stream_pane(
@@ -3896,24 +3909,31 @@ fn stream_pane(
     let resumed = after.is_some_and(|after| {
         after >= available_from && after <= end && (after == end || !core.output_journal.is_empty())
     });
+    let mut exact_replay_failed = false;
+    let status = core.status.clone();
+    if resumed {
+        let position = after.unwrap_or(0);
+        if let Some(frame) = replay_frame_after(&pane.id, &core.output_journal, position, end)
+            && outgoing.try_send(frame).is_err()
+        {
+            exact_replay_failed = true;
+        }
+        if matches!(status, PaneStatus::Exited(_) | PaneStatus::Closed) {
+            let eof = Frame {
+                kind: wire::FRAME_OUTPUT,
+                payload: wire::encode_output(&pane.id, end, &[]),
+            };
+            if outgoing.try_send(eof).is_err() {
+                exact_replay_failed = true;
+            }
+        }
+    }
+    let resumed = resumed && !exact_replay_failed;
     let bytes = if resumed {
         Vec::new()
     } else {
         capture_vt_limited(core.parser.screen(), false, false, None)
     };
-    if resumed {
-        let mut position = after.unwrap_or(0);
-        for chunk in core.output_journal.since(position) {
-            let Some((next, frame)) = replay_frame_after(&pane.id, &chunk, position) else {
-                continue;
-            };
-            position = next;
-            if outgoing.blocking_send(frame).is_err() {
-                break;
-            }
-        }
-    }
-    let status = core.status.clone();
     drop(core);
     drop(output_guard);
     Ok(wire::StreamPaneResult {
@@ -5673,6 +5693,33 @@ mod tests {
             assert!(std::time::Instant::now() < deadline);
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
+    }
+
+    #[test]
+    fn output_journal_keeps_a_bounded_contiguous_tail() {
+        let mut journal = OutputJournal::default();
+        journal.push(40_000, &vec![b'a'; 40_000]);
+        journal.push(80_000, &vec![b'b'; 40_000]);
+        assert_eq!(
+            journal.available_from(80_000),
+            80_000 - OUTPUT_JOURNAL_BYTES as u64
+        );
+        let after = 80_000 - 32_000;
+        let (first, second) = journal.slices_after(after);
+        assert_eq!(first.len() + second.len(), 32_000);
+        assert!(first.iter().chain(second.iter()).all(|byte| *byte == b'b'));
+    }
+
+    #[test]
+    fn output_journal_restarts_when_streaming_starts_late() {
+        let mut journal = OutputJournal::default();
+        journal.push(10, b"0123456789");
+        journal.bytes.clear();
+        journal.push(105, b"abcde");
+        assert_eq!(journal.available_from(105), 100);
+        let (first, second) = journal.slices_after(101);
+        assert_eq!(first, b"bcde");
+        assert!(second.is_empty());
     }
 
     #[test]

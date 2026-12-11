@@ -22,6 +22,7 @@ struct RemoteConnection {
     client: Arc<MuxClient>,
     session: SessionId,
     pane: hl_mux::model::PaneId,
+    node_name: Option<String>,
 }
 
 struct RemoteSharedState {
@@ -265,6 +266,7 @@ async fn connect_remote(
             client: Arc::clone(&client),
             session: session.clone(),
             pane: pane.clone(),
+            node_name: client.node().map(|node| node.name.clone()),
         };
         return Ok((
             client,
@@ -311,6 +313,7 @@ async fn connect_remote(
         client: Arc::clone(&client),
         session: created.session_id,
         pane,
+        node_name: client.node().map(|node| node.name.clone()),
     };
     Ok((client, outputs, connection, None, None))
 }
@@ -483,11 +486,19 @@ async fn remote_shell_task(
             ids = Some((connection.session.clone(), connection.pane.clone()));
         }
         shared.set_connection(connection.clone());
+        if let Some(node_name) = &connection.node_name {
+            let _ = actions.send(Action::Terminal(shell::Msg::Node {
+                pane,
+                host: node_name.clone(),
+            }));
+        }
         let _ = actions.send(Action::Terminal(shell::Msg::Connection {
             pane,
             connection: shell::PaneConnection::Live,
         }));
+        let mut exact_resumed = false;
         if let Some(baseline) = baseline {
+            exact_resumed = baseline.resumed;
             if !baseline.resumed {
                 output_position = baseline.end;
             }
@@ -498,7 +509,9 @@ async fn remote_shell_task(
                 }));
             }
         }
-        if let Some(status) = initial_status.and_then(|status| u32::try_from(status).ok()) {
+        if !exact_resumed
+            && let Some(status) = initial_status.and_then(|status| u32::try_from(status).ok())
+        {
             let _ = actions.send(Action::Terminal(shell::Msg::Exited(pane, Some(status))));
             let _ = actions.send(Action::Terminal(shell::Msg::Drained(pane)));
             break;

@@ -242,6 +242,10 @@ pub enum Msg {
         pane: PaneId,
         connection: PaneConnection,
     },
+    Node {
+        pane: PaneId,
+        host: String,
+    },
     Exited(PaneId, Option<u32>),
     Drained(PaneId),
     Bind {
@@ -1791,6 +1795,11 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
         Msg::Connection { pane, connection } => {
             if let Some(pane) = state.by_id(pane) {
                 pane.connection = connection;
+            }
+        }
+        Msg::Node { pane, host } => {
+            if let Some(pane) = state.by_id(pane) {
+                pane.host = Some(host);
             }
         }
         Msg::Exited(pane, status) => {

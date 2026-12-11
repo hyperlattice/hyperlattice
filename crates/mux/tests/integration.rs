@@ -56,6 +56,7 @@ async fn server_status_exposes_stable_node_identity() {
     let stored: hl_mux::wire::NodeInfo =
         serde_json::from_slice(&std::fs::read(temp.path().join("node.json")).unwrap()).unwrap();
     assert_eq!(stored, node);
+    assert_eq!(client.node(), Some(&stored));
 }
 
 #[tokio::test]

@@ -22,7 +22,7 @@ struct Transport {
     _child: Option<tokio::process::Child>,
 }
 
-const OUTPUT_QUEUE_FRAMES: usize = 256;
+const OUTPUT_QUEUE_FRAMES: usize = 64;
 
 struct OutputHub {
     subscribers: Mutex<Vec<mpsc::Sender<(String, u64, Bytes)>>>,
@@ -43,7 +43,7 @@ impl OutputHub {
         receiver
     }
 
-    fn send(&self, pane: &str, end: u64, bytes: Bytes) {
+    async fn send(&self, pane: &str, end: u64, bytes: Bytes) {
         let senders = {
             let mut subscribers = self.subscribers.lock().unwrap();
             subscribers.retain(|sender| !sender.is_closed());
@@ -52,8 +52,18 @@ impl OutputHub {
         if senders.is_empty() {
             return;
         }
+        let mut failed = false;
         for sender in senders {
-            let _ = sender.try_send((pane.to_owned(), end, bytes.clone()));
+            failed |= sender
+                .send((pane.to_owned(), end, bytes.clone()))
+                .await
+                .is_err();
+        }
+        if failed {
+            self.subscribers
+                .lock()
+                .unwrap()
+                .retain(|sender| !sender.is_closed());
         }
     }
 }
@@ -66,6 +76,7 @@ pub struct MuxClient {
     events: broadcast::Sender<Event>,
     outputs: Arc<OutputHub>,
     snapshots: watch::Sender<Option<Bytes>>,
+    node: Option<wire::NodeInfo>,
     _read_task: tokio::task::JoinHandle<()>,
 }
 
@@ -142,6 +153,7 @@ impl MuxClient {
         if hello.kind != wire::FRAME_HELLO_OK {
             bail!("mux server rejected the handshake");
         }
+        let hello_ok: wire::HelloOk = hello.parse_json()?;
         let pending: PendingRequests = Arc::new(Mutex::new(HashMap::new()));
         let (events, _) = broadcast::channel(256);
         let outputs = Arc::new(OutputHub::new());
@@ -180,7 +192,7 @@ impl MuxClient {
                     }
                     wire::FRAME_OUTPUT => {
                         if let Some((pane, end, bytes)) = wire::decode_output(&frame.payload) {
-                            read_outputs.send(pane, end, bytes);
+                            read_outputs.send(pane, end, bytes).await;
                         }
                     }
                     _ => {}
@@ -199,6 +211,7 @@ impl MuxClient {
             events,
             outputs,
             snapshots,
+            node: hello_ok.node,
             _read_task: read_task,
         })
     }
@@ -259,6 +272,10 @@ impl MuxClient {
 
     pub fn snapshots(&self) -> watch::Receiver<Option<Bytes>> {
         self.snapshots.subscribe()
+    }
+
+    pub fn node(&self) -> Option<&wire::NodeInfo> {
+        self.node.as_ref()
     }
 }
 
