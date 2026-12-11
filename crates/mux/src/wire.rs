@@ -989,7 +989,7 @@ mod tests {
         assert_eq!(stream, 42);
         assert_eq!(sequence, 7);
         assert_eq!(&bytes[..], b"input bytes");
-        assert!(decode_input_v2(&payload[..15]).is_none());
+        assert!(decode_input_v2(&payload.slice(..15)).is_none());
 
         let ack = encode_input_ack(7);
         assert_eq!(decode_input_ack(&ack), Some(7));
