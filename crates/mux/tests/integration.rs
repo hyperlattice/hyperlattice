@@ -6056,6 +6056,8 @@ async fn stream_pane_since_output_offset_returns_incremental_bytes() {
             compressed: true,
             since_output_offset: Some(expected_offset),
             after: None,
+            rows: None,
+            cols: None,
         })
         .await
         .unwrap()
@@ -6114,6 +6116,8 @@ async fn stream_pane_since_output_offset_returns_incremental_bytes() {
             compressed: true,
             since_output_offset: Some(pre_resize_offset - 1),
             after: None,
+            rows: None,
+            cols: None,
         })
         .await
         .unwrap()
@@ -6182,6 +6186,8 @@ async fn stream_pane_large_incremental_catchup_falls_back_when_full_capture_is_s
             compressed: true,
             since_output_offset: None,
             after: None,
+            rows: None,
+            cols: None,
         })
         .await
         .unwrap()
@@ -6196,6 +6202,8 @@ async fn stream_pane_large_incremental_catchup_falls_back_when_full_capture_is_s
             compressed: true,
             since_output_offset: Some(output_offset - 65_536),
             after: None,
+            rows: None,
+            cols: None,
         })
         .await
         .unwrap()
