@@ -11,7 +11,7 @@ use crate::server::{server_executable, server_executable_is_companion};
 use crate::wire::{MAX_CLIPBOARD_BYTES, Request, Response, SpawnRequest};
 use base64::Engine as _;
 use clap::{Args, Subcommand, ValueEnum};
-use eyre::{Result, bail, eyre};
+use eyre::{Context as _, Result, bail, eyre};
 use serde_json::json;
 use std::io::{Read as _, Write as _};
 use std::net::IpAddr;
@@ -249,6 +249,12 @@ pub enum MuxCommand {
             help = "Replay journal events after this sequence before streaming live events"
         )]
         since_seq: Option<u64>,
+        #[arg(
+            long,
+            value_name = "PATH",
+            help = "Persist the event cursor in PATH across command restarts"
+        )]
+        cursor_file: Option<PathBuf>,
         #[arg(long)]
         json: bool,
     },
@@ -274,6 +280,12 @@ pub enum MuxCommand {
             help = "Replay journal events after this sequence while waiting"
         )]
         since_seq: Option<u64>,
+        #[arg(
+            long,
+            value_name = "PATH",
+            help = "Persist the event cursor in PATH across command restarts"
+        )]
+        cursor_file: Option<PathBuf>,
         #[arg(
             long,
             value_name = "DURATION",
@@ -1143,9 +1155,10 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand, connection: ConnectionA
             all,
             kinds,
             since_seq,
+            cursor_file,
             json,
         } => {
-            if since_seq.is_some() {
+            if since_seq.is_some() || cursor_file.is_some() {
                 require_capability(&client, "event_sync").await?;
             }
             run_events_command(
@@ -1159,6 +1172,7 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand, connection: ConnectionA
                     all,
                     kinds,
                     since_seq,
+                    cursor_file,
                     json,
                 },
             )
@@ -1171,10 +1185,11 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand, connection: ConnectionA
             window,
             all,
             since_seq,
+            cursor_file,
             timeout,
             json,
         } => {
-            if since_seq.is_some() {
+            if since_seq.is_some() || cursor_file.is_some() {
                 require_capability(&client, "event_sync").await?;
             }
             let timeout_ms = timeout.as_deref().map(parse_duration_ms).transpose()?;
@@ -1185,9 +1200,10 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand, connection: ConnectionA
                 all,
                 kinds: vec![kind.clone()],
                 since_seq,
+                cursor_file,
                 json,
             };
-            let mut cursor = since_seq;
+            let (mut cursor_store, mut cursor) = event_cursor_state(&options)?;
             let mut _client = Arc::clone(&client);
             let mut events = subscribe_event_stream(&_client, &options, cursor).await?;
             let wait = async {
@@ -1212,10 +1228,16 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand, connection: ConnectionA
                             continue;
                         }
                     };
-                    if event.sequence != 0 {
-                        cursor = Some(event.sequence);
-                    } else if let Some(latest) = sync_latest_sequence(&event) {
-                        cursor = Some(latest);
+                    let next_cursor = if event.sequence != 0 {
+                        Some(event.sequence)
+                    } else {
+                        sync_latest_sequence(&event)
+                    };
+                    if let Some(next_cursor) = next_cursor {
+                        cursor = Some(next_cursor);
+                        if let Some(store) = cursor_store.as_mut() {
+                            store.record(next_cursor)?;
+                        }
                     }
                     if event.kind == "sync_reset" {
                         bail!("mux event journal no longer retains the requested cursor");
@@ -1231,6 +1253,9 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand, connection: ConnectionA
                         )
                     {
                         continue;
+                    }
+                    if let Some(store) = cursor_store.as_mut() {
+                        store.flush()?;
                     }
                     print_mux_event(&event, json)?;
                     return Ok(true);
@@ -1636,6 +1661,7 @@ struct EventsCommandOptions {
     all: bool,
     kinds: Vec<String>,
     since_seq: Option<u64>,
+    cursor_file: Option<PathBuf>,
     json: bool,
 }
 
@@ -1650,6 +1676,106 @@ fn sync_latest_sequence(event: &crate::model::Event) -> Option<u64> {
         return None;
     }
     event.data.get("latest_sequence")?.as_u64()
+}
+
+struct EventCursorStore {
+    path: PathBuf,
+    cursor: Option<u64>,
+    dirty: bool,
+    flushed_once: bool,
+    last_write: std::time::Instant,
+}
+
+impl EventCursorStore {
+    fn open(path: PathBuf) -> Result<Self> {
+        let cursor = match std::fs::read_to_string(&path) {
+            Ok(contents) => Some(
+                contents
+                    .trim()
+                    .parse::<u64>()
+                    .with_context(|| format!("invalid mux event cursor in {}", path.display()))?,
+            ),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("could not read mux event cursor {}", path.display())
+                });
+            }
+        };
+        Ok(Self {
+            path,
+            cursor,
+            dirty: false,
+            flushed_once: false,
+            last_write: std::time::Instant::now(),
+        })
+    }
+
+    fn record(&mut self, sequence: u64) -> Result<()> {
+        if self.cursor.is_some_and(|cursor| cursor >= sequence) {
+            return Ok(());
+        }
+        self.cursor = Some(sequence);
+        self.dirty = true;
+        if !self.flushed_once || self.last_write.elapsed() >= std::time::Duration::from_millis(50) {
+            self.flush()?;
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        if !self.dirty {
+            return Ok(());
+        }
+        let Some(sequence) = self.cursor else {
+            return Ok(());
+        };
+        let file_name = self
+            .path
+            .file_name()
+            .ok_or_else(|| eyre!("mux event cursor path has no file name"))?;
+        let temporary = self.path.with_file_name(format!(
+            ".{}.{}.tmp",
+            file_name.to_string_lossy(),
+            std::process::id()
+        ));
+        std::fs::write(&temporary, format!("{sequence}\n")).map_err(|error| {
+            eyre!(
+                "could not write mux event cursor {}: {error}",
+                temporary.display()
+            )
+        })?;
+        std::fs::rename(&temporary, &self.path).map_err(|error| {
+            eyre!(
+                "could not replace mux event cursor {}: {error}",
+                self.path.display()
+            )
+        })?;
+        self.dirty = false;
+        self.flushed_once = true;
+        self.last_write = std::time::Instant::now();
+        Ok(())
+    }
+}
+
+impl Drop for EventCursorStore {
+    fn drop(&mut self) {
+        let _ = self.flush();
+    }
+}
+
+fn event_cursor_state(
+    options: &EventsCommandOptions,
+) -> Result<(Option<EventCursorStore>, Option<u64>)> {
+    let store = options
+        .cursor_file
+        .clone()
+        .map(EventCursorStore::open)
+        .transpose()?;
+    let cursor = options
+        .since_seq
+        .or_else(|| store.as_ref().and_then(|store| store.cursor));
+    Ok((store, cursor))
 }
 
 async fn subscribe_event_stream(
@@ -1706,7 +1832,7 @@ async fn run_events_command(
     options: EventsCommandOptions,
 ) -> Result<()> {
     let mut _client = initial_client;
-    let mut cursor = options.since_seq;
+    let (mut cursor_store, mut cursor) = event_cursor_state(&options)?;
     let mut events = subscribe_event_stream(&_client, &options, cursor).await?;
     loop {
         let interruption = loop {
@@ -1718,10 +1844,16 @@ async fn run_events_command(
             if event.kind == "mux_disconnected" {
                 break "disconnected";
             }
-            if event.sequence != 0 {
-                cursor = Some(event.sequence);
-            } else if let Some(latest) = sync_latest_sequence(&event) {
-                cursor = Some(latest);
+            let next_cursor = if event.sequence != 0 {
+                Some(event.sequence)
+            } else {
+                sync_latest_sequence(&event)
+            };
+            if let Some(next_cursor) = next_cursor {
+                cursor = Some(next_cursor);
+                if let Some(store) = cursor_store.as_mut() {
+                    store.record(next_cursor)?;
+                }
             }
             if !event.kind.starts_with("sync_")
                 && (!event_id_matches(
@@ -2403,6 +2535,22 @@ mod tests {
     use crate::server::run_server;
     use crate::wire::SpawnRequest;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn event_cursor_store_round_trips_without_moving_backwards() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("events.cursor");
+        let mut store = EventCursorStore::open(path.clone()).unwrap();
+        assert_eq!(store.cursor, None);
+        store.record(7).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "7\n");
+        store.record(5).unwrap();
+        store.record(8).unwrap();
+        store.flush().unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "8\n");
+        let reopened = EventCursorStore::open(path).unwrap();
+        assert_eq!(reopened.cursor, Some(8));
+    }
 
     #[tokio::test]
     async fn large_labelled_input_round_trips() {

@@ -4619,6 +4619,68 @@ async fn event_subscription_uses_cursor_for_delta_replay() {
 }
 
 #[tokio::test]
+async fn event_subscription_replay_preserves_compressed_batch_order() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("journal-compressed-replay".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    for index in 0..80 {
+        client
+            .request(Request::Rename {
+                target: session.clone(),
+                session: None,
+                kind: Some("session".into()),
+                label: Some(format!("compressed-replay-{index:02}")),
+            })
+            .await
+            .unwrap();
+    }
+
+    let mut events = client.events();
+    client
+        .request(Request::SubscribeEvents {
+            session: Some(session),
+            pane: None,
+            window: None,
+            all: false,
+            kinds: vec!["session_renamed".into()],
+            since_seq: Some(0),
+        })
+        .await
+        .unwrap();
+    let mut labels = Vec::new();
+    let mut previous_sequence = 0;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        assert!(Instant::now() < deadline, "missing compressed replay");
+        let event = tokio::time::timeout(Duration::from_millis(250), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if event.kind == "session_renamed" {
+            assert!(event.sequence > previous_sequence);
+            previous_sequence = event.sequence;
+            labels.push(event.data["label"].as_str().unwrap().to_owned());
+        } else if event.kind == "sync_caught_up" {
+            assert_eq!(event.data["replayed"], serde_json::json!(80));
+            break;
+        }
+    }
+    assert_eq!(labels.len(), 80);
+    assert_eq!(labels[0], "compressed-replay-00");
+    assert_eq!(labels[79], "compressed-replay-79");
+}
+
+#[tokio::test]
 async fn event_journal_survives_server_restart() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().to_path_buf();

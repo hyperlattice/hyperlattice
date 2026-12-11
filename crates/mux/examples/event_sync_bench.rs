@@ -46,11 +46,13 @@ fn main() {
 
     let journal_region = Region::new(GLOBAL);
     let mut journal = EventJournal::in_memory();
+    let publish_start = Instant::now();
     for index in 0..total_events {
         journal
             .publish(event(index, &session, &window, &panes))
             .unwrap();
     }
+    let publish_time = publish_start.elapsed();
     let bounded_live = live_bytes(&journal_region);
     let latest = journal.latest_sequence();
     let cursor = latest - replay_events as u64;
@@ -117,6 +119,11 @@ fn main() {
         .collect();
     let raw_batch_bytes: usize = frames.iter().map(|frame| frame.payload.len() + 5).sum();
     let compressed = encode_event_batch_zstd(&frames).unwrap();
+    println!(
+        "event_journal_publish: events={total_events} total={publish_time:?} per_event={:?} throughput={:.0}/s",
+        publish_time / total_events as u32,
+        total_events as f64 / publish_time.as_secs_f64(),
+    );
     println!(
         "event_batch_zstd: events={} raw_bytes={raw_batch_bytes} compressed_bytes={} payload_reduction={:.1}x",
         frames.len(),
