@@ -2392,10 +2392,8 @@ fn records_since<T: DeserializeOwned>(
         std::fs::File::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
     file.seek(SeekFrom::Start(start))
         .map_err(|error| format!("{}: {error}", path.display()))?;
-    let remaining = file
-        .metadata()
-        .map(|metadata| metadata.len().saturating_sub(start))
-        .unwrap_or(0);
+    let length = file.metadata().map(|metadata| metadata.len()).unwrap_or(0);
+    let remaining = length.saturating_sub(start);
     let capacity = usize::try_from(remaining.clamp(4 * 1024, 64 * 1024)).unwrap_or(64 * 1024);
     let mut reader = BufReader::with_capacity(capacity, file);
     let mut committed = start;
@@ -2418,7 +2416,7 @@ fn records_since<T: DeserializeOwned>(
             break;
         }
     }
-    Ok((committed, completed))
+    Ok((committed, completed || committed == length))
 }
 
 fn ascii_bytes_equal(left: u8, right: u8) -> bool {
@@ -3752,6 +3750,26 @@ mod tests {
         assert_eq!(chunk.events.len(), turn_events as usize);
         assert!(!chunk.speculative_tail);
         assert!(chunk.has_more);
+
+        let final_chunk =
+            load_cached_forward_page(&source, &cache_dir, true, second_cursor, turn_events as u32)
+                .unwrap();
+        assert_eq!(final_chunk.events.len(), turn_events as usize + 1);
+        assert!(!final_chunk.has_more);
+        assert!(final_chunk.speculative_tail);
+        assert!(
+            final_chunk
+                .events
+                .iter()
+                .any(|event| matches!(event, AgentEvent::TurnEnded(StopReason::EndTurn)))
+        );
+        let final_cursor = HistoryCursor {
+            seq: final_chunk.next_seq,
+            hash: final_chunk.cursor_hash,
+        };
+        let rest = load_cached_forward_page(&source, &cache_dir, true, final_cursor, 100).unwrap();
+        assert!(!rest.has_more);
+        assert!(rest.events.is_empty());
     }
 
     #[test]
