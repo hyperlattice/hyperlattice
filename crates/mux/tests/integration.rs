@@ -108,6 +108,38 @@ async fn pane_size(client: &MuxClient, session: &str, pane: &str) -> (u16, u16) 
 }
 
 #[tokio::test]
+async fn stream_attach_empty_target_uses_the_sole_sessions_active_pane() {
+    let (_temp, client) = server_client().await;
+    assert!(client.supports_capability(hl_mux::wire::CAPABILITY_STREAM_ATTACH));
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: None,
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response")
+    };
+    let Response::Capture(capture) = client
+        .request(Request::StreamPane {
+            pane: String::new(),
+            session: None,
+            rows: Some(24),
+            cols: Some(80),
+            compressed: false,
+            after: None,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected stream response")
+    };
+    assert_eq!(capture.pane, created.pane_ids[0]);
+}
+
+#[tokio::test]
 async fn smallest_resize_policy_uses_the_smallest_attached_client() {
     let listen = ListenOptions {
         resize_policy: ResizePolicy::Smallest,

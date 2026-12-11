@@ -4,7 +4,7 @@ use crate::paths::Paths;
 use crate::shell_flow::ShellFlow;
 use crate::terminal as shell;
 use hl_mux::client::{MuxClient, OutputChunk};
-use hl_mux::model::{PaneId, PaneStatus, SessionId, SessionInspection};
+use hl_mux::model::{PaneId, PaneStatus, SessionInspection};
 use hl_mux::wire::{Request, Response, SpawnRequest};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -53,7 +53,6 @@ fn endpoint_host(host: &str) -> &str {
 #[derive(Clone)]
 struct RemoteConnection {
     client: Arc<MuxClient>,
-    session: SessionId,
     pane: hl_mux::model::PaneId,
 }
 
@@ -161,7 +160,7 @@ impl RemoteShell {
                     .client
                     .request(Request::ResizePane {
                         pane: connection.pane.to_string(),
-                        session: Some(connection.session.to_string()),
+                        session: None,
                         rows,
                         cols,
                     })
@@ -181,7 +180,7 @@ impl RemoteShell {
                     .client
                     .request(Request::ClosePanes {
                         targets: vec![connection.pane.to_string()],
-                        session: Some(connection.session.to_string()),
+                        session: None,
                     })
                     .await;
             });
@@ -255,8 +254,8 @@ enum RemoteInitialOutput {
 
 async fn stream_existing_pane(
     client: &Arc<MuxClient>,
-    session: &SessionId,
-    pane: &hl_mux::model::PaneId,
+    session: Option<&str>,
+    pane_target: &str,
     rows: u16,
     cols: u16,
     after: Option<u64>,
@@ -268,8 +267,8 @@ async fn stream_existing_pane(
 )> {
     let Response::Capture(baseline) = client
         .request(Request::StreamPane {
-            pane: pane.to_string(),
-            session: Some(session.to_string()),
+            pane: pane_target.to_owned(),
+            session: session.map(str::to_owned),
             rows: Some(rows),
             cols: Some(cols),
             compressed: true,
@@ -293,8 +292,7 @@ async fn stream_existing_pane(
     };
     let connection = RemoteConnection {
         client: Arc::clone(client),
-        session: session.clone(),
-        pane: pane.clone(),
+        pane: baseline.pane.clone(),
     };
     Ok((connection, Some(initial), baseline.output_offset, status))
 }
@@ -341,18 +339,17 @@ async fn inspect_session_for_attach(
     }
 }
 
-fn canonical_mux_id(target: &str, prefix: &str) -> bool {
-    target
-        .strip_prefix(prefix)
-        .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
-}
-
-fn direct_attach_ids(session_target: &str) -> Option<(SessionId, PaneId)> {
-    let (session, pane) = session_target.split_once('/')?;
-    if !canonical_mux_id(session, "session:") || !canonical_mux_id(pane, "pane:") {
-        return None;
+fn attach_stream_targets(session_target: &str) -> eyre::Result<(Option<String>, String)> {
+    let mut parts = session_target.split('/');
+    let session = parts.next().unwrap_or("");
+    let pane = parts.next();
+    if parts.next().is_some() || pane == Some("") {
+        eyre::bail!("invalid remote pane target; use <session>/<pane>");
     }
-    Some((session.parse().ok()?, pane.parse().ok()?))
+    Ok((
+        (!session.is_empty()).then(|| session.to_owned()),
+        pane.unwrap_or("").to_owned(),
+    ))
 }
 
 fn select_attach_pane(
@@ -399,7 +396,7 @@ fn select_attach_pane(
 async fn connect_remote(
     host: &str,
     cwd: Option<&PathBuf>,
-    ids: Option<&(SessionId, hl_mux::model::PaneId)>,
+    ids: Option<&hl_mux::model::PaneId>,
     after: Option<u64>,
     shared: &Arc<RemoteShared>,
     paths: &Paths,
@@ -433,24 +430,45 @@ async fn connect_remote(
     };
     let outputs = client.outputs();
     let (rows, cols) = shared.size();
-    if let Some((session, pane)) = ids {
+    if let Some(pane) = ids {
         let (connection, initial, output_offset, status) =
-            stream_existing_pane(&client, session, pane, rows, cols, after).await?;
+            stream_existing_pane(&client, None, pane.as_str(), rows, cols, after).await?;
         return Ok((client, outputs, connection, initial, output_offset, status));
     }
 
     if let Some(session_target) = attach_session {
         let session_target = session_target.to_owned();
-        if let Some((session, pane)) = direct_attach_ids(&session_target) {
-            let (connection, initial, output_offset, status) =
-                stream_existing_pane(&client, &session, &pane, rows, cols, after).await?;
+        let (session, pane_target) = attach_stream_targets(&session_target)?;
+        if client.supports_capability(hl_mux::wire::CAPABILITY_STREAM_ATTACH) {
+            let streamed =
+                stream_existing_pane(&client, session.as_deref(), &pane_target, rows, cols, after)
+                    .await;
+            let streamed = match streamed {
+                Err(error) if error.to_string().contains("specify a session") => {
+                    match inspect_session_for_attach(&client, session.as_deref().unwrap_or(""))
+                        .await
+                    {
+                        Err(choice_error) => Err(choice_error),
+                        Ok(_) => Err(error),
+                    }
+                }
+                other => other,
+            };
+            let (connection, initial, output_offset, status) = streamed?;
             return Ok((client, outputs, connection, initial, output_offset, status));
         }
         let inspection_target = session_target.split('/').next().unwrap_or("");
         let inspection = inspect_session_for_attach(&client, inspection_target).await?;
         let pane = select_attach_pane(&inspection, &session_target)?;
-        let (connection, initial, output_offset, status) =
-            stream_existing_pane(&client, &inspection.session.id, &pane, rows, cols, after).await?;
+        let (connection, initial, output_offset, status) = stream_existing_pane(
+            &client,
+            Some(inspection.session.id.as_str()),
+            pane.as_str(),
+            rows,
+            cols,
+            after,
+        )
+        .await?;
         return Ok((client, outputs, connection, initial, output_offset, status));
     }
 
@@ -485,7 +503,6 @@ async fn connect_remote(
         .ok_or_else(|| eyre::eyre!("remote mux did not create a pane"))?;
     let connection = RemoteConnection {
         client: Arc::clone(&client),
-        session: created.session_id,
         pane,
     };
     Ok((client, outputs, connection, None, Some(0), None))
@@ -625,7 +642,7 @@ async fn resync_remote(
         Duration::from_secs(2),
         client.request(Request::StreamPane {
             pane: connection.pane.to_string(),
-            session: Some(connection.session.to_string()),
+            session: None,
             rows: None,
             cols: None,
             compressed: true,
@@ -666,7 +683,7 @@ async fn inspect_exit_status(
         Duration::from_secs(1),
         client.request(Request::InspectPane {
             target: connection.pane.to_string(),
-            session: Some(connection.session.to_string()),
+            session: None,
             since_revision: None,
         }),
     )
@@ -691,7 +708,7 @@ async fn remote_shell_task(
     shared: Arc<RemoteShared>,
     flow: Arc<ShellFlow>,
 ) {
-    let mut ids: Option<(SessionId, hl_mux::model::PaneId)> = None;
+    let mut ids: Option<hl_mux::model::PaneId> = None;
     let attach_mode = split_attach_host(&host).is_some();
     let stream_position = Arc::new(AtomicU64::new(0));
     let mut reconnect_delay = Duration::from_millis(100);
@@ -765,7 +782,7 @@ async fn remote_shell_task(
         reconnect_delay = Duration::from_millis(100);
         initial_connect_delay = Duration::from_millis(500);
         if ids.is_none() {
-            ids = Some((connection.session.clone(), connection.pane.clone()));
+            ids = Some(connection.pane.clone());
         }
         shared.set_connection(connection.clone());
         let reset_stream_position = matches!(baseline, Some(RemoteInitialOutput::Resync(_)));
@@ -871,7 +888,7 @@ mod tests {
         let other = PaneId::new();
         let inspection = SessionInspection {
             session: SessionInfo {
-                id: SessionId::new(),
+                id: hl_mux::model::SessionId::new(),
                 label: None,
                 windows: 1,
                 panes: 2,
@@ -905,19 +922,22 @@ mod tests {
     }
 
     #[test]
-    fn direct_attach_ids_only_accept_full_session_and_pane_ids() {
-        let session = SessionId::new();
-        let pane = PaneId::new();
+    fn attach_stream_targets_parse_optional_session_and_pane() {
+        assert_eq!(attach_stream_targets("").unwrap(), (None, String::new()));
         assert_eq!(
-            direct_attach_ids(&format!("{session}/{pane}")),
-            Some((session.clone(), pane.clone()))
+            attach_stream_targets("abc123").unwrap(),
+            (Some("abc123".into()), String::new())
         );
-        assert_eq!(direct_attach_ids(&format!("{session}")), None);
         assert_eq!(
-            direct_attach_ids(&format!("{}/{}", session.short(), pane.short())),
-            None
+            attach_stream_targets("abc123/def456").unwrap(),
+            (Some("abc123".into()), "def456".into())
         );
-        assert_eq!(direct_attach_ids(&format!("{session}/{pane}/extra")), None);
+        assert_eq!(
+            attach_stream_targets("/def456").unwrap(),
+            (None, "def456".into())
+        );
+        assert!(attach_stream_targets("abc123/").is_err());
+        assert!(attach_stream_targets("abc123/def456/extra").is_err());
     }
 
     #[test]
@@ -1163,7 +1183,6 @@ mod tests {
         };
         let connection = RemoteConnection {
             client: Arc::clone(&client),
-            session: created.session_id,
             pane: created.pane_ids[0].clone(),
         };
         tokio::time::sleep(Duration::from_millis(500)).await;

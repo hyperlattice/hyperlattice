@@ -3475,6 +3475,7 @@ impl ServerState {
             "node_identity".into(),
             "session_restore".into(),
             wire::CAPABILITY_CONDITIONAL_SESSION_LISTS.into(),
+            wire::CAPABILITY_STREAM_ATTACH.into(),
             "conditional_session_inspection".into(),
             "conditional_clipboard".into(),
             "conditional_automation_lists".into(),
@@ -4040,6 +4041,7 @@ where
         wire::CAPABILITY_STREAM_RESUME.into(),
         wire::CAPABILITY_STREAM_BINARY.into(),
         wire::CAPABILITY_CONDITIONAL_SESSION_LISTS.into(),
+        wire::CAPABILITY_STREAM_ATTACH.into(),
     ];
     if tailscale_auth {
         server_capabilities.push(wire::CAPABILITY_TAILSCALE_AUTH.into());
@@ -6922,7 +6924,9 @@ fn stream_pane(
 ) -> Result<wire::CaptureResult> {
     let resize = outgoing.rows.zip(outgoing.cols);
     let client_id = outgoing.id.clone();
-    let pane = resolve_pane(state, Some(pane_target), session_target)?;
+    let pane_target = (!pane_target.is_empty()).then_some(pane_target);
+    let session_target = session_target.filter(|target| !target.is_empty());
+    let pane = resolve_pane(state, pane_target, session_target)?;
     ensure_output_flusher(&pane);
     let output_guard = pane.output_lock.lock().unwrap();
     pane.flush_output_batch_locked();
