@@ -2080,12 +2080,18 @@ async fn doctor(paths: &Paths, json: bool, fix: bool) -> Result<()> {
     Ok(())
 }
 
+async fn probe_server(root: &std::path::Path) -> Option<ServerStatus> {
+    let client = MuxClient::connect_root(root, false).await.ok()?;
+    match client.request(Request::ServerStatus).await {
+        Ok(Response::ServerStatus(status)) => Some(status),
+        _ => None,
+    }
+}
+
 async fn wait_for_server(root: &std::path::Path) -> Result<ServerStatus> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
-        if let Ok(client) = MuxClient::connect_root(root, false).await
-            && let Ok(Response::ServerStatus(status)) = client.request(Request::ServerStatus).await
-        {
+        if let Some(status) = probe_server(root).await {
             return Ok(status);
         }
         if std::time::Instant::now() >= deadline {
@@ -2102,7 +2108,10 @@ async fn start(paths: &Paths, args: &DaemonRunArgs) -> Result<()> {
     }
     #[cfg(target_os = "macos")]
     {
-        start_launchd(paths, args)?;
+        let running = probe_server(&paths.data.join("mux")).await.is_some();
+        if !running || !launchd_plist_current(paths, args)? {
+            start_launchd(paths, args)?;
+        }
     }
     #[cfg(not(target_os = "macos"))]
     {
