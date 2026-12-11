@@ -945,7 +945,7 @@ fn normalize_spawn_requirement(value: &str) -> Result<String, String> {
     {
         return Err(format!("invalid spawn requirement `{value}`"));
     }
-    Ok(tag.to_owned())
+    Ok(format!("{kind}={tag}"))
 }
 
 fn parse_spawn_target(arg: Option<&str>) -> Result<(Option<String>, Option<String>), String> {
@@ -3576,11 +3576,14 @@ mod tests {
         );
         assert_eq!(
             parse_spawn_target(Some("--node auto --require tag:gpu --require heavy vim")).unwrap(),
-            (Some("auto:gpu,heavy".into()), Some("vim".into()))
+            (Some("auto:tag=gpu,tag=heavy".into()), Some("vim".into()))
         );
         assert_eq!(
-            parse_spawn_target(Some("--node=auto:gpu --require=os:linux")).unwrap(),
-            (Some("auto:gpu,linux".into()), None)
+            parse_spawn_target(Some(
+                "--node=auto:gpu --require=os:linux --require arch:arm64"
+            ))
+            .unwrap(),
+            (Some("auto:gpu,os=linux,arch=arm64".into()), None)
         );
         assert!(parse_spawn_target(Some("--node auto:")).is_err());
         assert!(parse_spawn_target(Some("--node auto:gpu,")).is_err());

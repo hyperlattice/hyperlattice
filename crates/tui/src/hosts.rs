@@ -670,6 +670,25 @@ pub struct AutoNodeSelection {
 
 const AUTO_NODE_CACHE_MAX_AGE_SECONDS: i64 = 300;
 
+fn node_matches_auto_constraints(node: &NodeInfo, requirements: &str) -> bool {
+    requirements
+        .split(',')
+        .map(str::trim)
+        .filter(|requirement| !requirement.is_empty())
+        .all(|requirement| {
+            let (kind, value) = requirement
+                .split_once('=')
+                .or_else(|| requirement.split_once(':'))
+                .unwrap_or(("tag", requirement));
+            match kind {
+                "tag" => node.tags.iter().any(|tag| tag.eq_ignore_ascii_case(value)),
+                "os" => node.os.eq_ignore_ascii_case(value),
+                "arch" => node.arch.eq_ignore_ascii_case(value),
+                _ => false,
+            }
+        })
+}
+
 fn local_auto_node(fresh: bool) -> AutoNodeSelection {
     AutoNodeSelection {
         host: None,
@@ -693,17 +712,10 @@ pub fn select_auto_node(paths: &Paths, required_tag: Option<&str>) -> AutoNodeSe
         .filter(|report| report.online)
         .filter(|report| {
             required_tag.is_none_or(|required| {
-                report.node.as_ref().is_some_and(|node| {
-                    required
-                        .split(',')
-                        .map(str::trim)
-                        .filter(|tag| !tag.is_empty())
-                        .all(|required| {
-                            node.tags
-                                .iter()
-                                .any(|node_tag| node_tag.eq_ignore_ascii_case(required))
-                        })
-                })
+                report
+                    .node
+                    .as_ref()
+                    .is_some_and(|node| node_matches_auto_constraints(node, required))
             })
         })
         .filter(|report| {
@@ -1828,6 +1840,23 @@ mod tests {
             select_auto_node(&paths, Some("gpu,heavy")).host.as_deref(),
             Some("gpu-heavy")
         );
+        assert_eq!(
+            select_auto_node(&paths, Some("os=linux")).host.as_deref(),
+            Some("gpu-only")
+        );
+        assert_eq!(
+            select_auto_node(&paths, Some("arch=x86_64"))
+                .host
+                .as_deref(),
+            Some("gpu-only")
+        );
+        assert_eq!(
+            select_auto_node(&paths, Some("tag=heavy,os=linux,arch=x86_64"))
+                .host
+                .as_deref(),
+            Some("gpu-heavy")
+        );
+        assert!(select_auto_node(&paths, Some("os=macos")).constraint_missing);
     }
 
     #[test]

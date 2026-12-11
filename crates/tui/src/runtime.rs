@@ -1198,7 +1198,7 @@ fn shell_operation(
                     let tag = required_tag.unwrap_or_default();
                     let _ = actions.send(Action::Terminal(shell::Msg::Exited(pane, None)));
                     return Some(format!(
-                        "No fresh online node advertises tag `{tag}`; run `hyperlattice nodes` and retry"
+                        "No fresh online node satisfies `{tag}`; run `hyperlattice nodes` and retry"
                     ));
                 }
                 if selection.host.is_none()
