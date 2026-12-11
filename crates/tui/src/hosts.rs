@@ -72,6 +72,11 @@ pub enum HostsCommand {
         json: bool,
         #[arg(long, help = "Only show peers currently online")]
         online: bool,
+        #[arg(
+            long,
+            help = "Register discovered peers for tokenless Tailscale-authenticated mux access"
+        )]
+        add: bool,
     },
 }
 
@@ -554,7 +559,38 @@ fn tailscale_binary() -> std::path::PathBuf {
     "tailscale".into()
 }
 
-fn discover_tailscale(json: bool, online_only: bool) -> Result<()> {
+fn add_tailscale_peers(paths: &Paths, peers: &[TailscalePeer]) -> Result<(usize, usize, usize)> {
+    let mut hosts = load(paths)?;
+    let mut added = 0_usize;
+    let mut already_registered = 0_usize;
+    let mut skipped = 0_usize;
+    for peer in peers {
+        let Some(endpoint) = &peer.suggested_endpoint else {
+            skipped += 1;
+            continue;
+        };
+        if hosts.contains_key(&peer.registry_name) {
+            already_registered += 1;
+            continue;
+        }
+        hosts.insert(
+            peer.registry_name.clone(),
+            RemoteHost {
+                name: peer.registry_name.clone(),
+                endpoint: endpoint.clone(),
+                token: None,
+                tailscale: true,
+            },
+        );
+        added += 1;
+    }
+    if added > 0 {
+        save(paths, &hosts)?;
+    }
+    Ok((added, already_registered, skipped))
+}
+
+fn discover_tailscale(paths: &Paths, json: bool, online_only: bool, add: bool) -> Result<()> {
     let binary = tailscale_binary();
     let output = std::process::Command::new(&binary)
         .args(["status", "--json"])
@@ -575,8 +611,18 @@ fn discover_tailscale(json: bool, online_only: bool) -> Result<()> {
     if online_only {
         peers.retain(|peer| peer.online);
     }
+    let (added, already_registered, skipped) = if add {
+        add_tailscale_peers(paths, &peers)?
+    } else {
+        (0, 0, 0)
+    };
     if json {
         println!("{}", serde_json::to_string_pretty(&peers)?);
+        if add {
+            eprintln!(
+                "registered {added} Tailscale peer(s); {already_registered} already registered, {skipped} skipped"
+            );
+        }
         return Ok(());
     }
     println!("NAME	STATUS	OS	TAILSCALE IPS	SUGGESTED ENDPOINT");
@@ -594,9 +640,13 @@ fn discover_tailscale(json: bool, online_only: bool) -> Result<()> {
             peer.suggested_endpoint.as_deref().unwrap_or("-"),
         );
     }
-    if !peers.is_empty() {
+    if add {
         println!(
-            "Register a peer with `hyperlattice hosts add NAME ENDPOINT --token TOKEN`, or `--tailscale` when that peer uses --tailscale-auth."
+            "registered {added} Tailscale peer(s); {already_registered} already registered, {skipped} skipped"
+        );
+    } else if !peers.is_empty() {
+        println!(
+            "Register peers with `hyperlattice hosts discover --add` for Tailscale-authenticated access, or `hyperlattice hosts add NAME ENDPOINT --token TOKEN`."
         );
     }
     Ok(())
@@ -1145,7 +1195,9 @@ pub async fn run(paths: &Paths, command: HostsCommand) -> Result<()> {
                 host_sessions(paths, json, timeout, jobs, !no_autostart).await?;
             }
         }
-        HostsCommand::Discover { json, online } => discover_tailscale(json, online)?,
+        HostsCommand::Discover { json, online, add } => {
+            discover_tailscale(paths, json, online, add)?;
+        }
     }
     Ok(())
 }
@@ -1324,6 +1376,44 @@ mod tests {
             Some("tcp://100.64.0.2:7411")
         );
         assert_eq!(peers[1].tags, vec!["tag:server"]);
+    }
+
+    #[test]
+    fn tailscale_discover_add_registers_tokenless_peers_once() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config: temp.path().join("config"),
+            data: temp.path().join("data"),
+        };
+        let peers = vec![
+            TailscalePeer {
+                name: "Workbox 2".into(),
+                registry_name: "workbox-2".into(),
+                dns_name: None,
+                os: Some("macos".into()),
+                online: true,
+                ips: vec!["100.64.0.2".into()],
+                tags: Vec::new(),
+                suggested_endpoint: Some("tcp://100.64.0.2:7411".into()),
+            },
+            TailscalePeer {
+                name: "endpointless".into(),
+                registry_name: "endpointless".into(),
+                dns_name: None,
+                os: None,
+                online: true,
+                ips: Vec::new(),
+                tags: Vec::new(),
+                suggested_endpoint: None,
+            },
+        ];
+        assert_eq!(add_tailscale_peers(&paths, &peers).unwrap(), (1, 0, 1));
+        assert_eq!(add_tailscale_peers(&paths, &peers).unwrap(), (0, 1, 1));
+        let host = resolve(&paths, "workbox-2").unwrap();
+        assert_eq!(host.endpoint, "tcp://100.64.0.2:7411");
+        assert_eq!(host.token, None);
+        assert!(host.tailscale);
+        assert!(resolve(&paths, "endpointless").is_err());
     }
 
     #[test]
