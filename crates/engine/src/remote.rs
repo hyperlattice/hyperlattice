@@ -22,7 +22,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, Semaphore, broadcast, mpsc};
 use uuid::Uuid;
 
-pub const REMOTE_ENGINE_PROTOCOL: u16 = 8;
+pub const REMOTE_ENGINE_PROTOCOL: u16 = 9;
 pub const MAX_REMOTE_FRAME: usize = 96 * 1024 * 1024;
 pub const DEFAULT_REMOTE_ENGINE_PORT: u16 = 7412;
 pub const DEFAULT_MUX_PROXY_ADDRESS: &str = "127.0.0.1:7411";
@@ -97,6 +97,7 @@ pub enum EngineServerFrame {
         load: NodeLoad,
         sessions: Vec<NodeSessionSummary>,
         snapshot: Option<hl_core::Snapshot>,
+        epoch: Option<u64>,
     },
     Event {
         seq: u64,
@@ -123,6 +124,7 @@ enum EngineServerFrameRef<'a> {
         load: &'a NodeLoad,
         sessions: &'a [NodeSessionSummary],
         snapshot: Option<&'a hl_core::Snapshot>,
+        epoch: Option<u64>,
     },
     Event {
         seq: u64,
@@ -622,6 +624,9 @@ impl Journal {
         }
         if let Some(storage) = &mut self.storage {
             storage.append(entry.seq, &entry.frame)?;
+            if replaces_state {
+                storage.flush()?;
+            }
         }
         self.push_in_memory(entry, replaces_state);
         if self
@@ -880,6 +885,7 @@ struct Hub {
     token: String,
     node: NodeId,
     node_name: String,
+    epoch: u64,
     next_seq: AtomicU64,
     journal: RwLock<Journal>,
     broadcast: broadcast::Sender<u64>,
@@ -1292,6 +1298,7 @@ async fn serve_remote_engine_inner(
         token,
         node,
         node_name,
+        epoch: uuid::Uuid::new_v4().as_u128() as u64,
         next_seq: AtomicU64::new(next_seq),
         journal: RwLock::new(journal),
         broadcast,
@@ -2569,6 +2576,7 @@ async fn write_client(
             load: hub.load(),
             sessions: hub.session_summaries(),
             snapshot: control_snapshot.then(|| hub.snapshot()),
+            epoch: Some(hub.epoch),
         },
     )?;
     let mut written = latest_seq;
@@ -2932,6 +2940,7 @@ async fn remote_client_loop(
 ) {
     let client_id = Uuid::new_v4().to_string();
     let mut after_seq = None::<u64>;
+    let mut last_epoch = None::<u64>;
     let mut next_command_id = 1_u64;
     let mut unacked = BTreeMap::new();
     let mut backoff = Duration::from_millis(200);
@@ -2970,8 +2979,15 @@ async fn remote_client_loop(
                 node_name,
                 node,
                 latest_seq,
+                epoch,
                 ..
             } => {
+                let epoch_changed = after_seq.is_some() && (epoch.is_none() || epoch != last_epoch);
+                last_epoch = epoch;
+                if epoch_changed {
+                    after_seq = None;
+                    continue;
+                }
                 if after_seq.is_some_and(|seen| seen > latest_seq) {
                     after_seq = None;
                 }
@@ -4588,6 +4604,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn client_resyncs_from_scratch_when_the_daemon_epoch_changes() {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let endpoint = format!("tcp://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let mut seen = Vec::new();
+            for epoch in [1_u64, 2, 2] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let payload = read_frame(&mut stream).await.unwrap().unwrap();
+                let hello: EngineClientFrame = decode_frame(&payload).unwrap();
+                let EngineClientFrame::Hello { after_seq, .. } = hello else {
+                    panic!("client did not hello");
+                };
+                seen.push(after_seq);
+                write_frame(
+                    &mut stream,
+                    &EngineServerFrame::HelloOk {
+                        protocol: REMOTE_ENGINE_PROTOCOL,
+                        node: NodeId::from_u128(15),
+                        node_name: "test-node".into(),
+                        latest_seq: 5,
+                        capabilities: NodeCapabilities::default(),
+                        load: NodeLoad::default(),
+                        sessions: Vec::new(),
+                        snapshot: None,
+                        epoch: Some(epoch),
+                    },
+                )
+                .await
+                .unwrap();
+                if epoch == 1 {
+                    write_frame(
+                        &mut stream,
+                        &EngineServerFrame::Event {
+                            seq: 5,
+                            event: EngineEvent::SessionStatus {
+                                session: hl_core::SessionId::from_u128(1),
+                                status: SessionStatus::Idle,
+                            },
+                        },
+                    )
+                    .await
+                    .unwrap();
+                }
+            }
+            seen
+        });
+        let _client = connect_remote(RemoteClientOptions {
+            endpoint,
+            token: "unused-by-this-server".into(),
+            client: "test".into(),
+        });
+        let seen = tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(seen, vec![None, Some(5), None]);
+    }
+
+    #[tokio::test]
     async fn client_retransmits_unacked_commands_after_reconnecting() {
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
             .await
@@ -4618,6 +4695,7 @@ mod tests {
                         load: NodeLoad::default(),
                         sessions: Vec::new(),
                         snapshot: None,
+                        epoch: None,
                     },
                 )
                 .await
