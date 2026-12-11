@@ -473,9 +473,29 @@ fn discovered_ssh_hosts() -> Vec<String> {
         .unwrap_or_default()
 }
 
+fn discovered_ssh_endpoint(endpoint: &str, advertised: &str) -> String {
+    let address = advertised.strip_prefix("tcp://").unwrap_or(advertised);
+    let remote = address
+        .parse::<std::net::SocketAddr>()
+        .map(|mut socket| {
+            if socket.ip().is_unspecified() {
+                socket.set_ip(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+            }
+            socket.to_string()
+        })
+        .unwrap_or_else(|_| address.to_owned());
+    let Some(rest) = endpoint.strip_prefix("ssh://") else {
+        return endpoint.to_owned();
+    };
+    let target = rest.split_once('/').map_or(rest, |(target, _)| target);
+    format!("ssh://{target}/{remote}")
+}
+
 async fn probe_ssh_daemon(name: String) -> Option<DiscoveredPeer> {
-    let endpoint = format!("ssh://{name}");
-    let token = remote::discover_ssh_token(&endpoint).await.ok()?;
+    let connect_endpoint = format!("ssh://{name}");
+    let discovered = remote::discover_ssh_daemon(&connect_endpoint).await.ok()?;
+    let endpoint = discovered_ssh_endpoint(&connect_endpoint, &discovered.endpoint);
+    let token = discovered.token;
     let hello = remote::ping_remote(&endpoint, &token).await.ok()?;
     let EngineServerFrame::HelloOk {
         node,
@@ -608,8 +628,13 @@ pub fn peer_mux_endpoints(paths: &Paths, name: &str) -> Option<(String, Option<S
             remote::default_ssh_remote()
         )
     };
-    let fallback = (!has_explicit_remote).then_some(endpoint);
-    Some((unified, fallback))
+    let target = rest.split_once('/').map_or(rest, |(target, _)| target);
+    let fallback = if has_explicit_remote {
+        format!("ssh://{target}")
+    } else {
+        endpoint
+    };
+    Some((unified, Some(fallback)))
 }
 
 fn save_peers(paths: &Paths, peers: &[DaemonPeer]) -> Result<()> {
@@ -629,7 +654,7 @@ async fn run_peer(paths: &Paths, command: PeerCommand) -> Result<()> {
                 bail!("peer names may use ASCII letters, digits, '.', '_' and '-' only");
             }
             let endpoint = endpoint.unwrap_or_else(|| remote_node_endpoint(paths, &name));
-            let endpoint = if endpoint.starts_with("ssh://") || endpoint.contains(':') {
+            let mut endpoint = if endpoint.starts_with("ssh://") || endpoint.contains(':') {
                 endpoint
             } else {
                 remote_node_endpoint(paths, &endpoint)
@@ -637,7 +662,21 @@ async fn run_peer(paths: &Paths, command: PeerCommand) -> Result<()> {
             let token = match token {
                 Some(token) => token,
                 None if endpoint.starts_with("ssh://") => {
-                    remote::ensure_ssh_daemon(&endpoint).await?
+                    if let Ok(discovered) = remote::discover_ssh_daemon(&endpoint).await {
+                        let discovered_endpoint =
+                            discovered_ssh_endpoint(&endpoint, &discovered.endpoint);
+                        if remote::ping_remote(&discovered_endpoint, &discovered.token)
+                            .await
+                            .is_ok()
+                        {
+                            endpoint = discovered_endpoint;
+                            discovered.token
+                        } else {
+                            remote::ensure_ssh_daemon(&endpoint).await?
+                        }
+                    } else {
+                        remote::ensure_ssh_daemon(&endpoint).await?
+                    }
                 }
                 None => bail!("TCP peers require --token"),
             };
@@ -1004,6 +1043,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn discovered_ssh_endpoints_preserve_advertised_ports() {
+        assert_eq!(
+            discovered_ssh_endpoint("ssh://builder", "tcp://127.0.0.1:9999"),
+            "ssh://builder/127.0.0.1:9999"
+        );
+        assert_eq!(
+            discovered_ssh_endpoint("ssh://builder", "tcp://0.0.0.0:9999"),
+            "ssh://builder/127.0.0.1:9999"
+        );
+    }
+
+    #[test]
     fn ssh_config_discovery_accepts_literal_host_aliases() {
         let hosts = ssh_config_hostnames(
             r#"
@@ -1053,7 +1104,10 @@ mod tests {
         .unwrap();
         assert_eq!(
             peer_mux_endpoints(&paths, "builder"),
-            Some(("ssh://builder/10.0.0.2:9999".to_owned(), None))
+            Some((
+                "ssh://builder/10.0.0.2:9999".to_owned(),
+                Some("ssh://builder".to_owned())
+            ))
         );
         remote::write_daemon_peers(
             &paths.data.join("daemon"),

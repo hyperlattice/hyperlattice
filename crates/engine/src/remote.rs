@@ -1789,7 +1789,7 @@ async fn proxy_mux_connection(
         tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(target.endpoint)).await??;
     mux.set_nodelay(true)?;
     mux.write_all(&first_frame).await?;
-    tokio::io::copy_bidirectional(&mut client, &mut mux).await?;
+    tokio::io::copy_bidirectional_with_sizes(&mut client, &mut mux, 64 * 1024, 64 * 1024).await?;
     Ok(())
 }
 
@@ -2133,7 +2133,7 @@ fn configure_ssh_stdio(command: &mut tokio::process::Command) {
         .stderr(std::process::Stdio::null());
 }
 
-pub async fn discover_ssh_token(endpoint: &str) -> Result<String> {
+pub async fn discover_ssh_daemon(endpoint: &str) -> Result<DaemonFile> {
     let mut command = ssh_command(endpoint, &default_ssh_remote())?;
     command.arg(
         "hyp=$(command -v hyperlattice 2>/dev/null || printf '%s' \"$HOME/.local/bin/hyperlattice\"); \
@@ -2147,8 +2147,11 @@ pub async fn discover_ssh_token(endpoint: &str) -> Result<String> {
     if !output.status.success() {
         bail!("could not discover the remote Hyperlattice daemon token");
     }
-    let file: DaemonFile = serde_json::from_slice(&output.stdout)?;
-    Ok(file.token)
+    Ok(serde_json::from_slice(&output.stdout)?)
+}
+
+pub async fn discover_ssh_token(endpoint: &str) -> Result<String> {
+    Ok(discover_ssh_daemon(endpoint).await?.token)
 }
 
 async fn start_ssh_daemon(endpoint: &str) -> Result<()> {
