@@ -1233,6 +1233,11 @@ fn shell_operation(
             None
         }
         shell::Operation::Close(pane) => {
+            if let Some(process) = shells.get(&pane)
+                && let Some(remote) = &process.remote
+            {
+                remote.kill();
+            }
             shells.remove(&pane);
             None
         }

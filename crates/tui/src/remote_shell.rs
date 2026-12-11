@@ -6,6 +6,7 @@ use crate::terminal as shell;
 use hl_mux::client::MuxClient;
 use hl_mux::model::{PaneStatus, SessionId};
 use hl_mux::wire::{Request, Response, SpawnRequest};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -25,6 +26,26 @@ impl ShellHost {
             ShellHost::Remote(host) => host.clone(),
         }
     }
+}
+
+const LOCAL_SESSION_LABEL: &str = "hyperlattice-shell-local";
+
+fn local_pane_label(cwd: Option<&std::path::Path>) -> String {
+    match cwd {
+        Some(cwd) => format!("tui-shell:{}", cwd.display()),
+        None => "tui-shell:".to_owned(),
+    }
+}
+
+fn claimed_local_panes() -> &'static std::sync::Mutex<HashSet<hl_mux::model::PaneId>> {
+    static CLAIMED: std::sync::OnceLock<std::sync::Mutex<HashSet<hl_mux::model::PaneId>>> =
+        std::sync::OnceLock::new();
+    CLAIMED.get_or_init(|| std::sync::Mutex::new(HashSet::new()))
+}
+
+fn reattach_scan_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
@@ -130,6 +151,7 @@ pub(crate) struct RemoteShell {
     pub input_queued: Arc<AtomicUsize>,
     shared: Arc<RemoteShared>,
     task: tokio::task::JoinHandle<()>,
+    kill_on_close: bool,
 }
 
 impl RemoteShell {
@@ -150,10 +172,25 @@ impl RemoteShell {
         }
     }
 
+    pub fn kill(&self) {
+        if let Some(connection) = self.shared.connection() {
+            tokio::spawn(async move {
+                let _ = connection
+                    .client
+                    .request(Request::ClosePanes {
+                        targets: vec![connection.pane.to_string()],
+                        session: Some(connection.session.to_string()),
+                    })
+                    .await;
+            });
+        }
+    }
+
     pub fn close(&mut self) {
+        let kill = self.kill_on_close;
         let connection = self.shared.close();
         self.task.abort();
-        if let Some(connection) = connection {
+        if kill && let Some(connection) = connection {
             tokio::spawn(async move {
                 let _ = connection
                     .client
@@ -201,6 +238,7 @@ pub(crate) fn open_remote_shell(
             }
         }
     });
+    let kill_on_close = matches!(host, ShellHost::Remote(_));
     let task_shared = Arc::clone(&shared);
     let task = tokio::spawn(remote_shell_task(
         pane,
@@ -216,12 +254,65 @@ pub(crate) fn open_remote_shell(
         input_queued,
         shared,
         task,
+        kill_on_close,
     }
 }
 
 enum WatchOutcome {
     Ended,
     Disconnected,
+}
+
+async fn scan_reattach(
+    client: &Arc<MuxClient>,
+    cwd: Option<&PathBuf>,
+) -> Option<(SessionId, hl_mux::model::PaneId)> {
+    let wanted = local_pane_label(cwd.map(|path| path.as_path()));
+    let Response::Sessions(sessions) = client.request(Request::ListSessions).await.ok()? else {
+        return None;
+    };
+    let mut stale_sessions = Vec::new();
+    let mut found = None;
+    for session in sessions
+        .iter()
+        .filter(|session| session.label.as_deref() == Some(LOCAL_SESSION_LABEL))
+    {
+        let Response::Panes(panes) = client
+            .request(Request::ListPanes {
+                session: Some(session.id.to_string()),
+                since_revision: None,
+            })
+            .await
+            .ok()?
+        else {
+            continue;
+        };
+        let mut live = false;
+        for pane in panes {
+            if matches!(pane.status, PaneStatus::Running) {
+                live = true;
+                let claimed = claimed_local_panes().lock().unwrap().contains(&pane.id);
+                if found.is_none() && !claimed && pane.label.as_deref() == Some(wanted.as_str()) {
+                    claimed_local_panes()
+                        .lock()
+                        .unwrap()
+                        .insert(pane.id.clone());
+                    found = Some((session.id.clone(), pane.id.clone()));
+                }
+            }
+        }
+        if !live {
+            stale_sessions.push(session.id.to_string());
+        }
+    }
+    for stale in stale_sessions {
+        let _ = client
+            .request(Request::KillSessions {
+                targets: vec![stale],
+            })
+            .await;
+    }
+    found
 }
 
 async fn connect_remote(
@@ -254,6 +345,17 @@ async fn connect_remote(
     };
     let outputs = client.outputs();
     let (rows, cols) = shared.size();
+    let scan_guard = if ids.is_none() && matches!(host, ShellHost::Local) {
+        Some(reattach_scan_lock().lock().await)
+    } else {
+        None
+    };
+    let reattached = if ids.is_none() && matches!(host, ShellHost::Local) {
+        scan_reattach(&client, cwd).await
+    } else {
+        None
+    };
+    let ids = reattached.as_ref().or(ids);
     if let Some((session, pane)) = ids {
         client
             .request(Request::ResizePane {
@@ -303,7 +405,10 @@ async fn connect_remote(
                 shell_none: false,
                 interactive: false,
                 env: Vec::new(),
-                label: Some(host_label.clone()),
+                label: Some(match host {
+                    ShellHost::Local => local_pane_label(cwd.map(|path| path.as_path())),
+                    ShellHost::Remote(_) => host_label.clone(),
+                }),
                 scrollback: None,
                 rows: Some(rows),
                 cols: Some(cols),
@@ -320,6 +425,10 @@ async fn connect_remote(
         .first()
         .cloned()
         .ok_or_else(|| eyre::eyre!("remote mux did not create a pane"))?;
+    if matches!(host, ShellHost::Local) {
+        claimed_local_panes().lock().unwrap().insert(pane.clone());
+    }
+    drop(scan_guard);
     let connection = RemoteConnection {
         client: Arc::clone(&client),
         session: created.session_id,
