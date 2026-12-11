@@ -398,6 +398,16 @@ fn transcript_text_tail(transcript: &Transcript, thought: bool) -> Option<&str> 
     }
 }
 
+fn text_parts_start_with(history: &str, visible: &str, deferred: &str) -> bool {
+    let visible_take = visible.len().min(history.len());
+    if history.as_bytes()[..visible_take] != visible.as_bytes()[..visible_take] {
+        return false;
+    }
+    let deferred_take = history.len() - visible_take;
+    deferred_take <= deferred.len()
+        && history.as_bytes()[visible_take..] == deferred.as_bytes()[..deferred_take]
+}
+
 fn streaming_text_overlap(
     history: &str,
     visible: &str,
@@ -745,6 +755,16 @@ impl Model {
                                         deferred_parts.map(|(_, text)| text).unwrap_or_default();
                                     let visible =
                                         transcript_text_tail(existing, thought).unwrap_or_default();
+                                    if text_parts_start_with(history_text, visible, deferred_text) {
+                                        return Some((
+                                            visible.len(),
+                                            0,
+                                            history_text,
+                                            thought,
+                                            has_deferred_text,
+                                            true,
+                                        ));
+                                    }
                                     let (combined, fingerprint) = streaming_text_overlap(
                                         history_text,
                                         visible,
@@ -759,11 +779,21 @@ impl Model {
                                         history_text,
                                         thought,
                                         has_deferred_text,
+                                        false,
                                     ))
                                 });
-                            if let Some((visible, combined, history_text, thought, has_deferred)) =
-                                streaming_overlap
+                            if let Some((
+                                visible,
+                                combined,
+                                history_text,
+                                thought,
+                                has_deferred,
+                                covered,
+                            )) = streaming_overlap
                             {
+                                if covered {
+                                    continue;
+                                }
                                 if combined < history_text.len() {
                                     self.journaled_text_tails.insert(
                                         (session, thought),
@@ -2163,6 +2193,38 @@ mod tests {
             })
             .collect();
         assert_eq!(assistant, ["hello world"]);
+    }
+
+    #[test]
+    fn forward_sync_ignores_journaled_text_already_visible_live() {
+        let id = SessionId::from_u128(1);
+        let mut model = Model::new(Utc::now());
+        model.apply(EngineEvent::Agent {
+            session: id,
+            event: AgentEvent::TextDelta("hello".into()),
+        });
+        model.begin_forward_sync(id);
+        model.apply(EngineEvent::History {
+            session: id,
+            events: vec![AgentEvent::TextDelta("hel".into())],
+            complete: false,
+            base_seq: 0,
+            next_seq: 1,
+            cursor_hash: 11,
+            reset: false,
+            speculative_tail: false,
+            has_more: false,
+        });
+
+        let assistant: Vec<_> = model.transcripts[&id]
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                crate::transcript::Item::Assistant(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(assistant, ["hello"]);
     }
 
     #[test]
