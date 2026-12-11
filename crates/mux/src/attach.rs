@@ -13,6 +13,30 @@ use unicode_width::UnicodeWidthChar;
 pub type MuxReconnectFuture = Pin<Box<dyn Future<Output = Result<MuxClient>> + Send>>;
 pub type MuxReconnect = Arc<dyn Fn() -> MuxReconnectFuture + Send + Sync>;
 
+const PENDING_INPUT_LIMIT: usize = 64 * 1024;
+
+fn buffer_pending_input(pending: &mut Vec<u8>, bytes: &[u8]) {
+    if bytes.len() <= PENDING_INPUT_LIMIT.saturating_sub(pending.len()) {
+        pending.extend_from_slice(bytes);
+    }
+}
+
+async fn replay_pending_input(
+    client: &Arc<MuxClient>,
+    latest: &Option<Snapshot>,
+    pending: &mut Vec<u8>,
+) -> Result<()> {
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let Some(pane) = latest.as_ref().and_then(focused_pane) else {
+        return Ok(());
+    };
+    client.input(&pane, pending).await?;
+    pending.clear();
+    Ok(())
+}
+
 struct TerminalGuard;
 
 impl TerminalGuard {
@@ -89,6 +113,7 @@ async fn attach_inner(
         latest = Some(snapshot);
     }
     let mut prefix = false;
+    let mut pending_input = Vec::new();
     let mut reconnect_future: Option<MuxReconnectFuture> = None;
     let mut reconnect_started: Option<std::time::Instant> = None;
     let mut events = event::EventStream::new();
@@ -105,6 +130,7 @@ async fn attach_inner(
                             &mut reconnect_started,
                             cols,
                             rows,
+                            pending_input.len(),
                         )? {
                             bail!("mux server disconnected");
                         }
@@ -116,6 +142,7 @@ async fn attach_inner(
                             &mut reconnect_started,
                             cols,
                             rows,
+                            pending_input.len(),
                         )? {
                             bail!("mux server disconnected");
                         }
@@ -143,6 +170,23 @@ async fn attach_inner(
                             draw(&snapshot, None)?;
                             latest = Some(snapshot);
                         }
+                        if let Err(error) =
+                            replay_pending_input(&client, &latest, &mut pending_input).await
+                        {
+                            if disconnect_error(&error)
+                                && begin_reconnect(
+                                    &reconnect,
+                                    &mut reconnect_future,
+                                    &mut reconnect_started,
+                                    cols,
+                                    rows,
+                                    pending_input.len(),
+                                )?
+                            {
+                                continue;
+                            }
+                            return Err(error);
+                        }
                     }
                     Err(error) if disconnect_error(&error) => {
                         if !begin_reconnect(
@@ -151,6 +195,7 @@ async fn attach_inner(
                             &mut reconnect_started,
                             cols,
                             rows,
+                            pending_input.len(),
                         )? {
                             return Err(error);
                         }
@@ -167,6 +212,23 @@ async fn attach_inner(
                 {
                     draw(&snapshot, latest.as_ref())?;
                     latest = Some(snapshot);
+                    if let Err(error) =
+                        replay_pending_input(&client, &latest, &mut pending_input).await
+                    {
+                        if disconnect_error(&error)
+                            && begin_reconnect(
+                                &reconnect,
+                                &mut reconnect_future,
+                                &mut reconnect_started,
+                                cols,
+                                rows,
+                                pending_input.len(),
+                            )?
+                        {
+                            continue;
+                        }
+                        return Err(error);
+                    }
                 }
             }
             _ = reconnect_tick.tick(), if reconnect_future.is_some() => {
@@ -176,6 +238,7 @@ async fn attach_inner(
                     reconnect_started
                         .map(|started| started.elapsed())
                         .unwrap_or_default(),
+                    pending_input.len(),
                 )?;
             }
             key = events.next() => {
@@ -191,6 +254,16 @@ async fn attach_inner(
                                 prefix = true;
                             } else if key.code == KeyCode::Char('\\') && key.modifiers == KeyModifiers::CONTROL {
                                 break;
+                            } else if let Some(bytes) = encode_key(key) {
+                                buffer_pending_input(&mut pending_input, &bytes);
+                                draw_reconnecting(
+                                    cols,
+                                    rows,
+                                    reconnect_started
+                                        .map(|started| started.elapsed())
+                                        .unwrap_or_default(),
+                                    pending_input.len(),
+                                )?;
                             }
                         } else if prefix {
                             prefix = false;
@@ -204,6 +277,7 @@ async fn attach_inner(
                                         &mut reconnect_started,
                                         cols,
                                         rows,
+                                        pending_input.len(),
                                     )? {
                                         return Err(error);
                                     }
@@ -225,6 +299,7 @@ async fn attach_inner(
                                     &mut reconnect_started,
                                     cols,
                                     rows,
+                                    pending_input.len(),
                                 )?
                             {
                                 continue;
@@ -242,6 +317,7 @@ async fn attach_inner(
                                 reconnect_started
                                     .map(|started| started.elapsed())
                                     .unwrap_or_default(),
+                                pending_input.len(),
                             )?;
                         } else {
                             let client = Arc::clone(&client);
@@ -258,8 +334,17 @@ async fn attach_inner(
                         }
                     }
                     Some(Ok(Event::Paste(text))) => {
-                        if reconnect_future.is_none()
-                            && let Some(pane) = latest.as_ref().and_then(focused_pane)
+                        if reconnect_future.is_some() {
+                            buffer_pending_input(&mut pending_input, text.as_bytes());
+                            draw_reconnecting(
+                                cols,
+                                rows,
+                                reconnect_started
+                                    .map(|started| started.elapsed())
+                                    .unwrap_or_default(),
+                                pending_input.len(),
+                            )?;
+                        } else if let Some(pane) = latest.as_ref().and_then(focused_pane)
                             && let Err(error) = client.input(&pane, text.as_bytes()).await
                         {
                             if disconnect_error(&error)
@@ -269,6 +354,7 @@ async fn attach_inner(
                                     &mut reconnect_started,
                                     cols,
                                     rows,
+                                    pending_input.len(),
                                 )?
                             {
                                 continue;
@@ -292,6 +378,7 @@ fn begin_reconnect(
     reconnect_started: &mut Option<std::time::Instant>,
     cols: u16,
     rows: u16,
+    buffered_input: usize,
 ) -> Result<bool> {
     if reconnect_future.is_some() {
         return Ok(true);
@@ -300,7 +387,7 @@ fn begin_reconnect(
         return Ok(false);
     };
     *reconnect_started = Some(std::time::Instant::now());
-    draw_reconnecting(cols, rows, std::time::Duration::ZERO)?;
+    draw_reconnecting(cols, rows, std::time::Duration::ZERO, buffered_input)?;
     *reconnect_future = Some(reconnect());
     Ok(true)
 }
@@ -318,12 +405,24 @@ fn disconnect_error(error: &eyre::Error) -> bool {
     .any(|needle| message.contains(needle))
 }
 
-fn draw_reconnecting(cols: u16, rows: u16, elapsed: std::time::Duration) -> Result<()> {
+fn draw_reconnecting(
+    cols: u16,
+    rows: u16,
+    elapsed: std::time::Duration,
+    buffered_input: usize,
+) -> Result<()> {
     let mut out = std::io::stdout().lock();
     write_move(&mut out, 0, rows.saturating_sub(1))?;
     out.write_all(b"\x1b[?25l\x1b[7m\x1b[2K")?;
+    let input_state = if buffered_input == 0 {
+        "typeahead on".to_owned()
+    } else if buffered_input >= PENDING_INPUT_LIMIT {
+        "input buffer full".to_owned()
+    } else {
+        format!("{buffered_input}B typeahead")
+    };
     let status = format!(
-        " reconnecting to mux... {}s elapsed  |  input paused  |  Ctrl-B d detach ",
+        " reconnecting to mux... {}s elapsed  |  {input_state}  |  Ctrl-B d detach ",
         elapsed.as_secs()
     );
     out.write_all(clip_display_width(&status, cols).as_bytes())?;

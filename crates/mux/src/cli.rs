@@ -1240,14 +1240,24 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand, connection: ConnectionA
             let mut _client = Arc::clone(&client);
             let mut events = subscribe_event_stream(&_client, &options, cursor).await?;
             let wait = async {
+                let mut cursor_flush = tokio::time::interval(std::time::Duration::from_millis(50));
                 loop {
-                    let event = match events.recv().await {
+                    let event = tokio::select! {
+                        event = events.recv() => event,
+                        _ = cursor_flush.tick(), if cursor_store.is_some() => {
+                            if let Some(store) = cursor_store.as_mut() {
+                                store.flush()?;
+                            }
+                            continue;
+                        }
+                    };
+                    let event = match event {
                         Ok(event) if event.kind == "mux_disconnected" => {
                             let reconnected =
                                 reconnect_event_stream(&root, &connection, &options, cursor)
                                     .await?;
-                            _client = reconnected.0;
-                            events = reconnected.1;
+                            _client = reconnected.client;
+                            events = reconnected.events;
                             continue;
                         }
                         Ok(event) => event,
@@ -1256,8 +1266,8 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand, connection: ConnectionA
                             let reconnected =
                                 reconnect_event_stream(&root, &connection, &options, cursor)
                                     .await?;
-                            _client = reconnected.0;
-                            events = reconnected.1;
+                            _client = reconnected.client;
+                            events = reconnected.events;
                             continue;
                         }
                     };
@@ -1853,25 +1863,37 @@ async fn subscribe_event_stream(
     Ok(events)
 }
 
+struct ReconnectedEventStream {
+    client: Arc<MuxClient>,
+    events: tokio::sync::broadcast::Receiver<crate::model::Event>,
+    attempts: u64,
+    elapsed: std::time::Duration,
+}
+
 async fn reconnect_event_stream(
     root: &Path,
     connection: &ConnectionArgs,
     options: &EventsCommandOptions,
     cursor: Option<u64>,
-) -> Result<(
-    Arc<MuxClient>,
-    tokio::sync::broadcast::Receiver<crate::model::Event>,
-)> {
+) -> Result<ReconnectedEventStream> {
+    let started = std::time::Instant::now();
+    let mut attempts = 0_u64;
     let mut backoff = std::time::Duration::from_millis(100);
     loop {
         if connection.server.is_none() && read_server_file(root).is_none() {
             return Err(eyre!("mux server stopped"));
         }
+        attempts += 1;
         match connect_mux(root, false, connection).await {
             Ok(reconnected) => {
                 let client = Arc::new(reconnected);
                 let events = subscribe_event_stream(&client, options, cursor).await?;
-                return Ok((client, events));
+                return Ok(ReconnectedEventStream {
+                    client,
+                    events,
+                    attempts,
+                    elapsed: started.elapsed(),
+                });
             }
             Err(_) => {
                 tokio::time::sleep(backoff).await;
@@ -1890,9 +1912,19 @@ async fn run_events_command(
     let mut _client = initial_client;
     let (mut cursor_store, mut cursor) = event_cursor_state(&options)?;
     let mut events = subscribe_event_stream(&_client, &options, cursor).await?;
+    let mut cursor_flush = tokio::time::interval(std::time::Duration::from_millis(50));
     loop {
         let interruption = loop {
-            let event = match events.recv().await {
+            let event = tokio::select! {
+                event = events.recv() => event,
+                _ = cursor_flush.tick(), if cursor_store.is_some() => {
+                    if let Some(store) = cursor_store.as_mut() {
+                        store.flush()?;
+                    }
+                    continue;
+                }
+            };
+            let event = match event {
                 Ok(event) => event,
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => break "lagged",
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break "disconnected",
@@ -1931,13 +1963,15 @@ async fn run_events_command(
             options.json,
         )?;
         let reconnected = reconnect_event_stream(root, connection, &options, cursor).await?;
-        _client = reconnected.0;
-        events = reconnected.1;
+        _client = reconnected.client;
+        events = reconnected.events;
         print_mux_event(
             &sync_notice(
                 "sync_reconnected",
                 json!({
                     "cursor": cursor,
+                    "attempts": reconnected.attempts,
+                    "elapsed_ms": reconnected.elapsed.as_millis(),
                 }),
             ),
             options.json,
