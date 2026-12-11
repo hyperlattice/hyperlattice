@@ -1147,13 +1147,13 @@ fn update_journal_incrementally(
     } else {
         None
     };
-    let seed = if count > 0 {
+    let seed = if count > 0 && image.header.open_turn {
         read_journal_events(cache, &image, count as usize - 1, count as usize)
             .and_then(|events| events.into_iter().next())
     } else {
         None
     };
-    if count > 0 && seed.is_none() {
+    if count > 0 && image.header.open_turn && seed.is_none() {
         return Ok(None);
     }
     let seed_len = usize::from(seed.is_some());
