@@ -145,8 +145,8 @@ async fn acp_streaming_prompt_receives_text_and_turn_completion() {
     assert_eq!(
         events[3],
         AcpStreamEvent::Usage(hl_engine::cloud::AcpStreamUsage {
-            used: 53_000,
-            size: 200_000,
+            used: Some(53_000),
+            size: Some(200_000),
             cost: hl_engine::cloud::AcpStreamUsageCost::Amount {
                 amount: 0.045,
                 currency: "USD".to_owned(),

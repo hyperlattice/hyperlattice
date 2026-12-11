@@ -1277,9 +1277,9 @@ pub struct AcpSessionEvent {
 #[derive(Clone, Debug, PartialEq)]
 pub struct AcpStreamUsage {
     /// Tokens currently in context.
-    pub used: u64,
+    pub used: Option<u64>,
     /// Total context window size in tokens.
-    pub size: u64,
+    pub size: Option<u64>,
     /// Patch semantics for cumulative session cost.
     pub cost: AcpStreamUsageCost,
 }
@@ -1376,9 +1376,14 @@ impl AcpStreamEvent {
                         currency: cost.currency,
                     },
                 };
+                let tokens = |field: MaybeUndefined<u64>| match field {
+                    MaybeUndefined::Undefined => None,
+                    MaybeUndefined::Null => Some(0),
+                    MaybeUndefined::Value(value) => Some(value),
+                };
                 Some(Self::Usage(AcpStreamUsage {
-                    used: usage.used,
-                    size: usage.size,
+                    used: tokens(usage.used),
+                    size: tokens(usage.size),
                     cost,
                 }))
             }
