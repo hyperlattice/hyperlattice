@@ -5274,7 +5274,7 @@ mod tests {
         let screen = render(&state);
         assert!(screen.contains("Terminal 1/1"), "{screen}");
         assert!(
-            screen.contains("/spawn opens a shell or agent pane"),
+            screen.contains("/spawn [--node host] opens a shell or agent pane"),
             "{screen}"
         );
     }
