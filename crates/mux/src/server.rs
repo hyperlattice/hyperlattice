@@ -2188,7 +2188,7 @@ pub struct ServerState {
     inner: RwLock<Inner>,
     automations: Arc<RwLock<BTreeMap<String, crate::wire::AutomationInfo>>>,
     automation_inflight: Arc<AtomicUsize>,
-    events: broadcast::Sender<Arc<Event>>,
+    events: broadcast::Sender<(Arc<Event>, Frame)>,
     shutdown: Arc<Notify>,
     endpoint: String,
     token: String,
@@ -2544,15 +2544,15 @@ impl ServerState {
         event.window = window.cloned();
         event.pane = pane.cloned();
         event.data = data;
-        let event = {
+        let (event, frame) = {
             let mut journal = self.event_journal.lock().unwrap();
             match journal.publish(event) {
-                Ok((event, _frame)) => event,
+                Ok((event, frame)) => (event, frame),
                 Err(_) => return,
             }
         };
         let event = Arc::new(event);
-        let _ = self.events.send(Arc::clone(&event));
+        let _ = self.events.send((Arc::clone(&event), frame));
         self.notify_completion_waiters(&event);
         self.run_automations(&event);
     }
@@ -7096,18 +7096,6 @@ fn resolve_event_window(
     Err(eyre!("window not found: {target}"))
 }
 
-fn cached_event_frame(state: &Arc<ServerState>, event: &Event) -> std::io::Result<Frame> {
-    let cached = state
-        .event_journal
-        .lock()
-        .unwrap()
-        .frame_for_sequence(event.sequence);
-    if let Some(frame) = cached {
-        return Ok(frame);
-    }
-    wire::encode_event(event)
-}
-
 struct EventSubscriptionFilter {
     session: Option<SessionId>,
     pane: Option<PaneId>,
@@ -7399,7 +7387,7 @@ fn subscribe_events(
             tokio::select! {
                 _ = outgoing.closed() => break,
                 event = events.recv() => match event {
-                    Ok(event) => {
+                    Ok((event, frame)) => {
                         if dedupe_live && event.sequence != 0 && event.sequence <= last_sequence {
                             continue;
                         }
@@ -7409,9 +7397,6 @@ fn subscribe_events(
                         if !filter.matches_event(&state, &event) {
                             continue;
                         }
-                        let Ok(frame) = cached_event_frame(&state, &event) else {
-                            continue;
-                        };
                         if outgoing.send(frame).await.is_err() {
                             break;
                         }
@@ -7775,7 +7760,14 @@ mod tests {
         state.event_for("test_event", None, None, None, serde_json::Value::Null);
         let first = first.recv().await.unwrap();
         let second = second.recv().await.unwrap();
-        assert!(Arc::ptr_eq(&first, &second));
+        assert!(Arc::ptr_eq(&first.0, &second.0));
+        let journaled = state
+            .event_journal
+            .lock()
+            .unwrap()
+            .frame_for_sequence(1)
+            .unwrap();
+        assert_eq!(first.1.payload, journaled.payload);
     }
 
     #[test]
