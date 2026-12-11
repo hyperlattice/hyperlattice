@@ -3,15 +3,15 @@ use crate::hosts;
 use crate::paths::Paths;
 use crate::shell_flow::{IO_CHUNK_BYTES, ShellFlow};
 use crate::terminal as shell;
-use hl_mux::client::{MuxClient, OutputChunk};
+use hl_mux::client::{MuxClient, OutputSubscription};
 use hl_mux::model::{PaneStatus, SessionId};
 use hl_mux::wire::{Request, Response, SpawnRequest};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
-use tokio::sync::{broadcast, mpsc};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
+use std::time::Duration;
+use tokio::sync::broadcast;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
 const PING_MIN_TIMEOUT: Duration = Duration::from_secs(3);
@@ -280,6 +280,32 @@ pub(crate) fn open_remote_shell(
     }
 }
 
+fn ssh_client_pool() -> &'static Mutex<HashMap<String, Weak<MuxClient>>> {
+    static POOL: OnceLock<Mutex<HashMap<String, Weak<MuxClient>>>> = OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+async fn connect_ssh_shared(endpoint: &str) -> eyre::Result<Arc<MuxClient>> {
+    {
+        let mut pool = ssh_client_pool().lock().unwrap();
+        pool.retain(|_, client| client.upgrade().is_some_and(|client| client.connected()));
+        if let Some(client) = pool.get(endpoint).and_then(Weak::upgrade) {
+            return Ok(client);
+        }
+    }
+
+    let client =
+        Arc::new(tokio::time::timeout(CONNECT_TIMEOUT, MuxClient::connect_ssh(endpoint)).await??);
+    let mut pool = ssh_client_pool().lock().unwrap();
+    if let Some(existing) = pool.get(endpoint).and_then(Weak::upgrade)
+        && existing.connected()
+    {
+        return Ok(existing);
+    }
+    pool.insert(endpoint.to_owned(), Arc::downgrade(&client));
+    Ok(client)
+}
+
 enum WatchOutcome {
     Ended,
     Disconnected,
@@ -294,7 +320,7 @@ async fn connect_remote(
     paths: &Paths,
 ) -> eyre::Result<(
     Arc<MuxClient>,
-    mpsc::Receiver<OutputChunk>,
+    OutputSubscription,
     RemoteConnection,
     Option<Vec<u8>>,
     Option<u64>,
@@ -302,11 +328,11 @@ async fn connect_remote(
     Option<i32>,
 )> {
     let endpoint = hosts::resolve(paths, host)?;
-    let client =
-        Arc::new(tokio::time::timeout(CONNECT_TIMEOUT, MuxClient::connect_ssh(&endpoint)).await??);
+    let client = connect_ssh_shared(&endpoint).await?;
     let outputs = client.outputs();
     let (rows, cols) = shared.size();
     if let Some((session, pane)) = ids {
+        outputs.set_pane(pane.as_str());
         if shared.applied_size() != Some((rows, cols)) {
             client
                 .request(Request::ResizePane {
@@ -381,6 +407,7 @@ async fn connect_remote(
         .first()
         .cloned()
         .ok_or_else(|| eyre::eyre!("remote mux did not create a pane"))?;
+    outputs.set_pane(pane.as_str());
     let connection = RemoteConnection {
         client: Arc::clone(&client),
         session: created.session_id,
@@ -398,7 +425,7 @@ struct ResyncedRemote {
 async fn watch_remote(
     pane: shell::PaneId,
     connection: &RemoteConnection,
-    mut outputs: mpsc::Receiver<OutputChunk>,
+    mut outputs: OutputSubscription,
     actions: ActionSender,
     flow: Arc<ShellFlow>,
     initial_output_offset: Option<u64>,
@@ -550,16 +577,14 @@ async fn watch_remote(
                 }
             }
             _ = &mut ping_delay => {
-                let started = Instant::now();
-                let request = connection.client.request(Request::Ping);
-                let healthy = matches!(
-                    tokio::time::timeout(adaptive_ping_timeout(ping_round_trip), request).await,
-                    Ok(Ok(Response::Pong))
-                );
-                if !healthy {
+                let ping = tokio::time::timeout(
+                    adaptive_ping_timeout(ping_round_trip),
+                    connection.client.ping_coalesced(Duration::from_secs(4)),
+                )
+                .await;
+                let Ok(Ok(latency)) = ping else {
                     return WatchOutcome::Disconnected;
-                }
-                let latency = started.elapsed();
+                };
                 ping_round_trip = (ping_round_trip * 3 + latency) / 4;
                 let latency_ms = u32::try_from(latency.as_millis()).unwrap_or(u32::MAX);
                 if latency_update_needed(last_latency_ms, latency_ms) {
@@ -619,7 +644,7 @@ async fn apply_remote_baseline(
 async fn resync_remote(
     pane: shell::PaneId,
     connection: &RemoteConnection,
-    outputs: &mut mpsc::Receiver<OutputChunk>,
+    outputs: &mut OutputSubscription,
     pane_id: &str,
     actions: &ActionSender,
     flow: &Arc<ShellFlow>,

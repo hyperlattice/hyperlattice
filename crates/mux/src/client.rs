@@ -9,7 +9,7 @@ use eyre::{Result, bail, eyre};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -163,8 +163,43 @@ struct OutputAliasState {
     pending_wire_bytes: usize,
 }
 
+#[derive(Clone)]
+struct OutputSubscriberState {
+    sender: mpsc::Sender<OutputChunk>,
+    pane: Arc<Mutex<Option<String>>>,
+}
+
+impl OutputSubscriberState {
+    fn wants(&self, pane: &str) -> bool {
+        self.pane
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_none_or(|filter| filter == pane)
+    }
+}
+
+pub struct OutputSubscription {
+    receiver: mpsc::Receiver<OutputChunk>,
+    pane: Arc<Mutex<Option<String>>>,
+}
+
+impl OutputSubscription {
+    pub fn set_pane(&self, pane: &str) {
+        *self.pane.lock().unwrap() = Some(pane.to_owned());
+    }
+
+    pub async fn recv(&mut self) -> Option<OutputChunk> {
+        self.receiver.recv().await
+    }
+
+    pub fn try_recv(&mut self) -> Result<OutputChunk, mpsc::error::TryRecvError> {
+        self.receiver.try_recv()
+    }
+}
+
 struct OutputHub {
-    subscribers: Mutex<Vec<mpsc::Sender<OutputChunk>>>,
+    subscribers: Mutex<Vec<OutputSubscriberState>>,
     aliases: Mutex<OutputAliasState>,
 }
 
@@ -218,56 +253,59 @@ impl OutputHub {
         chunks
     }
 
-    fn subscribe(&self) -> mpsc::Receiver<OutputChunk> {
+    fn subscribe(&self) -> OutputSubscription {
         let (sender, receiver) = mpsc::channel(OUTPUT_QUEUE_FRAMES);
+        let pane = Arc::new(Mutex::new(None));
         let mut subscribers = self.subscribers.lock().unwrap();
-        subscribers.retain(|sender| !sender.is_closed());
-        subscribers.push(sender);
-        receiver
+        subscribers.retain(|subscriber| !subscriber.sender.is_closed());
+        subscribers.push(OutputSubscriberState {
+            sender,
+            pane: Arc::clone(&pane),
+        });
+        OutputSubscription { receiver, pane }
     }
 
     async fn send(&self, chunk: OutputChunk) {
         if chunk.offset.is_some() && !chunk.is_empty() {
             let mut subscribers = self.subscribers.lock().unwrap();
-            subscribers.retain(|sender| !sender.is_closed());
-            let subscriber_count = subscribers.len();
-            let mut chunk = Some(chunk);
-            for (index, sender) in subscribers.iter().enumerate() {
-                let outgoing = if index + 1 == subscriber_count {
-                    chunk.take().unwrap()
-                } else {
-                    chunk.as_ref().unwrap().clone()
-                };
-                let _ = sender.try_send(outgoing);
+            subscribers.retain(|subscriber| !subscriber.sender.is_closed());
+            for subscriber in subscribers.iter() {
+                if subscriber.wants(&chunk.pane) {
+                    let _ = subscriber.sender.try_send(chunk.clone());
+                }
             }
-            subscribers.retain(|sender| !sender.is_closed());
+            subscribers.retain(|subscriber| !subscriber.sender.is_closed());
             return;
         }
         let senders = {
             let mut subscribers = self.subscribers.lock().unwrap();
-            subscribers.retain(|sender| !sender.is_closed());
-            subscribers.clone()
+            subscribers.retain(|subscriber| !subscriber.sender.is_closed());
+            subscribers
+                .iter()
+                .filter(|subscriber| subscriber.wants(&chunk.pane))
+                .cloned()
+                .collect::<Vec<_>>()
         };
         if senders.is_empty() {
             return;
         }
         let mut failed = false;
-        for sender in senders {
+        for subscriber in senders {
             if chunk.offset.is_some() {
-                let sender = sender.clone();
+                let sender = subscriber.sender.clone();
                 let chunk = chunk.clone();
                 tokio::spawn(async move {
                     let _ = sender.send(chunk).await;
                 });
             } else {
-                failed |= sender.send(chunk.clone()).await.is_err();
+                failed |= subscriber.sender.send(chunk.clone()).await.is_err();
             }
         }
         if failed {
             self.subscribers
                 .lock()
                 .unwrap()
-                .retain(|sender| !sender.is_closed());
+                .retain(|subscriber| !subscriber.sender.is_closed());
         }
     }
 }
@@ -303,6 +341,8 @@ pub struct MuxClient {
     next: AtomicU64,
     next_input: AtomicU64,
     input_v2: bool,
+    connected: Arc<AtomicBool>,
+    ping_cache: tokio::sync::Mutex<Option<(std::time::Instant, std::time::Duration)>>,
     events: broadcast::Sender<Event>,
     outputs: Arc<OutputHub>,
     snapshots: watch::Sender<Option<Snapshot>>,
@@ -407,6 +447,8 @@ impl MuxClient {
         let (snapshots, _) = watch::channel(None);
         let read_pending = Arc::clone(&pending);
         let read_pending_inputs = Arc::clone(&pending_inputs);
+        let connected = Arc::new(AtomicBool::new(true));
+        let read_connected = Arc::clone(&connected);
         let read_events = events.clone();
         let read_outputs = Arc::clone(&outputs);
         let read_snapshots = snapshots.clone();
@@ -706,6 +748,7 @@ impl MuxClient {
                 let _ = sender.send(Err("mux server disconnected".into()));
             }
             read_pending_inputs.lock().unwrap().clear();
+            read_connected.store(false, Ordering::Relaxed);
             let _ = read_events.send(Event::new("mux_disconnected"));
         });
         Ok(Self {
@@ -716,11 +759,38 @@ impl MuxClient {
             next: AtomicU64::new(1),
             next_input: AtomicU64::new(1),
             input_v2,
+            connected,
+            ping_cache: tokio::sync::Mutex::new(None),
             events,
             outputs,
             snapshots,
             _read_task: read_task,
         })
+    }
+
+    pub fn connected(&self) -> bool {
+        self.connected.load(Ordering::Relaxed)
+    }
+
+    pub async fn ping_coalesced(
+        &self,
+        fresh_for: std::time::Duration,
+    ) -> Result<std::time::Duration> {
+        let mut cache = self.ping_cache.lock().await;
+        if let Some((measured_at, round_trip)) = cache.as_ref()
+            && measured_at.elapsed() < fresh_for
+        {
+            return Ok(*round_trip);
+        }
+        let started = std::time::Instant::now();
+        match self.request(Request::Ping).await? {
+            Response::Pong => {
+                let round_trip = started.elapsed();
+                *cache = Some((std::time::Instant::now(), round_trip));
+                Ok(round_trip)
+            }
+            _ => Err(eyre!("unexpected mux ping response")),
+        }
     }
 
     pub async fn request(&self, op: Request) -> Result<Response> {
@@ -812,7 +882,7 @@ impl MuxClient {
         self.events.subscribe()
     }
 
-    pub fn outputs(&self) -> mpsc::Receiver<OutputChunk> {
+    pub fn outputs(&self) -> OutputSubscription {
         self.outputs.subscribe()
     }
 
@@ -1452,9 +1522,40 @@ pub async fn ensure_server(root: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        connection_info_token, parse_ssh_endpoint, parse_ssh_proxy_token, ssh_proxy_listen,
-        write_private_file,
+        OutputChunk, OutputHub, connection_info_token, parse_ssh_endpoint, parse_ssh_proxy_token,
+        ssh_proxy_listen, write_private_file,
     };
+
+    #[tokio::test]
+    async fn output_subscriptions_filter_by_pane() {
+        let hub = OutputHub::new();
+        let mut first = hub.subscribe();
+        let mut second = hub.subscribe();
+        first.set_pane("pane:a");
+        second.set_pane("pane:b");
+
+        hub.send(OutputChunk::raw(
+            "pane:a",
+            bytes::Bytes::from_static(b"a"),
+            8,
+            false,
+            Some(1),
+        ))
+        .await;
+        assert!(first.try_recv().is_ok());
+        assert!(second.try_recv().is_err());
+
+        hub.send(OutputChunk::raw(
+            "pane:b",
+            bytes::Bytes::from_static(b"b"),
+            8,
+            false,
+            Some(1),
+        ))
+        .await;
+        assert!(second.try_recv().is_ok());
+        assert!(first.try_recv().is_err());
+    }
 
     #[test]
     fn parses_ssh_proxy_token_lines() {
