@@ -16,7 +16,7 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 type PendingRequests = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Response, String>>>>>;
-type PendingInputs = Arc<Mutex<HashMap<u64, oneshot::Sender<()>>>>;
+type PendingInputs = Arc<Mutex<HashMap<u64, oneshot::Sender<bool>>>>;
 type TransportReader = Box<dyn AsyncRead + Unpin + Send>;
 type TransportWriter = Box<dyn AsyncWrite + Unpin + Send>;
 
@@ -496,7 +496,15 @@ impl MuxClient {
                             && let Some(sender) =
                                 read_pending_inputs.lock().unwrap().remove(&sequence)
                         {
-                            let _ = sender.send(());
+                            let _ = sender.send(true);
+                        }
+                    }
+                    wire::FRAME_INPUT_NACK => {
+                        if let Some(sequence) = wire::decode_input_ack(&frame.payload)
+                            && let Some(sender) =
+                                read_pending_inputs.lock().unwrap().remove(&sequence)
+                        {
+                            let _ = sender.send(false);
                         }
                     }
                     wire::FRAME_CAPTURE_BINARY => {
@@ -831,14 +839,24 @@ impl MuxClient {
     }
 
     pub async fn input(&self, pane: &PaneId, bytes: &[u8]) -> Result<()> {
-        self.input_inner(pane, bytes, false).await
+        self.input_inner(pane, bytes, None).await
     }
 
-    pub async fn input_reliable(&self, pane: &PaneId, bytes: &[u8]) -> Result<()> {
-        self.input_inner(pane, bytes, true).await
+    pub async fn input_reliable(
+        &self,
+        pane: &PaneId,
+        bytes: &[u8],
+        timeout: std::time::Duration,
+    ) -> Result<()> {
+        self.input_inner(pane, bytes, Some(timeout)).await
     }
 
-    async fn input_inner(&self, pane: &PaneId, bytes: &[u8], wait_for_ack: bool) -> Result<()> {
+    async fn input_inner(
+        &self,
+        pane: &PaneId,
+        bytes: &[u8],
+        ack_timeout: Option<std::time::Duration>,
+    ) -> Result<()> {
         if self.input_v2 {
             let sequence = self.next_input.fetch_add(1, Ordering::Relaxed);
             let compressed = (self.input_lz4 && (64..=1024 * 1024).contains(&bytes.len()))
@@ -865,21 +883,37 @@ impl MuxClient {
                 },
                 payload,
             };
-            let written = {
+            let write = async {
                 let mut writer = self.writer.lock().await;
                 match wire::write_frame(&mut *writer, &frame).await {
                     Ok(()) => writer.flush().await,
                     Err(error) => Err(error),
                 }
             };
+            let written = match ack_timeout {
+                Some(timeout) => tokio::time::timeout(timeout, write)
+                    .await
+                    .unwrap_or_else(|_| {
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "mux input write timed out",
+                        ))
+                    }),
+                None => write.await,
+            };
             if let Err(error) = written {
                 self.pending_inputs.lock().unwrap().remove(&sequence);
                 return Err(error.into());
             }
-            if wait_for_ack {
-                receiver
-                    .await
-                    .map_err(|_| eyre!("mux input acknowledgement task stopped"))?;
+            if let Some(timeout) = ack_timeout {
+                match tokio::time::timeout(timeout, receiver).await {
+                    Ok(Ok(true)) => {}
+                    Ok(Ok(false)) => return Err(InputDeliveryError::Rejected.into()),
+                    _ => {
+                        self.pending_inputs.lock().unwrap().remove(&sequence);
+                        return Err(InputDeliveryError::Unacknowledged.into());
+                    }
+                }
             }
             return Ok(());
         }
@@ -1228,6 +1262,23 @@ async fn start_ssh_server(endpoint: &str) -> bool {
         Ok(Ok(status)) if status.success()
     )
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputDeliveryError {
+    Unacknowledged,
+    Rejected,
+}
+
+impl std::fmt::Display for InputDeliveryError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Unacknowledged => "mux input was sent but not acknowledged",
+            Self::Rejected => "mux server rejected the input",
+        })
+    }
+}
+
+impl std::error::Error for InputDeliveryError {}
 
 #[derive(Debug)]
 enum SshDiscoveryError {

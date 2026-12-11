@@ -108,6 +108,19 @@ async fn direct_input_frames_reach_panes() {
 }
 
 #[tokio::test]
+async fn input_to_unknown_pane_is_rejected() {
+    let (_temp, client) = server_client().await;
+    let error = client
+        .input_reliable(&hl_mux::model::PaneId::new(), b"x", Duration::from_secs(5))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<hl_mux::client::InputDeliveryError>(),
+        Some(&hl_mux::client::InputDeliveryError::Rejected)
+    );
+}
+
+#[tokio::test]
 async fn compressed_input_frames_reach_panes() {
     let (_temp, client) = server_client().await;
     let Response::CreatedSession(created) = client
@@ -125,7 +138,10 @@ async fn compressed_input_frames_reach_panes() {
     let mut input = b"echo compressed-input-ok # ".to_vec();
     input.extend_from_slice(&[b'x'; 128]);
     input.push(b'\n');
-    client.input_reliable(&pane, &input).await.unwrap();
+    client
+        .input_reliable(&pane, &input, Duration::from_secs(5))
+        .await
+        .unwrap();
 
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {

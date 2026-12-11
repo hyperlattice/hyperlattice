@@ -33,6 +33,7 @@ pub const FRAME_INPUT_V2: u8 = 24;
 pub const FRAME_INPUT_ACK: u8 = 25;
 pub const FRAME_INPUT_V2_LZ4: u8 = 26;
 pub const FRAME_EVENT_BATCH_ZSTD: u8 = 27;
+pub const FRAME_INPUT_NACK: u8 = 28;
 
 pub const CAPABILITY_SNAPSHOT_LZ4: &str = "snapshot-lz4";
 pub const CAPABILITY_SNAPSHOT_ZSTD: &str = "snapshot-zstd";

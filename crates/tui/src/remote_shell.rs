@@ -3,7 +3,7 @@ use crate::hosts;
 use crate::paths::Paths;
 use crate::shell_flow::{IO_CHUNK_BYTES, ShellFlow};
 use crate::terminal as shell;
-use hl_mux::client::{MuxClient, OutputSubscription};
+use hl_mux::client::{InputDeliveryError, MuxClient, OutputSubscription};
 use hl_mux::model::{PaneStatus, SessionId};
 use hl_mux::wire::{Request, Response, SpawnRequest};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -317,18 +317,22 @@ pub(crate) fn open_remote_shell(
                     return;
                 };
                 let client = Arc::clone(&connection.client);
-                let result = runtime.block_on(async {
-                    tokio::time::timeout(
-                        INPUT_WRITE_TIMEOUT,
-                        connection.client.input_reliable(&connection.pane, &bytes),
-                    )
-                    .await
-                    .unwrap_or_else(|_| Err(eyre::eyre!("remote input write timed out")))
-                });
-                if result.is_ok() {
+                let result = runtime.block_on(connection.client.input_reliable(
+                    &connection.pane,
+                    &bytes,
+                    INPUT_WRITE_TIMEOUT,
+                ));
+                let Err(error) = result else {
                     break;
+                };
+                match error.downcast_ref::<InputDeliveryError>() {
+                    Some(InputDeliveryError::Rejected) => break,
+                    Some(InputDeliveryError::Unacknowledged) => {
+                        input_shared.clear_connection(&client);
+                        break;
+                    }
+                    None => input_shared.clear_connection(&client),
                 }
-                input_shared.clear_connection(&client);
             }
         }
     });

@@ -3691,23 +3691,27 @@ async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result
                             .filter(|decoded| decoded.len() == uncompressed)
                             .map(|decoded| (stream, sequence, decoded))
                     });
-                if let Some((stream, sequence, bytes)) = decoded {
-                    let handle = {
-                        let inner = state.inner.read().unwrap();
-                        inner
-                            .pane_stream_index
-                            .get(&stream)
-                            .and_then(|pane| inner.panes.get(pane))
-                            .cloned()
-                    };
-                    if let Some(handle) = handle {
-                        let _ = handle.write_input(bytes);
-                    }
-                    let ack = Frame {
-                        kind: wire::FRAME_INPUT_ACK,
+                if let Some((_, sequence, _)) = wire::decode_input_v2(&frame.payload) {
+                    let delivered = decoded.is_some_and(|(stream, _, bytes)| {
+                        let handle = {
+                            let inner = state.inner.read().unwrap();
+                            inner
+                                .pane_stream_index
+                                .get(&stream)
+                                .and_then(|pane| inner.panes.get(pane))
+                                .cloned()
+                        };
+                        handle.is_some_and(|handle| handle.write_input(bytes).is_ok())
+                    });
+                    let reply = Frame {
+                        kind: if delivered {
+                            wire::FRAME_INPUT_ACK
+                        } else {
+                            wire::FRAME_INPUT_NACK
+                        },
                         payload: wire::encode_input_ack(sequence),
                     };
-                    let _ = control_outgoing.send(ack).await;
+                    let _ = control_outgoing.send(reply).await;
                 }
             }
             wire::FRAME_DETACH => break,
