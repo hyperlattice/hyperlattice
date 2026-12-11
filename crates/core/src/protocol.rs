@@ -340,6 +340,11 @@ pub enum EngineEvent {
         name: String,
         connected: bool,
     },
+    PeerNode {
+        node: NodeId,
+        name: String,
+        connected: bool,
+    },
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

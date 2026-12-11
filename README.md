@@ -174,12 +174,14 @@ hyperlattice daemon connect-info
 hyperlattice daemon connect
 hyperlattice daemon connect --node builder
 hyperlattice daemon connect --node ssh://builder.example.com
+hyperlattice daemon peer add builder
+hyperlattice daemon peer ls
 hyperlattice daemon stop
 ```
 
-`connect-info --json` prints the endpoint, token, node id, node name, daemon pid, and Hyperlattice version. Token authentication is required for every client. `daemon connect` starts the local daemon if needed, reads its token automatically, and opens the interactive interface against it. `daemon connect --node HOST` uses a registered SSH host or a bare SSH alias, starts the remote daemon when needed, discovers its owner-only token, and connects through `ssh -W` without copying credentials. Explicit remote clients use `hyperlattice --engine-server tcp://host:port` or `hyperlattice --engine-server ssh://host`, with `--engine-token <token>` or `HYPERLATTICE_ENGINE_TOKEN` when token discovery is not available. Daemon state files are written with owner-only permissions. The default listener is localhost-only; choose an explicit non-loopback `--host` only on a trusted private network or behind a secure tunnel. The interactive interface shows the node name in the header while connected and marks it as reconnecting after a network interruption.
+`connect-info --json` prints the endpoint, token, node id, node name, daemon pid, and Hyperlattice version. Token authentication is required for every client. `daemon connect` starts the local daemon if needed, reads its token automatically, and opens the interactive interface against it. `daemon connect --node HOST` uses a registered SSH host or a bare SSH alias, starts the remote daemon when needed, discovers its owner-only token, and connects through `ssh -W` without copying credentials. Explicit remote clients use `hyperlattice --engine-server tcp://host:port` or `hyperlattice --engine-server ssh://host`, with `--engine-token <token>` or `HYPERLATTICE_ENGINE_TOKEN` when token discovery is not available. Daemon state files are written with owner-only permissions. The default listener is localhost-only; choose an explicit non-loopback `--host` only on a trusted private network or behind a secure tunnel. The interactive interface shows the node name in the header while connected and marks it as reconnecting after a network interruption. `daemon peer add NAME` registers another SSH daemon (or `daemon peer add NAME tcp://host:port --token TOKEN` for a TCP peer), starts SSH peers when needed, stores the token in an owner-only file, and hot-reloads peer changes without restarting the daemon. The header summarizes how many peer nodes are online or offline.
 
-This is an incremental distributed-systems slice: engine commands and events use the daemon transport, while terminal panes use the existing multiplexor transport (including `/spawn --node` remote mux panes). A single unified engine+mux endpoint, federated multi-node browsing, handoff, discovery, and full scheduling integration remain follow-up work.
+This is an incremental distributed-systems slice: engine commands and events use the daemon transport, while terminal panes use the existing multiplexor transport (including `/spawn --node` remote mux panes). A single unified engine+mux endpoint, federated multi-node session browsing, handoff, discovery, and full scheduling integration remain follow-up work.
 
 ## Terminal multiplexor
 
@@ -212,7 +214,8 @@ hyperlattice mux --server tcp://host.example:7411 --token <token> attach build
 Named SSH hosts can be stored once and reused by mux commands:
 
 ```sh
-hyperlattice hosts add builder ssh://builder@example.com/127.0.0.1:7411
+# --engine-endpoint is optional and only needed for a non-default engine port:
+hyperlattice hosts add builder ssh://builder@example.com/127.0.0.1:7411 --engine-endpoint ssh://builder@example.com/127.0.0.1:7412
 hyperlattice hosts ls --json
 hyperlattice hosts status builder
 hyperlattice mux --host builder ls

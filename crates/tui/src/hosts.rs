@@ -11,12 +11,19 @@ use std::path::Path;
 pub struct RemoteHost {
     pub name: String,
     pub endpoint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine_endpoint: Option<String>,
 }
 
 #[derive(Debug, Subcommand)]
 pub enum HostsCommand {
     #[command(about = "Register a named SSH mux host")]
-    Add { name: String, endpoint: String },
+    Add {
+        name: String,
+        endpoint: String,
+        #[arg(long, value_name = "ENDPOINT")]
+        engine_endpoint: Option<String>,
+    },
     #[command(visible_alias = "list", about = "List named SSH mux hosts")]
     Ls {
         #[arg(long)]
@@ -79,11 +86,18 @@ pub fn resolve(paths: &Paths, name: &str) -> Result<String> {
 
 pub async fn run(paths: &Paths, command: HostsCommand) -> Result<()> {
     match command {
-        HostsCommand::Add { name, endpoint } => {
+        HostsCommand::Add {
+            name,
+            endpoint,
+            engine_endpoint,
+        } => {
             if !valid_name(&name) {
                 bail!("host names may use ASCII letters, digits, '.', '_' and '-' only");
             }
             hl_mux::client::validate_ssh_endpoint(&endpoint)?;
+            if let Some(engine_endpoint) = &engine_endpoint {
+                hl_mux::client::validate_ssh_endpoint(engine_endpoint)?;
+            }
             let mut hosts = load(paths)?;
             if hosts.contains_key(&name) {
                 bail!("remote host already exists: {name}");
@@ -93,6 +107,7 @@ pub async fn run(paths: &Paths, command: HostsCommand) -> Result<()> {
                 RemoteHost {
                     name: name.clone(),
                     endpoint,
+                    engine_endpoint,
                 },
             );
             save(paths, &hosts)?;
@@ -151,6 +166,7 @@ mod tests {
             RemoteHost {
                 name: "builder".into(),
                 endpoint: "ssh://builder@example.com/127.0.0.1:7411".into(),
+                engine_endpoint: None,
             },
         );
         save(&paths, &hosts).unwrap();
@@ -183,6 +199,7 @@ mod tests {
             HostsCommand::Add {
                 name: "builder".into(),
                 endpoint: "ssh://builder@example.com:2222/127.0.0.1:7411".into(),
+                engine_endpoint: None,
             },
         )
         .await
@@ -193,6 +210,7 @@ mod tests {
                 HostsCommand::Add {
                     name: "builder".into(),
                     endpoint: "ssh://builder@example.com".into(),
+                    engine_endpoint: None,
                 },
             )
             .await

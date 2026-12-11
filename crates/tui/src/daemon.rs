@@ -3,11 +3,29 @@ use crate::paths::Paths;
 use clap::Subcommand;
 use eyre::{Result, bail};
 use hl_engine::live::LiveOptions;
-use hl_engine::remote::{self, DaemonFile, EngineServerFrame, ListenOptions};
+use hl_engine::remote::{self, DaemonFile, DaemonPeer, EngineServerFrame, ListenOptions};
 use serde_json::json;
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::time::Duration;
+
+#[derive(Debug, Subcommand)]
+pub enum PeerCommand {
+    #[command(about = "Register a federated remote daemon peer")]
+    Add {
+        name: String,
+        endpoint: Option<String>,
+        #[arg(long)]
+        token: Option<String>,
+    },
+    #[command(visible_alias = "list", about = "List federated remote daemon peers")]
+    Ls {
+        #[arg(long)]
+        json: bool,
+    },
+    #[command(about = "Remove a federated remote daemon peer")]
+    Remove { name: String },
+}
 
 #[derive(Debug, Subcommand)]
 pub enum DaemonCommand {
@@ -46,6 +64,8 @@ pub enum DaemonCommand {
         #[arg(long, value_name = "HOST")]
         node: Option<String>,
     },
+    #[command(subcommand, about = "Manage federated remote daemon peers")]
+    Peer(PeerCommand),
     #[command(about = "Stop the distributed Hyperlattice daemon")]
     Stop,
 }
@@ -143,12 +163,21 @@ pub fn remote_node_endpoint(paths: &Paths, node: &str) -> String {
     if node.starts_with("ssh://") {
         return node.to_owned();
     }
-    let endpoint = hosts::resolve(paths, node).unwrap_or_else(|_| format!("ssh://{node}"));
-    let Some(rest) = endpoint.strip_prefix("ssh://") else {
-        return endpoint;
-    };
-    let target = rest.split_once('/').map_or(rest, |(target, _)| target);
-    format!("ssh://{target}")
+    let registered = hosts::load(paths)
+        .ok()
+        .and_then(|hosts| hosts.get(node).cloned());
+    if let Some(host) = registered {
+        if let Some(endpoint) = host.engine_endpoint {
+            return endpoint;
+        }
+        let endpoint = host.endpoint;
+        let Some(rest) = endpoint.strip_prefix("ssh://") else {
+            return endpoint;
+        };
+        let target = rest.split_once('/').map_or(rest, |(target, _)| target);
+        return format!("ssh://{target}");
+    }
+    format!("ssh://{node}")
 }
 
 pub async fn connect_or_start(paths: &Paths, adopt: bool) -> Result<String> {
@@ -167,6 +196,93 @@ pub async fn connect_or_start(paths: &Paths, adopt: bool) -> Result<String> {
         adopt,
     )?;
     Ok(wait_for_daemon(paths, pid).await?.endpoint)
+}
+
+fn valid_peer_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+fn load_peers(paths: &Paths) -> Vec<DaemonPeer> {
+    remote::read_daemon_peers(&daemon_root(paths))
+}
+
+fn save_peers(paths: &Paths, peers: &[DaemonPeer]) -> Result<()> {
+    std::fs::create_dir_all(daemon_root(paths))?;
+    remote::write_daemon_peers(&daemon_root(paths), peers)
+}
+
+async fn run_peer(paths: &Paths, command: PeerCommand) -> Result<()> {
+    match command {
+        PeerCommand::Add {
+            name,
+            endpoint,
+            token,
+        } => {
+            if !valid_peer_name(&name) {
+                bail!("peer names may use ASCII letters, digits, '.', '_' and '-' only");
+            }
+            let endpoint = endpoint.unwrap_or_else(|| remote_node_endpoint(paths, &name));
+            let endpoint = if endpoint.starts_with("ssh://") || endpoint.contains(':') {
+                endpoint
+            } else {
+                remote_node_endpoint(paths, &endpoint)
+            };
+            let token = match token {
+                Some(token) => token,
+                None if endpoint.starts_with("ssh://") => {
+                    remote::ensure_ssh_daemon(&endpoint).await?
+                }
+                None => bail!("TCP peers require --token"),
+            };
+            let mut peers = load_peers(paths);
+            if peers.iter().any(|peer| peer.name == name) {
+                bail!("daemon peer already exists: {name}");
+            }
+            peers.push(DaemonPeer {
+                name: name.clone(),
+                endpoint,
+                token,
+            });
+            peers.sort_by(|a, b| a.name.cmp(&b.name));
+            save_peers(paths, &peers)?;
+            println!("added daemon peer {name}");
+        }
+        PeerCommand::Ls { json } => {
+            let peers = load_peers(paths);
+            if json {
+                let peers: Vec<_> = peers
+                    .iter()
+                    .map(|peer| {
+                        json!({
+                            "name": peer.name,
+                            "endpoint": peer.endpoint,
+                        })
+                    })
+                    .collect();
+                println!("{}", serde_json::to_string_pretty(&peers)?);
+            } else {
+                println!("NAME\tENDPOINT");
+                for peer in peers {
+                    println!("{}\t{}", peer.name, peer.endpoint);
+                }
+            }
+        }
+        PeerCommand::Remove { name } => {
+            let mut peers = load_peers(paths);
+            let before = peers.len();
+            peers.retain(|peer| peer.name != name);
+            if peers.len() == before {
+                bail!("daemon peer not found: {name}");
+            }
+            save_peers(paths, &peers)?;
+            println!("removed daemon peer {name}");
+        }
+    }
+    Ok(())
 }
 
 pub async fn run(paths: &Paths, adopt: bool, command: DaemonCommand) -> Result<()> {
@@ -274,6 +390,7 @@ pub async fn run(paths: &Paths, adopt: bool, command: DaemonCommand) -> Result<(
             println!("{endpoint}");
             Ok(())
         }
+        DaemonCommand::Peer(command) => run_peer(paths, command).await,
         DaemonCommand::Stop => {
             let file = read_file(paths)?;
             remote::stop_remote(&file.endpoint, &file.token).await?;
@@ -301,13 +418,14 @@ mod tests {
             serde_json::to_string_pretty(&vec![hosts::RemoteHost {
                 name: "builder".into(),
                 endpoint: "ssh://user@example.com/127.0.0.1:7411".into(),
+                engine_endpoint: Some("ssh://user@example.com/127.0.0.1:9999".into()),
             }])
             .unwrap(),
         )
         .unwrap();
         assert_eq!(
             remote_node_endpoint(&paths, "builder"),
-            "ssh://user@example.com"
+            "ssh://user@example.com/127.0.0.1:9999"
         );
         assert_eq!(
             remote_node_endpoint(&paths, "ssh://user@example.com/127.0.0.1:9999"),

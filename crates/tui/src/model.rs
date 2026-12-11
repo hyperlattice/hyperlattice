@@ -159,6 +159,7 @@ pub struct Model {
     pub active: Option<SessionId>,
     pub workspace: Option<ProjectId>,
     pub remote_node: Option<RemoteNode>,
+    pub remote_peers: BTreeMap<NodeId, RemoteNode>,
     pub now: DateTime<Utc>,
     pub(crate) snapshot_loaded: bool,
     session_order_revision: u64,
@@ -237,6 +238,7 @@ impl Model {
             active: None,
             workspace: None,
             remote_node: None,
+            remote_peers: BTreeMap::new(),
             now,
             snapshot_loaded: false,
             session_order_revision: 0,
@@ -493,6 +495,20 @@ impl Model {
                     name,
                     connected,
                 });
+            }
+            EngineEvent::PeerNode {
+                node,
+                name,
+                connected,
+            } => {
+                self.remote_peers.insert(
+                    node,
+                    RemoteNode {
+                        node,
+                        name,
+                        connected,
+                    },
+                );
             }
             EngineEvent::Launch(_)
             | EngineEvent::LoginLink { .. }

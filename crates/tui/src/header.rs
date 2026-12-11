@@ -165,6 +165,30 @@ fn left_items(model: &Model, layout: &Layout, theme: &Theme, area: Rect, limit: 
             GAP,
         );
     }
+    if !model.remote_peers.is_empty() {
+        let connected = model
+            .remote_peers
+            .values()
+            .filter(|peer| peer.connected)
+            .count();
+        let offline = model.remote_peers.len() - connected;
+        let label = if offline == 0 {
+            format!("[+{connected} nodes]")
+        } else {
+            format!("[+{connected} nodes {offline} offline]")
+        };
+        add(
+            label,
+            if offline == 0 {
+                Role::Accent
+            } else {
+                Role::Warning
+            },
+            false,
+            None,
+            GAP,
+        );
+    }
     let Some(session) = model.active_session() else {
         add("Hyperlattice".into(), Role::HeaderTitle, true, None, GAP);
         return items;
@@ -308,6 +332,29 @@ mod tests {
         );
         let header = render(&state).lines().next().unwrap().to_owned();
         assert!(header.contains("[earth reconnecting]"), "{header}");
+    }
+
+    #[test]
+    fn the_header_summarizes_federated_peer_nodes() {
+        let mut state = booted(140, 30);
+        update(
+            &mut state,
+            Action::Engine(hl_core::EngineEvent::PeerNode {
+                node: hl_core::NodeId::from_u128(1),
+                name: "earth".into(),
+                connected: true,
+            }),
+        );
+        update(
+            &mut state,
+            Action::Engine(hl_core::EngineEvent::PeerNode {
+                node: hl_core::NodeId::from_u128(2),
+                name: "mars".into(),
+                connected: false,
+            }),
+        );
+        let header = render(&state).lines().next().unwrap().to_owned();
+        assert!(header.contains("[+1 nodes 1 offline]"), "{header}");
     }
 
     #[test]
