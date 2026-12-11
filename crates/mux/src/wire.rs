@@ -891,13 +891,13 @@ pub fn encode_input_v2(stream: u64, sequence: u64, bytes: &[u8]) -> Bytes {
     Bytes::from(out)
 }
 
-pub fn decode_input_v2(payload: &[u8]) -> Option<(u64, u64, Bytes)> {
+pub fn decode_input_v2(payload: &Bytes) -> Option<(u64, u64, Bytes)> {
     if payload.len() < 16 {
         return None;
     }
     let stream = u64::from_le_bytes(payload[..8].try_into().ok()?);
     let sequence = u64::from_le_bytes(payload[8..16].try_into().ok()?);
-    Some((stream, sequence, Bytes::copy_from_slice(&payload[16..])))
+    Some((stream, sequence, payload.slice(16..)))
 }
 
 pub fn encode_input_ack(sequence: u64) -> Bytes {
