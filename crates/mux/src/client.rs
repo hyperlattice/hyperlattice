@@ -129,6 +129,22 @@ impl OutputHub {
     }
 
     async fn send(&self, chunk: OutputChunk) {
+        if chunk.offset.is_some() && !chunk.is_empty() {
+            let mut subscribers = self.subscribers.lock().unwrap();
+            subscribers.retain(|sender| !sender.is_closed());
+            let subscriber_count = subscribers.len();
+            let mut chunk = Some(chunk);
+            for (index, sender) in subscribers.iter().enumerate() {
+                let outgoing = if index + 1 == subscriber_count {
+                    chunk.take().unwrap()
+                } else {
+                    chunk.as_ref().unwrap().clone()
+                };
+                let _ = sender.try_send(outgoing);
+            }
+            subscribers.retain(|sender| !sender.is_closed());
+            return;
+        }
         let senders = {
             let mut subscribers = self.subscribers.lock().unwrap();
             subscribers.retain(|sender| !sender.is_closed());
@@ -139,9 +155,7 @@ impl OutputHub {
         }
         let mut failed = false;
         for sender in senders {
-            if chunk.offset.is_some() && !chunk.is_empty() {
-                failed |= sender.try_send(chunk.clone()).is_err();
-            } else if chunk.offset.is_some() {
+            if chunk.offset.is_some() {
                 let sender = sender.clone();
                 let chunk = chunk.clone();
                 tokio::spawn(async move {

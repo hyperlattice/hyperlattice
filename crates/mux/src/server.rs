@@ -3936,6 +3936,7 @@ fn spawn_process_with_id(
                 Ok(count) => count,
             };
             let output_guard = handle_for_read.output_lock.lock().unwrap();
+            handle_for_read.queue_output_locked(&bytes[..count]);
             let (replies, title, clipboard_copy, program_records) = {
                 let mut core = read_core.lock().unwrap();
                 core.parser.process(&bytes[..count]);
@@ -3964,7 +3965,6 @@ fn spawn_process_with_id(
                 }
                 (replies, title, clipboard_copy, program_records)
             };
-            handle_for_read.queue_output_locked(&bytes[..count]);
             drop(output_guard);
             for reply in replies {
                 let _ = read_input.send(reply);
