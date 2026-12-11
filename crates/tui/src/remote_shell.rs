@@ -348,37 +348,42 @@ fn dynamic_requirements_match(
     })
 }
 
+enum AutoProbeOutcome {
+    Candidate(String, AutoHostScore, Arc<MuxClient>),
+    Incompatible,
+    Unreachable,
+}
+
 async fn probe_auto_host(
     host: crate::hosts::RemoteHost,
     requirements: Vec<String>,
-) -> Option<(String, AutoHostScore, Arc<MuxClient>)> {
-    let client = tokio::time::timeout(Duration::from_secs(4), connect_ssh_shared(&host.endpoint))
-        .await
-        .ok()?
-        .ok()?;
+) -> AutoProbeOutcome {
+    let client =
+        tokio::time::timeout(Duration::from_secs(4), connect_ssh_shared(&host.endpoint)).await;
+    let Ok(Ok(client)) = client else {
+        return AutoProbeOutcome::Unreachable;
+    };
     let started = std::time::Instant::now();
-    let Response::ServerStatus(status) = tokio::time::timeout(
+    let response = tokio::time::timeout(
         Duration::from_secs(2),
         client.request(Request::ServerStatus),
     )
-    .await
-    .ok()?
-    .ok()?
-    else {
-        return None;
+    .await;
+    let Ok(Ok(Response::ServerStatus(status))) = response else {
+        return AutoProbeOutcome::Unreachable;
     };
     if !dynamic_requirements_match(&status, &requirements) {
-        return None;
+        return AutoProbeOutcome::Incompatible;
     }
     let latency = started.elapsed();
-    Some((
+    AutoProbeOutcome::Candidate(
         host.name,
         AutoHostScore {
             panes: status.panes,
             latency_micros: latency.as_micros().min(u128::from(u64::MAX)) as u64,
         },
         client,
-    ))
+    )
 }
 
 struct AutoHostSelection {
@@ -415,13 +420,17 @@ async fn select_auto_host(
         .collect();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     let mut probes = Vec::new();
+    let mut incompatible = 0usize;
     while !pending.is_empty() {
         let Ok(probe) = tokio::time::timeout_at(deadline, pending.next()).await else {
             break;
         };
         match probe {
-            Some(Some(probe)) => probes.push(probe),
-            Some(None) => {}
+            Some(AutoProbeOutcome::Candidate(name, score, client)) => {
+                probes.push((name, score, client));
+            }
+            Some(AutoProbeOutcome::Incompatible) => incompatible += 1,
+            Some(AutoProbeOutcome::Unreachable) => {}
             None => break,
         }
     }
@@ -432,7 +441,14 @@ async fn select_auto_host(
             .collect(),
     )
     .ok_or_else(|| {
-        eyre::eyre!("`--node auto` could not reach any registered host; run `hyperlattice hosts status <name>`")
+        if incompatible > 0 {
+            eyre::eyre!(
+                "no reachable host matches {}; {incompatible} otherwise-eligible host(s) advertise a different os/arch",
+                requirements.join(" ")
+            )
+        } else {
+            eyre::eyre!("`--node auto` could not reach any registered host; run `hyperlattice hosts status <name>`")
+        }
     })?;
     let (_, _, client) = probes
         .into_iter()
