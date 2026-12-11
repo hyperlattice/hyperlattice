@@ -22,7 +22,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, Semaphore, broadcast, mpsc};
 use uuid::Uuid;
 
-pub const REMOTE_ENGINE_PROTOCOL: u16 = 5;
+pub const REMOTE_ENGINE_PROTOCOL: u16 = 6;
 pub const MAX_REMOTE_FRAME: usize = 96 * 1024 * 1024;
 pub const DEFAULT_REMOTE_ENGINE_PORT: u16 = 7412;
 const FRAME_COMPRESSED_LZ4: u32 = 1 << 31;
@@ -1251,7 +1251,7 @@ fn record_peer_failure(
     hub: &Hub,
     peer: &DaemonPeer,
     status: Option<&PeerStatusWriter>,
-    current: &mut Option<(NodeId, String, bool, usize)>,
+    current: &mut Option<(NodeId, String, bool, Vec<NodeSessionSummary>)>,
     error: String,
 ) {
     if let Some((node, name, connected, _)) = current
@@ -1263,7 +1263,7 @@ fn record_peer_failure(
                 node: *node,
                 name: name.clone(),
                 connected: false,
-                sessions: 0,
+                sessions: Vec::new(),
             },
         );
         *connected = false;
@@ -1297,7 +1297,7 @@ fn spawn_peer_watcher(
     status: Option<PeerStatusWriter>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let mut current: Option<(NodeId, String, bool, usize)> = None;
+        let mut current: Option<(NodeId, String, bool, Vec<NodeSessionSummary>)> = None;
         loop {
             if hub.stopped.load(Ordering::Relaxed) {
                 return;
@@ -1316,7 +1316,7 @@ fn spawn_peer_watcher(
                             *old_node != node
                                 || old_name != &node_name
                                 || !connected
-                                || *old_sessions != sessions.len()
+                                || old_sessions != &sessions
                         },
                     );
                     if changed {
@@ -1326,11 +1326,11 @@ fn spawn_peer_watcher(
                                 node,
                                 name: node_name.clone(),
                                 connected: true,
-                                sessions: sessions.len(),
+                                sessions: sessions.clone(),
                             },
                         );
                     }
-                    current = Some((node, node_name.clone(), true, sessions.len()));
+                    current = Some((node, node_name.clone(), true, sessions.clone()));
                     if let Some(status) = &status {
                         status.update(peer_status(
                             &peer,

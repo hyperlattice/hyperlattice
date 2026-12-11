@@ -179,6 +179,7 @@ hyperlattice daemon peer ls
 hyperlattice daemon peer sessions builder
 hyperlattice daemon place --provider codex
 hyperlattice daemon connect --node auto --provider codex
+hyperlattice daemon connect --node builder --session "distributed shell"
 hyperlattice daemon stop
 ```
 
@@ -188,9 +189,9 @@ The interactive interface shows the node name in the header while connected and 
 
 `daemon peer add NAME` registers another SSH daemon (or `daemon peer add NAME tcp://host:port --token TOKEN` for a TCP peer), starts SSH peers when needed, stores the token in an owner-only file, and hot-reloads peer changes without restarting the daemon.
 
-The header summarizes how many peer nodes are online or offline and how many chats they report. `daemon peer ls` includes presence, sessions, active turns, CPU load, capabilities, and the last connection error. `daemon peer sessions` lists recent non-archived session titles, projects, statuses, and update times reported by online peers. Nodes advertise OS, architecture, projects, providers, concurrency, and optional operator-supplied `--tag` labels. `daemon place` chooses the online node with the best provider quota headroom and lowest load matching `--tag`, `--os`, `--arch`, `--repository`, and `--provider` constraints; `daemon connect --node auto` attaches to that node directly.
+The header summarizes how many peer nodes are online or offline and how many chats they report; clicking the nodes badge opens a read-only Nodes page with remote session titles, projects, and statuses. `daemon peer ls` includes presence, sessions, active turns, CPU load, capabilities, and the last connection error. `daemon peer sessions` lists recent non-archived session titles, projects, statuses, and update times reported by online peers. Nodes advertise OS, architecture, projects, providers, concurrency, and optional operator-supplied `--tag` labels. `daemon place` chooses the online node with the best provider quota headroom and lowest load matching `--tag`, `--os`, `--arch`, `--repository`, and `--provider` constraints; `daemon connect --node auto` attaches to that node directly; `--session <id-or-title>` opens a specific remote chat after connecting.
 
-This is an incremental distributed-systems slice: engine commands and events use the daemon transport, while terminal panes use the existing multiplexor transport (including `/spawn --node` remote mux panes). A single unified engine+mux endpoint, interactive federated multi-node session browsing, handoff, automatic discovery, and scheduling work execution (rather than placement of the attached control node) remain follow-up work.
+This is an incremental distributed-systems slice: engine commands and events use the daemon transport, while terminal panes use the existing multiplexor transport (including `/spawn --node` remote mux panes). A single unified engine+mux endpoint, in-place multi-client attachment to federated sessions, handoff, automatic discovery, and scheduling work execution (rather than placement of the attached control node) remain follow-up work.
 
 ## Terminal multiplexor
 

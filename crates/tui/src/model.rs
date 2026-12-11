@@ -133,7 +133,7 @@ pub struct RemoteNode {
     pub node: NodeId,
     pub name: String,
     pub connected: bool,
-    pub sessions: usize,
+    pub sessions: Vec<hl_core::NodeSessionSummary>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -495,7 +495,7 @@ impl Model {
                     node,
                     name,
                     connected,
-                    sessions: 0,
+                    sessions: Vec::new(),
                 });
             }
             EngineEvent::PeerNode {

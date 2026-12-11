@@ -3,6 +3,7 @@ use crate::agent::{
     AgentEvent, McpServerStatus, PlanDecision, RevertScope, ReviewTarget, SessionGoal, TokenUsage,
 };
 use crate::capabilities::Capabilities;
+use crate::distributed::NodeSessionSummary;
 use crate::ids::{AccountId, NodeId, ProjectId, RequestId, SessionId};
 use crate::orchestration::ContextUpdate;
 use crate::session::{Project, SessionConfig, SessionMeta, SessionStatus};
@@ -344,7 +345,7 @@ pub enum EngineEvent {
         node: NodeId,
         name: String,
         connected: bool,
-        sessions: usize,
+        sessions: Vec<NodeSessionSummary>,
     },
 }
 

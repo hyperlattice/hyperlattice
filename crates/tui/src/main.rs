@@ -757,11 +757,16 @@ async fn run_cli(mut args: Args) -> Result<()> {
     let explicit_data_path = args.data_dir.is_some() || args.home.is_some();
     let daemon_connect = match &args.command {
         Some(CliCommand::Daemon {
-            command: DaemonCommand::Connect { node, placement },
-        }) => Some((node.clone(), placement.clone())),
+            command:
+                DaemonCommand::Connect {
+                    node,
+                    placement,
+                    session,
+                },
+        }) => Some((node.clone(), placement.clone(), session.clone())),
         _ => None,
     };
-    if let Some((node, placement)) = daemon_connect {
+    if let Some((node, placement, session)) = daemon_connect {
         let paths = Paths::resolve(
             args.config_dir.clone(),
             args.data_dir.clone(),
@@ -780,7 +785,7 @@ async fn run_cli(mut args: Args) -> Result<()> {
         } else {
             daemon::connect_or_start(&paths, adopt_defaults).await?
         });
-        args.command = None;
+        args.command = session.map(|session| CliCommand::Open { session });
     }
     let live_engine = matches!(args.engine, EngineKind::Live) && args.engine_server.is_none();
     let requested_session = match &args.command {

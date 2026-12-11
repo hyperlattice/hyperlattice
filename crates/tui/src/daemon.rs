@@ -120,6 +120,11 @@ pub enum DaemonCommand {
         node: Option<String>,
         #[command(flatten)]
         placement: PlacementOptions,
+        #[arg(
+            long,
+            help = "Open this remote session id or unique title after connecting"
+        )]
+        session: Option<String>,
     },
     #[command(about = "Choose the least-loaded daemon node matching placement constraints")]
     Place {
@@ -760,7 +765,11 @@ pub async fn run(paths: &Paths, adopt: bool, command: DaemonCommand) -> Result<(
             }
             Ok(())
         }
-        DaemonCommand::Connect { node, placement } => {
+        DaemonCommand::Connect {
+            node,
+            placement,
+            session: _,
+        } => {
             let endpoint = if let Some(node) = node {
                 if node == "auto" {
                     choose_node_endpoint(paths, adopt, &placement)

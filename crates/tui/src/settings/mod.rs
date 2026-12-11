@@ -4,7 +4,7 @@ use crate::app::{Action, Effect, UpdateCx, ViewCx};
 use crate::commands::{Command, CommandSpec};
 use crate::picker::{Kind, Purpose, Spec};
 use crate::prefs::Prefs;
-use crate::{theme::Role, ui};
+use crate::{model::Model, theme::Role, ui};
 use hl_core::{AccountId, EngineCommand, ProviderId};
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
@@ -18,15 +18,17 @@ pub enum Page {
     Theme,
     Keybindings,
     Defaults,
+    Nodes,
 }
 
 impl Page {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Accounts,
         Self::Providers,
         Self::Theme,
         Self::Keybindings,
         Self::Defaults,
+        Self::Nodes,
     ];
 
     pub fn id(self) -> &'static str {
@@ -36,6 +38,7 @@ impl Page {
             Self::Theme => "theme",
             Self::Keybindings => "keybindings",
             Self::Defaults => "defaults",
+            Self::Nodes => "nodes",
         }
     }
 
@@ -46,6 +49,7 @@ impl Page {
             Page::Theme => "Theme",
             Page::Keybindings => "Keybindings",
             Page::Defaults => "Default account",
+            Page::Nodes => "Nodes",
         }
     }
 }
@@ -78,6 +82,7 @@ pub enum Msg {
 pub fn commands() -> Vec<CommandSpec> {
     vec![
         CommandSpec::new("settings.open", "Settings: open"),
+        CommandSpec::new("settings.openNodes", "Nodes: open federated node sessions"),
         CommandSpec::new("settings.close", "Settings: close").hidden(),
         CommandSpec::new("settings.apply", "Settings: apply the selected option").hidden(),
     ]
@@ -179,6 +184,29 @@ fn select(state: &mut State, cx: &UpdateCx) -> Vec<Action> {
     }
 }
 
+fn node_lines(model: &Model) -> Vec<String> {
+    if model.remote_peers.is_empty() {
+        return vec!["No federated peers".into()];
+    }
+    let mut lines = Vec::new();
+    for peer in model.remote_peers.values() {
+        lines.push(format!(
+            "{}  ·  {}  ·  {} chats",
+            peer.name,
+            if peer.connected { "online" } else { "offline" },
+            peer.sessions.len()
+        ));
+        for session in &peer.sessions {
+            let status = format!("{:?}", session.status).to_lowercase();
+            lines.push(format!(
+                "  {status}  {}  —  {}",
+                session.project_name, session.title
+            ));
+        }
+    }
+    lines
+}
+
 fn count(page: Page, cx: &UpdateCx) -> usize {
     match page {
         Page::Accounts => usage::accounts(cx.model).len() + 2,
@@ -186,6 +214,7 @@ fn count(page: Page, cx: &UpdateCx) -> usize {
         Page::Theme => cx.themes.len(),
         Page::Keybindings => cx.keymap.bindings().len(),
         Page::Defaults => cx.model.session_accounts().count() + 1,
+        Page::Nodes => node_lines(cx.model).len(),
     }
 }
 
@@ -206,6 +235,7 @@ fn first_visible(cursor: usize, area: Rect) -> usize {
 pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
     match msg {
         Msg::Command(command) => match command.id.as_str() {
+            "settings.openNodes" => return show(state, Page::Nodes, cx),
             "settings.open" => {
                 let page = Page::ALL
                     .into_iter()
@@ -368,6 +398,7 @@ fn lines(state: &State, page: Page, cx: &ViewCx) -> Vec<String> {
                 )
             })
             .collect(),
+        Page::Nodes => node_lines(cx.model),
         Page::Defaults => std::iter::once((None, "No preferred account".to_owned()))
             .chain(
                 cx.model
@@ -705,5 +736,35 @@ mod tests {
         crate::testing::type_text(&mut state, "add");
         press(&mut state, "enter");
         assert!(render(&state).contains("Add account: choose a provider"));
+    }
+    #[test]
+    fn the_nodes_screen_lists_federated_peer_sessions() {
+        let mut state = booted(110, 30);
+        update(
+            &mut state,
+            Action::Engine(hl_core::EngineEvent::PeerNode {
+                node: hl_core::NodeId::from_u128(1),
+                name: "earth".into(),
+                connected: true,
+                sessions: vec![hl_core::NodeSessionSummary {
+                    session: hl_core::SessionId::from_u128(2),
+                    project: hl_core::ProjectId::from_u128(3),
+                    project_name: "hyperlattice".into(),
+                    title: "distributed shell".into(),
+                    status: hl_core::SessionStatus::Running,
+                    updated_at: chrono::Utc::now(),
+                }],
+            }),
+        );
+        update(
+            &mut state,
+            Action::Command(Command::new("settings.openNodes")),
+        );
+        let screen = render(&state);
+        assert!(screen.contains("earth  ·  online  ·  1 chats"), "{screen}");
+        assert!(
+            screen.contains("running  hyperlattice  —  distributed shell"),
+            "{screen}"
+        );
     }
 }

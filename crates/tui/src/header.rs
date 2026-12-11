@@ -176,7 +176,7 @@ fn left_items(model: &Model, layout: &Layout, theme: &Theme, area: Rect, limit: 
             .remote_peers
             .values()
             .filter(|peer| peer.connected)
-            .map(|peer| peer.sessions)
+            .map(|peer| peer.sessions.len())
             .sum::<usize>();
         let mut label = format!("[+{connected} nodes");
         if sessions > 0 {
@@ -194,7 +194,7 @@ fn left_items(model: &Model, layout: &Layout, theme: &Theme, area: Rect, limit: 
                 Role::Warning
             },
             false,
-            None,
+            Some("settings.openNodes"),
             GAP,
         );
     }
@@ -346,13 +346,21 @@ mod tests {
     #[test]
     fn the_header_summarizes_federated_peer_nodes() {
         let mut state = booted(140, 30);
+        let summary = |index| hl_core::NodeSessionSummary {
+            session: hl_core::SessionId::from_u128(index),
+            project: hl_core::ProjectId::from_u128(10),
+            project_name: "hyperlattice".into(),
+            title: format!("remote chat {index}"),
+            status: hl_core::SessionStatus::Idle,
+            updated_at: chrono::Utc::now(),
+        };
         update(
             &mut state,
             Action::Engine(hl_core::EngineEvent::PeerNode {
                 node: hl_core::NodeId::from_u128(1),
                 name: "earth".into(),
                 connected: true,
-                sessions: 3,
+                sessions: vec![summary(1), summary(2), summary(3)],
             }),
         );
         update(
@@ -361,7 +369,7 @@ mod tests {
                 node: hl_core::NodeId::from_u128(2),
                 name: "mars".into(),
                 connected: false,
-                sessions: 0,
+                sessions: vec![],
             }),
         );
         let header = render(&state).lines().next().unwrap().to_owned();
