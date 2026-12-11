@@ -49,12 +49,20 @@ fn peak_rss_kib() -> u64 {
 }
 
 fn main() {
+    let turns = std::env::args()
+        .nth(1)
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(4_000);
+    let rounds = std::env::args()
+        .nth(2)
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(5);
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("incremental-rollout.jsonl");
     let cache = root.path().join("cache");
     let text = "answer `.repeat` output ".repeat(180);
     let mut initial = String::new();
-    for index in 0..4000 {
+    for index in 0..turns {
         initial.push_str(&turn(index, &text));
     }
     fs::write(&path, &initial).unwrap();
@@ -73,10 +81,10 @@ fn main() {
         hash: warm.cursor_hash,
     };
 
-    for round in 0..5 {
+    for round in 0..rounds {
         let mut appended = fs::OpenOptions::new().append(true).open(&path).unwrap();
         use std::io::Write as _;
-        write!(appended, "{}", turn(4000 + round, &text)).unwrap();
+        write!(appended, "{}", turn(turns + round, &text)).unwrap();
         drop(appended);
         let started = Instant::now();
         let region = Region::new(GLOBAL);
@@ -96,6 +104,17 @@ fn main() {
             hash: page.cursor_hash,
         };
     }
+
+    let started = Instant::now();
+    let region = Region::new(GLOBAL);
+    let noop = load_cached_page(&source, &cache, true, Some(cursor)).unwrap();
+    let noop_allocated = region.change().bytes_allocated;
+    println!(
+        "noop_sync delta_events={} elapsed_ms={:.3} allocated_kib={:.1}",
+        noop.events.len(),
+        started.elapsed().as_secs_f64() * 1000.0,
+        noop_allocated as f64 / 1024.0
+    );
 
     let started = Instant::now();
     let region = Region::new(GLOBAL);

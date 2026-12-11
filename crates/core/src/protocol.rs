@@ -241,6 +241,16 @@ pub enum Attachment {
     File(PathBuf),
 }
 
+fn default_history_reset() -> bool {
+    true
+}
+
+/// A position in a session's immutable history event chain.
+///
+/// `seq` counts durable events. Presentation-only terminal events inferred at
+/// the current end of history are not counted until a later user turn makes
+/// them durable. `hash` is the chain hash of the event at `seq` and detects
+/// rewritten prefixes before a delta is served.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HistoryCursor {
     pub seq: u64,
@@ -317,8 +327,12 @@ pub enum EngineEvent {
         next_seq: u64,
         #[serde(default)]
         cursor_hash: u64,
-        #[serde(default)]
+        #[serde(default = "default_history_reset")]
         reset: bool,
+        /// Whether the final event is a presentation-only inferred turn ending
+        /// rather than a durable event counted by `next_seq`.
+        #[serde(default)]
+        speculative_tail: bool,
     },
     HistoryError {
         session: SessionId,

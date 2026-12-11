@@ -620,6 +620,7 @@ pub struct HistoryPage {
     pub next_seq: u64,
     pub cursor_hash: u64,
     pub reset: bool,
+    pub speculative_tail: bool,
 }
 
 fn journal_events_path(cache: &Path) -> PathBuf {
@@ -714,16 +715,17 @@ fn source_hashes(path: &Path, offset: u64) -> Option<(u64, u64)> {
     }
     let mut file = std::fs::File::open(path).ok()?;
     let head_len = offset.min(JOURNAL_SAMPLE_BYTES) as usize;
-    let mut head = vec![0; head_len];
-    file.read_exact(&mut head).ok()?;
+    let mut head = [0; JOURNAL_SAMPLE_BYTES as usize];
+    file.read_exact(&mut head[..head_len]).ok()?;
     let boundary_len = offset.min(JOURNAL_SAMPLE_BYTES);
     let boundary_start = offset - boundary_len;
-    let mut boundary = vec![0; boundary_len as usize];
+    let mut boundary = [0; JOURNAL_SAMPLE_BYTES as usize];
     file.seek(SeekFrom::Start(boundary_start)).ok()?;
-    file.read_exact(&mut boundary).ok()?;
+    file.read_exact(&mut boundary[..boundary_len as usize])
+        .ok()?;
     Some((
-        hash_region(0, &head),
-        hash_region(boundary_start, &boundary),
+        hash_region(0, &head[..head_len]),
+        hash_region(boundary_start, &boundary[..boundary_len as usize]),
     ))
 }
 
@@ -1027,7 +1029,13 @@ fn read_journal_events(
             read_index_entry(cache, start as u64 + 1, image.header.index_offset)?.offset
         };
         let file = std::fs::File::open(journal_events_path(cache)).ok()?;
-        let mut reader = BufReader::with_capacity(32 * 1024, file);
+        let remaining = file
+            .metadata()
+            .ok()
+            .map(|metadata| metadata.len().saturating_sub(start_offset))
+            .unwrap_or(0);
+        let capacity = usize::try_from(remaining.clamp(4 * 1024, 64 * 1024)).unwrap_or(64 * 1024);
+        let mut reader = BufReader::with_capacity(capacity, file);
         reader.seek(SeekFrom::Start(start_offset)).ok()?;
         for _ in 0..count {
             let mut len = [0; 4];
@@ -1040,7 +1048,7 @@ fn read_journal_events(
             events.push(bincode::deserialize_from(&mut limited).ok()?);
         }
     }
-    if end as u64 == image.header.event_count && image.header.open_turn {
+    if count > 0 && end as u64 == image.header.event_count && image.header.open_turn {
         events.push(AgentEvent::TurnEnded(StopReason::EndTurn));
     }
     Some(events)
@@ -1115,6 +1123,29 @@ fn update_journal_incrementally(
     Ok(None)
 }
 
+fn journal_cache_path(source: &Source, cache_dir: &Path, tool_content: bool) -> Option<PathBuf> {
+    let (kind, path) = match source {
+        Source::Codex(path) => ("codex", path),
+        Source::Claude(path) => ("claude", path),
+        Source::Devin { .. } | Source::Cursor { .. } => return None,
+    };
+    Some(cache_dir.join(event_cache_key(kind, path, tool_content)))
+}
+
+fn lock_journal(cache: &Path) -> Option<std::fs::File> {
+    std::fs::create_dir_all(cache).ok()?;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(cache.join("lock"))
+        .ok()?;
+    #[cfg(unix)]
+    rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive).ok()?;
+    Some(file)
+}
+
 fn ensure_journal(
     source: &Source,
     cache_dir: &Path,
@@ -1154,6 +1185,7 @@ fn direct_history_page(source: &Source, tool_content: bool) -> Result<HistoryPag
         next_seq: events.len() as u64,
         cursor_hash: 0,
         reset: true,
+        speculative_tail: false,
         events,
     })
 }
@@ -1173,6 +1205,12 @@ pub fn load_cached_page(
     tool_content: bool,
     after: Option<HistoryCursor>,
 ) -> Result<HistoryPage, String> {
+    let Some(cache_path) = journal_cache_path(source, cache_dir, tool_content) else {
+        return direct_history_page(source, tool_content);
+    };
+    let Some(_lock) = lock_journal(&cache_path) else {
+        return direct_history_page(source, tool_content);
+    };
     let Some((cache, image)) = ensure_journal(source, cache_dir, tool_content)? else {
         return direct_history_page(source, tool_content);
     };
@@ -1190,12 +1228,14 @@ pub fn load_cached_page(
         return direct_history_page(source, tool_content);
     };
     let cursor = journal_cursor(&cache, &image, total);
+    let speculative_tail = end as u64 == total && image.header.open_turn && !events.is_empty();
     Ok(HistoryPage {
         base_seq,
         events,
         next_seq: cursor.seq,
         cursor_hash: cursor.hash,
         reset,
+        speculative_tail,
     })
 }
 
@@ -1219,6 +1259,7 @@ fn bounded_history_events(events: Vec<AgentEvent>) -> Vec<AgentEvent> {
         next_seq: 0,
         cursor_hash: 0,
         reset: true,
+        speculative_tail: false,
     })
     .events
 }
@@ -1260,13 +1301,35 @@ pub fn cached_events_exist(source: &Source, cache_dir: &Path, tool_content: bool
     read_journal_image(&cache_dir.join(event_cache_key(kind, path, tool_content))).is_some()
 }
 
-pub fn ensure_history_cursor(
+fn journal_tail_page(cache: &Path, image: &JournalImage) -> Option<HistoryPage> {
+    let total = image.header.event_count;
+    let start = total.saturating_sub(MAX_EVENTS as u64);
+    let events = read_journal_events(cache, image, start as usize, total as usize)?;
+    let cursor = journal_cursor(cache, image, total);
+    let speculative_tail = image.header.open_turn && !events.is_empty();
+    Some(bounded_history_page(HistoryPage {
+        base_seq: start,
+        events,
+        next_seq: cursor.seq,
+        cursor_hash: cursor.hash,
+        reset: true,
+        speculative_tail,
+    }))
+}
+
+pub fn ensure_history_tail_page(
     source: &Source,
     cache_dir: &Path,
     tool_content: bool,
-) -> Result<Option<HistoryCursor>, String> {
+) -> Result<Option<HistoryPage>, String> {
+    let Some(cache_path) = journal_cache_path(source, cache_dir, tool_content) else {
+        return Ok(None);
+    };
+    let Some(_lock) = lock_journal(&cache_path) else {
+        return Ok(None);
+    };
     Ok(ensure_journal(source, cache_dir, tool_content)?
-        .map(|(cache, image)| journal_cursor(&cache, &image, image.header.event_count)))
+        .and_then(|(cache, image)| journal_tail_page(&cache, &image)))
 }
 
 pub fn load_cached(source: &Source, cache_dir: &Path) -> Result<Vec<AgentEvent>, String> {
@@ -2023,7 +2086,12 @@ fn records_since<T: DeserializeOwned>(
         std::fs::File::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
     file.seek(SeekFrom::Start(start))
         .map_err(|error| format!("{}: {error}", path.display()))?;
-    let mut reader = BufReader::with_capacity(16 * 1024, file);
+    let remaining = file
+        .metadata()
+        .map(|metadata| metadata.len().saturating_sub(start))
+        .unwrap_or(0);
+    let capacity = usize::try_from(remaining.clamp(4 * 1024, 64 * 1024)).unwrap_or(64 * 1024);
+    let mut reader = BufReader::with_capacity(capacity, file);
     let mut committed = start;
     let mut line = Vec::new();
     loop {
@@ -3030,6 +3098,95 @@ mod tests {
         assert_eq!(second.base_seq, first.next_seq);
         assert_eq!(second.events, full[first.next_seq as usize..]);
         assert_eq!(second.next_seq as usize, full.len() - 1);
+    }
+
+    #[test]
+    fn appended_assistant_output_continues_the_open_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let transcript = dir.path().join("chat.jsonl");
+        let user = r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"question"}]}}"#;
+        let assistant = |text: &str| {
+            format!(
+                "{{\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{{\"type\":\"output_text\",\"text\":\"{text}\"}}]}}}}"
+            )
+        };
+        std::fs::write(&transcript, format!("{user}\n{}\n", assistant("part one"))).unwrap();
+        let source = Source::Codex(transcript.clone());
+        let cache_dir = dir.path().join("cache");
+        let first = load_cached_page(&source, &cache_dir, true, None).unwrap();
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&transcript)
+            .unwrap();
+        writeln!(file, "{}", assistant("part two")).unwrap();
+        drop(file);
+        let second = load_cached_page(
+            &source,
+            &cache_dir,
+            true,
+            Some(HistoryCursor {
+                seq: first.next_seq,
+                hash: first.cursor_hash,
+            }),
+        )
+        .unwrap();
+        assert!(!second.reset);
+        assert!(first.speculative_tail);
+        assert!(second.speculative_tail);
+        let mut combined = first.events;
+        combined.pop();
+        combined.extend(second.events);
+        assert_eq!(combined, load_complete(&source, true).unwrap());
+    }
+
+    #[test]
+    fn appended_claude_history_matches_a_full_reparse() {
+        let dir = tempfile::tempdir().unwrap();
+        let transcript = dir.path().join("chat.jsonl");
+        let user = |text: &str| {
+            format!(
+                "{{\"type\":\"user\",\"message\":{{\"role\":\"user\",\"content\":[{{\"type\":\"text\",\"text\":\"{text}\"}}]}}}}"
+            )
+        };
+        let assistant = |text: &str| {
+            format!(
+                "{{\"type\":\"assistant\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"{text}\"}}]}}}}"
+            )
+        };
+        std::fs::write(
+            &transcript,
+            format!("{}\n{}\n", user("question"), assistant("answer")),
+        )
+        .unwrap();
+        let source = Source::Claude(transcript.clone());
+        let cache_dir = dir.path().join("cache");
+        let first = load_cached_page(&source, &cache_dir, true, None).unwrap();
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&transcript)
+            .unwrap();
+        writeln!(file, "{}", user("follow up")).unwrap();
+        writeln!(file, "{}", assistant("next answer")).unwrap();
+        drop(file);
+        let second = load_cached_page(
+            &source,
+            &cache_dir,
+            true,
+            Some(HistoryCursor {
+                seq: first.next_seq,
+                hash: first.cursor_hash,
+            }),
+        )
+        .unwrap();
+        assert!(!second.reset);
+        let mut combined = first.events;
+        if first.speculative_tail {
+            combined.pop();
+        }
+        combined.extend(second.events);
+        assert_eq!(combined, load_complete(&source, true).unwrap());
     }
 
     #[test]

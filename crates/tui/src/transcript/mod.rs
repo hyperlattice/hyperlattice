@@ -2640,6 +2640,7 @@ mod tests {
                 next_seq: 0,
                 cursor_hash: 0,
                 reset: true,
+                speculative_tail: false,
             }),
         );
         render(&state);
@@ -2662,6 +2663,7 @@ mod tests {
                 next_seq: 0,
                 cursor_hash: 0,
                 reset: true,
+                speculative_tail: false,
             }),
         );
         assert!(state.transcript.top.unwrap_or_default() > 0);
@@ -2689,6 +2691,7 @@ mod tests {
                 next_seq: 0,
                 cursor_hash: 0,
                 reset: true,
+                speculative_tail: false,
             }),
         );
         render(&state);
@@ -2730,6 +2733,7 @@ mod tests {
                 next_seq: 0,
                 cursor_hash: 0,
                 reset: true,
+                speculative_tail: false,
             }),
         );
         render(&state);

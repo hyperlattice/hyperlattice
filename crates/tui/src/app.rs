@@ -5392,6 +5392,7 @@ mod tests {
                 next_seq: 0,
                 cursor_hash: 0,
                 reset: true,
+                speculative_tail: false,
             }),
         );
 
@@ -6671,6 +6672,7 @@ mod tests {
                 next_seq: 0,
                 cursor_hash: 0,
                 reset: true,
+                speculative_tail: false,
             }),
         );
         assert!(!effects.contains(&Effect::SavePrefs));
@@ -7218,6 +7220,7 @@ mod tests {
                 next_seq: 0,
                 cursor_hash: 0,
                 reset: true,
+                speculative_tail: false,
             }),
         );
         let draft = composer::draft_text(&state.composer).expect("recalled draft");

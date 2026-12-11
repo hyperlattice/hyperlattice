@@ -147,6 +147,7 @@ pub struct Model {
     pub transcripts: HashMap<SessionId, Transcript>,
     history_cursors: HashMap<SessionId, hl_core::HistoryCursor>,
     pending_history_events: HashMap<SessionId, VecDeque<u64>>,
+    speculative_history_tails: HashSet<SessionId>,
     pub prompt_commands: HashMap<SessionId, Vec<PromptCommand>>,
     pub token_usage: HashMap<SessionId, TokenUsage>,
     pub spend: HashMap<AccountId, TokenSpend>,
@@ -226,6 +227,7 @@ impl Model {
             transcripts: HashMap::new(),
             history_cursors: HashMap::new(),
             pending_history_events: HashMap::new(),
+            speculative_history_tails: HashSet::new(),
             prompt_commands: HashMap::new(),
             token_usage: HashMap::new(),
             spend: HashMap::new(),
@@ -372,6 +374,9 @@ impl Model {
                 if let Some(pending) = self.pending_history_events.remove(&old) {
                     self.pending_history_events.insert(id, pending);
                 }
+                if self.speculative_history_tails.remove(&old) {
+                    self.speculative_history_tails.insert(id);
+                }
                 self.session_order_revision += 1;
                 if self.active == Some(old) {
                     self.active = Some(id);
@@ -388,6 +393,7 @@ impl Model {
                 self.transcripts.insert(session, Transcript::default());
                 self.history_cursors.remove(&session);
                 self.pending_history_events.remove(&session);
+                self.speculative_history_tails.remove(&session);
                 self.token_usage.remove(&session);
                 self.goals.remove(&session);
                 self.attention_pending.remove(&session);
@@ -402,7 +408,11 @@ impl Model {
                 next_seq,
                 cursor_hash,
                 reset,
+                speculative_tail,
             } => {
+                if reset || !events.is_empty() {
+                    self.remove_speculative_history_tail(session);
+                }
                 let incremental = !reset
                     && cursor_hash != 0
                     && self
@@ -413,14 +423,6 @@ impl Model {
                 if incremental {
                     if let Some(existing) = self.transcripts.get_mut(&session) {
                         let pending = self.pending_history_events.entry(session).or_default();
-                        if !matches!(events.first(), None | Some(AgentEvent::TurnEnded(_)))
-                            && matches!(
-                                existing.items.last(),
-                                Some(crate::transcript::Item::TurnEnd(_))
-                            )
-                        {
-                            existing.items.pop();
-                        }
                         for event in events {
                             let fingerprint = bincode::serialize(&event)
                                 .map(|bytes| xxhash_rust::xxh3::xxh3_64(&bytes))
@@ -522,6 +524,9 @@ impl Model {
                         self.pending_history_events.remove(&session);
                     }
                 }
+                if speculative_tail {
+                    self.speculative_history_tails.insert(session);
+                }
                 if cursor_hash != 0 {
                     self.history_cursors.insert(
                         session,
@@ -538,6 +543,12 @@ impl Model {
             | EngineEvent::HistoryError { .. }
             | EngineEvent::HistorySearch { .. } => {}
             EngineEvent::Agent { session, event } => {
+                match event {
+                    AgentEvent::UserMessage(_) | AgentEvent::TurnEnded(_) => {
+                        self.speculative_history_tails.remove(&session);
+                    }
+                    _ => self.remove_speculative_history_tail(session),
+                }
                 let pending = self.pending_history_events.entry(session).or_default();
                 if pending.len() < 2048
                     && let Ok(bytes) = bincode::serialize(&event)
@@ -696,6 +707,18 @@ impl Model {
 
     pub fn active_transcript(&self) -> Option<&Transcript> {
         self.active.and_then(|id| self.transcripts.get(&id))
+    }
+
+    fn remove_speculative_history_tail(&mut self, session: SessionId) {
+        if self.speculative_history_tails.remove(&session)
+            && let Some(transcript) = self.transcripts.get_mut(&session)
+            && matches!(
+                transcript.items.last(),
+                Some(crate::transcript::Item::TurnEnd(_))
+            )
+        {
+            transcript.items.pop();
+        }
     }
 
     pub fn history_cursor(&self, session: SessionId) -> Option<hl_core::HistoryCursor> {
@@ -1342,6 +1365,7 @@ mod tests {
             next_seq: 0,
             cursor_hash: 0,
             reset: true,
+            speculative_tail: false,
         };
 
         model.apply(history(vec![AgentEvent::UserMessage("old".into())]));
@@ -1403,6 +1427,7 @@ mod tests {
             next_seq: 1,
             cursor_hash: 11,
             reset: true,
+            speculative_tail: false,
         });
         model.apply(EngineEvent::History {
             session: id,
@@ -1412,6 +1437,7 @@ mod tests {
             next_seq: 2,
             cursor_hash: 22,
             reset: false,
+            speculative_tail: false,
         });
 
         let users = model.transcripts[&id]
@@ -1438,6 +1464,7 @@ mod tests {
             next_seq: 1,
             cursor_hash: 11,
             reset: true,
+            speculative_tail: false,
         });
         model.apply(EngineEvent::Agent {
             session: id,
@@ -1454,6 +1481,7 @@ mod tests {
             next_seq: 3,
             cursor_hash: 33,
             reset: false,
+            speculative_tail: false,
         });
 
         let count = |text: &str| {
@@ -1482,18 +1510,22 @@ mod tests {
             next_seq: 2,
             cursor_hash: 11,
             reset: true,
+            speculative_tail: true,
         });
         model.apply(EngineEvent::History {
             session: id,
             events: vec![
                 AgentEvent::TurnEnded(hl_core::StopReason::EndTurn),
                 AgentEvent::UserMessage("new".into()),
+                AgentEvent::TextDelta("answer".into()),
+                AgentEvent::TurnEnded(hl_core::StopReason::EndTurn),
             ],
             complete: false,
             base_seq: 2,
             next_seq: 4,
             cursor_hash: 22,
             reset: false,
+            speculative_tail: true,
         });
 
         let turn_ends = model.transcripts[&id]
@@ -1501,7 +1533,20 @@ mod tests {
             .iter()
             .filter(|item| matches!(item, crate::transcript::Item::TurnEnd(_)))
             .count();
-        assert_eq!(turn_ends, 1);
+        assert_eq!(turn_ends, 2);
+        let first_turn_end = items_position(&model, id, 0);
+        assert_ne!(first_turn_end, items_position(&model, id, 1));
+    }
+
+    fn items_position(model: &Model, id: SessionId, occurrence: usize) -> Option<usize> {
+        model.transcripts[&id]
+            .items
+            .iter()
+            .enumerate()
+            .filter_map(|(index, item)| {
+                matches!(item, crate::transcript::Item::TurnEnd(_)).then_some(index)
+            })
+            .nth(occurrence)
     }
 
     #[test]
@@ -1520,6 +1565,7 @@ mod tests {
             next_seq: 2,
             cursor_hash: 11,
             reset: true,
+            speculative_tail: true,
         });
         model.apply(EngineEvent::History {
             session: id,
@@ -1532,6 +1578,7 @@ mod tests {
             next_seq: 3,
             cursor_hash: 22,
             reset: false,
+            speculative_tail: true,
         });
 
         let items = &model.transcripts[&id].items;
@@ -1540,6 +1587,43 @@ mod tests {
         ));
         assert_eq!(
             items
+                .iter()
+                .filter(|item| matches!(item, crate::transcript::Item::TurnEnd(_)))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn empty_history_delta_preserves_the_speculative_tail() {
+        let id = SessionId::from_u128(1);
+        let mut model = Model::new(Utc::now());
+        model.apply(EngineEvent::History {
+            session: id,
+            events: vec![
+                AgentEvent::UserMessage("question".into()),
+                AgentEvent::TurnEnded(hl_core::StopReason::EndTurn),
+            ],
+            complete: false,
+            base_seq: 0,
+            next_seq: 1,
+            cursor_hash: 11,
+            reset: true,
+            speculative_tail: true,
+        });
+        model.apply(EngineEvent::History {
+            session: id,
+            events: Vec::new(),
+            complete: false,
+            base_seq: 1,
+            next_seq: 1,
+            cursor_hash: 11,
+            reset: false,
+            speculative_tail: false,
+        });
+        assert_eq!(
+            model.transcripts[&id]
+                .items
                 .iter()
                 .filter(|item| matches!(item, crate::transcript::Item::TurnEnd(_)))
                 .count(),
@@ -1562,6 +1646,7 @@ mod tests {
             next_seq: 0,
             cursor_hash: 0,
             reset: true,
+            speculative_tail: false,
         });
         model.apply(EngineEvent::History {
             session: id,
@@ -1576,6 +1661,7 @@ mod tests {
             next_seq: 0,
             cursor_hash: 0,
             reset: true,
+            speculative_tail: false,
         });
 
         let users: Vec<_> = model.transcripts[&id]
@@ -1604,6 +1690,7 @@ mod tests {
             next_seq: 0,
             cursor_hash: 0,
             reset: true,
+            speculative_tail: false,
         });
         model.apply(EngineEvent::Agent {
             session: id,
@@ -1622,6 +1709,7 @@ mod tests {
             next_seq: 0,
             cursor_hash: 0,
             reset: true,
+            speculative_tail: false,
         });
 
         let users: Vec<_> = model.transcripts[&id]
@@ -1650,6 +1738,7 @@ mod tests {
             next_seq: 0,
             cursor_hash: 0,
             reset: true,
+            speculative_tail: false,
         });
         model.apply(EngineEvent::Agent {
             session: id,
@@ -1676,6 +1765,7 @@ mod tests {
             next_seq: 0,
             cursor_hash: 0,
             reset: true,
+            speculative_tail: false,
         });
 
         let users: Vec<_> = model.transcripts[&id]

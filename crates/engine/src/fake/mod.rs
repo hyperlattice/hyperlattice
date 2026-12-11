@@ -486,6 +486,7 @@ impl World {
                     next_seq: 0,
                     cursor_hash: 0,
                     reset: true,
+                    speculative_tail: false,
                 });
                 if let Some(usage) = self.tokens.get(&session).cloned() {
                     self.tokens.insert(forked.id, usage.clone());
@@ -535,6 +536,7 @@ impl World {
                     next_seq: 0,
                     cursor_hash: 0,
                     reset: true,
+                    speculative_tail: false,
                 });
                 if let Some(usage) = self.tokens.get(&session).cloned() {
                     self.tokens.insert(cloned.id, usage.clone());
@@ -572,6 +574,7 @@ impl World {
                     next_seq: 0,
                     cursor_hash: 0,
                     reset: true,
+                    speculative_tail: false,
                 });
             }
             EngineCommand::ChangeDirectory { session, cwd } => {
@@ -660,6 +663,7 @@ impl World {
                         next_seq: 0,
                         cursor_hash: 0,
                         reset: true,
+                        speculative_tail: false,
                     });
                     if let Some(goal) = self.goals.get(&session).cloned() {
                         self.goals.insert(switched.id, goal.clone());
@@ -716,6 +720,7 @@ impl World {
                     next_seq: 0,
                     cursor_hash: 0,
                     reset: true,
+                    speculative_tail: false,
                 });
             }
             EngineCommand::SignOut { .. } => {
@@ -1054,6 +1059,7 @@ impl World {
                         next_seq: 0,
                         cursor_hash: 0,
                         reset: true,
+                        speculative_tail: false,
                     });
                 }
             }
@@ -1076,6 +1082,7 @@ impl World {
                         next_seq: history.len() as u64,
                         cursor_hash: 0,
                         reset: !valid,
+                        speculative_tail: false,
                     });
                 }
             }
@@ -1091,6 +1098,7 @@ impl World {
                         next_seq: 0,
                         cursor_hash: 0,
                         reset: true,
+                        speculative_tail: false,
                     });
                 }
             }
@@ -1106,6 +1114,7 @@ impl World {
                             next_seq: 0,
                             cursor_hash: 0,
                             reset: true,
+                            speculative_tail: false,
                         });
                     }
                 }
@@ -1121,6 +1130,7 @@ impl World {
                         next_seq: 0,
                         cursor_hash: 0,
                         reset: true,
+                        speculative_tail: false,
                     });
                 }
             }

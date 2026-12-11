@@ -155,7 +155,7 @@ enum Job {
     Reading(AccountId, u64, Result<Reading, Failure>),
     Login(AccountId, bool, Result<(), &'static str>),
     History(SessionId, u64, Result<history::HistoryPage, String>, bool),
-    HistoryCursorWarm(SessionId, u64, Result<Option<HistoryCursor>, String>),
+    HistoryCursorWarm(SessionId, u64, Result<Option<history::HistoryPage>, String>),
     HistoryBatchComplete,
     HistoryCounts(Vec<(SessionId, Result<usize, String>)>),
     PromptCommands(SessionId, Vec<PromptCommand>),
@@ -1190,6 +1190,7 @@ impl Live {
                     next_seq: 0,
                     cursor_hash: 0,
                     reset: true,
+                    speculative_tail: false,
                 });
             }
             EngineCommand::AddAccount {
@@ -1780,6 +1781,7 @@ impl Live {
                                 next_seq: 0,
                                 cursor_hash: 0,
                                 reset: true,
+                                speculative_tail: false,
                             })
                         } else if cache_fresh
                             || (cache_events
@@ -1806,6 +1808,7 @@ impl Live {
                                 next_seq: 0,
                                 cursor_hash: 0,
                                 reset: true,
+                                speculative_tail: false,
                             })
                         }
                     })
@@ -1818,6 +1821,7 @@ impl Live {
                             page.next_seq = 0;
                             page.cursor_hash = 0;
                             page.reset = true;
+                            page.speculative_tail = false;
                         }
                         if !complete {
                             page = history::bounded_history_page(page);
@@ -1835,6 +1839,7 @@ impl Live {
                 next_seq: 0,
                 cursor_hash: 0,
                 reset: true,
+                speculative_tail: false,
             }),
             None => {}
         }
@@ -1879,6 +1884,7 @@ impl Live {
                                 next_seq: 0,
                                 cursor_hash: 0,
                                 reset: true,
+                                speculative_tail: false,
                             },
                             Err(error) => EngineEvent::HistoryError { session, error },
                         };
@@ -2769,7 +2775,7 @@ impl Live {
         let cache_dir = self.data.join("history-events");
         self.tasks.spawn(async move {
             let result = tokio::task::spawn_blocking(move || {
-                history::ensure_history_cursor(&source, &cache_dir, true)
+                history::ensure_history_tail_page(&source, &cache_dir, true)
             })
             .await
             .unwrap_or_else(|_| Err("Could not read the session".into()));
@@ -2826,6 +2832,7 @@ impl Live {
                         next_seq: page.next_seq,
                         cursor_hash: page.cursor_hash,
                         reset: page.reset,
+                        speculative_tail: page.speculative_tail,
                     }),
                     Err(error) => {
                         self.emit(EngineEvent::HistoryError {
@@ -2841,16 +2848,17 @@ impl Live {
             }
             Job::HistoryCursorWarm(session, generation, result) => {
                 if self.history_generation.get(&session).copied() == Some(generation)
-                    && let Ok(Some(cursor)) = result
+                    && let Ok(Some(page)) = result
                 {
                     self.emit(EngineEvent::History {
                         session,
-                        events: Vec::new(),
+                        events: page.events,
                         complete: false,
-                        base_seq: cursor.seq,
-                        next_seq: cursor.seq,
-                        cursor_hash: cursor.hash,
-                        reset: false,
+                        base_seq: page.base_seq,
+                        next_seq: page.next_seq,
+                        cursor_hash: page.cursor_hash,
+                        reset: true,
+                        speculative_tail: page.speculative_tail,
                     });
                 }
             }
@@ -3469,6 +3477,7 @@ mod tests {
                 next_seq: 1,
                 cursor_hash: 1,
                 reset: true,
+                speculative_tail: false,
             }),
             false,
         ));
@@ -3483,6 +3492,7 @@ mod tests {
                 next_seq: 1,
                 cursor_hash: 1,
                 reset: true,
+                speculative_tail: false,
             }),
             false,
         ));
@@ -3561,8 +3571,7 @@ mod tests {
                     cursor_hash,
                     reset,
                     ..
-                }) if items.is_empty() && cursor_hash != 0 => {
-                    assert!(initial_seen);
+                }) if initial_seen && cursor_hash != 0 => {
                     break (items, next_seq, cursor_hash, reset);
                 }
                 Ok(EngineEvent::History {
@@ -3571,6 +3580,7 @@ mod tests {
                     reset,
                     ..
                 }) => {
+                    assert!(!initial_seen);
                     assert!(reset);
                     assert_eq!(cursor_hash, 0);
                     assert!(items.iter().any(
