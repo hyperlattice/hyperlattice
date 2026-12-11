@@ -120,7 +120,10 @@ fn tailscale_ipv4() -> Result<IpAddr> {
             String::from_utf8_lossy(&output.stderr).trim()
         );
     }
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_tailscale_ipv4(&String::from_utf8_lossy(&output.stdout))
+}
+
+fn parse_tailscale_ipv4(stdout: &str) -> Result<IpAddr> {
     let address = stdout
         .lines()
         .map(str::trim)
@@ -1017,6 +1020,16 @@ mod tests {
         assert!(plist.contains("--node-tag"));
         assert!(plist.contains("--tailscale"));
         assert!(plist.contains("smallest"));
+    }
+
+    #[test]
+    fn tailscale_ipv4_parser_uses_the_first_nonempty_line() {
+        assert_eq!(
+            parse_tailscale_ipv4("\n100.64.1.2\n").unwrap(),
+            IpAddr::V4(std::net::Ipv4Addr::new(100, 64, 1, 2))
+        );
+        assert!(parse_tailscale_ipv4("not-an-ip").is_err());
+        assert!(parse_tailscale_ipv4("").is_err());
     }
 
     #[test]

@@ -65,6 +65,8 @@ pub enum HostsCommand {
         no_autostart: bool,
         #[arg(long, help = "Print the last cached federated session topology")]
         cached: bool,
+        #[arg(long, help = "Continuously refresh the live session table")]
+        watch: bool,
     },
     #[command(about = "Discover Tailscale peers that may run mux daemons")]
     Discover {
@@ -1223,7 +1225,19 @@ pub async fn run(paths: &Paths, command: HostsCommand) -> Result<()> {
             jobs,
             no_autostart,
             cached,
+            watch,
         } => {
+            if watch {
+                if json || cached {
+                    bail!("--watch requires live table output");
+                }
+                let timeout = parse_nodes_timeout(&timeout)?;
+                loop {
+                    print!("\x1b[2J\x1b[H");
+                    host_sessions(paths, false, timeout, jobs, !no_autostart).await?;
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
+            }
             if cached {
                 cached_host_sessions(paths, json)?;
             } else {

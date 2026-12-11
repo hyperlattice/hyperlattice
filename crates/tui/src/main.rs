@@ -137,6 +137,8 @@ enum CliCommand {
         cached: bool,
         #[arg(long, help = "Fail when any node is offline")]
         strict: bool,
+        #[arg(long, help = "Continuously refresh the live node table")]
+        watch: bool,
     },
     #[command(about = "Coordinate multiple agent workers")]
     Orchestrate {
@@ -794,9 +796,24 @@ async fn run_cli(args: Args) -> Result<()> {
             no_autostart,
             cached,
             strict,
+            watch,
         }) => {
             let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
             let timeout = hosts::parse_nodes_timeout(&timeout)?;
+            if watch {
+                if json || cached {
+                    bail!("--watch requires live table output");
+                }
+                loop {
+                    print!("\x1b[2J\x1b[H");
+                    let reports =
+                        hosts::nodes(&paths, false, timeout, jobs, !no_autostart, false).await?;
+                    if strict && reports.iter().any(|report| !report.online) {
+                        bail!("one or more mux nodes are offline");
+                    }
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                }
+            }
             let reports = hosts::nodes(&paths, json, timeout, jobs, !no_autostart, cached).await?;
             if strict && reports.iter().any(|report| !report.online) {
                 bail!("one or more mux nodes are offline");
