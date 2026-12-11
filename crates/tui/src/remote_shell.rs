@@ -306,6 +306,71 @@ async fn connect_ssh_shared(endpoint: &str) -> eyre::Result<Arc<MuxClient>> {
     Ok(client)
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+struct AutoHostScore {
+    panes: usize,
+    latency_micros: u64,
+}
+
+fn best_auto_host(candidates: Vec<(String, AutoHostScore)>) -> Option<String> {
+    candidates
+        .into_iter()
+        .min_by_key(|(_, score)| *score)
+        .map(|(name, _)| name)
+}
+
+async fn probe_auto_host(name: String, endpoint: String) -> Option<(String, AutoHostScore)> {
+    let client = tokio::time::timeout(Duration::from_secs(4), connect_ssh_shared(&endpoint))
+        .await
+        .ok()?
+        .ok()?;
+    let latency = tokio::time::timeout(
+        Duration::from_secs(2),
+        client.ping_coalesced(Duration::ZERO),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let Response::ServerStatus(status) = tokio::time::timeout(
+        Duration::from_secs(2),
+        client.request(Request::ServerStatus),
+    )
+    .await
+    .ok()?
+    .ok()?
+    else {
+        return None;
+    };
+    Some((
+        name,
+        AutoHostScore {
+            panes: status.panes,
+            latency_micros: latency.as_micros().min(u128::from(u64::MAX)) as u64,
+        },
+    ))
+}
+
+async fn select_auto_host(paths: &Paths) -> eyre::Result<String> {
+    let hosts = hosts::load(paths)?;
+    if hosts.is_empty() {
+        eyre::bail!(
+            "`--node auto` needs at least one registered host; run `hyperlattice hosts add <name> ssh://...`"
+        );
+    }
+    let probes = futures_util::future::join_all(
+        hosts
+            .into_values()
+            .map(|host| probe_auto_host(host.name.clone(), host.endpoint.clone())),
+    )
+    .await
+    .into_iter()
+    .flatten()
+    .collect();
+    best_auto_host(probes).ok_or_else(|| {
+        eyre::eyre!("`--node auto` could not reach any registered host; run `hyperlattice hosts status <name>`")
+    })
+}
+
 enum WatchOutcome {
     Ended,
     Disconnected,
@@ -788,6 +853,35 @@ async fn remote_shell_task(
     shared: Arc<RemoteShared>,
     flow: Arc<ShellFlow>,
 ) {
+    let host = if host == "auto" {
+        match select_auto_host(&paths).await {
+            Ok(selected) => {
+                let _ = actions.send(Action::Notify(hl_core::Notice {
+                    level: hl_core::NoticeLevel::Info,
+                    text: format!("Auto-selected remote host '{selected}'."),
+                }));
+                selected
+            }
+            Err(error) => {
+                let _ = actions.send(Action::Notify(hl_core::Notice {
+                    level: hl_core::NoticeLevel::Warning,
+                    text: format!("Could not auto-select a remote host: {error}"),
+                }));
+                let text = format!(
+                    "Could not auto-select a remote host: {error}\r\nRegister one with `hyperlattice hosts add <name> ssh://...`, or choose a host explicitly with `/spawn --node <name>`.\r\n"
+                );
+                let _ = actions.send(Action::Terminal(shell::Msg::Resync {
+                    pane,
+                    bytes: text.into_bytes(),
+                }));
+                let _ = actions.send(Action::Terminal(shell::Msg::Exited(pane, Some(1))));
+                let _ = actions.send(Action::Terminal(shell::Msg::Drained(pane)));
+                return;
+            }
+        }
+    } else {
+        host
+    };
     let mut ids: Option<(SessionId, hl_mux::model::PaneId)> = None;
     let mut resume_output_offset = None;
     let mut reconnect_delay = Duration::from_millis(100);
@@ -891,6 +985,66 @@ mod tests {
     use super::*;
     use hl_mux::server::run_server;
     use hl_mux::wire::SpawnRequest;
+
+    #[test]
+    fn auto_host_scoring_prefers_less_load_then_lower_latency() {
+        let selected = best_auto_host(vec![
+            (
+                "busy-fast".into(),
+                AutoHostScore {
+                    panes: 4,
+                    latency_micros: 1,
+                },
+            ),
+            (
+                "idle-slow".into(),
+                AutoHostScore {
+                    panes: 1,
+                    latency_micros: 100_000,
+                },
+            ),
+            (
+                "idle-fast".into(),
+                AutoHostScore {
+                    panes: 1,
+                    latency_micros: 10_000,
+                },
+            ),
+        ]);
+        assert_eq!(selected.as_deref(), Some("idle-fast"));
+    }
+
+    #[tokio::test]
+    async fn auto_selection_without_hosts_is_actionable() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config: temp.path().join("config"),
+            data: temp.path().join("data"),
+        };
+        let error = select_auto_host(&paths).await.unwrap_err().to_string();
+        assert!(error.contains("hyperlattice hosts add"));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires local sshd and hyperlattice installed in ~/.local/bin"]
+    async fn auto_selects_registered_local_host() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config: temp.path().join("config"),
+            data: temp.path().join("data"),
+        };
+        std::fs::create_dir_all(&paths.config).unwrap();
+        let hosts = vec![crate::hosts::RemoteHost {
+            name: "local".into(),
+            endpoint: "ssh://localhost/127.0.0.1:7411".into(),
+        }];
+        std::fs::write(
+            paths.config.join("hosts.json"),
+            serde_json::to_vec(&hosts).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(select_auto_host(&paths).await.unwrap(), "local");
+    }
 
     #[test]
     fn insignificant_latency_changes_do_not_repaint() {

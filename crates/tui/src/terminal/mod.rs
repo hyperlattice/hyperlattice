@@ -816,7 +816,7 @@ fn search_scrollback(parser: &mut vt100::Parser<Replies>, query: &str) -> bool {
 
 fn terminal_hint() -> Action {
     Action::StatusNote(
-        "/spawn [--node host] opens a shell or agent pane; /orchestrate controls worker panes"
+        "/spawn [--node host|auto] opens a shell or agent pane; /orchestrate controls worker panes"
             .into(),
     )
 }
