@@ -598,6 +598,9 @@ impl Model {
                 if !backward && !stale_forward && (reset || !events.is_empty()) {
                     self.remove_speculative_history_tail(session);
                 }
+                if reset {
+                    self.consume_deferred_history_events(session, &events);
+                }
                 if backward {
                     let mut transcript = Transcript::default();
                     for event in events {
@@ -974,6 +977,55 @@ impl Model {
 
     pub fn history_cursor(&self, session: SessionId) -> Option<hl_core::HistoryCursor> {
         self.history_cursors.get(&session).copied()
+    }
+
+    fn consume_deferred_history_events(&mut self, session: SessionId, events: &[AgentEvent]) {
+        if self
+            .deferred_history_events
+            .get(&session)
+            .is_none_or(|deferred| deferred.is_empty())
+        {
+            return;
+        }
+        for event in events {
+            let fingerprint = history_event_fingerprint(event);
+            if self
+                .pending_history_events
+                .get(&session)
+                .and_then(|pending| pending.front())
+                .map(PendingHistoryEvent::fingerprint)
+                == Some(fingerprint)
+            {
+                self.pending_history_events
+                    .get_mut(&session)
+                    .and_then(VecDeque::pop_front);
+            }
+            let deferred_front = self
+                .deferred_history_events
+                .get(&session)
+                .and_then(VecDeque::front);
+            let deferred_matches = deferred_front
+                .is_some_and(|deferred| history_event_fingerprint(deferred) == fingerprint);
+            let deferred_suffix = deferred_front.is_some_and(|deferred| {
+                history_text_includes_deferred(event, deferred)
+                    && self
+                        .pending_history_events
+                        .get(&session)
+                        .and_then(|pending| pending.front())
+                        .map(PendingHistoryEvent::fingerprint)
+                        == Some(history_event_fingerprint(deferred))
+            });
+            if deferred_matches || deferred_suffix {
+                self.deferred_history_events
+                    .get_mut(&session)
+                    .and_then(VecDeque::pop_front);
+                if deferred_suffix && !deferred_matches {
+                    self.pending_history_events
+                        .get_mut(&session)
+                        .and_then(VecDeque::pop_front);
+                }
+            }
+        }
     }
 
     pub fn begin_forward_sync(&mut self, session: SessionId) {
@@ -2208,6 +2260,49 @@ mod tests {
             })
             .collect();
         assert_eq!(assistant, ["hello!"]);
+    }
+
+    #[test]
+    fn reset_history_consumes_deferred_live_events_already_in_the_reset() {
+        let id = SessionId::from_u128(1);
+        let mut model = Model::new(Utc::now());
+        model.apply(EngineEvent::History {
+            session: id,
+            events: vec![AgentEvent::UserMessage("old".into())],
+            complete: false,
+            base_seq: 0,
+            next_seq: 1,
+            cursor_hash: 11,
+            reset: true,
+            speculative_tail: false,
+            has_more: false,
+        });
+        model.begin_forward_sync(id);
+        model.apply(EngineEvent::Agent {
+            session: id,
+            event: AgentEvent::UserMessage("live".into()),
+        });
+        model.apply(EngineEvent::History {
+            session: id,
+            events: vec![
+                AgentEvent::UserMessage("old".into()),
+                AgentEvent::UserMessage("live".into()),
+            ],
+            complete: false,
+            base_seq: 0,
+            next_seq: 2,
+            cursor_hash: 22,
+            reset: true,
+            speculative_tail: false,
+            has_more: false,
+        });
+
+        let count = model.transcripts[&id]
+            .items
+            .iter()
+            .filter(|item| matches!(item, crate::transcript::Item::User(text) if text == "live"))
+            .count();
+        assert_eq!(count, 1);
     }
 
     #[test]
