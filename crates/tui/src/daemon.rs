@@ -244,6 +244,7 @@ fn require_loopback_or_insecure(host: IpAddr, insecure_listen: bool) -> Result<(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn start_detached(
     paths: &Paths,
     host: IpAddr,
