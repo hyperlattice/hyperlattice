@@ -66,6 +66,7 @@ pub struct Template {
 pub struct Prefs {
     pub sidebar_open: bool,
     pub chat_open: bool,
+    pub status_title: bool,
     pub side_chat_width: Option<u16>,
     pub collapsed_projects: Vec<ProjectId>,
     pub pinned_sessions: Vec<SessionId>,
@@ -96,6 +97,7 @@ impl Default for Prefs {
         Self {
             sidebar_open: false,
             chat_open: true,
+            status_title: false,
             side_chat_width: None,
             collapsed_projects: Vec::new(),
             pinned_sessions: Vec::new(),
@@ -171,6 +173,7 @@ mod tests {
         let prefs = Prefs {
             sidebar_open: false,
             chat_open: false,
+            status_title: true,
             side_chat_width: Some(64),
             collapsed_projects: vec![ProjectId::from_u128(7)],
             pinned_sessions: vec![SessionId::from_u128(11)],

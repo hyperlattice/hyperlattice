@@ -19,6 +19,7 @@ hl-core.workspace = true
 memchr.workspace = true
 open.workspace = true
 rayon.workspace = true
+reqwest.workspace = true
 rusqlite.workspace = true
 rustix.workspace = true
 serde.workspace = true
