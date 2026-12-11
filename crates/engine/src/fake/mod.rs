@@ -8,9 +8,9 @@ use crate::EngineHandle;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use hl_core::{
     AccountId, AgentEvent, Capabilities, EngineCommand, EngineEvent, HistorySearchHit,
-    McpServerStatus, McpState, Notice, NoticeLevel, PlanDecision, Project, SessionConfig,
-    SessionGoal, SessionId, SessionMeta, SessionSetting, SessionStatus, StopReason, SubagentInfo,
-    TokenUsage, ToolStatus, UsageState, event_matches_search,
+    McpServerStatus, McpState, Notice, NoticeLevel, PlanDecision, Project, ProjectId,
+    SessionConfig, SessionGoal, SessionId, SessionMeta, SessionSetting, SessionStatus, StopReason,
+    SubagentInfo, TokenUsage, ToolStatus, UsageState, event_matches_search,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -331,6 +331,32 @@ impl World {
         self.emit(EngineEvent::TokenUsage { session, usage });
     }
 
+    fn create_session(&mut self, account: AccountId, project: ProjectId, cwd: Option<PathBuf>) {
+        let Some(root) = self
+            .projects
+            .iter()
+            .find(|candidate| candidate.id == project)
+            .map(|project| project.root.clone())
+        else {
+            return self.warn("The project no longer exists.");
+        };
+        let session = SessionMeta {
+            id: SessionId::random(),
+            account,
+            project,
+            title: NEW_SESSION_TITLE.into(),
+            cwd: cwd.unwrap_or(root),
+            branch: Some("main".into()),
+            updated_at: self.tick(),
+            archived: false,
+            worktree: false,
+            parent: None,
+        };
+        self.sessions.push(session.clone());
+        self.emit(EngineEvent::SessionUpserted(session.clone()));
+        self.emit_default_config(&session);
+    }
+
     fn handle(&mut self, command: EngineCommand) {
         match command {
             EngineCommand::AddProject { root } => {
@@ -343,7 +369,15 @@ impl World {
                     root,
                     name,
                 };
-                self.projects.push(project.clone());
+                if let Some(existing) = self
+                    .projects
+                    .iter_mut()
+                    .find(|candidate| candidate.id == project.id)
+                {
+                    *existing = project.clone();
+                } else {
+                    self.projects.push(project.clone());
+                }
                 self.emit(EngineEvent::ProjectUpserted(project));
             }
             EngineCommand::RemoveProject { project } => {
@@ -362,29 +396,14 @@ impl World {
                 self.emit(EngineEvent::ProjectRemoved(project));
             }
             EngineCommand::CreateSession { account, project } => {
-                let Some(root) = self
-                    .projects
-                    .iter()
-                    .find(|candidate| candidate.id == project)
-                    .map(|project| project.root.clone())
-                else {
-                    return self.warn("The project no longer exists.");
-                };
-                let session = SessionMeta {
-                    id: SessionId::random(),
-                    account,
-                    project,
-                    title: NEW_SESSION_TITLE.into(),
-                    cwd: root,
-                    branch: Some("main".into()),
-                    updated_at: self.tick(),
-                    archived: false,
-                    worktree: false,
-                    parent: None,
-                };
-                self.sessions.push(session.clone());
-                self.emit(EngineEvent::SessionUpserted(session.clone()));
-                self.emit_default_config(&session);
+                self.create_session(account, project, None);
+            }
+            EngineCommand::CreateSessionIn {
+                account,
+                project,
+                cwd,
+            } => {
+                self.create_session(account, project, Some(cwd));
             }
             EngineCommand::CreateWorktreeSession {
                 account,

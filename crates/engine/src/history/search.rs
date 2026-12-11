@@ -1,11 +1,14 @@
 use super::{FileFingerprint, Found, MAX_HISTORY_LINE_BYTES, Source, claude, codex, cursor, devin};
 use chrono::{DateTime, Utc};
-use hl_core::{AgentEvent, HistorySearchHit, SessionId, ToolContent};
+use hl_core::{
+    AgentEvent, HistorySearchHit, SessionId, ToolContent, fold_search_text, folded_search_range,
+};
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hasher};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
+use std::sync::OnceLock;
 
 const PARALLEL_SEARCH_BYTES: usize = 1024 * 1024;
 const SNIPPET_CONTEXT: usize = 48;
@@ -41,6 +44,7 @@ enum Revision {
 struct Text {
     original: String,
     folded: String,
+    non_ascii: OnceLock<bool>,
 }
 
 impl Text {
@@ -447,39 +451,48 @@ fn push_content(out: &mut Text, content: &[ToolContent]) {
 }
 
 enum Matcher {
-    Ascii(Box<memchr::memmem::Finder<'static>>),
+    Ascii {
+        finder: Box<memchr::memmem::Finder<'static>>,
+        query: String,
+    },
     Unicode(String),
 }
 
 impl Matcher {
     fn new(query: &str) -> Self {
         if query.is_ascii() {
-            Self::Ascii(Box::new(
-                memchr::memmem::Finder::new(query.to_ascii_lowercase().as_bytes()).into_owned(),
-            ))
+            let query = query.to_ascii_lowercase();
+            Self::Ascii {
+                finder: Box::new(memchr::memmem::Finder::new(query.as_bytes()).into_owned()),
+                query,
+            }
         } else {
-            Self::Unicode(query.to_lowercase())
+            Self::Unicode(fold_search_text(query))
         }
     }
 
     fn hit(&self, doc: &Doc) -> Option<SearchHit> {
         let (title_match, snippet) = match self {
-            Self::Ascii(finder) => {
-                let title_match = finder.find(doc.title_folded.as_bytes()).is_some();
+            Self::Ascii { finder, query } => {
+                let title_match = finder.find(doc.title_folded.as_bytes()).is_some()
+                    || (!doc.title.is_ascii() && fold_search_text(&doc.title).contains(query));
                 let snippet = [&doc.committed, &doc.pending].into_iter().find_map(|text| {
-                    finder
-                        .find(text.folded.as_bytes())
-                        .map(|at| snippet(&text.original, at, finder.needle().len()))
+                    if let Some(at) = finder.find(text.folded.as_bytes()) {
+                        return Some(snippet(&text.original, at, finder.needle().len()));
+                    }
+                    if !*text.non_ascii.get_or_init(|| !text.original.is_ascii()) {
+                        return None;
+                    }
+                    folded_search_range(&text.original, query)
+                        .map(|(at, end)| snippet(&text.original, at, end.saturating_sub(at)))
                 });
                 (title_match, snippet)
             }
             Self::Unicode(query) => {
-                let title_match = doc.title.to_lowercase().contains(query.as_str());
+                let title_match = fold_search_text(&doc.title).contains(query.as_str());
                 let snippet = [&doc.committed, &doc.pending].into_iter().find_map(|text| {
-                    let lowered = text.original.to_lowercase();
-                    lowered
-                        .find(query.as_str())
-                        .map(|at| snippet(&lowered, at, query.len()))
+                    folded_search_range(&text.original, query)
+                        .map(|(at, end)| snippet(&text.original, at, end.saturating_sub(at)))
                 });
                 (title_match, snippet)
             }
@@ -864,7 +877,11 @@ mod tests {
         assert_eq!(hits.len(), 2);
         assert!(hits[0].title_match);
         assert_eq!(hits[0].title, "ÜBERPRÜFE café title");
-        assert_eq!(hits[1].snippet.as_deref(), Some("überprüfe den café"));
+        assert_eq!(hits[1].snippet.as_deref(), Some("Überprüfe den Café"));
         assert_eq!(index.search("CAFÉ", 1).len(), 1);
+        let unaccented = index.search("uberprufe", 10);
+        assert_eq!(unaccented.len(), 2);
+        assert!(unaccented[0].title_match);
+        assert_eq!(index.search("cafe\u{301}", 10).len(), 2);
     }
 }
