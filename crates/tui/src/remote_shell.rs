@@ -420,9 +420,14 @@ async fn connect_remote(
         )
     } else {
         let endpoint = hosts::resolve(paths, host_name)?;
+        let connect_timeout = if endpoint.endpoint.starts_with("ssh://") {
+            CONNECT_TIMEOUT
+        } else {
+            Duration::from_secs(3)
+        };
         Arc::new(
             tokio::time::timeout(
-                CONNECT_TIMEOUT,
+                connect_timeout,
                 hosts::connect_remote_host(&endpoint, false),
             )
             .await??,
