@@ -643,6 +643,23 @@ fn remember_appended_event(appended: &mut VecDeque<AgentEvent>, event: AgentEven
     appended.push_back(event);
 }
 
+fn replay_appended_events(
+    mut appended: VecDeque<AgentEvent>,
+    appended_base: u64,
+    start: u64,
+    end: u64,
+) -> Option<Vec<AgentEvent>> {
+    let appended_end = appended_base.checked_add(appended.len() as u64)?;
+    if start < appended_base || end < start || end > appended_end {
+        return None;
+    }
+    let start_index = usize::try_from(start - appended_base).ok()?;
+    let end_index = usize::try_from(end - appended_base).ok()?;
+    appended.truncate(end_index);
+    appended.drain(..start_index);
+    Some(Vec::from(appended))
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct HistoryPage {
     pub base_seq: u64,
@@ -1508,17 +1525,12 @@ fn load_cached_page_impl(
     } else {
         base_seq
     };
-    let replaying_appended = start_seq >= appended_base && end_seq <= total && !appended.is_empty();
-    let mut events = if replaying_appended {
-        let start_index = usize::try_from(start_seq - appended_base).unwrap_or(usize::MAX);
-        let end_index = usize::try_from(end_seq - appended_base).unwrap_or(usize::MAX);
-        if start_index <= end_index && end_index <= appended.len() {
-            appended.truncate(end_index);
-            appended.drain(..start_index);
-            Vec::from(appended)
-        } else {
-            Vec::new()
-        }
+    let replayed = (!appended.is_empty())
+        .then(|| replay_appended_events(appended, appended_base, start_seq, end_seq))
+        .flatten();
+    let replaying_appended = replayed.is_some();
+    let mut events = if let Some(events) = replayed {
+        events
     } else {
         let (start, end) = (start_seq as usize, end_seq as usize);
         let Some(events) = read_journal_events(&cache, &image, start, end) else {
@@ -1688,7 +1700,28 @@ pub fn ensure_history_tail_page(
     };
     Ok(
         ensure_journal(source, cache_dir, tool_content, None)?.and_then(|state| {
-            let page = journal_tail_page(&state.cache, &state.image);
+            let total = state.image.header.event_count;
+            let start = total.saturating_sub(MAX_EVENTS as u64);
+            let page = replay_appended_events(state.appended, state.appended_base, start, total)
+                .map(|mut events| {
+                    let speculative_tail = state.image.header.open_turn
+                        && state.image.header.scan_complete
+                        && !events.is_empty();
+                    if speculative_tail {
+                        events.push(AgentEvent::TurnEnded(StopReason::EndTurn));
+                    }
+                    let cursor = journal_cursor(&state.cache, &state.image, total);
+                    bounded_history_page(HistoryPage {
+                        base_seq: start,
+                        events,
+                        next_seq: cursor.seq,
+                        cursor_hash: cursor.hash,
+                        reset: true,
+                        speculative_tail,
+                        has_more: false,
+                    })
+                })
+                .or_else(|| journal_tail_page(&state.cache, &state.image));
             if page.is_none() {
                 invalidate_journal(&state.cache);
             }
