@@ -3592,10 +3592,10 @@ async fn streamed_output_arrives_as_ordered_binary_frames() {
         if chunk.pane != pane {
             continue;
         }
-        if chunk.bytes.is_empty() {
+        if chunk.is_empty() {
             break;
         }
-        streamed.extend_from_slice(&chunk.bytes);
+        streamed.extend_from_slice(&chunk.bytes().unwrap());
     }
     let text = String::from_utf8_lossy(&streamed);
     let one = text.find("stream-one").unwrap();
@@ -3711,8 +3711,8 @@ async fn stream_pane_resynchronizes_existing_output_then_streams_live_bytes() {
             .await
             .unwrap()
             .unwrap();
-        if chunk.pane == pane.to_string() && !chunk.bytes.is_empty() {
-            streamed.extend_from_slice(&chunk.bytes);
+        if chunk.pane == pane.to_string() && !chunk.is_empty() {
+            streamed.extend_from_slice(&chunk.bytes().unwrap());
             if String::from_utf8_lossy(&streamed).contains("live-stream-output") {
                 break;
             }
@@ -3762,15 +3762,15 @@ async fn compressible_streamed_output_uses_lz4_frames_without_reordering() {
             continue;
         }
         let offset = chunk.offset.expect("sequenced output chunk");
-        if chunk.bytes.is_empty() {
+        if chunk.is_empty() {
             assert_eq!(offset, next_offset, "EOF offset skipped output");
             break;
         }
         assert_eq!(offset, next_offset, "stream output offset gap");
-        next_offset += chunk.bytes.len() as u64;
+        next_offset += chunk.len() as u64;
         wire_bytes += chunk.wire_bytes;
         compressed_frames += usize::from(chunk.compressed);
-        streamed.extend_from_slice(&chunk.bytes);
+        streamed.extend_from_slice(&chunk.bytes().unwrap());
     }
     let text = String::from_utf8_lossy(&streamed);
     assert!(text.contains("COMPRESSED_STREAM_DONE"));
@@ -3820,9 +3820,9 @@ async fn congested_sequenced_output_drops_with_visible_offsets_but_eof_survives(
     assert!(chunks.len() >= 2, "missing congested output chunks");
     let first = &chunks[0];
     assert_eq!(first.offset, Some(0));
-    let first_end = first.bytes.len() as u64;
+    let first_end = first.len() as u64;
     let last = chunks.last().unwrap();
-    assert!(last.bytes.is_empty(), "final chunk should be reliable EOF");
+    assert!(last.is_empty(), "final chunk should be reliable EOF");
     assert!(
         last.offset.unwrap() > first_end,
         "congestion did not produce a visible sequence gap: first_end={first_end} eof={:?} chunks={}",

@@ -25,12 +25,85 @@ struct Transport {
 const OUTPUT_QUEUE_FRAMES: usize = 8;
 
 #[derive(Clone)]
+enum OutputData {
+    Raw(Bytes),
+    Compressed {
+        compressed: Bytes,
+        decompressed: std::sync::Arc<std::sync::OnceLock<Option<Bytes>>>,
+    },
+}
+
+#[derive(Clone)]
 pub struct OutputChunk {
     pub pane: String,
-    pub bytes: Bytes,
+    data: OutputData,
+    uncompressed_len: usize,
     pub wire_bytes: usize,
     pub compressed: bool,
     pub offset: Option<u64>,
+}
+
+impl OutputChunk {
+    fn raw(
+        pane: &str,
+        bytes: Bytes,
+        wire_bytes: usize,
+        compressed: bool,
+        offset: Option<u64>,
+    ) -> Self {
+        Self {
+            pane: pane.to_owned(),
+            uncompressed_len: bytes.len(),
+            data: OutputData::Raw(bytes),
+            wire_bytes,
+            compressed,
+            offset,
+        }
+    }
+
+    fn compressed(
+        pane: &str,
+        compressed: Bytes,
+        uncompressed_len: usize,
+        wire_bytes: usize,
+        offset: Option<u64>,
+    ) -> Self {
+        Self {
+            pane: pane.to_owned(),
+            uncompressed_len,
+            data: OutputData::Compressed {
+                compressed,
+                decompressed: std::sync::Arc::new(std::sync::OnceLock::new()),
+            },
+            wire_bytes,
+            compressed: true,
+            offset,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.uncompressed_len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.uncompressed_len == 0
+    }
+
+    pub fn bytes(&self) -> Option<Bytes> {
+        match &self.data {
+            OutputData::Raw(bytes) => Some(bytes.clone()),
+            OutputData::Compressed {
+                compressed,
+                decompressed,
+            } => decompressed
+                .get_or_init(|| {
+                    lz4_flex::block::decompress_size_prepended(compressed)
+                        .ok()
+                        .map(Bytes::from)
+                })
+                .clone(),
+        }
+    }
 }
 
 struct OutputHub {
@@ -63,7 +136,7 @@ impl OutputHub {
         }
         let mut failed = false;
         for sender in senders {
-            if chunk.offset.is_some() && !chunk.bytes.is_empty() {
+            if chunk.offset.is_some() && !chunk.is_empty() {
                 failed |= sender.try_send(chunk.clone()).is_err();
             } else if chunk.offset.is_some() {
                 let sender = sender.clone();
@@ -211,13 +284,13 @@ impl MuxClient {
                     wire::FRAME_OUTPUT => {
                         if let Some((pane, bytes)) = wire::decode_output(&frame.payload) {
                             read_outputs
-                                .send(OutputChunk {
-                                    pane: pane.to_owned(),
+                                .send(OutputChunk::raw(
+                                    pane,
                                     bytes,
-                                    wire_bytes: frame.payload.len() + 5,
-                                    compressed: false,
-                                    offset: None,
-                                })
+                                    frame.payload.len() + 5,
+                                    false,
+                                    None,
+                                ))
                                 .await;
                         }
                     }
@@ -238,13 +311,13 @@ impl MuxClient {
                             let decompressed = Bytes::from(decompressed);
                             if let Some((pane, bytes)) = wire::decode_output(&decompressed) {
                                 read_outputs
-                                    .send(OutputChunk {
-                                        pane: pane.to_owned(),
+                                    .send(OutputChunk::raw(
+                                        pane,
                                         bytes,
-                                        wire_bytes: frame.payload.len() + 5,
-                                        compressed: true,
-                                        offset: None,
-                                    })
+                                        frame.payload.len() + 5,
+                                        true,
+                                        None,
+                                    ))
                                     .await;
                             }
                         }
@@ -253,13 +326,13 @@ impl MuxClient {
                         if let Some((pane, offset, bytes)) = wire::decode_output_seq(&frame.payload)
                         {
                             read_outputs
-                                .send(OutputChunk {
-                                    pane: pane.to_owned(),
+                                .send(OutputChunk::raw(
+                                    pane,
                                     bytes,
-                                    wire_bytes: frame.payload.len() + 5,
-                                    compressed: false,
-                                    offset: Some(offset),
-                                })
+                                    frame.payload.len() + 5,
+                                    false,
+                                    Some(offset),
+                                ))
                                 .await;
                         }
                     }
@@ -272,22 +345,18 @@ impl MuxClient {
                             }) else {
                                 continue;
                             };
-                            if uncompressed_bytes > wire::MAX_FRAME {
+                            if uncompressed_bytes > wire::MAX_OUTPUT_V2_UNCOMPRESSED {
                                 continue;
                             }
-                            if let Ok(decompressed) =
-                                lz4_flex::block::decompress_size_prepended(&compressed)
-                            {
-                                read_outputs
-                                    .send(OutputChunk {
-                                        pane: pane.to_owned(),
-                                        bytes: Bytes::from(decompressed),
-                                        wire_bytes: frame.payload.len() + 5,
-                                        compressed: true,
-                                        offset: Some(offset),
-                                    })
-                                    .await;
-                            }
+                            read_outputs
+                                .send(OutputChunk::compressed(
+                                    pane,
+                                    compressed,
+                                    uncompressed_bytes,
+                                    frame.payload.len() + 5,
+                                    Some(offset),
+                                ))
+                                .await;
                         }
                     }
                     _ => {}
@@ -340,8 +409,7 @@ impl MuxClient {
         header.extend_from_slice(&(id.len() as u16).to_le_bytes());
         header.extend_from_slice(id);
         let mut writer = self.writer.lock().await;
-        writer.write_all(&header).await?;
-        writer.write_all(bytes).await?;
+        wire::write_two_parts(&mut *writer, &header, bytes).await?;
         writer.flush().await?;
         Ok(())
     }

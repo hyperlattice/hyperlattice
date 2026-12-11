@@ -301,7 +301,7 @@ async fn connect_remote(
                 rows: Some(rows),
                 cols: Some(cols),
                 stream_output: true,
-                resume: false,
+                resume: true,
             },
         })
         .await?
@@ -343,7 +343,9 @@ async fn watch_remote(
                         if chunk.pane != pane_id {
                             continue;
                         }
-                        let mut bytes = chunk.bytes;
+                        let Some(mut bytes) = chunk.bytes() else {
+                            continue;
+                        };
                         let end_of_stream = bytes.is_empty();
                         if std::env::var_os("HL_DEBUG_REMOTE").is_some() {
                             eprintln!("chunk offset={:?} len={} expected={:?}", chunk.offset, bytes.len(), expected_output_offset);
@@ -531,13 +533,13 @@ async fn remote_shell_task(
             ids = Some((connection.session.clone(), connection.pane.clone()));
         }
         shared.set_connection(connection.clone());
+        if let Some(bytes) = baseline {
+            let _ = actions.send(Action::Terminal(shell::Msg::Resync { pane, bytes }));
+        }
         let _ = actions.send(Action::Terminal(shell::Msg::Connection {
             pane,
             connection: shell::PaneConnection::Live,
         }));
-        if let Some(bytes) = baseline {
-            let _ = actions.send(Action::Terminal(shell::Msg::Resync { pane, bytes }));
-        }
         if let Some(status) = initial_status.and_then(|status| u32::try_from(status).ok()) {
             let _ = actions.send(Action::Terminal(shell::Msg::Exited(pane, Some(status))));
             let _ = actions.send(Action::Terminal(shell::Msg::Drained(pane)));

@@ -930,26 +930,50 @@ struct PaneHandle {
     output_offset: AtomicU64,
 }
 
-fn compressed_output_frame(kind: u8, payload: &Bytes, fallback: &Frame) -> Frame {
-    let compressed = lz4_flex::block::compress_prepend_size(payload);
-    if compressed.len() < payload.len() {
-        Frame {
-            kind,
-            payload: Bytes::from(compressed),
-        }
-    } else {
-        fallback.clone()
+const OUTPUT_COMPRESSION_MIN_BYTES: usize = 64;
+
+std::thread_local! {
+    static OUTPUT_COMPRESSOR: std::cell::RefCell<(
+        lz4_flex::block::CompressTable,
+        Vec<u8>,
+    )> = std::cell::RefCell::new((lz4_flex::block::CompressTable::default(), Vec::new()));
+}
+
+fn with_compressed_block<T>(bytes: &[u8], use_compressed: impl FnOnce(&[u8]) -> T) -> Option<T> {
+    if bytes.len() < OUTPUT_COMPRESSION_MIN_BYTES {
+        return None;
     }
+    OUTPUT_COMPRESSOR.with(|compressor| {
+        let mut compressor = compressor.borrow_mut();
+        let (table, scratch) = &mut *compressor;
+        let required = 4 + lz4_flex::block::get_maximum_output_size(bytes.len());
+        if scratch.len() < required {
+            scratch.resize(required, 0);
+        }
+        scratch[..4].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
+        let compressed_len =
+            lz4_flex::block::compress_into_with_table(bytes, &mut scratch[4..required], table)
+                .ok()?;
+        let compressed_len = compressed_len + 4;
+        (compressed_len < bytes.len()).then(|| use_compressed(&scratch[..compressed_len]))
+    })
+}
+
+fn compressed_output_frame(kind: u8, payload: &Bytes, fallback: &Frame) -> Frame {
+    with_compressed_block(payload, |compressed| Frame {
+        kind,
+        payload: Bytes::copy_from_slice(compressed),
+    })
+    .unwrap_or_else(|| fallback.clone())
 }
 
 fn compressed_output_v2_frame(pane: &PaneId, offset: u64, bytes: &[u8]) -> Option<Frame> {
     if bytes.is_empty() {
         return None;
     }
-    let compressed = lz4_flex::block::compress_prepend_size(bytes);
-    (compressed.len() < bytes.len()).then(|| Frame {
+    with_compressed_block(bytes, |compressed| Frame {
         kind: wire::FRAME_OUTPUT_V2_LZ4,
-        payload: wire::encode_output_seq(pane, offset, &compressed),
+        payload: wire::encode_output_seq(pane, offset, compressed),
     })
 }
 
@@ -1059,7 +1083,10 @@ impl PaneHandle {
             return;
         }
         let has_legacy = subscribers.iter().any(|subscriber| !subscriber.v2);
-        let has_v2 = subscribers.iter().any(|subscriber| subscriber.v2);
+        let has_sendable_v2 = bytes.is_empty()
+            || subscribers
+                .iter()
+                .any(|subscriber| subscriber.v2 && subscriber.sender.capacity() > 0);
         let legacy_frame = has_legacy.then(|| {
             let payload = wire::encode_output(&self.id, bytes);
             Frame {
@@ -1076,14 +1103,14 @@ impl PaneHandle {
             let frame = legacy_frame.as_ref().unwrap();
             compressed_output_frame(wire::FRAME_OUTPUT_LZ4, &frame.payload, frame)
         });
-        let sequenced_compressed = (has_v2
+        let sequenced_compressed = (has_sendable_v2
             && !bytes.is_empty()
             && subscribers
                 .iter()
                 .any(|subscriber| subscriber.v2 && subscriber.lz4))
         .then(|| compressed_output_v2_frame(&self.id, offset, bytes))
         .flatten();
-        let sequenced_frame = (has_v2
+        let sequenced_frame = (has_sendable_v2
             && (sequenced_compressed.is_none()
                 || subscribers
                     .iter()
@@ -1095,13 +1122,18 @@ impl PaneHandle {
         let senders = subscribers.clone();
         drop(subscribers);
         for subscriber in senders {
+            if subscriber.v2 && !bytes.is_empty() && subscriber.sender.capacity() == 0 {
+                continue;
+            }
             let frame = if subscriber.v2 {
                 if subscriber.lz4
                     && let Some(frame) = &sequenced_compressed
                 {
                     frame.clone()
+                } else if let Some(frame) = &sequenced_frame {
+                    frame.clone()
                 } else {
-                    sequenced_frame.as_ref().unwrap().clone()
+                    continue;
                 }
             } else if subscriber.lz4
                 && let Some(frame) = &legacy_compressed

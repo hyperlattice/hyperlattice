@@ -23,6 +23,7 @@ pub const CAPABILITY_OUTPUT_LZ4: &str = "output-lz4";
 pub const CAPABILITY_OUTPUT_V2: &str = "output-v2";
 
 pub const MAX_FRAME: usize = 96 * 1024 * 1024;
+pub const MAX_OUTPUT_V2_UNCOMPRESSED: usize = 1024 * 1024;
 pub const MAX_CLIPBOARD_BYTES: usize = 8 * 1024 * 1024;
 
 pub const fn clipboard_encoded_len(decoded: usize) -> usize {
@@ -498,15 +499,53 @@ impl Frame {
     }
 }
 
+pub(crate) async fn write_two_parts<W>(
+    writer: &mut W,
+    header: &[u8],
+    payload: &[u8],
+) -> std::io::Result<()>
+where
+    W: AsyncWrite + Unpin + ?Sized,
+{
+    let mut header_pos = 0usize;
+    let mut payload_pos = 0usize;
+    while header_pos < header.len() || payload_pos < payload.len() {
+        let header_remaining = &header[header_pos..];
+        let payload_remaining = &payload[payload_pos..];
+        let mut parts = [std::io::IoSlice::new(&[]), std::io::IoSlice::new(&[])];
+        let mut part_count = 0usize;
+        if !header_remaining.is_empty() {
+            parts[part_count] = std::io::IoSlice::new(header_remaining);
+            part_count += 1;
+        }
+        if !payload_remaining.is_empty() {
+            parts[part_count] = std::io::IoSlice::new(payload_remaining);
+            part_count += 1;
+        }
+        let written = writer.write_vectored(&parts[..part_count]).await?;
+        if written == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "failed to write mux frame",
+            ));
+        }
+        let header_written = written.min(header_remaining.len());
+        header_pos += header_written;
+        payload_pos += written - header_written;
+    }
+    Ok(())
+}
+
 pub async fn write_frame<W>(writer: &mut W, frame: &Frame) -> std::io::Result<()>
 where
     W: AsyncWrite + Unpin + ?Sized,
 {
     let len = u32::try_from(frame.payload.len() + 1)
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "frame too large"))?;
-    writer.write_all(&len.to_le_bytes()).await?;
-    writer.write_u8(frame.kind).await?;
-    writer.write_all(&frame.payload).await?;
+    let mut header = [0_u8; 5];
+    header[..4].copy_from_slice(&len.to_le_bytes());
+    header[4] = frame.kind;
+    write_two_parts(writer, &header, &frame.payload).await?;
     writer.flush().await
 }
 
@@ -613,6 +652,52 @@ mod tests {
             serde_json::from_str("{\"token\":\"token\",\"protocol\":1,\"client\":\"old-client\"}")
                 .unwrap();
         assert!(hello.capabilities.is_empty());
+    }
+
+    struct OneByteWriter {
+        bytes: Vec<u8>,
+    }
+
+    impl AsyncWrite for OneByteWriter {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            if buf.is_empty() {
+                return std::task::Poll::Ready(Ok(0));
+            }
+            self.bytes.push(buf[0]);
+            std::task::Poll::Ready(Ok(1))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn vectored_frames_survive_single_byte_partial_writes() {
+        let frame = Frame {
+            kind: FRAME_OUTPUT,
+            payload: Bytes::from_static(b"terminal-output"),
+        };
+        let mut writer = OneByteWriter { bytes: Vec::new() };
+        write_frame(&mut writer, &frame).await.unwrap();
+        let mut expected = ((frame.payload.len() + 1) as u32).to_le_bytes().to_vec();
+        expected.push(FRAME_OUTPUT);
+        expected.extend_from_slice(&frame.payload);
+        assert_eq!(writer.bytes, expected);
     }
 
     #[test]

@@ -93,8 +93,8 @@ async fn streaming_round(client: &MuxClient, lines: usize, marker: &str, burst: 
         let Some(chunk) = outputs.recv().await else {
             panic!("output stream closed before ready");
         };
-        if chunk.pane == pane_name && !chunk.bytes.is_empty() {
-            ready.extend_from_slice(&chunk.bytes);
+        if chunk.pane == pane_name && !chunk.is_empty() {
+            ready.extend_from_slice(&chunk.bytes().unwrap());
             if String::from_utf8_lossy(&ready).contains("READY") {
                 break;
             }
@@ -110,7 +110,7 @@ async fn streaming_round(client: &MuxClient, lines: usize, marker: &str, burst: 
         let Some(chunk) = outputs.recv().await else {
             panic!("output stream closed");
         };
-        if chunk.pane != pane_name || chunk.bytes.is_empty() {
+        if chunk.pane != pane_name || chunk.is_empty() {
             continue;
         }
         frames += 1;
@@ -120,12 +120,12 @@ async fn streaming_round(client: &MuxClient, lines: usize, marker: &str, burst: 
                 "chunk t={:?} offset={:?} len={} wire={}",
                 started.elapsed(),
                 chunk.offset,
-                chunk.bytes.len(),
+                chunk.len(),
                 chunk.wire_bytes
             );
         }
-        output_bytes += chunk.bytes.len();
-        tail.extend_from_slice(&chunk.bytes);
+        output_bytes += chunk.len();
+        tail.extend_from_slice(&chunk.bytes().unwrap());
         if tail.len() > 128 {
             let extra = tail.len() - 128;
             tail.drain(..extra);
@@ -279,6 +279,46 @@ async fn stream_baseline_round(
     )
 }
 
+async fn congested_queue_round(client: &MuxClient, lines: usize) -> (usize, usize, usize) {
+    let mut outputs = client.outputs();
+    let spawn = output_spawn(lines + 128, lines, true, true);
+    let (session, pane) = create_pane(client, "congestion-bench", spawn).await;
+    let pane_name = pane.to_string();
+    loop {
+        let Some(chunk) = outputs.recv().await else {
+            panic!("output stream closed before ready");
+        };
+        if chunk.pane == pane_name
+            && !chunk.is_empty()
+            && chunk
+                .bytes()
+                .is_some_and(|bytes| String::from_utf8_lossy(&bytes).contains("READY"))
+        {
+            break;
+        }
+    }
+    client.input(&pane, b"x\n").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let mut frames = 0usize;
+    let mut queued_uncompressed = 0usize;
+    let mut queued_wire = 0usize;
+    while let Ok(chunk) = outputs.try_recv() {
+        if chunk.pane != pane_name || chunk.is_empty() {
+            continue;
+        }
+        frames += 1;
+        queued_uncompressed += chunk.len();
+        queued_wire += chunk.wire_bytes;
+    }
+    let _ = client
+        .request(Request::KillSessions {
+            targets: vec![session],
+        })
+        .await;
+    (frames, queued_uncompressed, queued_wire)
+}
+
 #[tokio::main]
 async fn main() {
     let lines = std::env::args()
@@ -311,6 +351,8 @@ async fn main() {
     .await;
     let (raw_baseline, compressed_baseline, compressed_bytes, decompressed_bytes) =
         stream_baseline_round(&client, lines, &marker).await;
+    let (congested_frames, congested_uncompressed, congested_wire) =
+        congested_queue_round(&client, lines * 4).await;
     println!(
         "lines={lines} poll-interval={interval_ms}ms mode={}",
         if burst { "burst" } else { "loop" }
@@ -334,6 +376,13 @@ async fn main() {
         raw_baseline as f64 / compressed_baseline.max(1) as f64,
         compressed_bytes,
         decompressed_bytes
+    );
+    println!(
+        "congested-queue frames={} uncompressed={}B resident-wire={}B reduction={:.1}x",
+        congested_frames,
+        congested_uncompressed,
+        congested_wire,
+        congested_uncompressed as f64 / congested_wire.max(1) as f64
     );
     println!(
         "frames stream={} poll-captures={} output-bytes stream={} poll-final-capture={}",
