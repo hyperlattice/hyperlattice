@@ -1469,25 +1469,33 @@ const PTY_READ_BYTES: usize = if cfg!(target_os = "macos") {
 const OUTPUT_BATCH_BYTES: usize = 64 * 1024;
 const OUTPUT_BATCH_IDLE: std::time::Duration = std::time::Duration::from_micros(250);
 
+#[derive(Default)]
 struct OutputBatchState {
     pending: Vec<u8>,
     pending_offset: Option<u64>,
     last_write: Option<std::time::Instant>,
 }
 
-struct OutputBatch {
-    state: Mutex<OutputBatchState>,
+#[derive(Default)]
+struct OutputSerialization {
+    batch: Option<Box<OutputBatchState>>,
 }
 
-impl OutputBatch {
-    fn new() -> Self {
-        Self {
-            state: Mutex::new(OutputBatchState {
-                pending: Vec::new(),
-                pending_offset: None,
-                last_write: None,
-            }),
-        }
+impl OutputSerialization {
+    fn batch_mut(&mut self) -> &mut OutputBatchState {
+        self.batch.get_or_insert_with(Box::default)
+    }
+}
+
+struct PaneMutex<T>(parking_lot::Mutex<T>);
+
+impl<T> PaneMutex<T> {
+    fn new(value: T) -> Self {
+        Self(parking_lot::Mutex::new(value))
+    }
+
+    fn lock(&self) -> std::sync::LockResult<parking_lot::MutexGuard<'_, T>> {
+        Ok(self.0.lock())
     }
 }
 
@@ -1510,21 +1518,21 @@ struct PaneHandle {
     keep_open: bool,
     resume: bool,
     scrollback: Option<usize>,
-    core: Arc<Mutex<PaneCore>>,
-    input: Mutex<Option<SharedPaneInputWriter>>,
+    core: Arc<PaneMutex<PaneCore>>,
+    input: PaneMutex<Option<SharedPaneInputWriter>>,
     input_queue: std::sync::mpsc::SyncSender<PaneInputJob>,
-    master: Mutex<Option<Box<dyn MasterPty + Send>>>,
-    killer: Mutex<Option<Box<dyn ChildKiller + Send + Sync>>>,
+    master: PaneMutex<Option<Box<dyn MasterPty + Send>>>,
+    killer: PaneMutex<Option<Box<dyn ChildKiller + Send + Sync>>>,
     input_locked: AtomicBool,
     dirty: Arc<AtomicU64>,
     idle_timeout: Duration,
     activity_events_ready: AtomicBool,
-    activity_publish_lock: Mutex<()>,
+    activity_publish_lock: PaneMutex<()>,
     snapshot_epoch: Arc<AtomicU64>,
-    output_lock: Mutex<()>,
-    output_subscribers: Mutex<Vec<OutputSubscriber>>,
+    output_lock: PaneMutex<OutputSerialization>,
+    output_subscribers: PaneMutex<Vec<OutputSubscriber>>,
     output_subscriber_count: AtomicUsize,
-    output_batch: OutputBatch,
+    output_batch_pending: AtomicBool,
     output_offset: AtomicU64,
 }
 
@@ -1694,7 +1702,7 @@ impl PaneHandle {
             .map_err(|_| eyre!("pane {} input queue is full or closed", self.id))
     }
 
-    fn queue_output_locked(&self, bytes: &[u8]) {
+    fn queue_output_locked(&self, bytes: &[u8], output: &mut OutputSerialization) {
         let offset = self
             .output_offset
             .fetch_add(bytes.len() as u64, Ordering::SeqCst);
@@ -1704,7 +1712,7 @@ impl PaneHandle {
         let mut publish_direct = false;
         let first_chunk;
         {
-            let mut batch = self.output_batch.state.lock().unwrap();
+            let batch = output.batch_mut();
             first_chunk = batch.pending.is_empty();
             if first_chunk {
                 batch.pending_offset = Some(offset);
@@ -1723,6 +1731,9 @@ impl PaneHandle {
                     self.publish_output_locked(&batch.pending, pending_offset);
                     batch.pending.clear();
                     batch.pending_offset = None;
+                    self.output_batch_pending.store(false, Ordering::Release);
+                } else {
+                    self.output_batch_pending.store(true, Ordering::Release);
                 }
             }
         }
@@ -1731,8 +1742,11 @@ impl PaneHandle {
         }
     }
 
-    fn flush_output_batch_locked(&self) {
-        let mut batch = self.output_batch.state.lock().unwrap();
+    fn flush_output_batch_locked(&self, output: &mut OutputSerialization) {
+        let Some(batch) = output.batch.as_deref_mut() else {
+            self.output_batch_pending.store(false, Ordering::Release);
+            return;
+        };
         if let Some(offset) = batch.pending_offset
             && !batch.pending.is_empty()
         {
@@ -1740,6 +1754,7 @@ impl PaneHandle {
             batch.pending.clear();
             batch.pending_offset = None;
         }
+        self.output_batch_pending.store(false, Ordering::Release);
     }
 
     fn subscriber_count(&self) -> u32 {
@@ -1924,10 +1939,10 @@ struct Tombstone {
     sequence: u64,
 }
 
-type PaneTargetIndex = hashbrown::HashMap<String, Vec<PaneId>>;
-type SessionTargetIndex = hashbrown::HashMap<String, Vec<SessionId>>;
-type WindowTargetIndex = hashbrown::HashMap<String, Vec<usize>>;
-type TombstoneTargetIndex = hashbrown::HashMap<String, Vec<String>>;
+type PaneTargetIndex = hashbrown::HashMap<String, smallvec::SmallVec<[PaneId; 1]>>;
+type SessionTargetIndex = hashbrown::HashMap<String, smallvec::SmallVec<[SessionId; 1]>>;
+type WindowTargetIndex = hashbrown::HashMap<String, smallvec::SmallVec<[usize; 1]>>;
+type TombstoneTargetIndex = hashbrown::HashMap<String, smallvec::SmallVec<[String; 1]>>;
 
 type CompletionWaiterEntries = Vec<(u64, oneshot::Sender<Option<i32>>)>;
 
@@ -1975,7 +1990,7 @@ struct Inner {
 
 impl Inner {
     fn insert_indexed<T: Clone + PartialEq>(
-        index: &mut hashbrown::HashMap<String, Vec<T>>,
+        index: &mut hashbrown::HashMap<String, smallvec::SmallVec<[T; 1]>>,
         key: String,
         id: &T,
     ) {
@@ -1983,7 +1998,7 @@ impl Inner {
     }
 
     fn remove_indexed<T: PartialEq>(
-        index: &mut hashbrown::HashMap<String, Vec<T>>,
+        index: &mut hashbrown::HashMap<String, smallvec::SmallVec<[T; 1]>>,
         key: &str,
         id: &T,
     ) {
@@ -2168,10 +2183,10 @@ impl Inner {
     }
 }
 
-type SharedPaneInputWriter = Arc<Mutex<Option<Box<dyn std::io::Write + Send>>>>;
+type SharedPaneInputWriter = Arc<PaneMutex<Option<Box<dyn std::io::Write + Send>>>>;
 
 struct PaneInputJob {
-    writer: Weak<Mutex<Option<Box<dyn std::io::Write + Send>>>>,
+    writer: Weak<PaneMutex<Option<Box<dyn std::io::Write + Send>>>>,
     bytes: bytes::Bytes,
 }
 
@@ -2324,7 +2339,7 @@ struct PaneOutputRegistration {
     pane: PaneId,
     handle: Arc<PaneHandle>,
     state: Arc<ServerState>,
-    input: Weak<Mutex<Option<Box<dyn std::io::Write + Send>>>>,
+    input: Weak<PaneMutex<Option<Box<dyn std::io::Write + Send>>>>,
 }
 
 #[cfg(unix)]
@@ -2354,8 +2369,22 @@ impl PaneOutputHub {
 fn flush_due_output_batches(registrations: &[PaneOutputRegistration]) -> Option<Duration> {
     let mut wait = None;
     for registration in registrations {
+        if !registration
+            .handle
+            .output_batch_pending
+            .load(Ordering::Acquire)
+        {
+            continue;
+        }
+        let mut output = registration.handle.output_lock.lock().unwrap();
         let (flush, remaining) = {
-            let batch = registration.handle.output_batch.state.lock().unwrap();
+            let Some(batch) = output.batch.as_deref() else {
+                registration
+                    .handle
+                    .output_batch_pending
+                    .store(false, Ordering::Release);
+                continue;
+            };
             if batch.pending.is_empty() {
                 (false, None)
             } else if let Some(last_write) = batch.last_write {
@@ -2370,10 +2399,9 @@ fn flush_due_output_batches(registrations: &[PaneOutputRegistration]) -> Option<
             }
         };
         if flush {
-            let output_guard = registration.handle.output_lock.lock().unwrap();
-            registration.handle.flush_output_batch_locked();
-            drop(output_guard);
+            registration.handle.flush_output_batch_locked(&mut output);
         }
+        drop(output);
         if let Some(remaining) = remaining {
             wait = Some(wait.map_or(remaining, |wait: Duration| wait.min(remaining)));
         }
@@ -2503,11 +2531,11 @@ fn process_pane_output(
     state: &Arc<ServerState>,
     handle: &Arc<PaneHandle>,
     pane: &PaneId,
-    input: &Weak<Mutex<Option<Box<dyn std::io::Write + Send>>>>,
+    input: &Weak<PaneMutex<Option<Box<dyn std::io::Write + Send>>>>,
     bytes: &[u8],
 ) {
-    let output_guard = handle.output_lock.lock().unwrap();
-    handle.queue_output_locked(bytes);
+    let mut output = handle.output_lock.lock().unwrap();
+    handle.queue_output_locked(bytes, &mut output);
     let (replies, title, clipboard_copy, program_records) = {
         let mut core = handle.core.lock().unwrap();
         core.parser.process(bytes);
@@ -2536,7 +2564,7 @@ fn process_pane_output(
         }
         (replies, title, clipboard_copy, program_records)
     };
-    drop(output_guard);
+    drop(output);
     for reply in replies {
         if let Some(input) = input.upgrade() {
             let _ = handle.input_queue.try_send(PaneInputJob {
@@ -2610,10 +2638,10 @@ fn finish_pane_output(state: &Arc<ServerState>, handle: &Arc<PaneHandle>, pane: 
         );
     }
     update_pane_activity_with_records(state, handle, &activity_records);
-    let output_guard = handle.output_lock.lock().unwrap();
-    handle.flush_output_batch_locked();
+    let mut output = handle.output_lock.lock().unwrap();
+    handle.flush_output_batch_locked(&mut output);
     handle.publish_output_locked(&[], handle.output_offset.load(Ordering::SeqCst));
-    drop(output_guard);
+    drop(output);
 }
 
 pub struct ServerState {
@@ -4465,7 +4493,7 @@ fn spawn_process_with_id(
     drop(pty.slave);
     let pid = child.process_id();
     let killer = child.clone_killer();
-    let input = Arc::new(Mutex::new(Some(writer)));
+    let input = Arc::new(PaneMutex::new(Some(writer)));
     let read_input = Arc::downgrade(&input);
     let output_subscribers: Vec<_> = stream_output.into_iter().collect();
     let output_subscriber_count = output_subscribers.len();
@@ -4479,7 +4507,7 @@ fn spawn_process_with_id(
         keep_open: spawn.keep_open,
         resume: spawn.resume,
         scrollback: spawn.scrollback,
-        core: Arc::new(Mutex::new(PaneCore {
+        core: Arc::new(PaneMutex::new(PaneCore {
             parser: vt100::Parser::new_with_callbacks(
                 rows,
                 cols,
@@ -4498,20 +4526,20 @@ fn spawn_process_with_id(
             last_activity: crate::model::PaneActivity::Running,
             pending_activity_events: Vec::new(),
         })),
-        input: Mutex::new(Some(input)),
+        input: PaneMutex::new(Some(input)),
         input_queue: state.input_queues[input_lane(&id, state.input_queues.len())].clone(),
-        master: Mutex::new(Some(pty.master)),
-        killer: Mutex::new(Some(killer)),
+        master: PaneMutex::new(Some(pty.master)),
+        killer: PaneMutex::new(Some(killer)),
         input_locked: AtomicBool::new(false),
         dirty: Arc::new(AtomicU64::new(1)),
         idle_timeout: state.idle_timeout,
         activity_events_ready: AtomicBool::new(false),
-        activity_publish_lock: Mutex::new(()),
+        activity_publish_lock: PaneMutex::new(()),
         snapshot_epoch: Arc::clone(&state.snapshot_epoch),
-        output_lock: Mutex::new(()),
-        output_subscribers: Mutex::new(output_subscribers),
+        output_lock: PaneMutex::new(OutputSerialization::default()),
+        output_subscribers: PaneMutex::new(output_subscribers),
         output_subscriber_count: AtomicUsize::new(output_subscriber_count),
-        output_batch: OutputBatch::new(),
+        output_batch_pending: AtomicBool::new(false),
         output_offset: AtomicU64::new(0),
     });
     state
@@ -6330,8 +6358,8 @@ fn stream_pane(
     zstd: bool,
 ) -> Result<wire::CaptureResult> {
     let pane = resolve_pane(state, Some(pane_target), session_target)?;
-    let output_guard = pane.output_lock.lock().unwrap();
-    pane.flush_output_batch_locked();
+    let mut output = pane.output_lock.lock().unwrap();
+    pane.flush_output_batch_locked(&mut output);
     pane.subscribe_output(outgoing);
     let core = pane.core.lock().unwrap();
     let bytes = capture_vt_limited(core.parser.screen(), false, false, None);
@@ -6350,7 +6378,7 @@ fn stream_pane(
         Some((compressed_bytes, encoding)) => (compressed_bytes, Some(encoding.into())),
         _ => (bytes, None),
     };
-    drop(output_guard);
+    drop(output);
     Ok(wire::CaptureResult {
         pane: pane.id.clone(),
         bytes_base64: String::new(),

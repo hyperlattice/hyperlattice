@@ -62,7 +62,7 @@ pub struct Parser<const OSC_RAW_BUF_SIZE: usize = MAX_OSC_RAW> {
     osc_raw: ArrayVec<u8, OSC_RAW_BUF_SIZE>,
     #[cfg(feature = "std")]
     osc_raw: Vec<u8>,
-    osc_params: [(usize, usize); MAX_OSC_PARAMS],
+    osc_params: [(u32, u32); MAX_OSC_PARAMS],
     osc_num_params: usize,
     ignoring: bool,
     partial_utf8: [u8; 4],
@@ -614,7 +614,7 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
     /// Add OSC param separator.
     #[inline]
     fn action_osc_put_param(&mut self) {
-        let idx = self.osc_raw.len();
+        let idx = self.osc_raw.len() as u32;
 
         let param_idx = self.osc_num_params;
         match param_idx {
@@ -643,7 +643,9 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
                 return;
             }
         }
-        self.osc_raw.push(byte);
+        if self.osc_raw.len() < u32::MAX as usize {
+            self.osc_raw.push(byte);
+        }
     }
 
     fn osc_end<P: Perform>(&mut self, performer: &mut P, byte: u8) {
@@ -673,7 +675,9 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
 
         for (i, slice) in slices.iter_mut().enumerate().take(self.osc_num_params) {
             let indices = self.osc_params[i];
-            *slice = MaybeUninit::new(&self.osc_raw[indices.0..indices.1]);
+            *slice = MaybeUninit::new(
+                &self.osc_raw[indices.0 as usize..indices.1 as usize],
+            );
         }
 
         unsafe {

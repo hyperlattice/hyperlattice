@@ -1014,6 +1014,7 @@ impl Screen {
                 return;
             }
         }
+        let attrs = self.attrs;
         let mut index = 0;
         while index < bytes.len() {
             let pos = self.grid().pos();
@@ -1035,7 +1036,15 @@ impl Screen {
                 }
                 continue;
             }
-            let attrs = self.attrs;
+            if !insert_mode
+                && self.autowrap()
+                && pos.col == 0
+                && self
+                    .grid_mut()
+                    .write_scrolling_ascii_bulk(&bytes[index..], attrs)
+            {
+                return;
+            }
             let autowrap = self.autowrap();
             let available = usize::from(size.cols - pos.col).min(bytes.len() - index);
             let written;

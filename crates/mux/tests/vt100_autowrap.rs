@@ -40,3 +40,36 @@ fn nowrap_clamps_the_cursor_after_a_wide_character_fills_the_row() {
     assert_eq!(parser.screen().cursor_position(), (0, 3));
     assert_eq!(parser.screen().rows(0, 4).next().unwrap(), "ab\u{754c}");
 }
+
+#[test]
+fn bulk_printable_output_matches_byte_at_a_time_autowrap() {
+    for (rows, cols, prefix, len) in [
+        (4u16, 5u16, "", 1024usize),
+        (4, 5, "ab", 1024),
+        (4, 5, "abcde", 1024),
+        (24, 80, "shell$ command\n", 1024),
+        (3, 7, "123456789", 977),
+    ] {
+        let mut bulk = vt100::Parser::new(rows, cols, 0);
+        let mut reference = vt100::Parser::new(rows, cols, 0);
+        bulk.process(prefix.as_bytes());
+        reference.process(prefix.as_bytes());
+        let bytes = vec![b'x'; len];
+        bulk.process(&bytes);
+        for byte in &bytes {
+            reference.process(&[*byte]);
+        }
+
+        assert_eq!(bulk.screen().contents(), reference.screen().contents());
+        assert_eq!(
+            bulk.screen().cursor_position(),
+            reference.screen().cursor_position()
+        );
+        for row in 0..rows {
+            assert_eq!(
+                bulk.screen().row_wrapped(row),
+                reference.screen().row_wrapped(row)
+            );
+        }
+    }
+}

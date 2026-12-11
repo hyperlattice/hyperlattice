@@ -1,7 +1,16 @@
 use hl_mux::client::MuxClient;
 use hl_mux::server::run_server;
 use hl_mux::wire::{Request, Response, SpawnRequest};
+use stats_alloc::{INSTRUMENTED_SYSTEM, Region, Stats};
+use std::alloc::System;
 use std::time::Duration;
+
+#[global_allocator]
+static GLOBAL_ALLOCATOR: &stats_alloc::StatsAlloc<System> = &INSTRUMENTED_SYSTEM;
+
+fn net_heap_bytes(stats: Stats) -> usize {
+    stats.bytes_allocated - stats.bytes_deallocated
+}
 
 fn shell_spawn() -> SpawnRequest {
     SpawnRequest {
@@ -29,6 +38,19 @@ async fn connect(root: &std::path::Path) -> MuxClient {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     panic!("mux server did not start");
+}
+
+fn process_threads() -> u64 {
+    let output = std::process::Command::new("/bin/ps")
+        .args(["-M", "-p", &std::process::id().to_string()])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .count()
+        .saturating_sub(1) as u64
 }
 
 async fn server_memory(client: &MuxClient) -> u64 {
@@ -64,6 +86,8 @@ async fn main() {
     let session = created.session_id.to_string();
     tokio::time::sleep(Duration::from_millis(200)).await;
     let before = server_memory(&client).await;
+    let before_threads = process_threads();
+    let heap_region = Region::new(GLOBAL_ALLOCATOR);
     for _ in 1..panes {
         let Response::CreatedPane(_) = client
             .request(Request::CreatePane {
@@ -84,11 +108,15 @@ async fn main() {
     }
     tokio::time::sleep(Duration::from_millis(200)).await;
     let after = server_memory(&client).await;
+    let after_threads = process_threads();
     let measured = panes.saturating_sub(1).max(1) as u64;
     let delta = after.saturating_sub(before);
+    let heap_stats = heap_region.change();
+    let heap_delta = net_heap_bytes(heap_stats) as u64;
     println!(
-        "panes={panes} before={before}B after={after}B delta={delta}B per-added-pane={}B",
-        delta / measured
+        "panes={panes} before={before}B after={after}B delta={delta}B per-added-pane={}B heap-delta={heap_delta}B heap-per-added-pane={}B threads={before_threads}->{after_threads} heap-stats={heap_stats:?}",
+        delta / measured,
+        heap_delta / measured
     );
     if std::env::var_os("HL_MEMORY_PAUSE").is_some() {
         eprintln!("memory-pid={}", std::process::id());

@@ -725,6 +725,63 @@ impl Grid {
         }
     }
 
+    pub fn write_scrolling_ascii_bulk(
+        &mut self,
+        bytes: &[u8],
+        attrs: crate::attrs::Attrs,
+    ) -> bool {
+        let rows = usize::from(self.size.rows);
+        let cols = usize::from(self.size.cols);
+        if rows == 0
+            || cols == 0
+            || bytes.len() < cols
+            || self.scrollback_len != 0
+            || self.scroll_top != 0
+            || self.scroll_bottom != self.size.rows - 1
+            || self.pos.col != 0
+        {
+            return false;
+        }
+
+        let logical_rows = bytes.len().div_ceil(cols);
+        let start_row = usize::from(self.pos.row);
+        let capacity = rows - start_row;
+        let scroll = logical_rows.saturating_sub(capacity);
+        if scroll > 0 {
+            if scroll < rows {
+                rotate_rows_left(&mut self.rows, 0, rows - 1, scroll);
+            }
+            let blanked = scroll.min(rows);
+            for row in self.rows.iter_mut().skip(rows - blanked) {
+                row.clear(attrs);
+            }
+        }
+
+        for logical_row in 0..logical_rows {
+            if start_row + logical_row < scroll {
+                continue;
+            }
+            let screen_row = start_row + logical_row - scroll;
+            if screen_row >= rows {
+                continue;
+            }
+            let start = logical_row * cols;
+            let end = (start + cols).min(bytes.len());
+            let row = &mut self.rows[screen_row];
+            row.write_ascii_run(0, &bytes[start..end], attrs);
+            row.wrap(logical_row + 1 < logical_rows);
+        }
+
+        let final_col = bytes.len() % cols;
+        self.pos.row = (start_row + logical_rows - 1 - scroll) as u16;
+        self.pos.col = if final_col == 0 {
+            self.size.cols
+        } else {
+            final_col as u16
+        };
+        true
+    }
+
     pub fn scroll_up(&mut self, count: u16) {
         let top = usize::from(self.scroll_top);
         let bottom = usize::from(self.scroll_bottom);
