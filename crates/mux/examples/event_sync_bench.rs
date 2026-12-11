@@ -1,6 +1,6 @@
 use hl_mux::journal::{EVENT_JOURNAL_CAPACITY, EventJournal};
 use hl_mux::model::{Event, PaneId, SessionId, WindowId};
-use hl_mux::wire::{encode_event, encode_event_batch_zstd};
+use hl_mux::wire::{encode_event, encode_event_batch_zstd, encode_event_batch_zstd_with};
 use stats_alloc::{INSTRUMENTED_SYSTEM, Region};
 use std::hint::black_box;
 use std::time::Instant;
@@ -52,6 +52,18 @@ fn main() {
     }
     let publish_time = publish_start.elapsed();
     let bounded_live = live_bytes(&journal_region);
+
+    let durable_directory = tempfile::tempdir().unwrap();
+    let durable_path = durable_directory.path().join("events.jsonl");
+    let durable_start = Instant::now();
+    let mut durable_journal = EventJournal::open(&durable_path);
+    for index in 0..total_events {
+        durable_journal
+            .publish(event(index, &session, &window, &panes))
+            .unwrap();
+    }
+    let durable_publish_time = durable_start.elapsed();
+    black_box(&durable_journal);
     let latest = journal.latest_sequence();
     let cursor = latest - replay_events as u64;
 
@@ -116,14 +128,33 @@ fn main() {
         .map(|entry| entry.frame.clone())
         .collect();
     let raw_batch_bytes: usize = frames.iter().map(|frame| frame.payload.len() + 5).sum();
-    let compressed = encode_event_batch_zstd(&frames).unwrap();
+    let compress_start = Instant::now();
+    let compress_rounds = 1_000_u32;
+    let mut compressed = encode_event_batch_zstd(&frames).unwrap();
+    for _ in 0..compress_rounds {
+        compressed = encode_event_batch_zstd(black_box(&frames)).unwrap();
+        black_box(&compressed);
+    }
+    let compress_time = compress_start.elapsed() / compress_rounds;
+    let mut compressor = zstd::bulk::Compressor::new(1).unwrap();
+    let reused_start = Instant::now();
+    for _ in 0..compress_rounds {
+        compressed = encode_event_batch_zstd_with(&mut compressor, black_box(&frames)).unwrap();
+        black_box(&compressed);
+    }
+    let reused_compress_time = reused_start.elapsed() / compress_rounds;
     println!(
         "event_journal_publish: events={total_events} total={publish_time:?} per_event={:?} throughput={:.0}/s",
         publish_time / total_events as u32,
         total_events as f64 / publish_time.as_secs_f64(),
     );
     println!(
-        "event_batch_zstd: events={} raw_bytes={raw_batch_bytes} compressed_bytes={} payload_reduction={:.1}x",
+        "event_journal_durable_publish: events={total_events} total={durable_publish_time:?} per_event={:?} throughput={:.0}/s",
+        durable_publish_time / total_events as u32,
+        total_events as f64 / durable_publish_time.as_secs_f64(),
+    );
+    println!(
+        "event_batch_zstd: events={} raw_bytes={raw_batch_bytes} compressed_bytes={} payload_reduction={:.1}x encode={compress_time:?} reused_encode={reused_compress_time:?}",
         frames.len(),
         compressed.payload.len() + 5,
         raw_batch_bytes as f64 / (compressed.payload.len() + 5) as f64,

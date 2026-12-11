@@ -900,7 +900,10 @@ pub fn encode_event(event: &Event) -> std::io::Result<Frame> {
 const MAX_EVENT_BATCH_BYTES: usize = 32 * 1024 * 1024;
 const MAX_EVENT_BATCH_FRAMES: usize = 1024;
 
-pub fn encode_event_batch_zstd(frames: &[Frame]) -> std::io::Result<Frame> {
+pub fn encode_event_batch_zstd_with(
+    compressor: &mut zstd::bulk::Compressor<'static>,
+    frames: &[Frame],
+) -> std::io::Result<Frame> {
     if frames.len() > u32::MAX as usize {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -928,12 +931,19 @@ pub fn encode_event_batch_zstd(frames: &[Frame]) -> std::io::Result<Frame> {
         batch.extend_from_slice(&len.to_le_bytes());
         batch.extend_from_slice(&frame.payload);
     }
-    let payload = zstd::bulk::compress(&batch, 1)
+    let mut payload = compressor
+        .compress(&batch)
         .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+    payload.shrink_to_fit();
     Ok(Frame {
         kind: FRAME_EVENT_BATCH_ZSTD,
         payload: Bytes::from(payload),
     })
+}
+
+pub fn encode_event_batch_zstd(frames: &[Frame]) -> std::io::Result<Frame> {
+    let mut compressor = zstd::bulk::Compressor::new(1)?;
+    encode_event_batch_zstd_with(&mut compressor, frames)
 }
 
 pub fn decode_event_batch_zstd(encoded: &[u8]) -> Option<Vec<Frame>> {

@@ -352,7 +352,6 @@ async fn run_server_inner(
         ));
     }
     state.persist_automations();
-    state.event_journal.lock().unwrap().flush();
     let panes: Vec<Arc<PaneHandle>> = state
         .inner
         .read()
@@ -7226,15 +7225,22 @@ async fn flush_event_replay_batch(
     outgoing: &mpsc::Sender<Frame>,
     batch: &mut Vec<Frame>,
     compressed: bool,
+    compressor: &mut Option<zstd::bulk::Compressor<'static>>,
 ) -> bool {
     if batch.is_empty() {
         return true;
     }
     let frames = std::mem::take(batch);
     if compressed && frames.len() > 1 {
+        if compressor.is_none() {
+            *compressor = zstd::bulk::Compressor::new(1).ok();
+        }
         let raw_bytes: usize = frames.iter().map(|frame| frame.payload.len() + 5).sum();
-        match wire::encode_event_batch_zstd(&frames) {
-            Ok(frame) if frame.payload.len() + 5 < raw_bytes => {
+        let encoded = compressor
+            .as_mut()
+            .and_then(|compressor| wire::encode_event_batch_zstd_with(compressor, &frames).ok());
+        match encoded {
+            Some(frame) if frame.payload.len() + 5 < raw_bytes => {
                 return outgoing.send(frame).await.is_ok();
             }
             _ => {
@@ -7262,6 +7268,7 @@ async fn replay_journal_entries(
     let mut replayed = 0_usize;
     let mut batch = Vec::new();
     let mut batch_bytes = 0_usize;
+    let mut compressor = None;
     for entry in entries {
         if !filter.matches_parts(
             state,
@@ -7278,7 +7285,9 @@ async fn replay_journal_entries(
             if (!batch.is_empty() && batch_bytes + frame_bytes > EVENT_REPLAY_BATCH_BYTES)
                 || batch.len() == EVENT_REPLAY_BATCH_SIZE
             {
-                if !flush_event_replay_batch(outgoing, &mut batch, compressed).await {
+                if !flush_event_replay_batch(outgoing, &mut batch, compressed, &mut compressor)
+                    .await
+                {
                     return None;
                 }
                 batch_bytes = 0;
@@ -7289,7 +7298,9 @@ async fn replay_journal_entries(
             return None;
         }
     }
-    if compressed && !flush_event_replay_batch(outgoing, &mut batch, compressed).await {
+    if compressed
+        && !flush_event_replay_batch(outgoing, &mut batch, compressed, &mut compressor).await
+    {
         return None;
     }
     Some(replayed)

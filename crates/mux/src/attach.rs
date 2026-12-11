@@ -250,6 +250,17 @@ async fn attach_inner(
                                 if key.code == KeyCode::Char('d') {
                                     break;
                                 }
+                                if key.code == KeyCode::Char('u') {
+                                    pending_input.clear();
+                                    draw_reconnecting(
+                                        cols,
+                                        rows,
+                                        reconnect_started
+                                            .map(|started| started.elapsed())
+                                            .unwrap_or_default(),
+                                        pending_input.len(),
+                                    )?;
+                                }
                             } else if key.code == KeyCode::Char('b') && key.modifiers == KeyModifiers::CONTROL {
                                 prefix = true;
                             } else if key.code == KeyCode::Char('\\') && key.modifiers == KeyModifiers::CONTROL {
@@ -422,7 +433,7 @@ fn draw_reconnecting(
         format!("{buffered_input}B typeahead")
     };
     let status = format!(
-        " reconnecting to mux... {}s elapsed  |  {input_state}  |  Ctrl-B d detach ",
+        " reconnecting to mux... {}s elapsed  |  {input_state}  |  Ctrl-B d detach  Ctrl-B u clear ",
         elapsed.as_secs()
     );
     out.write_all(clip_display_width(&status, cols).as_bytes())?;

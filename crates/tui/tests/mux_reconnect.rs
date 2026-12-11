@@ -256,6 +256,10 @@ fn mux_attach_reconnects_and_replays_terminal_input() {
         server.kill().unwrap();
         server.wait().unwrap();
         screen.wait_for("reconnecting to mux")?;
+        screen.send(b"echo attach-cleared\n");
+        screen.wait_for("B typeahead")?;
+        screen.send(b"\x02u");
+        screen.wait_for("typeahead on")?;
         screen.send(b"echo attach-$((2))after\n");
         screen.wait_for("B typeahead")?;
 

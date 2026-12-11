@@ -194,9 +194,23 @@ pub struct EventJournalSync {
 }
 
 struct JournalStorage {
-    writer: BufWriter<File>,
+    writer: File,
     entries: usize,
     bytes: u64,
+}
+
+fn encode_journal_event(event: &Event) -> std::io::Result<(Frame, Bytes)> {
+    let mut payload = Vec::with_capacity(256);
+    serde_json::to_writer(&mut payload, event)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+    payload.push(b'\n');
+    payload.shrink_to_fit();
+    let record = Bytes::from(payload);
+    let frame = Frame {
+        kind: wire::FRAME_EVENT,
+        payload: record.slice(..record.len() - 1),
+    };
+    Ok((frame, record))
 }
 
 pub struct EventJournal {
@@ -240,11 +254,11 @@ impl EventJournal {
 
     fn new(capacity_events: usize, capacity_bytes: usize) -> Self {
         Self {
-            entries: VecDeque::with_capacity(capacity_events),
+            entries: VecDeque::with_capacity(capacity_events.min(EVENT_JOURNAL_CAPACITY)),
             next_sequence: 1,
             retained_bytes: 0,
-            capacity_events,
-            capacity_bytes,
+            capacity_events: capacity_events.max(1),
+            capacity_bytes: capacity_bytes.max(1),
             kinds: KindInterner::default(),
             sessions: IdInterner::default(),
             windows: IdInterner::default(),
@@ -299,16 +313,16 @@ impl EventJournal {
     pub fn publish(&mut self, mut event: Event) -> std::io::Result<(Event, Frame)> {
         event.sequence = self.next_sequence;
         self.next_sequence = self.next_sequence.saturating_add(1);
-        let frame = wire::encode_event(&event)?;
+        let (frame, record) = encode_journal_event(&event)?;
         let entry = self.entry_for(&event, frame.clone());
         self.push_entry(entry);
-        self.append_storage(&frame.payload);
+        self.append_storage(&record);
         Ok((event, frame))
     }
 
     fn entry_for(&mut self, event: &Event, frame: Frame) -> EventJournalEntry {
         let memory_bytes =
-            frame.payload.len() + size_of::<EventJournalEntry>() + 3 * size_of::<usize>();
+            frame.payload.len() + 1 + size_of::<EventJournalEntry>() + 3 * size_of::<usize>();
         let (kind, kind_bytes) = self.kinds.intern(&event.kind);
         let mut interned_bytes = kind_bytes;
         let session = event.session.as_ref().map(|id| {
@@ -365,24 +379,20 @@ impl EventJournal {
         }
     }
 
-    fn append_storage(&mut self, payload: &Bytes) {
+    fn append_storage(&mut self, record: &Bytes) {
         if self.storage.is_none() {
             return;
         }
         let mut compact = false;
         if let Some(storage) = self.storage.as_mut() {
-            let result = storage
-                .writer
-                .write_all(payload)
-                .and_then(|()| storage.writer.write_all(b"\n"));
-            if result.is_err() || storage.writer.flush().is_err() {
+            if storage.writer.write_all(record).is_err() {
                 self.storage = None;
                 return;
             }
             storage.entries += 1;
-            storage.bytes += payload.len() as u64 + 1;
-            compact = storage.entries > self.capacity_events * 2
-                || storage.bytes > self.capacity_bytes as u64 * 2;
+            storage.bytes += record.len() as u64;
+            compact = storage.entries > self.capacity_events.saturating_mul(2)
+                || storage.bytes > (self.capacity_bytes as u64).saturating_mul(2);
         }
         if compact && self.rewrite_storage().is_err() {
             self.storage = None;
@@ -393,9 +403,7 @@ impl EventJournal {
         let Some(path) = self.path.clone() else {
             return Ok(());
         };
-        if let Some(mut storage) = self.storage.take() {
-            let _ = storage.writer.flush();
-        }
+        drop(self.storage.take());
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -424,18 +432,12 @@ impl EventJournal {
             std::fs::rename(&tmp, &path)?;
             let file = OpenOptions::new().append(true).open(&path)?;
             self.storage = Some(JournalStorage {
-                writer: BufWriter::new(file),
+                writer: file,
                 entries: self.entries.len(),
                 bytes,
             });
         }
         Ok(())
-    }
-
-    pub fn flush(&mut self) {
-        if let Some(storage) = self.storage.as_mut() {
-            let _ = storage.writer.flush();
-        }
     }
 
     pub fn frame_for_sequence(&self, sequence: u64) -> Option<Frame> {
@@ -628,6 +630,27 @@ mod tests {
     }
 
     #[test]
+    fn extreme_journal_capacities_do_not_preallocate_or_invalidate_retention() {
+        let mut journal = EventJournal::with_options(EventJournalOptions {
+            capacity_events: usize::MAX,
+            capacity_bytes: usize::MAX,
+        });
+        assert!(journal.entries.capacity() <= EVENT_JOURNAL_CAPACITY);
+        journal.publish(Event::new("retained")).unwrap();
+        assert_eq!(journal.retained_events(), 1);
+
+        let mut journal = EventJournal::with_options(EventJournalOptions {
+            capacity_events: 0,
+            capacity_bytes: 0,
+        });
+        journal.publish(Event::new("first")).unwrap();
+        journal.publish(Event::new("second")).unwrap();
+        assert_eq!(journal.capacity_events(), 1);
+        assert_eq!(journal.capacity_bytes(), 1);
+        assert_eq!(journal.retained_events(), 1);
+    }
+
+    #[test]
     fn configured_journal_capacities_are_applied() {
         let mut journal = EventJournal::with_options(EventJournalOptions {
             capacity_events: 2,
@@ -670,7 +693,6 @@ mod tests {
         let path = directory.path().join("events.jsonl");
         let mut journal = EventJournal::open(&path);
         journal.publish(Event::new("private")).unwrap();
-        journal.flush();
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
     }
