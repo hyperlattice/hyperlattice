@@ -926,6 +926,7 @@ pub async fn run(paths: &Paths, adopt: bool, command: DaemonCommand) -> Result<(
                     capabilities,
                     load,
                     sessions,
+                    ..
                 }) => {
                     if json {
                         println!(

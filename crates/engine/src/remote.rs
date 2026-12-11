@@ -2,9 +2,9 @@ use crate::EngineHandle;
 use crate::live::{self, LiveOptions};
 use eyre::{Context as _, Result, bail, eyre};
 use hl_core::{
-    AccountId, AgentEvent, EngineCommand, EngineEvent, NodeCapabilities, NodeId, NodeLoad,
-    NodeSessionSummary, Notice, NoticeLevel, ProjectId, ProviderId, SessionId, SessionMeta,
-    SessionStatus, UsageState,
+    Account, AccountId, AgentEvent, EngineCommand, EngineEvent, NodeCapabilities, NodeId, NodeLoad,
+    NodeSessionSummary, Notice, NoticeLevel, Project, ProjectId, ProviderId, SessionId,
+    SessionMeta, SessionStatus, UsageState,
 };
 use hl_transport::{Transport, open_transport, ssh_command, ssh_remote_address};
 use serde::{Deserialize, Serialize};
@@ -54,6 +54,8 @@ pub enum EngineClientFrame {
         client: String,
         client_id: String,
         after_seq: Option<u64>,
+        #[serde(default)]
+        snapshot_only: bool,
     },
     Command {
         id: u64,
@@ -71,6 +73,7 @@ enum EngineClientFrameRef<'a> {
         client: &'a str,
         client_id: &'a str,
         after_seq: Option<u64>,
+        snapshot_only: bool,
     },
     Command {
         id: u64,
@@ -90,6 +93,7 @@ pub enum EngineServerFrame {
         capabilities: NodeCapabilities,
         load: NodeLoad,
         sessions: Vec<NodeSessionSummary>,
+        snapshot: Option<hl_core::Snapshot>,
     },
     Event {
         seq: u64,
@@ -115,6 +119,7 @@ enum EngineServerFrameRef<'a> {
         capabilities: &'a NodeCapabilities,
         load: &'a NodeLoad,
         sessions: &'a [NodeSessionSummary],
+        snapshot: Option<&'a hl_core::Snapshot>,
     },
     Event {
         seq: u64,
@@ -877,6 +882,8 @@ struct Hub {
     session_status: RwLock<HashMap<SessionId, SessionStatus>>,
     sessions: RwLock<HashSet<SessionId>>,
     session_meta: RwLock<HashMap<SessionId, SessionMeta>>,
+    session_native: RwLock<HashMap<SessionId, String>>,
+    peers: RwLock<HashMap<String, DaemonPeer>>,
     accounts: RwLock<HashMap<AccountId, hl_core::Account>>,
     account_capabilities: RwLock<HashMap<AccountId, hl_core::Capabilities>>,
     usage: RwLock<HashMap<AccountId, UsageState>>,
@@ -958,6 +965,14 @@ impl Hub {
                     .unwrap()
                     .insert(session.id, session.clone());
             }
+            EngineEvent::SessionBound {
+                session, native_id, ..
+            } => {
+                self.session_native
+                    .write()
+                    .unwrap()
+                    .insert(*session, native_id.clone());
+            }
             EngineEvent::SessionStatus { session, status } => {
                 self.session_status
                     .write()
@@ -968,6 +983,7 @@ impl Hub {
                 self.session_status.write().unwrap().remove(session);
                 self.sessions.write().unwrap().remove(session);
                 self.session_meta.write().unwrap().remove(session);
+                self.session_native.write().unwrap().remove(session);
             }
             EngineEvent::SessionReplaced { old, new } => {
                 let mut statuses = self.session_status.write().unwrap();
@@ -982,6 +998,7 @@ impl Hub {
                 let mut metas = self.session_meta.write().unwrap();
                 metas.remove(old);
                 metas.insert(new.id, new.clone());
+                self.session_native.write().unwrap().remove(old);
             }
             _ => {}
         }
@@ -1276,6 +1293,14 @@ async fn serve_remote_engine_inner(
         session_status: RwLock::new(HashMap::new()),
         sessions: RwLock::new(HashSet::new()),
         session_meta: RwLock::new(HashMap::new()),
+        session_native: RwLock::new(HashMap::new()),
+        peers: RwLock::new(
+            extras
+                .peers
+                .iter()
+                .map(|peer| (peer.name.clone(), peer.clone()))
+                .collect(),
+        ),
         accounts: RwLock::new(HashMap::new()),
         account_capabilities: RwLock::new(HashMap::new()),
         usage: RwLock::new(HashMap::new()),
@@ -1454,6 +1479,317 @@ fn append_hub_event(hub: &Hub, event: EngineEvent) {
     if let Err(error) = hub.append_event(seq, &event) {
         eprintln!("could not encode remote engine peer event: {error}");
     }
+}
+
+fn hub_notice(hub: &Hub, level: NoticeLevel, text: String) {
+    append_hub_event(hub, EngineEvent::Notice(Notice { level, text }));
+}
+
+#[derive(Default)]
+struct HandoffTargetState {
+    accounts: Vec<Account>,
+    projects: Vec<Project>,
+    usage: HashMap<AccountId, UsageState>,
+    sessions: HashSet<SessionId>,
+}
+
+impl HandoffTargetState {
+    fn from_snapshot(snapshot: &hl_core::Snapshot) -> Self {
+        Self {
+            accounts: snapshot.accounts.clone(),
+            projects: snapshot.projects.clone(),
+            usage: snapshot.usage.iter().cloned().collect(),
+            sessions: snapshot.sessions.iter().map(|session| session.id).collect(),
+        }
+    }
+}
+
+fn journal_agent_events(hub: &Hub, wanted: SessionId) -> Vec<AgentEvent> {
+    let entries: Vec<_> = hub
+        .journal
+        .read()
+        .unwrap()
+        .entries
+        .iter()
+        .cloned()
+        .collect();
+    let mut events = Vec::new();
+    for entry in entries {
+        let Ok(EngineServerFrame::Event {
+            event:
+                EngineEvent::Agent {
+                    session,
+                    event: agent,
+                },
+            ..
+        }) = decode_encoded_frame::<EngineServerFrame>(&entry.frame)
+        else {
+            continue;
+        };
+        if session == wanted {
+            events.push(agent);
+        }
+    }
+    events
+}
+
+fn journal_history_result(
+    hub: &Hub,
+    wanted: SessionId,
+    after_seq: u64,
+) -> Option<Result<Vec<AgentEvent>>> {
+    let entries = hub.journal.read().unwrap();
+    for entry in entries.entries.iter().rev() {
+        if entry.seq <= after_seq {
+            break;
+        }
+        let Ok(EngineServerFrame::Event { event, .. }) =
+            decode_encoded_frame::<EngineServerFrame>(&entry.frame)
+        else {
+            continue;
+        };
+        match event {
+            EngineEvent::History {
+                session,
+                events,
+                complete: true,
+            } if session == wanted => return Some(Ok(events)),
+            EngineEvent::HistoryError { session, error } if session == wanted => {
+                return Some(Err(eyre!(error)));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+async fn load_complete_handoff_history(hub: &Hub, session: SessionId) -> Result<Vec<AgentEvent>> {
+    let start_seq = hub.journal.read().unwrap().latest_seq();
+    let mut subscription = hub.broadcast.subscribe();
+    hub.commands
+        .send(EngineCommand::LoadHistoryComplete { session })
+        .map_err(|_| eyre!("local engine stopped before handoff history loading"))?;
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if let Some(result) = journal_history_result(hub, session, start_seq) {
+                return result;
+            }
+            match subscription.recv().await {
+                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Err(broadcast::error::RecvError::Closed) => {
+                    bail!("local engine stopped during handoff history loading")
+                }
+            }
+        }
+    })
+    .await
+    .map_err(|_| eyre!("timed out loading the session history for handoff"))?
+}
+
+fn select_handoff_target(
+    state: &HandoffTargetState,
+    source_account: &Account,
+    source_project: &Project,
+) -> Result<(Account, Project)> {
+    let mut accounts: Vec<_> = state
+        .accounts
+        .iter()
+        .filter(|account| account.provider == source_account.provider)
+        .filter(|account| {
+            state
+                .usage
+                .get(&account.id)
+                .is_none_or(|usage| !matches!(usage, UsageState::SignedOut))
+        })
+        .cloned()
+        .collect();
+    accounts.sort_by_key(|account| account.label != source_account.label);
+    let Some(account) = accounts.into_iter().next() else {
+        bail!(
+            "target node has no signed-in {} account",
+            source_account.provider.name()
+        );
+    };
+    let mut projects: Vec<_> = state
+        .projects
+        .iter()
+        .filter(|project| project.name == source_project.name)
+        .cloned()
+        .collect();
+    projects.sort_by_key(|project| project.root.as_os_str().len());
+    let Some(project) = projects.into_iter().next() else {
+        bail!(
+            "target node has no project named {}; add or map that repository there first",
+            source_project.name
+        );
+    };
+    Ok((account, project))
+}
+
+fn mapped_handoff_cwd(meta: &SessionMeta, source: &Project, target: &Project) -> PathBuf {
+    meta.cwd
+        .strip_prefix(&source.root)
+        .ok()
+        .map(|relative| target.root.join(relative))
+        .unwrap_or_else(|| target.root.clone())
+}
+
+async fn perform_handoff(hub: Arc<Hub>, session: SessionId, node: String) -> Result<()> {
+    let Some(meta) = hub.session_meta.read().unwrap().get(&session).cloned() else {
+        bail!("session is not available on this daemon");
+    };
+    let status = hub
+        .session_status
+        .read()
+        .unwrap()
+        .get(&session)
+        .copied()
+        .unwrap_or(SessionStatus::Idle);
+    if matches!(
+        status,
+        SessionStatus::Running | SessionStatus::WaitingPermission
+    ) {
+        bail!("wait until the session is idle before handing it off");
+    }
+    let peer = {
+        let peers = hub.peers.read().unwrap();
+        peers.get(&node).cloned().or_else(|| {
+            peers
+                .values()
+                .find(|peer| peer.name.eq_ignore_ascii_case(&node))
+                .cloned()
+        })
+    }
+    .ok_or_else(|| eyre!("unknown federated daemon node {node}"))?;
+    let source_account = hub
+        .accounts
+        .read()
+        .unwrap()
+        .get(&meta.account)
+        .cloned()
+        .ok_or_else(|| eyre!("the session account is unavailable"))?;
+    let source_project = hub
+        .projects
+        .read()
+        .unwrap()
+        .get(&meta.project)
+        .cloned()
+        .ok_or_else(|| eyre!("the session project is unavailable"))?;
+    let native_id = hub.session_native.read().unwrap().get(&session).cloned();
+    let mut events = load_complete_handoff_history(&hub, session).await?;
+    if events.is_empty() {
+        events = journal_agent_events(&hub, session);
+    }
+    if events.is_empty() && native_id.is_none() {
+        bail!("the session has no transferable transcript or native checkpoint");
+    }
+
+    let (transport, hello) = connect_and_hello_inner(
+        &peer.endpoint,
+        &peer.token,
+        "hyperlattice-handoff",
+        &format!("handoff-{}", Uuid::new_v4()),
+        None,
+        true,
+    )
+    .await?;
+    let snapshot = match hello {
+        EngineServerFrame::HelloOk { snapshot, .. } => snapshot,
+        _ => bail!("target daemon sent an unexpected handshake"),
+    }
+    .ok_or_else(|| eyre!("target daemon did not return a control-plane snapshot"))?;
+    let (mut reader, mut writer) = tokio::io::split(transport);
+    let target_state = HandoffTargetState::from_snapshot(&snapshot);
+    let before_sessions = target_state.sessions.clone();
+    let (target_account, target_project) =
+        select_handoff_target(&target_state, &source_account, &source_project)?;
+    let target_cwd = mapped_handoff_cwd(&meta, &source_project, &target_project);
+    let continuation = native_id.is_some();
+    let import = EngineCommand::ImportSession {
+        account: target_account.id,
+        project: target_project.id,
+        title: meta.title.clone(),
+        cwd: target_cwd,
+        events,
+        native_id,
+        resume_context: true,
+    };
+    write_frame(
+        &mut writer,
+        &EngineClientFrame::Command {
+            id: 1,
+            command: import,
+        },
+    )
+    .await?;
+
+    let transferred = tokio::time::timeout(Duration::from_secs(20), async {
+        let mut acknowledged = false;
+        loop {
+            let Some(payload) = read_frame(&mut reader).await? else {
+                bail!("target daemon disconnected during handoff");
+            };
+            match decode_frame::<EngineServerFrame>(&payload)? {
+                EngineServerFrame::CommandAck { id: 1 } => acknowledged = true,
+                EngineServerFrame::Event {
+                    event: EngineEvent::SessionUpserted(imported),
+                    ..
+                } if !before_sessions.contains(&imported.id)
+                    && imported.account == target_account.id
+                    && imported.project == target_project.id
+                    && imported.title == meta.title =>
+                {
+                    return Ok(imported.id);
+                }
+                EngineServerFrame::Event {
+                    event: EngineEvent::Notice(notice),
+                    ..
+                } if acknowledged
+                    && matches!(notice.level, NoticeLevel::Warning | NoticeLevel::Error) =>
+                {
+                    bail!(notice.text);
+                }
+                EngineServerFrame::Error { message } => bail!(message),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .map_err(|_| eyre!("timed out waiting for the target daemon to import the session"))??;
+
+    let summary = if continuation {
+        format!(
+            "Handed off {:?} to {} with its native checkpoint; future prompts resume provider context. The source chat was left intact.",
+            meta.title, peer.name
+        )
+    } else {
+        format!(
+            "Handed off {:?} to {} as a transcript copy; no native checkpoint was available, so future prompts start without provider-native context. The source chat was left intact.",
+            meta.title, peer.name
+        )
+    };
+    hub_notice(
+        &hub,
+        if continuation {
+            NoticeLevel::Success
+        } else {
+            NoticeLevel::Warning
+        },
+        format!("{summary} Target session: {transferred}"),
+    );
+    Ok(())
+}
+
+fn spawn_handoff(hub: Arc<Hub>, session: SessionId, node: String) {
+    tokio::spawn(async move {
+        if let Err(error) = perform_handoff(Arc::clone(&hub), session, node.clone()).await {
+            hub_notice(
+                &hub,
+                NoticeLevel::Warning,
+                format!("Could not hand off the session to {node}: {error}"),
+            );
+        }
+    });
 }
 
 struct ObservedPeer {
@@ -1661,6 +1997,7 @@ fn spawn_peer_manager(hub: &Arc<Hub>, initial: Vec<DaemonPeer>, root: Option<&Pa
                 .into_iter()
                 .map(|peer| (peer.name.clone(), peer))
                 .collect();
+            *hub.peers.write().unwrap() = desired.clone();
             watchers.retain(|name, (_, handle)| {
                 let keep = desired.contains_key(name);
                 if !keep {
@@ -1824,6 +2161,7 @@ async fn handle_client_with_first_payload(
         client: _,
         client_id,
         after_seq,
+        snapshot_only,
     } = hello
     else {
         bail!("remote engine client did not start with a handshake");
@@ -1852,7 +2190,11 @@ async fn handle_client_with_first_payload(
     }
 
     let subscription = hub.broadcast.subscribe();
-    let (latest_seq, replay) = hub.replay(after_seq)?;
+    let (latest_seq, replay) = if snapshot_only {
+        (hub.journal.read().unwrap().latest_seq(), Vec::new())
+    } else {
+        hub.replay(after_seq)?
+    };
     let (control_sender, control_receiver) = mpsc::unbounded_channel();
     let (write_sender, write_receiver) = frame_queue(CLIENT_QUEUE_BYTES);
     tokio::spawn(async move {
@@ -1867,6 +2209,7 @@ async fn handle_client_with_first_payload(
             replay,
             subscription,
             control_receiver,
+            snapshot_only,
         )
         .await
             && !is_expected_disconnect(&error)
@@ -1903,8 +2246,17 @@ async fn handle_client_with_first_payload(
                         false
                     }
                 };
-                if !duplicate && hub.commands.send(command).is_err() {
-                    return Ok(());
+                if !duplicate {
+                    match command {
+                        EngineCommand::HandoffSession { session, node } => {
+                            spawn_handoff(Arc::clone(&hub), session, node);
+                        }
+                        command => {
+                            if hub.commands.send(command).is_err() {
+                                return Ok(());
+                            }
+                        }
+                    }
                 }
                 let _ = control_sender.send(id);
             }
@@ -2033,6 +2385,7 @@ async fn write_client(
     replay: Vec<Arc<JournalEntry>>,
     mut subscription: broadcast::Receiver<u64>,
     mut control: mpsc::UnboundedReceiver<u64>,
+    snapshot_only: bool,
 ) -> Result<()> {
     queue_frame(
         &writer,
@@ -2044,9 +2397,10 @@ async fn write_client(
             capabilities: hub.capabilities.read().unwrap().clone(),
             load: hub.load(),
             sessions: hub.session_summaries(),
+            snapshot: snapshot_only.then(|| hub.snapshot()),
         },
     )?;
-    let mut written = 0;
+    let mut written = latest_seq;
     for entry in replay {
         written = written.max(entry.seq);
         writer.send_wait(Arc::clone(&entry.frame)).await?;
@@ -2216,6 +2570,17 @@ async fn connect_and_hello(
     client_id: &str,
     after_seq: Option<u64>,
 ) -> Result<(Transport, EngineServerFrame)> {
+    connect_and_hello_inner(endpoint, token, client, client_id, after_seq, false).await
+}
+
+async fn connect_and_hello_inner(
+    endpoint: &str,
+    token: &str,
+    client: &str,
+    client_id: &str,
+    after_seq: Option<u64>,
+    snapshot_only: bool,
+) -> Result<(Transport, EngineServerFrame)> {
     let default_remote = default_ssh_remote();
     let mut stream =
         tokio::time::timeout(CONNECT_TIMEOUT, open_transport(endpoint, &default_remote)).await??;
@@ -2227,6 +2592,7 @@ async fn connect_and_hello(
             client: client.to_owned(),
             client_id: client_id.to_owned(),
             after_seq,
+            snapshot_only,
         },
     )
     .await?;
@@ -2897,6 +3263,7 @@ mod tests {
                 client: "test".into(),
                 client_id: "reconnect-after-reset".into(),
                 after_seq: Some(100),
+                snapshot_only: false,
             },
         )
         .await
@@ -2994,6 +3361,7 @@ mod tests {
                 client: "test".into(),
                 client_id: "reconnect-after-eviction".into(),
                 after_seq: Some(1),
+                snapshot_only: false,
             },
         )
         .await
@@ -3068,6 +3436,7 @@ mod tests {
             client: "test".into(),
             client_id: "client".into(),
             after_seq: None,
+            snapshot_only: false,
         };
         let encoded = encode_frame(&hello).unwrap();
         assert_eq!(encoded[4], 0);
@@ -3168,6 +3537,7 @@ mod tests {
             client: "x".repeat(4096),
             client_id: "client".into(),
             after_seq: None,
+            snapshot_only: false,
         };
         let encoded = encode_frame(&hello).unwrap();
         assert_ne!(
@@ -3338,6 +3708,314 @@ mod tests {
         assert_eq!(summaries[0].project_name, "website");
         assert_eq!(summaries[0].status, SessionStatus::Running);
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn snapshot_only_handshake_skips_journal_replay() {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let endpoint = format!("tcp://{}", listener.local_addr().unwrap());
+        let (server_commands, _engine_inbox) = mpsc::unbounded_channel();
+        let (engine_outbox, engine_events) = mpsc::unbounded_channel();
+        let server = tokio::spawn(serve_remote_engine(
+            listener,
+            "token".into(),
+            NodeId::from_u128(80),
+            "snapshot-node".into(),
+            EngineHandle {
+                commands: server_commands,
+                events: engine_events,
+            },
+        ));
+        engine_outbox
+            .send(EngineEvent::Snapshot(hl_core::Snapshot::default()))
+            .unwrap();
+        for index in 0..32 {
+            engine_outbox
+                .send(EngineEvent::Notice(Notice {
+                    level: NoticeLevel::Info,
+                    text: format!("old event {index}"),
+                }))
+                .unwrap();
+        }
+        let mut replicated = 0;
+        for _ in 0..100 {
+            if let Ok(EngineServerFrame::HelloOk { latest_seq, .. }) =
+                ping_remote(&endpoint, "token").await
+            {
+                replicated = latest_seq;
+                if latest_seq >= 33 {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(replicated, 33);
+        let (mut stream, hello) = connect_and_hello_inner(
+            &endpoint,
+            "token",
+            "snapshot-test",
+            "snapshot-test-client",
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+        let EngineServerFrame::HelloOk { snapshot, .. } = hello else {
+            panic!("expected hello ok");
+        };
+        assert!(snapshot.is_some());
+        let first = tokio::time::timeout(Duration::from_millis(150), read_frame(&mut stream))
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            decode_frame::<EngineServerFrame>(&first),
+            Ok(EngineServerFrame::Ping)
+        ));
+        let replay =
+            tokio::time::timeout(Duration::from_millis(150), read_frame(&mut stream)).await;
+        assert!(
+            replay.is_err(),
+            "snapshot-only handshake replayed journal events: {replay:?}"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn handoff_transfers_transcript_and_native_checkpoint_to_a_peer() {
+        let target_listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let target_endpoint = format!("tcp://{}", target_listener.local_addr().unwrap());
+        let (target_commands, mut target_inbox) = mpsc::unbounded_channel();
+        let (target_outbox, target_events) = mpsc::unbounded_channel();
+        let target = tokio::spawn(serve_remote_engine(
+            target_listener,
+            "target-token".into(),
+            NodeId::from_u128(60),
+            "mars".into(),
+            EngineHandle {
+                commands: target_commands,
+                events: target_events,
+            },
+        ));
+        let target_account = Account {
+            id: AccountId::from_u128(61),
+            provider: ProviderId::Claude,
+            label: "personal".into(),
+            identity: None,
+            profile: hl_core::Profile::Isolated("/tmp/target-profile".into()),
+            login: Vec::new(),
+            removable: false,
+        };
+        let target_project = Project {
+            id: ProjectId::from_u128(62),
+            root: "/remote/work/website".into(),
+            name: "website".into(),
+        };
+        target_outbox
+            .send(EngineEvent::Snapshot(hl_core::Snapshot {
+                accounts: vec![target_account.clone()],
+                projects: vec![target_project.clone()],
+                sessions: Vec::new(),
+                usage: vec![(target_account.id, UsageState::Fresh(Vec::new()))],
+                capabilities: Vec::new(),
+                workspace: None,
+            }))
+            .unwrap();
+        let (imported_sender, mut imported) = mpsc::unbounded_channel();
+        let target_events_outbox = target_outbox.clone();
+        let target_account_id = target_account.id;
+        let target_project_id = target_project.id;
+        let target_actor = tokio::spawn(async move {
+            while let Some(command) = target_inbox.recv().await {
+                let EngineCommand::ImportSession {
+                    account,
+                    project,
+                    title,
+                    cwd,
+                    events,
+                    native_id,
+                    resume_context,
+                } = command
+                else {
+                    continue;
+                };
+                let session = SessionMeta {
+                    id: SessionId::from_u128(63),
+                    account,
+                    project,
+                    title: title.clone(),
+                    cwd: cwd.clone(),
+                    branch: None,
+                    updated_at: chrono::Utc::now(),
+                    archived: false,
+                    worktree: false,
+                    parent: None,
+                };
+                target_events_outbox
+                    .send(EngineEvent::SessionUpserted(session))
+                    .unwrap();
+                imported_sender
+                    .send((
+                        account,
+                        project,
+                        title,
+                        cwd,
+                        events,
+                        native_id,
+                        resume_context,
+                    ))
+                    .unwrap();
+                assert_eq!(account, target_account_id);
+                assert_eq!(project, target_project_id);
+            }
+        });
+
+        let source_listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let source_endpoint = format!("tcp://{}", source_listener.local_addr().unwrap());
+        let (source_commands, mut source_inbox) = mpsc::unbounded_channel();
+        let (source_outbox, source_events) = mpsc::unbounded_channel();
+        let source = tokio::spawn(serve_remote_engine_inner(
+            source_listener,
+            "source-token".into(),
+            NodeId::from_u128(70),
+            "earth".into(),
+            EngineHandle {
+                commands: source_commands,
+                events: source_events,
+            },
+            RemoteServerExtras {
+                peers: vec![DaemonPeer {
+                    name: "mars".into(),
+                    endpoint: target_endpoint.clone(),
+                    token: "target-token".into(),
+                }],
+                ..RemoteServerExtras::default()
+            },
+        ));
+        let source_account = Account {
+            id: AccountId::from_u128(71),
+            provider: ProviderId::Claude,
+            label: "personal".into(),
+            identity: None,
+            profile: hl_core::Profile::Isolated("/tmp/source-profile".into()),
+            login: Vec::new(),
+            removable: false,
+        };
+        let source_project = Project {
+            id: ProjectId::from_u128(72),
+            root: "/local/work/website".into(),
+            name: "website".into(),
+        };
+        let session = SessionMeta {
+            id: SessionId::from_u128(73),
+            account: source_account.id,
+            project: source_project.id,
+            title: "distributed migration".into(),
+            cwd: "/local/work/website/crates/app".into(),
+            branch: None,
+            updated_at: chrono::Utc::now(),
+            archived: false,
+            worktree: false,
+            parent: None,
+        };
+        source_outbox
+            .send(EngineEvent::Snapshot(hl_core::Snapshot {
+                accounts: vec![source_account],
+                projects: vec![source_project],
+                sessions: vec![session.clone()],
+                usage: Vec::new(),
+                capabilities: Vec::new(),
+                workspace: None,
+            }))
+            .unwrap();
+        source_outbox
+            .send(EngineEvent::SessionBound {
+                session: session.id,
+                native_id: "native-thread-1".into(),
+                resume_session: SessionId::from_u128(74),
+            })
+            .unwrap();
+        let history_events = vec![
+            AgentEvent::UserMessage("continue this on mars".into()),
+            AgentEvent::TextItemStarted,
+            AgentEvent::TextDelta("working".into()),
+            AgentEvent::TurnEnded(hl_core::StopReason::EndTurn),
+        ];
+        let history_for_engine = history_events.clone();
+        let source_events_outbox = source_outbox.clone();
+        let source_actor = tokio::spawn(async move {
+            while let Some(command) = source_inbox.recv().await {
+                if let EngineCommand::LoadHistoryComplete { session } = command {
+                    source_events_outbox
+                        .send(EngineEvent::History {
+                            session,
+                            events: history_for_engine.clone(),
+                            complete: true,
+                        })
+                        .unwrap();
+                }
+            }
+        });
+        for _ in 0..100 {
+            if let Ok(EngineServerFrame::HelloOk { latest_seq, .. }) =
+                ping_remote(&source_endpoint, "source-token").await
+                && latest_seq >= 2
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let mut client = connect_remote(RemoteClientOptions {
+            endpoint: source_endpoint,
+            token: "source-token".into(),
+            client: "test".into(),
+        });
+        client
+            .commands
+            .send(EngineCommand::HandoffSession {
+                session: session.id,
+                node: "mars".into(),
+            })
+            .unwrap();
+        let received = tokio::time::timeout(Duration::from_secs(5), imported.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(received.0, target_account.id);
+        assert_eq!(received.1, target_project.id);
+        assert_eq!(received.2, "distributed migration");
+        assert_eq!(received.3, PathBuf::from("/remote/work/website/crates/app"));
+        assert_eq!(received.4, history_events);
+        assert_eq!(received.5.as_deref(), Some("native-thread-1"));
+        assert!(received.6);
+        let saw_success = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(event) = client.events.recv().await {
+                if matches!(
+                    &event,
+                    EngineEvent::Notice(notice)
+                        if notice.level == NoticeLevel::Success
+                            && notice.text.contains("native checkpoint")
+                ) {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .unwrap();
+        assert!(saw_success);
+        source_actor.abort();
+        target_actor.abort();
+        source.abort();
+        target.abort();
     }
 
     #[tokio::test]
@@ -3628,6 +4306,7 @@ mod tests {
                         capabilities: NodeCapabilities::default(),
                         load: NodeLoad::default(),
                         sessions: Vec::new(),
+                        snapshot: None,
                     },
                 )
                 .await

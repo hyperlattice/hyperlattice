@@ -65,6 +65,14 @@ pub enum EngineCommand {
         title: String,
         cwd: PathBuf,
         events: Vec<AgentEvent>,
+        #[serde(default)]
+        native_id: Option<String>,
+        #[serde(default)]
+        resume_context: bool,
+    },
+    HandoffSession {
+        session: SessionId,
+        node: String,
     },
     RevertSession {
         session: SessionId,
