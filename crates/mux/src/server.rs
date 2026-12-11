@@ -1746,6 +1746,7 @@ struct PaneHandle {
     output_subscribers: PaneMutex<Vec<OutputSubscriber>>,
     output_subscriber_count: AtomicUsize,
     output_batch_pending: AtomicBool,
+    output_pooled: bool,
     output_journal: Mutex<OutputJournal>,
     output_offset: AtomicU64,
 }
@@ -2026,7 +2027,9 @@ impl PaneHandle {
                 .last_write
                 .is_some_and(|last_write| now.duration_since(last_write) < OUTPUT_BATCH_IDLE);
             batch.last_write = Some(now);
-            if first_chunk && (!continuation || bytes.len() >= OUTPUT_BATCH_BYTES) {
+            if first_chunk
+                && (!self.output_pooled || !continuation || bytes.len() >= OUTPUT_BATCH_BYTES)
+            {
                 publish_direct = true;
             } else {
                 batch.pending.extend_from_slice(bytes);
@@ -4956,10 +4959,12 @@ fn spawn_process_with_id(
     let output_file = pty
         .master
         .as_raw_fd()
+        .filter(|_| cfg!(target_os = "macos"))
         .and_then(|fd| std::fs::File::open(format!("/dev/fd/{fd}")).ok());
     #[cfg(not(unix))]
     let output_file: Option<std::fs::File> = None;
-    let mut reader = if output_file.is_some() {
+    let output_pooled = output_file.is_some();
+    let mut reader = if output_pooled {
         None
     } else {
         Some(
@@ -5033,6 +5038,7 @@ fn spawn_process_with_id(
         output_subscribers: PaneMutex::new(output_subscribers),
         output_subscriber_count: AtomicUsize::new(output_subscriber_count),
         output_batch_pending: AtomicBool::new(false),
+        output_pooled,
         output_journal: Mutex::new(OutputJournal::new()),
         output_offset: AtomicU64::new(0),
     });
