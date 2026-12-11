@@ -2276,6 +2276,16 @@ fn render_screen(
     }
 }
 
+fn host_badge(host: Option<&String>, show_local_host: bool) -> String {
+    if let Some(host) = host {
+        format!(" [{host}]")
+    } else if show_local_host {
+        " [local]".to_owned()
+    } else {
+        String::new()
+    }
+}
+
 fn latency_note(pane: &Pane) -> String {
     if !matches!(pane.connection, PaneConnection::Live) {
         return String::new();
@@ -2303,14 +2313,7 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
     };
     let active_label = pane_name(shell, cx);
     let show_local_host = tab.panes.iter().any(|pane| pane.host.is_some());
-    let host = shell.host.as_ref().map_or_else(
-        || {
-            show_local_host
-                .then(|| " [local]".to_owned())
-                .unwrap_or_default()
-        },
-        |host| format!(" [{host}]"),
-    );
+    let host = host_badge(shell.host.as_ref(), show_local_host);
     let connection = match shell.connection {
         PaneConnection::Connecting => " · connecting…",
         PaneConnection::Reconnecting => " · reconnecting…",
@@ -2422,14 +2425,7 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
                 "○"
             };
             let name = pane_name(pane, cx);
-            let host_note = pane.host.as_ref().map_or_else(
-                || {
-                    show_local_host
-                        .then(|| " [local]".to_owned())
-                        .unwrap_or_default()
-                },
-                |host| format!(" [{host}]"),
-            );
+            let host_note = host_badge(pane.host.as_ref(), show_local_host);
             let connection_note = match pane.connection {
                 PaneConnection::Connecting => " · connecting…",
                 PaneConnection::Reconnecting => " · reconnecting…",
