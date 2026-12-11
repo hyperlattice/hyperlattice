@@ -134,7 +134,8 @@ pub enum DaemonCommand {
     },
     #[command(about = "Hand off an idle local session to a federated daemon node")]
     Handoff {
-        session: SessionId,
+        #[arg(help = "Session UUID or a unique session title")]
+        session: String,
         node: String,
         #[arg(long, help = "Wait for the daemon to report the handoff result")]
         wait: bool,
@@ -905,6 +906,50 @@ async fn run_peer(paths: &Paths, command: PeerCommand) -> Result<()> {
     Ok(())
 }
 
+async fn resolve_daemon_session(endpoint: &str, token: &str, selector: &str) -> Result<SessionId> {
+    if let Ok(session) = selector.parse::<SessionId>() {
+        return Ok(session);
+    }
+    let hello = remote::ping_remote(endpoint, token).await?;
+    let EngineServerFrame::HelloOk { sessions, .. } = hello else {
+        bail!("unexpected Hyperlattice daemon response");
+    };
+    let exact: Vec<_> = sessions
+        .iter()
+        .filter(|session| session.title == selector)
+        .collect();
+    let insensitive: Vec<_> = sessions
+        .iter()
+        .filter(|session| session.title.eq_ignore_ascii_case(selector))
+        .collect();
+    let partial: Vec<_> = sessions
+        .iter()
+        .filter(|session| {
+            session
+                .title
+                .to_ascii_lowercase()
+                .contains(&selector.to_ascii_lowercase())
+        })
+        .collect();
+    let matches = if !exact.is_empty() {
+        exact
+    } else if !insensitive.is_empty() {
+        insensitive
+    } else {
+        partial
+    };
+    match matches.as_slice() {
+        [session] => Ok(session.session),
+        [] => bail!(
+            "no recent daemon session matches {selector:?}; use `hyperlattice daemon status --json` or a session UUID"
+        ),
+        many => bail!(
+            "session selector {selector:?} is ambiguous ({} matches); use a session UUID",
+            many.len()
+        ),
+    }
+}
+
 pub async fn run(paths: &Paths, adopt: bool, command: DaemonCommand) -> Result<()> {
     match command {
         DaemonCommand::Run {
@@ -1046,6 +1091,7 @@ pub async fn run(paths: &Paths, adopt: bool, command: DaemonCommand) -> Result<(
             wait,
         } => {
             let file = read_file(paths)?;
+            let session = resolve_daemon_session(&file.endpoint, &file.token, &session).await?;
             let result = remote::send_remote_command_and_wait(
                 &file.endpoint,
                 &file.token,
