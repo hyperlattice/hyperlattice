@@ -27,6 +27,7 @@ fn spawn_request(scrollback: usize) -> SpawnRequest {
         rows: None,
         cols: None,
         stream_output: true,
+        resume: false,
     }
 }
 

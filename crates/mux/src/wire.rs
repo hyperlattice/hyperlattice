@@ -598,10 +598,26 @@ pub struct RenameResult {
 pub struct StreamPaneResult {
     pub pane: PaneId,
     pub bytes_base64: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encoding: Option<String>,
     pub status: crate::model::PaneStatus,
     pub end: u64,
     pub available_from: u64,
     pub resumed: bool,
+}
+
+impl StreamPaneResult {
+    pub fn decode_bytes(&self) -> Option<Vec<u8>> {
+        CaptureResult {
+            pane: self.pane.clone(),
+            bytes_base64: self.bytes_base64.clone(),
+            encoding: self.encoding.clone(),
+            status: self.status.clone(),
+            revision: String::new(),
+            unchanged: false,
+        }
+        .decode_bytes()
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
