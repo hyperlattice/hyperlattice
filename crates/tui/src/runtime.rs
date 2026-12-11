@@ -1239,6 +1239,7 @@ fn shell_operation(
             rows,
             cols,
             host,
+            requirements,
         } => {
             let mux_host = match host {
                 Some(host) => Some(ShellHost::Remote(host)),
@@ -1250,6 +1251,7 @@ fn shell_operation(
                 let remote = open_remote_shell(
                     pane,
                     host,
+                    requirements,
                     cwd,
                     rows,
                     cols,

@@ -1,9 +1,10 @@
 use base64::Engine as _;
 use hl_mux::client::MuxClient;
 use hl_mux::model::CaptureFormat;
-use hl_mux::server::run_server;
+use hl_mux::server::{ServerFile, run_server};
 use hl_mux::wire::{Request, Response, SpawnRequest};
 use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 fn output_spawn(
     scrollback: usize,
@@ -248,8 +249,8 @@ async fn stream_baseline_round(
     lines: usize,
     marker: &str,
     mixed: bool,
-) -> (usize, usize, usize, usize) {
-    let spawn = output_spawn(lines + 128, lines, true, false, mixed);
+) -> (usize, usize, usize, usize, Vec<(u64, usize, usize)>) {
+    let spawn = output_spawn(lines + 128, lines, true, true, mixed);
     let (session, pane) = create_pane(client, "baseline-bench", spawn).await;
     wait_for_capture_text(client, &pane, &session, "READY").await;
     client.input(&pane, b"x\n").await.unwrap();
@@ -259,12 +260,14 @@ async fn stream_baseline_round(
     let mut compressed_wire = 0usize;
     let mut compressed_bytes = 0usize;
     let mut decompressed_bytes = 0usize;
+    let mut output_offset = 0u64;
     for compressed in [false, true] {
         let Response::Capture(baseline) = client
             .request(Request::StreamPane {
                 pane: pane.to_string(),
                 session: Some(session.clone()),
                 compressed,
+                since_output_offset: None,
             })
             .await
             .unwrap()
@@ -291,10 +294,33 @@ async fn stream_baseline_round(
             compressed_wire = transport_len;
             compressed_bytes = encoded_len;
             decompressed_bytes = baseline.decode_bytes().unwrap().len();
+            output_offset = baseline.output_offset.unwrap();
         } else {
             assert!(baseline.encoding.is_none());
             widths.push(transport_len);
         }
+    }
+    let mut catchups = Vec::new();
+    for catchup_gap in [1024, 4096, 16384, 65536] {
+        let catchup_gap = catchup_gap.min(output_offset.saturating_sub(1)).max(1);
+        let Response::Capture(catchup) = client
+            .request(Request::StreamPane {
+                pane: pane.to_string(),
+                session: Some(session.clone()),
+                compressed: true,
+                since_output_offset: Some(output_offset - catchup_gap),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        assert!(catchup.output_delta, "catch-up was not incremental");
+        catchups.push((
+            catchup_gap,
+            catchup.transport_len(),
+            catchup.decode_bytes().unwrap().len(),
+        ));
     }
     let _ = client
         .request(Request::KillSessions {
@@ -306,6 +332,7 @@ async fn stream_baseline_round(
         compressed_wire,
         compressed_bytes,
         decompressed_bytes,
+        catchups,
     )
 }
 
@@ -353,6 +380,81 @@ async fn congested_queue_round(
     (frames, queued_uncompressed, queued_wire)
 }
 
+async fn proxy_pipe(
+    mut reader: tokio::net::tcp::OwnedReadHalf,
+    mut writer: tokio::net::tcp::OwnedWriteHalf,
+    latency: Duration,
+    rate_bytes: Option<u64>,
+) {
+    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<(Instant, Vec<u8>)>();
+    tokio::spawn(async move {
+        let mut bytes = vec![0_u8; 16 * 1024];
+        while let Ok(count) = reader.read(&mut bytes).await {
+            if count == 0
+                || sender
+                    .send((Instant::now(), bytes[..count].to_vec()))
+                    .is_err()
+            {
+                break;
+            }
+        }
+    });
+    let mut transferred = 0u64;
+    let started = Instant::now();
+    while let Some((read_at, bytes)) = receiver.recv().await {
+        let remaining = latency.saturating_sub(read_at.elapsed());
+        if !remaining.is_zero() {
+            tokio::time::sleep(remaining).await;
+        }
+        if writer.write_all(&bytes).await.is_err() {
+            break;
+        }
+        if let Some(rate) = rate_bytes {
+            transferred += bytes.len() as u64;
+            let target = Duration::from_secs_f64(transferred as f64 / rate as f64);
+            let elapsed = started.elapsed();
+            if target > elapsed {
+                tokio::time::sleep(target - elapsed).await;
+            }
+        }
+    }
+    let _ = writer.shutdown().await;
+}
+
+async fn install_network_proxy(root: &std::path::Path, latency: Duration, rate_bytes: Option<u64>) {
+    let file: ServerFile =
+        serde_json::from_slice(&std::fs::read(root.join("server.json")).unwrap()).unwrap();
+    let upstream = file.endpoint.strip_prefix("tcp://").unwrap().to_owned();
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((client, _)) = listener.accept().await else {
+                break;
+            };
+            let upstream = upstream.clone();
+            tokio::spawn(async move {
+                let Ok(server) = tokio::net::TcpStream::connect(upstream).await else {
+                    return;
+                };
+                let (client_read, client_write) = client.into_split();
+                let (server_read, server_write) = server.into_split();
+                tokio::spawn(proxy_pipe(client_read, server_write, latency, rate_bytes));
+                tokio::spawn(proxy_pipe(server_read, client_write, latency, rate_bytes));
+            });
+        }
+    });
+    let mut proxied = file;
+    proxied.endpoint = format!("tcp://{address}");
+    std::fs::write(
+        root.join("server.json"),
+        serde_json::to_vec_pretty(&proxied).unwrap(),
+    )
+    .unwrap();
+}
+
 #[tokio::main]
 async fn main() {
     let lines = std::env::args()
@@ -369,6 +471,23 @@ async fn main() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().to_path_buf();
     tokio::spawn(run_server(root.clone(), lines + 256));
+    let latency_ms = std::env::var("HL_STREAM_BENCH_LATENCY_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(0);
+    let rate_bytes = std::env::var("HL_STREAM_BENCH_RATE_BYTES")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|rate| *rate > 0);
+    if latency_ms > 0 || rate_bytes.is_some() {
+        for _ in 0..100 {
+            if root.join("server.json").exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        install_network_proxy(&root, Duration::from_millis(latency_ms), rate_bytes).await;
+    }
     let client = loop {
         if let Ok(client) = MuxClient::connect_root(&root, false).await {
             break client;
@@ -386,16 +505,26 @@ async fn main() {
         mixed,
     )
     .await;
-    let (raw_baseline, compressed_baseline, compressed_bytes, decompressed_bytes) =
+    let (raw_baseline, compressed_baseline, compressed_bytes, decompressed_bytes, catchups) =
         stream_baseline_round(&client, lines, &marker, mixed).await;
     let (congested_frames, congested_uncompressed, congested_wire) =
         congested_queue_round(&client, lines * 4, mixed).await;
     println!(
-        "lines={lines} poll-interval={interval_ms}ms mode={}",
+        "lines={lines} poll-interval={interval_ms}ms mode={} network={}",
         if mode.is_empty() {
             "loop"
         } else {
             mode.as_str()
+        },
+        if latency_ms > 0 || rate_bytes.is_some() {
+            format!(
+                "latency={latency_ms}ms rate={}B/s",
+                rate_bytes
+                    .map(|rate| rate.to_string())
+                    .unwrap_or_else(|| "unlimited".into())
+            )
+        } else {
+            "local".into()
         }
     );
     println!(
@@ -418,6 +547,16 @@ async fn main() {
         compressed_bytes,
         decompressed_bytes
     );
+    for (catchup_gap, incremental_wire, incremental_bytes) in catchups {
+        println!(
+            "incremental-catchup gap={}B full-wire={}B delta-wire={}B reduction={:.1}x decoded={}B",
+            catchup_gap,
+            compressed_baseline,
+            incremental_wire,
+            compressed_baseline as f64 / incremental_wire.max(1) as f64,
+            incremental_bytes
+        );
+    }
     println!(
         "congested-queue frames={} uncompressed={}B resident-wire={}B reduction={:.1}x",
         congested_frames,

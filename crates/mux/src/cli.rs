@@ -17,6 +17,7 @@ use std::io::{Read as _, Write as _};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use tokio::io::AsyncWriteExt as _;
 
 #[derive(Clone, Debug, Default, Args)]
 pub struct ConnectionArgs {
@@ -644,7 +645,71 @@ pub enum ServerCommand {
         #[arg(long)]
         json: bool,
     },
+    #[command(
+        hide = true,
+        about = "Bridge stdio to the local mux server for SSH clients"
+    )]
+    StdioProxy {
+        #[arg(long, default_value_t = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))]
+        host: IpAddr,
+        #[arg(long, default_value_t = 0)]
+        port: u16,
+    },
     Stop,
+}
+
+async fn ensure_mux_server_with_listen(root: &Path, listen: ListenOptions) -> Result<()> {
+    if let Some(file) = read_server_file(root)
+        && MuxClient::connect(&file.endpoint, &file.token)
+            .await
+            .is_ok()
+    {
+        return Ok(());
+    }
+    start_detached_with_listen(root, listen).await?;
+    for _ in 0..50 {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        if let Some(file) = read_server_file(root)
+            && MuxClient::connect(&file.endpoint, &file.token)
+                .await
+                .is_ok()
+        {
+            return Ok(());
+        }
+    }
+    bail!("mux server did not start")
+}
+
+async fn run_mux_stdio_proxy(root: &Path, listen: ListenOptions) -> Result<()> {
+    ensure_mux_server_with_listen(root, listen).await?;
+    let file = read_server_file(root).ok_or_else(|| eyre!("mux server is not running"))?;
+    let address = file
+        .endpoint
+        .strip_prefix("tcp://")
+        .unwrap_or(file.endpoint.as_str());
+    let server = tokio::net::TcpStream::connect(address).await?;
+    let mut stdout = tokio::io::stdout();
+    stdout
+        .write_all(format!("HL_MUX_TOKEN {}\n", file.token).as_bytes())
+        .await?;
+    stdout.flush().await?;
+
+    let mut stdin = tokio::io::stdin();
+    let (mut server_reader, mut server_writer) = tokio::io::split(server);
+    let client_to_server = async {
+        tokio::io::copy(&mut stdin, &mut server_writer).await?;
+        server_writer.shutdown().await
+    };
+    let server_to_client = tokio::io::copy(&mut server_reader, &mut stdout);
+    tokio::select! {
+        result = client_to_server => {
+            result?;
+        }
+        result = server_to_client => {
+            result?;
+        }
+    }
+    Ok(())
 }
 
 pub async fn run_mux(root: PathBuf, command: MuxCommand, connection: ConnectionArgs) -> Result<()> {
@@ -684,6 +749,12 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand, connection: ConnectionA
         let pid = start_detached_with_listen(&root, ListenOptions { host, port }).await?;
         eprintln!("started mux server pid {pid}");
         return Ok(());
+    }
+    if let MuxCommand::Server {
+        command: ServerCommand::StdioProxy { host, port },
+    } = command
+    {
+        return run_mux_stdio_proxy(&root, ListenOptions { host, port }).await;
     }
     let autostart = !matches!(
         command,
@@ -2109,7 +2180,11 @@ async fn server_command(
     command: ServerCommand,
 ) -> Result<()> {
     match command {
-        ServerCommand::Run { .. } | ServerCommand::Start { .. } => unreachable!(),
+        ServerCommand::Run { .. }
+        | ServerCommand::Start { .. }
+        | ServerCommand::StdioProxy { .. } => {
+            unreachable!()
+        }
         ServerCommand::Status { json } => {
             let file = read_server_file(root);
             let status = client.request(Request::ServerStatus).await;

@@ -671,7 +671,7 @@ fn remote_mux_shell_streams_output_in_the_split_screen() {
     fs::create_dir_all(&workspace).unwrap();
     fs::write(
         config.join("hosts.json"),
-        "[{\"name\":\"local\",\"endpoint\":\"ssh://localhost/127.0.0.1:7411\"}]",
+        "[{\"name\":\"local\",\"endpoint\":\"ssh://localhost/127.0.0.1:7411\",\"tags\":[\"linux\"],\"repos\":[\"hyperlattice\"]}]",
     )
     .unwrap();
 
@@ -715,7 +715,7 @@ fn remote_mux_shell_streams_output_in_the_split_screen() {
 
     let result = (|| {
         screen.wait_for("≡  Workspace")?;
-        screen.send(b"/spawn --node local echo REMOTE_PANE_OK\r");
+        screen.send(b"/spawn --node auto --require tag:linux --require repo:hyperlattice echo REMOTE_PANE_OK\r");
         screen.wait_for("[local]")?;
         screen.wait_for("REMOTE_PANE_OK")?;
         screen.wait_until("the remote connection becomes live", |text| {
@@ -723,6 +723,245 @@ fn remote_mux_shell_streams_output_in_the_split_screen() {
         })?;
         screen.send(b"echo REMOTE_INPUT_OK\r");
         screen.wait_for("REMOTE_INPUT_OK")?;
+        screen.send(b"printf '\\033]0;REMOTE_TITLE\\007'\r");
+        screen.wait_for("REMOTE_TITLE")?;
+        Ok::<(), String>(())
+    })();
+    let _ = child.kill();
+    let _ = child.wait();
+    result.unwrap();
+}
+
+#[cfg(not(windows))]
+fn ssh_transport_pids() -> Vec<u32> {
+    let output = Command::new("pgrep")
+        .args(["-f", "--", "-W 127[.]0[.]0[.]1:7411"])
+        .output()
+        .expect("pgrep runs");
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| line.trim().parse().ok())
+        .collect()
+}
+
+#[cfg(not(windows))]
+fn marker_numbers(text: &str, marker: &str) -> Vec<u32> {
+    let mut numbers = Vec::new();
+    let mut rest = text;
+    while let Some(index) = rest.find(marker) {
+        let after = &rest[index + marker.len()..];
+        let digits: String = after
+            .chars()
+            .take_while(|character| character.is_ascii_digit())
+            .collect();
+        if let Ok(number) = digits.parse()
+            && !digits.is_empty()
+        {
+            numbers.push(number);
+        }
+        rest = &after[digits.len().min(after.len())..];
+    }
+    numbers
+}
+
+#[cfg(not(windows))]
+fn contiguous_tail(numbers: &[u32], count: usize) -> bool {
+    numbers.len() >= count
+        && numbers[numbers.len() - count..]
+            .windows(2)
+            .all(|pair| pair[1] == pair[0] + 1)
+}
+
+#[test]
+#[ignore = "requires local sshd and hyperlattice installed in ~/.local/bin"]
+#[cfg(not(windows))]
+fn remote_mux_shell_recovers_contiguous_output_after_transport_reconnect() {
+    let home = std::env::temp_dir().join(format!("hl-remote-reconnect-{}", uuid::Uuid::new_v4()));
+    let config = home.join("config");
+    let data = home.join("data");
+    let workspace = home.join("workspace");
+    fs::create_dir_all(&config).unwrap();
+    fs::create_dir_all(&data).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+    fs::write(
+        config.join("hosts.json"),
+        "[{\"name\":\"local\",\"endpoint\":\"ssh://localhost/127.0.0.1:7411\"}]",
+    )
+    .unwrap();
+
+    fs::write(
+        home.join("loop.sh"),
+        "#!/bin/sh\ni=0\nwhile [ \"$i\" -lt 500 ]; do\n  echo HLGAP$i\n  i=$((i + 1))\n  sleep 0.02\ndone\n",
+    )
+    .unwrap();
+
+    let before = ssh_transport_pids();
+    let pty = native_pty_system()
+        .openpty(PtySize {
+            rows: ROWS,
+            cols: COLS,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .expect("a pseudo terminal");
+    let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_hyperlattice"));
+    command.cwd(workspace);
+    command.env("COLORTERM", "truecolor");
+    let runtime_id = uuid::Uuid::new_v4().simple().to_string();
+    let runtime_dir = std::env::temp_dir().join(format!("h{}", &runtime_id[..8]));
+    fs::create_dir_all(&runtime_dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&runtime_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    command.env("XDG_RUNTIME_DIR", &runtime_dir);
+    command.env("SHELL", "/bin/sh");
+    command.arg("--config-dir");
+    command.arg(config);
+    command.arg("--data-dir");
+    command.arg(data);
+    command.args(["--engine", "fake"]);
+    let mut child = pty.slave.spawn_command(command).expect("the binary starts");
+    drop(pty.slave);
+
+    let mut reader = pty.master.try_clone_reader().unwrap();
+    let (sender, output) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buffer = [0u8; 8192];
+        while let Ok(count) = reader.read(&mut buffer) {
+            if count == 0 || sender.send(buffer[..count].to_vec()).is_err() {
+                break;
+            }
+        }
+    });
+    let mut screen = Screen {
+        output,
+        input: pty.master.take_writer().unwrap(),
+        parser: vt100::Parser::new(ROWS, COLS, 0),
+        raw: Vec::new(),
+    };
+
+    let result = (|| {
+        screen.wait_for("≡  Workspace")?;
+        screen.send(
+            format!(
+                "/spawn --node local sh {}\r",
+                home.join("loop.sh").display()
+            )
+            .as_bytes(),
+        );
+        screen.wait_for("HLGAP0")?;
+        let transports: Vec<u32> = ssh_transport_pids()
+            .into_iter()
+            .filter(|pid| !before.contains(pid))
+            .collect();
+        if transports.is_empty() {
+            return Err("could not identify the remote SSH transport process".into());
+        }
+        for pid in transports {
+            let status = Command::new("kill")
+                .arg(pid.to_string())
+                .status()
+                .expect("kill runs");
+            if !status.success() {
+                return Err(format!("could not kill SSH transport process {pid}"));
+            }
+        }
+        screen.wait_until("contiguous output after SSH reconnect", |text| {
+            let numbers = marker_numbers(text, "HLGAP");
+            numbers.last().is_some_and(|last| *last >= 240) && contiguous_tail(&numbers, 12)
+        })?;
+        Ok::<(), String>(())
+    })();
+    let _ = child.kill();
+    let _ = child.wait();
+    result.unwrap();
+}
+
+#[test]
+#[ignore = "requires local sshd and hyperlattice installed in ~/.local/bin"]
+#[cfg(not(windows))]
+fn remote_mux_shell_recovers_input_after_server_restart() {
+    let home = std::env::temp_dir().join(format!("hl-remote-restart-{}", uuid::Uuid::new_v4()));
+    let config = home.join("config");
+    let data = home.join("data");
+    let workspace = home.join("workspace");
+    fs::create_dir_all(&config).unwrap();
+    fs::create_dir_all(&data).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+    fs::write(
+        config.join("hosts.json"),
+        "[{\"name\":\"local\",\"endpoint\":\"ssh://localhost/127.0.0.1:7411\"}]",
+    )
+    .unwrap();
+
+    let pty = native_pty_system()
+        .openpty(PtySize {
+            rows: ROWS,
+            cols: COLS,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .expect("a pseudo terminal");
+    let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_hyperlattice"));
+    command.cwd(workspace);
+    command.env("COLORTERM", "truecolor");
+    let runtime_id = uuid::Uuid::new_v4().simple().to_string();
+    let runtime_dir = std::env::temp_dir().join(format!("h{}", &runtime_id[..8]));
+    fs::create_dir_all(&runtime_dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&runtime_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    command.env("XDG_RUNTIME_DIR", &runtime_dir);
+    command.env("SHELL", "/bin/sh");
+    command.arg("--config-dir");
+    command.arg(config);
+    command.arg("--data-dir");
+    command.arg(data);
+    command.args(["--engine", "fake"]);
+    let mut child = pty.slave.spawn_command(command).expect("the binary starts");
+    drop(pty.slave);
+
+    let mut reader = pty.master.try_clone_reader().unwrap();
+    let (sender, output) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buffer = [0u8; 8192];
+        while let Ok(count) = reader.read(&mut buffer) {
+            if count == 0 || sender.send(buffer[..count].to_vec()).is_err() {
+                break;
+            }
+        }
+    });
+    let mut screen = Screen {
+        output,
+        input: pty.master.take_writer().unwrap(),
+        parser: vt100::Parser::new(ROWS, COLS, 0),
+        raw: Vec::new(),
+    };
+
+    let result = (|| {
+        screen.wait_for("≡  Workspace")?;
+        screen.send(b"/spawn --node local\r");
+        screen.wait_for("[local]")?;
+        screen.wait_until("the remote connection becomes live", |text| {
+            !text.contains("connecting") && !text.contains("reconnecting")
+        })?;
+        screen.send(b"echo HL_BEFORE_RESTART\r");
+        screen.wait_for("HL_BEFORE_RESTART")?;
+        let status = Command::new(env!("CARGO_BIN_EXE_hyperlattice"))
+            .args(["mux", "server", "stop"])
+            .status()
+            .expect("mux server stop runs");
+        if !status.success() {
+            return Err("could not stop the mux server".into());
+        }
+        screen.send(b"echo HL_AFTER_RESTART\r");
+        screen.wait_until("remote input resumes after mux server restart", |text| {
+            text.contains("HL_AFTER_RESTART")
+        })?;
         Ok::<(), String>(())
     })();
     let _ = child.kill();

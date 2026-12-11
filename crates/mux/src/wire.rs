@@ -26,6 +26,12 @@ pub const FRAME_OUTPUT_V2: u8 = 17;
 pub const FRAME_OUTPUT_V2_LZ4: u8 = 18;
 pub const FRAME_OUTPUT_V2_ZSTD: u8 = 19;
 pub const FRAME_CAPTURE_BINARY: u8 = 20;
+pub const FRAME_OUTPUT_V3: u8 = 21;
+pub const FRAME_OUTPUT_V3_LZ4: u8 = 22;
+pub const FRAME_OUTPUT_V3_ZSTD: u8 = 23;
+pub const FRAME_INPUT_V2: u8 = 24;
+pub const FRAME_INPUT_ACK: u8 = 25;
+pub const FRAME_INPUT_V2_LZ4: u8 = 26;
 
 pub const CAPABILITY_SNAPSHOT_LZ4: &str = "snapshot-lz4";
 pub const CAPABILITY_SNAPSHOT_ZSTD: &str = "snapshot-zstd";
@@ -35,6 +41,9 @@ pub const CAPABILITY_CAPTURE_BINARY: &str = "capture-binary";
 pub const CAPABILITY_OUTPUT_LZ4: &str = "output-lz4";
 pub const CAPABILITY_OUTPUT_ZSTD: &str = "output-zstd";
 pub const CAPABILITY_OUTPUT_V2: &str = "output-v2";
+pub const CAPABILITY_OUTPUT_V3: &str = "output-v3";
+pub const CAPABILITY_INPUT_V2: &str = "input-v2";
+pub const CAPABILITY_INPUT_LZ4: &str = "input-lz4";
 
 pub const MAX_FRAME: usize = 96 * 1024 * 1024;
 pub const MAX_OUTPUT_V2_UNCOMPRESSED: usize = 1024 * 1024;
@@ -308,6 +317,8 @@ pub enum Request {
         session: Option<String>,
         #[serde(default)]
         compressed: bool,
+        #[serde(default)]
+        since_output_offset: Option<u64>,
     },
     SetClipboard {
         selection: String,
@@ -401,6 +412,8 @@ pub struct CaptureResult {
     pub unchanged: bool,
     #[serde(default)]
     pub output_offset: Option<u64>,
+    #[serde(default)]
+    pub output_delta: bool,
 }
 
 impl Serialize for CaptureResult {
@@ -418,7 +431,7 @@ impl Serialize for CaptureResult {
         } else {
             &self.bytes_base64
         };
-        let field_count = 7 + usize::from(self.encoding.is_some());
+        let field_count = 8 + usize::from(self.encoding.is_some());
         let mut state = serializer.serialize_struct("CaptureResult", field_count)?;
         state.serialize_field("pane", &self.pane)?;
         state.serialize_field("bytes_base64", bytes_base64)?;
@@ -430,6 +443,7 @@ impl Serialize for CaptureResult {
         state.serialize_field("revision", &self.revision)?;
         state.serialize_field("unchanged", &self.unchanged)?;
         state.serialize_field("output_offset", &self.output_offset)?;
+        state.serialize_field("output_delta", &self.output_delta)?;
         state.end()
     }
 }
@@ -632,8 +646,14 @@ pub struct ServerStatus {
     pub capabilities: Vec<String>,
     pub pid: u32,
     pub endpoint: String,
+    #[serde(default)]
+    pub os: String,
+    #[serde(default)]
+    pub arch: String,
     pub sessions: usize,
     pub panes: usize,
+    #[serde(default)]
+    pub active_panes: Option<usize>,
     pub memory_bytes: Option<u64>,
     pub started: chrono::DateTime<chrono::Utc>,
 }
@@ -854,6 +874,60 @@ pub fn decode_output_seq(payload: &Bytes) -> Option<(&str, u64, Bytes)> {
     Some((id, offset, payload.slice(offset_start + 8..)))
 }
 
+pub fn output_stream_id(pane: &str) -> u64 {
+    let mut hash = 0xcbf29ce484222325_u64;
+    for byte in pane.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+pub fn encode_output_stream(stream: u64, offset: u64, bytes: &[u8]) -> Bytes {
+    let mut out = Vec::with_capacity(16 + bytes.len());
+    out.extend_from_slice(&stream.to_le_bytes());
+    out.extend_from_slice(&offset.to_le_bytes());
+    out.extend_from_slice(bytes);
+    Bytes::from(out)
+}
+
+pub fn encode_input_v2(stream: u64, sequence: u64, bytes: &[u8]) -> Bytes {
+    let mut out = Vec::with_capacity(16 + bytes.len());
+    out.extend_from_slice(&stream.to_le_bytes());
+    out.extend_from_slice(&sequence.to_le_bytes());
+    out.extend_from_slice(bytes);
+    Bytes::from(out)
+}
+
+pub fn decode_input_v2(payload: &Bytes) -> Option<(u64, u64, Bytes)> {
+    if payload.len() < 16 {
+        return None;
+    }
+    let stream = u64::from_le_bytes(payload[..8].try_into().ok()?);
+    let sequence = u64::from_le_bytes(payload[8..16].try_into().ok()?);
+    Some((stream, sequence, payload.slice(16..)))
+}
+
+pub fn encode_input_ack(sequence: u64) -> Bytes {
+    Bytes::from(sequence.to_le_bytes().to_vec())
+}
+
+pub fn decode_input_ack(payload: &[u8]) -> Option<u64> {
+    if payload.len() != 8 {
+        return None;
+    }
+    Some(u64::from_le_bytes(payload.try_into().ok()?))
+}
+
+pub fn decode_output_stream(payload: &Bytes) -> Option<(u64, u64, Bytes)> {
+    if payload.len() < 16 {
+        return None;
+    }
+    let stream = u64::from_le_bytes(payload[..8].try_into().ok()?);
+    let offset = u64::from_le_bytes(payload[8..16].try_into().ok()?);
+    Some((stream, offset, payload.slice(16..)))
+}
+
 pub fn encode_event(event: &Event) -> std::io::Result<Frame> {
     Frame::json(FRAME_EVENT, event)
 }
@@ -914,6 +988,20 @@ mod tests {
         expected.push(FRAME_OUTPUT);
         expected.extend_from_slice(&frame.payload);
         assert_eq!(writer.bytes, expected);
+    }
+
+    #[test]
+    fn sequenced_input_frames_round_trip() {
+        let payload = encode_input_v2(42, 7, b"input bytes");
+        let (stream, sequence, bytes) = decode_input_v2(&payload).unwrap();
+        assert_eq!(stream, 42);
+        assert_eq!(sequence, 7);
+        assert_eq!(&bytes[..], b"input bytes");
+        assert!(decode_input_v2(&payload.slice(..15)).is_none());
+
+        let ack = encode_input_ack(7);
+        assert_eq!(decode_input_ack(&ack), Some(7));
+        assert!(decode_input_ack(&ack[..7]).is_none());
     }
 
     #[test]

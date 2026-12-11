@@ -95,7 +95,7 @@ fn lines(keymap: &Keymap) -> Vec<Line> {
         Line::Section("Split screen"),
         literal(
             "/spawn [--node host]",
-            "Add a local or remote shell/agent pane",
+            "Add a shell pane (host/auto, --require)",
         ),
         bound("terminal.grid", "Ctrl+Shift+G", "Show a grid of chats"),
         bound("terminal.splitShell", "Ctrl+Alt+D", "Open a shell pane"),

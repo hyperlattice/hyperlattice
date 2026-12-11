@@ -11,12 +11,23 @@ use std::path::Path;
 pub struct RemoteHost {
     pub name: String,
     pub endpoint: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub repos: Vec<String>,
 }
 
 #[derive(Debug, Subcommand)]
 pub enum HostsCommand {
     #[command(about = "Register a named SSH mux host")]
-    Add { name: String, endpoint: String },
+    Add {
+        name: String,
+        endpoint: String,
+        #[arg(long = "tag")]
+        tags: Vec<String>,
+        #[arg(long = "repo")]
+        repos: Vec<String>,
+    },
     #[command(visible_alias = "list", about = "List named SSH mux hosts")]
     Ls {
         #[arg(long)]
@@ -79,11 +90,28 @@ pub fn resolve(paths: &Paths, name: &str) -> Result<String> {
 
 pub async fn run(paths: &Paths, command: HostsCommand) -> Result<()> {
     match command {
-        HostsCommand::Add { name, endpoint } => {
+        HostsCommand::Add {
+            name,
+            endpoint,
+            tags,
+            repos,
+        } => {
             if !valid_name(&name) {
                 bail!("host names may use ASCII letters, digits, '.', '_' and '-' only");
             }
             hl_mux::client::validate_ssh_endpoint(&endpoint)?;
+            for capability in tags.iter().chain(&repos) {
+                if capability.is_empty()
+                    || capability.len() > 64
+                    || !capability.bytes().all(|byte| {
+                        byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-')
+                    })
+                {
+                    bail!(
+                        "host tags and repos may use ASCII letters, digits, '.', '_' and '-' only"
+                    );
+                }
+            }
             let mut hosts = load(paths)?;
             if hosts.contains_key(&name) {
                 bail!("remote host already exists: {name}");
@@ -93,6 +121,8 @@ pub async fn run(paths: &Paths, command: HostsCommand) -> Result<()> {
                 RemoteHost {
                     name: name.clone(),
                     endpoint,
+                    tags,
+                    repos,
                 },
             );
             save(paths, &hosts)?;
@@ -103,22 +133,51 @@ pub async fn run(paths: &Paths, command: HostsCommand) -> Result<()> {
             if json {
                 println!("{}", serde_json::to_string_pretty(&hosts)?);
             } else {
-                println!("NAME\tENDPOINT");
+                println!("NAME\tENDPOINT\tTAGS\tREPOS");
                 for host in hosts {
-                    println!("{}\t{}", host.name, host.endpoint);
+                    println!(
+                        "{}\t{}\t{}\t{}",
+                        host.name,
+                        host.endpoint,
+                        host.tags.join(","),
+                        host.repos.join(",")
+                    );
                 }
             }
         }
         HostsCommand::Status { name } => {
-            let endpoint = resolve(paths, &name)?;
-            let client = MuxClient::connect_ssh_existing(&endpoint).await?;
+            let host = load(paths)?
+                .get(&name)
+                .cloned()
+                .ok_or_else(|| eyre!("remote host not found: {name}"))?;
+            let client = MuxClient::connect_ssh_existing(&host.endpoint).await?;
             let Response::ServerStatus(status) = client.request(Request::ServerStatus).await?
             else {
                 bail!("unexpected remote mux response");
             };
+            let memory = status
+                .memory_bytes
+                .map(|bytes| format!(", {} MiB", bytes / (1024 * 1024)))
+                .unwrap_or_default();
             println!(
-                "{name}: online ({} sessions, {} panes, hyperlattice-mux {})",
-                status.sessions, status.panes, status.version
+                "{name}: online ({}/{}, {} sessions, {}/{} panes active{}, hyperlattice-mux {}, tags={}, repos={})",
+                status.os,
+                status.arch,
+                status.sessions,
+                status.active_panes.unwrap_or(status.panes),
+                status.panes,
+                memory,
+                status.version,
+                if host.tags.is_empty() {
+                    "-".into()
+                } else {
+                    host.tags.join(",")
+                },
+                if host.repos.is_empty() {
+                    "-".into()
+                } else {
+                    host.repos.join(",")
+                },
             );
         }
         HostsCommand::Remove { name } => {
@@ -151,6 +210,8 @@ mod tests {
             RemoteHost {
                 name: "builder".into(),
                 endpoint: "ssh://builder@example.com/127.0.0.1:7411".into(),
+                tags: Vec::new(),
+                repos: Vec::new(),
             },
         );
         save(&paths, &hosts).unwrap();
@@ -183,6 +244,8 @@ mod tests {
             HostsCommand::Add {
                 name: "builder".into(),
                 endpoint: "ssh://builder@example.com:2222/127.0.0.1:7411".into(),
+                tags: vec!["linux".into()],
+                repos: vec!["hyperlattice".into()],
             },
         )
         .await
@@ -193,6 +256,8 @@ mod tests {
                 HostsCommand::Add {
                     name: "builder".into(),
                     endpoint: "ssh://builder@example.com".into(),
+                    tags: Vec::new(),
+                    repos: Vec::new(),
                 },
             )
             .await
@@ -202,6 +267,9 @@ mod tests {
             resolve(&paths, "builder").unwrap(),
             "ssh://builder@example.com:2222/127.0.0.1:7411"
         );
+        let loaded = load(&paths).unwrap();
+        assert_eq!(loaded["builder"].tags, ["linux"]);
+        assert_eq!(loaded["builder"].repos, ["hyperlattice"]);
         run(
             &paths,
             HostsCommand::Remove {
