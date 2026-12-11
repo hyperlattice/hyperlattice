@@ -8,8 +8,9 @@ mod tail;
 mod types;
 
 pub use acp::{
-    AcpCancellationOutcome, AcpPromptOutcome, AcpSessionEvent, AcpStreamEvent, AcpStreamState,
-    DevinAcpClient,
+    AcpCancellationOutcome, AcpPromptOutcome, AcpPromptSubmission, AcpSessionEvent,
+    AcpSessionStatus, AcpSessionStatusOutcome, AcpStreamEvent, AcpStreamState, AcpStreamUsage,
+    AcpStreamUsageCost, DevinAcpClient,
 };
 pub use backend::{CloudFleetSyncOutcome, CloudWorkerSpawn, DevinCloudBackend};
 pub use cli::{
@@ -21,7 +22,7 @@ pub use client::{
     WorkerPollOutcome,
 };
 pub use directory::{CloudSessionDirectory, CloudSessionSummary};
-pub use fleet::CloudFleetDriver;
+pub use fleet::{CloudFleetDriver, CloudUsageCost, CloudWorkerUsage};
 pub use tail::{
     CloudWorkerCache, CloudWorkerCacheSet, MessagePageMetadata, MessagePageParser,
     MessageParseError, MessageTail, TailMessage, TailStats, WorkerStatusSnapshot,
