@@ -28,7 +28,7 @@ struct Item {
     command: Option<&'static str>,
 }
 
-fn usage_meter(model: &Model, theme: &Theme) -> Option<Line<'static>> {
+fn usage_meter(model: &Model, theme: &Theme, show_remaining: bool) -> Option<Line<'static>> {
     let session = model.active_session()?;
     let windows = model.usage.get(&session.account)?.windows();
     let mut spans = Vec::new();
@@ -40,8 +40,9 @@ fn usage_meter(model: &Model, theme: &Theme) -> Option<Line<'static>> {
             format!("{} ", ui::window_name(&window.label)),
             theme.fg(Role::TextFaint),
         ));
+        let (display_pct, _) = ui::usage_display(window.used_pct, show_remaining);
         spans.push(Span::styled(
-            format!("{:.0}%", window.used_pct),
+            format!("{display_pct:.0}%"),
             theme.fg(ui::usage_role(window.used_pct)),
         ));
     }
@@ -71,11 +72,12 @@ fn right_items(
     keymap: &Keymap,
     theme: &Theme,
     area: Rect,
+    show_remaining: bool,
 ) -> Vec<Item> {
     let mut lines: Vec<(Line<'static>, &'static str)> = attention_meter(model, theme)
         .map(|line| (line, "session.nextAttention"))
         .into_iter()
-        .chain(usage_meter(model, theme).map(|line| (line, "usage.open")))
+        .chain(usage_meter(model, theme, show_remaining).map(|line| (line, "usage.open")))
         .chain(split_hint(layout, keymap, theme).map(|line| (line, SPAWN_COMMAND)))
         .collect();
     let total = |lines: &[(Line<'static>, &'static str)]| {
@@ -189,9 +191,15 @@ fn left_items(model: &Model, layout: &Layout, theme: &Theme, area: Rect, limit: 
     items
 }
 
-fn items(model: &Model, layout: &Layout, keymap: &Keymap, theme: &Theme) -> Vec<Item> {
+fn items(
+    model: &Model,
+    layout: &Layout,
+    keymap: &Keymap,
+    theme: &Theme,
+    show_remaining: bool,
+) -> Vec<Item> {
     let area = Rect::new(layout.header.x, layout.header.y, layout.header.width, 1);
-    let right = right_items(model, layout, keymap, theme, area);
+    let right = right_items(model, layout, keymap, theme, area, show_remaining);
     let limit = right
         .first()
         .map_or(area.right(), |item| item.rect.x.saturating_sub(GAP));
@@ -204,18 +212,30 @@ pub fn update(Msg::Mouse(mouse): Msg, cx: &UpdateCx) -> Vec<Action> {
     if mouse.kind != MouseEventKind::Down(MouseButton::Left) || cx.layout.header.is_empty() {
         return Vec::new();
     }
-    items(cx.model, cx.layout, cx.keymap, cx.theme)
-        .into_iter()
-        .find(|item| ui::contains(item.rect, mouse.column, mouse.row))
-        .and_then(|item| item.command)
-        .map(|command| Action::Command(Command::new(command)))
-        .into_iter()
-        .collect()
+    items(
+        cx.model,
+        cx.layout,
+        cx.keymap,
+        cx.theme,
+        cx.usage_show_remaining,
+    )
+    .into_iter()
+    .find(|item| ui::contains(item.rect, mouse.column, mouse.row))
+    .and_then(|item| item.command)
+    .map(|command| Action::Command(Command::new(command)))
+    .into_iter()
+    .collect()
 }
 
 pub fn view(cx: &ViewCx, area: Rect, buf: &mut Buffer) {
     buf.set_style(area, cx.theme.pair(Role::TextMuted, Role::HeaderBg));
-    for item in items(cx.model, cx.layout, cx.keymap, cx.theme) {
+    for item in items(
+        cx.model,
+        cx.layout,
+        cx.keymap,
+        cx.theme,
+        cx.usage_show_remaining,
+    ) {
         buf.set_line(item.rect.x, item.rect.y, &item.line, item.rect.width);
     }
 }
@@ -259,6 +279,18 @@ mod tests {
         assert!(screen.contains("Tokens  612K last 5h  ·  39M last 7 days"));
         update(&mut state, click(0, 29));
         assert!(!render(&state).contains("╭ Accounts & usage"));
+    }
+
+    #[test]
+    fn the_usage_meter_can_show_remaining_allowance() {
+        let prefs = crate::prefs::Prefs {
+            usage_show_remaining: true,
+            save_prompt_history: false,
+            ..crate::prefs::Prefs::default()
+        };
+        let state = crate::testing::booted_with_prefs(120, 30, prefs);
+        let header = render(&state).lines().next().unwrap().to_owned();
+        assert!(header.contains("5h 60%  Week 45%"), "{header}");
     }
 
     #[test]

@@ -127,8 +127,14 @@ fn select(state: &mut State, cx: &UpdateCx) -> Vec<Action> {
                 state.open = None;
                 return vec![Action::Command(Command::new("accounts.add"))];
             }
+            if state.cursor == 1 {
+                return vec![
+                    Action::SetUsageShowRemaining(!cx.usage_show_remaining),
+                    Action::Effect(Effect::SavePrefs),
+                ];
+            }
             let actions: Vec<Action> = usage::accounts(cx.model)
-                .get(state.cursor - 1)
+                .get(state.cursor - 2)
                 .map(|account| {
                     Action::Command(Command::with_arg("accounts.signIn", account.id.to_string()))
                 })
@@ -175,7 +181,7 @@ fn select(state: &mut State, cx: &UpdateCx) -> Vec<Action> {
 
 fn count(page: Page, cx: &UpdateCx) -> usize {
     match page {
-        Page::Accounts => usage::accounts(cx.model).len() + 1,
+        Page::Accounts => usage::accounts(cx.model).len() + 2,
         Page::Providers => ProviderId::ALL.len(),
         Page::Theme => cx.themes.len(),
         Page::Keybindings => cx.keymap.bindings().len(),
@@ -247,7 +253,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 KeyCode::Char('d') | KeyCode::Delete if page == Page::Accounts => {
                     if let Some(account) = state
                         .cursor
-                        .checked_sub(1)
+                        .checked_sub(2)
                         .and_then(|index| usage::accounts(cx.model).get(index).copied())
                     {
                         state.open = None;
@@ -260,7 +266,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 KeyCode::Char('x') if page == Page::Accounts => {
                     if let Some(account) = state
                         .cursor
-                        .checked_sub(1)
+                        .checked_sub(2)
                         .and_then(|index| usage::accounts(cx.model).get(index).copied())
                     {
                         return vec![Action::Effect(Effect::Engine(EngineCommand::SignOut {
@@ -286,13 +292,14 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                         state.cursor.min(limit),
                         cx.model,
                         cx.theme,
+                        cx.usage_show_remaining,
                         cx.layout.area,
                         mouse.column,
                         mouse.row,
                     ) {
                         None => state.open = None,
-                        Some(Some(0)) => {
-                            state.cursor = 0;
+                        Some(Some(item @ (0 | 1))) => {
+                            state.cursor = item;
                             return vec![Action::Command(Command::new("settings.apply"))];
                         }
                         Some(Some(item)) => state.cursor = item,
@@ -383,7 +390,7 @@ pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
         return;
     };
     if page == Page::Accounts {
-        return usage::view(state.cursor, cx, area, buf);
+        return usage::view(state.cursor, cx.usage_show_remaining, cx, area, buf);
     }
     let Some(inner) = ui::panel(area, buf, page.title(), cx.theme) else {
         return;
@@ -480,6 +487,30 @@ mod tests {
                 account: None
             })]
         );
+    }
+
+    #[test]
+    fn usage_display_can_switch_between_consumed_and_remaining() {
+        let mut state = booted(100, 40);
+        press(&mut state, "alt+3");
+        press(&mut state, "ctrl+u");
+        let row = |screen: &str, label: &str| {
+            screen
+                .lines()
+                .find(|line| line.contains(label))
+                .unwrap_or_else(|| panic!("no row for {label}"))
+                .to_owned()
+        };
+        let screen = render(&state);
+        assert!(screen.contains("Usage bars") && screen.contains("showing consumed quota"));
+        assert!(row(&screen, "resets in 2h 10m").contains("62% used"));
+        press(&mut state, "down");
+        assert_eq!(press(&mut state, "enter"), vec![Effect::SavePrefs]);
+        assert!(state.prefs().usage_show_remaining);
+        let screen = render(&state);
+        assert!(screen.contains("showing remaining allowance"));
+        assert!(row(&screen, "resets in 2h 10m").contains("38% left"));
+        assert!(row(&screen, "resets in 4d 1h").contains("79% left"));
     }
 
     #[test]
