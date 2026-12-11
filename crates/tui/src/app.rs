@@ -2007,6 +2007,19 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
     follow_ups
 }
 
+fn visible_project(state: &AppState, project: ProjectId) -> bool {
+    !sidebar::project_archived(&state.sidebar, project)
+}
+
+fn first_visible_project(state: &AppState) -> Option<ProjectId> {
+    state
+        .model
+        .projects_newest_first()
+        .into_iter()
+        .map(|project| project.id)
+        .find(|project| visible_project(state, *project))
+}
+
 fn new_chat(state: &mut AppState, project: ProjectId) -> Option<Action> {
     let accounts: Vec<AccountId> = state.model.session_accounts().map(|a| a.id).collect();
     let mut recent: Vec<_> = state.model.sessions().collect();
@@ -2132,8 +2145,12 @@ fn start_session(state: &mut AppState, text: String, attachments: Vec<Attachment
         .and_then(|id| state.model.session(id));
     let project = anchor
         .map(|session| session.project)
-        .or(state.model.workspace)
-        .or_else(|| state.model.projects_newest_first().first().map(|p| p.id));
+        .filter(|project| visible_project(state, *project))
+        .or(state
+            .model
+            .workspace
+            .filter(|project| visible_project(state, *project)))
+        .or_else(|| first_visible_project(state));
     let account = settings::default_account(&state.settings)
         .or(anchor.map(|session| session.account))
         .or_else(|| state.model.session_accounts().next().map(|a| a.id));
@@ -3130,7 +3147,8 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                     .model
                     .active_session()
                     .map(|session| session.project)
-                    .or_else(|| state.model.projects_newest_first().first().map(|p| p.id))
+                    .filter(|project| visible_project(state, *project))
+                    .or_else(|| first_visible_project(state))
             });
             project.map(|project| {
                 let preferred = settings::default_account(&state.settings);

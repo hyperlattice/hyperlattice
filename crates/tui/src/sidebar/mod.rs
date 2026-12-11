@@ -44,6 +44,8 @@ pub struct State {
     cursor: Option<Row>,
     collapsed: HashSet<ProjectId>,
     expanded: HashSet<ProjectId>,
+    pinned_projects: HashSet<ProjectId>,
+    archived_projects: HashSet<ProjectId>,
     pinned: HashSet<SessionId>,
     snoozed: HashMap<SessionId, Snooze>,
     tag_filter: Option<String>,
@@ -65,6 +67,8 @@ impl Default for State {
             cursor: None,
             collapsed: HashSet::new(),
             expanded: HashSet::new(),
+            pinned_projects: HashSet::new(),
+            archived_projects: HashSet::new(),
             pinned: HashSet::new(),
             snoozed: HashMap::new(),
             tag_filter: None,
@@ -144,6 +148,31 @@ fn pinned_first<'a>(
     pinned
 }
 
+fn pinned_projects_first<'a>(
+    state: &State,
+    projects: impl IntoIterator<Item = &'a hl_core::Project>,
+) -> Vec<&'a hl_core::Project> {
+    let mut pinned = Vec::new();
+    let mut rest = Vec::new();
+    for project in projects {
+        if state.pinned_projects.contains(&project.id) {
+            pinned.push(project);
+        } else {
+            rest.push(project);
+        }
+    }
+    pinned.extend(rest);
+    pinned
+}
+
+fn project_visible(state: &State, project: ProjectId) -> bool {
+    !state.archived_projects.contains(&project)
+}
+
+pub(crate) fn project_archived(state: &State, project: ProjectId) -> bool {
+    state.archived_projects.contains(&project)
+}
+
 pub(crate) fn shape_revision(state: &State) -> u64 {
     state.shape_revision
 }
@@ -194,7 +223,7 @@ fn sessions_in_order_filtered(
     if state.by_account {
         let mut sessions: Vec<_> = model
             .sessions()
-            .filter(|meta| !meta.archived && keep(meta.id))
+            .filter(|meta| !meta.archived && project_visible(state, meta.project) && keep(meta.id))
             .collect();
         sessions.sort_by_key(|session| std::cmp::Reverse(session.updated_at));
         let sessions = pinned_first(state, sessions);
@@ -209,22 +238,32 @@ fn sessions_in_order_filtered(
         }
         let grouped: HashSet<_> = ordered.iter().copied().collect();
         ordered.extend(
-            model
-                .projects_newest_first()
-                .into_iter()
-                .flat_map(|project| pinned_first(state, model.sessions_of(project.id)))
-                .map(|session| session.id)
-                .filter(|session| keep(*session) && !grouped.contains(session)),
+            pinned_projects_first(
+                state,
+                model
+                    .projects_newest_first()
+                    .into_iter()
+                    .filter(|project| project_visible(state, project.id)),
+            )
+            .into_iter()
+            .flat_map(|project| pinned_first(state, model.sessions_of(project.id)))
+            .map(|session| session.id)
+            .filter(|session| keep(*session) && !grouped.contains(session)),
         );
         return ordered;
     }
-    model
-        .projects_newest_first()
-        .into_iter()
-        .flat_map(|project| pinned_first(state, model.sessions_of(project.id)))
-        .map(|session| session.id)
-        .filter(|session| keep(*session))
-        .collect()
+    pinned_projects_first(
+        state,
+        model
+            .projects_newest_first()
+            .into_iter()
+            .filter(|project| project_visible(state, project.id)),
+    )
+    .into_iter()
+    .flat_map(|project| pinned_first(state, model.sessions_of(project.id)))
+    .map(|session| session.id)
+    .filter(|session| keep(*session))
+    .collect()
 }
 
 fn filter_case(value: &str) -> String {
@@ -249,7 +288,10 @@ fn uncached_rows(state: &State, model: &Model) -> Vec<Row> {
     };
     let mut rows = Vec::new();
     if state.by_account {
-        let mut sessions: Vec<_> = model.sessions().filter(|meta| !meta.archived).collect();
+        let mut sessions: Vec<_> = model
+            .sessions()
+            .filter(|meta| !meta.archived && project_visible(state, meta.project))
+            .collect();
         sessions.sort_by_key(|session| std::cmp::Reverse(session.updated_at));
         let sessions = pinned_first(state, sessions);
         for account in model.session_accounts() {
@@ -265,7 +307,16 @@ fn uncached_rows(state: &State, model: &Model) -> Vec<Row> {
         }
         return rows;
     }
-    let groups = model.sessions_by_project_newest_first();
+    let groups: Vec<_> = pinned_projects_first(
+        state,
+        model
+            .projects_newest_first()
+            .into_iter()
+            .filter(|project| project_visible(state, project.id)),
+    )
+    .into_iter()
+    .map(|project| (project, model.sessions_of(project.id)))
+    .collect();
     rows.reserve(
         groups
             .iter()
@@ -539,6 +590,18 @@ pub fn commands() -> Vec<CommandSpec> {
         ("sidebar.expand", "Sidebar: expand or collapse a project"),
         ("sidebar.more", "Sidebar: show more sessions"),
         ("sidebar.pin", "Sidebar: pin or unpin the active chat"),
+        (
+            "sidebar.pinProject",
+            "Sidebar: pin or unpin the selected project",
+        ),
+        (
+            "sidebar.archiveProject",
+            "Sidebar: archive or unarchive the selected project",
+        ),
+        (
+            "sidebar.archivedProjects",
+            "Sidebar: restore an archived project",
+        ),
         ("sidebar.rename", "Sidebar: rename the selected chat"),
         ("sidebar.context", "Sidebar: open the context menu"),
         (
@@ -570,6 +633,8 @@ pub fn captures_input(state: &State) -> bool {
 pub fn apply_prefs(state: &mut State, prefs: &Prefs) {
     state.open = prefs.sidebar_open;
     state.collapsed = prefs.collapsed_projects.iter().copied().collect();
+    state.pinned_projects = prefs.pinned_projects.iter().copied().collect();
+    state.archived_projects = prefs.archived_projects.iter().copied().collect();
     state.pinned = prefs.pinned_sessions.iter().copied().collect();
     state.snoozed = prefs
         .snoozed_sessions
@@ -593,6 +658,10 @@ pub fn write_prefs(state: &State, prefs: &mut Prefs) {
     prefs.sidebar_open = state.open;
     prefs.collapsed_projects = state.collapsed.iter().copied().collect();
     prefs.collapsed_projects.sort_unstable();
+    prefs.pinned_projects = state.pinned_projects.iter().copied().collect();
+    prefs.pinned_projects.sort_unstable();
+    prefs.archived_projects = state.archived_projects.iter().copied().collect();
+    prefs.archived_projects.sort_unstable();
     prefs.pinned_sessions = state.pinned.iter().copied().collect();
     prefs.pinned_sessions.sort_unstable();
     prefs.snoozed_sessions = state
@@ -833,6 +902,8 @@ fn menu_items(row: Row) -> &'static [(&'static str, &'static str)] {
             ("Tag", "session.tag"),
         ],
         Row::Project(_) => &[
+            ("Pin or unpin project", "sidebar.pinProject"),
+            ("Archive project", "sidebar.archiveProject"),
             ("New session", "session.new"),
             ("New worktree", "session.newWorktree"),
             ("Open in editor", "project.openInEditor"),
@@ -1025,6 +1096,93 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 }
                 return set_filter(state, "");
             }
+            "sidebar.pinProject" => {
+                let project = command
+                    .arg
+                    .as_deref()
+                    .and_then(|arg| arg.parse().ok())
+                    .or_else(|| {
+                        cx.model
+                            .active
+                            .and_then(|session| cx.model.session(session))
+                            .map(|meta| meta.project)
+                    });
+                if let Some(project) = project.filter(|&id| cx.model.project(id).is_some()) {
+                    let pinned = !state.pinned_projects.remove(&project);
+                    if pinned {
+                        state.pinned_projects.insert(project);
+                    }
+                    state.shape_revision += 1;
+                    let name = &cx.model.project(project).unwrap().name;
+                    return vec![
+                        Action::Effect(Effect::SavePrefs),
+                        notify(
+                            NoticeLevel::Success,
+                            if pinned {
+                                format!("Pinned project {name}.")
+                            } else {
+                                format!("Unpinned project {name}.")
+                            },
+                        ),
+                    ];
+                }
+            }
+            "sidebar.archiveProject" => {
+                let project = command
+                    .arg
+                    .as_deref()
+                    .and_then(|arg| arg.parse().ok())
+                    .or_else(|| {
+                        cx.model
+                            .active
+                            .and_then(|session| cx.model.session(session))
+                            .map(|meta| meta.project)
+                    });
+                if let Some(project) = project.filter(|&id| cx.model.project(id).is_some()) {
+                    let archived = !state.archived_projects.remove(&project);
+                    if archived {
+                        state.archived_projects.insert(project);
+                    }
+                    state.shape_revision += 1;
+                    let name = &cx.model.project(project).unwrap().name;
+                    return vec![
+                        Action::Effect(Effect::SavePrefs),
+                        notify(
+                            NoticeLevel::Success,
+                            if archived {
+                                format!("Archived project {name}.")
+                            } else {
+                                format!("Unarchived project {name}.")
+                            },
+                        ),
+                    ];
+                }
+            }
+            "sidebar.archivedProjects" => {
+                let items: Vec<_> = cx
+                    .model
+                    .projects()
+                    .filter(|project| state.archived_projects.contains(&project.id))
+                    .map(|project| {
+                        picker::Item::new(project.id.to_string(), &project.name)
+                            .detail(project.root.display().to_string())
+                    })
+                    .collect();
+                if items.is_empty() {
+                    return vec![notify(NoticeLevel::Info, "No archived projects.")];
+                }
+                return vec![Action::OpenPicker(picker::Spec {
+                    title: "Restore archived project".into(),
+                    kind: picker::Kind::Search {
+                        items: items.into_iter().collect(),
+                        initial: String::new(),
+                    },
+                    purpose: picker::Purpose::Module {
+                        owner: "sidebar",
+                        tag: "unarchive-project".into(),
+                    },
+                })];
+            }
             "sidebar.rename" => {
                 if let Some(Row::Session(session)) = rows.get(selected) {
                     return vec![cmd("session.rename", *session)];
@@ -1168,6 +1326,21 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             }
             if tag == ARCHIVE_READ && value != "cancel" {
                 return archive_read(state, cx, &value);
+            }
+            if tag == "unarchive-project"
+                && let Ok(project) = value.parse::<ProjectId>()
+                && state.archived_projects.remove(&project)
+            {
+                state.shape_revision += 1;
+                let name = cx
+                    .model
+                    .project(project)
+                    .map(|project| project.name.clone())
+                    .unwrap_or_else(|| "project".into());
+                return vec![
+                    Action::Effect(Effect::SavePrefs),
+                    notify(NoticeLevel::Success, format!("Unarchived project {name}.")),
+                ];
             }
         }
         Msg::Reveal(session) => {
@@ -1467,6 +1640,15 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
                         width.saturating_sub(6),
                         style.fg(theme.color(Role::SidebarHeading)),
                     );
+                    if state.pinned_projects.contains(&project.id) && tree.width > 12 {
+                        buf.set_stringn(
+                            plus_column(tree).saturating_sub(2),
+                            y,
+                            "*",
+                            1,
+                            style.fg(theme.color(Role::Accent)),
+                        );
+                    }
                     if tree.width > 12 {
                         buf.set_stringn(
                             plus_column(tree),
@@ -2056,6 +2238,146 @@ mod tests {
         update(&mut state, Action::Command(Command::new("sidebar.group")));
         assert!(state.prefs().sidebar_by_account);
         assert!(render(&state).contains(" Claude main"));
+    }
+
+    #[test]
+    fn pinned_projects_move_to_the_top_and_unpinning_restores_activity_order() {
+        let mut state = booted(100, 30);
+        let project_order = |state: &crate::app::AppState| {
+            rows(&state.sidebar, &state.model)
+                .iter()
+                .filter_map(|row| match row {
+                    Row::Project(project) => {
+                        Some(state.model.project(*project).unwrap().name.clone())
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let website_session = state
+            .model
+            .sessions()
+            .find(|meta| {
+                state
+                    .model
+                    .project(meta.project)
+                    .is_some_and(|project| project.name == "website")
+            })
+            .map(|meta| meta.id)
+            .unwrap();
+        assert_ne!(project_order(&state)[0], "website");
+        update(&mut state, Action::SelectSession(website_session));
+
+        type_text(&mut state, "/pin-project");
+        press(&mut state, "enter");
+
+        assert_eq!(project_order(&state)[0], "website");
+        assert!(
+            state
+                .prefs()
+                .pinned_projects
+                .contains(&state.model.session(website_session).unwrap().project)
+        );
+        assert!(render(&state).contains("Pinned project website."));
+
+        type_text(&mut state, "/pin-project");
+        press(&mut state, "enter");
+
+        assert_ne!(project_order(&state)[0], "website");
+        assert!(
+            !state
+                .prefs()
+                .pinned_projects
+                .contains(&state.model.session(website_session).unwrap().project)
+        );
+    }
+
+    #[test]
+    fn new_sessions_skip_an_archived_active_project() {
+        let mut state = booted(100, 30);
+        let visible_project = rows(&state.sidebar, &state.model)
+            .iter()
+            .filter_map(|row| match row {
+                Row::Project(project) => Some(*project),
+                _ => None,
+            })
+            .next()
+            .unwrap();
+        let (website_session, website_project) = state
+            .model
+            .sessions()
+            .find(|meta| {
+                state
+                    .model
+                    .project(meta.project)
+                    .is_some_and(|project| project.name == "website")
+            })
+            .map(|meta| (meta.id, meta.project))
+            .unwrap();
+        assert_ne!(visible_project, website_project);
+        update(&mut state, Action::SelectSession(website_session));
+        type_text(&mut state, "/archive-project");
+        press(&mut state, "enter");
+
+        let effects = update(&mut state, Action::Command(Command::new("session.start")));
+
+        assert!(
+            effects.contains(&Effect::Engine(hl_core::EngineCommand::CreateSession {
+                account: state.model.session(website_session).unwrap().account,
+                project: visible_project,
+            })),
+            "{effects:?}"
+        );
+    }
+
+    #[test]
+    fn archived_projects_hide_sessions_and_restore_through_the_picker() {
+        let mut state = booted(100, 30);
+        let (website_session, website_project) = state
+            .model
+            .sessions()
+            .find(|meta| {
+                state
+                    .model
+                    .project(meta.project)
+                    .is_some_and(|project| project.name == "website")
+            })
+            .map(|meta| (meta.id, meta.project))
+            .unwrap();
+        assert!(rows(&state.sidebar, &state.model).contains(&Row::Project(website_project)));
+        update(&mut state, Action::SelectSession(website_session));
+
+        type_text(&mut state, "/archive-project");
+        press(&mut state, "enter");
+
+        assert!(!rows(&state.sidebar, &state.model).contains(&Row::Project(website_project)));
+        assert!(!rows(&state.sidebar, &state.model).contains(&Row::Session(website_session)));
+        assert!(!sessions_in_order(&state.sidebar, &state.model).contains(&website_session));
+        state.sidebar.by_account = true;
+        state.sidebar.shape_revision += 1;
+        assert!(!rows(&state.sidebar, &state.model).contains(&Row::Session(website_session)));
+        state.sidebar.by_account = false;
+        state.sidebar.shape_revision += 1;
+        assert!(state.prefs().archived_projects.contains(&website_project));
+        assert!(render(&state).contains("Archived project website."));
+
+        let prefs = state.prefs();
+        let mut restarted = booted(100, 30);
+        crate::sidebar::apply_prefs(&mut restarted.sidebar, &prefs);
+        assert!(
+            !rows(&restarted.sidebar, &restarted.model).contains(&Row::Project(website_project))
+        );
+
+        type_text(&mut state, "/archived-projects");
+        press(&mut state, "enter");
+        assert!(crate::picker::captures_input(&state.picker));
+        assert!(render(&state).contains("website"));
+        press(&mut state, "enter");
+
+        assert!(rows(&state.sidebar, &state.model).contains(&Row::Project(website_project)));
+        assert!(sessions_in_order(&state.sidebar, &state.model).contains(&website_session));
+        assert!(state.prefs().archived_projects.is_empty());
+        assert!(render(&state).contains("Unarchived project website."));
     }
 
     #[test]

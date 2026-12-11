@@ -94,6 +94,8 @@ pub struct Prefs {
     pub status_title: bool,
     pub side_chat_width: Option<u16>,
     pub collapsed_projects: Vec<ProjectId>,
+    pub pinned_projects: Vec<ProjectId>,
+    pub archived_projects: Vec<ProjectId>,
     pub pinned_sessions: Vec<SessionId>,
     pub snoozed_sessions: BTreeMap<SessionId, SnoozedSession>,
     pub sidebar_by_account: bool,
@@ -127,6 +129,8 @@ impl Default for Prefs {
             status_title: false,
             side_chat_width: None,
             collapsed_projects: Vec::new(),
+            pinned_projects: Vec::new(),
+            archived_projects: Vec::new(),
             pinned_sessions: Vec::new(),
             snoozed_sessions: BTreeMap::new(),
             sidebar_by_account: false,
@@ -205,6 +209,8 @@ mod tests {
             status_title: true,
             side_chat_width: Some(64),
             collapsed_projects: vec![ProjectId::from_u128(7)],
+            pinned_projects: vec![ProjectId::from_u128(8)],
+            archived_projects: vec![ProjectId::from_u128(12)],
             pinned_sessions: vec![SessionId::from_u128(11)],
             snoozed_sessions: BTreeMap::from([
                 (
