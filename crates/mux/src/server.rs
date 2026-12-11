@@ -2006,42 +2006,89 @@ struct PaneHandle {
 const OUTPUT_COMPRESSION_MIN_BYTES: usize = 64;
 const OUTPUT_ZSTD_MIN_BYTES: usize = 4096;
 
-std::thread_local! {
-    static OUTPUT_COMPRESSOR: std::cell::RefCell<(
-        Option<lz4_flex::block::CompressTable>,
-        Vec<u8>,
-    )> = const { std::cell::RefCell::new((None, Vec::new())) };
+const OUTPUT_COMPRESSION_POOL_SHARDS: usize = 4;
+
+struct Lz4CompressionState {
+    table: Option<lz4_flex::block::CompressTable>,
+    scratch: Vec<u8>,
+}
+
+static OUTPUT_LZ4_POOL: std::sync::OnceLock<Vec<Mutex<Lz4CompressionState>>> =
+    std::sync::OnceLock::new();
+static OUTPUT_LZ4_POOL_INDEX: AtomicUsize = AtomicUsize::new(0);
+
+fn output_lz4_pool() -> &'static [Mutex<Lz4CompressionState>] {
+    OUTPUT_LZ4_POOL.get_or_init(|| {
+        (0..OUTPUT_COMPRESSION_POOL_SHARDS)
+            .map(|_| {
+                Mutex::new(Lz4CompressionState {
+                    table: None,
+                    scratch: Vec::new(),
+                })
+            })
+            .collect()
+    })
 }
 
 fn with_compressed_block<T>(bytes: &[u8], use_compressed: impl FnOnce(&[u8]) -> T) -> Option<T> {
     if bytes.len() < OUTPUT_COMPRESSION_MIN_BYTES {
         return None;
     }
-    OUTPUT_COMPRESSOR.with(|compressor| {
-        let mut compressor = compressor.borrow_mut();
-        let (table, scratch) = &mut *compressor;
-        if table.is_none() {
-            *table = Some(lz4_flex::block::CompressTable::default());
+    let pool = output_lz4_pool();
+    for state in pool {
+        if let Ok(mut compressor) = state.try_lock() {
+            return compress_lz4_with_state(bytes, &mut compressor, use_compressed);
         }
-        let table = table.as_mut()?;
-        let required = 4 + lz4_flex::block::get_maximum_output_size(bytes.len());
-        if scratch.len() < required {
-            scratch.resize(required, 0);
-        }
-        scratch[..4].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
-        let compressed_len =
-            lz4_flex::block::compress_into_with_table(bytes, &mut scratch[4..required], table)
-                .ok()?;
-        let compressed_len = compressed_len + 4;
-        (compressed_len < bytes.len()).then(|| use_compressed(&scratch[..compressed_len]))
-    })
+    }
+    let index = OUTPUT_LZ4_POOL_INDEX.fetch_add(1, Ordering::Relaxed) % pool.len();
+    let mut compressor = pool[index].lock().unwrap();
+    compress_lz4_with_state(bytes, &mut compressor, use_compressed)
 }
 
-std::thread_local! {
-    static OUTPUT_ZSTD_COMPRESSOR: std::cell::RefCell<(
-        Option<zstd::bulk::Compressor<'static>>,
-        Vec<u8>,
-    )> = const { std::cell::RefCell::new((None, Vec::new())) };
+fn compress_lz4_with_state<T>(
+    bytes: &[u8],
+    compressor: &mut Lz4CompressionState,
+    use_compressed: impl FnOnce(&[u8]) -> T,
+) -> Option<T> {
+    if compressor.table.is_none() {
+        compressor.table = Some(lz4_flex::block::CompressTable::default());
+    }
+    let table = compressor.table.as_mut()?;
+    let required = 4 + lz4_flex::block::get_maximum_output_size(bytes.len());
+    if compressor.scratch.len() < required {
+        compressor.scratch.resize(required, 0);
+    }
+    compressor.scratch[..4].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
+    let compressed_len = lz4_flex::block::compress_into_with_table(
+        bytes,
+        &mut compressor.scratch[4..required],
+        table,
+    )
+    .ok()?;
+    let compressed_len = compressed_len + 4;
+    (compressed_len < bytes.len()).then(|| use_compressed(&compressor.scratch[..compressed_len]))
+}
+
+struct ZstdCompressionState {
+    compressor: Option<zstd::bulk::Compressor<'static>>,
+    scratch: Vec<u8>,
+}
+
+static OUTPUT_ZSTD_POOL: std::sync::OnceLock<Vec<Mutex<ZstdCompressionState>>> =
+    std::sync::OnceLock::new();
+static OUTPUT_ZSTD_POOL_INDEX: AtomicUsize = AtomicUsize::new(0);
+
+fn output_zstd_pool() -> &'static [Mutex<ZstdCompressionState>] {
+    OUTPUT_ZSTD_POOL.get_or_init(|| {
+        (0..OUTPUT_COMPRESSION_POOL_SHARDS)
+            .map(|_| {
+                Mutex::new(ZstdCompressionState {
+                    compressor: None,
+                    scratch: Vec::new(),
+                })
+            })
+            .collect()
+    })
 }
 
 fn with_compressed_zstd_block<T>(
@@ -2051,24 +2098,40 @@ fn with_compressed_zstd_block<T>(
     if bytes.len() < OUTPUT_COMPRESSION_MIN_BYTES {
         return None;
     }
-    OUTPUT_ZSTD_COMPRESSOR.with(|compressor_state| {
-        let mut compressor_state = compressor_state.borrow_mut();
-        let (compressor, scratch) = &mut *compressor_state;
-        if compressor.is_none() {
-            let mut new_compressor = zstd::bulk::Compressor::new(1).ok()?;
-            new_compressor
-                .set_parameter(zstd::zstd_safe::CParameter::WindowLog(16))
-                .ok()?;
-            *compressor = Some(new_compressor);
+    let pool = output_zstd_pool();
+    for state in pool {
+        if let Ok(mut compressor) = state.try_lock() {
+            return compress_zstd_with_state(bytes, &mut compressor, use_compressed);
         }
-        scratch.clear();
-        scratch.reserve(zstd::zstd_safe::compress_bound(bytes.len()));
-        compressor
-            .as_mut()?
-            .compress_to_buffer(bytes, scratch)
+    }
+    let index = OUTPUT_ZSTD_POOL_INDEX.fetch_add(1, Ordering::Relaxed) % pool.len();
+    let mut compressor = pool[index].lock().unwrap();
+    compress_zstd_with_state(bytes, &mut compressor, use_compressed)
+}
+
+fn compress_zstd_with_state<T>(
+    bytes: &[u8],
+    compressor_state: &mut ZstdCompressionState,
+    use_compressed: impl FnOnce(&[u8]) -> T,
+) -> Option<T> {
+    if compressor_state.compressor.is_none() {
+        let mut new_compressor = zstd::bulk::Compressor::new(1).ok()?;
+        new_compressor
+            .set_parameter(zstd::zstd_safe::CParameter::WindowLog(16))
             .ok()?;
-        (scratch.len() < bytes.len()).then(|| use_compressed(scratch))
-    })
+        compressor_state.compressor = Some(new_compressor);
+    }
+    compressor_state.scratch.clear();
+    compressor_state
+        .scratch
+        .reserve(zstd::zstd_safe::compress_bound(bytes.len()));
+    compressor_state
+        .compressor
+        .as_mut()?
+        .compress_to_buffer(bytes, &mut compressor_state.scratch)
+        .ok()?;
+    (compressor_state.scratch.len() < bytes.len())
+        .then(|| use_compressed(&compressor_state.scratch))
 }
 
 fn compressed_output_frame(kind: u8, payload: &Bytes, fallback: &Frame) -> Frame {
