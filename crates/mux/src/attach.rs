@@ -162,7 +162,9 @@ async fn attach_inner(
                 if changed.is_err() {
                     break;
                 }
-                if let Some(snapshot) = snapshots.borrow_and_update().clone() {
+                if reconnect_future.is_none()
+                    && let Some(snapshot) = snapshots.borrow_and_update().clone()
+                {
                     draw(&snapshot, latest.as_ref())?;
                     latest = Some(snapshot);
                 }

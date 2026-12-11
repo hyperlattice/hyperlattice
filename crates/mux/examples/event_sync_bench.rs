@@ -36,9 +36,7 @@ fn main() {
         let region = Region::new(GLOBAL);
         let mut entries = Vec::with_capacity(total_events);
         for index in 0..total_events {
-            let event = event(index, &session, &window, &panes);
-            let frame = encode_event(&event).unwrap();
-            entries.push((event, frame));
+            entries.push(event(index, &session, &window, &panes));
         }
         black_box(&entries);
         live_bytes(&region)

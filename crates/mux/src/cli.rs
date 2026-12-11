@@ -1233,31 +1233,27 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand, connection: ConnectionA
                     } else {
                         sync_latest_sequence(&event)
                     };
-                    if let Some(next_cursor) = next_cursor {
-                        cursor = Some(next_cursor);
-                        if let Some(store) = cursor_store.as_mut() {
-                            store.record(next_cursor)?;
-                        }
-                    }
                     if event.kind == "sync_reset" {
                         bail!("mux event journal no longer retains the requested cursor");
                     }
-                    if event.kind != kind
-                        || !event_id_matches(
+                    let matched = event.kind == kind
+                        && event_id_matches(
                             event.pane.as_ref().map(|id| id.as_str()),
                             options.pane.as_ref(),
                         )
-                        || !event_id_matches(
+                        && event_id_matches(
                             event.window.as_ref().map(|id| id.as_str()),
                             options.window.as_ref(),
-                        )
-                    {
+                        );
+                    if !matched {
+                        record_event_cursor(&mut cursor, &mut cursor_store, next_cursor)?;
                         continue;
                     }
+                    print_mux_event(&event, json)?;
+                    record_event_cursor(&mut cursor, &mut cursor_store, next_cursor)?;
                     if let Some(store) = cursor_store.as_mut() {
                         store.flush()?;
                     }
-                    print_mux_event(&event, json)?;
                     return Ok(true);
                 }
             };
@@ -1739,7 +1735,20 @@ impl EventCursorStore {
             file_name.to_string_lossy(),
             std::process::id()
         ));
-        std::fs::write(&temporary, format!("{sequence}\n")).map_err(|error| {
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).write(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&temporary).map_err(|error| {
+            eyre!(
+                "could not write mux event cursor {}: {error}",
+                temporary.display()
+            )
+        })?;
+        writeln!(file, "{sequence}").map_err(|error| {
             eyre!(
                 "could not write mux event cursor {}: {error}",
                 temporary.display()
@@ -1776,6 +1785,20 @@ fn event_cursor_state(
         .since_seq
         .or_else(|| store.as_ref().and_then(|store| store.cursor));
     Ok((store, cursor))
+}
+
+fn record_event_cursor(
+    cursor: &mut Option<u64>,
+    store: &mut Option<EventCursorStore>,
+    next_cursor: Option<u64>,
+) -> Result<()> {
+    if let Some(next_cursor) = next_cursor {
+        *cursor = Some(next_cursor);
+        if let Some(store) = store.as_mut() {
+            store.record(next_cursor)?;
+        }
+    }
+    Ok(())
 }
 
 async fn subscribe_event_stream(
@@ -1849,24 +1872,20 @@ async fn run_events_command(
             } else {
                 sync_latest_sequence(&event)
             };
-            if let Some(next_cursor) = next_cursor {
-                cursor = Some(next_cursor);
-                if let Some(store) = cursor_store.as_mut() {
-                    store.record(next_cursor)?;
-                }
-            }
-            if !event.kind.starts_with("sync_")
+            let filtered_out = !event.kind.starts_with("sync_")
                 && (!event_id_matches(
                     event.pane.as_ref().map(|id| id.as_str()),
                     options.pane.as_ref(),
                 ) || !event_id_matches(
                     event.window.as_ref().map(|id| id.as_str()),
                     options.window.as_ref(),
-                ))
-            {
+                ));
+            if filtered_out {
+                record_event_cursor(&mut cursor, &mut cursor_store, next_cursor)?;
                 continue;
             }
             print_mux_event(&event, options.json)?;
+            record_event_cursor(&mut cursor, &mut cursor_store, next_cursor)?;
         };
         print_mux_event(
             &sync_notice(
