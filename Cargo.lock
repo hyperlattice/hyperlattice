@@ -1187,6 +1187,7 @@ dependencies = [
  "toml",
  "unicode-normalization",
  "uuid",
+ "xxhash-rust",
 ]
 
 [[package]]
@@ -1331,6 +1332,7 @@ dependencies = [
  "arboard",
  "base64 0.23.1",
  "bytes",
+ "bincode",
  "chrono",
  "clap",
  "clap_complete",
@@ -1367,6 +1369,7 @@ dependencies = [
  "unicode-width",
  "uuid",
  "vt100",
+ "xxhash-rust",
 ]
 
 [[package]]

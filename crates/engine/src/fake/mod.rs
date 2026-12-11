@@ -482,6 +482,10 @@ impl World {
                     session: forked.id,
                     events: history,
                     complete: true,
+                    base_seq: 0,
+                    next_seq: 0,
+                    cursor_hash: 0,
+                    reset: true,
                 });
                 if let Some(usage) = self.tokens.get(&session).cloned() {
                     self.tokens.insert(forked.id, usage.clone());
@@ -527,6 +531,10 @@ impl World {
                     session: cloned.id,
                     events: history,
                     complete: true,
+                    base_seq: 0,
+                    next_seq: 0,
+                    cursor_hash: 0,
+                    reset: true,
                 });
                 if let Some(usage) = self.tokens.get(&session).cloned() {
                     self.tokens.insert(cloned.id, usage.clone());
@@ -560,6 +568,10 @@ impl World {
                     session: side.id,
                     events: history,
                     complete: true,
+                    base_seq: 0,
+                    next_seq: 0,
+                    cursor_hash: 0,
+                    reset: true,
                 });
             }
             EngineCommand::ChangeDirectory { session, cwd } => {
@@ -644,6 +656,10 @@ impl World {
                         session: switched.id,
                         events: history,
                         complete: true,
+                        base_seq: 0,
+                        next_seq: 0,
+                        cursor_hash: 0,
+                        reset: true,
                     });
                     if let Some(goal) = self.goals.get(&session).cloned() {
                         self.goals.insert(switched.id, goal.clone());
@@ -696,6 +712,10 @@ impl World {
                     session: session.id,
                     events,
                     complete: true,
+                    base_seq: 0,
+                    next_seq: 0,
+                    cursor_hash: 0,
+                    reset: true,
                 });
             }
             EngineCommand::SignOut { .. } => {
@@ -1030,6 +1050,32 @@ impl World {
                         session,
                         events,
                         complete: false,
+                        base_seq: 0,
+                        next_seq: 0,
+                        cursor_hash: 0,
+                        reset: true,
+                    });
+                }
+            }
+            EngineCommand::SyncFrom {
+                session,
+                after,
+                complete,
+                ..
+            } => {
+                if self.sessions.iter().any(|meta| meta.id == session) {
+                    let history = self.histories.get(&session).cloned().unwrap_or_default();
+                    let valid = after.seq as usize <= history.len();
+                    let base = if valid { after.seq as usize } else { 0 };
+                    let events = history[base..].to_vec();
+                    self.emit(EngineEvent::History {
+                        session,
+                        events,
+                        complete,
+                        base_seq: base as u64,
+                        next_seq: history.len() as u64,
+                        cursor_hash: 0,
+                        reset: !valid,
                     });
                 }
             }
@@ -1041,6 +1087,10 @@ impl World {
                         session,
                         events,
                         complete: true,
+                        base_seq: 0,
+                        next_seq: 0,
+                        cursor_hash: 0,
+                        reset: true,
                     });
                 }
             }
@@ -1052,6 +1102,10 @@ impl World {
                             session,
                             events,
                             complete: true,
+                            base_seq: 0,
+                            next_seq: 0,
+                            cursor_hash: 0,
+                            reset: true,
                         });
                     }
                 }
@@ -1063,6 +1117,10 @@ impl World {
                         session,
                         events,
                         complete: false,
+                        base_seq: 0,
+                        next_seq: 0,
+                        cursor_hash: 0,
+                        reset: true,
                     });
                 }
             }

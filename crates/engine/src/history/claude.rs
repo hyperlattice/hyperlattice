@@ -152,8 +152,43 @@ pub(super) fn load_light(path: &Path) -> Result<Builder, String> {
     ))
 }
 
+pub(super) fn build_since(
+    path: &Path,
+    start: u64,
+    tool_content: bool,
+    builder: Builder,
+) -> Result<(Builder, u64), String> {
+    let markers = &["\"user\"", "\"assistant\""];
+    let mut entries = Vec::new();
+    let end = if tool_content {
+        super::records_since::<Record>(
+            path,
+            start,
+            markers,
+            |_| None,
+            |record| {
+                entries.push(record);
+            },
+        )?
+    } else {
+        super::records_since::<LightRecord>(
+            path,
+            start,
+            markers,
+            super::strip_light_outputs,
+            |record| {
+                entries.push(record.0);
+            },
+        )?
+    };
+    Ok((build_with(entries, builder), end))
+}
+
 pub(super) fn build(entries: impl IntoIterator<Item = Record>) -> Builder {
-    let mut builder = Builder::default();
+    build_with(entries, Builder::default())
+}
+
+fn build_with(entries: impl IntoIterator<Item = Record>, mut builder: Builder) -> Builder {
     for mut entry in entries {
         if entry.sidechain || entry.meta {
             continue;

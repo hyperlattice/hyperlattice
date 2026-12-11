@@ -167,6 +167,12 @@ pub enum EngineCommand {
     LoadHistory {
         session: SessionId,
     },
+    SyncFrom {
+        session: SessionId,
+        after: HistoryCursor,
+        tool_content: bool,
+        complete: bool,
+    },
     LoadHistoryComplete {
         session: SessionId,
     },
@@ -235,6 +241,12 @@ pub enum Attachment {
     File(PathBuf),
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoryCursor {
+    pub seq: u64,
+    pub hash: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HistorySearchHit {
     pub session: SessionId,
@@ -299,6 +311,14 @@ pub enum EngineEvent {
         events: Vec<AgentEvent>,
         #[serde(default)]
         complete: bool,
+        #[serde(default)]
+        base_seq: u64,
+        #[serde(default)]
+        next_seq: u64,
+        #[serde(default)]
+        cursor_hash: u64,
+        #[serde(default)]
+        reset: bool,
     },
     HistoryError {
         session: SessionId,

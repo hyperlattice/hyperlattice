@@ -2631,6 +2631,10 @@ mod tests {
                     AgentEvent::TextDelta("newer answer".into()),
                 ],
                 complete: false,
+                base_seq: 0,
+                next_seq: 0,
+                cursor_hash: 0,
+                reset: true,
             }),
         );
         render(&state);
@@ -2649,6 +2653,10 @@ mod tests {
                     AgentEvent::TextDelta("newer answer".into()),
                 ],
                 complete: true,
+                base_seq: 0,
+                next_seq: 0,
+                cursor_hash: 0,
+                reset: true,
             }),
         );
         assert!(state.transcript.top.unwrap_or_default() > 0);
@@ -2672,6 +2680,10 @@ mod tests {
                     AgentEvent::TurnEnded(StopReason::EndTurn),
                 ],
                 complete: false,
+                base_seq: 0,
+                next_seq: 0,
+                cursor_hash: 0,
+                reset: true,
             }),
         );
         render(&state);
@@ -2709,6 +2721,10 @@ mod tests {
                     AgentEvent::TurnEnded(StopReason::EndTurn),
                 ],
                 complete: true,
+                base_seq: 0,
+                next_seq: 0,
+                cursor_hash: 0,
+                reset: true,
             }),
         );
         render(&state);

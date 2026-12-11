@@ -1,0 +1,92 @@
+use hl_core::HistoryCursor;
+use hl_engine::history::{Source, load_cached_page};
+use std::fmt::Write as _;
+use std::fs;
+use std::time::Instant;
+
+fn turn(index: usize, text: &str) -> String {
+    let mut out = String::new();
+    writeln!(
+        out,
+        "{{\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"question {index}\"}}]}}}}"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "{{\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{{\"type\":\"output_text\",\"text\":\"{text}\"}}]}}}}"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "{{\"type\":\"response_item\",\"payload\":{{\"type\":\"function_call\",\"call_id\":\"call-{index}\",\"name\":\"shell\",\"arguments\":\"{{\\\"command\\\":\\\"test\\\"}}\"}}}}"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "{{\"type\":\"response_item\",\"payload\":{{\"type\":\"function_call_output\",\"call_id\":\"call-{index}\",\"output\":\"{text}\"}}}}"
+    )
+    .unwrap();
+    out
+}
+
+fn peak_rss_kib() -> u64 {
+    fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|status| {
+            status.lines().find_map(|line| {
+                line.strip_prefix("VmHWM:")?
+                    .split_whitespace()
+                    .next()?
+                    .parse()
+                    .ok()
+            })
+        })
+        .unwrap_or(0)
+}
+
+fn main() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("incremental-rollout.jsonl");
+    let cache = root.path().join("cache");
+    let text = "answer `.repeat` output ".repeat(180);
+    let mut initial = String::new();
+    for index in 0..4000 {
+        initial.push_str(&turn(index, &text));
+    }
+    fs::write(&path, &initial).unwrap();
+    let source = Source::Codex(path.clone());
+
+    let warm_started = Instant::now();
+    let warm = load_cached_page(&source, &cache, true, None).unwrap();
+    println!(
+        "warm events={} elapsed_ms={:.3} peak_rss_mib={:.1}",
+        warm.events.len(),
+        warm_started.elapsed().as_secs_f64() * 1000.0,
+        peak_rss_kib() as f64 / 1024.0
+    );
+    let mut cursor = HistoryCursor {
+        seq: warm.next_seq,
+        hash: warm.cursor_hash,
+    };
+
+    for round in 0..5 {
+        let mut appended = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        use std::io::Write as _;
+        write!(appended, "{}", turn(4000 + round, &text)).unwrap();
+        drop(appended);
+        let started = Instant::now();
+        let page = load_cached_page(&source, &cache, true, Some(cursor)).unwrap();
+        println!(
+            "round={round} delta_events={} reset={} file_mib={:.1} elapsed_ms={:.3} peak_rss_mib={:.1}",
+            page.events.len(),
+            page.reset,
+            fs::metadata(&path).unwrap().len() as f64 / (1024.0 * 1024.0),
+            started.elapsed().as_secs_f64() * 1000.0,
+            peak_rss_kib() as f64 / 1024.0
+        );
+        cursor = HistoryCursor {
+            seq: page.next_seq,
+            hash: page.cursor_hash,
+        };
+    }
+}

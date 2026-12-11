@@ -7,12 +7,14 @@ use crate::agent::{
 use crate::history::{self, AccountRef, Found, Source, Stores};
 use crate::{acp, codex_app, spend};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
+#[cfg(test)]
+use hl_core::AgentEvent;
 use hl_core::{
-    AccountId, AccountSlot, AgentEvent, Capabilities, EngineCommand, EngineEvent, HistorySearchHit,
-    LoginMethod, McpServerStatus, McpState, ModeInfo, ModelInfo, NativeLaunch, Notice, NoticeLevel,
-    Project, ProjectId, PromptCommand, ProviderId, RevertScope, SessionConfig, SessionGoal,
-    SessionId, SessionMeta, SessionSetting, SessionStatus, SlashCommand, Snapshot, TokenSpend,
-    UsageState,
+    AccountId, AccountSlot, Capabilities, EngineCommand, EngineEvent, HistoryCursor,
+    HistorySearchHit, LoginMethod, McpServerStatus, McpState, ModeInfo, ModelInfo, NativeLaunch,
+    Notice, NoticeLevel, Project, ProjectId, PromptCommand, ProviderId, RevertScope, SessionConfig,
+    SessionGoal, SessionId, SessionMeta, SessionSetting, SessionStatus, SlashCommand, Snapshot,
+    TokenSpend, UsageState,
 };
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -152,7 +154,7 @@ struct Swap {
 enum Job {
     Reading(AccountId, u64, Result<Reading, Failure>),
     Login(AccountId, bool, Result<(), &'static str>),
-    History(SessionId, u64, Result<Vec<AgentEvent>, String>, bool),
+    History(SessionId, u64, Result<history::HistoryPage, String>, bool),
     HistoryBatchComplete,
     HistoryCounts(Vec<(SessionId, Result<usize, String>)>),
     PromptCommands(SessionId, Vec<PromptCommand>),
@@ -180,6 +182,7 @@ struct HistoryLoadOptions {
     tool_content: bool,
     prompt_commands: bool,
     complete: bool,
+    after: Option<HistoryCursor>,
 }
 
 struct Live {
@@ -1182,6 +1185,10 @@ impl Live {
                     session: id,
                     events,
                     complete: true,
+                    base_seq: 0,
+                    next_seq: 0,
+                    cursor_hash: 0,
+                    reset: true,
                 });
             }
             EngineCommand::AddAccount {
@@ -1285,6 +1292,25 @@ impl Live {
             }
             EngineCommand::RefreshPromptCommands { session } => self.emit_prompt_commands(session),
             EngineCommand::LoadHistory { session } => self.load_history(session, None),
+            EngineCommand::SyncFrom {
+                session,
+                after,
+                tool_content,
+                complete,
+            } => {
+                self.load_history_inner(
+                    session,
+                    HistoryLoadOptions {
+                        truncate_turn: None,
+                        query: None,
+                        cache_events: true,
+                        tool_content,
+                        prompt_commands: false,
+                        complete,
+                        after: Some(after),
+                    },
+                );
+            }
             EngineCommand::LoadHistoryComplete { session } => {
                 self.load_history_inner(
                     session,
@@ -1295,6 +1321,7 @@ impl Live {
                         tool_content: true,
                         prompt_commands: false,
                         complete: true,
+                        after: None,
                     },
                 );
             }
@@ -1311,6 +1338,7 @@ impl Live {
                         tool_content,
                         prompt_commands: false,
                         complete: true,
+                        after: None,
                     },
                 );
             }
@@ -1683,6 +1711,7 @@ impl Live {
                 tool_content: true,
                 prompt_commands: true,
                 complete: false,
+                after: None,
             },
         );
     }
@@ -1697,6 +1726,7 @@ impl Live {
                 tool_content: true,
                 prompt_commands: true,
                 complete: false,
+                after: None,
             },
         );
     }
@@ -1709,6 +1739,7 @@ impl Live {
             tool_content,
             prompt_commands,
             complete,
+            after,
         } = options;
         if prompt_commands {
             self.emit_prompt_commands(session);
@@ -1742,27 +1773,46 @@ impl Live {
                                     == Some(false)
                             });
                         if skip {
-                            Ok(Vec::new())
+                            Ok(history::HistoryPage {
+                                base_seq: 0,
+                                events: Vec::new(),
+                                next_seq: 0,
+                                cursor_hash: 0,
+                                reset: true,
+                            })
                         } else if cache_events || cache_fresh {
-                            if complete {
-                                history::load_cached_complete(&source, &cache_dir, tool_content)
-                            } else {
-                                history::load_cached(&source, &cache_dir)
-                            }
-                        } else if complete {
-                            history::load_complete(&source, tool_content)
-                        } else if tool_content {
-                            history::load(&source)
+                            history::load_cached_page(&source, &cache_dir, tool_content, after)
                         } else {
-                            history::load_without_tool_outputs(&source)
+                            let events = if complete {
+                                history::load_complete(&source, tool_content)
+                            } else if tool_content {
+                                history::load(&source)
+                            } else {
+                                history::load_without_tool_outputs(&source)
+                            };
+                            events.map(|events| history::HistoryPage {
+                                base_seq: 0,
+                                events,
+                                next_seq: 0,
+                                cursor_hash: 0,
+                                reset: true,
+                            })
                         }
                     })
                     .await
                     .unwrap_or_else(|_| Err("Could not read the session".into()))
-                    .map(|events| {
-                        cutoff
-                            .map(|turn| history::truncate(&events, turn))
-                            .unwrap_or(events)
+                    .map(|mut page| {
+                        if let Some(turn) = cutoff {
+                            page.events = history::truncate(&page.events, turn);
+                            page.base_seq = 0;
+                            page.next_seq = 0;
+                            page.cursor_hash = 0;
+                            page.reset = true;
+                        }
+                        if !complete {
+                            page = history::bounded_history_page(page);
+                        }
+                        page
                     });
                     Job::History(session, generation, result, complete)
                 });
@@ -1771,6 +1821,10 @@ impl Live {
                 session,
                 events: Vec::new(),
                 complete: true,
+                base_seq: 0,
+                next_seq: 0,
+                cursor_hash: 0,
+                reset: true,
             }),
             None => {}
         }
@@ -1811,6 +1865,10 @@ impl Live {
                                 session,
                                 events,
                                 complete: true,
+                                base_seq: 0,
+                                next_seq: 0,
+                                cursor_hash: 0,
+                                reset: true,
                             },
                             Err(error) => EngineEvent::HistoryError { session, error },
                         };
@@ -2729,10 +2787,14 @@ impl Live {
                     return;
                 }
                 match result {
-                    Ok(events) => self.emit(EngineEvent::History {
+                    Ok(page) => self.emit(EngineEvent::History {
                         session,
-                        events,
+                        events: page.events,
                         complete,
+                        base_seq: page.base_seq,
+                        next_seq: page.next_seq,
+                        cursor_hash: page.cursor_hash,
+                        reset: page.reset,
                     }),
                     Err(error) => {
                         self.emit(EngineEvent::HistoryError {
@@ -3352,7 +3414,13 @@ mod tests {
         live.complete(Job::History(
             session,
             1,
-            Ok(vec![AgentEvent::UserMessage("stale".into())]),
+            Ok(history::HistoryPage {
+                base_seq: 0,
+                events: vec![AgentEvent::UserMessage("stale".into())],
+                next_seq: 1,
+                cursor_hash: 1,
+                reset: true,
+            }),
             false,
         ));
         assert!(events.try_recv().is_err());
@@ -3360,7 +3428,13 @@ mod tests {
         live.complete(Job::History(
             session,
             2,
-            Ok(vec![AgentEvent::UserMessage("fresh".into())]),
+            Ok(history::HistoryPage {
+                base_seq: 0,
+                events: vec![AgentEvent::UserMessage("fresh".into())],
+                next_seq: 1,
+                cursor_hash: 1,
+                reset: true,
+            }),
             false,
         ));
         assert!(matches!(
@@ -3382,6 +3456,114 @@ mod tests {
             Ok(EngineEvent::HistoryError { session: got, error })
                 if got == session && error == "read failed"
         ));
+    }
+
+    #[tokio::test]
+    async fn sync_from_returns_only_appended_history_events() {
+        let (_data, mut live, mut events, _notices) =
+            test_live(mock_connector(Vec::new(), |_, _| async move {}));
+        let dir = tempfile::tempdir().unwrap();
+        let transcript = dir.path().join("chat.jsonl");
+        let turn = |index: usize| {
+            format!(
+                concat!(
+                    "{{\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"question {index}\"}}]}}}}\n",
+                    "{{\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{{\"type\":\"output_text\",\"text\":\"answer {index}\"}}]}}}}\n"
+                ),
+                index = index
+            )
+        };
+        std::fs::write(&transcript, turn(0)).unwrap();
+        let session = SessionId::random();
+        let account = AccountSlot::CodexMain.id();
+        live.sessions.insert(
+            session,
+            Entry {
+                meta: SessionMeta {
+                    id: session,
+                    account,
+                    project: ProjectId::random(),
+                    title: "sync".into(),
+                    cwd: dir.path().to_owned(),
+                    branch: None,
+                    updated_at: Utc::now(),
+                    archived: false,
+                    worktree: false,
+                    parent: None,
+                },
+                account,
+                native: None,
+                source: Some(Source::Codex(transcript.clone())),
+                fork: None,
+                history_cutoff: None,
+            },
+        );
+
+        live.handle(EngineCommand::LoadHistory { session });
+        while let Some(job) = live.tasks.join_next().await {
+            live.complete(job.unwrap());
+        }
+        let first = loop {
+            match events.try_recv() {
+                Ok(EngineEvent::History {
+                    events: items,
+                    next_seq,
+                    cursor_hash,
+                    reset,
+                    ..
+                }) => break (items, next_seq, cursor_hash, reset),
+                Ok(_) => continue,
+                Err(error) => panic!("missing initial history: {error}"),
+            }
+        };
+        assert!(first.3);
+        assert_ne!(first.2, 0);
+
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&transcript)
+            .unwrap();
+        write!(file, "{}", turn(1)).unwrap();
+        drop(file);
+        live.handle(EngineCommand::SyncFrom {
+            session,
+            after: HistoryCursor {
+                seq: first.1,
+                hash: first.2,
+            },
+            tool_content: true,
+            complete: false,
+        });
+        while let Some(job) = live.tasks.join_next().await {
+            live.complete(job.unwrap());
+        }
+        let second = loop {
+            match events.try_recv() {
+                Ok(EngineEvent::History {
+                    events: items,
+                    base_seq,
+                    next_seq,
+                    reset,
+                    ..
+                }) => break (items, base_seq, next_seq, reset),
+                Ok(_) => continue,
+                Err(error) => panic!("missing history delta: {error}"),
+            }
+        };
+        assert!(!second.3);
+        assert_eq!(second.1, first.1);
+        assert!(second.2 > first.1);
+        assert!(
+            second.0.iter().any(
+                |event| matches!(event, AgentEvent::UserMessage(text) if text == "question 1")
+            )
+        );
+        assert!(
+            !second.0.iter().any(
+                |event| matches!(event, AgentEvent::UserMessage(text) if text == "question 0")
+            )
+        );
     }
 
     #[tokio::test]

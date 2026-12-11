@@ -1019,6 +1019,13 @@ fn retarget(state: &mut AppState, target: Option<terminal::PaneId>) -> Vec<Actio
             actions.push(Action::Effect(Effect::Engine(EngineCommand::LoadHistory {
                 session,
             })));
+        } else if let Some(after) = state.model.history_cursor(session) {
+            actions.push(Action::Effect(Effect::Engine(EngineCommand::SyncFrom {
+                session,
+                after,
+                tool_content: true,
+                complete: state.history_complete.contains(&session),
+            })));
         }
     }
     actions
@@ -2096,6 +2103,13 @@ fn select_session(state: &mut AppState, session: SessionId) -> Vec<Action> {
     if !state.model.transcripts.contains_key(&session) {
         actions.push(Action::Effect(Effect::Engine(EngineCommand::LoadHistory {
             session,
+        })));
+    } else if let Some(after) = state.model.history_cursor(session) {
+        actions.push(Action::Effect(Effect::Engine(EngineCommand::SyncFrom {
+            session,
+            after,
+            tool_content: true,
+            complete: state.history_complete.contains(&session),
         })));
     }
     actions
@@ -5374,6 +5388,10 @@ mod tests {
                 session,
                 events: vec![AgentEvent::UserMessage("recent".into())],
                 complete: false,
+                base_seq: 0,
+                next_seq: 0,
+                cursor_hash: 0,
+                reset: true,
             }),
         );
 
@@ -6649,6 +6667,10 @@ mod tests {
                     AgentEvent::TextDelta("old output".into()),
                 ],
                 complete: true,
+                base_seq: 0,
+                next_seq: 0,
+                cursor_hash: 0,
+                reset: true,
             }),
         );
         assert!(!effects.contains(&Effect::SavePrefs));
@@ -7192,6 +7214,10 @@ mod tests {
                     AgentEvent::TurnEnded(StopReason::EndTurn),
                 ],
                 complete: true,
+                base_seq: 0,
+                next_seq: 0,
+                cursor_hash: 0,
+                reset: true,
             }),
         );
         let draft = composer::draft_text(&state.composer).expect("recalled draft");
