@@ -247,7 +247,8 @@ pub enum MuxCommand {
         #[arg(
             long,
             value_name = "SEQ",
-            help = "Replay journal events after this sequence before streaming live events"
+            value_parser = parse_since_seq,
+            help = "Replay journal events after SEQ, or start at the live tail with 'latest'"
         )]
         since_seq: Option<u64>,
         #[arg(
@@ -278,7 +279,8 @@ pub enum MuxCommand {
         #[arg(
             long,
             value_name = "SEQ",
-            help = "Replay journal events after this sequence while waiting"
+            value_parser = parse_since_seq,
+            help = "Replay journal events after SEQ, or start at the live tail with 'latest'"
         )]
         since_seq: Option<u64>,
         #[arg(
@@ -1226,7 +1228,7 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand, connection: ConnectionA
                 require_capability(&client, "event_sync").await?;
             }
             let timeout_ms = timeout.as_deref().map(parse_duration_ms).transpose()?;
-            let options = EventsCommandOptions {
+            let mut options = EventsCommandOptions {
                 session,
                 pane,
                 window,
@@ -1236,6 +1238,7 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand, connection: ConnectionA
                 cursor_file,
                 json,
             };
+            resolve_latest_event_cursor(&client, &mut options).await?;
             let (mut cursor_store, mut cursor) = event_cursor_state(&options)?;
             let mut _client = Arc::clone(&client);
             let mut events = subscribe_event_stream(&_client, &options, cursor).await?;
@@ -1693,6 +1696,8 @@ async fn run_attach_command(
     attach::attach_reconnecting(initial_client, session, reconnect).await
 }
 
+const EVENT_SEQUENCE_LATEST_REQUEST: u64 = u64::MAX;
+
 struct EventsCommandOptions {
     session: Option<String>,
     pane: Option<String>,
@@ -1702,6 +1707,32 @@ struct EventsCommandOptions {
     since_seq: Option<u64>,
     cursor_file: Option<PathBuf>,
     json: bool,
+}
+
+fn parse_since_seq(value: &str) -> Result<u64, String> {
+    if value == "latest" {
+        return Ok(EVENT_SEQUENCE_LATEST_REQUEST);
+    }
+    value
+        .parse::<u64>()
+        .map_err(|_| "event sequence must be a nonnegative integer or 'latest'".into())
+}
+
+async fn resolve_latest_event_cursor(
+    client: &MuxClient,
+    options: &mut EventsCommandOptions,
+) -> Result<()> {
+    if options.since_seq != Some(EVENT_SEQUENCE_LATEST_REQUEST) {
+        return Ok(());
+    }
+    let Response::ServerStatus(status) = client.request(Request::ServerStatus).await? else {
+        bail!("unexpected mux response");
+    };
+    let journal = status
+        .event_journal
+        .ok_or_else(|| eyre!("mux server does not report an event journal"))?;
+    options.since_seq = Some(journal.latest_sequence);
+    Ok(())
 }
 
 fn sync_notice(kind: &str, data: serde_json::Value) -> crate::model::Event {
@@ -1907,9 +1938,10 @@ async fn run_events_command(
     root: &Path,
     connection: &ConnectionArgs,
     initial_client: Arc<MuxClient>,
-    options: EventsCommandOptions,
+    mut options: EventsCommandOptions,
 ) -> Result<()> {
     let mut _client = initial_client;
+    resolve_latest_event_cursor(&_client, &mut options).await?;
     let (mut cursor_store, mut cursor) = event_cursor_state(&options)?;
     let mut events = subscribe_event_stream(&_client, &options, cursor).await?;
     let mut cursor_flush = tokio::time::interval(std::time::Duration::from_millis(50));
@@ -2623,6 +2655,15 @@ mod tests {
     use std::time::{Duration, Instant};
 
     #[test]
+    fn since_seq_accepts_numbers_and_latest() {
+        assert_eq!(parse_since_seq("0"), Ok(0));
+        assert_eq!(parse_since_seq("42"), Ok(42));
+        assert_eq!(parse_since_seq("latest"), Ok(EVENT_SEQUENCE_LATEST_REQUEST));
+        assert!(parse_since_seq("-1").is_err());
+        assert!(parse_since_seq("next").is_err());
+    }
+
+    #[test]
     fn event_cursor_store_round_trips_without_moving_backwards() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("events.cursor");
@@ -2636,6 +2677,79 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "8\n");
         let reopened = EventCursorStore::open(path).unwrap();
         assert_eq!(reopened.cursor, Some(8));
+    }
+
+    #[tokio::test]
+    async fn latest_event_cursor_resolves_to_the_journal_tail() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_path_buf();
+        tokio::spawn(run_server(root.clone(), 100));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let client = loop {
+            if let Ok(client) = MuxClient::connect_root(&root, false).await {
+                break client;
+            }
+            assert!(Instant::now() < deadline, "server did not start");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        client
+            .request(Request::NewSession {
+                label: Some("latest-cursor".into()),
+                window_label: None,
+                spawn: SpawnRequest {
+                    argv: vec!["/bin/sh".into()],
+                    cwd: None,
+                    keep_open: false,
+                    resume: false,
+                    shell: None,
+                    shell_none: true,
+                    interactive: false,
+                    env: Vec::new(),
+                    label: None,
+                    scrollback: None,
+                    rows: None,
+                    cols: None,
+                    stream_output: false,
+                },
+            })
+            .await
+            .unwrap();
+        let mut options = EventsCommandOptions {
+            session: None,
+            pane: None,
+            window: None,
+            all: false,
+            kinds: Vec::new(),
+            since_seq: Some(EVENT_SEQUENCE_LATEST_REQUEST),
+            cursor_file: None,
+            json: true,
+        };
+        resolve_latest_event_cursor(&client, &mut options)
+            .await
+            .unwrap();
+        let cursor = options.since_seq.unwrap();
+        assert!(cursor > 0);
+        assert!(cursor < EVENT_SEQUENCE_LATEST_REQUEST);
+
+        let mut events = client.events();
+        client
+            .request(Request::SubscribeEvents {
+                session: None,
+                pane: None,
+                window: None,
+                all: false,
+                kinds: Vec::new(),
+                since_seq: Some(cursor),
+            })
+            .await
+            .unwrap();
+        let event = tokio::time::timeout(Duration::from_secs(2), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(event.kind, "sync_caught_up");
+        assert_eq!(event.data["replayed"], serde_json::json!(0));
+        assert_eq!(event.data["reset"], serde_json::json!(false));
     }
 
     #[tokio::test]
