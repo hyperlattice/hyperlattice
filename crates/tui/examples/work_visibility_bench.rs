@@ -58,6 +58,7 @@ fn make_state(
         cursor_hash: 0,
         reset: true,
         speculative_tail: false,
+        has_more: false,
     });
     assert_eq!(
         state.model.transcripts[&session].items.len(),

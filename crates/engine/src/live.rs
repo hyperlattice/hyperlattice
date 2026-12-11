@@ -184,6 +184,7 @@ struct HistoryLoadOptions {
     prompt_commands: bool,
     complete: bool,
     after: Option<HistoryCursor>,
+    limit: u32,
     before: Option<(u64, usize)>,
 }
 
@@ -1192,6 +1193,7 @@ impl Live {
                     cursor_hash: 0,
                     reset: true,
                     speculative_tail: false,
+                    has_more: false,
                 });
             }
             EngineCommand::AddAccount {
@@ -1298,6 +1300,7 @@ impl Live {
             EngineCommand::SyncFrom {
                 session,
                 after,
+                limit,
                 tool_content,
                 complete,
             } => {
@@ -1311,6 +1314,7 @@ impl Live {
                         prompt_commands: false,
                         complete,
                         after: Some(after),
+                        limit,
                         before: None,
                     },
                 );
@@ -1333,6 +1337,7 @@ impl Live {
                         prompt_commands: false,
                         complete,
                         after: Some(after),
+                        limit,
                         before: Some((before_seq, limit as usize)),
                     },
                 );
@@ -1348,6 +1353,7 @@ impl Live {
                         prompt_commands: false,
                         complete: true,
                         after: None,
+                        limit: 0,
                         before: None,
                     },
                 );
@@ -1366,6 +1372,7 @@ impl Live {
                         prompt_commands: false,
                         complete: true,
                         after: None,
+                        limit: 0,
                         before: None,
                     },
                 );
@@ -1740,6 +1747,7 @@ impl Live {
                 prompt_commands: true,
                 complete: false,
                 after: None,
+                limit: 0,
                 before: None,
             },
         );
@@ -1756,6 +1764,7 @@ impl Live {
                 prompt_commands: true,
                 complete: false,
                 after: None,
+                limit: 0,
                 before: None,
             },
         );
@@ -1770,6 +1779,7 @@ impl Live {
             prompt_commands,
             complete,
             after,
+            limit,
             before,
         } = options;
         if prompt_commands {
@@ -1811,6 +1821,7 @@ impl Live {
                                 cursor_hash: 0,
                                 reset: true,
                                 speculative_tail: false,
+                                has_more: false,
                             })
                         } else if cache_fresh
                             || (cache_events
@@ -1831,6 +1842,14 @@ impl Live {
                                     before_seq,
                                     limit,
                                 )
+                            } else if let Some(after) = after {
+                                history::load_cached_forward_page(
+                                    &source,
+                                    &cache_dir,
+                                    tool_content,
+                                    after,
+                                    limit,
+                                )
                             } else {
                                 history::load_cached_page(&source, &cache_dir, tool_content, after)
                             }
@@ -1849,6 +1868,7 @@ impl Live {
                                 cursor_hash: 0,
                                 reset: true,
                                 speculative_tail: false,
+                                has_more: false,
                             })
                         }
                     })
@@ -1880,6 +1900,7 @@ impl Live {
                 cursor_hash: 0,
                 reset: true,
                 speculative_tail: false,
+                has_more: false,
             }),
             None => {}
         }
@@ -1925,6 +1946,7 @@ impl Live {
                                 cursor_hash: 0,
                                 reset: true,
                                 speculative_tail: false,
+                                has_more: false,
                             },
                             Err(error) => EngineEvent::HistoryError { session, error },
                         };
@@ -2874,6 +2896,7 @@ impl Live {
                         cursor_hash: page.cursor_hash,
                         reset: page.reset,
                         speculative_tail: page.speculative_tail,
+                        has_more: page.has_more,
                     }),
                     Err(error) => {
                         self.emit(EngineEvent::HistoryError {
@@ -2900,6 +2923,7 @@ impl Live {
                         cursor_hash: page.cursor_hash,
                         reset: true,
                         speculative_tail: page.speculative_tail,
+                        has_more: false,
                     });
                 }
             }
@@ -3519,6 +3543,7 @@ mod tests {
                 cursor_hash: 1,
                 reset: true,
                 speculative_tail: false,
+                has_more: false,
             }),
             false,
         ));
@@ -3534,6 +3559,7 @@ mod tests {
                 cursor_hash: 1,
                 reset: true,
                 speculative_tail: false,
+                has_more: false,
             }),
             false,
         ));
@@ -3648,6 +3674,7 @@ mod tests {
                 seq: first.1,
                 hash: first.2,
             },
+            limit: 0,
             tool_content: true,
             complete: false,
         });

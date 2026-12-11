@@ -1023,6 +1023,7 @@ fn retarget(state: &mut AppState, target: Option<terminal::PaneId>) -> Vec<Actio
             actions.push(Action::Effect(Effect::Engine(EngineCommand::SyncFrom {
                 session,
                 after,
+                limit: 600,
                 tool_content: true,
                 complete: state.history_complete.contains(&session),
             })));
@@ -1712,6 +1713,14 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
             .map_or_else(|| "A session".to_owned(), |meta| meta.title.clone())
     };
     let mut touches_active = false;
+    let continue_sync = match &event {
+        EngineEvent::History {
+            session,
+            has_more: true,
+            ..
+        } => Some(*session),
+        _ => None,
+    };
     match &event {
         EngineEvent::Notice(notice) => follow_ups.push(Action::Notify(notice.clone())),
         EngineEvent::Launch(launch) => {
@@ -1965,6 +1974,17 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
         )
         || matches!(&event, EngineEvent::SessionUpserted(meta) if meta.archived);
     state.model.apply(event);
+    if let Some(session) = continue_sync
+        && let Some(after) = state.model.history_cursor(session)
+    {
+        follow_ups.push(Action::Effect(Effect::Engine(EngineCommand::SyncFrom {
+            session,
+            after,
+            limit: 600,
+            tool_content: true,
+            complete: state.history_complete.contains(&session),
+        })));
+    }
     if let Some((session, _)) = state.model.take_history_prepend()
         && active == Some(session)
     {
@@ -2115,6 +2135,7 @@ fn select_session(state: &mut AppState, session: SessionId) -> Vec<Action> {
         actions.push(Action::Effect(Effect::Engine(EngineCommand::SyncFrom {
             session,
             after,
+            limit: 600,
             tool_content: true,
             complete: state.history_complete.contains(&session),
         })));
@@ -5400,6 +5421,7 @@ mod tests {
                 cursor_hash: 0,
                 reset: true,
                 speculative_tail: false,
+                has_more: false,
             }),
         );
 
@@ -5425,6 +5447,49 @@ mod tests {
     }
 
     #[test]
+    fn partial_forward_sync_requests_the_next_chunk() {
+        let mut state = booted(100, 30);
+        let session = state.model.active.expect("active session");
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::History {
+                session,
+                events: vec![AgentEvent::UserMessage("first".into())],
+                complete: false,
+                base_seq: 0,
+                next_seq: 1,
+                cursor_hash: 11,
+                reset: true,
+                speculative_tail: false,
+                has_more: false,
+            }),
+        );
+        let effects = update(
+            &mut state,
+            Action::Engine(EngineEvent::History {
+                session,
+                events: vec![AgentEvent::UserMessage("second".into())],
+                complete: false,
+                base_seq: 1,
+                next_seq: 2,
+                cursor_hash: 22,
+                reset: false,
+                speculative_tail: false,
+                has_more: true,
+            }),
+        );
+        assert!(effects.iter().any(|effect| matches!(
+            effect,
+            Effect::Engine(EngineCommand::SyncFrom {
+                session: requested,
+                after: hl_core::HistoryCursor { seq: 2, hash: 22 },
+                limit: 600,
+                ..
+            }) if *requested == session
+        )));
+    }
+
+    #[test]
     fn scrolling_to_the_top_uses_chunked_sync_when_a_cursor_is_available() {
         let mut state = booted(100, 30);
         let session = state.model.active.expect("active session");
@@ -5440,6 +5505,7 @@ mod tests {
                 cursor_hash: 22,
                 reset: true,
                 speculative_tail: false,
+                has_more: false,
             }),
         );
 
@@ -6715,6 +6781,7 @@ mod tests {
                 cursor_hash: 0,
                 reset: true,
                 speculative_tail: false,
+                has_more: false,
             }),
         );
         assert!(!effects.contains(&Effect::SavePrefs));
@@ -7263,6 +7330,7 @@ mod tests {
                 cursor_hash: 0,
                 reset: true,
                 speculative_tail: false,
+                has_more: false,
             }),
         );
         let draft = composer::draft_text(&state.composer).expect("recalled draft");

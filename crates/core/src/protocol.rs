@@ -170,6 +170,7 @@ pub enum EngineCommand {
     SyncFrom {
         session: SessionId,
         after: HistoryCursor,
+        limit: u32,
         tool_content: bool,
         complete: bool,
     },
@@ -341,6 +342,8 @@ pub enum EngineEvent {
         /// rather than a durable event counted by `next_seq`.
         #[serde(default)]
         speculative_tail: bool,
+        #[serde(default)]
+        has_more: bool,
     },
     HistoryError {
         session: SessionId,

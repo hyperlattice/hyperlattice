@@ -1,5 +1,7 @@
 use hl_core::HistoryCursor;
-use hl_engine::history::{Source, load_cached_page, load_cached_range_page};
+use hl_engine::history::{
+    Source, load_cached_forward_page, load_cached_page, load_cached_range_page,
+};
 use stats_alloc::{INSTRUMENTED_SYSTEM, Region};
 use std::fmt::Write as _;
 use std::fs;
@@ -57,6 +59,10 @@ fn main() {
         .nth(2)
         .and_then(|value| value.parse().ok())
         .unwrap_or(5);
+    let catchup_turns = std::env::args()
+        .nth(3)
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(100);
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("incremental-rollout.jsonl");
     let cache = root.path().join("cache");
@@ -66,6 +72,7 @@ fn main() {
         initial.push_str(&turn(index, &text));
     }
     fs::write(&path, &initial).unwrap();
+    drop(initial);
     let source = Source::Codex(path.clone());
 
     let warm_started = Instant::now();
@@ -114,6 +121,42 @@ fn main() {
         noop.events.len(),
         started.elapsed().as_secs_f64() * 1000.0,
         noop_allocated as f64 / 1024.0
+    );
+
+    let mut catchup = String::new();
+    for index in 0..catchup_turns {
+        catchup.push_str(&turn(turns + rounds + index, &text));
+    }
+    let mut appended = fs::OpenOptions::new().append(true).open(&path).unwrap();
+    use std::io::Write as _;
+    write!(appended, "{catchup}").unwrap();
+    drop(appended);
+    drop(catchup);
+    let started = Instant::now();
+    let region = Region::new(GLOBAL);
+    let catchup_page = load_cached_forward_page(&source, &cache, true, cursor, 600).unwrap();
+    let catchup_allocated = region.change().bytes_allocated;
+    println!(
+        "catchup events={} has_more={} elapsed_ms={:.3} allocated_mib={:.2}",
+        catchup_page.events.len(),
+        catchup_page.has_more,
+        started.elapsed().as_secs_f64() * 1000.0,
+        catchup_allocated as f64 / (1024.0 * 1024.0)
+    );
+    cursor = HistoryCursor {
+        seq: catchup_page.next_seq,
+        hash: catchup_page.cursor_hash,
+    };
+
+    let started = Instant::now();
+    let region = Region::new(GLOBAL);
+    let continuation = load_cached_page(&source, &cache, true, Some(cursor)).unwrap();
+    let continuation_allocated = region.change().bytes_allocated;
+    println!(
+        "continuation_sync delta_events={} elapsed_ms={:.3} allocated_kib={:.1}",
+        continuation.events.len(),
+        started.elapsed().as_secs_f64() * 1000.0,
+        continuation_allocated as f64 / 1024.0
     );
 
     let started = Instant::now();

@@ -80,6 +80,7 @@ impl Fixture {
                     cursor_hash: 0,
                     reset: true,
                     speculative_tail: false,
+                    has_more: false,
                 }),
         );
         events.extend(

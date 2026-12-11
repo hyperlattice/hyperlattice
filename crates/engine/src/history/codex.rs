@@ -208,82 +208,86 @@ pub(super) fn load_light(path: &Path) -> Result<Builder, String> {
     ))
 }
 
-pub(super) fn build_since(
+pub(super) fn build(entries: impl IntoIterator<Item = Record>) -> Builder {
+    build_with(entries, Builder::default())
+}
+
+fn apply_record(builder: &mut Builder, entry: Record) {
+    if entry.kind.as_deref() != Some("response_item") {
+        return;
+    }
+    let Some(item) = entry.payload else {
+        return;
+    };
+    let call = item.call_id.as_deref().unwrap_or_default();
+    match item.kind.as_deref().unwrap_or_default() {
+        "message" => match item.role.as_deref() {
+            Some("user") => {
+                let content = &item.content;
+                if user_text(&content.text).is_some() {
+                    builder.user(&content.text);
+                } else if content.attachment {
+                    builder.user("[attachment]");
+                }
+            }
+            Some("assistant") => builder.assistant(&item.content.text),
+            _ => {}
+        },
+        "reasoning" => builder.thought(&item.summary.text),
+        "function_call" => builder.tool(
+            call,
+            item.name.as_deref().unwrap_or("tool"),
+            &item.arguments,
+        ),
+        "custom_tool_call" => {
+            builder.tool(call, item.name.as_deref().unwrap_or("tool"), &item.input)
+        }
+        "local_shell_call" => builder.tool(call, "shell", &item.action),
+        "web_search_call" => builder.tool(call, "web search", &item.action),
+        "function_call_output" | "custom_tool_call_output" => {
+            builder.output_clipped(call, item.output.0);
+        }
+        _ => {}
+    }
+}
+
+fn build_with(entries: impl IntoIterator<Item = Record>, mut builder: Builder) -> Builder {
+    for entry in entries {
+        apply_record(&mut builder, entry);
+    }
+    builder
+}
+
+pub(super) fn build_since_streaming(
     path: &Path,
     start: u64,
     tool_content: bool,
-    builder: Builder,
-) -> Result<(Builder, u64), String> {
+    mut builder: Builder,
+    preserve_prefix: usize,
+    event_limit: Option<usize>,
+    mut flush: impl FnMut(hl_core::AgentEvent),
+) -> Result<(Builder, u64, bool), String> {
     let markers = &["\"response_item\""];
-    let mut entries = Vec::new();
-    let end = if tool_content {
-        super::records_since::<Record>(
-            path,
-            start,
-            markers,
-            |_| None,
-            |record| {
-                entries.push(record);
-            },
-        )?
+    let mut produced = 0;
+    let mut apply = |record| {
+        let before = builder.events.len();
+        apply_record(&mut builder, record);
+        produced += builder.events.len() - before;
+        builder.drain_committed(preserve_prefix, &mut flush);
+        event_limit.is_none_or(|limit| produced < limit)
+    };
+    let (end, completed) = if tool_content {
+        super::records_since::<Record>(path, start, markers, |_| None, &mut apply)?
     } else {
         super::records_since::<LightRecord>(
             path,
             start,
             markers,
             super::strip_light_outputs,
-            |record| {
-                entries.push(record.0);
-            },
+            |record| apply(record.0),
         )?
     };
-    Ok((build_with(entries, builder), end))
-}
-
-pub(super) fn build(entries: impl IntoIterator<Item = Record>) -> Builder {
-    build_with(entries, Builder::default())
-}
-
-fn build_with(entries: impl IntoIterator<Item = Record>, mut builder: Builder) -> Builder {
-    for entry in entries {
-        if entry.kind.as_deref() != Some("response_item") {
-            continue;
-        }
-        let Some(item) = entry.payload else {
-            continue;
-        };
-        let call = item.call_id.as_deref().unwrap_or_default();
-        match item.kind.as_deref().unwrap_or_default() {
-            "message" => match item.role.as_deref() {
-                Some("user") => {
-                    let content = &item.content;
-                    if user_text(&content.text).is_some() {
-                        builder.user(&content.text);
-                    } else if content.attachment {
-                        builder.user("[attachment]");
-                    }
-                }
-                Some("assistant") => builder.assistant(&item.content.text),
-                _ => {}
-            },
-            "reasoning" => builder.thought(&item.summary.text),
-            "function_call" => builder.tool(
-                call,
-                item.name.as_deref().unwrap_or("tool"),
-                &item.arguments,
-            ),
-            "custom_tool_call" => {
-                builder.tool(call, item.name.as_deref().unwrap_or("tool"), &item.input)
-            }
-            "local_shell_call" => builder.tool(call, "shell", &item.action),
-            "web_search_call" => builder.tool(call, "web search", &item.action),
-            "function_call_output" | "custom_tool_call_output" => {
-                builder.output_clipped(call, item.output.0);
-            }
-            _ => {}
-        }
-    }
-    builder
+    Ok((builder, end, completed))
 }
 
 #[derive(Default)]

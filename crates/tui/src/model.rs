@@ -415,6 +415,7 @@ impl Model {
                 cursor_hash,
                 reset,
                 speculative_tail,
+                has_more: _,
             } => {
                 let backward_end = cursor_hash != 0
                     && self
@@ -1399,6 +1400,7 @@ mod tests {
             cursor_hash: 0,
             reset: true,
             speculative_tail: false,
+            has_more: false,
         };
 
         model.apply(history(vec![AgentEvent::UserMessage("old".into())]));
@@ -1461,6 +1463,7 @@ mod tests {
             cursor_hash: 11,
             reset: true,
             speculative_tail: false,
+            has_more: false,
         });
         model.apply(EngineEvent::History {
             session: id,
@@ -1471,6 +1474,7 @@ mod tests {
             cursor_hash: 22,
             reset: false,
             speculative_tail: false,
+            has_more: false,
         });
 
         let users = model.transcripts[&id]
@@ -1498,6 +1502,7 @@ mod tests {
             cursor_hash: 11,
             reset: true,
             speculative_tail: false,
+            has_more: false,
         });
         model.apply(EngineEvent::Agent {
             session: id,
@@ -1515,6 +1520,7 @@ mod tests {
             cursor_hash: 33,
             reset: false,
             speculative_tail: false,
+            has_more: false,
         });
 
         let count = |text: &str| {
@@ -1541,6 +1547,7 @@ mod tests {
             cursor_hash: 22,
             reset: true,
             speculative_tail: false,
+            has_more: false,
         });
         model.apply(EngineEvent::History {
             session: id,
@@ -1554,6 +1561,7 @@ mod tests {
             cursor_hash: 22,
             reset: false,
             speculative_tail: false,
+            has_more: false,
         });
         let users: Vec<_> = model.transcripts[&id]
             .items
@@ -1583,6 +1591,7 @@ mod tests {
             cursor_hash: 22,
             reset: true,
             speculative_tail: true,
+            has_more: false,
         });
         model.apply(EngineEvent::History {
             session: id,
@@ -1593,6 +1602,7 @@ mod tests {
             cursor_hash: 22,
             reset: false,
             speculative_tail: false,
+            has_more: false,
         });
         assert_eq!(
             model.transcripts[&id]
@@ -1620,6 +1630,7 @@ mod tests {
             cursor_hash: 11,
             reset: true,
             speculative_tail: true,
+            has_more: false,
         });
         model.apply(EngineEvent::History {
             session: id,
@@ -1635,6 +1646,7 @@ mod tests {
             cursor_hash: 22,
             reset: false,
             speculative_tail: true,
+            has_more: false,
         });
 
         let turn_ends = model.transcripts[&id]
@@ -1675,6 +1687,7 @@ mod tests {
             cursor_hash: 11,
             reset: true,
             speculative_tail: true,
+            has_more: false,
         });
         model.apply(EngineEvent::History {
             session: id,
@@ -1688,6 +1701,7 @@ mod tests {
             cursor_hash: 22,
             reset: false,
             speculative_tail: true,
+            has_more: false,
         });
 
         let items = &model.transcripts[&id].items;
@@ -1719,6 +1733,7 @@ mod tests {
             cursor_hash: 11,
             reset: true,
             speculative_tail: true,
+            has_more: false,
         });
         model.apply(EngineEvent::History {
             session: id,
@@ -1729,6 +1744,7 @@ mod tests {
             cursor_hash: 11,
             reset: false,
             speculative_tail: false,
+            has_more: false,
         });
         assert_eq!(
             model.transcripts[&id]
@@ -1756,6 +1772,7 @@ mod tests {
             cursor_hash: 0,
             reset: true,
             speculative_tail: false,
+            has_more: false,
         });
         model.apply(EngineEvent::History {
             session: id,
@@ -1771,6 +1788,7 @@ mod tests {
             cursor_hash: 0,
             reset: true,
             speculative_tail: false,
+            has_more: false,
         });
 
         let users: Vec<_> = model.transcripts[&id]
@@ -1800,6 +1818,7 @@ mod tests {
             cursor_hash: 0,
             reset: true,
             speculative_tail: false,
+            has_more: false,
         });
         model.apply(EngineEvent::Agent {
             session: id,
@@ -1819,6 +1838,7 @@ mod tests {
             cursor_hash: 0,
             reset: true,
             speculative_tail: false,
+            has_more: false,
         });
 
         let users: Vec<_> = model.transcripts[&id]
@@ -1848,6 +1868,7 @@ mod tests {
             cursor_hash: 0,
             reset: true,
             speculative_tail: false,
+            has_more: false,
         });
         model.apply(EngineEvent::Agent {
             session: id,
@@ -1875,6 +1896,7 @@ mod tests {
             cursor_hash: 0,
             reset: true,
             speculative_tail: false,
+            has_more: false,
         });
 
         let users: Vec<_> = model.transcripts[&id]

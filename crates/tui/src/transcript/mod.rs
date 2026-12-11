@@ -2653,6 +2653,7 @@ mod tests {
                 cursor_hash: 0,
                 reset: true,
                 speculative_tail: false,
+                has_more: false,
             }),
         );
         render(&state);
@@ -2676,6 +2677,7 @@ mod tests {
                 cursor_hash: 0,
                 reset: true,
                 speculative_tail: false,
+                has_more: false,
             }),
         );
         assert!(state.transcript.top.unwrap_or_default() > 0);
@@ -2704,6 +2706,7 @@ mod tests {
                 cursor_hash: 0,
                 reset: true,
                 speculative_tail: false,
+                has_more: false,
             }),
         );
         render(&state);
@@ -2746,6 +2749,7 @@ mod tests {
                 cursor_hash: 0,
                 reset: true,
                 speculative_tail: false,
+                has_more: false,
             }),
         );
         render(&state);

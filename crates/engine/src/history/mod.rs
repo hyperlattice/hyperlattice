@@ -584,7 +584,7 @@ pub fn load_complete(source: &Source, tool_content: bool) -> Result<Vec<AgentEve
     Ok(builder.finish_unbounded())
 }
 
-const JOURNAL_MAGIC: &[u8; 8] = b"HLJRN003";
+const JOURNAL_MAGIC: &[u8; 8] = b"HLJRN004";
 const JOURNAL_HEADER_BYTES: usize = 128;
 const JOURNAL_INDEX_ENTRY_BYTES: usize = 16;
 const JOURNAL_SAMPLE_BYTES: u64 = 4096;
@@ -600,6 +600,7 @@ struct JournalHeader {
     boundary_hash: u64,
     open_turn: bool,
     newline: bool,
+    scan_complete: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -621,6 +622,7 @@ pub struct HistoryPage {
     pub cursor_hash: u64,
     pub reset: bool,
     pub speculative_tail: bool,
+    pub has_more: bool,
 }
 
 fn journal_events_path(cache: &Path) -> PathBuf {
@@ -651,7 +653,9 @@ fn encode_journal_header(header: JournalHeader) -> [u8; JOURNAL_HEADER_BYTES] {
     put_journal_u64(&mut bytes, 24, header.index_offset);
     put_journal_u64(&mut bytes, 32, header.head_hash);
     put_journal_u64(&mut bytes, 40, header.boundary_hash);
-    bytes[48] = u8::from(header.open_turn) | (u8::from(header.newline) << 1);
+    bytes[48] = u8::from(header.open_turn)
+        | (u8::from(header.newline) << 1)
+        | (u8::from(header.scan_complete) << 2);
     bytes
 }
 
@@ -668,6 +672,7 @@ fn decode_journal_header(bytes: &[u8; JOURNAL_HEADER_BYTES]) -> Option<JournalHe
         boundary_hash: journal_u64(bytes, 40),
         open_turn: flags & 1 != 0,
         newline: flags & 2 != 0,
+        scan_complete: flags & 4 != 0,
     })
 }
 
@@ -739,38 +744,34 @@ fn journal_prefix_valid(path: &Path, header: JournalHeader) -> bool {
         })
 }
 
-fn file_ends_newline(path: &Path, length: u64) -> bool {
-    if length == 0 {
-        return true;
-    }
-    let Ok(mut file) = std::fs::File::open(path) else {
-        return false;
-    };
-    let mut byte = [0];
-    file.seek(SeekFrom::Start(length - 1)).is_ok()
-        && file.read_exact(&mut byte).is_ok()
-        && byte[0] == b'\n'
-}
-
-fn complete_builder(source: &Source, tool_content: bool) -> Option<Result<Builder, String>> {
-    match (source, tool_content) {
-        (Source::Codex(path), true) => Some(codex::load_complete(path)),
-        (Source::Codex(path), false) => Some(codex::load_light_complete(path)),
-        (Source::Claude(path), true) => Some(claude::load_complete(path)),
-        (Source::Claude(path), false) => Some(claude::load_light_complete(path)),
-        (Source::Devin { .. } | Source::Cursor { .. }, _) => None,
-    }
-}
-
-fn builder_since(
+fn builder_since_streaming(
     source: &Source,
     start: u64,
     tool_content: bool,
     builder: Builder,
-) -> Option<Result<(Builder, u64), String>> {
+    preserve_prefix: usize,
+    event_limit: Option<usize>,
+    flush: impl FnMut(AgentEvent),
+) -> Option<Result<(Builder, u64, bool), String>> {
     match source {
-        Source::Codex(path) => Some(codex::build_since(path, start, tool_content, builder)),
-        Source::Claude(path) => Some(claude::build_since(path, start, tool_content, builder)),
+        Source::Codex(path) => Some(codex::build_since_streaming(
+            path,
+            start,
+            tool_content,
+            builder,
+            preserve_prefix,
+            event_limit,
+            flush,
+        )),
+        Source::Claude(path) => Some(claude::build_since_streaming(
+            path,
+            start,
+            tool_content,
+            builder,
+            preserve_prefix,
+            event_limit,
+            flush,
+        )),
         Source::Devin { .. } | Source::Cursor { .. } => None,
     }
 }
@@ -792,6 +793,33 @@ impl<W: std::io::Write> std::io::Write for HashTee<'_, W> {
     }
 }
 
+fn write_journal_event(
+    writer: &mut impl std::io::Write,
+    position: u64,
+    chain_hash: u64,
+    event: &AgentEvent,
+) -> std::io::Result<(JournalIndexEntry, u64, u64)> {
+    let len = bincode::serialized_size(event).map_err(std::io::Error::other)?;
+    if len > u32::MAX as u64 {
+        return Err(std::io::Error::other("history event is too large to cache"));
+    }
+    writer.write_all(&(len as u32).to_le_bytes())?;
+    let mut tee = HashTee {
+        inner: &mut *writer,
+        hash: xxhash_rust::xxh3::Xxh3::with_seed(chain_hash),
+    };
+    bincode::serialize_into(&mut tee, event).map_err(std::io::Error::other)?;
+    let chain_hash = tee.hash.digest();
+    Ok((
+        JournalIndexEntry {
+            offset: position,
+            hash: chain_hash,
+        },
+        chain_hash,
+        position + 4 + len,
+    ))
+}
+
 fn write_journal_events(
     writer: &mut impl std::io::Write,
     mut position: u64,
@@ -800,22 +828,11 @@ fn write_journal_events(
 ) -> std::io::Result<(Vec<JournalIndexEntry>, u64)> {
     let mut entries = Vec::with_capacity(events.len());
     for event in events {
-        let len = bincode::serialized_size(event).map_err(std::io::Error::other)?;
-        if len > u32::MAX as u64 {
-            return Err(std::io::Error::other("history event is too large to cache"));
-        }
-        writer.write_all(&(len as u32).to_le_bytes())?;
-        let mut tee = HashTee {
-            inner: &mut *writer,
-            hash: xxhash_rust::xxh3::Xxh3::with_seed(chain_hash),
-        };
-        bincode::serialize_into(&mut tee, event).map_err(std::io::Error::other)?;
-        chain_hash = tee.hash.digest();
-        entries.push(JournalIndexEntry {
-            offset: position,
-            hash: chain_hash,
-        });
-        position += 4 + len;
+        let (entry, next_hash, next_position) =
+            write_journal_event(writer, position, chain_hash, event)?;
+        entries.push(entry);
+        chain_hash = next_hash;
+        position = next_position;
     }
     Ok((entries, position))
 }
@@ -829,62 +846,6 @@ fn write_journal_index(
         writer.write_all(&entry.hash.to_le_bytes())?;
     }
     Ok(())
-}
-
-fn write_new_journal(
-    cache: &Path,
-    source: &Path,
-    events: &[AgentEvent],
-    parsed_offset: u64,
-    open_turn: bool,
-    newline: bool,
-) -> std::io::Result<()> {
-    std::fs::create_dir_all(cache)?;
-    let events_path = journal_events_path(cache);
-    let index_path = journal_index_path(cache);
-    let mut events_temporary = tempfile::NamedTempFile::new_in(cache)?;
-    let (entries, index_offset) = {
-        let mut writer = BufWriter::new(&mut events_temporary);
-        writer.write_all(&[0; JOURNAL_HEADER_BYTES])?;
-        let (entries, index_offset) = write_journal_events(
-            &mut writer,
-            JOURNAL_HEADER_BYTES as u64,
-            journal_chain_seed(),
-            events,
-        )?;
-        std::io::Write::flush(&mut writer)?;
-        (entries, index_offset)
-    };
-    events_temporary
-        .persist(&events_path)
-        .map_err(|error| std::io::Error::other(error.to_string()))?;
-
-    let mut index_temporary = tempfile::NamedTempFile::new_in(cache)?;
-    write_journal_index(&mut index_temporary, &entries)?;
-    std::io::Write::flush(&mut index_temporary)?;
-    index_temporary
-        .persist(&index_path)
-        .map_err(|error| std::io::Error::other(error.to_string()))?;
-
-    let (head_hash, boundary_hash) = source_hashes(source, parsed_offset)
-        .ok_or_else(|| std::io::Error::other("could not fingerprint history source"))?;
-    let mut events_file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(events_path)?;
-    write_journal_header(
-        &mut events_file,
-        JournalHeader {
-            parsed_offset,
-            event_count: entries.len() as u64,
-            index_offset,
-            head_hash,
-            boundary_hash,
-            open_turn,
-            newline,
-        },
-    )?;
-    events_file.flush()
 }
 
 fn read_index_entries(
@@ -926,75 +887,6 @@ fn read_index_entry(cache: &Path, seq: u64, events_end: u64) -> Option<JournalIn
         return None;
     }
     read_index_entries(cache, seq - 1, 1, events_end)?.pop()
-}
-
-#[allow(clippy::too_many_arguments)]
-fn append_journal(
-    cache: &Path,
-    source: &Path,
-    image: JournalImage,
-    new_events: &[AgentEvent],
-    parsed_offset: u64,
-    open_turn: bool,
-    newline: bool,
-) -> std::io::Result<()> {
-    let events_path = journal_events_path(cache);
-    let index_path = journal_index_path(cache);
-    let count = image.header.event_count;
-    let chain_hash = if count == 0 {
-        journal_chain_seed()
-    } else {
-        read_index_entry(cache, count, image.header.index_offset)
-            .ok_or_else(|| std::io::Error::other("history journal index is unreadable"))?
-            .hash
-    };
-
-    let mut events_file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(events_path)?;
-    let mut index_file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(index_path)?;
-    events_file.set_len(image.header.index_offset)?;
-    index_file.set_len(count * JOURNAL_INDEX_ENTRY_BYTES as u64)?;
-    events_file.seek(SeekFrom::Start(image.header.index_offset))?;
-    index_file.seek(SeekFrom::Start(count * JOURNAL_INDEX_ENTRY_BYTES as u64))?;
-
-    let (added, events_end) = {
-        let mut writer = BufWriter::new(&mut events_file);
-        let result = write_journal_events(
-            &mut writer,
-            image.header.index_offset,
-            chain_hash,
-            new_events,
-        )?;
-        std::io::Write::flush(&mut writer)?;
-        result
-    };
-    {
-        let mut writer = BufWriter::new(&mut index_file);
-        write_journal_index(&mut writer, &added)?;
-        std::io::Write::flush(&mut writer)?;
-    }
-
-    let (head_hash, boundary_hash) = source_hashes(source, parsed_offset)
-        .ok_or_else(|| std::io::Error::other("could not fingerprint history source"))?;
-    write_journal_header(
-        &mut events_file,
-        JournalHeader {
-            parsed_offset,
-            event_count: count + added.len() as u64,
-            index_offset: events_end,
-            head_hash,
-            boundary_hash,
-            open_turn,
-            newline,
-        },
-    )?;
-    events_file.flush()?;
-    index_file.flush()
 }
 
 fn read_journal_event(
@@ -1048,7 +940,11 @@ fn read_journal_events(
             events.push(bincode::deserialize_from(&mut limited).ok()?);
         }
     }
-    if count > 0 && end as u64 == image.header.event_count && image.header.open_turn {
+    if count > 0
+        && end as u64 == image.header.event_count
+        && image.header.open_turn
+        && image.header.scan_complete
+    {
         events.push(AgentEvent::TurnEnded(StopReason::EndTurn));
     }
     Some(events)
@@ -1059,21 +955,138 @@ fn rebuild_journal(
     cache: &Path,
     tool_content: bool,
 ) -> Result<Option<JournalImage>, String> {
-    let Some(builder) = complete_builder(source, tool_content) else {
-        return Ok(None);
-    };
-    let builder = builder?;
-    let open_turn = builder.open_turn;
-    let events = builder.events;
     let path = match source {
         Source::Codex(path) | Source::Claude(path) => path,
         Source::Devin { .. } | Source::Cursor { .. } => return Ok(None),
     };
-    let length = std::fs::metadata(path)
-        .map_err(|error| format!("{}: {error}", path.display()))?
-        .len();
-    let newline = file_ends_newline(path, length);
-    if write_new_journal(cache, path, &events, length, open_turn, newline).is_ok() {
+    if std::fs::create_dir_all(cache).is_err() {
+        return Ok(None);
+    }
+    let events_path = journal_events_path(cache);
+    let index_path = journal_index_path(cache);
+    let Ok(mut events_temporary) = tempfile::NamedTempFile::new_in(cache) else {
+        return Ok(None);
+    };
+    let mut entries = Vec::new();
+    let mut position = JOURNAL_HEADER_BYTES as u64;
+    let mut chain_hash = journal_chain_seed();
+    let mut open_turn = false;
+    let mut parsed_offset = 0;
+    let mut scan_complete = false;
+    let mut write_error = None;
+    let mut parse_error = None;
+    let mut unsupported = false;
+    {
+        let mut writer = BufWriter::new(&mut events_temporary);
+        if let Err(error) = writer.write_all(&[0; JOURNAL_HEADER_BYTES]) {
+            write_error = Some(error);
+        } else {
+            let result = {
+                let mut flush = |event: AgentEvent| {
+                    if write_error.is_some() {
+                        return;
+                    }
+                    match write_journal_event(&mut writer, position, chain_hash, &event) {
+                        Ok((entry, next_hash, next_position)) => {
+                            entries.push(entry);
+                            chain_hash = next_hash;
+                            position = next_position;
+                        }
+                        Err(error) => write_error = Some(error),
+                    }
+                };
+                builder_since_streaming(
+                    source,
+                    0,
+                    tool_content,
+                    Builder::default(),
+                    0,
+                    None,
+                    &mut flush,
+                )
+            };
+            match result {
+                Some(Ok((builder, end, completed))) => {
+                    open_turn = builder.open_turn;
+                    parsed_offset = end;
+                    scan_complete = completed;
+                    if write_error.is_none() {
+                        match write_journal_events(
+                            &mut writer,
+                            position,
+                            chain_hash,
+                            &builder.events,
+                        ) {
+                            Ok((rest, next_position)) => {
+                                position = next_position;
+                                entries.extend(rest);
+                            }
+                            Err(error) => write_error = Some(error),
+                        }
+                    }
+                }
+                Some(Err(error)) => parse_error = Some(error),
+                None => unsupported = true,
+            }
+        }
+        if write_error.is_none()
+            && let Err(error) = std::io::Write::flush(&mut writer)
+        {
+            write_error = Some(error);
+        }
+    }
+    if unsupported {
+        return Ok(None);
+    }
+    if let Some(error) = parse_error {
+        return Err(error);
+    }
+    if write_error.is_some() {
+        return Ok(None);
+    }
+    if events_temporary
+        .persist(&events_path)
+        .map_err(|error| std::io::Error::other(error.to_string()))
+        .and_then(|_| {
+            let mut index_temporary = tempfile::NamedTempFile::new_in(cache)?;
+            write_journal_index(&mut index_temporary, &entries)?;
+            std::io::Write::flush(&mut index_temporary)?;
+            index_temporary
+                .persist(&index_path)
+                .map_err(|error| std::io::Error::other(error.to_string()))?;
+            Ok(())
+        })
+        .is_err()
+    {
+        return Ok(None);
+    }
+
+    let Some((head_hash, boundary_hash)) = source_hashes(path, parsed_offset) else {
+        return Ok(None);
+    };
+    let Ok(mut events_file) = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(events_path)
+    else {
+        return Ok(None);
+    };
+    if write_journal_header(
+        &mut events_file,
+        JournalHeader {
+            parsed_offset,
+            event_count: entries.len() as u64,
+            index_offset: position,
+            head_hash,
+            boundary_hash,
+            open_turn,
+            newline: true,
+            scan_complete,
+        },
+    )
+    .and_then(|()| events_file.flush())
+    .is_ok()
+    {
         return Ok(read_journal_image(cache));
     }
     Ok(None)
@@ -1084,14 +1097,23 @@ fn update_journal_incrementally(
     cache: &Path,
     image: JournalImage,
     tool_content: bool,
-    newline: bool,
+    target_event_count: Option<u64>,
 ) -> Result<Option<JournalImage>, String> {
     let count = image.header.event_count;
+    if target_event_count.is_some_and(|target| target <= count) {
+        return Ok(Some(image));
+    }
+    let event_limit = target_event_count
+        .map(|target| usize::try_from(target.saturating_sub(count)).unwrap_or(usize::MAX));
+    let tail_entry = if count > 0 {
+        read_index_entry(cache, count, image.header.index_offset)
+    } else {
+        None
+    };
     let seed = if count > 0 {
-        let entry = read_index_entry(cache, count, image.header.index_offset);
         let mut file = std::fs::File::open(journal_events_path(cache))
             .map_err(|error| format!("{}: {error}", cache.display()))?;
-        entry.and_then(|entry| read_journal_event(&mut file, entry, image.header.index_offset))
+        tail_entry.and_then(|entry| read_journal_event(&mut file, entry, image.header.index_offset))
     } else {
         None
     };
@@ -1103,21 +1125,131 @@ fn update_journal_incrementally(
         events: seed.into_iter().collect(),
         open_turn: image.header.open_turn,
     };
-    let Some(result) = builder_since(source, image.header.parsed_offset, tool_content, builder)
-    else {
-        return Ok(None);
-    };
-    let (mut builder, end) = result?;
-    if end == image.header.parsed_offset {
-        return Ok(Some(image));
-    }
-    let open_turn = builder.open_turn;
-    let events = builder.events.split_off(seed_len);
     let path = match source {
         Source::Codex(path) | Source::Claude(path) => path,
         Source::Devin { .. } | Source::Cursor { .. } => return Ok(None),
     };
-    if append_journal(cache, path, image, &events, end, open_turn, newline).is_ok() {
+    let events_path = journal_events_path(cache);
+    let index_path = journal_index_path(cache);
+    let Ok(mut events_file) = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(events_path)
+    else {
+        return Ok(None);
+    };
+    let Ok(mut index_file) = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(index_path)
+    else {
+        return Ok(None);
+    };
+    if events_file.set_len(image.header.index_offset).is_err()
+        || index_file
+            .set_len(count * JOURNAL_INDEX_ENTRY_BYTES as u64)
+            .is_err()
+        || events_file
+            .seek(SeekFrom::Start(image.header.index_offset))
+            .is_err()
+        || index_file
+            .seek(SeekFrom::Start(count * JOURNAL_INDEX_ENTRY_BYTES as u64))
+            .is_err()
+    {
+        return Ok(None);
+    }
+
+    let mut entries = Vec::new();
+    let mut position = image.header.index_offset;
+    let mut chain_hash = tail_entry.map_or_else(journal_chain_seed, |entry| entry.hash);
+    let mut write_error = None;
+    let result = {
+        let mut writer = BufWriter::new(&mut events_file);
+        let result = {
+            let mut flush = |event: AgentEvent| {
+                if write_error.is_some() {
+                    return;
+                }
+                match write_journal_event(&mut writer, position, chain_hash, &event) {
+                    Ok((entry, next_hash, next_position)) => {
+                        entries.push(entry);
+                        chain_hash = next_hash;
+                        position = next_position;
+                    }
+                    Err(error) => write_error = Some(error),
+                }
+            };
+            builder_since_streaming(
+                source,
+                image.header.parsed_offset,
+                tool_content,
+                builder,
+                seed_len,
+                event_limit,
+                &mut flush,
+            )
+        };
+        let result = result.map(|result| {
+            result.map(|(builder, end, completed)| {
+                if write_error.is_none() {
+                    match write_journal_events(
+                        &mut writer,
+                        position,
+                        chain_hash,
+                        &builder.events[seed_len..],
+                    ) {
+                        Ok((rest, next_position)) => {
+                            entries.extend(rest);
+                            position = next_position;
+                        }
+                        Err(error) => write_error = Some(error),
+                    }
+                }
+                (builder, end, completed)
+            })
+        });
+        if write_error.is_none()
+            && let Err(error) = std::io::Write::flush(&mut writer)
+        {
+            write_error = Some(error);
+        }
+        result
+    };
+    let Some(result) = result else {
+        return Ok(None);
+    };
+    let (builder, end, scan_complete) = result?;
+    if write_error.is_some() {
+        return Ok(None);
+    }
+    if end == image.header.parsed_offset {
+        return Ok(Some(image));
+    }
+    if write_journal_index(&mut index_file, &entries)
+        .and_then(|()| index_file.flush())
+        .is_err()
+    {
+        return Ok(None);
+    }
+    let Some((head_hash, boundary_hash)) = source_hashes(path, end) else {
+        return Ok(None);
+    };
+    if write_journal_header(
+        &mut events_file,
+        JournalHeader {
+            parsed_offset: end,
+            event_count: count + entries.len() as u64,
+            index_offset: position,
+            head_hash,
+            boundary_hash,
+            open_turn: builder.open_turn,
+            newline: true,
+            scan_complete,
+        },
+    )
+    .and_then(|()| events_file.flush())
+    .is_ok()
+    {
         return Ok(read_journal_image(cache));
     }
     Ok(None)
@@ -1150,6 +1282,7 @@ fn ensure_journal(
     source: &Source,
     cache_dir: &Path,
     tool_content: bool,
+    target_event_count: Option<u64>,
 ) -> Result<Option<(PathBuf, JournalImage)>, String> {
     let (kind, path) = match source {
         Source::Codex(path) => ("codex", path),
@@ -1159,18 +1292,24 @@ fn ensure_journal(
     let length = std::fs::metadata(path)
         .map_err(|error| format!("{}: {error}", path.display()))?
         .len();
-    let newline = file_ends_newline(path, length);
     let cache = cache_dir.join(event_cache_key(kind, path, tool_content));
     if let Some(image) = read_journal_image(&cache)
         && journal_prefix_valid(path, image.header)
     {
-        if length == image.header.parsed_offset {
+        if length == image.header.parsed_offset
+            || target_event_count.is_some_and(|target| target <= image.header.event_count)
+        {
             return Ok(Some((cache, image)));
         }
         if length > image.header.parsed_offset
             && image.header.newline
-            && let Some(updated) =
-                update_journal_incrementally(source, &cache, image, tool_content, newline)?
+            && let Some(updated) = update_journal_incrementally(
+                source,
+                &cache,
+                image,
+                tool_content,
+                target_event_count,
+            )?
         {
             return Ok(Some((cache, updated)));
         }
@@ -1186,6 +1325,7 @@ fn direct_history_page(source: &Source, tool_content: bool) -> Result<HistoryPag
         cursor_hash: 0,
         reset: true,
         speculative_tail: false,
+        has_more: false,
         events,
     })
 }
@@ -1205,30 +1345,92 @@ pub fn load_cached_page(
     tool_content: bool,
     after: Option<HistoryCursor>,
 ) -> Result<HistoryPage, String> {
+    load_cached_page_impl(source, cache_dir, tool_content, after, 0)
+}
+
+pub fn load_cached_forward_page(
+    source: &Source,
+    cache_dir: &Path,
+    tool_content: bool,
+    after: HistoryCursor,
+    limit: u32,
+) -> Result<HistoryPage, String> {
+    load_cached_page_impl(
+        source,
+        cache_dir,
+        tool_content,
+        Some(after),
+        u64::from(limit),
+    )
+}
+
+fn load_cached_page_impl(
+    source: &Source,
+    cache_dir: &Path,
+    tool_content: bool,
+    after: Option<HistoryCursor>,
+    limit: u64,
+) -> Result<HistoryPage, String> {
     let Some(cache_path) = journal_cache_path(source, cache_dir, tool_content) else {
         return direct_history_page(source, tool_content);
     };
     let Some(_lock) = lock_journal(&cache_path) else {
         return direct_history_page(source, tool_content);
     };
-    let Some((cache, image)) = ensure_journal(source, cache_dir, tool_content)? else {
+    let target_event_count = if limit > 0 {
+        after.map(|cursor| cursor.seq.saturating_add(limit))
+    } else {
+        None
+    };
+    let Some((cache, image)) = ensure_journal(source, cache_dir, tool_content, target_event_count)?
+    else {
         return direct_history_page(source, tool_content);
     };
-    let total = image.header.event_count;
-    let valid_after = after.is_some_and(|cursor| {
+    let mut image = image;
+    let mut total = image.header.event_count;
+    let mut valid_after = after.is_some_and(|cursor| {
         cursor.seq <= total && journal_cursor(&cache, &image, cursor.seq).hash == cursor.hash
     });
+    if after.is_some() && !valid_after && target_event_count.is_some() {
+        let source_incomplete = match source {
+            Source::Codex(path) | Source::Claude(path) => std::fs::metadata(path)
+                .map(|metadata| metadata.len() > image.header.parsed_offset)
+                .unwrap_or(false),
+            Source::Devin { .. } | Source::Cursor { .. } => false,
+        };
+        if source_incomplete
+            && let Some((_, complete_image)) =
+                ensure_journal(source, cache_dir, tool_content, None)?
+        {
+            image = complete_image;
+            total = image.header.event_count;
+            valid_after = after.is_some_and(|cursor| {
+                cursor.seq <= total
+                    && journal_cursor(&cache, &image, cursor.seq).hash == cursor.hash
+            });
+        }
+    }
     let base_seq = match after {
         Some(cursor) if valid_after => cursor.seq,
         _ => 0,
     };
     let reset = after.is_none() || !valid_after;
-    let (start, end) = (base_seq as usize, total as usize);
+    let end_seq = if valid_after && limit > 0 {
+        base_seq.saturating_add(limit).min(total)
+    } else {
+        total
+    };
+    let (start, end) = (base_seq as usize, end_seq as usize);
     let Some(events) = read_journal_events(&cache, &image, start, end) else {
         return direct_history_page(source, tool_content);
     };
-    let cursor = journal_cursor(&cache, &image, total);
-    let speculative_tail = end as u64 == total && image.header.open_turn && !events.is_empty();
+    let cursor = journal_cursor(&cache, &image, end_seq);
+    let speculative_tail = end_seq == total
+        && image.header.open_turn
+        && image.header.scan_complete
+        && !events.is_empty();
+    let has_more =
+        valid_after && (end_seq < total || (!events.is_empty() && !image.header.scan_complete));
     Ok(HistoryPage {
         base_seq,
         events,
@@ -1236,6 +1438,7 @@ pub fn load_cached_page(
         cursor_hash: cursor.hash,
         reset,
         speculative_tail,
+        has_more,
     })
 }
 
@@ -1253,7 +1456,8 @@ pub fn load_cached_range_page(
     let Some(_lock) = lock_journal(&cache_path) else {
         return direct_history_page(source, tool_content);
     };
-    let Some((cache, image)) = ensure_journal(source, cache_dir, tool_content)? else {
+    let Some((cache, image)) = ensure_journal(source, cache_dir, tool_content, Some(after.seq))?
+    else {
         return direct_history_page(source, tool_content);
     };
     let total = image.header.event_count;
@@ -1273,7 +1477,8 @@ pub fn load_cached_range_page(
     let Some(events) = read_journal_events(&cache, &image, start as usize, end as usize) else {
         return direct_history_page(source, tool_content);
     };
-    let speculative_tail = end == total && image.header.open_turn && !events.is_empty();
+    let speculative_tail =
+        end == total && image.header.open_turn && image.header.scan_complete && !events.is_empty();
     Ok(HistoryPage {
         base_seq: start,
         events,
@@ -1281,6 +1486,7 @@ pub fn load_cached_range_page(
         cursor_hash: after.hash,
         reset: false,
         speculative_tail,
+        has_more: false,
     })
 }
 
@@ -1305,13 +1511,14 @@ fn bounded_history_events(events: Vec<AgentEvent>) -> Vec<AgentEvent> {
         cursor_hash: 0,
         reset: true,
         speculative_tail: false,
+        has_more: false,
     })
     .events
 }
 
 fn event_cache_key(kind: &str, path: &Path, tool_content: bool) -> String {
     let mut hash = Sha256::new();
-    hash.update(b"hyperlattice-history-journal-v3\0");
+    hash.update(b"hyperlattice-history-journal-v4\0");
     hash.update(kind.as_bytes());
     hash.update([0]);
     hash.update([u8::from(tool_content)]);
@@ -1351,7 +1558,8 @@ fn journal_tail_page(cache: &Path, image: &JournalImage) -> Option<HistoryPage> 
     let start = total.saturating_sub(MAX_EVENTS as u64);
     let events = read_journal_events(cache, image, start as usize, total as usize)?;
     let cursor = journal_cursor(cache, image, total);
-    let speculative_tail = image.header.open_turn && !events.is_empty();
+    let speculative_tail =
+        image.header.open_turn && image.header.scan_complete && !events.is_empty();
     Some(bounded_history_page(HistoryPage {
         base_seq: start,
         events,
@@ -1359,6 +1567,7 @@ fn journal_tail_page(cache: &Path, image: &JournalImage) -> Option<HistoryPage> 
         cursor_hash: cursor.hash,
         reset: true,
         speculative_tail,
+        has_more: false,
     }))
 }
 
@@ -1373,7 +1582,7 @@ pub fn ensure_history_tail_page(
     let Some(_lock) = lock_journal(&cache_path) else {
         return Ok(None);
     };
-    Ok(ensure_journal(source, cache_dir, tool_content)?
+    Ok(ensure_journal(source, cache_dir, tool_content, None)?
         .and_then(|(cache, image)| journal_tail_page(&cache, &image)))
 }
 
@@ -2125,8 +2334,8 @@ fn records_since<T: DeserializeOwned>(
     start: u64,
     markers: &'static [&'static str],
     transform: impl Fn(&[u8]) -> Option<Vec<u8>>,
-    mut emit: impl FnMut(T),
-) -> Result<u64, String> {
+    mut emit: impl FnMut(T) -> bool,
+) -> Result<(u64, bool), String> {
     let mut file =
         std::fs::File::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
     file.seek(SeekFrom::Start(start))
@@ -2138,6 +2347,7 @@ fn records_since<T: DeserializeOwned>(
     let capacity = usize::try_from(remaining.clamp(4 * 1024, 64 * 1024)).unwrap_or(64 * 1024);
     let mut reader = BufReader::with_capacity(capacity, file);
     let mut committed = start;
+    let mut completed = true;
     let mut line = Vec::new();
     loop {
         line.clear();
@@ -2149,11 +2359,14 @@ fn records_since<T: DeserializeOwned>(
         }
         committed += read as u64;
         let transformed = transform(&line);
-        if let Some(record) = parse_history_line(transformed.as_deref().unwrap_or(&line), markers) {
-            emit(record);
+        if let Some(record) = parse_history_line(transformed.as_deref().unwrap_or(&line), markers)
+            && !emit(record)
+        {
+            completed = false;
+            break;
         }
     }
-    Ok(committed)
+    Ok((committed, completed))
 }
 
 fn ascii_bytes_equal(left: u8, right: u8) -> bool {
@@ -2741,6 +2954,15 @@ struct Builder {
 }
 
 impl Builder {
+    fn drain_committed(&mut self, preserve_prefix: usize, flush: &mut impl FnMut(AgentEvent)) {
+        if self.events.len() > preserve_prefix + 1 {
+            let committed = self.events.len() - 1;
+            for event in self.events.drain(preserve_prefix..committed) {
+                flush(event);
+            }
+        }
+    }
+
     fn enough(&self) -> bool {
         self.events.len() > MAX_EVENTS
             && self
@@ -3278,6 +3500,72 @@ mod tests {
         .unwrap();
         assert!(invalid.reset);
         assert_eq!(invalid.events, full);
+    }
+
+    #[test]
+    fn journal_incrementally_accepts_a_completed_partial_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let transcript = dir.path().join("chat.jsonl");
+        let record = codex_turn(0);
+        let split = record.len() / 2;
+        std::fs::write(&transcript, &record[..split]).unwrap();
+        let source = Source::Codex(transcript.clone());
+        let cache_dir = dir.path().join("cache");
+        let first = load_cached_page(&source, &cache_dir, true, None).unwrap();
+        assert!(first.events.len() < 3);
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&transcript)
+            .unwrap();
+        file.write_all(&record.as_bytes()[split..]).unwrap();
+        drop(file);
+        let second = load_cached_page(&source, &cache_dir, true, None).unwrap();
+        assert_eq!(second.events, load_complete(&source, true).unwrap());
+    }
+
+    #[test]
+    fn forward_pages_chunk_large_reconnect_deltas() {
+        let dir = tempfile::tempdir().unwrap();
+        let transcript = dir.path().join("chat.jsonl");
+        std::fs::write(&transcript, codex_turn(0)).unwrap();
+        let source = Source::Codex(transcript.clone());
+        let cache_dir = dir.path().join("cache");
+        let first = load_cached_page(&source, &cache_dir, true, None).unwrap();
+        let mut cursor = HistoryCursor {
+            seq: first.next_seq,
+            hash: first.cursor_hash,
+        };
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&transcript)
+            .unwrap();
+        write!(file, "{}{}{}", codex_turn(1), codex_turn(2), codex_turn(3)).unwrap();
+        drop(file);
+
+        let chunk = load_cached_forward_page(&source, &cache_dir, true, cursor, 4).unwrap();
+        assert!(!chunk.reset);
+        assert!(chunk.has_more);
+        assert_eq!(chunk.events.len(), 4);
+        assert!(!chunk.speculative_tail);
+        assert_eq!(chunk.next_seq, cursor.seq + 4);
+        let cache = journal_cache_path(&source, &cache_dir, true).unwrap();
+        let image = read_journal_image(&cache).unwrap();
+        assert!(image.header.parsed_offset < std::fs::metadata(&transcript).unwrap().len());
+        cursor = HistoryCursor {
+            seq: chunk.next_seq,
+            hash: chunk.cursor_hash,
+        };
+        let rest = load_cached_forward_page(&source, &cache_dir, true, cursor, 100).unwrap();
+        assert!(!rest.has_more);
+        assert!(rest.speculative_tail);
+
+        let mut combined = first.events;
+        combined.pop();
+        combined.extend(chunk.events);
+        combined.extend(rest.events);
+        assert_eq!(combined, load_complete(&source, true).unwrap());
     }
 
     #[test]
