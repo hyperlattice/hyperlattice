@@ -1491,17 +1491,20 @@ fn event_id_matches(id: Option<&str>, target: Option<&String>) -> bool {
     target.is_none_or(|target| id.is_some_and(|id| id == target || id.ends_with(target.as_str())))
 }
 
-fn attach_disconnect_error(error: &eyre::Error) -> bool {
-    let message = format!("{error:?}").to_ascii_lowercase();
-    [
-        "mux server disconnected",
-        "mux response task stopped",
-        "broken pipe",
-        "connection reset",
-        "connection refused",
-    ]
-    .iter()
-    .any(|needle| message.contains(needle))
+async fn reconnect_mux_client(root: PathBuf, connection: ConnectionArgs) -> Result<MuxClient> {
+    let mut backoff = std::time::Duration::from_millis(100);
+    loop {
+        if connection.server.is_none() && read_server_file(&root).is_none() {
+            return Err(eyre!("mux server stopped"));
+        }
+        match connect_mux(&root, false, &connection).await {
+            Ok(client) => return Ok(client),
+            Err(_) => {
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(std::time::Duration::from_secs(2));
+            }
+        }
+    }
 }
 
 async fn run_attach_command(
@@ -1510,32 +1513,12 @@ async fn run_attach_command(
     initial_client: Arc<MuxClient>,
     session: &str,
 ) -> Result<()> {
-    let mut client = initial_client;
-    loop {
-        let error = match attach::attach(Arc::clone(&client), session).await {
-            Ok(()) => return Ok(()),
-            Err(error) if attach_disconnect_error(&error) => error,
-            Err(error) => return Err(error),
-        };
-        eprintln!("mux disconnected; reconnecting (Ctrl-C to exit)...");
-        let mut backoff = std::time::Duration::from_millis(100);
-        loop {
-            if connection.server.is_none() && read_server_file(root).is_none() {
-                return Err(error);
-            }
-            match connect_mux(root, false, connection).await {
-                Ok(reconnected) => {
-                    client = Arc::new(reconnected);
-                    eprintln!("mux reconnected; restoring terminal...");
-                    break;
-                }
-                Err(_) => {
-                    tokio::time::sleep(backoff).await;
-                    backoff = (backoff * 2).min(std::time::Duration::from_secs(2));
-                }
-            }
-        }
-    }
+    let reconnect: attach::MuxReconnect = {
+        let root = root.to_path_buf();
+        let connection = connection.clone();
+        Arc::new(move || Box::pin(reconnect_mux_client(root.clone(), connection.clone())))
+    };
+    attach::attach_reconnecting(initial_client, session, reconnect).await
 }
 
 struct EventsCommandOptions {

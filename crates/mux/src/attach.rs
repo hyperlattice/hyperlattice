@@ -4,9 +4,14 @@ use crate::wire::{Request, Response, SpawnRequest};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use crossterm::{cursor, event, execute, terminal};
 use eyre::{Result, bail};
+use std::future::Future;
 use std::io::Write as _;
+use std::pin::Pin;
 use std::sync::Arc;
 use unicode_width::UnicodeWidthChar;
+
+pub type MuxReconnectFuture = Pin<Box<dyn Future<Output = Result<MuxClient>> + Send>>;
+pub type MuxReconnect = Arc<dyn Fn() -> MuxReconnectFuture + Send + Sync>;
 
 struct TerminalGuard;
 
@@ -35,23 +40,43 @@ impl Drop for TerminalGuard {
 }
 
 pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
-    if !std::io::IsTerminal::is_terminal(&std::io::stdin())
-        || !std::io::IsTerminal::is_terminal(&std::io::stdout())
-    {
-        bail!("mux attach needs an interactive terminal");
-    }
-    let (cols, rows) = terminal::size()?;
-    let workspace_rows = rows.saturating_sub(1).max(1);
+    attach_inner(client, session, None).await
+}
+
+pub async fn attach_reconnecting(
+    client: Arc<MuxClient>,
+    session: &str,
+    reconnect: MuxReconnect,
+) -> Result<()> {
+    attach_inner(client, session, Some(reconnect)).await
+}
+
+async fn attach_request(client: &MuxClient, session: &str, cols: u16, rows: u16) -> Result<()> {
     let response = client
         .request(Request::Attach {
             session: session.to_owned(),
-            rows: workspace_rows,
+            rows: rows.saturating_sub(1).max(1),
             cols,
         })
         .await?;
     let Response::Attach(_) = response else {
         bail!("unexpected mux attach response");
     };
+    Ok(())
+}
+
+async fn attach_inner(
+    mut client: Arc<MuxClient>,
+    session: &str,
+    reconnect: Option<MuxReconnect>,
+) -> Result<()> {
+    if !std::io::IsTerminal::is_terminal(&std::io::stdin())
+        || !std::io::IsTerminal::is_terminal(&std::io::stdout())
+    {
+        bail!("mux attach needs an interactive terminal");
+    }
+    let (mut cols, mut rows) = terminal::size()?;
+    attach_request(&client, session, cols, rows).await?;
     let _guard = TerminalGuard::enter()?;
     let mut server_events = client.events();
     let mut snapshots = client.snapshots();
@@ -64,15 +89,52 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
         latest = Some(snapshot);
     }
     let mut prefix = false;
+    let mut reconnect_future: Option<MuxReconnectFuture> = None;
     let mut events = event::EventStream::new();
     use futures_util::StreamExt as _;
     loop {
         tokio::select! {
             mux_event = server_events.recv() => {
                 match mux_event {
-                    Ok(event) if event.kind == "mux_disconnected" => bail!("mux server disconnected"),
-                    Err(_) => bail!("mux server disconnected"),
-                    _ => {}
+                    Ok(event) if event.kind == "mux_disconnected" => {
+                        if !begin_reconnect(&reconnect, &mut reconnect_future, cols, rows)? {
+                            bail!("mux server disconnected");
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        if !begin_reconnect(&reconnect, &mut reconnect_future, cols, rows)? {
+                            bail!("mux server disconnected");
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) | Ok(_) => {}
+                }
+            }
+            reconnected = async {
+                if let Some(future) = reconnect_future.as_mut() {
+                    future.await
+                } else {
+                    std::future::pending::<Result<MuxClient>>().await
+                }
+            } => {
+                reconnect_future = None;
+                let reconnected = reconnected?;
+                client = Arc::new(reconnected);
+                match attach_request(&client, session, cols, rows).await {
+                    Ok(()) => {
+                        server_events = client.events();
+                        snapshots = client.snapshots();
+                        latest = None;
+                        if let Some(snapshot) = snapshots.borrow_and_update().clone() {
+                            draw(&snapshot, None)?;
+                            latest = Some(snapshot);
+                        }
+                    }
+                    Err(error) if disconnect_error(&error) => {
+                        if !begin_reconnect(&reconnect, &mut reconnect_future, cols, rows)? {
+                            return Err(error);
+                        }
+                    }
+                    Err(error) => return Err(error),
                 }
             }
             changed = snapshots.changed() => {
@@ -87,10 +149,28 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
             key = events.next() => {
                 match key {
                     Some(Ok(Event::Key(key))) => {
-                        if prefix {
-                            prefix = false;
-                            if handle_prefix(&client, session, key, &latest).await? {
+                        if reconnect_future.is_some() {
+                            if prefix {
+                                prefix = false;
+                                if key.code == KeyCode::Char('d') {
+                                    break;
+                                }
+                            } else if key.code == KeyCode::Char('b') && key.modifiers == KeyModifiers::CONTROL {
+                                prefix = true;
+                            } else if key.code == KeyCode::Char('\\') && key.modifiers == KeyModifiers::CONTROL {
                                 break;
+                            }
+                        } else if prefix {
+                            prefix = false;
+                            match handle_prefix(&client, session, key, &latest).await {
+                                Ok(true) => break,
+                                Ok(false) => {}
+                                Err(error) if disconnect_error(&error) => {
+                                    if !begin_reconnect(&reconnect, &mut reconnect_future, cols, rows)? {
+                                        return Err(error);
+                                    }
+                                }
+                                Err(error) => return Err(error),
                             }
                         } else if key.code == KeyCode::Char('b') && key.modifiers == KeyModifiers::CONTROL {
                             prefix = true;
@@ -98,26 +178,46 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
                             break;
                         } else if let Some(bytes) = encode_key(key)
                             && let Some(pane) = latest.as_ref().and_then(focused_pane)
+                            && let Err(error) = client.input(&pane, &bytes).await
                         {
-                            client.input(&pane, &bytes).await?;
+                            if disconnect_error(&error)
+                                && begin_reconnect(&reconnect, &mut reconnect_future, cols, rows)?
+                            {
+                                continue;
+                            }
+                            return Err(error);
                         }
                     }
-                    Some(Ok(Event::Resize(cols, rows))) => {
-                        let client = Arc::clone(&client);
-                        let session = session.to_owned();
-                        tokio::spawn(async move {
-                            let _ = client
-                                .request(Request::AttachResize {
-                                    session,
-                                    rows: rows.saturating_sub(1).max(1),
-                                    cols,
-                                })
-                                .await;
-                        });
+                    Some(Ok(Event::Resize(next_cols, next_rows))) => {
+                        cols = next_cols;
+                        rows = next_rows;
+                        if reconnect_future.is_some() {
+                            draw_reconnecting(cols, rows)?;
+                        } else {
+                            let client = Arc::clone(&client);
+                            let session = session.to_owned();
+                            tokio::spawn(async move {
+                                let _ = client
+                                    .request(Request::AttachResize {
+                                        session,
+                                        rows: rows.saturating_sub(1).max(1),
+                                        cols,
+                                    })
+                                    .await;
+                            });
+                        }
                     }
                     Some(Ok(Event::Paste(text))) => {
-                        if let Some(pane) = latest.as_ref().and_then(focused_pane) {
-                            client.input(&pane, text.as_bytes()).await?;
+                        if reconnect_future.is_none()
+                            && let Some(pane) = latest.as_ref().and_then(focused_pane)
+                            && let Err(error) = client.input(&pane, text.as_bytes()).await
+                        {
+                            if disconnect_error(&error)
+                                && begin_reconnect(&reconnect, &mut reconnect_future, cols, rows)?
+                            {
+                                continue;
+                            }
+                            return Err(error);
                         }
                     }
                     Some(Err(_)) | None => break,
@@ -127,6 +227,47 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
         }
     }
     let _ = client.detach().await;
+    Ok(())
+}
+
+fn begin_reconnect(
+    reconnect: &Option<MuxReconnect>,
+    reconnect_future: &mut Option<MuxReconnectFuture>,
+    cols: u16,
+    rows: u16,
+) -> Result<bool> {
+    if reconnect_future.is_some() {
+        return Ok(true);
+    }
+    let Some(reconnect) = reconnect else {
+        return Ok(false);
+    };
+    draw_reconnecting(cols, rows)?;
+    *reconnect_future = Some(reconnect());
+    Ok(true)
+}
+
+fn disconnect_error(error: &eyre::Error) -> bool {
+    let message = format!("{error:?}").to_ascii_lowercase();
+    [
+        "mux server disconnected",
+        "mux response task stopped",
+        "broken pipe",
+        "connection reset",
+        "connection refused",
+    ]
+    .iter()
+    .any(|needle| message.contains(needle))
+}
+
+fn draw_reconnecting(cols: u16, rows: u16) -> Result<()> {
+    let mut out = std::io::stdout().lock();
+    write_move(&mut out, 0, rows.saturating_sub(1))?;
+    out.write_all(b"\x1b[?25l\x1b[7m\x1b[2K")?;
+    let status = " reconnecting to mux... input paused  |  Ctrl-B d detach ";
+    out.write_all(clip_display_width(status, cols).as_bytes())?;
+    out.write_all(b"\x1b[m")?;
+    out.flush()?;
     Ok(())
 }
 
