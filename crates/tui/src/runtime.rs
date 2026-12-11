@@ -1077,7 +1077,7 @@ fn open_shell(
                 break;
             };
             if count == 0
-                || !reading.take(bytes.len())
+                || !reading.take(count)
                 || output
                     .send(Action::Terminal(shell::Msg::Output {
                         pane,
@@ -1148,6 +1148,7 @@ fn shell_operation(
             rows,
             cols,
             host,
+            force_direct,
         } => {
             if let Some(host) = host {
                 let flow = Arc::new(ShellFlow::new());
@@ -1180,7 +1181,7 @@ fn shell_operation(
                 );
                 return None;
             }
-            if prefer_mux_shell() {
+            if !force_direct && prefer_mux_shell() {
                 let flow = Arc::new(ShellFlow::new());
                 let local_mux = open_local_mux_shell(
                     pane,
@@ -1269,9 +1270,9 @@ fn shell_operation(
             }
             None
         }
-        shell::Operation::Acknowledge { pane, bytes } => {
+        shell::Operation::Acknowledge { pane, bytes, len } => {
             if let Some(shell) = shells.get(&pane) {
-                shell.flow.finish(bytes);
+                shell.flow.finish(bytes, len);
             }
             None
         }
@@ -3574,7 +3575,6 @@ mod tests {
             SHELL_INPUT_QUEUE_CHUNKS,
             Arc::clone(&flow),
         );
-        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
         process.input_queued.fetch_add(1, Ordering::Relaxed);
         process
             .input
@@ -3593,7 +3593,7 @@ mod tests {
             match action {
                 Action::Terminal(shell::Msg::Output { bytes, len, .. }) => {
                     output.extend_from_slice(&bytes[..len]);
-                    flow.finish(vec![0; len]);
+                    flow.finish(vec![0; len], len);
                 }
                 Action::Terminal(shell::Msg::Exited(_, status)) => {
                     assert_eq!(status, Some(0));
@@ -3622,7 +3622,10 @@ mod tests {
         });
         std::thread::sleep(std::time::Duration::from_millis(25));
         assert!(waiting.try_recv().is_err());
-        flow.finish(vec![0; IO_CHUNK_BYTES]);
+        flow.finish(
+            vec![0; crate::shell_flow::SHELL_IO_CHUNK_BYTES],
+            crate::shell_flow::SHELL_IO_CHUNK_BYTES,
+        );
         waiting
             .recv_timeout(std::time::Duration::from_secs(2))
             .unwrap();

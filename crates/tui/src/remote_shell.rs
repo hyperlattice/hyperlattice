@@ -19,6 +19,7 @@ const PING_TIMEOUT: Duration = Duration::from_millis(1500);
 #[derive(Clone)]
 struct RemoteConnection {
     client: Arc<MuxClient>,
+    _stream_client: Option<Arc<MuxClient>>,
     session: SessionId,
     pane: hl_mux::model::PaneId,
 }
@@ -306,8 +307,9 @@ async fn connect_local_mux(
     RemoteConnection,
 )> {
     let client = Arc::new(MuxClient::connect_root(mux_root, true).await?);
-    let outputs = client.outputs();
-    let Response::CreatedSession(created) = client
+    let stream_client = Arc::new(MuxClient::connect_root(mux_root, false).await?);
+    let outputs = stream_client.outputs();
+    let Response::CreatedSession(created) = stream_client
         .request(Request::NewSession {
             label: Some(format!("hyperlattice-terminal-{host}")),
             window_label: None,
@@ -339,6 +341,7 @@ async fn connect_local_mux(
         .ok_or_else(|| eyre::eyre!("local mux did not create a pane"))?;
     let connection = RemoteConnection {
         client: Arc::clone(&client),
+        _stream_client: Some(stream_client),
         session: created.session_id,
         pane,
     };
@@ -371,16 +374,11 @@ async fn local_mux_shell_task(
                     "Could not open a mux-backed shell: {error}. Set HYPERLATTICE_SHELL_BACKEND=direct to use direct terminals."
                 ),
             }));
-            let _ = actions.send(Action::Terminal(shell::Msg::Exited(pane, None)));
-            let _ = actions.send(Action::Terminal(shell::Msg::Drained(pane)));
+            let _ = actions.send(Action::Terminal(shell::Msg::BackendFailed { pane }));
+            let _ = shared.close();
             return;
         }
     };
-    shared.set_connection(connection.clone());
-    let _ = actions.send(Action::Terminal(shell::Msg::Connection {
-        pane,
-        connection: shell::PaneConnection::Live,
-    }));
     if matches!(
         watch_remote(
             pane,
@@ -389,6 +387,7 @@ async fn local_mux_shell_task(
             outputs,
             actions.clone(),
             flow,
+            Some(Arc::clone(&shared)),
         )
         .await,
         WatchOutcome::Disconnected
@@ -396,6 +395,9 @@ async fn local_mux_shell_task(
     {
         let _ = actions.send(Action::Terminal(shell::Msg::Exited(pane, None)));
         let _ = actions.send(Action::Terminal(shell::Msg::Drained(pane)));
+    }
+    if shared.connection().is_none() {
+        let _ = shared.close();
     }
 }
 
@@ -449,6 +451,7 @@ async fn connect_remote(
         };
         let connection = RemoteConnection {
             client: Arc::clone(&client),
+            _stream_client: None,
             session: session.clone(),
             pane: pane.clone(),
         };
@@ -487,6 +490,7 @@ async fn connect_remote(
         .ok_or_else(|| eyre::eyre!("remote mux did not create a pane"))?;
     let connection = RemoteConnection {
         client: Arc::clone(&client),
+        _stream_client: None,
         session: created.session_id,
         pane,
     };
@@ -500,6 +504,7 @@ async fn watch_remote(
     mut outputs: mpsc::Receiver<(String, bytes::Bytes)>,
     actions: ActionSender,
     flow: Arc<ShellFlow>,
+    mut activate_on_output: Option<Arc<RemoteShared>>,
 ) -> WatchOutcome {
     let mut events = client.events();
     let pane_id = connection.pane.to_string();
@@ -518,6 +523,13 @@ async fn watch_remote(
                             let _ = actions.send(Action::Terminal(shell::Msg::Exited(pane, status)));
                             let _ = actions.send(Action::Terminal(shell::Msg::Drained(pane)));
                             return WatchOutcome::Ended;
+                        }
+                        if let Some(shared) = activate_on_output.take() {
+                            shared.set_connection(connection.clone());
+                            let _ = actions.send(Action::Terminal(shell::Msg::Connection {
+                                pane,
+                                connection: shell::PaneConnection::Live,
+                            }));
                         }
                         let len = bytes.len();
                         if !flow.take_async(len).await {
@@ -565,24 +577,28 @@ async fn inspect_exit_status(
     client: &Arc<MuxClient>,
     connection: &RemoteConnection,
 ) -> Option<u32> {
-    let response = tokio::time::timeout(
-        Duration::from_secs(1),
-        client.request(Request::InspectPane {
-            target: connection.pane.to_string(),
-            session: Some(connection.session.to_string()),
-            since_revision: None,
-        }),
-    )
-    .await
-    .ok()?
-    .ok()?;
-    let Response::Pane(info) = response else {
-        return None;
-    };
-    match info.status {
-        PaneStatus::Exited(code) => u32::try_from(code).ok(),
-        PaneStatus::Running | PaneStatus::Closed => None,
+    for _ in 0..20 {
+        let response = tokio::time::timeout(
+            Duration::from_secs(1),
+            client.request(Request::InspectPane {
+                target: connection.pane.to_string(),
+                session: Some(connection.session.to_string()),
+                since_revision: None,
+            }),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        let Response::Pane(info) = response else {
+            return None;
+        };
+        match info.status {
+            PaneStatus::Exited(code) => return u32::try_from(code).ok(),
+            PaneStatus::Running => tokio::time::sleep(Duration::from_millis(5)).await,
+            PaneStatus::Closed => return None,
+        }
     }
+    None
 }
 
 async fn remote_shell_task(
@@ -654,6 +670,7 @@ async fn remote_shell_task(
             outputs,
             actions.clone(),
             Arc::clone(&flow),
+            None,
         )
         .await
         {

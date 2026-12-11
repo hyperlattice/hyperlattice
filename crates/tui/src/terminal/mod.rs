@@ -79,6 +79,7 @@ pub enum Operation {
         host: Option<String>,
         rows: u16,
         cols: u16,
+        force_direct: bool,
     },
     Resize {
         pane: PaneId,
@@ -92,6 +93,7 @@ pub enum Operation {
     Acknowledge {
         pane: PaneId,
         bytes: Vec<u8>,
+        len: usize,
     },
     Close(PaneId),
 }
@@ -245,6 +247,9 @@ pub enum Msg {
     Backend {
         pane: PaneId,
         backend: ShellBackend,
+    },
+    BackendFailed {
+        pane: PaneId,
     },
     Exited(PaneId, Option<u32>),
     Drained(PaneId),
@@ -650,6 +655,7 @@ fn sync_layout(
                 host: pane.host.clone(),
                 rows,
                 cols,
+                force_direct: pane.backend == Some(ShellBackend::Direct),
             }));
             for cmd in std::mem::take(&mut pane.pending_input) {
                 actions.push(effect(Operation::Write {
@@ -1750,7 +1756,11 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 let consumed = len.min(bytes.len());
                 parser.process(&bytes[..consumed]);
                 let replies = std::mem::take(&mut parser.callbacks_mut().0);
-                let mut actions = vec![effect(Operation::Acknowledge { pane, bytes })];
+                let mut actions = vec![effect(Operation::Acknowledge {
+                    pane,
+                    bytes,
+                    len: consumed,
+                })];
                 if !replies.is_empty() {
                     actions.push(effect(Operation::Write {
                         pane,
@@ -1785,6 +1795,19 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
         Msg::Backend { pane, backend } => {
             if let Some(pane) = state.by_id(pane) {
                 pane.backend = Some(backend);
+            }
+        }
+        Msg::BackendFailed { pane } => {
+            if let Some(pane) = state.by_id(pane) {
+                pane.backend = Some(ShellBackend::Direct);
+                pane.parser = None;
+                pane.connection = PaneConnection::Local;
+                return sync_layout(
+                    state,
+                    cx.layout.terminal,
+                    cx.layout.terminal_dock,
+                    cx.layout.chat_shown,
+                );
             }
         }
         Msg::Exited(pane, status) => {
@@ -2345,8 +2368,8 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
 #[cfg(test)]
 mod tests {
     use super::{
-        Msg, Operation, PaneConnection, PaneId, PaneKind, Replies, parse_spawn_target,
-        search_scrollback,
+        Msg, Operation, PaneConnection, PaneId, PaneKind, Replies, ShellBackend,
+        parse_spawn_target, search_scrollback,
     };
     use crate::app::{Action, Effect, update};
     use crate::testing::{booted, press, render, type_text};
@@ -2423,6 +2446,38 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_mux_backend_respawns_as_a_direct_shell() {
+        let mut state = booted(100, 30);
+        let [
+            Effect::Terminal(Operation::Spawn {
+                pane,
+                force_direct: initial_force_direct,
+                ..
+            }),
+        ] = press(&mut state, "ctrl+alt+d")[..]
+        else {
+            panic!("splitting with a shell did not spawn one");
+        };
+        assert!(!initial_force_direct);
+        let _ = update(
+            &mut state,
+            Action::Terminal(Msg::Backend {
+                pane,
+                backend: ShellBackend::Mux,
+            }),
+        );
+        let actions = update(&mut state, Action::Terminal(Msg::BackendFailed { pane }));
+        assert!(actions.iter().any(|effect| matches!(
+            effect,
+            Effect::Terminal(Operation::Spawn {
+                pane: spawn_pane,
+                force_direct: true,
+                ..
+            }) if *spawn_pane == pane
+        )));
+    }
+
+    #[test]
     fn a_shell_gets_cursor_position_reports_even_across_reads() {
         let mut state = booted(100, 30);
         let [Effect::Terminal(Operation::Spawn { pane, .. })] = press(&mut state, "ctrl+alt+d")[..]
@@ -2442,6 +2497,7 @@ mod tests {
             vec![Effect::Terminal(Operation::Acknowledge {
                 pane,
                 bytes: b"abc\x1b[6".to_vec(),
+                len: b"abc\x1b[6".len(),
             })]
         );
         assert_eq!(
@@ -2450,6 +2506,7 @@ mod tests {
                 Effect::Terminal(Operation::Acknowledge {
                     pane,
                     bytes: b"n".to_vec(),
+                    len: 1,
                 }),
                 Effect::Terminal(Operation::Write {
                     pane,

@@ -12,7 +12,9 @@ fn write_command(bytes: usize, mode: &str) -> String {
         let writes = bytes.div_ceil(8192);
         format!("python3 -c 'import os; b=b\"x\"*8192; [os.write(1,b) for _ in range({writes})]'\n")
     } else {
-        format!("yes x | head -c {bytes}\n")
+        format!(
+            "python3 -c 'import os; n={bytes}; c=b\"x\\n\"*4096; [(lambda r: os.write(1,c[:r] if r<len(c) else c))(n-i) for i in range(0,n,len(c))]'\n"
+        )
     }
 }
 
@@ -71,6 +73,7 @@ async fn close(client: &MuxClient, session: String) {
 async fn measure_parse_only(client: &MuxClient, bytes: usize, mode: &str) -> Duration {
     let (session, pane) = spawn_shell(client, false).await;
     let command = write_command(bytes, mode);
+    tokio::time::sleep(Duration::from_millis(150)).await;
     let started = Instant::now();
     client.input(&pane, command.as_bytes()).await.unwrap();
     loop {
@@ -78,6 +81,7 @@ async fn measure_parse_only(client: &MuxClient, bytes: usize, mode: &str) -> Dur
             .request(Request::InspectPane {
                 target: pane.to_string(),
                 session: Some(session.clone()),
+                since_revision: None,
             })
             .await
             .unwrap()
@@ -104,6 +108,7 @@ async fn measure_stream(
     let (session, pane) = spawn_shell(stream_client, true).await;
     let pane_id = pane.to_string();
     let command = write_command(bytes, mode);
+    tokio::time::sleep(Duration::from_millis(150)).await;
     let started = Instant::now();
     client.input(&pane, command.as_bytes()).await.unwrap();
     let mut received = 0usize;
@@ -142,6 +147,7 @@ fn measure_direct(bytes: usize, mode: &str) -> Duration {
     let mut child = pty.slave.spawn_command(command).unwrap();
     drop(pty.slave);
     let input = write_command(bytes, mode);
+    std::thread::sleep(Duration::from_millis(150));
     writer.write_all(input.as_bytes()).unwrap();
     writer.flush().unwrap();
     let started = Instant::now();
@@ -158,17 +164,88 @@ fn measure_direct(bytes: usize, mode: &str) -> Duration {
     }
     let elapsed = started.elapsed();
     let _ = child.kill();
-    let _ = child.wait();
     elapsed
+}
+
+async fn server_memory(client: &MuxClient) -> u64 {
+    let Response::ServerStatus(status) = client.request(Request::ServerStatus).await.unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    status.memory_bytes.unwrap_or(0)
+}
+
+async fn measure_memory_server(client_terminal: bool, panes: usize) -> (u64, u64) {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().to_path_buf();
+    let server = std::process::Command::new(std::env::current_exe().unwrap())
+        .arg("memory-server")
+        .arg(&root)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let client = connect(&root).await;
+    let before = server_memory(&client).await;
+    let mut sessions = Vec::new();
+    for _ in 0..panes {
+        let mut spawn = shell_spawn(false);
+        spawn.client_terminal = client_terminal;
+        let Response::CreatedSession(created) = client
+            .request(Request::NewSession {
+                label: None,
+                window_label: None,
+                spawn,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        sessions.push(created.session_id.to_string());
+    }
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let after = server_memory(&client).await;
+    for session in sessions {
+        close(&client, session).await;
+    }
+    let mut server = server;
+    let _ = server.kill();
+    let _ = server.wait();
+    (before, after)
 }
 
 #[tokio::main]
 async fn main() {
+    let mut args = std::env::args().skip(1);
+    if args.next().as_deref() == Some("memory-server") {
+        let root = PathBuf::from(args.next().expect("memory server root"));
+        run_server(root, 1000).await.unwrap();
+        return;
+    }
     let bytes = std::env::args()
         .nth(1)
         .and_then(|value| value.parse::<usize>().ok())
         .unwrap_or(16 * 1024 * 1024);
     let mode = std::env::args().nth(2).unwrap_or_else(|| "lines".into());
+    if mode == "memory" {
+        let panes = bytes.max(1);
+        let (normal_before, normal_after) = measure_memory_server(false, panes).await;
+        let (client_before, client_after) = measure_memory_server(true, panes).await;
+        println!("panes={panes} mode=memory");
+        println!(
+            "server-terminal-before={normal_before}B after={normal_after}B delta={}B per-pane={}B",
+            normal_after.saturating_sub(normal_before),
+            normal_after.saturating_sub(normal_before) / panes as u64
+        );
+        println!(
+            "client-terminal-before={client_before}B after={client_after}B delta={}B per-pane={}B",
+            client_after.saturating_sub(client_before),
+            client_after.saturating_sub(client_before) / panes as u64
+        );
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let root: PathBuf = temp.path().to_path_buf();
     tokio::spawn(run_server(root.clone(), 1000));

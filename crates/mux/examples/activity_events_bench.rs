@@ -18,6 +18,7 @@ fn shell_spawn() -> SpawnRequest {
         rows: None,
         cols: None,
         stream_output: false,
+        client_terminal: false,
     }
 }
 

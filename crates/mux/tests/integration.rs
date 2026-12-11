@@ -108,11 +108,13 @@ async fn direct_input_frames_reach_panes() {
 #[tokio::test]
 async fn conditional_session_inspection_skips_unchanged_payloads() {
     let (_temp, client) = server_client().await;
+    let mut spawn = shell_spawn();
+    spawn.argv = vec!["/bin/bash".into(), "-c".into(), "sleep 30".into()];
     let Response::CreatedSession(created) = client
         .request(Request::NewSession {
             label: Some("conditional-inspection".into()),
             window_label: None,
-            spawn: shell_spawn(),
+            spawn,
         })
         .await
         .unwrap()
@@ -4142,6 +4144,7 @@ async fn compressed_attach_snapshots_decode() {
         panic!("unexpected response");
     };
     let pane = created.pane_ids[0].clone();
+    tokio::time::sleep(Duration::from_millis(150)).await;
     client
         .input(&pane, b"echo compressed-snapshot-ok\n")
         .await
@@ -4161,20 +4164,22 @@ async fn compressed_attach_snapshots_decode() {
     let mut snapshots = client.snapshots();
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        tokio::time::timeout(Duration::from_millis(500), snapshots.changed())
-            .await
-            .unwrap()
-            .unwrap();
-        let snapshot = snapshots.borrow().clone().unwrap();
-        let found = snapshot.panes.iter().any(|pane| {
-            pane.rows
-                .iter()
-                .any(|row| String::from_utf8_lossy(row).contains("compressed-snapshot-ok"))
-        });
-        if found {
-            break;
+        if let Some(snapshot) = snapshots.borrow().clone() {
+            let found = snapshot.panes.iter().any(|pane| {
+                pane.rows
+                    .iter()
+                    .any(|row| String::from_utf8_lossy(row).contains("compressed-snapshot-ok"))
+            });
+            if found {
+                break;
+            }
         }
-        assert!(Instant::now() < deadline, "snapshot missing shell output");
+        if tokio::time::timeout(Duration::from_millis(500), snapshots.changed())
+            .await
+            .is_err()
+        {
+            assert!(Instant::now() < deadline, "snapshot missing shell output");
+        }
     }
     client.detach().await.unwrap();
 }
@@ -4603,7 +4608,7 @@ async fn stream_pane_resynchronizes_existing_output_then_streams_live_bytes() {
 }
 
 #[tokio::test]
-async fn client_terminal_panes_stream_without_server_side_capture() {
+async fn client_terminal_panes_stream_and_keep_server_capture() {
     let (_temp, client) = server_client().await;
     let mut outputs = client.outputs();
     let mut spawn = shell_spawn();
@@ -4643,7 +4648,7 @@ async fn client_terminal_panes_stream_without_server_side_capture() {
         }
     }
 
-    let error = client
+    let Response::Capture(capture) = client
         .request(Request::Capture {
             pane: Some(pane.to_string()),
             session: Some(session),
@@ -4655,6 +4660,14 @@ async fn client_terminal_panes_stream_without_server_side_capture() {
             lines: None,
         })
         .await
-        .expect_err("client-terminal capture should fail");
-    assert!(error.to_string().contains("rendered client-side"));
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let captured = capture.decode_bytes().unwrap();
+    assert!(
+        String::from_utf8_lossy(&captured).contains("client-terminal-marker"),
+        "capture missing client terminal output: {}",
+        String::from_utf8_lossy(&captured)
+    );
 }
