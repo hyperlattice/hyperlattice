@@ -2159,6 +2159,7 @@ struct Inner {
     sessions: HashMap<SessionId, Session>,
     session_target_index: SessionTargetIndex,
     panes: HashMap<PaneId, Arc<PaneHandle>>,
+    pane_stream_index: HashMap<u64, PaneId>,
     pane_target_index: PaneTargetIndex,
     tombstones: HashMap<String, Tombstone>,
     tombstone_target_index: TombstoneTargetIndex,
@@ -2198,6 +2199,8 @@ impl Inner {
     }
 
     fn index_pane(&mut self, pane: &PaneHandle) {
+        self.pane_stream_index
+            .insert(wire::output_stream_id(pane.id.as_str()), pane.id.clone());
         Self::insert_indexed(
             &mut self.pane_target_index,
             pane.id.short().to_owned(),
@@ -2216,6 +2219,8 @@ impl Inner {
     }
 
     fn unindex_pane(&mut self, pane: &PaneHandle) {
+        self.pane_stream_index
+            .remove(&wire::output_stream_id(pane.id.as_str()));
         Self::remove_indexed(&mut self.pane_target_index, pane.id.short(), &pane.id);
         let prefix = Self::pane_prefix_key(&pane.id);
         Self::remove_indexed(&mut self.pane_target_index, &prefix, &pane.id);
@@ -2604,6 +2609,7 @@ impl ServerState {
                 sessions: HashMap::new(),
                 session_target_index: SessionTargetIndex::default(),
                 panes: HashMap::new(),
+                pane_stream_index: HashMap::new(),
                 pane_target_index: PaneTargetIndex::default(),
                 tombstones: HashMap::new(),
                 tombstone_target_index: TombstoneTargetIndex::default(),
@@ -3508,10 +3514,10 @@ async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result
                     let handle = {
                         let inner = state.inner.read().unwrap();
                         inner
-                            .panes
-                            .iter()
-                            .find(|(pane, _)| wire::output_stream_id(pane.as_str()) == stream)
-                            .map(|(_, handle)| handle.clone())
+                            .pane_stream_index
+                            .get(&stream)
+                            .and_then(|pane| inner.panes.get(pane))
+                            .cloned()
                     };
                     if let Some(handle) = handle {
                         let _ = handle.write_input(bytes);
@@ -8551,6 +8557,7 @@ mod tests {
             sessions: HashMap::new(),
             session_target_index: SessionTargetIndex::default(),
             panes: HashMap::new(),
+            pane_stream_index: HashMap::new(),
             pane_target_index: PaneTargetIndex::default(),
             tombstones: HashMap::new(),
             tombstone_target_index: TombstoneTargetIndex::default(),
