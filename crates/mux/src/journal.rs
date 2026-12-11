@@ -142,9 +142,7 @@ impl EventJournal {
             if event.sequence == 0 {
                 continue;
             }
-            self.next_sequence = self
-                .next_sequence
-                .max(event.sequence.saturating_add(1));
+            self.next_sequence = self.next_sequence.max(event.sequence.saturating_add(1));
             self.push_entry(EventJournalEntry::new(&event, frame));
         }
     }
