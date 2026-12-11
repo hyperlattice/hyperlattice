@@ -21,14 +21,17 @@ pub const FRAME_SNAPSHOT_DELTA: u8 = 12;
 pub const FRAME_SNAPSHOT_DELTA_LZ4: u8 = 13;
 pub const FRAME_SNAPSHOT_ZSTD: u8 = 14;
 pub const FRAME_SNAPSHOT_DELTA_ZSTD: u8 = 15;
+pub const FRAME_OUTPUT_ZSTD: u8 = 16;
 
 pub const CAPABILITY_SNAPSHOT_LZ4: &str = "snapshot-lz4";
 pub const CAPABILITY_SNAPSHOT_ZSTD: &str = "snapshot-zstd";
 pub const CAPABILITY_SNAPSHOT_DELTA: &str = "snapshot-delta";
 pub const CAPABILITY_CAPTURE_ZSTD: &str = "capture-zstd";
+pub const CAPABILITY_OUTPUT_ZSTD: &str = "output-zstd";
 
 pub const MAX_FRAME: usize = 96 * 1024 * 1024;
 pub const MAX_CLIPBOARD_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_OUTPUT_ZSTD_BYTES: usize = 1024 * 1024;
 pub const ZSTD_WINDOW_LOG: u32 = 14;
 
 pub fn decode_zstd_frame_with(

@@ -1035,6 +1035,12 @@ struct PaneCore {
     formatted_rows: Option<(u64, u16, u16, Vec<bytes::Bytes>)>,
 }
 
+#[derive(Clone)]
+struct OutputSubscriber {
+    sender: mpsc::Sender<Frame>,
+    zstd: bool,
+}
+
 struct PaneHandle {
     id: PaneId,
     session: RwLock<SessionId>,
@@ -1054,7 +1060,18 @@ struct PaneHandle {
     dirty: Arc<AtomicU64>,
     snapshot_epoch: Arc<AtomicU64>,
     output_lock: Mutex<()>,
-    output_subscribers: Mutex<Vec<mpsc::Sender<Frame>>>,
+    output_subscribers: Mutex<Vec<OutputSubscriber>>,
+}
+
+fn compressed_output_frame(pane: &PaneId, bytes: &[u8]) -> Option<Frame> {
+    if bytes.len() < 256 {
+        return None;
+    }
+    let compressed = compress_capture_zstd(bytes)?;
+    (compressed.len() < bytes.len()).then(|| Frame {
+        kind: wire::FRAME_OUTPUT_ZSTD,
+        payload: wire::encode_output(pane, &compressed),
+    })
 }
 
 impl PaneHandle {
@@ -1094,33 +1111,47 @@ impl PaneHandle {
             .map_err(|_| eyre!("pane {} input queue is full or closed", self.id))
     }
 
-    fn subscribe_output(&self, outgoing: mpsc::Sender<Frame>) {
+    fn subscribe_output(&self, outgoing: mpsc::Sender<Frame>, zstd: bool) {
         let mut subscribers = self.output_subscribers.lock().unwrap();
-        subscribers.retain(|sender| !sender.is_closed());
-        subscribers.push(outgoing);
+        subscribers.retain(|subscriber| !subscriber.sender.is_closed());
+        subscribers.push(OutputSubscriber {
+            sender: outgoing,
+            zstd,
+        });
     }
 
     /// Sends terminal output to subscribers. Callers must hold `output_lock` so
     /// stream resynchronization cannot interleave a baseline with live output.
     fn publish_output_locked(&self, bytes: &[u8]) {
         let mut subscribers = self.output_subscribers.lock().unwrap();
-        subscribers.retain(|sender| !sender.is_closed());
+        subscribers.retain(|subscriber| !subscriber.sender.is_closed());
         if subscribers.is_empty() {
             return;
         }
-        let frame = Frame {
+        let raw_frame = Frame {
             kind: wire::FRAME_OUTPUT,
             payload: wire::encode_output(&self.id, bytes),
         };
+        let compressed_frame =
+            if !bytes.is_empty() && subscribers.iter().any(|subscriber| subscriber.zstd) {
+                compressed_output_frame(&self.id, bytes)
+            } else {
+                None
+            };
         let senders = subscribers.clone();
         drop(subscribers);
-        for sender in senders {
-            let _ = sender.blocking_send(frame.clone());
+        for subscriber in senders {
+            let frame = if subscriber.zstd {
+                compressed_frame.as_ref().unwrap_or(&raw_frame)
+            } else {
+                &raw_frame
+            };
+            let _ = subscriber.sender.blocking_send(frame.clone());
         }
         self.output_subscribers
             .lock()
             .unwrap()
-            .retain(|sender| !sender.is_closed());
+            .retain(|subscriber| !subscriber.sender.is_closed());
     }
 
     fn mark_dirty(&self) {
@@ -2237,6 +2268,37 @@ fn rss_bytes() -> Option<u64> {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct ClientCapabilities {
+    snapshot_lz4: bool,
+    snapshot_zstd: bool,
+    snapshot_delta: bool,
+    capture_zstd: bool,
+    output_zstd: bool,
+}
+
+impl ClientCapabilities {
+    fn negotiate(capabilities: &[String]) -> Self {
+        Self {
+            snapshot_lz4: capabilities
+                .iter()
+                .any(|capability| capability == wire::CAPABILITY_SNAPSHOT_LZ4),
+            snapshot_zstd: capabilities
+                .iter()
+                .any(|capability| capability == wire::CAPABILITY_SNAPSHOT_ZSTD),
+            snapshot_delta: capabilities
+                .iter()
+                .any(|capability| capability == wire::CAPABILITY_SNAPSHOT_DELTA),
+            capture_zstd: capabilities
+                .iter()
+                .any(|capability| capability == wire::CAPABILITY_CAPTURE_ZSTD),
+            output_zstd: capabilities
+                .iter()
+                .any(|capability| capability == wire::CAPABILITY_OUTPUT_ZSTD),
+        }
+    }
+}
+
 async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result<()> {
     stream.set_nodelay(true)?;
     let (mut reader, mut writer) = tokio::io::split(stream);
@@ -2258,22 +2320,7 @@ async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result
     if hello.protocol != crate::model::PROTOCOL_VERSION {
         bail!("unsupported mux protocol {}", hello.protocol);
     }
-    let snapshot_lz4 = hello
-        .capabilities
-        .iter()
-        .any(|capability| capability == wire::CAPABILITY_SNAPSHOT_LZ4);
-    let snapshot_zstd = hello
-        .capabilities
-        .iter()
-        .any(|capability| capability == wire::CAPABILITY_SNAPSHOT_ZSTD);
-    let snapshot_delta = hello
-        .capabilities
-        .iter()
-        .any(|capability| capability == wire::CAPABILITY_SNAPSHOT_DELTA);
-    let capture_zstd = hello
-        .capabilities
-        .iter()
-        .any(|capability| capability == wire::CAPABILITY_CAPTURE_ZSTD);
+    let capabilities = ClientCapabilities::negotiate(&hello.capabilities);
     let client_id = uuid::Uuid::new_v4().to_string();
     state.event_for(
         "client_connected",
@@ -2307,22 +2354,15 @@ async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result
                 let state = Arc::clone(&state);
                 let outgoing = outgoing.clone();
                 tokio::spawn(async move {
-                    let response = match handle_request(
-                        state,
-                        envelope.op,
-                        outgoing.clone(),
-                        snapshot_lz4,
-                        snapshot_zstd,
-                        snapshot_delta,
-                        capture_zstd,
-                    )
-                    .await
-                    {
-                        Ok(response) => ResponseEnvelope::ok(envelope.request_id, response),
-                        Err(error) => {
-                            ResponseEnvelope::error(envelope.request_id, error.to_string())
-                        }
-                    };
+                    let response =
+                        match handle_request(state, envelope.op, outgoing.clone(), capabilities)
+                            .await
+                        {
+                            Ok(response) => ResponseEnvelope::ok(envelope.request_id, response),
+                            Err(error) => {
+                                ResponseEnvelope::error(envelope.request_id, error.to_string())
+                            }
+                        };
                     if let Ok(frame) = Frame::json(wire::FRAME_RESPONSE, &response) {
                         let _ = outgoing.send(frame).await;
                     }
@@ -2394,22 +2434,10 @@ async fn handle_request(
     state: Arc<ServerState>,
     op: Request,
     outgoing: mpsc::Sender<Frame>,
-    snapshot_lz4: bool,
-    snapshot_zstd: bool,
-    snapshot_delta: bool,
-    capture_zstd: bool,
+    capabilities: ClientCapabilities,
 ) -> Result<Response> {
     let updates_session_store = request_updates_session_store(&op);
-    let response = handle_request_inner(
-        Arc::clone(&state),
-        op,
-        outgoing,
-        snapshot_lz4,
-        snapshot_zstd,
-        snapshot_delta,
-        capture_zstd,
-    )
-    .await;
+    let response = handle_request_inner(Arc::clone(&state), op, outgoing, capabilities).await;
     if updates_session_store && response.is_ok() {
         state.note_persistent_mutation();
     }
@@ -2420,10 +2448,7 @@ async fn handle_request_inner(
     state: Arc<ServerState>,
     op: Request,
     outgoing: mpsc::Sender<Frame>,
-    snapshot_lz4: bool,
-    snapshot_zstd: bool,
-    snapshot_delta: bool,
-    capture_zstd: bool,
+    capabilities: ClientCapabilities,
 ) -> Result<Response> {
     match op {
         Request::Ping => Ok(Response::Pong),
@@ -2439,7 +2464,10 @@ async fn handle_request_inner(
             window_label,
             spawn,
         } => {
-            let stream_output = spawn.stream_output.then(|| outgoing.clone());
+            let stream_output = spawn.stream_output.then(|| OutputSubscriber {
+                sender: outgoing.clone(),
+                zstd: capabilities.output_zstd,
+            });
             new_session(&state, label, window_label, spawn, stream_output)
                 .map(Response::CreatedSession)
         }
@@ -2461,7 +2489,10 @@ async fn handle_request_inner(
             focus,
             spawn,
         } => {
-            let stream_output = spawn.stream_output.then(|| outgoing.clone());
+            let stream_output = spawn.stream_output.then(|| OutputSubscriber {
+                sender: outgoing.clone(),
+                zstd: capabilities.output_zstd,
+            });
             create_pane(
                 &state,
                 session,
@@ -2591,7 +2622,7 @@ async fn handle_request_inner(
                 unwrap,
                 since_revision,
                 lines,
-                zstd: capture_zstd,
+                zstd: capabilities.capture_zstd,
             },
         )
         .map(Response::Capture),
@@ -2643,9 +2674,9 @@ async fn handle_request_inner(
                 Arc::clone(&state),
                 accepted.session.clone(),
                 outgoing,
-                snapshot_lz4,
-                snapshot_zstd,
-                snapshot_delta,
+                capabilities.snapshot_lz4,
+                capabilities.snapshot_zstd,
+                capabilities.snapshot_delta,
             ));
             Ok(Response::Attach(accepted))
         }
@@ -2696,7 +2727,8 @@ async fn handle_request_inner(
             &pane,
             session.as_deref(),
             rows.zip(cols),
-            capture_zstd,
+            capabilities.capture_zstd,
+            capabilities.output_zstd,
             outgoing,
         )
         .map(Response::Capture),
@@ -2853,7 +2885,7 @@ fn spawn_process(
     spawn: &crate::wire::SpawnRequest,
     rows: u16,
     cols: u16,
-    stream_output: Option<mpsc::Sender<Frame>>,
+    stream_output: Option<OutputSubscriber>,
 ) -> Result<Arc<PaneHandle>> {
     spawn_process_with_id(
         state,
@@ -2873,7 +2905,7 @@ fn spawn_process_with_id(
     rows: u16,
     cols: u16,
     id: PaneId,
-    stream_output: Option<mpsc::Sender<Frame>>,
+    stream_output: Option<OutputSubscriber>,
 ) -> Result<Arc<PaneHandle>> {
     let pty = native_pty_system()
         .openpty(PtySize {
@@ -3136,7 +3168,7 @@ fn new_session(
     label: Option<String>,
     window_label: Option<String>,
     spawn: crate::wire::SpawnRequest,
-    stream_output: Option<mpsc::Sender<Frame>>,
+    stream_output: Option<OutputSubscriber>,
 ) -> Result<CreatedSession> {
     let session_id = SessionId::new();
     let window_id = WindowId::new();
@@ -3591,7 +3623,7 @@ fn create_pane(
     new_window: bool,
     focus: bool,
     spawn: crate::wire::SpawnRequest,
-    stream_output: Option<mpsc::Sender<Frame>>,
+    stream_output: Option<OutputSubscriber>,
 ) -> Result<CreatedPane> {
     if !(1..=99).contains(&ratio) {
         bail!("--ratio must be between 1 and 99");
@@ -4626,6 +4658,7 @@ fn stream_pane(
     session_target: Option<&str>,
     resize: Option<(u16, u16)>,
     zstd: bool,
+    output_zstd: bool,
     outgoing: mpsc::Sender<Frame>,
 ) -> Result<wire::CaptureResult> {
     let pane = resolve_pane(state, Some(pane_target), session_target)?;
@@ -4633,7 +4666,7 @@ fn stream_pane(
         pane.resize(rows, cols)?;
     }
     let output_guard = pane.output_lock.lock().unwrap();
-    pane.subscribe_output(outgoing);
+    pane.subscribe_output(outgoing, output_zstd);
     let core = pane.core.lock().unwrap();
     let bytes = capture_vt_limited(core.parser.screen(), false, false, None);
     drop(output_guard);
@@ -6362,6 +6395,20 @@ mod tests {
             reported.as_deref().map(Path::new),
             std::fs::canonicalize(&cwd).ok().as_deref()
         );
+    }
+
+    #[test]
+    fn compressible_output_frames_use_zstd_with_large_savings() {
+        let pane = PaneId::new();
+        let bytes = vec![b'x'; 4096];
+        let frame = compressed_output_frame(&pane, &bytes).unwrap();
+        assert_eq!(frame.kind, wire::FRAME_OUTPUT_ZSTD);
+        let (id, compressed) = wire::decode_output(&frame.payload).unwrap();
+        assert_eq!(id, pane.as_str());
+        assert!(compressed.len() * 100 < bytes.len());
+        let decoded = wire::decode_zstd_frame(&compressed, wire::MAX_OUTPUT_ZSTD_BYTES).unwrap();
+        assert_eq!(decoded, bytes);
+        assert!(compressed_output_frame(&pane, b"small").is_none());
     }
 
     #[test]

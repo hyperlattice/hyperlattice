@@ -147,6 +147,7 @@ impl MuxClient {
                         wire::CAPABILITY_SNAPSHOT_ZSTD.into(),
                         wire::CAPABILITY_SNAPSHOT_DELTA.into(),
                         wire::CAPABILITY_CAPTURE_ZSTD.into(),
+                        wire::CAPABILITY_OUTPUT_ZSTD.into(),
                     ],
                 },
             )?,
@@ -255,6 +256,14 @@ impl MuxClient {
                     wire::FRAME_OUTPUT => {
                         if let Some((pane, bytes)) = wire::decode_output(&frame.payload) {
                             read_outputs.send(pane, bytes).await;
+                        }
+                    }
+                    wire::FRAME_OUTPUT_ZSTD => {
+                        if let Some((pane, compressed)) = wire::decode_output(&frame.payload)
+                            && let Some(bytes) =
+                                wire::decode_zstd_frame(&compressed, wire::MAX_OUTPUT_ZSTD_BYTES)
+                        {
+                            read_outputs.send(pane, Bytes::from(bytes)).await;
                         }
                     }
                     _ => {}
