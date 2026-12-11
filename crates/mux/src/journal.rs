@@ -1,7 +1,8 @@
 use crate::model::{Event, PaneId, SessionId, WindowId};
 use crate::wire::{self, Frame};
 use bytes::Bytes;
-use std::collections::{HashSet, VecDeque};
+use hashbrown::HashMap;
+use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
@@ -124,7 +125,7 @@ impl InternedMemory for str {
 
 #[derive(Debug, Default)]
 struct IdInterner<T> {
-    values: HashSet<Arc<T>>,
+    values: HashMap<Arc<T>, usize>,
     memory_bytes: usize,
 }
 
@@ -132,56 +133,82 @@ impl<T> IdInterner<T>
 where
     T: Clone + Eq + std::hash::Hash + InternedMemory,
 {
+    fn interned_bytes(value: &T) -> usize {
+        size_of::<Arc<T>>() + size_of::<usize>() + value.interned_memory_bytes()
+    }
+
     fn intern(&mut self, value: &T) -> (Arc<T>, usize) {
-        if let Some(existing) = self.values.get(value) {
+        if let Some((existing, references)) = self.values.get_key_value_mut(value) {
+            *references += 1;
             return (Arc::clone(existing), 0);
         }
         let value = Arc::new(value.clone());
-        let added = size_of::<Arc<T>>() + value.interned_memory_bytes();
-        self.values.insert(Arc::clone(&value));
+        let added = Self::interned_bytes(&value);
+        self.values.insert(Arc::clone(&value), 1);
         self.memory_bytes += added;
         (value, added)
     }
 
-    fn prune(&mut self) -> usize {
-        let before = self.memory_bytes;
-        self.values.retain(|value| Arc::strong_count(value) > 1);
-        self.memory_bytes = self
-            .values
-            .iter()
-            .map(|value| size_of::<Arc<T>>() + value.interned_memory_bytes())
-            .sum();
-        before.saturating_sub(self.memory_bytes)
+    fn release(&mut self, value: &T) -> usize {
+        let remove = if let Some(references) = self.values.get_mut(value) {
+            debug_assert!(*references > 0);
+            *references = references.saturating_sub(1);
+            *references == 0
+        } else {
+            false
+        };
+        if !remove {
+            return 0;
+        }
+        if let Some((value, _)) = self.values.remove_entry(value) {
+            let removed = Self::interned_bytes(&value);
+            self.memory_bytes = self.memory_bytes.saturating_sub(removed);
+            return removed;
+        }
+        0
     }
 }
 
 #[derive(Debug, Default)]
 struct KindInterner {
-    values: HashSet<Arc<str>>,
+    values: HashMap<Arc<str>, usize>,
     memory_bytes: usize,
 }
 
 impl KindInterner {
+    fn interned_bytes(value: &str) -> usize {
+        size_of::<Arc<str>>() + size_of::<usize>() + value.interned_memory_bytes()
+    }
+
     fn intern(&mut self, value: &str) -> (Arc<str>, usize) {
-        if let Some(existing) = self.values.get(value) {
+        if let Some((existing, references)) = self.values.get_key_value_mut(value) {
+            *references += 1;
             return (Arc::clone(existing), 0);
         }
         let value: Arc<str> = value.into();
-        let added = size_of::<Arc<str>>() + value.interned_memory_bytes();
-        self.values.insert(Arc::clone(&value));
+        let added = Self::interned_bytes(&value);
+        self.values.insert(Arc::clone(&value), 1);
         self.memory_bytes += added;
         (value, added)
     }
 
-    fn prune(&mut self) -> usize {
-        let before = self.memory_bytes;
-        self.values.retain(|value| Arc::strong_count(value) > 1);
-        self.memory_bytes = self
-            .values
-            .iter()
-            .map(|value| size_of::<Arc<str>>() + value.interned_memory_bytes())
-            .sum();
-        before.saturating_sub(self.memory_bytes)
+    fn release(&mut self, value: &str) -> usize {
+        let remove = if let Some(references) = self.values.get_mut(value) {
+            debug_assert!(*references > 0);
+            *references = references.saturating_sub(1);
+            *references == 0
+        } else {
+            false
+        };
+        if !remove {
+            return 0;
+        }
+        if let Some((value, _)) = self.values.remove_entry(value) {
+            let removed = Self::interned_bytes(&value);
+            self.memory_bytes = self.memory_bytes.saturating_sub(removed);
+            return removed;
+        }
+        0
     }
 }
 
@@ -352,30 +379,40 @@ impl EventJournal {
         }
     }
 
+    fn release_entry(&mut self, entry: &EventJournalEntry) -> usize {
+        let mut reclaimed = self.kinds.release(&entry.kind);
+        if let Some(session) = entry.session.as_ref() {
+            reclaimed += self.sessions.release(session);
+        }
+        if let Some(window) = entry.window.as_ref() {
+            reclaimed += self.windows.release(window);
+        }
+        if let Some(pane) = entry.pane.as_ref() {
+            reclaimed += self.panes.release(pane);
+        }
+        reclaimed
+    }
+
+    fn evict_entry(&mut self) {
+        if let Some(evicted) = self.entries.pop_front() {
+            let reclaimed = self.release_entry(&evicted);
+            self.retained_bytes = self
+                .retained_bytes
+                .saturating_sub(evicted.memory_bytes)
+                .saturating_sub(reclaimed);
+        }
+    }
+
     fn push_entry(&mut self, entry: EventJournalEntry) {
-        let mut evicted_any = false;
         while !self.entries.is_empty() && self.entries.len() >= self.capacity_events {
-            if let Some(evicted) = self.entries.pop_front() {
-                self.retained_bytes = self.retained_bytes.saturating_sub(evicted.memory_bytes);
-                evicted_any = true;
-            }
+            self.evict_entry();
         }
         self.retained_bytes += entry.memory_bytes;
         self.entries.push_back(entry);
         while self.entries.len() > MIN_BYTE_RETAINED_EVENTS
             && self.retained_bytes > self.capacity_bytes
         {
-            if let Some(evicted) = self.entries.pop_front() {
-                self.retained_bytes = self.retained_bytes.saturating_sub(evicted.memory_bytes);
-                evicted_any = true;
-            }
-        }
-        if evicted_any {
-            let reclaimed = self.kinds.prune()
-                + self.sessions.prune()
-                + self.windows.prune()
-                + self.panes.prune();
-            self.retained_bytes = self.retained_bytes.saturating_sub(reclaimed);
+            self.evict_entry();
         }
     }
 
@@ -627,6 +664,33 @@ mod tests {
             sync.entries[0].pane.as_ref().unwrap(),
             sync.entries[1].pane.as_ref().unwrap()
         ));
+    }
+
+    #[test]
+    fn journal_releases_interned_metadata_as_entries_evict() {
+        let mut journal = EventJournal::new(2, EVENT_JOURNAL_MEMORY_BYTES);
+        for index in 0..3 {
+            let mut event = Event::new(format!("event-{index}"));
+            event.session = Some(SessionId::new());
+            event.window = Some(WindowId::new());
+            event.pane = Some(PaneId::new());
+            journal.publish(event).unwrap();
+        }
+        assert_eq!(journal.kinds.values.len(), 2);
+        assert_eq!(journal.sessions.values.len(), 2);
+        assert_eq!(journal.windows.values.len(), 2);
+        assert_eq!(journal.panes.values.len(), 2);
+
+        let mut event = Event::new("event-3");
+        event.session = Some(SessionId::new());
+        event.window = Some(WindowId::new());
+        event.pane = Some(PaneId::new());
+        journal.publish(event).unwrap();
+        assert_eq!(journal.kinds.values.len(), 2);
+        assert_eq!(journal.sessions.values.len(), 2);
+        assert_eq!(journal.windows.values.len(), 2);
+        assert_eq!(journal.panes.values.len(), 2);
+        assert!(!journal.kinds.values.contains_key("event-0"));
     }
 
     #[test]

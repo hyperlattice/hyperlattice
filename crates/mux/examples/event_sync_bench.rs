@@ -27,6 +27,7 @@ fn measure_replay_batches(
     frames: &[hl_mux::wire::Frame],
     batch_events: usize,
     batch_bytes: usize,
+    compression_level: i32,
     rounds: u32,
 ) -> (usize, usize, std::time::Duration) {
     let mut chunks = Vec::new();
@@ -52,7 +53,7 @@ fn measure_replay_batches(
     for _ in 0..rounds {
         compressed_bytes = 0;
         compressed_frames = 0;
-        let mut compressor = zstd::bulk::Compressor::new(1).unwrap();
+        let mut compressor = zstd::bulk::Compressor::new(compression_level).unwrap();
         for chunk in black_box(&chunks) {
             let compressed =
                 encode_event_batch_zstd_with(&mut compressor, black_box(chunk)).unwrap();
@@ -109,6 +110,25 @@ fn main() {
     }
     let durable_publish_time = durable_start.elapsed();
     black_box(&durable_journal);
+
+    let unique_sessions: Vec<SessionId> = (0..retained).map(|_| SessionId::new()).collect();
+    let unique_windows: Vec<WindowId> = (0..retained).map(|_| WindowId::new()).collect();
+    let unique_panes: Vec<PaneId> = (0..retained).map(|_| PaneId::new()).collect();
+    let unique_start = Instant::now();
+    let mut unique_journal = EventJournal::in_memory();
+    for index in 0..total_events {
+        let offset = index % retained;
+        unique_journal
+            .publish(event(
+                index,
+                &unique_sessions[offset],
+                &unique_windows[offset],
+                std::slice::from_ref(&unique_panes[offset]),
+            ))
+            .unwrap();
+    }
+    let unique_publish_time = unique_start.elapsed();
+    black_box(&unique_journal);
     let latest = journal.latest_sequence();
     let cursor = latest - replay_events as u64;
 
@@ -199,6 +219,11 @@ fn main() {
         total_events as f64 / durable_publish_time.as_secs_f64(),
     );
     println!(
+        "event_journal_unique_publish: events={total_events} total={unique_publish_time:?} per_event={:?} throughput={:.0}/s",
+        unique_publish_time / total_events as u32,
+        total_events as f64 / unique_publish_time.as_secs_f64(),
+    );
+    println!(
         "event_batch_zstd: events={} raw_bytes={raw_batch_bytes} compressed_bytes={} payload_reduction={:.1}x encode={compress_time:?} reused_encode={reused_compress_time:?}",
         frames.len(),
         compressed.payload.len() + 5,
@@ -223,9 +248,17 @@ fn main() {
         (1024, 1024 * 1024),
     ] {
         let (compressed_frames, compressed_bytes, encode_time) =
-            measure_replay_batches(&replay_frames, events, bytes, 100);
+            measure_replay_batches(&replay_frames, events, bytes, 1, 100);
         println!(
             "event_replay_batching: events={events} byte_cap={bytes} frames={compressed_frames} raw_bytes={replay_raw_bytes} compressed_bytes={compressed_bytes} payload_reduction={:.1}x encode={encode_time:?}",
+            replay_raw_bytes as f64 / compressed_bytes as f64,
+        );
+    }
+    for level in [-5, -3, -1, 1, 3] {
+        let (compressed_frames, compressed_bytes, encode_time) =
+            measure_replay_batches(&replay_frames, 256, 256 * 1024, level, 100);
+        println!(
+            "event_replay_zstd_level: level={level} frames={compressed_frames} compressed_bytes={compressed_bytes} payload_reduction={:.1}x encode={encode_time:?}",
             replay_raw_bytes as f64 / compressed_bytes as f64,
         );
     }
