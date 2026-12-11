@@ -146,15 +146,37 @@ pub async fn run(paths: &Paths, command: HostsCommand) -> Result<()> {
             }
         }
         HostsCommand::Status { name } => {
-            let endpoint = resolve(paths, &name)?;
-            let client = MuxClient::connect_ssh_existing(&endpoint).await?;
+            let host = load(paths)?
+                .get(&name)
+                .cloned()
+                .ok_or_else(|| eyre!("remote host not found: {name}"))?;
+            let client = MuxClient::connect_ssh_existing(&host.endpoint).await?;
             let Response::ServerStatus(status) = client.request(Request::ServerStatus).await?
             else {
                 bail!("unexpected remote mux response");
             };
+            let memory = status
+                .memory_bytes
+                .map(|bytes| format!(", {} MiB", bytes / (1024 * 1024)))
+                .unwrap_or_default();
             println!(
-                "{name}: online ({} sessions, {} panes, hyperlattice-mux {})",
-                status.sessions, status.panes, status.version
+                "{name}: online ({}/{}, {} sessions, {} panes{}, hyperlattice-mux {}, tags={}, repos={})",
+                status.os,
+                status.arch,
+                status.sessions,
+                status.panes,
+                memory,
+                status.version,
+                if host.tags.is_empty() {
+                    "-".into()
+                } else {
+                    host.tags.join(",")
+                },
+                if host.repos.is_empty() {
+                    "-".into()
+                } else {
+                    host.repos.join(",")
+                },
             );
         }
         HostsCommand::Remove { name } => {
