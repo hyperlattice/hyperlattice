@@ -124,6 +124,7 @@ fn pure_ui_modules_do_not_perform_io() {
             "context_cli/commands.rs",
             "export.rs",
             "headless.rs",
+            "hosts.rs",
             "keymap.rs",
             "main.rs",
             "orchestrate/attach.rs",

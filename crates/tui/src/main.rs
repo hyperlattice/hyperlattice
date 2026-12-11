@@ -12,6 +12,7 @@ use hyperlattice::automation::{self, AutomationCommand};
 use hyperlattice::clipboard::{self, ClipboardEntry};
 use hyperlattice::context_cli::ContextCommand;
 use hyperlattice::headless::{self, Permission as ExecPermission};
+use hyperlattice::hosts;
 use hyperlattice::orchestrate::{OrchestrateCommand, OrchestrateContext};
 use hyperlattice::paths::{Launch, Paths, launch_dir};
 use hyperlattice::settings_transfer;
@@ -98,6 +99,11 @@ enum CliCommand {
         connection: hl_mux::cli::ConnectionArgs,
         #[command(subcommand)]
         command: hl_mux::cli::MuxCommand,
+    },
+    #[command(about = "Manage named remote mux hosts")]
+    Hosts {
+        #[command(subcommand)]
+        command: hosts::HostsCommand,
     },
     #[command(about = "Coordinate multiple agent workers")]
     Orchestrate {
@@ -731,10 +737,17 @@ async fn run_cli(args: Args) -> Result<()> {
     match args.command {
         Some(CliCommand::Mux {
             command,
-            connection,
+            mut connection,
         }) => {
             let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
+            if let Some(host) = connection.host.take() {
+                connection.server = Some(hosts::resolve(&paths, &host)?);
+            }
             return hl_mux::cli::run_mux(paths.data.join("mux"), command, connection).await;
+        }
+        Some(CliCommand::Hosts { command }) => {
+            let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
+            return hosts::run(&paths, command).await;
         }
         Some(CliCommand::Orchestrate { command }) => {
             let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
