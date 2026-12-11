@@ -7916,6 +7916,7 @@ fn subscribe_events(
                                 filter.includes_journal_entry(entry)
                             });
                         last_sequence = sync.latest_sequence;
+                        dedupe_live = true;
                         if sync.reset
                             && let Ok(frame) = sync_control_frame(
                                 "sync_reset",
@@ -9136,6 +9137,47 @@ mod tests {
             assert!(std::time::Instant::now() < deadline);
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
+    }
+
+    #[tokio::test]
+    async fn lagged_subscription_does_not_repeat_events() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = std::sync::Arc::new(ServerState::new_with_event_journal(
+            temp.path().to_path_buf(),
+            "tcp://127.0.0.1:1".into(),
+            "token".into(),
+            100,
+            chrono::Utc::now(),
+            Duration::from_millis(30_000),
+            crate::journal::EventJournalOptions::default(),
+        ));
+        let (outgoing, mut incoming) = mpsc::channel(8192);
+        subscribe_events(
+            state.clone(),
+            EventSubscriptionSpec {
+                session: None,
+                pane: None,
+                window: None,
+                all: true,
+                kinds: Vec::new(),
+                since_seq: None,
+                event_batch_zstd: false,
+            },
+            outgoing,
+        )
+        .unwrap();
+        for _ in 0..2_000 {
+            state.event_for("test_event", None, None, None, serde_json::Value::Null);
+        }
+        let mut payloads = Vec::new();
+        while let Ok(Some(frame)) =
+            tokio::time::timeout(Duration::from_millis(300), incoming.recv()).await
+        {
+            payloads.push(frame.payload);
+        }
+        let distinct: std::collections::HashSet<_> = payloads.iter().cloned().collect();
+        assert!(!payloads.is_empty());
+        assert_eq!(payloads.len(), distinct.len());
     }
 
     #[test]
