@@ -138,8 +138,13 @@ pub enum Request {
         spawn: SpawnRequest,
     },
     ListSessions,
+    ListSessionsConditional {
+        since_revision: u64,
+    },
     InspectSession {
         target: String,
+        #[serde(default)]
+        since_revision: Option<u64>,
     },
     KillSessions {
         targets: Vec<String>,
@@ -167,6 +172,8 @@ pub enum Request {
     InspectPane {
         target: String,
         session: Option<String>,
+        #[serde(default)]
+        since_revision: Option<u64>,
     },
     ListPaneActivities {
         session: Option<String>,
@@ -294,6 +301,8 @@ pub enum Request {
     },
     GetClipboard {
         selection: Option<String>,
+        #[serde(default)]
+        since_revision: Option<u64>,
     },
     ClearClipboard,
     AutomationAdd {
@@ -304,6 +313,9 @@ pub enum Request {
         command: Vec<String>,
     },
     AutomationList,
+    AutomationListConditional {
+        since_revision: u64,
+    },
     AutomationRemove {
         targets: Vec<String>,
     },
@@ -398,6 +410,19 @@ pub struct ClipboardContents {
     pub byte_len: usize,
     pub updated_at: chrono::DateTime<chrono::Utc>,
 }
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ClipboardResult {
+    #[serde(
+        serialize_with = "serialize_u64_token",
+        deserialize_with = "deserialize_u64_token"
+    )]
+    pub revision: u64,
+    #[serde(default)]
+    pub unchanged: bool,
+    #[serde(default)]
+    pub contents: Option<ClipboardContents>,
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AutomationInfo {
     pub id: String,
@@ -410,6 +435,32 @@ pub struct AutomationInfo {
     pub last_exit_status: Option<i32>,
     pub last_error: Option<String>,
 }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PaneInspectionResult {
+    #[serde(
+        serialize_with = "serialize_u64_token",
+        deserialize_with = "deserialize_u64_token"
+    )]
+    pub revision: u64,
+    #[serde(default)]
+    pub unchanged: bool,
+    #[serde(default)]
+    pub pane: Option<PaneInfo>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AutomationListResult {
+    #[serde(
+        serialize_with = "serialize_u64_token",
+        deserialize_with = "deserialize_u64_token"
+    )]
+    pub revision: u64,
+    #[serde(default)]
+    pub unchanged: bool,
+    #[serde(default)]
+    pub automations: Vec<AutomationInfo>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PaneCwdResult {
     pub pane: PaneId,
@@ -455,6 +506,32 @@ pub struct WindowListResult {
     pub unchanged: bool,
     #[serde(default)]
     pub windows: Vec<WindowInfo>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SessionInspectionResult {
+    #[serde(
+        serialize_with = "serialize_u64_token",
+        deserialize_with = "deserialize_u64_token"
+    )]
+    pub revision: u64,
+    #[serde(default)]
+    pub unchanged: bool,
+    #[serde(default)]
+    pub inspection: Option<SessionInspection>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SessionListResult {
+    #[serde(
+        serialize_with = "serialize_u64_token",
+        deserialize_with = "deserialize_u64_token"
+    )]
+    pub revision: u64,
+    #[serde(default)]
+    pub unchanged: bool,
+    #[serde(default)]
+    pub sessions: Vec<SessionInfo>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -512,23 +589,29 @@ pub enum Response {
     ServerStopped,
     CreatedSession(CreatedSession),
     Sessions(Vec<SessionInfo>),
+    SessionList(SessionListResult),
     Session(SessionInspection),
+    SessionInspection(SessionInspectionResult),
     CreatedPane(CreatedPane),
     Windows(Vec<WindowInfo>),
     WindowList(WindowListResult),
     Panes(Vec<PaneInfo>),
     PaneList(PaneListResult),
     Pane(PaneInfo),
+
+    PaneInspection(PaneInspectionResult),
     PaneActivities(Vec<PaneActivityInfo>),
     PaneCwd(PaneCwdResult),
     Capture(CaptureResult),
     Clipboard(ClipboardContents),
+    ClipboardPoll(ClipboardResult),
     Attach(AttachAccept),
     Wait(WaitResult),
     Renamed(RenameResult),
     EventsSubscribed,
     Automation(AutomationInfo),
     Automations(Vec<AutomationInfo>),
+    AutomationList(AutomationListResult),
     Done,
 }
 
