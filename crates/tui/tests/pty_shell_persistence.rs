@@ -181,3 +181,51 @@ fn local_shells_reattach_after_restarting_the_tui() {
     );
     let _ = fs::remove_dir_all(&home);
 }
+
+#[test]
+fn a_second_tui_spawns_its_own_shell_instead_of_stealing() {
+    let home = std::env::temp_dir().join(format!("hl-pty-steal-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&home).unwrap();
+    let data = home.join("data");
+
+    let mut first = boot(&home);
+    first.screen.wait_for("Hyperlattice").unwrap();
+    first.screen.send(b"\x14");
+    std::thread::sleep(Duration::from_millis(500));
+    first.screen.send(b"\x1b[100;7u");
+    first.screen.wait_for("HL_SHELL>").unwrap();
+    first.screen.send(b"echo FIRST_$((60+4))\r");
+    first.screen.wait_for("FIRST_64").unwrap();
+
+    // While the first TUI keeps running, a second TUI on the same project
+    // must not steal its shell: it spawns a sibling instead.
+    let mut second = boot(&home);
+    second.screen.wait_for("Hyperlattice").unwrap();
+    second.screen.send(b"\x14");
+    std::thread::sleep(Duration::from_millis(500));
+    second.screen.send(b"\x1b[100;7u");
+    second.screen.wait_for("HL_SHELL>").unwrap();
+    second.screen.send(b"echo SECOND_$((80+6))\r");
+    second.screen.wait_for("SECOND_86").unwrap();
+
+    assert!(
+        !second
+            .screen
+            .parser
+            .screen()
+            .contents()
+            .contains("FIRST_64"),
+        "the second TUI stole the first TUI's shell instead of spawning its own"
+    );
+
+    quit(second);
+    quit(first);
+
+    let sessions = shell_sessions(&data);
+    assert_eq!(
+        sessions.len(),
+        2,
+        "expected one daemon session per concurrent TUI, got {sessions:?}"
+    );
+    let _ = fs::remove_dir_all(&home);
+}
