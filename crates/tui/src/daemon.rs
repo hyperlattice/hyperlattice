@@ -25,6 +25,11 @@ pub struct DaemonRunArgs {
     pub node_tag: Vec<String>,
     #[arg(
         long,
+        help = "Bind this daemon to its Tailscale IPv4 address, defaulting to port 7411 and enabling whois auth"
+    )]
+    pub tailscale: bool,
+    #[arg(
+        long,
         help = "Allow Tailscale peers on this tailnet to authenticate with whois instead of a token"
     )]
     pub tailscale_auth: bool,
@@ -98,13 +103,49 @@ fn node_options(args: &DaemonRunArgs) -> NodeOptions {
     }
 }
 
-fn listen_options(args: &DaemonRunArgs) -> ListenOptions {
-    ListenOptions {
+fn tailscale_ipv4() -> Result<IpAddr> {
+    let binary = crate::hosts::tailscale_binary();
+    let output = std::process::Command::new(&binary)
+        .args(["ip", "-4"])
+        .output()
+        .map_err(|error| {
+            eyre!(
+                "could not run `{} ip -4`: {error}. Install Tailscale or put tailscale in PATH",
+                binary.display()
+            )
+        })?;
+    if !output.status.success() {
+        bail!(
+            "tailscale ip -4 failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let address = stdout
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .ok_or_else(|| eyre!("tailscale did not report an IPv4 address"))?;
+    Ok(IpAddr::V4(address.parse().map_err(|_| {
+        eyre!("tailscale reported invalid IPv4 address `{address}`")
+    })?))
+}
+
+fn listen_options(args: &DaemonRunArgs) -> Result<ListenOptions> {
+    let mut options = ListenOptions {
         host: args.host,
         port: args.port,
         tailscale_auth: args.tailscale_auth,
         resize_policy: args.resize_policy,
+    };
+    if args.tailscale {
+        options.host = tailscale_ipv4()?;
+        if options.port == 0 {
+            options.port = 7411;
+        }
+        options.tailscale_auth = true;
     }
+    Ok(options)
 }
 
 fn xml_escape(text: &str) -> String {
@@ -218,6 +259,9 @@ fn daemon_arguments(paths: &Paths, args: &DaemonRunArgs) -> Result<Vec<PathBuf>>
         PathBuf::from("--scrollback"),
         PathBuf::from(args.scrollback.to_string()),
     ];
+    if args.tailscale {
+        arguments.push(PathBuf::from("--tailscale"));
+    }
     if args.tailscale_auth {
         arguments.push(PathBuf::from("--tailscale-auth"));
     }
@@ -591,7 +635,30 @@ fn pid_alive(_pid: u32) -> bool {
     true
 }
 
-fn endpoint_check(endpoint: &str) -> DoctorCheck {
+fn endpoint_ip(endpoint: &str) -> Option<IpAddr> {
+    let authority = endpoint.strip_prefix("tcp://")?;
+    let host = if let Some(rest) = authority.strip_prefix('[') {
+        rest.split(']').next()?
+    } else {
+        authority.rsplit_once(':')?.0
+    };
+    host.parse().ok()
+}
+
+fn tailscale_address(address: IpAddr) -> bool {
+    match address {
+        IpAddr::V4(address) => {
+            let octets = address.octets();
+            octets[0] == 100 && (64..128).contains(&octets[1])
+        }
+        IpAddr::V6(address) => {
+            let segments = address.segments();
+            segments[..3] == [0xfd7a, 0x115c, 0xa1e0]
+        }
+    }
+}
+
+fn endpoint_check(endpoint: &str, tailscale_auth: bool) -> DoctorCheck {
     let loopback = endpoint.starts_with("tcp://127.")
         || endpoint.starts_with("tcp://localhost")
         || endpoint.starts_with("tcp://[::1]");
@@ -600,6 +667,12 @@ fn endpoint_check(endpoint: &str) -> DoctorCheck {
             "network exposure",
             "pass",
             format!("{endpoint} is loopback-only"),
+        )
+    } else if tailscale_auth && endpoint_ip(endpoint).is_some_and(tailscale_address) {
+        DoctorCheck::new(
+            "network exposure",
+            "pass",
+            format!("{endpoint} is a Tailscale address using whois authentication"),
         )
     } else {
         DoctorCheck::new(
@@ -660,7 +733,13 @@ async fn doctor(paths: &Paths, json: bool, fix: bool) -> Result<()> {
             "pass",
             format!("online at {} with pid {}", server.endpoint, server.pid),
         ));
-        checks.push(endpoint_check(&server.endpoint));
+        checks.push(endpoint_check(
+            &server.endpoint,
+            server
+                .capabilities
+                .iter()
+                .any(|capability| capability == "tailscale_auth"),
+        ));
         if let Some(node) = &server.node {
             checks.push(DoctorCheck::new(
                 "node advertisement",
@@ -856,7 +935,7 @@ pub async fn run(paths: &Paths, command: DaemonCommand) -> Result<()> {
             hl_mux::server::run_server_with_node(
                 paths.data.join("mux"),
                 args.scrollback,
-                listen_options(&args),
+                listen_options(&args)?,
                 node_options(&args),
             )
             .await
@@ -920,6 +999,7 @@ mod tests {
             scrollback: 2000,
             node_name: Some("Roy's Mac".into()),
             node_tag: vec!["macos".into()],
+            tailscale: true,
             tailscale_auth: true,
             resize_policy: ResizePolicy::Smallest,
         };
@@ -935,7 +1015,22 @@ mod tests {
         assert!(plist.contains("RunAtLoad"));
         assert!(plist.contains("Roy&apos;s Mac"));
         assert!(plist.contains("--node-tag"));
+        assert!(plist.contains("--tailscale"));
         assert!(plist.contains("smallest"));
+    }
+
+    #[test]
+    fn endpoint_exposure_recognizes_tailscale_whois_addresses() {
+        let tailscale = endpoint_check("tcp://100.64.1.2:7411", true);
+        assert_eq!(tailscale.status, "pass");
+        let public = endpoint_check("tcp://192.0.2.10:7411", true);
+        assert_eq!(public.status, "warn");
+        let no_auth = endpoint_check("tcp://100.64.1.2:7411", false);
+        assert_eq!(no_auth.status, "warn");
+        assert_eq!(
+            endpoint_ip("tcp://[fd7a:115c:a1e0::1]:7411"),
+            Some(IpAddr::V6("fd7a:115c:a1e0::1".parse().unwrap()))
+        );
     }
 
     #[test]

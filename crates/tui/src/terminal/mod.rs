@@ -812,35 +812,108 @@ fn terminal_hint() -> Action {
     )
 }
 
+fn spawn_target_word(text: &str) -> (&str, &str) {
+    let end = text.find(char::is_whitespace).unwrap_or(text.len());
+    (&text[..end], text[end..].trim_start())
+}
+
+fn validate_auto_constraint(name: &str) -> Result<(), String> {
+    if name == "auto" {
+        return Ok(());
+    }
+    let Some(tags) = name.strip_prefix("auto:") else {
+        return Ok(());
+    };
+    if tags.is_empty()
+        || tags
+            .split(',')
+            .any(|tag| tag.is_empty() || tag.chars().any(char::is_whitespace))
+    {
+        return Err("--node auto tag cannot be empty".into());
+    }
+    Ok(())
+}
+
+fn normalize_spawn_requirement(value: &str) -> Result<String, String> {
+    let (kind, tag) = value.split_once(':').unwrap_or(("tag", value));
+    if !matches!(kind, "tag" | "os" | "arch") {
+        return Err(format!(
+            "unsupported spawn requirement `{kind}`; use tag:, os:, or arch:"
+        ));
+    }
+    if tag.is_empty()
+        || tag.len() > 64
+        || tag.contains(',')
+        || !tag
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+    {
+        return Err(format!("invalid spawn requirement `{value}`"));
+    }
+    Ok(tag.to_owned())
+}
+
 fn parse_spawn_target(arg: Option<&str>) -> Result<(Option<String>, Option<String>), String> {
     let Some(mut rest) = arg.map(str::trim).filter(|arg| !arg.is_empty()) else {
         return Ok((None, None));
     };
     let mut host = None;
     if let Some(after) = rest.strip_prefix("--node=") {
-        let end = after.find(char::is_whitespace).unwrap_or(after.len());
-        let name = &after[..end];
+        let (name, remaining) = spawn_target_word(after);
         if name.is_empty() {
             return Err("--node needs a host name".into());
         }
-        if name == "auto:" {
-            return Err("--node auto tag cannot be empty".into());
-        }
+        validate_auto_constraint(name)?;
         host = Some(name.to_owned());
-        rest = after[end..].trim_start();
-    } else if rest == "--node" || rest.starts_with("--node ") || rest.starts_with("--node\t") {
+        rest = remaining;
+    } else if rest == "--node" || rest.starts_with("--node ") || rest.starts_with("--node	") {
         rest = rest[6..].trim_start();
-        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
-        let name = &rest[..end];
+        let (name, remaining) = spawn_target_word(rest);
         if name.is_empty() {
             return Err("--node needs a host name".into());
         }
-        if name == "auto:" {
-            return Err("--node auto tag cannot be empty".into());
-        }
+        validate_auto_constraint(name)?;
         host = Some(name.to_owned());
-        rest = rest[end..].trim_start();
+        rest = remaining;
     }
+
+    let mut requirements = Vec::new();
+    loop {
+        let value = if let Some(after) = rest.strip_prefix("--require=") {
+            let (value, remaining) = spawn_target_word(after);
+            rest = remaining;
+            value
+        } else if rest == "--require"
+            || rest.starts_with("--require ")
+            || rest.starts_with("--require	")
+        {
+            let after = rest[9..].trim_start();
+            let (value, remaining) = spawn_target_word(after);
+            rest = remaining;
+            value
+        } else {
+            break;
+        };
+        if value.is_empty() {
+            return Err("--require needs a constraint".into());
+        }
+        requirements.push(normalize_spawn_requirement(value)?);
+    }
+    if !requirements.is_empty() {
+        let Some(selected) = host.as_deref() else {
+            return Err("--require needs --node auto".into());
+        };
+        if selected == "auto" {
+            host = Some(format!("auto:{}", requirements.join(",")));
+        } else if let Some(existing) = selected.strip_prefix("auto:") {
+            let mut tags: Vec<&str> = existing.split(',').collect();
+            tags.extend(requirements.iter().map(String::as_str));
+            host = Some(format!("auto:{}", tags.join(",")));
+        } else {
+            return Err("--require can only be used with --node auto".into());
+        }
+    }
+
     let command = (!rest.is_empty()).then(|| rest.to_owned());
     Ok((host, command))
 }
@@ -3341,7 +3414,18 @@ mod tests {
             parse_spawn_target(Some("--node auto:gpu")).unwrap(),
             (Some("auto:gpu".into()), None)
         );
+        assert_eq!(
+            parse_spawn_target(Some("--node auto --require tag:gpu --require heavy vim")).unwrap(),
+            (Some("auto:gpu,heavy".into()), Some("vim".into()))
+        );
+        assert_eq!(
+            parse_spawn_target(Some("--node=auto:gpu --require=os:linux")).unwrap(),
+            (Some("auto:gpu,linux".into()), None)
+        );
         assert!(parse_spawn_target(Some("--node auto:")).is_err());
+        assert!(parse_spawn_target(Some("--node auto:gpu,")).is_err());
+        assert!(parse_spawn_target(Some("--node builder --require gpu")).is_err());
+        assert!(parse_spawn_target(Some("--node auto --require repo:hyperlattice")).is_err());
         assert_eq!(parse_spawn_target(None).unwrap(), (None, None));
         assert!(parse_spawn_target(Some("--node")).is_err());
     }

@@ -575,7 +575,7 @@ pub fn parse_tailscale_status(bytes: &[u8]) -> Result<Vec<TailscalePeer>> {
     Ok(peers)
 }
 
-fn tailscale_binary() -> std::path::PathBuf {
+pub(crate) fn tailscale_binary() -> std::path::PathBuf {
     for candidate in [
         "/opt/homebrew/bin/tailscale",
         "/usr/local/bin/tailscale",
@@ -714,11 +714,17 @@ pub fn select_auto_node(paths: &Paths, required_tag: Option<&str>) -> AutoNodeSe
         .iter()
         .filter(|report| report.online)
         .filter(|report| {
-            required_tag.is_none_or(|tag| {
+            required_tag.is_none_or(|required| {
                 report.node.as_ref().is_some_and(|node| {
-                    node.tags
-                        .iter()
-                        .any(|node_tag| node_tag.eq_ignore_ascii_case(tag))
+                    required
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|tag| !tag.is_empty())
+                        .all(|required| {
+                            node.tags
+                                .iter()
+                                .any(|node_tag| node_tag.eq_ignore_ascii_case(required))
+                        })
                 })
             })
         })
@@ -1602,6 +1608,64 @@ mod tests {
         assert_eq!(select_auto_node(&paths, Some("macos")).host, None);
         let missing = select_auto_node(&paths, Some("windows"));
         assert!(missing.constraint_missing);
+    }
+
+    #[test]
+    fn auto_node_constraints_can_require_multiple_tags() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config: temp.path().join("config"),
+            data: temp.path().join("data"),
+        };
+        let now = chrono::Utc::now();
+        write_node_cache(
+            &paths,
+            &[
+                NodeReport {
+                    name: "gpu-only".into(),
+                    endpoint: "tcp://gpu-only:7411".into(),
+                    online: true,
+                    node: Some(NodeInfo {
+                        id: hl_mux::model::NodeId::new(),
+                        name: "gpu-only".into(),
+                        os: "linux".into(),
+                        arch: "x86_64".into(),
+                        tags: vec!["gpu".into(), "linux".into()],
+                    }),
+                    sessions: Some(0),
+                    panes: Some(0),
+                    memory_bytes: Some(1),
+                    rtt_ms: Some(1.0),
+                    error: None,
+                    cached: false,
+                    probed_at: Some(now),
+                },
+                NodeReport {
+                    name: "gpu-heavy".into(),
+                    endpoint: "tcp://gpu-heavy:7411".into(),
+                    online: true,
+                    node: Some(NodeInfo {
+                        id: hl_mux::model::NodeId::new(),
+                        name: "gpu-heavy".into(),
+                        os: "linux".into(),
+                        arch: "x86_64".into(),
+                        tags: vec!["gpu".into(), "heavy".into(), "linux".into()],
+                    }),
+                    sessions: Some(0),
+                    panes: Some(1),
+                    memory_bytes: Some(1),
+                    rtt_ms: Some(1.0),
+                    error: None,
+                    cached: false,
+                    probed_at: Some(now),
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            select_auto_node(&paths, Some("gpu,heavy")).host.as_deref(),
+            Some("gpu-heavy")
+        );
     }
 
     #[test]
