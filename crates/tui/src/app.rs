@@ -4051,6 +4051,19 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                 .filter(|node| !node.is_empty())
                 .map(str::to_owned)
             else {
+                let handoff_meta = state.model.session(session);
+                let provider = handoff_meta.and_then(|meta| {
+                    state
+                        .model
+                        .account(meta.account)
+                        .map(|account| account.provider.slug().to_owned())
+                });
+                let repository = handoff_meta.and_then(|meta| {
+                    state
+                        .model
+                        .project(meta.project)
+                        .map(|project| project.name.clone())
+                });
                 let mut items: Vec<_> = state
                     .model
                     .remote_peers
@@ -4071,6 +4084,24 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                                     memory as f64 / 1024_f64.powi(3)
                                 ));
                             }
+                        }
+                        match (&provider, &repository, &peer.capabilities) {
+                            (Some(provider), Some(repository), Some(capabilities)) => {
+                                let mut missing = Vec::new();
+                                if !capabilities.providers.contains(provider) {
+                                    missing.push(provider.as_str());
+                                }
+                                if !capabilities.repositories.contains(repository) {
+                                    missing.push(repository.as_str());
+                                }
+                                if missing.is_empty() {
+                                    detail.push("compatible".into());
+                                } else {
+                                    detail.push(format!("missing {}", missing.join("+")));
+                                }
+                            }
+                            (Some(_), Some(_), None) => detail.push("capabilities unknown".into()),
+                            _ => {}
                         }
                         picker::Item::new(peer.name.clone(), &peer.name).detail(detail.join(" · "))
                     })
@@ -7468,6 +7499,15 @@ mod tests {
     fn handoff_without_a_node_opens_the_federated_node_picker() {
         let mut state = booted(120, 30);
         let session = state.model.active.expect("active session");
+        let meta = state.model.session(session).unwrap();
+        let provider = state
+            .model
+            .account(meta.account)
+            .unwrap()
+            .provider
+            .slug()
+            .to_owned();
+        let repository = state.model.project(meta.project).unwrap().name.clone();
         update(
             &mut state,
             Action::Engine(EngineEvent::PeerNode {
@@ -7475,7 +7515,11 @@ mod tests {
                 name: "mars".into(),
                 connected: true,
                 sessions: Vec::new(),
-                capabilities: None,
+                capabilities: Some(hl_core::NodeCapabilities {
+                    providers: vec![provider],
+                    repositories: vec![repository],
+                    ..hl_core::NodeCapabilities::default()
+                }),
                 load: Some(hl_core::NodeLoad {
                     active_turns: 2,
                     cpu_load: Some(0.5),
@@ -7491,6 +7535,7 @@ mod tests {
         assert!(screen.contains("mars"), "{screen}");
         assert!(screen.contains("2 active"), "{screen}");
         assert!(screen.contains("8.0 GiB free"), "{screen}");
+        assert!(screen.contains("compatible"), "{screen}");
         assert!(press(&mut state, "down").is_empty());
         assert_eq!(
             press(&mut state, "enter"),

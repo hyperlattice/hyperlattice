@@ -914,6 +914,12 @@ async fn resolve_daemon_session(endpoint: &str, token: &str, selector: &str) -> 
     let EngineServerFrame::HelloOk { sessions, .. } = hello else {
         bail!("unexpected Hyperlattice daemon response");
     };
+    if matches!(selector, "last" | "@last") {
+        return sessions
+            .first()
+            .map(|session| session.session)
+            .ok_or_else(|| eyre::eyre!("the daemon has no recent non-archived sessions"));
+    }
     let exact: Vec<_> = sessions
         .iter()
         .filter(|session| session.title == selector)
@@ -1103,8 +1109,8 @@ pub async fn run(paths: &Paths, adopt: bool, command: DaemonCommand) -> Result<(
                 Duration::from_secs(600),
             )
             .await?;
-            if wait && matches!(result, remote::RemoteCommandResult::Notice { .. }) {
-                println!("handoff of {session} to {node} completed");
+            if wait && let remote::RemoteCommandResult::Notice { text, .. } = result {
+                println!("{text}");
             } else {
                 println!("handoff of {session} to {node} requested");
             }
