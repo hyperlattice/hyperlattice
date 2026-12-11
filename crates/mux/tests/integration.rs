@@ -17,6 +17,9 @@ fn shell_spawn() -> SpawnRequest {
         env: Vec::new(),
         label: None,
         scrollback: None,
+        rows: None,
+        cols: None,
+        stream_output: false,
     }
 }
 
@@ -738,6 +741,9 @@ async fn wait_reports_command_exit_status() {
         env: Vec::new(),
         label: Some("waiter".into()),
         scrollback: None,
+        rows: None,
+        cols: None,
+        stream_output: false,
     };
     let Response::CreatedSession(created) = client
         .request(Request::NewSession {
@@ -778,6 +784,9 @@ async fn exited_pane_waits_resolve_through_indexed_tombstone_targets() {
         env: Vec::new(),
         label: None,
         scrollback: None,
+        rows: None,
+        cols: None,
+        stream_output: false,
     };
     let Response::CreatedSession(created) = client
         .request(Request::NewSession {
@@ -3008,6 +3017,9 @@ os.write(1, data.hex().encode())
                 env: Vec::new(),
                 label: None,
                 scrollback: None,
+                rows: None,
+                cols: None,
+                stream_output: false,
             },
         })
         .await
@@ -3253,5 +3265,142 @@ async fn capture_lines_returns_only_the_tail() {
         }
         assert!(Instant::now() < deadline, "missing tail output: {text}");
         tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn streamed_output_arrives_as_ordered_binary_frames() {
+    let (_temp, client) = server_client().await;
+    let mut outputs = client.outputs();
+    let mut spawn = shell_spawn();
+    spawn.argv = vec![
+        "/bin/bash".into(),
+        "-c".into(),
+        "printf stream-one; sleep 0.05; printf stream-two".into(),
+    ];
+    spawn.stream_output = true;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("stream-output".into()),
+            window_label: None,
+            spawn,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let pane = created.pane_ids[0].to_string();
+    let mut streamed = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        assert!(Instant::now() < deadline, "stream did not finish");
+        let (id, bytes) = tokio::time::timeout(Duration::from_secs(1), outputs.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if id != pane {
+            continue;
+        }
+        if bytes.is_empty() {
+            break;
+        }
+        streamed.extend_from_slice(&bytes);
+    }
+    let text = String::from_utf8_lossy(&streamed);
+    let one = text.find("stream-one").unwrap();
+    let two = text.find("stream-two").unwrap();
+    assert!(one < two, "stream output was out of order: {text:?}");
+}
+
+#[tokio::test]
+async fn stream_pane_resynchronizes_existing_output_then_streams_live_bytes() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("stream-resync".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let pane = created.pane_ids[0].clone();
+    client
+        .input(&pane, b"echo baseline-output\n")
+        .await
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let Response::Capture(capture) = client
+            .request(Request::Capture {
+                pane: Some(pane.to_string()),
+                session: Some(created.session_id.to_string()),
+                window: None,
+                format: hl_mux::model::CaptureFormat::Text,
+                trim: true,
+                unwrap: false,
+                since_revision: None,
+                lines: None,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        let bytes = base64::Engine::decode(
+            &base64::engine::general_purpose::STANDARD,
+            &capture.bytes_base64,
+        )
+        .unwrap();
+        if String::from_utf8_lossy(&bytes).contains("baseline-output") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "missing baseline output");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let mut outputs = client.outputs();
+    let Response::Capture(baseline) = client
+        .request(Request::StreamPane {
+            pane: pane.to_string(),
+            session: Some(created.session_id.to_string()),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let baseline = base64::Engine::decode(
+        &base64::engine::general_purpose::STANDARD,
+        &baseline.bytes_base64,
+    )
+    .unwrap();
+    assert!(
+        String::from_utf8_lossy(&baseline).contains("baseline-output"),
+        "stream baseline missing prior output"
+    );
+
+    client
+        .input(&pane, b"echo live-stream-output\n")
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut streamed = Vec::new();
+    loop {
+        assert!(Instant::now() < deadline, "missing live streamed output");
+        let (id, bytes) = tokio::time::timeout(Duration::from_secs(1), outputs.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if id == pane.to_string() && !bytes.is_empty() {
+            streamed.extend_from_slice(&bytes);
+            if String::from_utf8_lossy(&streamed).contains("live-stream-output") {
+                break;
+            }
+        }
     }
 }

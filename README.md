@@ -246,7 +246,7 @@ SSH transport authenticates with the local OpenSSH client. When no `--token` is 
 | `Ctrl+P` or `Ctrl+Shift+P` | Search commands, projects, sessions, and settings. Use `Ctrl+Shift+P` when the shell has focus. |
 | `Ctrl+B` or `«` | Hide the session sidebar. `Ctrl+B` or `≡` shows it again |
 | `Ctrl+Alt+N` or `/scratch` | Start a scratch chat in a dedicated folder grouped under the scratch project |
-| `/spawn [command]` | Add a shell or agent pane. The command can be any agent CLI, for example `/spawn codex --model codex-small` |
+| `/spawn [--node host] [command]` | Add a shell or agent pane. The command can be any agent CLI, for example `/spawn codex --model codex-small`; `--node` runs it through a registered remote mux host |
 | `Ctrl+Shift+G` or `/grid <count>` | Split the right side into a grid of chats sized to the available space. `/orchestrate [pane]` marks a pane as the controller |
 | `Ctrl+Alt+D` | Split with a shell |
 | `/terminal` | Open a regular shell terminal tab |
@@ -338,7 +338,7 @@ The bottom row inside the prompt box shows the model, reasoning effort and speed
 
 ## Split screen
 
-`/spawn` opens a shell pane on the right half of the window; `/spawn <command>` starts any CLI or coding agent there, such as `/spawn codex --model codex-small` or `/spawn claude --model sonnet`. The top right corner of the header shows the `/spawn` hint, and clicking it does the same. `/terminal` remains a shorthand for a plain shell. Type in an empty Hyperlattice chat pane to start a new chat there, or pick a chat in the sidebar to open it in the pane you focused last. Drag the line between the main chat and the panes to resize them. Narrow windows place the split below the chat instead.
+`/spawn` opens a shell pane on the right half of the window; `/spawn <command>` starts any CLI or coding agent there, such as `/spawn codex --model codex-small` or `/spawn claude --model sonnet`. `/spawn --node <host> [command]` opens the pane through a registered remote mux host, shows the host name and connection state in the pane header, and reconnects to the persistent remote shell after network interruptions. The top right corner of the header shows the `/spawn` hint, and clicking it does the same. `/terminal` remains a shorthand for a plain shell. Type in an empty Hyperlattice chat pane to start a new chat there, or pick a chat in the sidebar to open it in the pane you focused last. Drag the line between the main chat and the panes to resize them. Narrow windows place the split below the chat instead.
 
 Split the focused pane to the right with `Ctrl+D` or below with `Ctrl+Shift+D`. `Ctrl+Shift+G` asks how many chats you want and arranges them in a grid. `/spawn` is not limited to the number of panes that fit comfortably; dense grids shrink to the available space. `Ctrl+Alt+D` or the **+ Shell** button opens a shell instead. Drag a divider between panes to resize them. Use `Ctrl+Alt+Arrow` to move between neighboring panes. `Ctrl+Shift+Z` zooms the focused pane or restores the layout. `Ctrl+W` closes the focused shell. `Alt+Shift+F` searches shell scrollback, `Ctrl+Shift+C` copies the visible shell text, and `Ctrl+Shift+K` clears the focused shell buffer. `Ctrl+Shift+B` hides the main chat so the panes fill the window.
 

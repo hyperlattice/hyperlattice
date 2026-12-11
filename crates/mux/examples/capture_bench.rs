@@ -16,6 +16,9 @@ fn shell_spawn(scrollback: usize) -> SpawnRequest {
         env: Vec::new(),
         label: None,
         scrollback: Some(scrollback),
+        rows: None,
+        cols: None,
+        stream_output: false,
     }
 }
 
