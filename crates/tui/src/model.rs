@@ -578,7 +578,14 @@ impl Model {
                         .get(&session)
                         .is_some_and(|cursor| cursor.seq == base_seq)
                     && self.transcripts.contains_key(&session);
-                if !backward && (reset || !events.is_empty()) {
+                let stale_forward = !reset
+                    && !backward
+                    && !incremental
+                    && cursor_hash != 0
+                    && base_seq > 0
+                    && self.history_cursors.contains_key(&session)
+                    && self.transcripts.contains_key(&session);
+                if !backward && !stale_forward && (reset || !events.is_empty()) {
                     self.remove_speculative_history_tail(session);
                 }
                 if backward {
@@ -628,7 +635,7 @@ impl Model {
                             }
                         }
                     }
-                } else {
+                } else if !stale_forward {
                     let mut transcript = Transcript::default();
                     for event in events {
                         transcript.apply_owned(event);
@@ -715,7 +722,7 @@ impl Model {
                         }
                     }
                 }
-                if speculative_tail {
+                if speculative_tail && !stale_forward {
                     self.speculative_history_tails.insert(session);
                 }
                 if cursor_hash != 0 && reset {
@@ -1874,7 +1881,10 @@ mod tests {
         });
         model.apply(EngineEvent::History {
             session: id,
-            events: vec![AgentEvent::UserMessage("stale".into())],
+            events: vec![
+                AgentEvent::UserMessage("current".into()),
+                AgentEvent::UserMessage("stale".into()),
+            ],
             complete: false,
             base_seq: 2,
             next_seq: 3,
@@ -1886,6 +1896,12 @@ mod tests {
         assert_eq!(
             model.history_cursor(id),
             Some(hl_core::HistoryCursor { seq: 5, hash: 55 })
+        );
+        assert!(
+            !model.transcripts[&id]
+                .items
+                .iter()
+                .any(|item| matches!(item, crate::transcript::Item::User(text) if text == "stale"))
         );
     }
 
