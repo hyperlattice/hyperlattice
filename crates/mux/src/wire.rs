@@ -652,6 +652,8 @@ pub struct ServerStatus {
     pub arch: String,
     pub sessions: usize,
     pub panes: usize,
+    #[serde(default)]
+    pub active_panes: Option<usize>,
     pub memory_bytes: Option<u64>,
     pub started: chrono::DateTime<chrono::Utc>,
 }

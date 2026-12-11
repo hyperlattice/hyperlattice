@@ -3011,6 +3011,18 @@ impl ServerState {
             arch: std::env::consts::ARCH.into(),
             sessions: inner.sessions.len(),
             panes: inner.panes.len(),
+            active_panes: Some(
+                inner
+                    .panes
+                    .values()
+                    .filter(|pane| {
+                        matches!(
+                            pane.core.lock().unwrap().status,
+                            crate::model::PaneStatus::Running
+                        )
+                    })
+                    .count(),
+            ),
             memory_bytes: rss_bytes(),
             started: self.started,
         }

@@ -3069,6 +3069,28 @@ async fn server_status_reports_memory_usage() {
 }
 
 #[tokio::test]
+async fn server_status_counts_only_running_panes_as_active() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(_) = client
+        .request(Request::NewSession {
+            label: None,
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let Response::ServerStatus(status) = client.request(Request::ServerStatus).await.unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert_eq!(status.panes, 1);
+    assert_eq!(status.active_panes, Some(1));
+}
+
+#[tokio::test]
 async fn pane_input_lock_rejects_input_until_unlocked() {
     let (_temp, client) = server_client().await;
     let Response::CreatedSession(created) = client

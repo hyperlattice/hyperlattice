@@ -379,7 +379,7 @@ async fn probe_auto_host(
     AutoProbeOutcome::Candidate(
         host.name,
         AutoHostScore {
-            panes: status.panes,
+            panes: status.active_panes.unwrap_or(status.panes),
             latency_micros: latency.as_micros().min(u128::from(u64::MAX)) as u64,
         },
         client,
@@ -1131,6 +1131,7 @@ mod tests {
             arch: "x86_64".into(),
             sessions: 0,
             panes: 0,
+            active_panes: Some(0),
             memory_bytes: None,
             started: chrono::Utc::now(),
         };

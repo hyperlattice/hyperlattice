@@ -160,10 +160,11 @@ pub async fn run(paths: &Paths, command: HostsCommand) -> Result<()> {
                 .map(|bytes| format!(", {} MiB", bytes / (1024 * 1024)))
                 .unwrap_or_default();
             println!(
-                "{name}: online ({}/{}, {} sessions, {} panes{}, hyperlattice-mux {}, tags={}, repos={})",
+                "{name}: online ({}/{}, {} sessions, {}/{} panes active{}, hyperlattice-mux {}, tags={}, repos={})",
                 status.os,
                 status.arch,
                 status.sessions,
+                status.active_panes.unwrap_or(status.panes),
                 status.panes,
                 memory,
                 status.version,
