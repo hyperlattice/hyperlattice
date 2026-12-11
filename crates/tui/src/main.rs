@@ -2734,7 +2734,7 @@ fn snippet_at(text: &str, query: &str) -> Option<String> {
 
 fn session_search_cache_key(query: &str, sessions: &[&SessionMeta], engine: EngineKind) -> String {
     let mut hash = Sha256::new();
-    hash.update(b"hyperlattice-session-search-v2\0");
+    hash.update(b"hyperlattice-session-search-v3\0");
     hash.update(match engine {
         EngineKind::Live => b"live\0".as_slice(),
         EngineKind::Fake => b"fake\0".as_slice(),
@@ -3727,6 +3727,7 @@ mod tests {
     fn transcript_search_normalizes_unicode_case_on_both_sides() {
         let event = hl_core::AgentEvent::UserMessage("une école publique".into());
         assert!(hl_core::event_matches_search(&event, "ÉCOLE"));
+        assert!(hl_core::event_matches_search(&event, "ecole"));
     }
 
     #[test]
@@ -3755,6 +3756,10 @@ mod tests {
         );
         assert_eq!(
             snippet_at("aller au CAFÉ maintenant", "café").as_deref(),
+            Some("aller au CAFÉ maintenant")
+        );
+        assert_eq!(
+            snippet_at("aller au CAFÉ maintenant", "cafe").as_deref(),
             Some("aller au CAFÉ maintenant")
         );
         assert_eq!(

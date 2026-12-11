@@ -55,10 +55,15 @@ impl Text {
         }
         self.original.push_str(text);
         self.original.push('\n');
-        let start = self.folded.len();
-        self.folded.push_str(text);
-        self.folded.push('\n');
-        self.folded[start..].make_ascii_lowercase();
+        if text.is_ascii() {
+            let start = self.folded.len();
+            self.folded.push_str(text);
+            self.folded.push('\n');
+            self.folded[start..].make_ascii_lowercase();
+        } else {
+            self.folded.push_str(&fold_search_text(text));
+            self.folded.push('\n');
+        }
     }
 
     fn extend(&mut self, other: Text) {
@@ -210,7 +215,7 @@ pub fn search_uncached(found: &[Found], query: &str, limit: usize) -> Vec<Search
 }
 
 fn retitle(mut doc: Doc, found: &Found) -> Doc {
-    doc.title_folded = found.title.to_ascii_lowercase();
+    doc.title_folded = fold_search_text(&found.title);
     doc.title = found.title.clone();
     doc.updated_at = found.updated_at;
     doc
@@ -247,7 +252,7 @@ fn empty_doc(found: &Found, revision: Revision) -> Doc {
         session: found.session_id(),
         source: found.source.clone(),
         title: found.title.clone(),
-        title_folded: found.title.to_ascii_lowercase(),
+        title_folded: fold_search_text(&found.title),
         updated_at: found.updated_at,
         revision,
         committed: Text::default(),
@@ -1137,6 +1142,11 @@ mod tests {
         let unaccented = index.search("uberprufe", 10);
         assert_eq!(unaccented.len(), 2);
         assert!(unaccented[0].title_match);
+        assert!(
+            unaccented
+                .iter()
+                .any(|hit| hit.snippet.as_deref() == Some("Überprüfe den Café"))
+        );
         assert_eq!(index.search("cafe\u{301}", 10).len(), 2);
     }
 }

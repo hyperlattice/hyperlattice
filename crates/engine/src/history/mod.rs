@@ -841,6 +841,7 @@ fn count_and_write_search_cache(
             })
             .count();
     }
+    let finder = memchr::memmem::Finder::new(needle);
     let mut matches = 0;
     let mut filter = [0; SEARCH_FILTER_BYTES];
     let mut text = String::new();
@@ -866,7 +867,7 @@ fn count_and_write_search_cache(
                     append_event_search_text(&mut text, event);
                     let mut lowered = lowercase_search_text(std::mem::take(&mut text));
                     search_filter_add(&mut filter, lowered.as_bytes());
-                    if memchr::memmem::find(lowered.as_bytes(), needle).is_some() {
+                    if finder.find(lowered.as_bytes()).is_some() {
                         matches += 1;
                     }
                     ok = writer
@@ -944,7 +945,7 @@ pub fn count_matches_cached(
     {
         return Ok(matches);
     }
-    if ascii_file_may_contain(path, query) == Some(false)
+    if ascii_file_may_contain(path, &fold_search_text(query)) == Some(false)
         && !cached_events_fresh(source, &cache_root.join("history-events-complete"), true)
     {
         return Ok(0);

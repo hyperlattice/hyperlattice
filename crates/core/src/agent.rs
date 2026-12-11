@@ -335,9 +335,14 @@ fn fold_latin_char(c: char) -> Option<&'static str> {
 }
 
 fn push_folded_search_char(out: &mut String, folding_latin: &mut bool, c: char) {
-    if matches!(c, '\u{2018}' | '\u{2019}') {
+    if matches!(c, '\u{2018}' | '\u{2019}' | '\u{2032}') {
         *folding_latin = false;
         out.push('\'');
+        return;
+    }
+    if matches!(c, '\u{201c}' | '\u{201d}' | '\u{2033}') {
+        *folding_latin = false;
+        out.push('"');
         return;
     }
     if is_latin_combining_mark(c) {
@@ -555,6 +560,11 @@ mod tests {
         assert_eq!(folded_search_range("aßc", "ss"), Some((1, 3)));
         assert_eq!(folded_search_range("Créer", "creer"), Some((0, 6)));
         assert_eq!(fold_search_text("l’atelier"), "l'atelier");
+        assert_eq!(fold_search_text("Ada’s “Mac”"), "ada's \"mac\"");
+        assert_eq!(
+            fold_search_text("Æsop œuvre Søren ß Łódź"),
+            "aesop oeuvre soren ss lodz"
+        );
     }
 
     #[test]

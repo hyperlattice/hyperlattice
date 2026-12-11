@@ -6,7 +6,7 @@ use crate::prefs::{Prefs, SnoozeAttention};
 use crate::{theme::Role, ui};
 use hl_core::{
     AccountId, AccountSlot, EngineCommand, Notice, NoticeLevel, ProjectId, SessionId,
-    SessionStatus, UsageState,
+    SessionStatus, UsageState, fold_search_text,
 };
 use hl_engine::history;
 use ratatui::buffer::Buffer;
@@ -267,7 +267,7 @@ fn sessions_in_order_filtered(
 }
 
 fn filter_case(value: &str) -> String {
-    value.to_lowercase().replace('ς', "σ")
+    fold_search_text(value).replace('ς', "σ")
 }
 
 fn uncached_rows(state: &State, model: &Model) -> Vec<Row> {
@@ -2076,6 +2076,26 @@ mod tests {
         press(&mut state, "enter");
 
         assert!(render(&state).contains("ΚΟΣΜΟΣ"));
+    }
+
+    #[test]
+    fn sidebar_filter_folds_accents_and_curly_quotes() {
+        let mut state = booted(100, 30);
+        press(&mut state, "ctrl+b");
+        let session = state.model.sessions().next().unwrap().id;
+        let mut renamed = state.model.session(session).unwrap().clone();
+        renamed.title = "Café Ada’s Cre\u{0301}er".into();
+        state
+            .model
+            .apply(hl_core::EngineEvent::SessionUpserted(renamed));
+
+        for query in ["cafe", "ada's", "creer"] {
+            type_text(&mut state, &format!("/filter {query}"));
+            press(&mut state, "enter");
+            assert!(render(&state).contains("Café Ada’s Cre\u{0301}er"));
+            type_text(&mut state, "/clear-filter");
+            press(&mut state, "enter");
+        }
     }
 
     #[test]
