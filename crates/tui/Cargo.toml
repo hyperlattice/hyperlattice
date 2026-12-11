@@ -11,6 +11,7 @@ workspace = true
 [dependencies]
 arboard.workspace = true
 base64.workspace = true
+bytes = "1"
 chrono.workspace = true
 clap.workspace = true
 clap_complete.workspace = true
@@ -37,6 +38,7 @@ rpassword.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+shell-words.workspace = true
 similar.workspace = true
 tokio.workspace = true
 tempfile.workspace = true

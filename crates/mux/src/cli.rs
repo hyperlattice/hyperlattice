@@ -1,6 +1,8 @@
 use crate::attach;
 use crate::client::MuxClient;
-use crate::model::{CaptureFormat, PaneStatus, SplitDirection, WindowLayoutPreset};
+use crate::model::{
+    CaptureFormat, PaneActivity, PaneStatus, ProgramState, SplitDirection, WindowLayoutPreset,
+};
 use crate::server::{
     ListenOptions, read_server_file, run_server_with_listen, start_detached_with_listen,
 };
@@ -26,6 +28,13 @@ pub struct ConnectionArgs {
     pub server: Option<String>,
     #[arg(long, value_name = "TOKEN", help = "Remote multiplexor server token")]
     pub token: Option<String>,
+    #[arg(
+        long,
+        value_name = "NAME",
+        conflicts_with_all = ["server", "token"],
+        help = "Use a named remote host from `hyperlattice hosts`"
+    )]
+    pub host: Option<String>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -147,6 +156,12 @@ pub enum MuxCommand {
         trim: bool,
         #[arg(long)]
         unwrap: bool,
+        #[arg(long, help = "Return no payload when the pane revision is unchanged")]
+        since_revision: Option<String>,
+        #[arg(long, help = "Capture only the last N rows")]
+        lines: Option<usize>,
+        #[arg(long)]
+        json: bool,
     },
     #[command(about = "Copy text or standard input into the shared multiplexor clipboard")]
     Copy {
@@ -216,6 +231,10 @@ pub enum MuxCommand {
     Events {
         #[arg(long, short)]
         session: Option<String>,
+        #[arg(long)]
+        pane: Option<String>,
+        #[arg(long)]
+        window: Option<String>,
         #[arg(long)]
         all: bool,
         #[arg(
@@ -324,6 +343,11 @@ pub struct SpawnArgs {
     pub cwd: Option<PathBuf>,
     #[arg(long)]
     pub keep_open: bool,
+    #[arg(
+        long,
+        help = "Restart this command when the mux server restores the session"
+    )]
+    pub resume: bool,
     #[arg(long)]
     pub shell: Option<String>,
     #[arg(long)]
@@ -353,6 +377,7 @@ impl SpawnArgs {
             argv,
             cwd: self.cwd.as_ref().map(|path| path.display().to_string()),
             keep_open: self.keep_open,
+            resume: self.resume,
             shell: self.shell.clone().filter(|shell| shell != "none"),
             shell_none: self.shell_none.as_deref() == Some("none")
                 || self.shell.as_deref() == Some("none"),
@@ -360,6 +385,9 @@ impl SpawnArgs {
             env: self.env.clone(),
             label: self.pane_label.clone(),
             scrollback: self.scrollback,
+            rows: None,
+            cols: None,
+            stream_output: false,
         }
     }
 }
@@ -544,6 +572,13 @@ pub enum PaneCommand {
             help = "Return only changes after this pane revision"
         )]
         since_revision: Option<u64>,
+        #[arg(long)]
+        json: bool,
+    },
+    #[command(about = "List compact structured status for every pane")]
+    Status {
+        #[arg(long, short)]
+        session: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -917,7 +952,13 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand, connection: ConnectionA
             format,
             trim,
             unwrap,
+            since_revision,
+            lines,
+            json,
         } => {
+            if lines.is_some() {
+                require_capability(&client, "tail_capture").await?;
+            }
             let Response::Capture(capture) = client
                 .request(Request::Capture {
                     pane: block,
@@ -926,14 +967,22 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand, connection: ConnectionA
                     format: format.into(),
                     trim,
                     unwrap,
+                    since_revision,
+                    lines,
                 })
                 .await?
             else {
                 bail!("unexpected mux response");
             };
-            let bytes = base64::engine::general_purpose::STANDARD.decode(capture.bytes_base64)?;
-            std::io::stdout().write_all(&bytes)?;
-            std::io::stdout().flush()?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&capture)?);
+            } else {
+                let bytes = capture
+                    .decode_bytes()
+                    .ok_or_else(|| eyre!("invalid capture encoding"))?;
+                std::io::stdout().write_all(&bytes)?;
+                std::io::stdout().flush()?;
+            }
         }
         MuxCommand::Copy {
             text,
@@ -1075,6 +1124,8 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand, connection: ConnectionA
         }
         MuxCommand::Events {
             session,
+            pane,
+            window,
             all,
             kinds,
             json,
@@ -1082,6 +1133,8 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand, connection: ConnectionA
             client
                 .request(Request::SubscribeEvents {
                     session,
+                    pane: pane.clone(),
+                    window: window.clone(),
                     all,
                     kinds,
                 })
@@ -1095,6 +1148,14 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand, connection: ConnectionA
                 };
                 if event.kind == "mux_disconnected" {
                     bail!("mux server disconnected");
+                }
+                if !event_id_matches(event.pane.as_ref().map(|id| id.as_str()), pane.as_ref())
+                    || !event_id_matches(
+                        event.window.as_ref().map(|id| id.as_str()),
+                        window.as_ref(),
+                    )
+                {
+                    continue;
                 }
                 if json {
                     println!("{}", serde_json::to_string(&event)?);
@@ -1124,8 +1185,10 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand, connection: ConnectionA
             client
                 .request(Request::SubscribeEvents {
                     session,
+                    pane: pane.clone(),
+                    window: window.clone(),
                     all,
-                    kinds: Vec::new(),
+                    kinds: vec![kind.clone()],
                 })
                 .await?;
             let mut events = client.events();
@@ -1287,9 +1350,16 @@ async fn connect_mux(
         .or_else(|| std::env::var("HYPERLATTICE_MUX_TOKEN").ok());
     match (endpoint, token) {
         (Some(endpoint), Some(token)) => MuxClient::connect(&endpoint, &token).await,
+        (Some(endpoint), None) if endpoint.starts_with("ssh://") => {
+            if autostart {
+                MuxClient::connect_ssh(&endpoint).await
+            } else {
+                MuxClient::connect_ssh_existing(&endpoint).await
+            }
+        }
         (None, None) => MuxClient::connect_root(root, autostart).await,
         _ => bail!(
-            "remote mux connections need both --server and --token, or HYPERLATTICE_MUX_ENDPOINT and HYPERLATTICE_MUX_TOKEN"
+            "TCP mux connections need both --server and --token, or HYPERLATTICE_MUX_ENDPOINT and HYPERLATTICE_MUX_TOKEN"
         ),
     }
 }
@@ -1795,13 +1865,14 @@ async fn pane_command(client: &Arc<MuxClient>, command: PaneCommand) -> Result<(
             if json {
                 println!("{}", serde_json::to_string_pretty(&panes)?);
             } else {
-                println!("ID\tLABEL\tSTATUS\tINPUT\tSIZE\tWINDOW");
+                println!("ID\tLABEL\tSTATUS\tACTIVITY\tSIZE\tWINDOW");
                 for pane in panes {
                     println!(
-                        "{}\t{}\t{}\t{}x{}\t{}",
+                        "{}\t{}\t{}\t{}\t{}x{}\t{}",
                         pane.id.short(),
                         pane.label.unwrap_or_else(|| "-".into()),
                         status_text(&pane.status),
+                        activity_text(pane.activity),
                         pane.cols,
                         pane.rows,
                         pane.window
@@ -1860,6 +1931,24 @@ async fn pane_command(client: &Arc<MuxClient>, command: PaneCommand) -> Result<(
                 );
                 println!("label: {}", pane.label.unwrap_or_else(|| "-".into()));
                 println!("status: {}", status_text(&pane.status));
+                println!("activity: {}", activity_text(pane.activity));
+                if pane.program_records.is_empty() {
+                    println!("program-status: -");
+                } else {
+                    for record in &pane.program_records {
+                        let id = if record.id.is_empty() {
+                            "root"
+                        } else {
+                            &record.id
+                        };
+                        println!(
+                            "program-status: {} {} {}",
+                            id,
+                            program_state_text(record.state),
+                            record.message.as_deref().unwrap_or("-")
+                        );
+                    }
+                }
                 println!(
                     "input: {}",
                     if pane.input_locked { "locked" } else { "open" }
@@ -1869,6 +1958,32 @@ async fn pane_command(client: &Arc<MuxClient>, command: PaneCommand) -> Result<(
                 println!("title: {}", pane.title.unwrap_or_else(|| "-".into()));
                 println!("cwd: {}", pane.cwd.unwrap_or_else(|| "-".into()));
                 println!("command: {}", pane.command.join(" "));
+            }
+        }
+        PaneCommand::Status { session, json } => {
+            require_capability(client, "pane_status_fanin").await?;
+            let Response::PaneActivities(panes) = client
+                .request(Request::ListPaneActivities { session })
+                .await?
+            else {
+                bail!("unexpected mux response");
+            };
+            if json {
+                println!("{}", serde_json::to_string_pretty(&panes)?);
+            } else {
+                println!("ID\tSTATUS\tACTIVITY\tPROGRAMS\tWINDOW");
+                for pane in panes {
+                    println!(
+                        "{}\t{}\t{}\t{}\t{}",
+                        pane.id.short(),
+                        status_text(&pane.status),
+                        activity_text(pane.activity),
+                        pane.program_records.len(),
+                        pane.window
+                            .map(|id| id.short().to_owned())
+                            .unwrap_or_else(|| "-".into())
+                    );
+                }
             }
         }
         PaneCommand::Close { targets, session } => {
@@ -1940,6 +2055,31 @@ async fn require_capability(client: &Arc<MuxClient>, capability: &str) -> Result
         bail!("mux server does not support {capability}; restart the mux server");
     }
     Ok(())
+}
+
+fn activity_text(activity: PaneActivity) -> &'static str {
+    match activity {
+        PaneActivity::Unknown => "unknown",
+        PaneActivity::Running => "running",
+        PaneActivity::Idle => "idle",
+        PaneActivity::Working => "working",
+        PaneActivity::WaitingForApproval => "waiting-for-approval",
+        PaneActivity::WaitingForInput => "waiting-for-input",
+        PaneActivity::Done => "done",
+        PaneActivity::Error => "error",
+        PaneActivity::Exited => "exited",
+        PaneActivity::Closed => "closed",
+    }
+}
+
+fn program_state_text(state: ProgramState) -> &'static str {
+    match state {
+        ProgramState::Idle => "idle",
+        ProgramState::Working => "working",
+        ProgramState::Done => "done",
+        ProgramState::Blocked => "blocked",
+        ProgramState::Error => "error",
+    }
 }
 
 fn status_text(status: &PaneStatus) -> String {
@@ -2015,7 +2155,7 @@ async fn server_command(
             }
         }
         ServerCommand::Stop => {
-            let _ = client.request(Request::ServerStop).await;
+            client.request(Request::ServerStop).await?;
             println!("mux server stopping");
         }
     }
@@ -2047,15 +2187,24 @@ mod tests {
                 label: Some("large-input".into()),
                 window_label: None,
                 spawn: SpawnRequest {
-                    argv: vec!["/bin/bash".into()],
+                    argv: vec![
+                        "/bin/bash".into(),
+                        "-c".into(),
+                        "stty -echo 2>/dev/null; exec env PS1='bash-test$ ' /bin/bash --norc"
+                            .into(),
+                    ],
                     cwd: None,
                     keep_open: false,
+                    resume: false,
                     shell: None,
                     shell_none: true,
                     interactive: false,
                     env: Vec::new(),
                     label: Some("shell".into()),
                     scrollback: None,
+                    rows: None,
+                    cols: None,
+                    stream_output: false,
                 },
             })
             .await
@@ -2064,6 +2213,35 @@ mod tests {
             panic!("unexpected response");
         };
         let session = created.session_id.to_string();
+        async fn capture_text(client: &MuxClient, session: &str) -> String {
+            let Response::Capture(capture) = client
+                .request(Request::Capture {
+                    pane: Some("shell".into()),
+                    session: Some(session.to_owned()),
+                    window: None,
+                    format: crate::model::CaptureFormat::Text,
+                    trim: true,
+                    unwrap: false,
+                    since_revision: None,
+                    lines: None,
+                })
+                .await
+                .unwrap()
+            else {
+                panic!("unexpected response");
+            };
+            let text = capture.decode_bytes().unwrap();
+            String::from_utf8_lossy(&text).into_owned()
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let text = capture_text(&client, &session).await;
+            if text.contains("bash-test$") {
+                break;
+            }
+            assert!(Instant::now() < deadline, "shell prompt missing: {text}");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
         let mut bytes = vec![b'#'; DIRECT_INPUT_MIN_BYTES];
         bytes.extend_from_slice(b"\necho large-direct-ok\n");
         input(&client, Some("shell".into()), Some(session.clone()), &bytes)
@@ -2071,24 +2249,7 @@ mod tests {
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            let Response::Capture(capture) = client
-                .request(Request::Capture {
-                    pane: Some("shell".into()),
-                    session: Some(session.clone()),
-                    window: None,
-                    format: crate::model::CaptureFormat::Text,
-                    trim: true,
-                    unwrap: false,
-                })
-                .await
-                .unwrap()
-            else {
-                panic!("unexpected response");
-            };
-            let text = base64::engine::general_purpose::STANDARD
-                .decode(&capture.bytes_base64)
-                .unwrap();
-            let text = String::from_utf8_lossy(&text);
+            let text = capture_text(&client, &session).await;
             if text.contains("large-direct-ok") {
                 break;
             }

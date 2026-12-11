@@ -40,6 +40,8 @@ fn main() {
         command: vec![long.clone(), long.clone()],
         title: Some(long),
         input_locked: false,
+        activity: hl_mux::model::PaneActivity::Unknown,
+        program_records: Vec::new(),
     };
     let full = Response::PaneInspection(PaneInspectionResult {
         revision: 42,

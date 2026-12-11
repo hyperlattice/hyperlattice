@@ -1,6 +1,8 @@
-use chrono::{Duration, Utc};
+use chrono::Duration;
 use hl_core::{Project, ProjectId, SessionId, SessionMeta};
-use hyperlattice::testing::{booted, press, render};
+use hyperlattice::testing::{booted, now as fixture_now, press, render};
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -12,7 +14,7 @@ fn main() {
     let mut state = booted(120, 40);
     press(&mut state, "ctrl+b");
     let account = state.model.accounts[0].id;
-    let now = Utc::now();
+    let now = fixture_now();
     let projects = (0..1000)
         .map(|i| Project {
             id: ProjectId::from_u128(i + 1),
@@ -72,10 +74,14 @@ fn main() {
         best = best.min(frame.elapsed().as_secs_f64());
     }
     let elapsed = start.elapsed();
+    let screen = render(&state);
+    let mut hasher = DefaultHasher::new();
+    screen.hash(&mut hasher);
     println!(
-        "sidebar_upserts=10000 projects=1000 iterations={iterations} total_ms={:.3} avg_ms={:.3} best_ms={:.3}",
+        "sidebar_upserts=10000 projects=1000 iterations={iterations} total_ms={:.3} avg_ms={:.3} best_ms={:.3} output_hash={:x}",
         elapsed.as_secs_f64() * 1000.0,
         elapsed.as_secs_f64() * 1000.0 / (iterations as f64),
-        best * 1000.0
+        best * 1000.0,
+        hasher.finish()
     );
 }

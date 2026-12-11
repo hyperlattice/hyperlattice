@@ -29,6 +29,8 @@ fn pane(index: usize) -> PaneInfo {
         ],
         title: Some(format!("worker {index} — running tests")),
         input_locked: false,
+        activity: hl_mux::model::PaneActivity::Unknown,
+        program_records: Vec::new(),
     }
 }
 

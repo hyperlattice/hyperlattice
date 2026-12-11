@@ -1,11 +1,12 @@
 use crate::client::MuxClient;
-use crate::render::{Snapshot, decode_snapshot};
+use crate::render::Snapshot;
 use crate::wire::{Request, Response, SpawnRequest};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use crossterm::{cursor, event, execute, terminal};
 use eyre::{Result, bail};
 use std::io::Write as _;
 use std::sync::Arc;
+use unicode_width::UnicodeWidthChar;
 
 struct TerminalGuard;
 
@@ -57,9 +58,7 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
     // A fast server can publish the first frame before this receiver is
     // created. Consume any already-current frame explicitly; otherwise an idle
     // session would never produce a later version for changed() to observe.
-    if let Some(payload) = snapshots.borrow_and_update().clone()
-        && let Some(snapshot) = decode_snapshot(&payload)
-    {
+    if let Some(snapshot) = snapshots.borrow_and_update().clone() {
         draw(&snapshot, latest.as_ref())?;
         latest = Some(snapshot);
     }
@@ -72,12 +71,10 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
                 if changed.is_err() {
                     break;
                 }
-                let payload = snapshots.borrow_and_update().clone();
-                if let Some(payload) = payload
-                    && let Some(snapshot) = decode_snapshot(&payload) {
-                        draw(&snapshot, latest.as_ref())?;
-                        latest = Some(snapshot);
-                    }
+                if let Some(snapshot) = snapshots.borrow_and_update().clone() {
+                    draw(&snapshot, latest.as_ref())?;
+                    latest = Some(snapshot);
+                }
             }
             key = events.next() => {
                 match key {
@@ -156,12 +153,16 @@ async fn handle_prefix(
                         argv: Vec::new(),
                         cwd: None,
                         keep_open: false,
+                        resume: false,
                         shell: None,
                         shell_none: false,
                         interactive: false,
                         env: Vec::new(),
                         label: None,
                         scrollback: None,
+                        rows: None,
+                        cols: None,
+                        stream_output: false,
                     },
                 })
                 .await?;
@@ -237,6 +238,21 @@ fn draw(snapshot: &Snapshot, previous: Option<&Snapshot>) -> Result<()> {
     Ok(())
 }
 
+fn clip_display_width(text: &str, width: u16) -> String {
+    let mut clipped = String::new();
+    let mut used = 0_usize;
+    let width = usize::from(width);
+    for ch in text.chars() {
+        let ch_width = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if used + ch_width > width {
+            break;
+        }
+        clipped.push(ch);
+        used += ch_width;
+    }
+    clipped
+}
+
 fn render_frame(snapshot: &Snapshot, previous: Option<&Snapshot>) -> std::io::Result<Vec<u8>> {
     let structural_change = previous.is_none_or(|previous| {
         previous.cols != snapshot.cols
@@ -300,7 +316,7 @@ fn render_frame(snapshot: &Snapshot, previous: Option<&Snapshot>) -> std::io::Re
         snapshot.window_label,
         if locked { "  LOCKED" } else { "" }
     );
-    out.write_all(status.as_bytes())?;
+    out.write_all(clip_display_width(&status, snapshot.cols).as_bytes())?;
     out.write_all(b"\x1b[m")?;
     if let Some(pane) = snapshot
         .panes
@@ -443,6 +459,13 @@ mod tests {
                 ],
             }],
         }
+    }
+
+    #[test]
+    fn status_text_clips_to_display_width() {
+        assert_eq!(clip_display_width("abcdef", 4), "abcd");
+        assert_eq!(clip_display_width("a漢字", 2), "a");
+        assert_eq!(clip_display_width("a漢字", 3), "a漢");
     }
 
     #[test]

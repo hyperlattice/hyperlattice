@@ -35,7 +35,11 @@ fn make_state(markdown: &str, repeats: usize) -> hyperlattice::app::AppState {
         )));
         events.push(AgentEvent::TurnEnded(StopReason::EndTurn));
     }
-    state.model.apply(EngineEvent::History { session, events });
+    state.model.apply(EngineEvent::History {
+        session,
+        events,
+        complete: true,
+    });
     state
 }
 

@@ -1,7 +1,8 @@
 use crate::model::{
-    CaptureFormat, CommandSpec, Event, LayoutPreset, PaneId, PaneInfo, SessionId, SessionInfo,
-    SessionInspection, SplitDirection, WindowId, WindowInfo, WindowLayoutPreset,
+    CaptureFormat, CommandSpec, Event, LayoutPreset, PaneActivityInfo, PaneId, PaneInfo, SessionId,
+    SessionInfo, SessionInspection, SplitDirection, WindowId, WindowInfo, WindowLayoutPreset,
 };
+use base64::Engine as _;
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -14,9 +15,53 @@ pub const FRAME_INPUT: u8 = 5;
 pub const FRAME_SNAPSHOT: u8 = 7;
 pub const FRAME_EVENT: u8 = 8;
 pub const FRAME_DETACH: u8 = 9;
+pub const FRAME_OUTPUT: u8 = 10;
+pub const FRAME_SNAPSHOT_LZ4: u8 = 11;
+pub const FRAME_SNAPSHOT_DELTA: u8 = 12;
+pub const FRAME_SNAPSHOT_DELTA_LZ4: u8 = 13;
+pub const FRAME_SNAPSHOT_ZSTD: u8 = 14;
+pub const FRAME_SNAPSHOT_DELTA_ZSTD: u8 = 15;
+
+pub const CAPABILITY_SNAPSHOT_LZ4: &str = "snapshot-lz4";
+pub const CAPABILITY_SNAPSHOT_ZSTD: &str = "snapshot-zstd";
+pub const CAPABILITY_SNAPSHOT_DELTA: &str = "snapshot-delta";
+pub const CAPABILITY_CAPTURE_ZSTD: &str = "capture-zstd";
 
 pub const MAX_FRAME: usize = 96 * 1024 * 1024;
 pub const MAX_CLIPBOARD_BYTES: usize = 8 * 1024 * 1024;
+pub const ZSTD_WINDOW_LOG: u32 = 14;
+
+pub fn decode_zstd_frame_with(
+    decompressor: &mut zstd::bulk::Decompressor<'_>,
+    encoded: &[u8],
+    max_decoded: usize,
+) -> Option<Vec<u8>> {
+    if let Ok(Some(size)) = zstd::zstd_safe::get_frame_content_size(encoded) {
+        if size > max_decoded as u64 {
+            return None;
+        }
+        return decompressor.decompress(encoded, size as usize).ok();
+    }
+
+    use std::io::Read as _;
+    let decoder = zstd::stream::read::Decoder::new(encoded).ok()?;
+    let mut limited = decoder.take((max_decoded as u64).saturating_add(1));
+    let mut decoded = Vec::new();
+    limited.read_to_end(&mut decoded).ok()?;
+    if decoded.len() > max_decoded {
+        return None;
+    }
+    decoded.shrink_to_fit();
+    Some(decoded)
+}
+
+pub fn decode_zstd_frame(encoded: &[u8], max_decoded: usize) -> Option<Vec<u8>> {
+    decode_zstd_frame_with(
+        &mut zstd::bulk::Decompressor::new().ok()?,
+        encoded,
+        max_decoded,
+    )
+}
 
 pub const fn clipboard_encoded_len(decoded: usize) -> usize {
     decoded.div_ceil(3) * 4
@@ -41,6 +86,8 @@ pub struct Hello {
     pub token: String,
     pub protocol: u16,
     pub client: String,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -128,6 +175,9 @@ pub enum Request {
         #[serde(default)]
         since_revision: Option<u64>,
     },
+    ListPaneActivities {
+        session: Option<String>,
+    },
     PaneCwd {
         pane: Option<String>,
         session: Option<String>,
@@ -177,6 +227,10 @@ pub enum Request {
         format: CaptureFormat,
         trim: bool,
         unwrap: bool,
+        #[serde(default)]
+        since_revision: Option<String>,
+        #[serde(default)]
+        lines: Option<usize>,
     },
     SwapPanes {
         first: String,
@@ -230,8 +284,16 @@ pub enum Request {
     },
     SubscribeEvents {
         session: Option<String>,
+        #[serde(default)]
+        pane: Option<String>,
+        #[serde(default)]
+        window: Option<String>,
         all: bool,
         kinds: Vec<String>,
+    },
+    StreamPane {
+        pane: String,
+        session: Option<String>,
     },
     SetClipboard {
         selection: String,
@@ -264,6 +326,8 @@ pub struct SpawnRequest {
     pub argv: Vec<String>,
     pub cwd: Option<String>,
     pub keep_open: bool,
+    #[serde(default)]
+    pub resume: bool,
     pub shell: Option<String>,
     pub shell_none: bool,
     pub interactive: bool,
@@ -271,6 +335,12 @@ pub struct SpawnRequest {
     pub label: Option<String>,
     #[serde(default)]
     pub scrollback: Option<usize>,
+    #[serde(default)]
+    pub rows: Option<u16>,
+    #[serde(default)]
+    pub cols: Option<u16>,
+    #[serde(default)]
+    pub stream_output: bool,
 }
 
 impl SpawnRequest {
@@ -304,7 +374,33 @@ pub struct CreatedPane {
 pub struct CaptureResult {
     pub pane: PaneId,
     pub bytes_base64: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encoding: Option<String>,
     pub status: crate::model::PaneStatus,
+    #[serde(default)]
+    pub revision: String,
+    #[serde(default)]
+    pub unchanged: bool,
+}
+
+impl CaptureResult {
+    pub fn decode_bytes(&self) -> Option<Vec<u8>> {
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(&self.bytes_base64)
+            .ok()?;
+        match self.encoding.as_deref() {
+            None | Some("identity") => Some(bytes),
+            Some("lz4") => {
+                let (size, _) = lz4_flex::block::uncompressed_size(&bytes).ok()?;
+                if size > MAX_FRAME {
+                    return None;
+                }
+                lz4_flex::block::decompress_size_prepended(&bytes).ok()
+            }
+            Some("zstd") => decode_zstd_frame(&bytes, MAX_FRAME),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -502,7 +598,9 @@ pub enum Response {
     Panes(Vec<PaneInfo>),
     PaneList(PaneListResult),
     Pane(PaneInfo),
+
     PaneInspection(PaneInspectionResult),
+    PaneActivities(Vec<PaneActivityInfo>),
     PaneCwd(PaneCwdResult),
     Capture(CaptureResult),
     Clipboard(ClipboardContents),
@@ -596,7 +694,7 @@ pub fn encode_input(pane: &PaneId, bytes: &[u8]) -> Bytes {
     Bytes::from(out)
 }
 
-pub fn decode_input(payload: &[u8]) -> Option<(String, &[u8])> {
+pub fn decode_input(payload: &Bytes) -> Option<(&str, Bytes)> {
     if payload.len() < 2 {
         return None;
     }
@@ -604,8 +702,16 @@ pub fn decode_input(payload: &[u8]) -> Option<(String, &[u8])> {
     if payload.len() < 2 + len {
         return None;
     }
-    let id = std::str::from_utf8(&payload[2..2 + len]).ok()?.to_owned();
-    Some((id, &payload[2 + len..]))
+    let id = std::str::from_utf8(&payload[2..2 + len]).ok()?;
+    Some((id, payload.slice(2 + len..)))
+}
+
+pub fn encode_output(pane: &PaneId, bytes: &[u8]) -> Bytes {
+    encode_input(pane, bytes)
+}
+
+pub fn decode_output(payload: &Bytes) -> Option<(&str, Bytes)> {
+    decode_input(payload)
 }
 
 pub fn encode_event(event: &Event) -> std::io::Result<Frame> {
