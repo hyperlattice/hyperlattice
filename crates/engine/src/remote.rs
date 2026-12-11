@@ -1355,7 +1355,14 @@ async fn serve_remote_engine_inner(
     loop {
         tokio::select! {
             accepted = listener.accept() => {
-                let (mut stream, _) = accepted?;
+                let (mut stream, _) = match accepted {
+                    Ok(accepted) => accepted,
+                    Err(error) => {
+                        eprintln!("remote daemon accept error: {error}");
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        continue;
+                    }
+                };
                 let hub = Arc::clone(&hub);
                 let mux_proxy = match &extras_mux_proxy {
                     MuxProxyMode::Disabled => None,
