@@ -4620,6 +4620,95 @@ async fn stream_pane_resynchronizes_existing_output_then_streams_live_bytes() {
 }
 
 #[tokio::test]
+async fn stream_pane_binary_response_preserves_compressed_baselines() {
+    let (_temp, client) = server_client().await;
+    let mut spawn = shell_spawn();
+    spawn.argv = vec![
+        "/bin/bash".into(),
+        "-c".into(),
+        "for i in $(seq 1 120); do printf 'compressible-stream-baseline-%03d-abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz\n' \"$i\"; done; sleep 5".into(),
+    ];
+    spawn.rows = Some(100);
+    spawn.cols = Some(160);
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("stream-binary-zstd".into()),
+            window_label: None,
+            spawn,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let pane = created.pane_ids[0].to_string();
+    let session = created.session_id.to_string();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let Response::Capture(capture) = client
+            .request(Request::Capture {
+                pane: Some(pane.clone()),
+                session: Some(session.clone()),
+                window: None,
+                format: hl_mux::model::CaptureFormat::Text,
+                trim: true,
+                unwrap: false,
+                since_revision: None,
+                lines: None,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        if String::from_utf8_lossy(&capture.decode_bytes().unwrap())
+            .contains("compressible-stream-baseline-120")
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "missing compressible output");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let Response::StreamPane(baseline) = client
+        .request(Request::StreamPane {
+            pane,
+            session: Some(session),
+            after: None,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert_eq!(baseline.encoding.as_deref(), Some("zstd"));
+    let decoded = baseline.decode_bytes().unwrap();
+    assert!(
+        String::from_utf8_lossy(&decoded).contains("compressible-stream-baseline-120"),
+        "compressed binary baseline did not decode"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn local_unix_socket_and_tcp_endpoint_both_serve_clients() {
+    let (temp, client) = server_client().await;
+    assert!(temp.path().join("control.sock").exists());
+    assert!(matches!(
+        client.request(Request::Ping).await.unwrap(),
+        Response::Pong
+    ));
+    let file = hl_mux::server::read_server_file(temp.path()).unwrap();
+    let tcp = MuxClient::connect(&file.endpoint, &file.token)
+        .await
+        .unwrap();
+    assert!(matches!(
+        tcp.request(Request::Ping).await.unwrap(),
+        Response::Pong
+    ));
+}
+
+#[tokio::test]
 async fn stream_pane_exact_resume_returns_missing_output_in_response() {
     let (temp, client) = server_client().await;
     let root = temp.path().to_path_buf();

@@ -211,7 +211,7 @@ enum WatchOutcome {
 }
 
 struct RemoteBaseline {
-    bytes: Vec<u8>,
+    bytes: bytes::Bytes,
     end: u64,
     resumed: bool,
 }
@@ -255,7 +255,7 @@ async fn connect_remote(
             eyre::bail!("unexpected remote stream response");
         };
         let bytes = baseline
-            .decode_bytes()
+            .decode_bytes_shared()
             .ok_or_else(|| eyre::eyre!("invalid remote baseline encoding"))?;
         let end = baseline.end;
         let resumed = baseline.resumed;
@@ -508,7 +508,7 @@ async fn remote_shell_task(
                     }
                     let _ = actions.send(Action::Terminal(shell::Msg::OutputShared {
                         pane,
-                        bytes: bytes::Bytes::from(baseline.bytes),
+                        bytes: baseline.bytes,
                     }));
                 } else {
                     let _ = actions.send(Action::Terminal(shell::Msg::Resync {

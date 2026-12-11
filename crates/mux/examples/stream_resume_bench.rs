@@ -1,5 +1,5 @@
 use hl_mux::client::MuxClient;
-use hl_mux::server::run_server;
+use hl_mux::server::{read_server_file, run_server};
 use hl_mux::wire::{Request, Response, SpawnRequest};
 use stats_alloc::{INSTRUMENTED_SYSTEM, Region, StatsAlloc};
 use std::alloc::System;
@@ -48,13 +48,14 @@ async fn stream(
     else {
         panic!("unexpected response");
     };
-    let decoded = result.decode_bytes().unwrap();
+    let decoded = result.decode_bytes_shared().unwrap();
     let logical_bytes = decoded.len();
     std::hint::black_box(decoded);
+    let transport_bytes = result.encoded_payload_len();
     (
         started.elapsed(),
         logical_bytes,
-        result.bytes_base64.len(),
+        transport_bytes,
         result.resumed,
     )
 }
@@ -100,19 +101,29 @@ async fn main() {
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     };
-    assert!(matches!(
-        client.request(Request::Ping).await.unwrap(),
-        Response::Pong
-    ));
-    let mut ping_floor = Duration::MAX;
-    for _ in 0..rounds {
-        let started = Instant::now();
+    async fn measure_ping_floor(client: &MuxClient, rounds: usize) -> Duration {
         assert!(matches!(
             client.request(Request::Ping).await.unwrap(),
             Response::Pong
         ));
-        ping_floor = ping_floor.min(started.elapsed());
+        let mut floor = Duration::MAX;
+        for _ in 0..rounds {
+            let started = Instant::now();
+            assert!(matches!(
+                client.request(Request::Ping).await.unwrap(),
+                Response::Pong
+            ));
+            floor = floor.min(started.elapsed());
+        }
+        floor
     }
+
+    let ping_floor = measure_ping_floor(&client, rounds).await;
+    let server_file = read_server_file(&root).unwrap();
+    let tcp_client = MuxClient::connect(&server_file.endpoint, &server_file.token)
+        .await
+        .unwrap();
+    let tcp_ping_floor = measure_ping_floor(&tcp_client, rounds).await;
     let mut outputs = client.outputs();
     let fill_started = Instant::now();
     let Response::CreatedSession(created) = client
@@ -203,7 +214,7 @@ async fn main() {
         "rounds={rounds} missed-bytes={missed_bytes} output-end={position} fill-time={:?} frames={output_frames}",
         fill_started.elapsed()
     );
-    println!("request-floor ping={ping_floor:?}");
+    println!("request-floor unix-ping={ping_floor:?} tcp-ping={tcp_ping_floor:?}");
     println!(
         "remote-scrollback-memory retained={}B active=0B total-parser 2000-rows={}B 0-rows={}B reduction={:.1}x",
         memory_2000.saturating_sub(memory_0),

@@ -25,6 +25,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
+#[cfg(unix)]
+use tokio::net::UnixListener;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, broadcast, mpsc, oneshot};
 use uuid::Uuid;
@@ -253,6 +255,29 @@ pub async fn run_server_with_idle_timeout(
         .with_context(|| format!("could not create {}", root.display()))?;
     let listener = TcpListener::bind((listen.host, listen.port)).await?;
     let endpoint = format!("tcp://{}", listener.local_addr()?);
+    #[cfg(unix)]
+    let unix_socket = root.join("control.sock");
+    #[cfg(unix)]
+    let unix_listener = {
+        if unix_socket.exists() {
+            let _ = std::fs::remove_file(&unix_socket);
+        }
+        match UnixListener::bind(&unix_socket) {
+            Ok(listener) => {
+                use std::os::unix::fs::PermissionsExt as _;
+                let _ =
+                    std::fs::set_permissions(&unix_socket, std::fs::Permissions::from_mode(0o600));
+                Some(listener)
+            }
+            Err(error) => {
+                tracingless_eprintln(format_args!(
+                    "mux Unix socket unavailable at {}: {error}\n",
+                    unix_socket.display()
+                ));
+                None
+            }
+        }
+    };
     let file = ServerFile {
         pid: std::process::id(),
         endpoint: endpoint.clone(),
@@ -279,12 +304,44 @@ pub async fn run_server_with_idle_timeout(
         shutdown.notified().await;
         accept_state.persist_automations();
         let _ = std::fs::remove_file(server_file(&shutdown_root));
+        #[cfg(unix)]
+        let _ = std::fs::remove_file(shutdown_root.join("control.sock"));
         drop(accept_state);
     });
     loop {
+        #[cfg(unix)]
+        if let Some(unix_listener) = unix_listener.as_ref() {
+            tokio::select! {
+                accepted = listener.accept() => {
+                    let (stream, _) = accepted?;
+                    stream.set_nodelay(true)?;
+                    let state = Arc::clone(&state);
+                    tokio::spawn(async move {
+                        if let Err(error) = handle_connection(stream, state).await {
+                            tracingless_eprintln(format_args!("mux client error: {error}\n"));
+                        }
+                    });
+                }
+                accepted = unix_listener.accept() => {
+                    let (stream, _) = accepted?;
+                    let state = Arc::clone(&state);
+                    tokio::spawn(async move {
+                        if let Err(error) = handle_connection(stream, state).await {
+                            tracingless_eprintln(format_args!("mux client error: {error}\n"));
+                        }
+                    });
+                }
+                () = state.shutdown.notified() => {
+                    break;
+                }
+            }
+            continue;
+        }
+
         tokio::select! {
             accepted = listener.accept() => {
                 let (stream, _) = accepted?;
+                stream.set_nodelay(true)?;
                 let state = Arc::clone(&state);
                 tokio::spawn(async move {
                     if let Err(error) = handle_connection(stream, state).await {
@@ -315,6 +372,8 @@ pub async fn run_server_with_idle_timeout(
         pane.close();
     }
     let _ = std::fs::remove_file(server_file(&root));
+    #[cfg(unix)]
+    let _ = std::fs::remove_file(root.join("control.sock"));
     Ok(())
 }
 
@@ -3093,8 +3152,10 @@ fn coalesce_output_frame(
     )
 }
 
-async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result<()> {
-    stream.set_nodelay(true)?;
+async fn handle_connection<S>(stream: S, state: Arc<ServerState>) -> Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
     let (reader, mut writer) = tokio::io::split(stream);
     let mut reader = tokio::io::BufReader::with_capacity(1024, reader);
     const MAX_HELLO_FRAME: usize = 16 * 1024;
@@ -3168,7 +3229,47 @@ async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result
         match frame.kind {
             wire::FRAME_REQUEST => {
                 let envelope: RequestEnvelope = frame.parse_json()?;
-                let inline = matches!(envelope.op, Request::Ping | Request::StreamPane { .. });
+                if let Request::StreamPane {
+                    pane,
+                    session,
+                    after,
+                } = envelope.op
+                {
+                    let response = stream_pane_data(
+                        &state,
+                        &pane,
+                        session.as_deref(),
+                        after,
+                        outgoing.clone(),
+                        capture_zstd,
+                    );
+                    match response {
+                        Ok((result, payload)) => {
+                            if let Some(frame) =
+                                wire::encode_stream_response(envelope.request_id, &result, &payload)
+                            {
+                                let _ = outgoing.send(frame).await;
+                            } else {
+                                let response = ResponseEnvelope::error(
+                                    envelope.request_id,
+                                    "could not encode stream response",
+                                );
+                                if let Ok(frame) = Frame::json(wire::FRAME_RESPONSE, &response) {
+                                    let _ = outgoing.send(frame).await;
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            let response =
+                                ResponseEnvelope::error(envelope.request_id, error.to_string());
+                            if let Ok(frame) = Frame::json(wire::FRAME_RESPONSE, &response) {
+                                let _ = outgoing.send(frame).await;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                let inline = matches!(envelope.op, Request::Ping);
                 if inline {
                     let response = match handle_request(
                         Arc::clone(&state),
@@ -5917,14 +6018,14 @@ fn replay_bytes_after(journal: &OutputJournal, position: u64, end: u64) -> Vec<u
     bytes
 }
 
-fn stream_pane(
+fn stream_pane_data(
     state: &Arc<ServerState>,
     pane_target: &str,
     session_target: Option<&str>,
     after: Option<u64>,
     outgoing: mpsc::Sender<Frame>,
     capture_zstd: bool,
-) -> Result<wire::StreamPaneResult> {
+) -> Result<(wire::StreamPaneResult, Vec<u8>)> {
     let pane = resolve_pane(state, Some(pane_target), session_target)?;
     let output_guard = pane.output_lock.lock().unwrap();
     pane.subscribe_output(outgoing.clone());
@@ -5953,15 +6054,39 @@ fn stream_pane(
         encoding = Some("zstd".into());
         payload = compressed;
     }
-    Ok(wire::StreamPaneResult {
-        pane: pane.id.clone(),
-        bytes_base64: base64::engine::general_purpose::STANDARD.encode(payload),
-        encoding,
-        status,
-        end,
-        available_from,
-        resumed,
-    })
+    Ok((
+        wire::StreamPaneResult {
+            pane: pane.id.clone(),
+            bytes_base64: String::new(),
+            encoding,
+            status,
+            end,
+            available_from,
+            resumed,
+            bytes: None,
+        },
+        payload,
+    ))
+}
+
+fn stream_pane(
+    state: &Arc<ServerState>,
+    pane_target: &str,
+    session_target: Option<&str>,
+    after: Option<u64>,
+    outgoing: mpsc::Sender<Frame>,
+    capture_zstd: bool,
+) -> Result<wire::StreamPaneResult> {
+    let (mut result, payload) = stream_pane_data(
+        state,
+        pane_target,
+        session_target,
+        after,
+        outgoing,
+        capture_zstd,
+    )?;
+    result.bytes_base64 = base64::engine::general_purpose::STANDARD.encode(payload);
+    Ok(result)
 }
 
 fn capture(

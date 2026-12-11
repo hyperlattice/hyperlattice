@@ -89,6 +89,15 @@ impl MuxClient {
             ensure_server(root).await?;
         }
         let file = read_server_file(root).ok_or_else(|| eyre!("mux server is not running"))?;
+        #[cfg(unix)]
+        {
+            let socket = root.join("control.sock");
+            if socket.exists()
+                && let Ok(client) = connect_local_unix(&socket, &file.token).await
+            {
+                return Ok(client);
+            }
+        }
         Self::connect(&file.endpoint, &file.token).await
     }
 
@@ -191,6 +200,16 @@ impl MuxClient {
                                     _ => Err("empty mux response".into()),
                                 };
                                 let _ = sender.send(result);
+                            }
+                        }
+                    }
+                    wire::FRAME_STREAM_RESPONSE => {
+                        if let Some((request_id, response)) =
+                            wire::decode_stream_response(&frame.payload)
+                        {
+                            let sender = read_pending.lock().unwrap().remove(&request_id);
+                            if let Some(sender) = sender {
+                                let _ = sender.send(Ok(Response::StreamPane(response)));
                             }
                         }
                     }
@@ -765,6 +784,26 @@ async fn ensure_ssh_forward(endpoint: &str, cached_socket: Option<&Path>) -> Opt
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
     None
+}
+
+#[cfg(unix)]
+async fn connect_local_unix(socket: &Path, token: &str) -> Result<MuxClient> {
+    let stream = tokio::time::timeout(
+        std::time::Duration::from_millis(500),
+        tokio::net::UnixStream::connect(socket),
+    )
+    .await??;
+    let (reader, writer) = tokio::io::split(stream);
+    let transport = Transport {
+        reader: Box::new(reader),
+        writer: Box::new(writer),
+        _child: None,
+    };
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        MuxClient::connect_transport(transport, token),
+    )
+    .await?
 }
 
 async fn open_transport(endpoint: &str) -> Result<Transport> {
