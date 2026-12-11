@@ -130,6 +130,15 @@ fn context_round_trips_across_isolated_worker_processes() {
         pair[0]["sequence"].as_u64().unwrap() < pair[1]["sequence"].as_u64().unwrap()
     }));
 
+    let output = context(dir.path(), "reader", &["stats", "--run", RUN, "--json"]);
+    assert_ok(&output);
+    let stats = json_lines(&output);
+    assert_eq!(stats.len(), 1);
+    assert_eq!(stats[0]["entries"], 2);
+    assert_eq!(stats[0]["handoffs"], 1);
+    assert_eq!(stats[0]["ownership"], 0);
+    assert_eq!(stats[0]["latest_sequence"], 4);
+    assert_eq!(stats[0]["has_brief"], true);
     let output = context(
         dir.path(),
         "reader",

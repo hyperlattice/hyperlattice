@@ -108,6 +108,10 @@ impl ContextStore {
                 ON entries(scope, key, version);
             CREATE INDEX IF NOT EXISTS context_events_scope_id
                 ON context_events(scope, id);
+            CREATE INDEX IF NOT EXISTS handoffs_scope_count
+                ON handoffs(scope);
+            CREATE INDEX IF NOT EXISTS ownership_scope_count
+                ON ownership(scope);
             CREATE INDEX IF NOT EXISTS context_events_scope_kind_id
                 ON context_events(scope, kind, id);
             CREATE INDEX IF NOT EXISTS context_events_scope_key_id
@@ -124,7 +128,7 @@ impl ContextStore {
         ensure_latest_event_projection(&mut connection)?;
         connection.execute_batch(
             "CREATE INDEX IF NOT EXISTS handoffs_scope_preamble
-                ON handoffs(scope, updated_at DESC, worker, verification_status, summary_preview);",
+                ON handoffs(scope, updated_at DESC, worker, worker_label, verification_status, summary_preview);",
         )?;
         Ok(Self { connection })
     }
@@ -238,6 +242,9 @@ impl ContextStore {
         author_worker: Option<&WorkerId>,
     ) -> Result<ContextEntry> {
         validate_key(key)?;
+        if author_worker.is_some_and(|worker| worker.0.is_nil()) {
+            return Err(invalid("entry author worker cannot be the nil UUID"));
+        }
         let scope_key = scope.storage_key();
         let author = author_worker.map(ToString::to_string);
         let now = now_ms();
@@ -280,6 +287,9 @@ impl ContextStore {
         entries: impl IntoIterator<Item = (String, String)>,
         author_worker: Option<&WorkerId>,
     ) -> Result<usize> {
+        if author_worker.is_some_and(|worker| worker.0.is_nil()) {
+            return Err(invalid("entry author worker cannot be the nil UUID"));
+        }
         let scope_key = scope.storage_key();
         let author = author_worker.map(ToString::to_string);
         let now = now_ms();

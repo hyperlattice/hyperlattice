@@ -14,7 +14,7 @@ use hashbrown::HashMap;
 use hl_core::{
     AgentEvent, AgentQuestion, FileDiff, Notice, NoticeLevel, PermissionOption, PlanDecision,
     PlanItem, PlanProposal, ProviderError, RequestId, ReviewResult, SessionStatus, StopReason,
-    SubagentInfo, ToolCall, ToolCallId, ToolContent, ToolStatus,
+    SubagentInfo, ToolCall, ToolCallId, ToolContent, ToolStatus, fold_search_text,
 };
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{
@@ -91,6 +91,7 @@ pub struct PermissionPrompt {
     pub id: RequestId,
     pub tool_call: Option<ToolCallId>,
     pub title: String,
+    pub detail: Option<String>,
     pub options: Vec<PermissionOption>,
     pub answer: Option<String>,
 }
@@ -222,11 +223,13 @@ impl Transcript {
                 id,
                 tool_call,
                 title,
+                detail,
                 options,
             } => self.items.push(Item::Permission(PermissionPrompt {
                 id: id.clone(),
                 tool_call: tool_call.clone(),
                 title: title.clone(),
+                detail: detail.clone(),
                 options: options.clone(),
                 answer: None,
             })),
@@ -332,6 +335,7 @@ impl Transcript {
                 id,
                 tool_call,
                 title,
+                detail,
                 options,
             } => {
                 self.revision += 1;
@@ -339,6 +343,7 @@ impl Transcript {
                     id,
                     tool_call,
                     title,
+                    detail,
                     options,
                     answer: None,
                 }));
@@ -1617,7 +1622,7 @@ fn row_text(row: &render::Row) -> Cow<'_, str> {
 
 fn contains_case_insensitive(haystack: &str, needle: &str) -> bool {
     if !haystack.is_ascii() || !needle.is_ascii() {
-        return haystack.to_lowercase().contains(needle);
+        return fold_search_text(haystack).contains(&fold_search_text(needle));
     }
     let haystack = haystack.as_bytes();
     let needle = needle.as_bytes();
@@ -1646,7 +1651,7 @@ fn search_matches(
     rows: &Rows,
     query: &str,
 ) -> Arc<Vec<usize>> {
-    let needle = query.trim().to_lowercase();
+    let needle = fold_search_text(query.trim());
     if needle.is_empty() {
         cache.borrow_mut().take();
         return Arc::new(Vec::new());
@@ -2399,7 +2404,7 @@ mod tests {
     use super::*;
     use crate::app::update as dispatch;
     use crate::testing::{booted, press, render, type_text};
-    use hl_core::{EngineEvent, ReviewFinding, ReviewResult};
+    use hl_core::{EngineEvent, PermissionKind, ReviewFinding, ReviewResult};
     use hl_engine::fake::{after_permission, turn_events};
     use std::path::PathBuf;
 
@@ -2515,6 +2520,41 @@ mod tests {
     }
 
     #[test]
+    fn approval_details_preserve_blank_lines_and_escape_tabs() {
+        let mut state = booted(120, 30);
+        press(&mut state, "alt+1");
+        let session = state.model.active.unwrap();
+        dispatch(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::PermissionRequest {
+                    id: RequestId::new("multiline-permission"),
+                    tool_call: None,
+                    title: "Run a multiline command?".into(),
+                    detail: Some("printf 'name\tvalue'\n\ncat out.tsv".into()),
+                    options: vec![PermissionOption {
+                        id: "allow-once".into(),
+                        label: "Allow once".into(),
+                        kind: PermissionKind::AllowOnce,
+                    }],
+                },
+            }),
+        );
+        let screen = render(&state);
+        let lines: Vec<&str> = screen.lines().collect();
+        let command = lines
+            .iter()
+            .position(|line| line.contains("printf 'name\\tvalue'"))
+            .expect("escaped command line");
+        let after_blank = lines
+            .iter()
+            .position(|line| line.contains("cat out.tsv"))
+            .expect("line after the blank line");
+        assert_eq!(after_blank, command + 2, "{screen}");
+    }
+
+    #[test]
     fn switching_permission_mode_at_a_prompt_lets_the_engine_answer_it() {
         let mut state = booted(120, 30);
         press(&mut state, "alt+1");
@@ -2538,6 +2578,7 @@ mod tests {
             .id
             .clone();
         assert!(render(&state).contains("[y] once [a] always [n] reject"));
+        assert!(render(&state).contains("cargo test --workspace"));
 
         press(&mut state, "alt+a");
         assert!(render(&state).contains("full-access"));
@@ -2901,7 +2942,9 @@ mod tests {
     #[test]
     fn case_insensitive_search_preserves_unicode_fallback() {
         assert!(contains_case_insensitive("RÉSUMÉ details", "sumé"));
-        assert!(contains_case_insensitive("Straße details", "straße"));
+        assert!(contains_case_insensitive("RÉSUMÉ details", "resume"));
+        assert!(contains_case_insensitive("Straße details", "strasse"));
+        assert!(contains_case_insensitive("l’atelier", "l'atelier"));
     }
 
     #[test]

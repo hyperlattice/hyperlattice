@@ -108,7 +108,11 @@ pub(super) fn list(store: &mut ContextStore, scope: ContextScopeArgs, json: bool
                 result.and_then(|()| {
                     let stdout = std::io::stdout();
                     let mut out = stdout.lock();
-                    serde_json::to_writer(&mut out, &entry).map_err(std::io::Error::other)?;
+                    out.write_all(
+                        json_terminal_safe(&entry)
+                            .map_err(std::io::Error::other)?
+                            .as_bytes(),
+                    )?;
                     out.write_all(b"\n")?;
                     out.flush()
                 })
@@ -126,6 +130,23 @@ pub(super) fn list(store: &mut ContextStore, scope: ContextScopeArgs, json: bool
             )
             .map_err(|error| eyre!("{error}"))?;
         written?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn stats(store: &mut ContextStore, scope: ContextScopeArgs, json: bool) -> Result<()> {
+    let scope = scope.resolve()?;
+    let stats = store.stats(scope).map_err(|error| eyre!("{error}"))?;
+    if json {
+        print_json_line(&stats)?;
+    } else {
+        let mut out = std::io::stdout().lock();
+        writeln!(out, "entries\t{}", stats.entries)?;
+        writeln!(out, "handoffs\t{}", stats.handoffs)?;
+        writeln!(out, "ownership\t{}", stats.ownership)?;
+        writeln!(out, "latest_sequence\t{}", stats.latest_sequence)?;
+        writeln!(out, "brief\t{}", if stats.has_brief { "yes" } else { "no" })?;
     }
     Ok(())
 }

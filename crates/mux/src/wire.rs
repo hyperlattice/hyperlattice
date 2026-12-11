@@ -109,9 +109,13 @@ pub enum Request {
     },
     ListWindows {
         session: Option<String>,
+        #[serde(default)]
+        since_revision: Option<u64>,
     },
     ListPanes {
         session: Option<String>,
+        #[serde(default)]
+        since_revision: Option<u64>,
     },
     InspectPane {
         target: String,
@@ -166,6 +170,10 @@ pub enum Request {
         format: CaptureFormat,
         trim: bool,
         unwrap: bool,
+        #[serde(default)]
+        since_revision: Option<String>,
+        #[serde(default)]
+        lines: Option<usize>,
     },
     SwapPanes {
         first: String,
@@ -289,6 +297,10 @@ pub struct CaptureResult {
     pub pane: PaneId,
     pub bytes_base64: String,
     pub status: crate::model::PaneStatus,
+    #[serde(default)]
+    pub revision: String,
+    #[serde(default)]
+    pub unchanged: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -316,6 +328,58 @@ pub struct PaneCwdResult {
     pub cwd: String,
     pub pid: Option<u32>,
     pub live: bool,
+}
+
+fn serialize_u64_token<S>(value: &u64, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    serializer.collect_str(value)
+}
+
+fn deserialize_u64_token<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Token {
+        Number(u64),
+        String(String),
+    }
+
+    match Token::deserialize(deserializer)? {
+        Token::Number(value) => Ok(value),
+        Token::String(value) => value
+            .parse()
+            .map_err(|_| serde::de::Error::custom("invalid unsigned revision token")),
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WindowListResult {
+    #[serde(
+        serialize_with = "serialize_u64_token",
+        deserialize_with = "deserialize_u64_token"
+    )]
+    pub revision: u64,
+    #[serde(default)]
+    pub unchanged: bool,
+    #[serde(default)]
+    pub windows: Vec<WindowInfo>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PaneListResult {
+    #[serde(
+        serialize_with = "serialize_u64_token",
+        deserialize_with = "deserialize_u64_token"
+    )]
+    pub revision: u64,
+    #[serde(default)]
+    pub unchanged: bool,
+    #[serde(default)]
+    pub panes: Vec<PaneInfo>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -363,7 +427,9 @@ pub enum Response {
     Session(SessionInspection),
     CreatedPane(CreatedPane),
     Windows(Vec<WindowInfo>),
+    WindowList(WindowListResult),
     Panes(Vec<PaneInfo>),
+    PaneList(PaneListResult),
     Pane(PaneInfo),
     PaneCwd(PaneCwdResult),
     Capture(CaptureResult),
@@ -456,7 +522,7 @@ pub fn encode_input(pane: &PaneId, bytes: &[u8]) -> Bytes {
     Bytes::from(out)
 }
 
-pub fn decode_input(payload: &[u8]) -> Option<(String, &[u8])> {
+pub fn decode_input(payload: &Bytes) -> Option<(&str, Bytes)> {
     if payload.len() < 2 {
         return None;
     }
@@ -464,10 +530,42 @@ pub fn decode_input(payload: &[u8]) -> Option<(String, &[u8])> {
     if payload.len() < 2 + len {
         return None;
     }
-    let id = std::str::from_utf8(&payload[2..2 + len]).ok()?.to_owned();
-    Some((id, &payload[2 + len..]))
+    let id = std::str::from_utf8(&payload[2..2 + len]).ok()?;
+    Some((id, payload.slice(2 + len..)))
 }
 
 pub fn encode_event(event: &Event) -> std::io::Result<Frame> {
     Frame::json(FRAME_EVENT, event)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pane_list_revisions_serialize_as_exact_strings() {
+        let result = PaneListResult {
+            revision: u64::MAX,
+            unchanged: true,
+            panes: Vec::new(),
+        };
+        let encoded = serde_json::to_string(&result).unwrap();
+        assert!(encoded.contains("\"revision\":\"18446744073709551615\""));
+        let decoded: PaneListResult = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.revision, u64::MAX);
+
+        let numeric: PaneListResult = serde_json::from_str(
+            "{\"revision\":18446744073709551615,\"unchanged\":true,\"panes\":[]}",
+        )
+        .unwrap();
+        assert_eq!(numeric.revision, u64::MAX);
+
+        let changed_empty = serde_json::to_string(&PaneListResult {
+            revision: 1,
+            unchanged: false,
+            panes: Vec::new(),
+        })
+        .unwrap();
+        assert!(changed_empty.contains("\"panes\":[]"));
+    }
 }

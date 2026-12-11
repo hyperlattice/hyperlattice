@@ -17,17 +17,29 @@ impl ContextStore {
         push_bounded(&mut output, "# Shared context\n", max_bytes);
         push_bounded(&mut output, &format!("Scope: {scope}\n"), max_bytes);
         if let Some(brief) = self.brief(scope)? {
-            push_bounded(&mut output, &format!("Goal: {}\n", brief.goal), max_bytes);
+            push_bounded(
+                &mut output,
+                &format!("Goal: {}\n", inline_text(&brief.goal)),
+                max_bytes,
+            );
             if !brief.constraints.is_empty() {
                 push_bounded(&mut output, "Constraints:\n", max_bytes);
                 for constraint in &brief.constraints {
-                    push_bounded(&mut output, &format!("- {constraint}\n"), max_bytes);
+                    push_bounded(
+                        &mut output,
+                        &format!("- {}\n", inline_text(constraint)),
+                        max_bytes,
+                    );
                 }
             }
             if !brief.verification_commands.is_empty() {
                 push_bounded(&mut output, "Verification commands:\n", max_bytes);
                 for command in &brief.verification_commands {
-                    push_bounded(&mut output, &format!("- {command}\n"), max_bytes);
+                    push_bounded(
+                        &mut output,
+                        &format!("- {}\n", inline_text(command)),
+                        max_bytes,
+                    );
                 }
             }
         }
@@ -39,11 +51,11 @@ impl ContextStore {
                     &mut output,
                     &format!(
                         "- {}: {}\n",
-                        record.label,
+                        inline_text(&record.label.0),
                         record
                             .globs
                             .iter()
-                            .map(|glob| glob.as_ref())
+                            .map(|glob| inline_text(glob))
                             .collect::<Vec<_>>()
                             .join(", ")
                     ),
@@ -57,7 +69,12 @@ impl ContextStore {
             for (worker, status, summary) in handoffs {
                 push_bounded(
                     &mut output,
-                    &format!("- {worker} [{}]: {summary}\n", status_name(status)),
+                    &format!(
+                        "- {} [{}]: {}\n",
+                        inline_text(&worker),
+                        status_name(status),
+                        inline_text(&summary)
+                    ),
                     max_bytes,
                 );
             }
