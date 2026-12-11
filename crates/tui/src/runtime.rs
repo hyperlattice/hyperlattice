@@ -1135,6 +1135,14 @@ fn shell_operation(
             cols,
             host,
         } => {
+            let mut host = host;
+            if host.as_deref() == Some("auto") {
+                host = crate::hosts::select_auto_node(paths).host;
+                let _ = actions.send(Action::Terminal(shell::Msg::HostResolved {
+                    pane,
+                    host: host.clone(),
+                }));
+            }
             if let Some(host) = host {
                 let flow = Arc::new(ShellFlow::new());
                 let remote = open_remote_shell(

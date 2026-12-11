@@ -2071,6 +2071,9 @@ impl Inner {
     }
 }
 
+type TailscaleIdentityCache =
+    Mutex<HashMap<std::net::IpAddr, (std::time::Instant, std::result::Result<String, String>)>>;
+
 struct ServerStateOptions {
     endpoint: String,
     token: String,
@@ -2106,6 +2109,7 @@ pub struct ServerState {
     completion_waiters: Mutex<CompletionWaiters>,
     next_completion_waiter: AtomicU64,
     memory_cache: Mutex<Option<(std::time::Instant, u64)>>,
+    tailscale_identities: TailscaleIdentityCache,
     runtime: Option<tokio::runtime::Handle>,
 }
 
@@ -2348,6 +2352,7 @@ impl ServerState {
             completion_waiters: Mutex::new(CompletionWaiters::default()),
             next_completion_waiter: AtomicU64::new(1),
             memory_cache: Mutex::new(None),
+            tailscale_identities: Mutex::new(HashMap::new()),
             runtime: tokio::runtime::Handle::try_current().ok(),
         }
     }
@@ -3157,6 +3162,28 @@ async fn tailscale_whois(ip: std::net::IpAddr) -> Result<String> {
         .ok_or_else(|| eyre!("tailscale whois did not identify {ip}"))
 }
 
+async fn tailscale_identity(state: &ServerState, ip: std::net::IpAddr) -> Result<String> {
+    const POSITIVE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+    const NEGATIVE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+    if let Some((at, cached)) = state.tailscale_identities.lock().unwrap().get(&ip).cloned() {
+        let ttl = if cached.is_ok() {
+            POSITIVE_TTL
+        } else {
+            NEGATIVE_TTL
+        };
+        if at.elapsed() < ttl {
+            return cached.map_err(|error| eyre!(error));
+        }
+    }
+    let result = tailscale_whois(ip).await.map_err(|error| error.to_string());
+    let mut cache = state.tailscale_identities.lock().unwrap();
+    if cache.len() >= 256 {
+        cache.clear();
+    }
+    cache.insert(ip, (std::time::Instant::now(), result.clone()));
+    result.map_err(|error| eyre!(error))
+}
+
 async fn handle_connection(
     stream: TcpStream,
     state: Arc<ServerState>,
@@ -3178,7 +3205,7 @@ async fn handle_connection(
     }
     let hello: wire::Hello = hello_frame.parse_json()?;
     let mut auth_method = "token";
-    let mut tailscale_identity = None::<String>;
+    let mut tailscale_identity_value = None::<String>;
     if hello.token != state.token {
         let tailscale_peer = peer_addr
             .as_ref()
@@ -3188,7 +3215,7 @@ async fn handle_connection(
             bail!("bad mux server token");
         }
         let ip = peer_addr.expect("tailscale peer address").ip();
-        tailscale_identity = Some(tailscale_whois(ip).await?);
+        tailscale_identity_value = Some(tailscale_identity(&state, ip).await?);
         auth_method = "tailscale";
     }
     if hello.protocol != crate::model::PROTOCOL_VERSION {
@@ -3204,7 +3231,7 @@ async fn handle_connection(
         serde_json::json!({
             "client": client_id,
             "auth": auth_method,
-            "tailscale_identity": tailscale_identity,
+            "tailscale_identity": tailscale_identity_value,
         }),
     );
     let ok = Frame::json(

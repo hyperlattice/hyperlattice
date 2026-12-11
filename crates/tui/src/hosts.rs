@@ -324,15 +324,28 @@ fn age_text(probed_at: Option<chrono::DateTime<chrono::Utc>>) -> String {
     }
 }
 
+fn node_tags_text(report: &NodeReport) -> String {
+    report.node.as_ref().map_or_else(
+        || "-".into(),
+        |node| {
+            if node.tags.is_empty() {
+                "-".into()
+            } else {
+                node.tags.join(",")
+            }
+        },
+    )
+}
+
 fn print_node_reports(reports: &[NodeReport], json: bool) -> Result<()> {
     if json {
         println!("{}", serde_json::to_string_pretty(&reports)?);
         return Ok(());
     }
-    println!("NAME\tSTATUS\tNODE\tPLATFORM\tSESSIONS\tPANES\tMEMORY\tRTT\tAGE\tENDPOINT");
+    println!("NAME\tSTATUS\tNODE\tPLATFORM\tTAGS\tSESSIONS\tPANES\tMEMORY\tRTT\tAGE\tENDPOINT");
     for report in reports {
         println!(
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             report.name,
             if report.cached {
                 "cached"
@@ -343,6 +356,7 @@ fn print_node_reports(reports: &[NodeReport], json: bool) -> Result<()> {
             },
             node_text(report),
             platform_text(report),
+            node_tags_text(report),
             report
                 .sessions
                 .map_or_else(|| "-".into(), |n| n.to_string()),
@@ -549,6 +563,60 @@ fn discover_tailscale(json: bool, online_only: bool) -> Result<()> {
         );
     }
     Ok(())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AutoNodeSelection {
+    pub host: Option<String>,
+    pub node: String,
+    pub fresh: bool,
+}
+
+const AUTO_NODE_CACHE_MAX_AGE_SECONDS: i64 = 300;
+
+fn local_auto_node(fresh: bool) -> AutoNodeSelection {
+    AutoNodeSelection {
+        host: None,
+        node: "local".into(),
+        fresh,
+    }
+}
+
+pub fn select_auto_node(paths: &Paths) -> AutoNodeSelection {
+    let Ok(bytes) = std::fs::read(node_cache_file(paths)) else {
+        return local_auto_node(false);
+    };
+    let Ok(reports) = serde_json::from_slice::<Vec<NodeReport>>(&bytes) else {
+        return local_auto_node(false);
+    };
+    let now = chrono::Utc::now();
+    let best = reports
+        .iter()
+        .filter(|report| report.online)
+        .filter(|report| {
+            report.probed_at.is_some_and(|probed_at| {
+                (now - probed_at).num_seconds() <= AUTO_NODE_CACHE_MAX_AGE_SECONDS
+            })
+        })
+        .min_by_key(|report| {
+            (
+                report.panes.unwrap_or(usize::MAX),
+                usize::from(report.name != "local"),
+                report.memory_bytes.unwrap_or(u64::MAX),
+            )
+        });
+    best.map_or_else(
+        || local_auto_node(false),
+        |report| AutoNodeSelection {
+            host: (report.name != "local").then(|| report.name.clone()),
+            node: report
+                .node
+                .as_ref()
+                .map(|node| node.name.clone())
+                .unwrap_or_else(|| report.name.clone()),
+            fresh: true,
+        },
+    )
 }
 
 pub async fn nodes(
@@ -864,5 +932,73 @@ mod tests {
         assert_eq!(registry_name("---"), "tailscale-peer");
         assert!(valid_name(&registry_name("a very/long host name")));
         assert!(registry_name(&"x".repeat(200)).len() <= 64);
+    }
+
+    fn cached_report(name: &str, panes: usize, memory_bytes: u64, age_seconds: i64) -> NodeReport {
+        NodeReport {
+            name: name.into(),
+            endpoint: format!("tcp://{name}:7411"),
+            online: true,
+            node: None,
+            sessions: Some(1),
+            panes: Some(panes),
+            memory_bytes: Some(memory_bytes),
+            rtt_ms: Some(1.0),
+            error: None,
+            cached: false,
+            probed_at: Some(chrono::Utc::now() - chrono::Duration::seconds(age_seconds)),
+        }
+    }
+
+    #[test]
+    fn auto_node_prefers_least_loaded_fresh_remote_node() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config: temp.path().join("config"),
+            data: temp.path().join("data"),
+        };
+        std::fs::create_dir_all(&paths.data).unwrap();
+        let reports = vec![
+            cached_report("local", 2, 20_000_000, 5),
+            cached_report("builder", 0, 30_000_000, 5),
+        ];
+        std::fs::write(
+            paths.data.join("node-cache.json"),
+            serde_json::to_vec(&reports).unwrap(),
+        )
+        .unwrap();
+        let selection = select_auto_node(&paths);
+        assert_eq!(selection.host.as_deref(), Some("builder"));
+        assert!(selection.fresh);
+    }
+
+    #[test]
+    fn auto_node_prefers_local_on_ties_and_ignores_stale_cache() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config: temp.path().join("config"),
+            data: temp.path().join("data"),
+        };
+        std::fs::create_dir_all(&paths.data).unwrap();
+        let reports = vec![
+            cached_report("local", 0, 30_000_000, 5),
+            cached_report("builder", 0, 10_000_000, 5),
+        ];
+        std::fs::write(
+            paths.data.join("node-cache.json"),
+            serde_json::to_vec(&reports).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(select_auto_node(&paths).host, None);
+
+        let reports = vec![cached_report("builder", 0, 10_000_000, 3600)];
+        std::fs::write(
+            paths.data.join("node-cache.json"),
+            serde_json::to_vec(&reports).unwrap(),
+        )
+        .unwrap();
+        let selection = select_auto_node(&paths);
+        assert_eq!(selection.host, None);
+        assert!(!selection.fresh);
     }
 }

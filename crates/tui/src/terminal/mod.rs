@@ -234,6 +234,10 @@ pub enum Msg {
         pane: PaneId,
         connection: PaneConnection,
     },
+    HostResolved {
+        pane: PaneId,
+        host: Option<String>,
+    },
     Exited(PaneId, Option<u32>),
     Drained(PaneId),
     Bind {
@@ -802,7 +806,7 @@ fn search_scrollback(parser: &mut vt100::Parser<Replies>, query: &str) -> bool {
 
 fn terminal_hint() -> Action {
     Action::StatusNote(
-        "/spawn [--node host] opens a shell or agent pane; /orchestrate controls worker panes"
+        "/spawn [--node host|auto] opens a shell or agent pane; /orchestrate controls worker panes"
             .into(),
     )
 }
@@ -1768,6 +1772,14 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
         Msg::Connection { pane, connection } => {
             if let Some(pane) = state.by_id(pane) {
                 pane.connection = connection;
+            }
+        }
+        Msg::HostResolved { pane, host } => {
+            if let Some(pane) = state.by_id(pane) {
+                pane.host = host;
+                if pane.host.is_none() {
+                    pane.connection = PaneConnection::Local;
+                }
             }
         }
         Msg::Exited(pane, status) => {
@@ -3312,6 +3324,10 @@ mod tests {
             parse_spawn_target(Some("--node=builder")).unwrap(),
             (Some("builder".into()), None)
         );
+        assert_eq!(
+            parse_spawn_target(Some("--node auto")).unwrap(),
+            (Some("auto".into()), None)
+        );
         assert_eq!(parse_spawn_target(None).unwrap(), (None, None));
         assert!(parse_spawn_target(Some("--node")).is_err());
     }
@@ -3666,5 +3682,30 @@ mod tests {
             "dense-render: {:.2} fps ({frames} frames with {spawns} logical panes in {dense_elapsed:?})",
             frames as f64 / dense_elapsed.as_secs_f64()
         );
+    }
+
+    #[test]
+    fn auto_host_resolution_restores_local_badge_state() {
+        let mut state = booted(160, 34);
+        let effects = update(
+            &mut state,
+            Action::Command(crate::commands::Command::with_arg(
+                "terminal.spawn",
+                "--node auto",
+            )),
+        );
+        let pane = effects.iter().find_map(|effect| match effect {
+            Effect::Terminal(Operation::Spawn { pane, .. }) => Some(*pane),
+            _ => None,
+        });
+        let pane = pane.expect("spawn effect missing");
+        assert!(render(&state).contains("[auto]"));
+        update(
+            &mut state,
+            Action::Terminal(Msg::HostResolved { pane, host: None }),
+        );
+        let rendered = render(&state);
+        assert!(!rendered.contains("[auto]"), "{rendered}");
+        assert!(!rendered.contains("connecting"), "{rendered}");
     }
 }
