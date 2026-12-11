@@ -385,10 +385,7 @@ async fn proxy_pipe(
     let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<(Instant, Vec<u8>)>();
     tokio::spawn(async move {
         let mut bytes = vec![0_u8; 16 * 1024];
-        loop {
-            let Ok(count) = reader.read(&mut bytes).await else {
-                break;
-            };
+        while let Ok(count) = reader.read(&mut bytes).await {
             if count == 0
                 || sender
                     .send((Instant::now(), bytes[..count].to_vec()))
