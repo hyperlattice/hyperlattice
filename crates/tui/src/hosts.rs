@@ -1029,11 +1029,15 @@ fn write_host_session_cache(paths: &Paths, reports: &[HostSessionsReport]) -> Re
     Ok(())
 }
 
-fn cached_host_sessions(paths: &Paths, json: bool) -> Result<Vec<HostSessionsReport>> {
+pub(crate) fn read_host_session_cache(paths: &Paths) -> Result<Vec<HostSessionsReport>> {
     let bytes = std::fs::read(host_session_cache_file(paths)).map_err(|_| {
         eyre!("no cached federated sessions; run `hyperlattice hosts sessions` first")
     })?;
-    let mut reports: Vec<HostSessionsReport> = serde_json::from_slice(&bytes)?;
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+fn cached_host_sessions(paths: &Paths, json: bool) -> Result<Vec<HostSessionsReport>> {
+    let mut reports = read_host_session_cache(paths)?;
     for report in &mut reports {
         report.cached = true;
     }

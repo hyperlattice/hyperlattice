@@ -366,7 +366,7 @@ async fn connect_remote(
         Arc::new(
             tokio::time::timeout(
                 CONNECT_TIMEOUT,
-                MuxClient::connect_root(&paths.data.join("mux"), false),
+                MuxClient::connect_root(&paths.data.join("mux"), true),
             )
             .await??,
         )

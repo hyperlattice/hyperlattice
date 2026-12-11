@@ -91,12 +91,22 @@ pub enum Operation {
     Close(PaneId),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteSessionChoice {
+    pub host: String,
+    pub session: String,
+    pub label: Option<String>,
+    pub panes: usize,
+    pub age_seconds: Option<u64>,
+}
+
 pub struct State {
     open: bool,
     side_chat_width: Option<u16>,
     dragging: bool,
     split_drag: Option<usize>,
     broadcast: bool,
+    remote_sessions: Vec<RemoteSessionChoice>,
     tabs: Vec<Tab>,
     tab: usize,
     next_id: u64,
@@ -160,6 +170,7 @@ impl State {
             dragging: false,
             split_drag: None,
             broadcast: false,
+            remote_sessions: Vec::new(),
             tabs: Vec::new(),
             tab: 0,
             next_id: 1,
@@ -239,6 +250,7 @@ pub enum Msg {
         pane: PaneId,
         host: Option<String>,
     },
+    RemoteSessions(Vec<RemoteSessionChoice>),
     Exited(PaneId, Option<u32>),
     Drained(PaneId),
     Bind {
@@ -1293,9 +1305,56 @@ fn command(state: &mut State, command: &Command, cx: &UpdateCx) -> Vec<Action> {
                 .map(str::trim)
                 .is_none_or(str::is_empty)
             {
+                if state.remote_sessions.is_empty() {
+                    return vec![Action::OpenPicker(Spec {
+                        title: "Attach to which remote mux session? Type `<host> [session]`."
+                            .into(),
+                        kind: Kind::Input {
+                            initial: String::new(),
+                        },
+                        purpose: Purpose::Module {
+                            owner: "terminal",
+                            tag: "remote-attach".into(),
+                        },
+                    })];
+                }
+                let items = state
+                    .remote_sessions
+                    .iter()
+                    .map(|choice| {
+                        let mut detail = format!(
+                            "{} · {} pane{}",
+                            choice.label.as_deref().unwrap_or("unlabeled"),
+                            choice.panes,
+                            if choice.panes == 1 { "" } else { "s" }
+                        );
+                        if let Some(seconds) = choice.age_seconds {
+                            let age = if seconds < 60 {
+                                "just now".to_owned()
+                            } else if seconds < 3600 {
+                                format!("{}m ago", seconds / 60)
+                            } else {
+                                format!("{}h ago", seconds / 3600)
+                            };
+                            detail.push_str(&format!(" · updated {age}"));
+                        }
+                        crate::picker::Item::new(
+                            format!("{} {}", choice.host, choice.session),
+                            format!("{}:{}", choice.host, choice.session),
+                        )
+                        .detail(detail)
+                        .search(&format!(
+                            "{} {} {}",
+                            choice.host,
+                            choice.session,
+                            choice.label.as_deref().unwrap_or("")
+                        ))
+                    })
+                    .collect::<Vec<_>>();
                 return vec![Action::OpenPicker(Spec {
-                    title: "Attach to which remote mux session? Type `<host> [session]`.".into(),
-                    kind: Kind::Input {
+                    title: "Attach to which remote mux session?".into(),
+                    kind: Kind::Search {
+                        items: items.into(),
                         initial: String::new(),
                     },
                     purpose: Purpose::Module {
@@ -1938,6 +1997,9 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     pane.connection = PaneConnection::Local;
                 }
             }
+        }
+        Msg::RemoteSessions(sessions) => {
+            state.remote_sessions = sessions;
         }
         Msg::Exited(pane, status) => {
             let visible = state.open
@@ -3535,6 +3597,28 @@ mod tests {
     }
 
     #[test]
+    fn cached_remote_sessions_fill_the_attach_picker() {
+        let mut state = booted(160, 34);
+        update(
+            &mut state,
+            Action::Terminal(Msg::RemoteSessions(vec![super::RemoteSessionChoice {
+                host: "builder".into(),
+                session: "7f3a".into(),
+                label: Some("build".into()),
+                panes: 2,
+                age_seconds: Some(0),
+            }])),
+        );
+        update(
+            &mut state,
+            Action::Command(crate::commands::Command::new("terminal.attach")),
+        );
+        let rendered = render(&state);
+        assert!(rendered.contains("builder:7f3a"), "{rendered}");
+        assert!(rendered.contains("2 panes"), "{rendered}");
+    }
+
+    #[test]
     fn remote_attach_carries_encoded_target_and_shows_the_host_badge() {
         let mut state = booted(160, 34);
         let effects = update(
@@ -3895,6 +3979,7 @@ mod tests {
             dragging: false,
             split_drag: None,
             broadcast: false,
+            remote_sessions: Vec::new(),
             tabs: vec![super::Tab {
                 panes,
                 active: 0,
