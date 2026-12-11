@@ -193,19 +193,20 @@ hyperlattice mux server connect-info --json
 hyperlattice mux --server tcp://host.example:7411 --token <token> attach build
 ``` The server also has one clipboard shared by every multiplexor session. `hyperlattice mux copy "text"` stores text (or standard input when no argument is given), `hyperlattice mux paste` writes it to standard output, and `hyperlattice mux paste --send --session <session>` types it into the focused pane. Programs running in panes can use OSC 52 clipboard sequences as well: copies update the same shared clipboard, and paste queries receive it in the requesting pane. The clipboard is intentionally selection-independent, so a copy made by one session or selection can be pasted anywhere else; payloads are capped at 8 MiB. `mux copy --clear` clears it.
 
-Named SSH hosts can be stored once and reused by mux commands:
+Named SSH or TCP/Tailscale hosts can be stored once and reused by mux commands:
 
 ```sh
 hyperlattice hosts add builder ssh://builder@example.com/127.0.0.1:7411
+hyperlattice hosts add tailnet-builder tcp://100.64.0.2:7411 --token <token>
 hyperlattice hosts ls --json
 hyperlattice hosts status builder
 hyperlattice mux --host builder ls
 hyperlattice hosts remove builder
 ```
 
-SSH transport authenticates with the local OpenSSH client. When no `--token` is provided, Hyperlattice securely reads the remote server's connection token through the same SSH account, starts the remote server on the configured loopback address when it is missing, and reuses short-lived OpenSSH control connections to avoid repeated handshake cost.
+SSH transport authenticates with the local OpenSSH client. TCP host tokens are stored in the owner-only hosts registry and can also come from `HYPERLATTICE_MUX_TOKEN`; use TCP only on a private or mesh network because the mux transport itself is not encrypted. When no `--token` is provided, Hyperlattice securely reads the remote server's connection token through the same SSH account, starts the remote server on the configured loopback address when it is missing, and reuses short-lived OpenSSH control connections to avoid repeated handshake cost.
 
-`hyperlattice nodes` probes the local daemon and every named SSH host concurrently, printing one table of online state, node identity, platform, sessions, panes, memory, round-trip latency, and endpoint. Use `--json` for automation, `--jobs` to bound concurrency, `--timeout` for slow networks, `--no-autostart` for read-only checks, and `--strict` when scripts should fail if any node is offline.
+`hyperlattice nodes` probes the local daemon and every named SSH host concurrently, printing one table of online state, node identity, platform, sessions, panes, memory, round-trip latency, and endpoint. Use `--json` for automation, `--jobs` to bound concurrency, `--timeout` for slow networks, `--no-autostart` for read-only checks, and `--strict` when scripts should fail if any node is offline. Each live probe updates an owner-only cache; `hyperlattice nodes --cached` prints the last known node topology immediately without contacting the network, which keeps offline machines visible in scripts and dashboards.
 
 On macOS, `hyperlattice daemon start` installs and starts a user launchd agent that keeps the local mux daemon running across client restarts. `daemon status`, `stop`, `restart`, and `uninstall` manage it, while `daemon run` keeps the same daemon in the foreground for debugging. The daemon accepts the same `--node-name` and `--node-tag` identity options as `mux server run`.
 

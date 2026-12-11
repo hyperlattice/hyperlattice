@@ -133,6 +133,8 @@ enum CliCommand {
         jobs: usize,
         #[arg(long, help = "Do not start missing mux servers while probing")]
         no_autostart: bool,
+        #[arg(long, help = "Read the last probe results without contacting nodes")]
+        cached: bool,
         #[arg(long, help = "Fail when any node is offline")]
         strict: bool,
     },
@@ -772,7 +774,11 @@ async fn run_cli(args: Args) -> Result<()> {
         }) => {
             let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
             if let Some(host) = connection.host.take() {
-                connection.server = Some(hosts::resolve(&paths, &host)?);
+                let remote = hosts::resolve(&paths, &host)?;
+                connection.server = Some(remote.endpoint);
+                if connection.token.is_none() {
+                    connection.token = remote.token;
+                }
             }
             return hl_mux::cli::run_mux(paths.data.join("mux"), command, connection).await;
         }
@@ -789,11 +795,12 @@ async fn run_cli(args: Args) -> Result<()> {
             timeout,
             jobs,
             no_autostart,
+            cached,
             strict,
         }) => {
             let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
             let timeout = hosts::parse_nodes_timeout(&timeout)?;
-            let reports = hosts::nodes(&paths, json, timeout, jobs, !no_autostart).await?;
+            let reports = hosts::nodes(&paths, json, timeout, jobs, !no_autostart, cached).await?;
             if strict && reports.iter().any(|report| !report.online) {
                 bail!("one or more mux nodes are offline");
             }

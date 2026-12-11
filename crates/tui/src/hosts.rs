@@ -14,12 +14,19 @@ use std::time::{Duration, Instant};
 pub struct RemoteHost {
     pub name: String,
     pub endpoint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
 }
 
 #[derive(Debug, Subcommand)]
 pub enum HostsCommand {
     #[command(about = "Register a named SSH mux host")]
-    Add { name: String, endpoint: String },
+    Add {
+        name: String,
+        endpoint: String,
+        #[arg(long, help = "Mux token for tcp:// hosts; stored owner-only")]
+        token: Option<String>,
+    },
     #[command(visible_alias = "list", about = "List named SSH mux hosts")]
     Ls {
         #[arg(long)]
@@ -73,14 +80,49 @@ fn save(paths: &Paths, hosts: &BTreeMap<String, RemoteHost>) -> Result<()> {
     Ok(())
 }
 
-pub fn resolve(paths: &Paths, name: &str) -> Result<String> {
+pub fn resolve(paths: &Paths, name: &str) -> Result<RemoteHost> {
     load(paths)?
         .get(name)
-        .map(|host| host.endpoint.clone())
+        .cloned()
         .ok_or_else(|| eyre!("remote host not found: {name}"))
 }
 
-#[derive(Clone, Debug, Serialize)]
+fn validate_host_endpoint(endpoint: &str) -> Result<()> {
+    if endpoint.starts_with("ssh://") {
+        return hl_mux::client::validate_ssh_endpoint(endpoint);
+    }
+    let Some(address) = endpoint.strip_prefix("tcp://") else {
+        bail!("host endpoints must use ssh:// or tcp://");
+    };
+    let valid = !address.is_empty()
+        && !address.contains('/')
+        && !address.bytes().any(|byte| byte.is_ascii_whitespace())
+        && address.rsplit_once(':').is_some_and(|(host, port)| {
+            !host.is_empty() && !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit())
+        });
+    if !valid {
+        bail!("invalid tcp mux endpoint; use tcp://host:port");
+    }
+    Ok(())
+}
+
+async fn connect_remote_host(host: &RemoteHost, autostart: bool) -> Result<MuxClient> {
+    if host.endpoint.starts_with("ssh://") {
+        return if autostart {
+            MuxClient::connect_ssh(&host.endpoint).await
+        } else {
+            MuxClient::connect_ssh_existing(&host.endpoint).await
+        };
+    }
+    let token = host
+        .token
+        .clone()
+        .or_else(|| std::env::var("HYPERLATTICE_MUX_TOKEN").ok())
+        .ok_or_else(|| eyre!("tcp host {} has no mux token", host.name))?;
+    MuxClient::connect(&host.endpoint, &token).await
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct NodeReport {
     pub name: String,
     pub endpoint: String,
@@ -91,14 +133,39 @@ pub struct NodeReport {
     pub memory_bytes: Option<u64>,
     pub rtt_ms: Option<f64>,
     pub error: Option<String>,
+    #[serde(default)]
+    pub cached: bool,
+    #[serde(default)]
+    pub probed_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 #[derive(Clone, Debug)]
 struct NodeTarget {
     index: usize,
     name: String,
-    endpoint: Option<String>,
+    host: Option<RemoteHost>,
     autostart: bool,
+}
+
+fn offline_report(
+    target: &NodeTarget,
+    endpoint: String,
+    rtt_ms: Option<f64>,
+    error: String,
+) -> NodeReport {
+    NodeReport {
+        name: target.name.clone(),
+        endpoint,
+        online: false,
+        node: None,
+        sessions: None,
+        panes: None,
+        memory_bytes: None,
+        rtt_ms,
+        error: Some(error),
+        cached: false,
+        probed_at: Some(chrono::Utc::now()),
+    }
 }
 
 async fn probe_node(
@@ -106,44 +173,51 @@ async fn probe_node(
     target: NodeTarget,
     timeout_duration: Duration,
 ) -> NodeReport {
-    let endpoint_label = target.endpoint.clone().unwrap_or_else(|| "local".into());
+    let endpoint_label = target
+        .host
+        .as_ref()
+        .map(|host| host.endpoint.clone())
+        .unwrap_or_else(|| "local".into());
+    let probe = probe_node_inner(root, target.clone(), timeout_duration);
+    match tokio::time::timeout(timeout_duration, probe).await {
+        Ok(report) => report,
+        Err(_) => offline_report(
+            &target,
+            endpoint_label,
+            None,
+            format!("timed out after {:.1}s", timeout_duration.as_secs_f64()),
+        ),
+    }
+}
+
+async fn probe_node_inner(
+    root: std::path::PathBuf,
+    target: NodeTarget,
+    timeout_duration: Duration,
+) -> NodeReport {
+    let endpoint_label = target
+        .host
+        .as_ref()
+        .map(|host| host.endpoint.clone())
+        .unwrap_or_else(|| "local".into());
     let connect = async {
-        match target.endpoint.as_deref() {
-            Some(endpoint) if target.autostart => MuxClient::connect_ssh(endpoint).await,
-            Some(endpoint) => MuxClient::connect_ssh_existing(endpoint).await,
+        match target.host.as_ref() {
+            Some(host) => connect_remote_host(host, target.autostart).await,
             None => MuxClient::connect_root(&root, target.autostart).await,
         }
     };
     let client = match tokio::time::timeout(timeout_duration, connect).await {
         Ok(Ok(client)) => client,
         Ok(Err(error)) => {
-            return NodeReport {
-                name: target.name,
-                endpoint: endpoint_label,
-                online: false,
-                node: None,
-                sessions: None,
-                panes: None,
-                memory_bytes: None,
-                rtt_ms: None,
-                error: Some(error.to_string()),
-            };
+            return offline_report(&target, endpoint_label, None, error.to_string());
         }
         Err(_) => {
-            return NodeReport {
-                name: target.name,
-                endpoint: endpoint_label,
-                online: false,
-                node: None,
-                sessions: None,
-                panes: None,
-                memory_bytes: None,
-                rtt_ms: None,
-                error: Some(format!(
-                    "timed out after {:.1}s",
-                    timeout_duration.as_secs_f64()
-                )),
-            };
+            return offline_report(
+                &target,
+                endpoint_label,
+                None,
+                format!("timed out after {:.1}s", timeout_duration.as_secs_f64()),
+            );
         }
     };
     let started = Instant::now();
@@ -161,43 +235,22 @@ async fn probe_node(
             memory_bytes: status.memory_bytes,
             rtt_ms: Some(rtt_ms),
             error: None,
+            cached: false,
+            probed_at: Some(chrono::Utc::now()),
         },
-        Ok(Ok(_)) => NodeReport {
-            name: target.name,
-            endpoint: endpoint_label,
-            online: false,
-            node: None,
-            sessions: None,
-            panes: None,
-            memory_bytes: None,
-            rtt_ms: Some(rtt_ms),
-            error: Some("unexpected mux response".into()),
-        },
-        Ok(Err(error)) => NodeReport {
-            name: target.name,
-            endpoint: endpoint_label,
-            online: false,
-            node: None,
-            sessions: None,
-            panes: None,
-            memory_bytes: None,
-            rtt_ms: Some(rtt_ms),
-            error: Some(error.to_string()),
-        },
-        Err(_) => NodeReport {
-            name: target.name,
-            endpoint: endpoint_label,
-            online: false,
-            node: None,
-            sessions: None,
-            panes: None,
-            memory_bytes: None,
-            rtt_ms: Some(rtt_ms),
-            error: Some(format!(
-                "timed out after {:.1}s",
-                timeout_duration.as_secs_f64()
-            )),
-        },
+        Ok(Ok(_)) => offline_report(
+            &target,
+            endpoint_label,
+            Some(rtt_ms),
+            "unexpected mux response".into(),
+        ),
+        Ok(Err(error)) => offline_report(&target, endpoint_label, Some(rtt_ms), error.to_string()),
+        Err(_) => offline_report(
+            &target,
+            endpoint_label,
+            Some(rtt_ms),
+            format!("timed out after {:.1}s", timeout_duration.as_secs_f64()),
+        ),
     }
 }
 
@@ -241,18 +294,106 @@ fn platform_text(report: &NodeReport) -> String {
         .map_or_else(|| "-".into(), |node| format!("{}/{}", node.os, node.arch))
 }
 
+fn age_text(probed_at: Option<chrono::DateTime<chrono::Utc>>) -> String {
+    let Some(probed_at) = probed_at else {
+        return "-".into();
+    };
+    let seconds = (chrono::Utc::now() - probed_at).num_seconds().max(0);
+    if seconds < 5 {
+        "now".into()
+    } else if seconds < 60 {
+        format!("{seconds}s")
+    } else if seconds < 3_600 {
+        format!("{}m", seconds / 60)
+    } else if seconds < 86_400 {
+        format!("{}h", seconds / 3_600)
+    } else {
+        format!("{}d", seconds / 86_400)
+    }
+}
+
+fn print_node_reports(reports: &[NodeReport], json: bool) -> Result<()> {
+    if json {
+        println!("{}", serde_json::to_string_pretty(&reports)?);
+        return Ok(());
+    }
+    println!("NAME\tSTATUS\tNODE\tPLATFORM\tSESSIONS\tPANES\tMEMORY\tRTT\tAGE\tENDPOINT");
+    for report in reports {
+        println!(
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            report.name,
+            if report.cached {
+                "cached"
+            } else if report.online {
+                "online"
+            } else {
+                "offline"
+            },
+            node_text(report),
+            platform_text(report),
+            report
+                .sessions
+                .map_or_else(|| "-".into(), |n| n.to_string()),
+            report.panes.map_or_else(|| "-".into(), |n| n.to_string()),
+            memory_text(report.memory_bytes),
+            report
+                .rtt_ms
+                .map_or_else(|| "-".into(), |rtt| format!("{rtt:.1}ms")),
+            age_text(report.probed_at),
+            report.endpoint,
+        );
+        if let Some(error) = &report.error {
+            println!("  error: {error}");
+        }
+    }
+    Ok(())
+}
+
+fn node_cache_file(paths: &Paths) -> std::path::PathBuf {
+    paths.data.join("node-cache.json")
+}
+
+fn write_node_cache(paths: &Paths, reports: &[NodeReport]) -> Result<()> {
+    std::fs::create_dir_all(&paths.data)?;
+    let bytes = serde_json::to_vec_pretty(reports)?;
+    let tmp = paths.data.join("node-cache.json.tmp");
+    std::fs::write(&tmp, bytes)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+    }
+    std::fs::rename(tmp, node_cache_file(paths))?;
+    Ok(())
+}
+
+fn cached_nodes(paths: &Paths, json: bool) -> Result<Vec<NodeReport>> {
+    let bytes = std::fs::read(node_cache_file(paths))
+        .map_err(|_| eyre!("no cached node reports; run `hyperlattice nodes` first"))?;
+    let mut reports: Vec<NodeReport> = serde_json::from_slice(&bytes)?;
+    for report in &mut reports {
+        report.cached = true;
+    }
+    print_node_reports(&reports, json)?;
+    Ok(reports)
+}
+
 pub async fn nodes(
     paths: &Paths,
     json: bool,
     timeout: Duration,
     jobs: usize,
     autostart: bool,
+    cached: bool,
 ) -> Result<Vec<NodeReport>> {
+    if cached {
+        return cached_nodes(paths, json);
+    }
     let jobs = jobs.clamp(1, 64);
     let mut targets = vec![NodeTarget {
         index: 0,
         name: "local".into(),
-        endpoint: None,
+        host: None,
         autostart,
     }];
     targets.extend(
@@ -261,8 +402,8 @@ pub async fn nodes(
             .enumerate()
             .map(|(offset, host)| NodeTarget {
                 index: offset + 1,
-                name: host.name,
-                endpoint: Some(host.endpoint),
+                name: host.name.clone(),
+                host: Some(host),
                 autostart,
             }),
     );
@@ -288,42 +429,25 @@ pub async fn nodes(
     }
     reports.sort_by_key(|(index, _)| *index);
     let reports: Vec<_> = reports.into_iter().map(|(_, report)| report).collect();
-    if json {
-        println!("{}", serde_json::to_string_pretty(&reports)?);
-    } else {
-        println!("NAME\tSTATUS\tNODE\tPLATFORM\tSESSIONS\tPANES\tMEMORY\tRTT\tENDPOINT");
-        for report in &reports {
-            println!(
-                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
-                report.name,
-                if report.online { "online" } else { "offline" },
-                node_text(report),
-                platform_text(report),
-                report
-                    .sessions
-                    .map_or_else(|| "-".into(), |n| n.to_string()),
-                report.panes.map_or_else(|| "-".into(), |n| n.to_string()),
-                memory_text(report.memory_bytes),
-                report
-                    .rtt_ms
-                    .map_or_else(|| "-".into(), |rtt| format!("{rtt:.1}ms")),
-                report.endpoint,
-            );
-            if let Some(error) = &report.error {
-                println!("  error: {error}");
-            }
-        }
-    }
+    let _ = write_node_cache(paths, &reports);
+    print_node_reports(&reports, json)?;
     Ok(reports)
 }
 
 pub async fn run(paths: &Paths, command: HostsCommand) -> Result<()> {
     match command {
-        HostsCommand::Add { name, endpoint } => {
+        HostsCommand::Add {
+            name,
+            endpoint,
+            token,
+        } => {
             if !valid_name(&name) {
                 bail!("host names may use ASCII letters, digits, '.', '_' and '-' only");
             }
-            hl_mux::client::validate_ssh_endpoint(&endpoint)?;
+            validate_host_endpoint(&endpoint)?;
+            if endpoint.starts_with("tcp://") && token.as_deref().is_none_or(str::is_empty) {
+                bail!("tcp hosts need --token or HYPERLATTICE_MUX_TOKEN");
+            }
             let mut hosts = load(paths)?;
             if hosts.contains_key(&name) {
                 bail!("remote host already exists: {name}");
@@ -333,6 +457,7 @@ pub async fn run(paths: &Paths, command: HostsCommand) -> Result<()> {
                 RemoteHost {
                     name: name.clone(),
                     endpoint,
+                    token: token.filter(|token| !token.is_empty()),
                 },
             );
             save(paths, &hosts)?;
@@ -341,7 +466,18 @@ pub async fn run(paths: &Paths, command: HostsCommand) -> Result<()> {
         HostsCommand::Ls { json } => {
             let hosts: Vec<_> = load(paths)?.into_values().collect();
             if json {
-                println!("{}", serde_json::to_string_pretty(&hosts)?);
+                let public: Vec<_> = hosts
+                    .iter()
+                    .map(|host| {
+                        serde_json::json!({
+                            "name": host.name,
+                            "endpoint": host.endpoint,
+                            "transport": if host.endpoint.starts_with("ssh://") { "ssh" } else { "tcp" },
+                            "token_configured": host.token.is_some(),
+                        })
+                    })
+                    .collect();
+                println!("{}", serde_json::to_string_pretty(&public)?);
             } else {
                 println!("NAME\tENDPOINT");
                 for host in hosts {
@@ -350,8 +486,8 @@ pub async fn run(paths: &Paths, command: HostsCommand) -> Result<()> {
             }
         }
         HostsCommand::Status { name } => {
-            let endpoint = resolve(paths, &name)?;
-            let client = MuxClient::connect_ssh_existing(&endpoint).await?;
+            let host = resolve(paths, &name)?;
+            let client = connect_remote_host(&host, false).await?;
             let Response::ServerStatus(status) = client.request(Request::ServerStatus).await?
             else {
                 bail!("unexpected remote mux response");
@@ -391,11 +527,24 @@ mod tests {
             RemoteHost {
                 name: "builder".into(),
                 endpoint: "ssh://builder@example.com/127.0.0.1:7411".into(),
+                token: None,
+            },
+        );
+        hosts.insert(
+            "tailscale-builder".to_owned(),
+            RemoteHost {
+                name: "tailscale-builder".into(),
+                endpoint: "tcp://100.64.0.2:7411".into(),
+                token: Some("secret-token".into()),
             },
         );
         save(&paths, &hosts).unwrap();
         let loaded = load(&paths).unwrap();
         assert_eq!(loaded["builder"].endpoint, hosts["builder"].endpoint);
+        assert_eq!(
+            loaded["tailscale-builder"].token.as_deref(),
+            Some("secret-token")
+        );
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
@@ -423,6 +572,7 @@ mod tests {
             HostsCommand::Add {
                 name: "builder".into(),
                 endpoint: "ssh://builder@example.com:2222/127.0.0.1:7411".into(),
+                token: None,
             },
         )
         .await
@@ -433,14 +583,41 @@ mod tests {
                 HostsCommand::Add {
                     name: "builder".into(),
                     endpoint: "ssh://builder@example.com".into(),
+                    token: None,
                 },
             )
             .await
             .is_err()
         );
         assert_eq!(
-            resolve(&paths, "builder").unwrap(),
+            resolve(&paths, "builder").unwrap().endpoint,
             "ssh://builder@example.com:2222/127.0.0.1:7411"
+        );
+        assert!(
+            run(
+                &paths,
+                HostsCommand::Add {
+                    name: "tailnet".into(),
+                    endpoint: "tcp://100.64.0.2:7411".into(),
+                    token: None,
+                },
+            )
+            .await
+            .is_err()
+        );
+        run(
+            &paths,
+            HostsCommand::Add {
+                name: "tailnet".into(),
+                endpoint: "tcp://100.64.0.2:7411".into(),
+                token: Some("secret-token".into()),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            resolve(&paths, "tailnet").unwrap().token.as_deref(),
+            Some("secret-token")
         );
         run(
             &paths,

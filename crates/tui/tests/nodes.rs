@@ -67,6 +67,48 @@ fn nodes_and_daemon_status_report_the_local_node() {
         format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH)
     );
 
+    let server: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&server_file).unwrap()).unwrap();
+    let endpoint = server["endpoint"].as_str().unwrap();
+    let token = server["token"].as_str().unwrap();
+    let add = hyperlattice(
+        home.path(),
+        &["hosts", "add", "builder", endpoint, "--token", token],
+    );
+    assert!(
+        add.status.success(),
+        "hosts add failed: {}",
+        String::from_utf8_lossy(&add.stderr)
+    );
+    let nodes = hyperlattice(home.path(), &["nodes", "--json", "--no-autostart"]);
+    assert!(
+        nodes.status.success(),
+        "nodes with tcp host failed: {}",
+        String::from_utf8_lossy(&nodes.stderr)
+    );
+    let rows: serde_json::Value = serde_json::from_slice(&nodes.stdout).unwrap();
+    assert_eq!(rows.as_array().unwrap().len(), 2);
+    assert_eq!(rows[1]["name"], "builder");
+    assert_eq!(rows[1]["online"], true);
+    assert_eq!(rows[1]["node"]["name"], "integration-mac");
+    let list = hyperlattice(home.path(), &["hosts", "ls", "--json"]);
+    assert!(list.status.success());
+    assert!(!String::from_utf8_lossy(&list.stdout).contains(token));
+    let public: serde_json::Value = serde_json::from_slice(&list.stdout).unwrap();
+    assert_eq!(public[0]["token_configured"], true);
+
     daemon.kill().unwrap();
     let _ = daemon.wait();
+
+    let cached = hyperlattice(home.path(), &["nodes", "--cached", "--json"]);
+    assert!(
+        cached.status.success(),
+        "cached nodes failed: {}",
+        String::from_utf8_lossy(&cached.stderr)
+    );
+    let rows: serde_json::Value = serde_json::from_slice(&cached.stdout).unwrap();
+    assert_eq!(rows.as_array().unwrap().len(), 2);
+    assert_eq!(rows[0]["cached"], true);
+    assert_eq!(rows[0]["node"]["name"], "integration-mac");
+    assert!(rows[0]["probed_at"].is_string());
 }
