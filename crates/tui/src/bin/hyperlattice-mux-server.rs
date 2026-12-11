@@ -31,6 +31,8 @@ async fn main() -> eyre::Result<()> {
                     .parse()
                     .map_err(|_| eyre::eyre!("invalid --port"))?;
             }
+        } else if arg == "--tailscale-auth" {
+            listen.tailscale_auth = true;
         } else if arg == "--node-name" {
             node.name = args
                 .next()

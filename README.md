@@ -199,17 +199,23 @@ Named SSH or TCP/Tailscale hosts can be stored once and reused by mux commands:
 ```sh
 hyperlattice hosts add builder ssh://builder@example.com/127.0.0.1:7411
 hyperlattice hosts add tailnet-builder tcp://100.64.0.2:7411 --token <token>
+hyperlattice hosts add tailscale-builder tcp://100.64.0.3:7411 --tailscale
+hyperlattice hosts discover --online
 hyperlattice hosts ls --json
 hyperlattice hosts status builder
 hyperlattice mux --host builder ls
 hyperlattice hosts remove builder
 ```
 
+`hyperlattice hosts discover` reads `tailscale status --json` and prints Tailscale peer names, platforms, mesh IP addresses, and suggested `tcp://<ip>:7411` endpoints; use `--online` to omit offline peers. Discovery never stores credentials or modifies the registry, so registering a peer remains an explicit `hosts add` decision.
+
+A daemon started with `hyperlattice daemon start --host 0.0.0.0 --port 7411 --tailscale-auth` (or the equivalent `mux server run` flags) can authenticate direct Tailscale peers with `tailscale whois` instead of a copied mux token. The non-loopback host and fixed port are required for peers to reach the conventional `tcp://<tailscale-ip>:7411` endpoint. This is opt-in because any reachable peer in the tailnet can control that mux; use Tailscale ACLs to restrict access. On the client, register the peer with `hosts add NAME tcp://100.x.y.z:7411 --tailscale`; token-based TCP registration remains unchanged.
+
 SSH transport authenticates with the local OpenSSH client. TCP host tokens are stored in the owner-only hosts registry and can also come from `HYPERLATTICE_MUX_TOKEN`; use TCP only on a private or mesh network because the mux transport itself is not encrypted. When no `--token` is provided, Hyperlattice securely reads the remote server's connection token through the same SSH account, starts the remote server on the configured loopback address when it is missing, and reuses short-lived OpenSSH control connections to avoid repeated handshake cost.
 
 `hyperlattice nodes` probes the local daemon and every named SSH/TCP host concurrently, printing one table of online state, node identity, platform, sessions, panes, memory, round-trip latency, and endpoint. Use `--json` for automation, `--jobs` to bound concurrency, `--timeout` for slow networks, `--no-autostart` for read-only checks, and `--strict` when scripts should fail if any node is offline. Each live probe updates an owner-only cache; `hyperlattice nodes --cached` prints the last known node topology immediately without contacting the network, which keeps offline machines visible in scripts and dashboards.
 
-On macOS, `hyperlattice daemon start` installs and starts a user launchd agent that keeps the local mux daemon running across client restarts. `daemon status`, `stop`, `restart`, and `uninstall` manage it, while `daemon run` keeps the same daemon in the foreground for debugging. `daemon doctor` checks server reachability, stable node identity, owner-only state-file permissions, network exposure, memory reporting, and launchd health; `daemon logs` prints bounded recent launchd output without loading the whole log. The daemon accepts the same `--node-name` and `--node-tag` identity options as `mux server run`.
+On macOS, `hyperlattice daemon start` installs and starts a user launchd agent that keeps the local mux daemon running across client restarts. `daemon status`, `stop`, `restart`, and `uninstall` manage it, while `daemon run` keeps the same daemon in the foreground for debugging. `daemon doctor` checks server reachability, stable node identity, owner-only state-file permissions, network exposure, memory reporting, and launchd health; `--fix` repairs unsafe state-file permissions and removes server state for a dead pid when possible. `daemon logs` prints bounded recent launchd output without loading the whole log, while startup and `daemon rotate-logs` keep one previous generation after a log exceeds 1 MiB. The daemon accepts the same `--node-name` and `--node-tag` identity options as `mux server run`.
 
 `HYPERLATTICE_MUX_ENDPOINT` and `HYPERLATTICE_MUX_TOKEN` can replace the two flags for scripts. The token authenticates clients, but the mux transport is not encrypted; use a private network or SSH transport when crossing an untrusted network. `ssh://[user@]host[:ssh-port][/remote-address:remote-port]` connects through the OpenSSH client using key or agent authentication; omit the path for the conventional `127.0.0.1:7411` remote address, for example `--server ssh://builder@example.com/127.0.0.1:7411`. Reused SSH connections automatically create a loopback-only local forward and cache the discovered mux token in an owner-only file so later commands avoid another SSH process.
 

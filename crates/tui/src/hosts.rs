@@ -20,22 +20,34 @@ pub struct RemoteHost {
 
 #[derive(Debug, Subcommand)]
 pub enum HostsCommand {
-    #[command(about = "Register a named SSH mux host")]
+    #[command(about = "Register a named SSH or TCP mux host")]
     Add {
         name: String,
         endpoint: String,
         #[arg(long, help = "Mux token for tcp:// hosts; stored owner-only")]
         token: Option<String>,
+        #[arg(
+            long,
+            help = "Allow tokenless tcp:// access through the peer's Tailscale whois authentication"
+        )]
+        tailscale: bool,
     },
-    #[command(visible_alias = "list", about = "List named SSH mux hosts")]
+    #[command(visible_alias = "list", about = "List named SSH or TCP mux hosts")]
     Ls {
         #[arg(long)]
         json: bool,
     },
     #[command(about = "Check a named host's remote mux server")]
     Status { name: String },
-    #[command(about = "Remove a named SSH mux host")]
+    #[command(about = "Remove a named SSH or TCP mux host")]
     Remove { name: String },
+    #[command(about = "Discover Tailscale peers that may run mux daemons")]
+    Discover {
+        #[arg(long)]
+        json: bool,
+        #[arg(long, help = "Only show peers currently online")]
+        online: bool,
+    },
 }
 
 fn hosts_file(paths: &Paths) -> std::path::PathBuf {
@@ -118,7 +130,7 @@ pub(crate) async fn connect_remote_host(host: &RemoteHost, autostart: bool) -> R
         .token
         .clone()
         .or_else(|| std::env::var("HYPERLATTICE_MUX_TOKEN").ok())
-        .ok_or_else(|| eyre!("tcp host {} has no mux token", host.name))?;
+        .unwrap_or_default();
     MuxClient::connect(&host.endpoint, &token).await
 }
 
@@ -355,7 +367,7 @@ fn node_cache_file(paths: &Paths) -> std::path::PathBuf {
 
 fn write_node_cache(paths: &Paths, reports: &[NodeReport]) -> Result<()> {
     std::fs::create_dir_all(&paths.data)?;
-    let bytes = serde_json::to_vec_pretty(reports)?;
+    let bytes = serde_json::to_vec(reports)?;
     let tmp = paths.data.join("node-cache.json.tmp");
     std::fs::write(&tmp, bytes)?;
     #[cfg(unix)]
@@ -376,6 +388,167 @@ fn cached_nodes(paths: &Paths, json: bool) -> Result<Vec<NodeReport>> {
     }
     print_node_reports(&reports, json)?;
     Ok(reports)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct TailscalePeer {
+    pub name: String,
+    pub registry_name: String,
+    pub dns_name: Option<String>,
+    pub os: Option<String>,
+    pub online: bool,
+    pub ips: Vec<String>,
+    pub tags: Vec<String>,
+    pub suggested_endpoint: Option<String>,
+}
+
+fn registry_name(raw: &str) -> String {
+    let mut output = String::new();
+    let mut last_dash = false;
+    for byte in raw.bytes().map(|byte| byte.to_ascii_lowercase()) {
+        let valid = byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-');
+        let byte = if valid { byte } else { b'-' };
+        if byte == b'-' {
+            if output.is_empty() || last_dash {
+                continue;
+            }
+            last_dash = true;
+        } else {
+            last_dash = false;
+        }
+        if output.len() < 64 {
+            output.push(byte as char);
+        }
+    }
+    while output.ends_with('-') {
+        output.pop();
+    }
+    if output.is_empty() {
+        "tailscale-peer".into()
+    } else {
+        output
+    }
+}
+
+pub fn parse_tailscale_status(bytes: &[u8]) -> Result<Vec<TailscalePeer>> {
+    let value: serde_json::Value = serde_json::from_slice(bytes)?;
+    let mut peers = Vec::new();
+    if let Some(entries) = value.get("Peer").and_then(|peer| peer.as_object()) {
+        for peer in entries.values() {
+            let dns_name = peer
+                .get("DNSName")
+                .and_then(|name| name.as_str())
+                .map(|name| name.trim_end_matches('.').to_owned())
+                .filter(|name| !name.is_empty());
+            let host_name = peer
+                .get("HostName")
+                .and_then(|name| name.as_str())
+                .filter(|name| !name.is_empty());
+            let name = host_name
+                .or(dns_name.as_deref())
+                .unwrap_or("tailscale-peer")
+                .to_owned();
+            let ips: Vec<String> = peer
+                .get("TailscaleIPs")
+                .and_then(|ips| ips.as_array())
+                .map(|ips| {
+                    ips.iter()
+                        .filter_map(|ip| ip.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let suggested_endpoint = ips
+                .iter()
+                .find(|ip| ip.parse::<std::net::Ipv4Addr>().is_ok())
+                .or(ips.first())
+                .map(|ip| format!("tcp://{ip}:7411"));
+            peers.push(TailscalePeer {
+                registry_name: registry_name(&name),
+                name,
+                dns_name,
+                os: peer.get("OS").and_then(|os| os.as_str()).map(str::to_owned),
+                online: peer
+                    .get("Online")
+                    .and_then(|online| online.as_bool())
+                    .unwrap_or(false),
+                ips,
+                tags: peer
+                    .get("Tags")
+                    .and_then(|tags| tags.as_array())
+                    .map(|tags| {
+                        tags.iter()
+                            .filter_map(|tag| tag.as_str().map(str::to_owned))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                suggested_endpoint,
+            });
+        }
+    }
+    peers.sort_by(|left, right| left.registry_name.cmp(&right.registry_name));
+    Ok(peers)
+}
+
+fn tailscale_binary() -> std::path::PathBuf {
+    for candidate in [
+        "/opt/homebrew/bin/tailscale",
+        "/usr/local/bin/tailscale",
+        "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+    ] {
+        let path = std::path::PathBuf::from(candidate);
+        if path.exists() {
+            return path;
+        }
+    }
+    "tailscale".into()
+}
+
+fn discover_tailscale(json: bool, online_only: bool) -> Result<()> {
+    let binary = tailscale_binary();
+    let output = std::process::Command::new(&binary)
+        .args(["status", "--json"])
+        .output()
+        .map_err(|error| {
+            eyre!(
+                "could not run `{} status --json`: {error}. Install Tailscale or put tailscale in PATH",
+                binary.display()
+            )
+        })?;
+    if !output.status.success() {
+        bail!(
+            "tailscale status failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    let mut peers = parse_tailscale_status(&output.stdout)?;
+    if online_only {
+        peers.retain(|peer| peer.online);
+    }
+    if json {
+        println!("{}", serde_json::to_string_pretty(&peers)?);
+        return Ok(());
+    }
+    println!("NAME	STATUS	OS	TAILSCALE IPS	SUGGESTED ENDPOINT");
+    for peer in &peers {
+        println!(
+            "{}	{}	{}	{}	{}",
+            peer.registry_name,
+            if peer.online { "online" } else { "offline" },
+            peer.os.as_deref().unwrap_or("-"),
+            if peer.ips.is_empty() {
+                "-".into()
+            } else {
+                peer.ips.join(",")
+            },
+            peer.suggested_endpoint.as_deref().unwrap_or("-"),
+        );
+    }
+    if !peers.is_empty() {
+        println!(
+            "Register a peer with `hyperlattice hosts add NAME ENDPOINT --token TOKEN`, or `--tailscale` when that peer uses --tailscale-auth."
+        );
+    }
+    Ok(())
 }
 
 pub async fn nodes(
@@ -440,13 +613,17 @@ pub async fn run(paths: &Paths, command: HostsCommand) -> Result<()> {
             name,
             endpoint,
             token,
+            tailscale,
         } => {
             if !valid_name(&name) {
                 bail!("host names may use ASCII letters, digits, '.', '_' and '-' only");
             }
             validate_host_endpoint(&endpoint)?;
-            if endpoint.starts_with("tcp://") && token.as_deref().is_none_or(str::is_empty) {
-                bail!("tcp hosts need --token or HYPERLATTICE_MUX_TOKEN");
+            if endpoint.starts_with("tcp://")
+                && token.as_deref().is_none_or(str::is_empty)
+                && !tailscale
+            {
+                bail!("tcp hosts need --token, HYPERLATTICE_MUX_TOKEN, or --tailscale");
             }
             let mut hosts = load(paths)?;
             if hosts.contains_key(&name) {
@@ -505,6 +682,7 @@ pub async fn run(paths: &Paths, command: HostsCommand) -> Result<()> {
             save(paths, &hosts)?;
             println!("removed {name}");
         }
+        HostsCommand::Discover { json, online } => discover_tailscale(json, online)?,
     }
     Ok(())
 }
@@ -573,6 +751,7 @@ mod tests {
                 name: "builder".into(),
                 endpoint: "ssh://builder@example.com:2222/127.0.0.1:7411".into(),
                 token: None,
+                tailscale: false,
             },
         )
         .await
@@ -584,6 +763,7 @@ mod tests {
                     name: "builder".into(),
                     endpoint: "ssh://builder@example.com".into(),
                     token: None,
+                    tailscale: false,
                 },
             )
             .await
@@ -600,6 +780,7 @@ mod tests {
                     name: "tailnet".into(),
                     endpoint: "tcp://100.64.0.2:7411".into(),
                     token: None,
+                    tailscale: false,
                 },
             )
             .await
@@ -611,6 +792,7 @@ mod tests {
                 name: "tailnet".into(),
                 endpoint: "tcp://100.64.0.2:7411".into(),
                 token: Some("secret-token".into()),
+                tailscale: false,
             },
         )
         .await
@@ -621,6 +803,18 @@ mod tests {
         );
         run(
             &paths,
+            HostsCommand::Add {
+                name: "tailscale-peer".into(),
+                endpoint: "tcp://100.64.0.3:7411".into(),
+                token: None,
+                tailscale: true,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(resolve(&paths, "tailscale-peer").unwrap().token, None,);
+        run(
+            &paths,
             HostsCommand::Remove {
                 name: "builder".into(),
             },
@@ -628,5 +822,47 @@ mod tests {
         .await
         .unwrap();
         assert!(resolve(&paths, "builder").is_err());
+    }
+
+    #[test]
+    fn tailscale_status_parses_peer_candidates() {
+        let sample = br#"{
+            "Peer": {
+                "nodekey:one": {
+                    "HostName": "Workbox 2",
+                    "DNSName": "workbox-2.tailnet.ts.net.",
+                    "OS": "macos",
+                    "Online": true,
+                    "TailscaleIPs": ["100.64.0.2", "fd7a:115c:a1e0::2"],
+                    "Tags": ["tag:server"]
+                },
+                "nodekey:two": {
+                    "HostName": "builder",
+                    "DNSName": "builder.tailnet.ts.net.",
+                    "OS": "linux",
+                    "Online": false,
+                    "TailscaleIPs": ["100.64.0.3"]
+                }
+            }
+        }"#;
+        let peers = parse_tailscale_status(sample).unwrap();
+        assert_eq!(peers.len(), 2);
+        assert_eq!(peers[0].registry_name, "builder");
+        assert!(!peers[0].online);
+        assert_eq!(peers[1].registry_name, "workbox-2");
+        assert_eq!(peers[1].os.as_deref(), Some("macos"));
+        assert_eq!(
+            peers[1].suggested_endpoint.as_deref(),
+            Some("tcp://100.64.0.2:7411")
+        );
+        assert_eq!(peers[1].tags, vec!["tag:server"]);
+    }
+
+    #[test]
+    fn tailscale_registry_names_are_valid_and_bounded() {
+        assert_eq!(registry_name("Workbox 2"), "workbox-2");
+        assert_eq!(registry_name("---"), "tailscale-peer");
+        assert!(valid_name(&registry_name("a very/long host name")));
+        assert!(registry_name(&"x".repeat(200)).len() <= 64);
     }
 }

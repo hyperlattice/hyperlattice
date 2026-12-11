@@ -628,6 +628,11 @@ pub enum ServerCommand {
         host: IpAddr,
         #[arg(long, default_value_t = 0)]
         port: u16,
+        #[arg(
+            long,
+            help = "Allow Tailscale peers on this tailnet to authenticate with whois instead of a token"
+        )]
+        tailscale_auth: bool,
         #[arg(long, help = "Human-friendly name advertised by this mux node")]
         node_name: Option<String>,
         #[arg(long, help = "Capability tag advertised by this mux node; repeatable")]
@@ -638,6 +643,11 @@ pub enum ServerCommand {
         host: IpAddr,
         #[arg(long, default_value_t = 0)]
         port: u16,
+        #[arg(
+            long,
+            help = "Allow Tailscale peers on this tailnet to authenticate with whois instead of a token"
+        )]
+        tailscale_auth: bool,
         #[arg(long, help = "Human-friendly name advertised by this mux node")]
         node_name: Option<String>,
         #[arg(long, help = "Capability tag advertised by this mux node; repeatable")]
@@ -663,17 +673,27 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand, connection: ConnectionA
                 scrollback,
                 host,
                 port,
+                tailscale_auth,
                 node_name,
                 node_tag,
             },
     } = command
     {
         let root = server_root.unwrap_or(root);
-        let listen = ListenOptions { host, port };
+        let listen = ListenOptions {
+            host,
+            port,
+            tailscale_auth,
+        };
+        let node = NodeOptions {
+            name: node_name,
+            tags: node_tag,
+        };
         #[cfg(unix)]
         if server_executable_is_companion() {
             use std::os::unix::process::CommandExt as _;
-            let error = std::process::Command::new(server_executable())
+            let mut command = std::process::Command::new(server_executable());
+            command
                 .arg("--root")
                 .arg(&root)
                 .arg("--scrollback")
@@ -681,14 +701,19 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand, connection: ConnectionA
                 .arg("--host")
                 .arg(host.to_string())
                 .arg("--port")
-                .arg(port.to_string())
-                .exec();
+                .arg(port.to_string());
+            if tailscale_auth {
+                command.arg("--tailscale-auth");
+            }
+            if let Some(name) = &node.name {
+                command.arg("--node-name").arg(name);
+            }
+            for tag in &node.tags {
+                command.arg("--node-tag").arg(tag);
+            }
+            let error = command.exec();
             return Err(error.into());
         }
-        let node = NodeOptions {
-            name: node_name,
-            tags: node_tag,
-        };
         return run_server_with_node(root, scrollback, listen, node).await;
     }
     if let MuxCommand::Server {
@@ -696,6 +721,7 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand, connection: ConnectionA
             ServerCommand::Start {
                 host,
                 port,
+                tailscale_auth,
                 node_name,
                 node_tag,
             },
@@ -705,7 +731,16 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand, connection: ConnectionA
             name: node_name,
             tags: node_tag,
         };
-        start_detached_with_node(&root, ListenOptions { host, port }, node).await?;
+        start_detached_with_node(
+            &root,
+            ListenOptions {
+                host,
+                port,
+                tailscale_auth,
+            },
+            node,
+        )
+        .await?;
         return Ok(());
     }
     let autostart = !matches!(

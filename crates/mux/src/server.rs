@@ -220,6 +220,7 @@ fn load_session_records(root: &Path) -> Vec<StoredSessionFile> {
 pub struct ListenOptions {
     pub host: std::net::IpAddr,
     pub port: u16,
+    pub tailscale_auth: bool,
 }
 
 impl Default for ListenOptions {
@@ -227,6 +228,7 @@ impl Default for ListenOptions {
         Self {
             host: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
             port: 0,
+            tailscale_auth: false,
         }
     }
 }
@@ -438,12 +440,15 @@ async fn run_server_with_node_and_idle_timeout(
     };
     let state = Arc::new(ServerState::new(
         root.clone(),
-        endpoint,
-        file.token.clone(),
-        scrollback,
-        file.started,
-        node,
-        idle_timeout,
+        ServerStateOptions {
+            endpoint,
+            token: file.token.clone(),
+            scrollback,
+            started: file.started,
+            node,
+            tailscale_auth: listen.tailscale_auth,
+            idle_timeout,
+        },
     ));
     restore_sessions(&state);
     spawn_session_store_worker(Arc::clone(&state));
@@ -458,13 +463,14 @@ async fn run_server_with_node_and_idle_timeout(
         let _ = std::fs::remove_file(server_file(&shutdown_root));
         drop(accept_state);
     });
+    let tailscale_auth = listen.tailscale_auth;
     loop {
         tokio::select! {
             accepted = listener.accept() => {
                 let (stream, _) = accepted?;
                 let state = Arc::clone(&state);
                 tokio::spawn(async move {
-                    if let Err(error) = handle_connection(stream, state).await {
+                    if let Err(error) = handle_connection(stream, state, tailscale_auth).await {
                         tracingless_eprintln(format_args!("mux client error: {error}\n"));
                     }
                 });
@@ -571,6 +577,9 @@ pub async fn start_detached_with_node(
         .arg(listen.host.to_string())
         .arg("--port")
         .arg(listen.port.to_string());
+    if listen.tailscale_auth {
+        command.arg("--tailscale-auth");
+    }
     if let Some(name) = node.name {
         command.arg("--node-name").arg(name);
     }
@@ -2062,6 +2071,16 @@ impl Inner {
     }
 }
 
+struct ServerStateOptions {
+    endpoint: String,
+    token: String,
+    scrollback: usize,
+    started: chrono::DateTime<chrono::Utc>,
+    node: NodeInfo,
+    tailscale_auth: bool,
+    idle_timeout: Duration,
+}
+
 pub struct ServerState {
     root: PathBuf,
     node: NodeInfo,
@@ -2072,6 +2091,7 @@ pub struct ServerState {
     shutdown: Arc<Notify>,
     endpoint: String,
     token: String,
+    tailscale_auth: bool,
     scrollback: usize,
     started: chrono::DateTime<chrono::Utc>,
     clipboard: SharedClipboard,
@@ -2292,20 +2312,12 @@ fn configured_idle_timeout() -> Duration {
 }
 
 impl ServerState {
-    fn new(
-        root: PathBuf,
-        endpoint: String,
-        token: String,
-        scrollback: usize,
-        started: chrono::DateTime<chrono::Utc>,
-        node: NodeInfo,
-        idle_timeout: Duration,
-    ) -> Self {
+    fn new(root: PathBuf, options: ServerStateOptions) -> Self {
         let (events, _) = broadcast::channel(1024);
         let automations = load_automations(&root);
         Self {
             root,
-            node,
+            node: options.node,
             inner: RwLock::new(Inner {
                 sessions: HashMap::new(),
                 session_target_index: SessionTargetIndex::default(),
@@ -2319,17 +2331,18 @@ impl ServerState {
             automation_inflight: Arc::new(AtomicUsize::new(0)),
             events,
             shutdown: Arc::new(Notify::new()),
-            endpoint,
-            token,
-            scrollback,
-            started,
+            endpoint: options.endpoint,
+            token: options.token,
+            tailscale_auth: options.tailscale_auth,
+            scrollback: options.scrollback,
+            started: options.started,
             clipboard: Arc::new(RwLock::new(ClipboardStore::default())),
             persisted_revisions: Mutex::new(HashMap::new()),
             persist_lock: Mutex::new(()),
             persist_notify: Notify::new(),
             event_frames: Mutex::new(HashMap::new()),
             idle_schedule: IdleSchedule::default(),
-            idle_timeout,
+            idle_timeout: options.idle_timeout,
             snapshot_epoch: Arc::new(AtomicU64::new(1)),
             snapshot_frames: Mutex::new(HashMap::new()),
             completion_waiters: Mutex::new(CompletionWaiters::default()),
@@ -2703,27 +2716,31 @@ impl ServerState {
     fn status(&self) -> ServerStatus {
         let memory_bytes = self.memory_bytes();
         let inner = self.inner.read().unwrap();
+        let mut capabilities = vec![
+            "pane_scrollback".into(),
+            "conditional_capture".into(),
+            "tail_capture".into(),
+            "node_identity".into(),
+            "session_restore".into(),
+            "conditional_session_lists".into(),
+            "conditional_session_inspection".into(),
+            "conditional_clipboard".into(),
+            "conditional_automation_lists".into(),
+            "conditional_pane_inspection".into(),
+            "program_status".into(),
+            "pane_status_fanin".into(),
+            "pane_activity_events".into(),
+            wire::CAPABILITY_SNAPSHOT_LZ4.into(),
+            wire::CAPABILITY_SNAPSHOT_ZSTD.into(),
+            wire::CAPABILITY_SNAPSHOT_DELTA.into(),
+            wire::CAPABILITY_CAPTURE_ZSTD.into(),
+        ];
+        if self.tailscale_auth {
+            capabilities.push("tailscale_auth".into());
+        }
         ServerStatus {
             version: env!("CARGO_PKG_VERSION").into(),
-            capabilities: vec![
-                "pane_scrollback".into(),
-                "conditional_capture".into(),
-                "tail_capture".into(),
-                "node_identity".into(),
-                "session_restore".into(),
-                "conditional_session_lists".into(),
-                "conditional_session_inspection".into(),
-                "conditional_clipboard".into(),
-                "conditional_automation_lists".into(),
-                "conditional_pane_inspection".into(),
-                "program_status".into(),
-                "pane_status_fanin".into(),
-                "pane_activity_events".into(),
-                wire::CAPABILITY_SNAPSHOT_LZ4.into(),
-                wire::CAPABILITY_SNAPSHOT_ZSTD.into(),
-                wire::CAPABILITY_SNAPSHOT_DELTA.into(),
-                wire::CAPABILITY_CAPTURE_ZSTD.into(),
-            ],
+            capabilities,
             node: Some(self.node.clone()),
             pid: std::process::id(),
             endpoint: self.endpoint.clone(),
@@ -3097,8 +3114,56 @@ impl ClientCapabilities {
     }
 }
 
-async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result<()> {
+fn tailscale_mesh_ip(ip: &std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(ip) => ip.octets()[0] == 100 && (ip.octets()[1] & 0xc0) == 64,
+        std::net::IpAddr::V6(ip) => ip.segments()[..3] == [0xfd7a, 0x115c, 0xa1e0],
+    }
+}
+
+fn parse_tailscale_whois(bytes: &[u8]) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    value
+        .get("UserProfile")
+        .and_then(|profile| profile.get("LoginName"))
+        .and_then(|login| login.as_str())
+        .or_else(|| {
+            value
+                .get("Node")
+                .and_then(|node| node.get("Name"))
+                .and_then(|name| name.as_str())
+        })
+        .map(str::trim)
+        .filter(|identity| !identity.is_empty())
+        .map(str::to_owned)
+}
+
+async fn tailscale_whois(ip: std::net::IpAddr) -> Result<String> {
+    let query = tokio::process::Command::new("tailscale")
+        .args(["whois", "--json", &ip.to_string()])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .output();
+    let output = tokio::time::timeout(std::time::Duration::from_millis(1500), query)
+        .await
+        .map_err(|_| eyre!("tailscale whois timed out"))??;
+    if !output.status.success() {
+        bail!(
+            "tailscale whois failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    parse_tailscale_whois(&output.stdout)
+        .ok_or_else(|| eyre!("tailscale whois did not identify {ip}"))
+}
+
+async fn handle_connection(
+    stream: TcpStream,
+    state: Arc<ServerState>,
+    tailscale_auth: bool,
+) -> Result<()> {
     stream.set_nodelay(true)?;
+    let peer_addr = stream.peer_addr().ok();
     let (mut reader, mut writer) = tokio::io::split(stream);
     const MAX_HELLO_FRAME: usize = 16 * 1024;
     let hello_frame = tokio::time::timeout(
@@ -3112,8 +3177,19 @@ async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result
         bail!("first frame was not hello");
     }
     let hello: wire::Hello = hello_frame.parse_json()?;
+    let mut auth_method = "token";
+    let mut tailscale_identity = None::<String>;
     if hello.token != state.token {
-        bail!("bad mux server token");
+        let tailscale_peer = peer_addr
+            .as_ref()
+            .map(|address| address.ip())
+            .is_some_and(|ip| tailscale_auth && tailscale_mesh_ip(&ip));
+        if !tailscale_peer {
+            bail!("bad mux server token");
+        }
+        let ip = peer_addr.expect("tailscale peer address").ip();
+        tailscale_identity = Some(tailscale_whois(ip).await?);
+        auth_method = "tailscale";
     }
     if hello.protocol != crate::model::PROTOCOL_VERSION {
         bail!("unsupported mux protocol {}", hello.protocol);
@@ -3125,7 +3201,11 @@ async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result
         None,
         None,
         None,
-        serde_json::json!({"client": client_id}),
+        serde_json::json!({
+            "client": client_id,
+            "auth": auth_method,
+            "tailscale_identity": tailscale_identity,
+        }),
     );
     let ok = Frame::json(
         wire::FRAME_HELLO_OK,
@@ -7236,12 +7316,15 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let state = Arc::new(ServerState::new(
             temp.path().to_path_buf(),
-            "test".into(),
-            "token".into(),
-            100,
-            chrono::Utc::now(),
-            NodeInfo::new("test"),
-            Duration::from_millis(30_000),
+            ServerStateOptions {
+                endpoint: "test".into(),
+                token: "token".into(),
+                scrollback: 100,
+                started: chrono::Utc::now(),
+                node: NodeInfo::new("test"),
+                tailscale_auth: false,
+                idle_timeout: Duration::from_millis(30_000),
+            },
         ));
         let mut first = state.events.subscribe();
         let mut second = state.events.subscribe();
@@ -7256,12 +7339,15 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let state = Arc::new(ServerState::new(
             temp.path().to_path_buf(),
-            "test".into(),
-            "token".into(),
-            100,
-            chrono::Utc::now(),
-            NodeInfo::new("test"),
-            Duration::from_millis(30_000),
+            ServerStateOptions {
+                endpoint: "test".into(),
+                token: "token".into(),
+                scrollback: 100,
+                started: chrono::Utc::now(),
+                node: NodeInfo::new("test"),
+                tailscale_auth: false,
+                idle_timeout: Duration::from_millis(30_000),
+            },
         ));
         let session = SessionId::new();
         let snapshot = Snapshot {
@@ -7981,12 +8067,15 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let state = std::sync::Arc::new(ServerState::new(
             temp.path().to_path_buf(),
-            "tcp://127.0.0.1:1".into(),
-            "token".into(),
-            100,
-            chrono::Utc::now(),
-            NodeInfo::new("test"),
-            Duration::from_millis(30_000),
+            ServerStateOptions {
+                endpoint: "tcp://127.0.0.1:1".into(),
+                token: "token".into(),
+                scrollback: 100,
+                started: chrono::Utc::now(),
+                node: NodeInfo::new("test"),
+                tailscale_auth: false,
+                idle_timeout: Duration::from_millis(30_000),
+            },
         ));
         let pane: PaneId = "pane:test".parse().unwrap();
         let window: WindowId = "window:00000000-0000-0000-0000-000000123456"
@@ -8040,12 +8129,15 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let state = std::sync::Arc::new(ServerState::new(
             temp.path().to_path_buf(),
-            "tcp://127.0.0.1:1".into(),
-            "token".into(),
-            100,
-            chrono::Utc::now(),
-            NodeInfo::new("test"),
-            Duration::from_millis(30_000),
+            ServerStateOptions {
+                endpoint: "tcp://127.0.0.1:1".into(),
+                token: "token".into(),
+                scrollback: 100,
+                started: chrono::Utc::now(),
+                node: NodeInfo::new("test"),
+                tailscale_auth: false,
+                idle_timeout: Duration::from_millis(30_000),
+            },
         ));
         let before = state.events.receiver_count();
         let (outgoing, incoming) = mpsc::channel(1);
@@ -8090,5 +8182,34 @@ mod tests {
                 .flatten()
                 .all(|id| inner.tombstones.contains_key(id))
         );
+    }
+
+    #[test]
+    fn tailscale_mesh_ips_match_only_cgnat_range() {
+        assert!(tailscale_mesh_ip(&"100.64.0.2".parse().unwrap()));
+        assert!(tailscale_mesh_ip(&"100.127.255.254".parse().unwrap()));
+        assert!(!tailscale_mesh_ip(&"100.63.255.255".parse().unwrap()));
+        assert!(!tailscale_mesh_ip(&"100.128.0.1".parse().unwrap()));
+        assert!(!tailscale_mesh_ip(&"127.0.0.1".parse().unwrap()));
+        assert!(tailscale_mesh_ip(&"fd7a:115c:a1e0::1".parse().unwrap()));
+        assert!(!tailscale_mesh_ip(&"fd7a:115c:a1e1::1".parse().unwrap()));
+    }
+
+    #[test]
+    fn tailscale_whois_prefers_login_name() {
+        let sample = br#"{
+            "Node": {"Name": "workbox.tailnet.ts.net."},
+            "UserProfile": {"LoginName": "builder@example.com"}
+        }"#;
+        assert_eq!(
+            parse_tailscale_whois(sample).as_deref(),
+            Some("builder@example.com")
+        );
+        let node_only = br#"{"Node":{"Name":"workbox.tailnet.ts.net."}}"#;
+        assert_eq!(
+            parse_tailscale_whois(node_only).as_deref(),
+            Some("workbox.tailnet.ts.net.")
+        );
+        assert!(parse_tailscale_whois(br"{}").is_none());
     }
 }

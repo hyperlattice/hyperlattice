@@ -23,6 +23,11 @@ pub struct DaemonRunArgs {
     pub node_name: Option<String>,
     #[arg(long, help = "Capability tag advertised by this node; repeatable")]
     pub node_tag: Vec<String>,
+    #[arg(
+        long,
+        help = "Allow Tailscale peers on this tailnet to authenticate with whois instead of a token"
+    )]
+    pub tailscale_auth: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -56,6 +61,8 @@ pub enum DaemonCommand {
         #[arg(long)]
         json: bool,
     },
+    #[command(about = "Rotate large daemon logs and keep one previous generation")]
+    RotateLogs,
     #[command(about = "Print recent daemon log output")]
     Logs {
         #[arg(long, default_value_t = 80, help = "Number of recent lines to print")]
@@ -67,6 +74,11 @@ pub enum DaemonCommand {
     Doctor {
         #[arg(long)]
         json: bool,
+        #[arg(
+            long,
+            help = "Repair unsafe permissions and stale server state when possible"
+        )]
+        fix: bool,
     },
     #[command(about = "Remove the macOS launchd agent")]
     Uninstall,
@@ -83,6 +95,7 @@ fn listen_options(args: &DaemonRunArgs) -> ListenOptions {
     ListenOptions {
         host: args.host,
         port: args.port,
+        tailscale_auth: args.tailscale_auth,
     }
 }
 
@@ -148,6 +161,38 @@ fn launchd_plist(
     )
 }
 
+const MAX_DAEMON_LOG_BYTES: u64 = 1024 * 1024;
+
+fn rotate_log_if_needed(path: &Path) -> Result<bool> {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return Ok(false);
+    };
+    if metadata.len() <= MAX_DAEMON_LOG_BYTES {
+        return Ok(false);
+    }
+    let rotated = path.with_file_name(format!(
+        "{}.1",
+        path.file_name()
+            .map(|name| name.to_string_lossy())
+            .unwrap_or_default()
+    ));
+    if rotated.exists() {
+        std::fs::remove_file(&rotated)?;
+    }
+    std::fs::rename(path, rotated)?;
+    Ok(true)
+}
+
+fn rotate_daemon_logs(paths: &Paths) -> Result<usize> {
+    let mut rotated = 0;
+    for name in ["daemon.log", "daemon.error.log"] {
+        if rotate_log_if_needed(&paths.data.join(name))? {
+            rotated += 1;
+        }
+    }
+    Ok(rotated)
+}
+
 fn daemon_arguments(paths: &Paths, args: &DaemonRunArgs) -> Result<Vec<PathBuf>> {
     let executable = std::env::current_exe().context("could not resolve the current executable")?;
     let mut arguments = vec![
@@ -165,6 +210,9 @@ fn daemon_arguments(paths: &Paths, args: &DaemonRunArgs) -> Result<Vec<PathBuf>>
         PathBuf::from("--scrollback"),
         PathBuf::from(args.scrollback.to_string()),
     ];
+    if args.tailscale_auth {
+        arguments.push(PathBuf::from("--tailscale-auth"));
+    }
     if let Some(name) = &args.node_name {
         arguments.push(PathBuf::from("--node-name"));
         arguments.push(PathBuf::from(name));
@@ -443,8 +491,11 @@ struct DoctorReport {
     checks: Vec<DoctorCheck>,
 }
 
-fn private_file_check(root: &Path, file: &str) -> DoctorCheck {
-    let path = root.join(file);
+fn private_file_check(path: &Path, fix: bool) -> DoctorCheck {
+    let file = path
+        .file_name()
+        .map(|name| name.to_string_lossy())
+        .unwrap_or_else(|| "state file".into());
     if !path.exists() {
         return DoctorCheck::new(
             format!("{file} permissions"),
@@ -466,13 +517,25 @@ fn private_file_check(root: &Path, file: &str) -> DoctorCheck {
                 format!("{} is owner-only", path.display()),
             );
         }
+        if fix && std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).is_ok() {
+            return DoctorCheck::new(
+                format!("{file} permissions"),
+                "pass",
+                format!("{} was repaired to owner-only", path.display()),
+            );
+        }
         DoctorCheck::new(
             format!("{file} permissions"),
             "fail",
             format!(
-                "{} is mode {:o}; expected owner-only",
+                "{} is mode {:o}; expected owner-only{}",
                 path.display(),
-                mode & 0o777
+                mode & 0o777,
+                if fix {
+                    " (automatic repair failed)"
+                } else {
+                    "; run `hyperlattice daemon doctor --fix`"
+                }
             ),
         )
     }
@@ -482,6 +545,21 @@ fn private_file_check(root: &Path, file: &str) -> DoctorCheck {
         "warn",
         "permission inspection is unavailable on this platform",
     )
+}
+
+#[cfg(unix)]
+fn pid_alive(pid: u32) -> bool {
+    std::process::Command::new("ps")
+        .args(["-p", &pid.to_string(), "-o", "pid="])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .is_ok_and(|output| output.status.success() && !output.stdout.is_empty())
+}
+
+#[cfg(not(unix))]
+fn pid_alive(_pid: u32) -> bool {
+    true
 }
 
 fn endpoint_check(endpoint: &str) -> DoctorCheck {
@@ -515,7 +593,7 @@ async fn query_server_status(paths: &Paths) -> Option<ServerStatus> {
     }
 }
 
-async fn doctor(paths: &Paths, json: bool) -> Result<()> {
+async fn doctor(paths: &Paths, json: bool, fix: bool) -> Result<()> {
     let root = paths.data.join("mux");
     let mut checks = vec![DoctorCheck::new(
         "platform",
@@ -542,8 +620,10 @@ async fn doctor(paths: &Paths, json: bool) -> Result<()> {
             format!("{} is missing or invalid", node_path.display()),
         ));
     }
-    checks.push(private_file_check(&root, "node.json"));
-    checks.push(private_file_check(&root, "server.json"));
+    checks.push(private_file_check(&root.join("node.json"), fix));
+    checks.push(private_file_check(&root.join("server.json"), fix));
+    checks.push(private_file_check(&paths.config.join("hosts.json"), fix));
+    checks.push(private_file_check(&paths.data.join("node-cache.json"), fix));
 
     if let Some(server) = query_server_status(paths).await {
         checks.push(DoctorCheck::new(
@@ -585,6 +665,36 @@ async fn doctor(paths: &Paths, json: bool) -> Result<()> {
             ));
         }
     } else {
+        if let Some(file) = hl_mux::server::read_server_file(&root) {
+            if pid_alive(file.pid) {
+                checks.push(DoctorCheck::new(
+                    "stale server state",
+                    "warn",
+                    format!(
+                        "server pid {} exists but did not answer; check `daemon logs --error`",
+                        file.pid
+                    ),
+                ));
+            } else if fix && std::fs::remove_file(hl_mux::server::server_file(&root)).is_ok() {
+                checks.push(DoctorCheck::new(
+                    "stale server state",
+                    "pass",
+                    format!(
+                        "removed server.json for dead pid {}; run `daemon start` to recreate it",
+                        file.pid
+                    ),
+                ));
+            } else {
+                checks.push(DoctorCheck::new(
+                    "stale server state",
+                    "fail",
+                    format!(
+                        "server.json points at dead pid {}; run `daemon doctor --fix`",
+                        file.pid
+                    ),
+                ));
+            }
+        }
         checks.push(DoctorCheck::new(
             "server",
             "fail",
@@ -660,6 +770,10 @@ async fn wait_for_server(root: &std::path::Path) -> Result<()> {
 }
 
 async fn start(paths: &Paths, args: &DaemonRunArgs) -> Result<()> {
+    let rotated = rotate_daemon_logs(paths)?;
+    if rotated > 0 {
+        println!("rotated {rotated} daemon log(s)");
+    }
     #[cfg(target_os = "macos")]
     {
         start_launchd(paths, args)?;
@@ -728,8 +842,17 @@ pub async fn run(paths: &Paths, command: DaemonCommand) -> Result<()> {
             start(paths, &args).await
         }
         DaemonCommand::Status { json } => status(paths, json).await,
+        DaemonCommand::RotateLogs => {
+            let rotated = rotate_daemon_logs(paths)?;
+            if rotated == 0 {
+                println!("daemon logs are below the rotation threshold");
+            } else {
+                println!("rotated {rotated} daemon log(s)");
+            }
+            Ok(())
+        }
         DaemonCommand::Logs { lines, error } => logs(paths, lines, error),
-        DaemonCommand::Doctor { json } => doctor(paths, json).await,
+        DaemonCommand::Doctor { json, fix } => doctor(paths, json, fix).await,
         DaemonCommand::Uninstall => {
             #[cfg(target_os = "macos")]
             {
@@ -767,6 +890,7 @@ mod tests {
             scrollback: 2000,
             node_name: Some("Roy's Mac".into()),
             node_tag: vec!["macos".into()],
+            tailscale_auth: true,
         };
         let argv = daemon_arguments(&paths, &args).unwrap();
         assert!(argv.iter().any(|arg| arg == Path::new("daemon")));
@@ -798,5 +922,47 @@ mod tests {
         std::fs::write(&path, input).unwrap();
         let tail = tail_text(&path, 3).unwrap();
         assert_eq!(tail, "line-4997\nline-4998\nline-4999");
+    }
+
+    #[test]
+    fn daemon_logs_rotate_only_after_one_mebibyte() {
+        let temporary = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config: temporary.path().join("config"),
+            data: temporary.path().join("data"),
+        };
+        std::fs::create_dir_all(&paths.data).unwrap();
+        let log = paths.data.join("daemon.log");
+        std::fs::write(&log, vec![b'x'; 1024]).unwrap();
+        assert_eq!(rotate_daemon_logs(&paths).unwrap(), 0);
+        assert!(log.exists());
+        std::fs::write(&log, vec![b'x'; 1024 * 1024 + 1]).unwrap();
+        assert_eq!(rotate_daemon_logs(&paths).unwrap(), 1);
+        assert!(!log.exists());
+        assert_eq!(
+            std::fs::metadata(paths.data.join("daemon.log.1"))
+                .unwrap()
+                .len(),
+            1024 * 1024 + 1
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn doctor_fix_repairs_state_file_permissions() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let temporary = tempfile::tempdir().unwrap();
+        let path = temporary.path().join("server.json");
+        std::fs::write(&path, "{}").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let unfixed = private_file_check(&path, false);
+        assert_eq!(unfixed.status, "fail");
+        assert!(unfixed.detail.contains("doctor --fix"));
+        let fixed = private_file_check(&path, true);
+        assert_eq!(fixed.status, "pass");
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
     }
 }

@@ -1170,6 +1170,7 @@ async fn configured_listener_accepts_remote_style_clients() {
         hl_mux::server::ListenOptions {
             host: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
             port,
+            tailscale_auth: true,
         },
     ));
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -1188,6 +1189,16 @@ async fn configured_listener_accepts_remote_style_clients() {
         client.request(Request::Ping).await.unwrap(),
         Response::Pong
     ));
+    let Response::ServerStatus(status) = client.request(Request::ServerStatus).await.unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert!(
+        status
+            .capabilities
+            .iter()
+            .any(|capability| capability == "tailscale_auth")
+    );
 }
 
 #[tokio::test]
