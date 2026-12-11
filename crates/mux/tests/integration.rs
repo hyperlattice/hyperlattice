@@ -2,6 +2,7 @@ use base64::Engine as _;
 use hl_mux::client::MuxClient;
 use hl_mux::server::run_server;
 use hl_mux::wire::{Request, Response, SpawnRequest};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
@@ -62,6 +63,8 @@ async fn direct_input_frames_reach_panes() {
                 format: hl_mux::model::CaptureFormat::Text,
                 trim: true,
                 unwrap: false,
+                since_revision: None,
+                lines: None,
             })
             .await
             .unwrap()
@@ -80,6 +83,185 @@ async fn direct_input_frames_reach_panes() {
         assert!(Instant::now() < deadline, "capture missing output: {text}");
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
+}
+
+#[tokio::test]
+async fn conditional_window_lists_skip_unchanged_payloads() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("conditional-window-list".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+
+    let Response::WindowList(first) = client
+        .request(Request::ListWindows {
+            session: Some(session.clone()),
+            since_revision: Some(0),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert!(!first.unchanged);
+    assert_eq!(first.windows.len(), 1);
+
+    let Response::WindowList(unchanged) = client
+        .request(Request::ListWindows {
+            session: Some(session.clone()),
+            since_revision: Some(first.revision),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert!(unchanged.unchanged);
+    assert!(unchanged.windows.is_empty());
+    assert_eq!(unchanged.revision, first.revision);
+
+    client
+        .request(Request::AttachResize {
+            session: session.clone(),
+            rows: 30,
+            cols: 100,
+        })
+        .await
+        .unwrap();
+    let Response::WindowList(after_resize) = client
+        .request(Request::ListWindows {
+            session: Some(session.clone()),
+            since_revision: Some(first.revision),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert!(after_resize.unchanged);
+    assert_eq!(after_resize.revision, first.revision);
+
+    client
+        .request(Request::Rename {
+            target: created.window_id.to_string(),
+            session: Some(session.clone()),
+            kind: Some("window".into()),
+            label: Some("renamed-window".into()),
+        })
+        .await
+        .unwrap();
+    let Response::WindowList(changed) = client
+        .request(Request::ListWindows {
+            session: Some(session),
+            since_revision: Some(first.revision),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert!(!changed.unchanged);
+    assert_eq!(changed.windows[0].label.as_deref(), Some("renamed-window"));
+    assert_ne!(changed.revision, first.revision);
+}
+
+#[tokio::test]
+async fn conditional_pane_lists_skip_unchanged_payloads() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("conditional-pane-list".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let pane = created.pane_ids[0].clone();
+
+    let Response::PaneList(first) = client
+        .request(Request::ListPanes {
+            session: Some(session.clone()),
+            since_revision: Some(0),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert!(!first.unchanged);
+    assert_eq!(first.panes.len(), 1);
+    assert_ne!(first.revision, 0);
+
+    let Response::PaneList(unchanged) = client
+        .request(Request::ListPanes {
+            session: Some(session.clone()),
+            since_revision: Some(first.revision),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert!(unchanged.unchanged);
+    assert!(unchanged.panes.is_empty());
+    assert_eq!(unchanged.revision, first.revision);
+
+    client
+        .request(Request::SetPaneInputLock {
+            pane: Some(pane.to_string()),
+            session: Some(session.clone()),
+            locked: true,
+        })
+        .await
+        .unwrap();
+    let Response::PaneList(changed) = client
+        .request(Request::ListPanes {
+            session: Some(session.clone()),
+            since_revision: Some(first.revision),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert!(!changed.unchanged);
+    assert_eq!(changed.panes.len(), 1);
+    assert_ne!(changed.revision, first.revision);
+    assert!(changed.panes[0].input_locked);
+
+    client
+        .request(Request::Rename {
+            target: pane.to_string(),
+            session: None,
+            kind: Some("pane".into()),
+            label: Some("renamed".into()),
+        })
+        .await
+        .unwrap();
+    let Response::PaneList(renamed) = client
+        .request(Request::ListPanes {
+            session: Some(session),
+            since_revision: Some(changed.revision),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert!(!renamed.unchanged);
+    assert_eq!(renamed.panes[0].label.as_deref(), Some("renamed"));
 }
 
 #[tokio::test]
@@ -136,6 +318,8 @@ async fn session_split_input_capture_resize_and_close() {
                 format: hl_mux::model::CaptureFormat::Text,
                 trim: true,
                 unwrap: false,
+                since_revision: None,
+                lines: None,
             })
             .await
             .unwrap()
@@ -161,6 +345,7 @@ async fn session_split_input_capture_resize_and_close() {
 
     let Response::Panes(panes) = client
         .request(Request::ListPanes {
+            since_revision: None,
             session: Some(session.clone()),
         })
         .await
@@ -183,6 +368,7 @@ async fn session_split_input_capture_resize_and_close() {
     loop {
         let Response::Panes(panes) = client
             .request(Request::ListPanes {
+                since_revision: None,
                 session: Some(session.clone()),
             })
             .await
@@ -206,6 +392,7 @@ async fn session_split_input_capture_resize_and_close() {
         .unwrap();
     let Response::Panes(panes) = client
         .request(Request::ListPanes {
+            since_revision: None,
             session: Some(session.clone()),
         })
         .await
@@ -258,8 +445,15 @@ async fn pane_cwd_tracks_shell_directory_changes() {
         else {
             panic!("unexpected response");
         };
-        if cwd.live && cwd.cwd == "/tmp" {
-            assert_eq!(cwd.pid.is_some(), cfg!(target_os = "linux"));
+        let expected = std::fs::canonicalize("/tmp")
+            .unwrap_or_else(|_| PathBuf::from("/tmp"))
+            .display()
+            .to_string();
+        if cwd.live && cwd.cwd == expected {
+            assert_eq!(
+                cwd.pid.is_some(),
+                cfg!(any(target_os = "linux", target_os = "macos"))
+            );
             break;
         }
         assert!(
@@ -313,6 +507,7 @@ async fn focus_last_pane_toggles_between_panes() {
             .unwrap();
         let Response::Windows(windows) = client
             .request(Request::ListWindows {
+                since_revision: None,
                 session: Some(session.clone()),
             })
             .await
@@ -322,6 +517,93 @@ async fn focus_last_pane_toggles_between_panes() {
         };
         assert_eq!(windows[0].focused_pane.as_ref(), Some(&expected));
     }
+}
+
+#[tokio::test]
+async fn indexed_focus_targets_preserve_window_position_ordering() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: None,
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let first_window = created.window_id.clone();
+    let first_pane = created.pane_ids[0].clone();
+    let Response::CreatedPane(split) = client
+        .request(Request::CreatePane {
+            session: Some(session.clone()),
+            window: None,
+            anchor: None,
+            direction: None,
+            ratio: 50,
+            new_window: true,
+            focus: false,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let second_window = split.window_id.clone();
+
+    for target in [
+        first_window.short().to_owned(),
+        second_window.short().to_owned(),
+        first_window
+            .suffix()
+            .chars()
+            .filter(|ch| *ch != '-')
+            .take(6)
+            .collect::<String>(),
+    ] {
+        assert_eq!(target.len(), 6);
+        client
+            .request(Request::Focus {
+                session: Some(session.clone()),
+                target,
+            })
+            .await
+            .unwrap();
+    }
+
+    let overlap = first_pane.short().to_owned();
+    client
+        .request(Request::Rename {
+            target: second_window.to_string(),
+            session: Some(session.clone()),
+            kind: Some("window".into()),
+            label: Some(overlap.clone()),
+        })
+        .await
+        .unwrap();
+    client
+        .request(Request::Focus {
+            session: Some(session.clone()),
+            target: overlap,
+        })
+        .await
+        .unwrap();
+    let Response::Windows(windows) = client
+        .request(Request::ListWindows {
+            session: Some(session.clone()),
+            since_revision: None,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert!(windows[0].active);
+    assert!(!windows[1].active);
+    assert_eq!(windows[0].focused_pane.as_ref(), Some(&first_pane));
 }
 
 #[tokio::test]
@@ -388,6 +670,7 @@ async fn directional_focus_uses_pane_geometry() {
             .unwrap();
         let Response::Windows(windows) = client
             .request(Request::ListWindows {
+                since_revision: None,
                 session: Some(session.clone()),
             })
             .await
@@ -483,6 +766,144 @@ async fn wait_reports_command_exit_status() {
 }
 
 #[tokio::test]
+async fn exited_pane_waits_resolve_through_indexed_tombstone_targets() {
+    let (_temp, client) = server_client().await;
+    let spawn = SpawnRequest {
+        argv: vec!["/bin/bash".into(), "-lc".into(), "exit 23".into()],
+        cwd: None,
+        keep_open: false,
+        shell: None,
+        shell_none: true,
+        interactive: false,
+        env: Vec::new(),
+        label: None,
+        scrollback: None,
+    };
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: None,
+            window_label: None,
+            spawn,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let pane = created.pane_ids[0].clone();
+    let Response::Wait(result) = client
+        .request(Request::Wait {
+            target: pane.to_string(),
+            session: Some(created.session_id.to_string()),
+            timeout_ms: Some(5_000),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert_eq!(result.exit_status, Some(23));
+
+    let prefix = pane
+        .suffix()
+        .chars()
+        .filter(|ch| *ch != '-')
+        .take(6)
+        .collect::<String>();
+    for target in [pane.short().to_owned(), prefix] {
+        assert_eq!(target.len(), 6);
+        let Response::Wait(result) = client
+            .request(Request::Wait {
+                target,
+                session: None,
+                timeout_ms: Some(5_000),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        assert_eq!(result.exit_status, Some(23));
+        assert!(!result.timed_out);
+    }
+}
+
+#[tokio::test]
+async fn window_waits_resolve_the_lowest_positioned_matching_window() {
+    let (_temp, client) = server_client().await;
+    let client = std::sync::Arc::new(client);
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: None,
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let first_window = created.window_id.to_string();
+    let first_pane = created.pane_ids[0].to_string();
+    let Response::CreatedPane(split) = client
+        .request(Request::CreatePane {
+            session: Some(session.clone()),
+            window: None,
+            anchor: None,
+            direction: None,
+            ratio: 50,
+            new_window: true,
+            focus: false,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let second_window = split.window_id.to_string();
+
+    for window in [second_window.clone(), first_window.clone()] {
+        client
+            .request(Request::Rename {
+                target: window,
+                session: Some(session.clone()),
+                kind: Some("window".into()),
+                label: Some("shared".into()),
+            })
+            .await
+            .unwrap();
+    }
+
+    let wait_client = std::sync::Arc::clone(&client);
+    let wait_session = session.clone();
+    let waiter = tokio::spawn(async move {
+        wait_client
+            .request(Request::Wait {
+                target: "shared".into(),
+                session: Some(wait_session),
+                timeout_ms: Some(5_000),
+            })
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    client
+        .request(Request::ClosePanes {
+            targets: vec![first_pane],
+            session: Some(session.clone()),
+        })
+        .await
+        .unwrap();
+    let Response::Wait(result) = waiter.await.unwrap().unwrap() else {
+        panic!("unexpected response");
+    };
+    assert_eq!(result.kind, "window");
+    assert!(!result.timed_out);
+    assert_eq!(result.target, first_window);
+}
+
+#[tokio::test]
 async fn pane_spawn_scrollback_overrides_the_server_limit() {
     let (_temp, client) = server_client().await;
     let mut spawn = shell_spawn();
@@ -530,6 +951,8 @@ async fn pane_spawn_scrollback_overrides_the_server_limit() {
                 format: hl_mux::model::CaptureFormat::Text,
                 trim: false,
                 unwrap: false,
+                since_revision: None,
+                lines: None,
             })
             .await
             .unwrap()
@@ -810,6 +1233,8 @@ async fn capture_contains(client: &MuxClient, session: &str, pane: &str, needle:
                 format: hl_mux::model::CaptureFormat::Text,
                 trim: true,
                 unwrap: false,
+                since_revision: None,
+                lines: None,
             })
             .await
             .unwrap()
@@ -924,6 +1349,8 @@ async fn capture_honors_window_targets() {
                 format: hl_mux::model::CaptureFormat::Text,
                 trim: true,
                 unwrap: false,
+                since_revision: None,
+                lines: None,
             })
             .await
             .unwrap()
@@ -954,10 +1381,345 @@ async fn capture_honors_window_targets() {
                 format: hl_mux::model::CaptureFormat::Text,
                 trim: true,
                 unwrap: false,
+                since_revision: None,
+                lines: None,
             })
             .await
             .is_err()
     );
+}
+
+#[tokio::test]
+async fn indexed_pane_targets_resolve_and_follow_renames() {
+    let (_temp, client) = server_client().await;
+    let spawn = SpawnRequest {
+        label: Some("lblsix".into()),
+        ..shell_spawn()
+    };
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: None,
+            window_label: None,
+            spawn,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let pane = created.pane_ids[0].clone();
+    let prefix = pane
+        .suffix()
+        .chars()
+        .filter(|ch| *ch != '-')
+        .take(6)
+        .collect::<String>();
+    for target in [pane.short().to_owned(), prefix, "lblsix".into()] {
+        let Response::Pane(inspected) = client
+            .request(Request::InspectPane {
+                target,
+                session: Some(session.clone()),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        assert_eq!(inspected.id, pane);
+    }
+
+    let suffix = pane.short().to_owned();
+    client
+        .request(Request::Rename {
+            target: pane.to_string(),
+            session: Some(session.clone()),
+            kind: Some("pane".into()),
+            label: Some(suffix.clone()),
+        })
+        .await
+        .unwrap();
+    client
+        .request(Request::Rename {
+            target: pane.to_string(),
+            session: Some(session.clone()),
+            kind: Some("pane".into()),
+            label: Some("newlbl".into()),
+        })
+        .await
+        .unwrap();
+    let Response::Pane(by_suffix) = client
+        .request(Request::InspectPane {
+            target: suffix,
+            session: Some(session.clone()),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert_eq!(by_suffix.id, pane);
+    assert!(
+        client
+            .request(Request::InspectPane {
+                target: "lblsix".into(),
+                session: Some(session.clone()),
+            })
+            .await
+            .is_err()
+    );
+    let Response::Pane(inspected) = client
+        .request(Request::InspectPane {
+            target: "newlbl".into(),
+            session: Some(session),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert_eq!(inspected.id, pane);
+}
+
+#[tokio::test]
+async fn indexed_session_targets_resolve_and_follow_renames() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("sesses".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.clone();
+    let prefix = session
+        .suffix()
+        .chars()
+        .filter(|ch| *ch != '-')
+        .take(6)
+        .collect::<String>();
+    for target in [session.short().to_owned(), prefix, "sesses".into()] {
+        let Response::Session(inspected) = client
+            .request(Request::InspectSession { target })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        assert_eq!(inspected.session.id, session);
+    }
+
+    let suffix = session.short().to_owned();
+    client
+        .request(Request::Rename {
+            target: session.to_string(),
+            session: None,
+            kind: Some("session".into()),
+            label: Some(suffix.clone()),
+        })
+        .await
+        .unwrap();
+    client
+        .request(Request::Rename {
+            target: session.to_string(),
+            session: None,
+            kind: Some("session".into()),
+            label: Some("newses".into()),
+        })
+        .await
+        .unwrap();
+    let Response::Session(by_suffix) = client
+        .request(Request::InspectSession { target: suffix })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert_eq!(by_suffix.session.id, session);
+    assert!(
+        client
+            .request(Request::InspectSession {
+                target: "sesses".into(),
+            })
+            .await
+            .is_err()
+    );
+    let Response::Session(inspected) = client
+        .request(Request::InspectSession {
+            target: "newses".into(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert_eq!(inspected.session.id, session);
+}
+
+#[tokio::test]
+async fn indexed_rename_resolution_matches_and_preserves_ambiguity() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: None,
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let pane = created.pane_ids[0].clone();
+
+    for target in [pane.short().to_owned(), {
+        pane.suffix()
+            .chars()
+            .filter(|ch| *ch != '-')
+            .take(6)
+            .collect::<String>()
+    }] {
+        assert_eq!(target.len(), 6);
+        client
+            .request(Request::Rename {
+                target,
+                session: Some(session.clone()),
+                kind: Some("pane".into()),
+                label: Some("worker".into()),
+            })
+            .await
+            .unwrap();
+    }
+    client
+        .request(Request::Rename {
+            target: "worker".into(),
+            session: Some(session.clone()),
+            kind: None,
+            label: Some("unique".into()),
+        })
+        .await
+        .unwrap();
+
+    client
+        .request(Request::Rename {
+            target: created.window_id.to_string(),
+            session: Some(session.clone()),
+            kind: Some("window".into()),
+            label: Some("shared".into()),
+        })
+        .await
+        .unwrap();
+    client
+        .request(Request::Rename {
+            target: pane.to_string(),
+            session: Some(session.clone()),
+            kind: Some("pane".into()),
+            label: Some("shared".into()),
+        })
+        .await
+        .unwrap();
+    assert!(
+        client
+            .request(Request::Rename {
+                target: "shared".into(),
+                session: Some(session.clone()),
+                kind: None,
+                label: Some("other".into()),
+            })
+            .await
+            .is_err()
+    );
+    client
+        .request(Request::Rename {
+            target: "shared".into(),
+            session: Some(session),
+            kind: Some("window".into()),
+            label: Some("window".into()),
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn indexed_window_targets_resolve_and_follow_renames() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: None,
+            window_label: Some("winsix".into()),
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let window = created.window_id.clone();
+    let prefix = window
+        .suffix()
+        .chars()
+        .filter(|ch| *ch != '-')
+        .take(6)
+        .collect::<String>();
+    for target in [window.short().to_owned(), prefix, "winsix".into()] {
+        client
+            .request(Request::SetWindowLayout {
+                target: Some(target),
+                session: Some(session.clone()),
+                layout: hl_mux::model::WindowLayoutPreset::Rows,
+                main_ratio: 60,
+            })
+            .await
+            .unwrap();
+    }
+
+    let suffix = window.short().to_owned();
+    for label in [suffix.clone(), "newwin".into()] {
+        client
+            .request(Request::Rename {
+                target: window.to_string(),
+                session: Some(session.clone()),
+                kind: Some("window".into()),
+                label: Some(label),
+            })
+            .await
+            .unwrap();
+    }
+    client
+        .request(Request::SetWindowLayout {
+            target: Some(suffix),
+            session: Some(session.clone()),
+            layout: hl_mux::model::WindowLayoutPreset::Rows,
+            main_ratio: 60,
+        })
+        .await
+        .unwrap();
+    assert!(
+        client
+            .request(Request::SetWindowLayout {
+                target: Some("winsix".into()),
+                session: Some(session.clone()),
+                layout: hl_mux::model::WindowLayoutPreset::Rows,
+                main_ratio: 60,
+            })
+            .await
+            .is_err()
+    );
+    client
+        .request(Request::SetWindowLayout {
+            target: Some("newwin".into()),
+            session: Some(session),
+            layout: hl_mux::model::WindowLayoutPreset::Rows,
+            main_ratio: 60,
+        })
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -1003,6 +1765,7 @@ async fn rename_updates_session_window_and_pane_labels() {
     assert_eq!(sessions[0].label.as_deref(), Some("after"));
     let Response::Windows(windows) = client
         .request(Request::ListWindows {
+            since_revision: None,
             session: Some(session.clone()),
         })
         .await
@@ -1013,6 +1776,7 @@ async fn rename_updates_session_window_and_pane_labels() {
     assert_eq!(windows[0].label.as_deref(), Some("window-after"));
     let Response::Panes(panes) = client
         .request(Request::ListPanes {
+            since_revision: None,
             session: Some(session.clone()),
         })
         .await
@@ -1156,6 +1920,7 @@ async fn live_panes_move_across_sessions_without_restarting() {
 
     let Response::Panes(source_panes) = client
         .request(Request::ListPanes {
+            since_revision: None,
             session: Some(source.session_id.to_string()),
         })
         .await
@@ -1165,6 +1930,7 @@ async fn live_panes_move_across_sessions_without_restarting() {
     };
     let Response::Panes(target_panes) = client
         .request(Request::ListPanes {
+            since_revision: None,
             session: Some(target.session_id.to_string()),
         })
         .await
@@ -1202,6 +1968,8 @@ async fn live_panes_move_across_sessions_without_restarting() {
                 format: hl_mux::model::CaptureFormat::Text,
                 trim: true,
                 unwrap: false,
+                since_revision: None,
+                lines: None,
             })
             .await
             .unwrap()
@@ -1289,6 +2057,7 @@ async fn even_layout_preset_rearranges_and_resizes_panes() {
     loop {
         let Response::Panes(panes) = client
             .request(Request::ListPanes {
+                since_revision: None,
                 session: Some(session.clone()),
             })
             .await
@@ -1358,6 +2127,7 @@ async fn window_layout_presets_resize_live_panes() {
         .unwrap();
     let Response::Panes(panes) = client
         .request(Request::ListPanes {
+            since_revision: None,
             session: Some(session.clone()),
         })
         .await
@@ -1380,6 +2150,7 @@ async fn window_layout_presets_resize_live_panes() {
         .unwrap();
     let Response::Panes(panes) = client
         .request(Request::ListPanes {
+            since_revision: None,
             session: Some(session.clone()),
         })
         .await
@@ -1660,6 +2431,7 @@ async fn zoomed_pane_resizes_to_full_window() {
     let (zoomed_cols, zoomed_rows) = loop {
         let Response::Panes(panes) = client
             .request(Request::ListPanes {
+                since_revision: None,
                 session: Some(session.clone()),
             })
             .await
@@ -1696,6 +2468,7 @@ async fn zoomed_pane_resizes_to_full_window() {
     loop {
         let Response::Panes(panes) = client
             .request(Request::ListPanes {
+                since_revision: None,
                 session: Some(session.clone()),
             })
             .await
@@ -1997,6 +2770,8 @@ os.write(1, data.hex().encode())
                 format: hl_mux::model::CaptureFormat::Text,
                 trim: true,
                 unwrap: false,
+                since_revision: None,
+                lines: None,
             })
             .await
             .unwrap()
@@ -2016,6 +2791,209 @@ os.write(1, data.hex().encode())
             Instant::now() < deadline,
             "capture did not contain palette reply hex {expected}: {text}"
         );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn conditional_capture_returns_empty_payload_until_revision_changes() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("conditional-capture".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let pane = created.pane_ids[0].clone();
+    let session = created.session_id.to_string();
+    let capture = async |since_revision: Option<String>| {
+        let Response::Capture(capture) = client
+            .request(Request::Capture {
+                pane: Some(pane.to_string()),
+                session: Some(session.clone()),
+                window: None,
+                format: hl_mux::model::CaptureFormat::Text,
+                trim: true,
+                unwrap: false,
+                since_revision,
+                lines: None,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        capture
+    };
+
+    client
+        .input(&pane, b"echo conditional-first\n")
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let initial = loop {
+        let capture = capture(None).await;
+        let text = String::from_utf8_lossy(
+            &base64::Engine::decode(
+                &base64::engine::general_purpose::STANDARD,
+                &capture.bytes_base64,
+            )
+            .unwrap(),
+        )
+        .into_owned();
+        if text.contains("conditional-first") {
+            break capture;
+        }
+        assert!(Instant::now() < deadline, "missing initial output: {text}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let settled = capture(None).await;
+    assert!(!initial.revision.is_empty());
+
+    let unchanged = capture(Some(settled.revision.clone())).await;
+    assert!(unchanged.unchanged);
+    assert_eq!(unchanged.revision, settled.revision);
+    assert!(unchanged.bytes_base64.is_empty());
+
+    let Response::Capture(different_format) = client
+        .request(Request::Capture {
+            pane: Some(pane.to_string()),
+            session: Some(session.clone()),
+            window: None,
+            format: hl_mux::model::CaptureFormat::Vt,
+            trim: true,
+            unwrap: false,
+            since_revision: Some(settled.revision.clone()),
+            lines: None,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert!(!different_format.unchanged);
+
+    let Response::CreatedPane(_) = client
+        .request(Request::CreatePane {
+            session: Some(session.clone()),
+            window: None,
+            anchor: None,
+            direction: Some(hl_mux::model::SplitDirection::Right),
+            ratio: 50,
+            new_window: false,
+            focus: true,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let Response::Capture(focus_changed) = client
+        .request(Request::Capture {
+            pane: None,
+            session: Some(session.clone()),
+            window: None,
+            format: hl_mux::model::CaptureFormat::Text,
+            trim: true,
+            unwrap: false,
+            since_revision: Some(settled.revision.clone()),
+            lines: None,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert_ne!(focus_changed.pane, pane);
+    assert!(!focus_changed.unchanged);
+
+    client
+        .input(&pane, b"echo conditional-second\n")
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let changed = loop {
+        let capture = capture(Some(settled.revision.clone())).await;
+        if !capture.unchanged {
+            let text = String::from_utf8_lossy(
+                &base64::Engine::decode(
+                    &base64::engine::general_purpose::STANDARD,
+                    &capture.bytes_base64,
+                )
+                .unwrap(),
+            )
+            .into_owned();
+            if text.contains("conditional-second") {
+                break capture;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "missing changed capture: {capture:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_ne!(changed.revision, settled.revision);
+}
+
+#[tokio::test]
+async fn capture_lines_returns_only_the_tail() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("capture-tail".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    client
+        .input(
+            &created.pane_ids[0],
+            b"for i in $(seq 1 200); do echo row-$i; done\n",
+        )
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let Response::Capture(capture) = client
+            .request(Request::Capture {
+                pane: Some(created.pane_ids[0].to_string()),
+                session: Some(created.session_id.to_string()),
+                window: None,
+                format: hl_mux::model::CaptureFormat::Text,
+                trim: true,
+                unwrap: false,
+                since_revision: None,
+                lines: Some(20),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        let bytes = base64::Engine::decode(
+            &base64::engine::general_purpose::STANDARD,
+            &capture.bytes_base64,
+        )
+        .unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        if text.contains("row-200") {
+            assert!(text.contains("row-190"), "missing tail row: {text}");
+            assert!(!text.contains("row-180"), "kept pre-tail row: {text}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "missing tail output: {text}");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }

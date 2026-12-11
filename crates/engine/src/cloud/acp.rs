@@ -767,6 +767,9 @@ impl DevinAcpClient {
         )));
 
         let org_id = self.org_id.clone();
+        let started_sessions =
+            std::sync::Arc::new(std::sync::Mutex::new(vec![None; prompts.len()]));
+        let session_states = std::sync::Arc::clone(&started_sessions);
         let (session_ids, mut completions, setup_error) = Client
             .v2()
             .on_receive_notification(
@@ -798,12 +801,6 @@ impl DevinAcpClient {
                 .block_task()
                 .await?;
 
-                let prompt_count = prompts.len();
-                let session_states =
-                    std::sync::Arc::new(std::sync::Mutex::new(vec![
-                        None::<CloudStreamSession>;
-                        prompt_count
-                    ]));
                 let mut setup_tasks = futures_util::stream::FuturesUnordered::new();
                 for (index, prompt) in prompts.into_iter().enumerate() {
                     let mut new_session = schema::NewSessionRequest::new("/");
@@ -917,7 +914,21 @@ impl DevinAcpClient {
                 Ok((session_ids, completions, None))
             })
             .await
-            .map_err(|_| CloudError::Transport("Devin ACP streaming session failed"))?;
+            .map_err(|_| {
+                let message = "Devin ACP streaming session failed";
+                let started_sessions = started_sessions
+                    .lock()
+                    .map(|states| states.iter().flatten().cloned().collect::<Vec<_>>())
+                    .unwrap_or_default();
+                if started_sessions.is_empty() {
+                    CloudError::Transport(message)
+                } else {
+                    CloudError::Stream {
+                        message: message.to_owned(),
+                        started_sessions,
+                    }
+                }
+            })?;
 
         if let Some((_, message)) = setup_error {
             return Err(CloudError::Stream {

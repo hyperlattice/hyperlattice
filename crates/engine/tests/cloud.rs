@@ -1,6 +1,6 @@
 use hl_engine::cloud::{
     CloudFleetDriver, CloudSessionDirectory, CloudWorkerCache, CloudWorkerCacheSet,
-    CreateSessionRequest, DevinCloudApi, DevinCloudBackend, DevinCloudCli, DevinSessionStatus,
+    CreateSessionRequest, DevinCloudApi, DevinCloudBackend, DevinSessionStatus,
     DevinSessionStatusDetail, MessageTail, SessionsQuery, SessionsSyncState, WorkerPollOutcome,
     WorkerStatusSnapshot,
 };
@@ -1025,6 +1025,7 @@ async fn fleet_driver_configured_api_spawn_updates_projection() {
 #[cfg(unix)]
 #[tokio::test]
 async fn fleet_driver_reconciles_after_interactive_attach_exits() {
+    use hl_engine::cloud::DevinCloudCli;
     use std::os::unix::fs::PermissionsExt;
     let directory = tempfile::tempdir().unwrap();
     let program = directory.path().join("mock-devin");

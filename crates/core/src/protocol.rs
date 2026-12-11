@@ -4,6 +4,7 @@ use crate::agent::{
 };
 use crate::capabilities::Capabilities;
 use crate::ids::{AccountId, ProjectId, RequestId, SessionId};
+use crate::orchestration::ContextUpdate;
 use crate::session::{Project, SessionConfig, SessionMeta, SessionStatus};
 use crate::usage::{TokenSpend, UsageState};
 use serde::{Deserialize, Serialize};
@@ -20,6 +21,11 @@ pub enum EngineCommand {
     CreateSession {
         account: AccountId,
         project: ProjectId,
+    },
+    CreateSessionIn {
+        account: AccountId,
+        project: ProjectId,
+        cwd: PathBuf,
     },
     CreateWorktreeSession {
         account: AccountId,
@@ -239,6 +245,11 @@ pub enum EngineEvent {
     ProjectUpserted(Project),
     ProjectRemoved(ProjectId),
     SessionUpserted(SessionMeta),
+    SessionBound {
+        session: SessionId,
+        native_id: String,
+        resume_session: SessionId,
+    },
     SessionRemoved(SessionId),
     SessionReplaced {
         old: SessionId,
@@ -313,6 +324,7 @@ pub enum EngineEvent {
         spend: TokenSpend,
     },
     TokenSpendComplete,
+    ContextUpdated(ContextUpdate),
     Notice(Notice),
 }
 
