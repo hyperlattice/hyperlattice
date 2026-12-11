@@ -11,8 +11,8 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use tokio::io::AsyncWriteExt as _;
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 type PendingRequests = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Response, String>>>>>;
@@ -854,6 +854,18 @@ async fn connect_ssh_once(endpoint: &str) -> Result<MuxClient> {
         return Ok(client);
     }
 
+    if let Ok((proxy, token)) = open_ssh_proxy_transport(endpoint).await {
+        let direct = open_transport(endpoint).await;
+        drop(proxy);
+        if let Ok(transport) = direct
+            && let Ok(client) = MuxClient::connect_transport(transport, &token).await
+        {
+            save_ssh_connection_cache(endpoint, &token, cached_ssh_forward_socket(endpoint));
+            warm_ssh_forward_cache(endpoint, &token);
+            return Ok(client);
+        }
+    }
+
     let discovery = async move {
         discover_ssh_token(endpoint)
             .await
@@ -1213,6 +1225,90 @@ async fn ensure_ssh_forward(endpoint: &str, cached_socket: Option<&Path>) -> Opt
     None
 }
 
+fn ssh_proxy_listen(remote: String) -> Option<(std::net::IpAddr, u16)> {
+    let remote = canonicalize_loopback_remote(remote);
+    let (host, port) = remote.rsplit_once(':')?;
+    let host = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host);
+    Some((host.parse().ok()?, port.parse().ok()?))
+}
+
+fn parse_ssh_proxy_token(line: &[u8]) -> Option<String> {
+    let token = std::str::from_utf8(line)
+        .ok()?
+        .strip_prefix("HL_MUX_TOKEN ")?
+        .trim_end_matches('\r');
+    (!token.is_empty()
+        && token
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-'))
+    .then(|| token.to_owned())
+}
+
+async fn read_ssh_proxy_token(reader: &mut (impl AsyncRead + Unpin)) -> Result<String> {
+    let mut line = Vec::with_capacity(64);
+    loop {
+        let byte = reader.read_u8().await?;
+        if byte == b'\n' {
+            break;
+        }
+        line.push(byte);
+        if line.len() > 256 {
+            bail!("ssh mux proxy token line is too long");
+        }
+    }
+    parse_ssh_proxy_token(&line).ok_or_else(|| eyre!("ssh mux proxy did not return a token"))
+}
+
+async fn open_ssh_proxy_transport(endpoint: &str) -> Result<(Transport, String)> {
+    let (target, port, remote) = parse_ssh_endpoint(endpoint)?;
+    let Some((host, listen_port)) = ssh_proxy_listen(remote) else {
+        bail!("ssh mux proxy requires a numeric remote listen address");
+    };
+    let mut command = tokio::process::Command::new("ssh");
+    command
+        .arg("-T")
+        .arg("-o")
+        .arg("BatchMode=yes")
+        .args(ssh_control_args());
+    if let Some(port) = port {
+        command.arg("-p").arg(port);
+    }
+    command
+        .arg(target)
+        .arg(format!(
+            "hyp=$(command -v hyperlattice 2>/dev/null || printf '%s' \"$HOME/.local/bin/hyperlattice\"); \"$hyp\" mux server stdio-proxy --host {host} --port {listen_port}"
+        ))
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let mut child = command.spawn()?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| eyre!("ssh stdout was not piped"))?;
+    let stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| eyre!("ssh stdin was not piped"))?;
+    let token = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        read_ssh_proxy_token(&mut stdout),
+    )
+    .await??;
+    Ok((
+        Transport {
+            reader: Box::new(stdout),
+            writer: Box::new(stdin),
+            _child: Some(child),
+        },
+        token,
+    ))
+}
+
 async fn open_transport(endpoint: &str) -> Result<Transport> {
     if endpoint.starts_with("ssh://") {
         let (target, port, remote) = parse_ssh_endpoint(endpoint)?;
@@ -1285,7 +1381,30 @@ pub async fn ensure_server(root: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{connection_info_token, parse_ssh_endpoint, write_private_file};
+    use super::{
+        connection_info_token, parse_ssh_endpoint, parse_ssh_proxy_token, ssh_proxy_listen,
+        write_private_file,
+    };
+
+    #[test]
+    fn parses_ssh_proxy_token_lines() {
+        let token = "01234567-89ab-cdef-0123-456789abcdef";
+        assert_eq!(
+            parse_ssh_proxy_token(format!("HL_MUX_TOKEN {token}\r").as_bytes()),
+            Some(token.to_owned())
+        );
+        assert_eq!(parse_ssh_proxy_token(b"garbage"), None);
+        assert_eq!(parse_ssh_proxy_token(b"HL_MUX_TOKEN bad token"), None);
+    }
+
+    #[test]
+    fn parses_numeric_ssh_proxy_listen_addresses() {
+        assert_eq!(
+            ssh_proxy_listen("localhost:7411".into()),
+            Some((std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 7411))
+        );
+        assert_eq!(ssh_proxy_listen("example:7411".into()), None);
+    }
 
     #[test]
     fn parses_ssh_mux_endpoints() {
