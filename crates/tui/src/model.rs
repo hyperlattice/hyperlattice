@@ -335,6 +335,37 @@ fn push_deferred_history_event(deferred: &mut VecDeque<AgentEvent>, event: Agent
     }
 }
 
+fn text_event_parts(event: &AgentEvent) -> Option<(bool, &str)> {
+    match event {
+        AgentEvent::TextDelta(text) => Some((false, text)),
+        AgentEvent::ThoughtDelta(text) => Some((true, text)),
+        _ => None,
+    }
+}
+
+fn transcript_text_tail(transcript: &Transcript, thought: bool) -> Option<&str> {
+    match (thought, transcript.items.last()) {
+        (false, Some(crate::transcript::Item::Assistant(text))) => Some(text),
+        (true, Some(crate::transcript::Item::Thought(text))) => Some(text),
+        _ => None,
+    }
+}
+
+fn streaming_text_overlap(
+    history: &str,
+    visible: &str,
+    deferred: &str,
+    thought: bool,
+) -> Option<(usize, u64)> {
+    let mut hasher = text_fingerprint(visible, thought);
+    hasher.update(deferred.as_bytes());
+    let combined = visible.len() + deferred.len();
+    (combined <= history.len()
+        && history.as_bytes()[..visible.len()] == *visible.as_bytes()
+        && history.as_bytes()[visible.len()..combined] == *deferred.as_bytes())
+    .then_some((combined, hasher.digest()))
+}
+
 fn history_text_includes_deferred(history: &AgentEvent, deferred: &AgentEvent) -> bool {
     match (history, deferred) {
         (AgentEvent::TextDelta(history), AgentEvent::TextDelta(deferred))
@@ -648,7 +679,50 @@ impl Model {
                             let deferred_prefix = deferred_front.is_some_and(|deferred| {
                                 history_text_is_a_deferred_prefix(&event, deferred)
                             });
-                            if deferred_matches || deferred_suffix {
+                            let streaming_overlap =
+                                text_event_parts(&event).and_then(|(thought, history_text)| {
+                                    let deferred_parts =
+                                        deferred_front.and_then(text_event_parts).filter(
+                                            |(deferred_thought, _)| *deferred_thought == thought,
+                                        );
+                                    let has_deferred_text = deferred_parts.is_some();
+                                    let deferred_text =
+                                        deferred_parts.map(|(_, text)| text).unwrap_or_default();
+                                    let visible =
+                                        transcript_text_tail(existing, thought).unwrap_or_default();
+                                    let (_combined, fingerprint) = streaming_text_overlap(
+                                        history_text,
+                                        visible,
+                                        deferred_text,
+                                        thought,
+                                    )?;
+                                    (pending.front().map(PendingHistoryEvent::fingerprint)
+                                        == Some(fingerprint))
+                                    .then_some((
+                                        visible.len(),
+                                        history_text,
+                                        thought,
+                                        has_deferred_text,
+                                    ))
+                                });
+                            if let Some((visible, history_text, thought, has_deferred)) =
+                                streaming_overlap
+                            {
+                                if has_deferred {
+                                    self.deferred_history_events
+                                        .get_mut(&session)
+                                        .and_then(VecDeque::pop_front);
+                                }
+                                pending.pop_front();
+                                if visible < history_text.len() {
+                                    let suffix = history_text[visible..].to_owned();
+                                    existing.apply_owned(if thought {
+                                        AgentEvent::ThoughtDelta(suffix)
+                                    } else {
+                                        AgentEvent::TextDelta(suffix)
+                                    });
+                                }
+                            } else if deferred_matches || deferred_suffix {
                                 self.deferred_history_events
                                     .get_mut(&session)
                                     .and_then(VecDeque::pop_front);
@@ -1907,6 +1981,96 @@ mod tests {
             })
             .collect();
         assert_eq!(users, ["old", "live"]);
+    }
+
+    #[test]
+    fn forward_sync_merges_live_text_overlapping_a_longer_journaled_message() {
+        let id = SessionId::from_u128(1);
+        let mut model = Model::new(Utc::now());
+        model.apply(EngineEvent::History {
+            session: id,
+            events: vec![AgentEvent::UserMessage("old".into())],
+            complete: false,
+            base_seq: 0,
+            next_seq: 1,
+            cursor_hash: 11,
+            reset: true,
+            speculative_tail: false,
+            has_more: false,
+        });
+        model.apply(EngineEvent::Agent {
+            session: id,
+            event: AgentEvent::TextDelta("hel".into()),
+        });
+        model.begin_forward_sync(id);
+        model.apply(EngineEvent::Agent {
+            session: id,
+            event: AgentEvent::TextDelta("lo".into()),
+        });
+        model.apply(EngineEvent::History {
+            session: id,
+            events: vec![AgentEvent::TextDelta("hello world".into())],
+            complete: false,
+            base_seq: 1,
+            next_seq: 2,
+            cursor_hash: 22,
+            reset: false,
+            speculative_tail: false,
+            has_more: false,
+        });
+
+        let assistant: Vec<_> = model.transcripts[&id]
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                crate::transcript::Item::Assistant(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(assistant, ["hello world"]);
+    }
+
+    #[test]
+    fn forward_sync_merges_visible_live_text_with_a_longer_journaled_message() {
+        let id = SessionId::from_u128(1);
+        let mut model = Model::new(Utc::now());
+        model.apply(EngineEvent::History {
+            session: id,
+            events: vec![AgentEvent::UserMessage("old".into())],
+            complete: false,
+            base_seq: 0,
+            next_seq: 1,
+            cursor_hash: 11,
+            reset: true,
+            speculative_tail: false,
+            has_more: false,
+        });
+        model.apply(EngineEvent::Agent {
+            session: id,
+            event: AgentEvent::TextDelta("hel".into()),
+        });
+        model.begin_forward_sync(id);
+        model.apply(EngineEvent::History {
+            session: id,
+            events: vec![AgentEvent::TextDelta("hello world".into())],
+            complete: false,
+            base_seq: 1,
+            next_seq: 2,
+            cursor_hash: 22,
+            reset: false,
+            speculative_tail: false,
+            has_more: false,
+        });
+
+        let assistant: Vec<_> = model.transcripts[&id]
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                crate::transcript::Item::Assistant(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(assistant, ["hello world"]);
     }
 
     #[test]
