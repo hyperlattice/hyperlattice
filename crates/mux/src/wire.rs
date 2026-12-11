@@ -638,6 +638,18 @@ pub struct EventJournalStatus {
     pub capacity_events: usize,
     pub capacity_bytes: usize,
     pub durable: bool,
+    #[serde(default)]
+    pub published_events: u64,
+    #[serde(default)]
+    pub evicted_events: u64,
+    #[serde(default)]
+    pub sync_requests: u64,
+    #[serde(default)]
+    pub sync_resets: u64,
+    #[serde(default)]
+    pub compactions: u64,
+    #[serde(default)]
+    pub durable_write_errors: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

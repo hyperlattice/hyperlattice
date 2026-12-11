@@ -2842,6 +2842,12 @@ impl ServerState {
                 capacity_events: journal.capacity_events(),
                 capacity_bytes: journal.capacity_bytes(),
                 durable: journal.durable(),
+                published_events: journal.published_events(),
+                evicted_events: journal.evicted_events(),
+                sync_requests: journal.sync_requests(),
+                sync_resets: journal.sync_resets(),
+                compactions: journal.compactions(),
+                durable_write_errors: journal.durable_write_errors(),
             }),
         }
     }

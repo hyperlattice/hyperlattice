@@ -2599,8 +2599,26 @@ async fn server_command(
                             println!("memory: {}", format_size(bytes));
                         }
                         if let Some(journal) = status.event_journal {
+                            let mut health = Vec::new();
+                            if journal.sync_resets != 0 {
+                                health.push(format!("{} sync resets", journal.sync_resets));
+                            }
+                            if journal.durable_write_errors != 0 {
+                                health.push(format!(
+                                    "{} journal write errors",
+                                    journal.durable_write_errors
+                                ));
+                            }
+                            if journal.compactions != 0 {
+                                health.push(format!("{} compactions", journal.compactions));
+                            }
+                            let health = if health.is_empty() {
+                                String::new()
+                            } else {
+                                format!("; {}", health.join(", "))
+                            };
                             println!(
-                                "event-journal: seq {}..{} ({} events, {}{}, cap {} events/{})",
+                                "event-journal: seq {}..{} ({} events, {}{}, cap {} events/{}){}",
                                 journal.oldest_sequence,
                                 journal.latest_sequence,
                                 journal.retained_events,
@@ -2608,6 +2626,7 @@ async fn server_command(
                                 if journal.durable { ", durable" } else { "" },
                                 journal.capacity_events,
                                 format_size(journal.capacity_bytes as u64),
+                                health,
                             );
                         }
                     }
@@ -2730,6 +2749,15 @@ mod tests {
         let cursor = options.since_seq.unwrap();
         assert!(cursor > 0);
         assert!(cursor < EVENT_SEQUENCE_LATEST_REQUEST);
+        client
+            .request(Request::Rename {
+                target: "latest-cursor".into(),
+                session: None,
+                kind: Some("session".into()),
+                label: Some("latest-cursor-renamed".into()),
+            })
+            .await
+            .unwrap();
 
         let mut events = client.events();
         client
@@ -2743,13 +2771,23 @@ mod tests {
             })
             .await
             .unwrap();
-        let event = tokio::time::timeout(Duration::from_secs(2), events.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(event.kind, "sync_caught_up");
-        assert_eq!(event.data["replayed"], serde_json::json!(0));
-        assert_eq!(event.data["reset"], serde_json::json!(false));
+        let mut replayed_sequences = Vec::new();
+        loop {
+            let event = tokio::time::timeout(Duration::from_secs(2), events.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if event.sequence != 0 {
+                assert!(event.sequence > cursor);
+                replayed_sequences.push(event.sequence);
+            }
+            if event.kind == "sync_caught_up" {
+                assert_eq!(event.data["replayed"], serde_json::json!(1));
+                assert_eq!(event.data["reset"], serde_json::json!(false));
+                assert_eq!(replayed_sequences.len(), 1);
+                break;
+            }
+        }
     }
 
     #[tokio::test]

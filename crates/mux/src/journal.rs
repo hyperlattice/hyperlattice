@@ -246,6 +246,12 @@ pub struct EventJournal {
     retained_bytes: usize,
     capacity_events: usize,
     capacity_bytes: usize,
+    published_events: u64,
+    evicted_events: u64,
+    sync_requests: std::cell::Cell<u64>,
+    sync_resets: std::cell::Cell<u64>,
+    compactions: u64,
+    durable_write_errors: u64,
     kinds: KindInterner,
     sessions: IdInterner<SessionId>,
     windows: IdInterner<WindowId>,
@@ -270,8 +276,11 @@ impl EventJournal {
     pub fn open_with_options(path: &Path, options: EventJournalOptions) -> Self {
         let mut journal = Self::with_options(options);
         journal.load(path);
+        journal.published_events = journal.next_sequence.saturating_sub(1);
+        journal.evicted_events = journal.oldest_sequence().saturating_sub(1);
         journal.path = Some(path.to_path_buf());
         if let Err(error) = journal.rewrite_storage() {
+            journal.durable_write_errors += 1;
             tracingless_eprintln(format_args!(
                 "mux event journal persistence disabled: {error}\n"
             ));
@@ -286,6 +295,12 @@ impl EventJournal {
             retained_bytes: 0,
             capacity_events: capacity_events.max(1),
             capacity_bytes: capacity_bytes.max(1),
+            published_events: 0,
+            evicted_events: 0,
+            sync_requests: std::cell::Cell::new(0),
+            sync_resets: std::cell::Cell::new(0),
+            compactions: 0,
+            durable_write_errors: 0,
             kinds: KindInterner::default(),
             sessions: IdInterner::default(),
             windows: IdInterner::default(),
@@ -343,6 +358,7 @@ impl EventJournal {
         let (frame, record) = encode_journal_event(&event)?;
         let entry = self.entry_for(&event, frame.clone());
         self.push_entry(entry);
+        self.published_events += 1;
         self.append_storage(&record);
         Ok((event, frame))
     }
@@ -395,6 +411,7 @@ impl EventJournal {
 
     fn evict_entry(&mut self) {
         if let Some(evicted) = self.entries.pop_front() {
+            self.evicted_events += 1;
             let reclaimed = self.release_entry(&evicted);
             self.retained_bytes = self
                 .retained_bytes
@@ -423,6 +440,7 @@ impl EventJournal {
         let mut compact = false;
         if let Some(storage) = self.storage.as_mut() {
             if storage.writer.write_all(record).is_err() {
+                self.durable_write_errors += 1;
                 self.storage = None;
                 return;
             }
@@ -431,8 +449,13 @@ impl EventJournal {
             compact = storage.entries > self.capacity_events.saturating_mul(2)
                 || storage.bytes > (self.capacity_bytes as u64).saturating_mul(2);
         }
-        if compact && self.rewrite_storage().is_err() {
-            self.storage = None;
+        if compact {
+            if self.rewrite_storage().is_err() {
+                self.durable_write_errors += 1;
+                self.storage = None;
+            } else {
+                self.compactions += 1;
+            }
         }
     }
 
@@ -509,6 +532,10 @@ impl EventJournal {
         );
         let reset =
             after_sequence < oldest_sequence.saturating_sub(1) || after_sequence > latest_sequence;
+        self.sync_requests.set(self.sync_requests.get() + 1);
+        if reset {
+            self.sync_resets.set(self.sync_resets.get() + 1);
+        }
         let mut entries = Vec::new();
         let start_index = after_sequence
             .saturating_add(1)
@@ -578,6 +605,30 @@ impl EventJournal {
 
     pub fn durable(&self) -> bool {
         self.storage.is_some()
+    }
+
+    pub fn published_events(&self) -> u64 {
+        self.published_events
+    }
+
+    pub fn evicted_events(&self) -> u64 {
+        self.evicted_events
+    }
+
+    pub fn sync_requests(&self) -> u64 {
+        self.sync_requests.get()
+    }
+
+    pub fn sync_resets(&self) -> u64 {
+        self.sync_resets.get()
+    }
+
+    pub fn compactions(&self) -> u64 {
+        self.compactions
+    }
+
+    pub fn durable_write_errors(&self) -> u64 {
+        self.durable_write_errors
     }
 }
 
@@ -746,6 +797,37 @@ mod tests {
             .validate()
             .is_err()
         );
+    }
+
+    #[test]
+    fn journal_reports_lifecycle_and_sync_stats() {
+        let mut journal = EventJournal::new(2, EVENT_JOURNAL_MEMORY_BYTES);
+        for index in 0..4 {
+            journal
+                .publish(Event::new(format!("event-{index}")))
+                .unwrap();
+        }
+        let sync = journal.sync_after(1);
+        assert!(sync.reset);
+        assert_eq!(journal.published_events(), 4);
+        assert_eq!(journal.evicted_events(), 2);
+        assert_eq!(journal.sync_requests(), 1);
+        assert_eq!(journal.sync_resets(), 1);
+        assert_eq!(journal.durable_write_errors(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn durable_write_errors_are_counted() {
+        let mut journal = EventJournal::in_memory();
+        journal.storage = Some(JournalStorage {
+            writer: OpenOptions::new().write(true).open("/dev/full").unwrap(),
+            entries: 0,
+            bytes: 0,
+        });
+        journal.publish(Event::new("lost")).unwrap();
+        assert_eq!(journal.durable_write_errors(), 1);
+        assert!(!journal.durable());
     }
 
     #[cfg(unix)]
