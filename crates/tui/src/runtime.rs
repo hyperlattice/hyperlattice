@@ -469,7 +469,9 @@ async fn event_loop(
             if crate::hosts::has_registered_hosts(&refresh_paths)
                 && crate::hosts::registered_node_cache_stale(&refresh_paths)
             {
-                let _ = crate::hosts::refresh_node_cache(&refresh_paths).await;
+                let node_refresh = crate::hosts::refresh_node_cache(&refresh_paths);
+                let session_refresh = crate::hosts::refresh_host_session_cache(&refresh_paths);
+                let _ = tokio::join!(node_refresh, session_refresh);
             }
             tokio::time::sleep(std::time::Duration::from_secs(120)).await;
         }

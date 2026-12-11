@@ -1041,9 +1041,8 @@ fn cached_host_sessions(paths: &Paths, json: bool) -> Result<Vec<HostSessionsRep
     Ok(reports)
 }
 
-async fn host_sessions(
+async fn probe_host_session_reports(
     paths: &Paths,
-    json: bool,
     timeout: Duration,
     jobs: usize,
     autostart: bool,
@@ -1089,10 +1088,27 @@ async fn host_sessions(
             unique.push(report);
         }
     }
-    let reports = unique;
+    Ok(unique)
+}
+
+async fn host_sessions(
+    paths: &Paths,
+    json: bool,
+    timeout: Duration,
+    jobs: usize,
+    autostart: bool,
+) -> Result<Vec<HostSessionsReport>> {
+    let reports = probe_host_session_reports(paths, timeout, jobs, autostart).await?;
     let _ = write_host_session_cache(paths, &reports);
     print_host_sessions(&reports, json)?;
     Ok(reports)
+}
+
+pub(crate) async fn refresh_host_session_cache(paths: &Paths) -> Result<()> {
+    static REFRESH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _guard = REFRESH_LOCK.lock().await;
+    let reports = probe_host_session_reports(paths, Duration::from_secs(1), 16, false).await?;
+    write_host_session_cache(paths, &reports)
 }
 
 pub(crate) async fn refresh_node_cache(paths: &Paths) -> Result<()> {
@@ -1504,6 +1520,34 @@ mod tests {
             cached: false,
             probed_at: Some(chrono::Utc::now() - chrono::Duration::seconds(age_seconds)),
         }
+    }
+
+    #[test]
+    fn host_session_cache_preserves_last_online_topology_when_offline() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config: temp.path().join("config"),
+            data: temp.path().join("data"),
+        };
+        let report = |online: bool| HostSessionsReport {
+            name: "builder".into(),
+            aliases: Vec::new(),
+            endpoint: "ssh://builder".into(),
+            online,
+            node: online.then(|| NodeInfo::new("builder")),
+            sessions: Vec::new(),
+            rtt_ms: online.then_some(1.0),
+            error: (!online).then(|| "offline".into()),
+            cached: false,
+            probed_at: Some(chrono::Utc::now()),
+        };
+        write_host_session_cache(&paths, &[report(true)]).unwrap();
+        write_host_session_cache(&paths, &[report(false)]).unwrap();
+        let bytes = std::fs::read(host_session_cache_file(&paths)).unwrap();
+        let cached: Vec<HostSessionsReport> = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(cached.len(), 1);
+        assert!(cached[0].online);
+        assert!(cached[0].node.is_some());
     }
 
     #[test]

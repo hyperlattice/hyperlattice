@@ -330,6 +330,9 @@ fn install_launchd(paths: &Paths, args: &DaemonRunArgs, force: bool) -> Result<P
             "daemon install currently supports macOS launchd; use `hyperlattice daemon start` on this platform"
         );
     }
+    if args.tailscale {
+        let _ = tailscale_ipv4()?;
+    }
     let plist = launchd_agent_path()?;
     if plist.exists() && !force {
         bail!(
@@ -729,6 +732,14 @@ async fn doctor(paths: &Paths, json: bool, fix: bool) -> Result<()> {
     checks.push(private_file_check(&root.join("server.json"), fix));
     checks.push(private_file_check(&paths.config.join("hosts.json"), fix));
     checks.push(private_file_check(&paths.data.join("node-cache.json"), fix));
+    let host_session_cache = paths.data.join("host-session-cache.json");
+    if host_session_cache.exists() {
+        checks.push(private_file_check(&host_session_cache, fix));
+    }
+    let control_socket = root.join("control.sock");
+    if control_socket.exists() {
+        checks.push(private_file_check(&control_socket, fix));
+    }
 
     if let Some(server) = query_server_status(paths).await {
         checks.push(DoctorCheck::new(
@@ -894,7 +905,7 @@ async fn start(paths: &Paths, args: &DaemonRunArgs) -> Result<()> {
     {
         hl_mux::server::start_detached_with_node(
             &paths.data.join("mux"),
-            listen_options(args),
+            listen_options(args)?,
             node_options(args),
         )
         .await?;
