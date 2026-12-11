@@ -50,7 +50,10 @@ pub enum HostsCommand {
     #[command(about = "Remove a named SSH or TCP mux host")]
     Remove { name: String },
     #[command(about = "Attach this terminal to a session on a named remote node")]
-    Attach { name: String, session: String },
+    Attach {
+        name: String,
+        session: Option<String>,
+    },
     #[command(about = "List mux sessions across the local and named remote nodes")]
     Sessions {
         #[arg(long)]

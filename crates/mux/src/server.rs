@@ -7446,7 +7446,7 @@ fn attach(
     cols: u16,
     client_id: &str,
 ) -> Result<AttachAccept> {
-    let session_id = resolve_session(state, Some(target))?;
+    let session_id = resolve_session(state, (!target.is_empty()).then_some(target))?;
     let (rows, cols) = viewport_size_for_client(state, &session_id, client_id, rows, cols);
     apply_window_size(state, &session_id, rows, cols)?;
     let inner = state.inner.read().unwrap();

@@ -108,6 +108,34 @@ async fn pane_size(client: &MuxClient, session: &str, pane: &str) -> (u16, u16) 
 }
 
 #[tokio::test]
+async fn interactive_attach_empty_target_uses_the_sole_session() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: None,
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response")
+    };
+    let Response::Attach(accepted) = client
+        .request(Request::Attach {
+            session: String::new(),
+            rows: 24,
+            cols: 80,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected attach response")
+    };
+    assert_eq!(accepted.session, created.session_id);
+}
+
+#[tokio::test]
 async fn stream_attach_empty_target_uses_the_sole_sessions_active_pane() {
     let (_temp, client) = server_client().await;
     assert!(client.supports_capability(hl_mux::wire::CAPABILITY_STREAM_ATTACH));

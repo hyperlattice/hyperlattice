@@ -48,10 +48,34 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
             rows: workspace_rows,
             cols,
         })
-        .await?;
-    let Response::Attach(_) = response else {
+        .await;
+    let response = match response {
+        Err(error) if session.is_empty() && error.to_string().contains("specify a session") => {
+            if let Ok(Response::Sessions(sessions)) = client.request(Request::ListSessions).await {
+                if sessions.is_empty() {
+                    bail!("mux server has no sessions");
+                }
+                let choices = sessions
+                    .iter()
+                    .map(|session| {
+                        format!(
+                            "{} ({})",
+                            session.id.short(),
+                            session.label.as_deref().unwrap_or("unlabeled")
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                bail!("specify a session: {choices}");
+            }
+            return Err(error);
+        }
+        result => result?,
+    };
+    let Response::Attach(accepted) = response else {
         bail!("unexpected mux attach response");
     };
+    let session = accepted.session.to_string();
     let _guard = TerminalGuard::enter()?;
     let mut snapshots = client.snapshots();
     let mut latest: Option<Snapshot> = None;
@@ -81,7 +105,7 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
                     Some(Ok(Event::Key(key))) => {
                         if prefix {
                             prefix = false;
-                            if handle_prefix(&client, session, key, &latest).await? {
+                            if handle_prefix(&client, &session, key, &latest).await? {
                                 break;
                             }
                         } else if key.code == KeyCode::Char('b') && key.modifiers == KeyModifiers::CONTROL {
