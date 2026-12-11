@@ -43,7 +43,7 @@ pub use params::{Params, ParamsIter};
 
 const MAX_INTERMEDIATES: usize = 2;
 const MAX_OSC_PARAMS: usize = 16;
-const MAX_OSC_RAW: usize = 1024;
+const MAX_OSC_RAW: usize = 4096;
 
 /// Parser for raw _VTE_ protocol which delegates actions to a [`Perform`]
 ///

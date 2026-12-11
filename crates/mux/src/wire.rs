@@ -1,6 +1,6 @@
 use crate::model::{
-    CaptureFormat, CommandSpec, Event, LayoutPreset, PaneId, PaneInfo, SessionId, SessionInfo,
-    SessionInspection, SplitDirection, WindowId, WindowInfo, WindowLayoutPreset,
+    CaptureFormat, CommandSpec, Event, LayoutPreset, PaneActivityInfo, PaneId, PaneInfo, SessionId,
+    SessionInfo, SessionInspection, SplitDirection, WindowId, WindowInfo, WindowLayoutPreset,
 };
 use base64::Engine as _;
 use bytes::Bytes;
@@ -166,6 +166,9 @@ pub enum Request {
     },
     InspectPane {
         target: String,
+        session: Option<String>,
+    },
+    ListPaneActivities {
         session: Option<String>,
     },
     PaneCwd {
@@ -516,6 +519,7 @@ pub enum Response {
     Panes(Vec<PaneInfo>),
     PaneList(PaneListResult),
     Pane(PaneInfo),
+    PaneActivities(Vec<PaneActivityInfo>),
     PaneCwd(PaneCwdResult),
     Capture(CaptureResult),
     Clipboard(ClipboardContents),
