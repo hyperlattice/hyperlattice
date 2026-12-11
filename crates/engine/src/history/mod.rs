@@ -899,23 +899,6 @@ fn read_index_entry(cache: &Path, seq: u64, events_end: u64) -> Option<JournalIn
     read_index_entries(cache, seq - 1, 1, events_end)?.pop()
 }
 
-fn read_journal_event(
-    file: &mut std::fs::File,
-    entry: JournalIndexEntry,
-    end: u64,
-) -> Option<AgentEvent> {
-    file.seek(SeekFrom::Start(entry.offset)).ok()?;
-    let mut len = [0; 4];
-    file.read_exact(&mut len).ok()?;
-    let len = u32::from_le_bytes(len) as usize;
-    if len > JOURNAL_MAX_EVENT_BYTES || entry.offset + 4 + len as u64 > end {
-        return None;
-    }
-    let mut bytes = vec![0; len];
-    file.read_exact(&mut bytes).ok()?;
-    bincode::deserialize(&bytes).ok()
-}
-
 struct LimitedHashReader<'a, R> {
     inner: &'a mut R,
     remaining: usize,
@@ -1158,9 +1141,8 @@ fn update_journal_incrementally(
         None
     };
     let seed = if count > 0 {
-        let mut file = std::fs::File::open(journal_events_path(cache))
-            .map_err(|error| format!("{}: {error}", cache.display()))?;
-        tail_entry.and_then(|entry| read_journal_event(&mut file, entry, image.header.index_offset))
+        read_journal_events(cache, &image, count as usize - 1, count as usize)
+            .and_then(|events| events.into_iter().next())
     } else {
         None
     };
@@ -3721,6 +3703,34 @@ mod tests {
                 |event| matches!(event, AgentEvent::UserMessage(text) if text == "question 0")
             )
         );
+    }
+
+    #[test]
+    fn journal_appends_truncate_crash_debris_before_replaying_new_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let transcript = dir.path().join("chat.jsonl");
+        std::fs::write(&transcript, codex_turn(0)).unwrap();
+        let source = Source::Codex(transcript.clone());
+        let cache_dir = dir.path().join("cache");
+        load_cached_page(&source, &cache_dir, true, None).unwrap();
+
+        let cache = journal_cache_path(&source, &cache_dir, true).unwrap();
+        use std::io::Write as _;
+        let mut journal = std::fs::OpenOptions::new()
+            .append(true)
+            .open(journal_events_path(&cache))
+            .unwrap();
+        journal.write_all(b"partial-event-crash-debris").unwrap();
+        drop(journal);
+        let mut source_file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&transcript)
+            .unwrap();
+        write!(source_file, "{}", codex_turn(1)).unwrap();
+        drop(source_file);
+
+        let page = load_cached_page(&source, &cache_dir, true, None).unwrap();
+        assert_eq!(page.events, load(&source).unwrap());
     }
 
     #[test]
