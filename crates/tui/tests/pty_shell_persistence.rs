@@ -140,8 +140,14 @@ fn shell_sessions(data: &Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
+fn test_serialization_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap()
+}
+
 #[test]
 fn local_shells_reattach_after_restarting_the_tui() {
+    let _serial = test_serialization_lock();
     let home = std::env::temp_dir().join(format!("hl-pty-persist-{}", uuid::Uuid::new_v4()));
     fs::create_dir_all(&home).unwrap();
     let data = home.join("data");
@@ -183,6 +189,7 @@ fn local_shells_reattach_after_restarting_the_tui() {
 
 #[test]
 fn a_second_tui_spawns_its_own_shell_instead_of_stealing() {
+    let _serial = test_serialization_lock();
     let home = std::env::temp_dir().join(format!("hl-pty-steal-{}", uuid::Uuid::new_v4()));
     fs::create_dir_all(&home).unwrap();
     let data = home.join("data");
