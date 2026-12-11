@@ -231,6 +231,7 @@ pub enum Msg {
         pane: PaneId,
         bytes: Vec<u8>,
     },
+    ResyncStart(PaneId),
     Connection {
         pane: PaneId,
         connection: PaneConnection,
@@ -1764,6 +1765,21 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 );
                 parser.process(&bytes);
                 pane.parser = Some(parser);
+            }
+        }
+        Msg::ResyncStart(pane) => {
+            if let Some(pane) = state.by_id(pane) {
+                let (rows, cols) = pane
+                    .parser
+                    .as_ref()
+                    .map(|parser| parser.screen().size())
+                    .unwrap_or((24, 80));
+                pane.parser = Some(vt100::Parser::new_with_callbacks(
+                    rows,
+                    cols,
+                    pane.scrollback,
+                    Replies::default(),
+                ));
             }
         }
         Msg::Connection { pane, connection } => {

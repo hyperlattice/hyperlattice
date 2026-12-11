@@ -249,7 +249,7 @@ async fn stream_baseline_round(
     lines: usize,
     marker: &str,
     mixed: bool,
-) -> (usize, usize, usize, usize, usize, usize, u64) {
+) -> (usize, usize, usize, usize, Vec<(u64, usize, usize)>) {
     let spawn = output_spawn(lines + 128, lines, true, true, mixed);
     let (session, pane) = create_pane(client, "baseline-bench", spawn).await;
     wait_for_capture_text(client, &pane, &session, "READY").await;
@@ -300,22 +300,28 @@ async fn stream_baseline_round(
             widths.push(transport_len);
         }
     }
-    let catchup_gap = 4096.min(output_offset.saturating_sub(1)).max(1);
-    let Response::Capture(catchup) = client
-        .request(Request::StreamPane {
-            pane: pane.to_string(),
-            session: Some(session.clone()),
-            compressed: true,
-            since_output_offset: Some(output_offset - catchup_gap),
-        })
-        .await
-        .unwrap()
-    else {
-        panic!("unexpected response");
-    };
-    assert!(catchup.output_delta, "catch-up was not incremental");
-    let incremental_wire = catchup.transport_len();
-    let incremental_bytes = catchup.decode_bytes().unwrap().len();
+    let mut catchups = Vec::new();
+    for catchup_gap in [1024, 4096, 16384, 65536] {
+        let catchup_gap = catchup_gap.min(output_offset.saturating_sub(1)).max(1);
+        let Response::Capture(catchup) = client
+            .request(Request::StreamPane {
+                pane: pane.to_string(),
+                session: Some(session.clone()),
+                compressed: true,
+                since_output_offset: Some(output_offset - catchup_gap),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        assert!(catchup.output_delta, "catch-up was not incremental");
+        catchups.push((
+            catchup_gap,
+            catchup.transport_len(),
+            catchup.decode_bytes().unwrap().len(),
+        ));
+    }
     let _ = client
         .request(Request::KillSessions {
             targets: vec![session],
@@ -326,9 +332,7 @@ async fn stream_baseline_round(
         compressed_wire,
         compressed_bytes,
         decompressed_bytes,
-        incremental_wire,
-        incremental_bytes,
-        catchup_gap,
+        catchups,
     )
 }
 
@@ -501,15 +505,8 @@ async fn main() {
         mixed,
     )
     .await;
-    let (
-        raw_baseline,
-        compressed_baseline,
-        compressed_bytes,
-        decompressed_bytes,
-        incremental_wire,
-        incremental_bytes,
-        catchup_gap,
-    ) = stream_baseline_round(&client, lines, &marker, mixed).await;
+    let (raw_baseline, compressed_baseline, compressed_bytes, decompressed_bytes, catchups) =
+        stream_baseline_round(&client, lines, &marker, mixed).await;
     let (congested_frames, congested_uncompressed, congested_wire) =
         congested_queue_round(&client, lines * 4, mixed).await;
     println!(
@@ -540,14 +537,16 @@ async fn main() {
         compressed_bytes,
         decompressed_bytes
     );
-    println!(
-        "incremental-catchup gap={}B full-wire={}B delta-wire={}B reduction={:.1}x decoded={}B",
-        catchup_gap,
-        compressed_baseline,
-        incremental_wire,
-        compressed_baseline as f64 / incremental_wire.max(1) as f64,
-        incremental_bytes
-    );
+    for (catchup_gap, incremental_wire, incremental_bytes) in catchups {
+        println!(
+            "incremental-catchup gap={}B full-wire={}B delta-wire={}B reduction={:.1}x decoded={}B",
+            catchup_gap,
+            compressed_baseline,
+            incremental_wire,
+            compressed_baseline as f64 / incremental_wire.max(1) as f64,
+            incremental_bytes
+        );
+    }
     println!(
         "congested-queue frames={} uncompressed={}B resident-wire={}B reduction={:.1}x",
         congested_frames,

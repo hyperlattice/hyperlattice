@@ -1598,65 +1598,129 @@ struct PaneHandle {
 const OUTPUT_COMPRESSION_MIN_BYTES: usize = 64;
 const OUTPUT_ZSTD_MIN_BYTES: usize = 4096;
 
-std::thread_local! {
-    static OUTPUT_COMPRESSOR: std::cell::RefCell<(
-        lz4_flex::block::CompressTable,
-        Vec<u8>,
-    )> = std::cell::RefCell::new((lz4_flex::block::CompressTable::default(), Vec::new()));
+const OUTPUT_COMPRESSION_POOL_WORKERS: usize = 8;
+const OUTPUT_COMPRESSION_SCRATCH_KEEP_BYTES: usize = 256 * 1024;
+
+struct OutputLz4Worker {
+    table: lz4_flex::block::CompressTable,
+    scratch: Vec<u8>,
+}
+
+fn output_lz4_pool() -> &'static Mutex<Vec<OutputLz4Worker>> {
+    static POOL: std::sync::OnceLock<Mutex<Vec<OutputLz4Worker>>> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(Vec::new()))
 }
 
 fn with_compressed_block<T>(bytes: &[u8], use_compressed: impl FnOnce(&[u8]) -> T) -> Option<T> {
     if bytes.len() < OUTPUT_COMPRESSION_MIN_BYTES {
         return None;
     }
-    OUTPUT_COMPRESSOR.with(|compressor| {
-        let mut compressor = compressor.borrow_mut();
-        let (table, scratch) = &mut *compressor;
-        let required = 4 + lz4_flex::block::get_maximum_output_size(bytes.len());
-        if scratch.len() < required {
-            scratch.resize(required, 0);
-        }
-        scratch[..4].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
-        let compressed_len =
-            lz4_flex::block::compress_into_with_table(bytes, &mut scratch[4..required], table)
-                .ok()?;
-        let compressed_len = compressed_len + 4;
-        (compressed_len < bytes.len()).then(|| use_compressed(&scratch[..compressed_len]))
-    })
+    let mut worker = output_lz4_pool()
+        .lock()
+        .unwrap()
+        .pop()
+        .unwrap_or_else(|| OutputLz4Worker {
+            table: lz4_flex::block::CompressTable::default(),
+            scratch: Vec::new(),
+        });
+    let required = 4 + lz4_flex::block::get_maximum_output_size(bytes.len());
+    if worker.scratch.len() < required {
+        worker.scratch.resize(required, 0);
+    }
+    worker.scratch[..4].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
+    let compressed_len = lz4_flex::block::compress_into_with_table(
+        bytes,
+        &mut worker.scratch[4..required],
+        &mut worker.table,
+    )
+    .ok()?;
+    let compressed_len = compressed_len + 4;
+    let result =
+        (compressed_len < bytes.len()).then(|| use_compressed(&worker.scratch[..compressed_len]));
+    worker.scratch.clear();
+    if worker.scratch.capacity() > OUTPUT_COMPRESSION_SCRATCH_KEEP_BYTES {
+        worker
+            .scratch
+            .shrink_to(OUTPUT_COMPRESSION_SCRATCH_KEEP_BYTES);
+    }
+    let mut pool = output_lz4_pool().lock().unwrap();
+    if pool.len() < OUTPUT_COMPRESSION_POOL_WORKERS {
+        pool.push(worker);
+    }
+    result
 }
 
-std::thread_local! {
-    static OUTPUT_ZSTD_COMPRESSOR: std::cell::RefCell<(
-        Option<zstd::bulk::Compressor<'static>>,
-        Vec<u8>,
-    )> = const { std::cell::RefCell::new((None, Vec::new())) };
+struct OutputZstdWorker {
+    compressor: zstd::bulk::Compressor<'static>,
+    compression_level: i32,
+    scratch: Vec<u8>,
+}
+
+impl OutputZstdWorker {
+    fn new() -> Option<Self> {
+        let mut compressor = zstd::bulk::Compressor::new(1).ok()?;
+        compressor
+            .set_parameter(zstd::zstd_safe::CParameter::WindowLog(16))
+            .ok()?;
+        Some(Self {
+            compressor,
+            compression_level: 1,
+            scratch: Vec::new(),
+        })
+    }
+}
+
+fn output_zstd_pool() -> &'static Mutex<Vec<OutputZstdWorker>> {
+    static POOL: std::sync::OnceLock<Mutex<Vec<OutputZstdWorker>>> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(Vec::new()))
 }
 
 fn with_compressed_zstd_block<T>(
     bytes: &[u8],
+    compression_level: i32,
     use_compressed: impl FnOnce(&[u8]) -> T,
 ) -> Option<T> {
     if bytes.len() < OUTPUT_COMPRESSION_MIN_BYTES {
         return None;
     }
-    OUTPUT_ZSTD_COMPRESSOR.with(|compressor_state| {
-        let mut compressor_state = compressor_state.borrow_mut();
-        let (compressor, scratch) = &mut *compressor_state;
-        if compressor.is_none() {
-            let mut new_compressor = zstd::bulk::Compressor::new(1).ok()?;
-            new_compressor
-                .set_parameter(zstd::zstd_safe::CParameter::WindowLog(16))
-                .ok()?;
-            *compressor = Some(new_compressor);
-        }
-        scratch.clear();
-        scratch.reserve(zstd::zstd_safe::compress_bound(bytes.len()));
-        compressor
-            .as_mut()?
-            .compress_to_buffer(bytes, scratch)
+    let mut worker = output_zstd_pool()
+        .lock()
+        .unwrap()
+        .pop()
+        .or_else(OutputZstdWorker::new)?;
+    if worker.compression_level != compression_level {
+        worker
+            .compressor
+            .set_parameter(zstd::zstd_safe::CParameter::CompressionLevel(
+                compression_level,
+            ))
             .ok()?;
-        (scratch.len() < bytes.len()).then(|| use_compressed(scratch))
-    })
+        worker
+            .compressor
+            .set_parameter(zstd::zstd_safe::CParameter::WindowLog(16))
+            .ok()?;
+        worker.compression_level = compression_level;
+    }
+    worker.scratch.clear();
+    worker
+        .scratch
+        .reserve(zstd::zstd_safe::compress_bound(bytes.len()));
+    worker
+        .compressor
+        .compress_to_buffer(bytes, &mut worker.scratch)
+        .ok()?;
+    let result = (worker.scratch.len() < bytes.len()).then(|| use_compressed(&worker.scratch));
+    worker.scratch.clear();
+    if worker.scratch.capacity() > OUTPUT_COMPRESSION_SCRATCH_KEEP_BYTES {
+        worker
+            .scratch
+            .shrink_to(OUTPUT_COMPRESSION_SCRATCH_KEEP_BYTES);
+    }
+    let mut pool = output_zstd_pool().lock().unwrap();
+    if pool.len() < OUTPUT_COMPRESSION_POOL_WORKERS {
+        pool.push(worker);
+    }
+    result
 }
 
 fn compressed_output_frame(kind: u8, payload: &Bytes, fallback: &Frame) -> Frame {
@@ -1687,7 +1751,7 @@ fn compressed_output_v2_frame(
             kind: wire::FRAME_OUTPUT_V2_LZ4,
             payload: wire::encode_output_seq(pane, offset, compressed),
         }),
-        OutputCompression::Zstd => with_compressed_zstd_block(bytes, |compressed| Frame {
+        OutputCompression::Zstd => with_compressed_zstd_block(bytes, 5, |compressed| Frame {
             kind: wire::FRAME_OUTPUT_V2_ZSTD,
             payload: wire::encode_output_seq(pane, offset, compressed),
         }),
@@ -3305,9 +3369,19 @@ async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result
     )?;
     wire::write_frame(&mut writer, &ok).await?;
 
-    let (outgoing, mut outgoing_rx) = mpsc::channel::<Frame>(64);
+    // Keep small control responses ahead of bulk terminal output on slow links.
+    let (control_outgoing, mut control_rx) = mpsc::channel::<Frame>(32);
+    let (bulk_outgoing, mut bulk_rx) = mpsc::channel::<Frame>(32);
     let writer_task = tokio::spawn(async move {
-        while let Some(frame) = outgoing_rx.recv().await {
+        loop {
+            let frame = tokio::select! {
+                biased;
+                frame = control_rx.recv() => frame,
+                frame = bulk_rx.recv() => frame,
+            };
+            let Some(frame) = frame else {
+                break;
+            };
             if wire::write_frame(&mut writer, &frame).await.is_err() {
                 break;
             }
@@ -3319,13 +3393,14 @@ async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result
             wire::FRAME_REQUEST => {
                 let envelope: RequestEnvelope = frame.parse_json()?;
                 let state = Arc::clone(&state);
-                let outgoing = outgoing.clone();
+                let bulk_outgoing = bulk_outgoing.clone();
+                let control_outgoing = control_outgoing.clone();
                 let client_id = client_id.clone();
                 tokio::spawn(async move {
                     let mut response = match handle_request(
                         state,
                         envelope.op,
-                        outgoing.clone(),
+                        bulk_outgoing,
                         client_id.clone(),
                         capabilities,
                     )
@@ -3344,10 +3419,10 @@ async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result
                             kind: wire::FRAME_CAPTURE_BINARY,
                             payload: wire::encode_capture_binary(envelope.request_id, &bytes),
                         };
-                        let _ = outgoing.send(frame).await;
+                        let _ = control_outgoing.send(frame).await;
                     }
                     if let Ok(frame) = Frame::json(wire::FRAME_RESPONSE, &response) {
-                        let _ = outgoing.send(frame).await;
+                        let _ = control_outgoing.send(frame).await;
                     }
                 });
             }
@@ -3366,7 +3441,8 @@ async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result
             _ => {}
         }
     }
-    drop(outgoing);
+    drop(control_outgoing);
+    drop(bulk_outgoing);
     writer_task.abort();
     let _ = writer_task.await;
     state.event_for(
@@ -6080,7 +6156,7 @@ fn compress_stream_capture_bytes(
     if zstd
         && bytes.len() >= OUTPUT_ZSTD_MIN_BYTES
         && let Some(compressed) =
-            with_compressed_zstd_block(&bytes, |compressed| compressed.to_vec())
+            with_compressed_zstd_block(&bytes, 5, |compressed| compressed.to_vec())
     {
         return (compressed, Some("zstd".into()));
     }
@@ -7522,6 +7598,23 @@ mod tests {
     use super::{Layout, TITLE_SLOTS, Window};
     use crate::model::{PaneId, WindowId};
     use std::collections::HashMap;
+
+    #[test]
+    fn output_compression_workers_are_bounded_across_threads() {
+        let input = b"compressible mux output worker line\n".repeat(512);
+        std::thread::scope(|scope| {
+            for _ in 0..32 {
+                scope.spawn(|| {
+                    for _ in 0..8 {
+                        assert!(with_compressed_block(&input, |_| {}).is_some());
+                        assert!(with_compressed_zstd_block(&input, 1, |_| {}).is_some());
+                    }
+                });
+            }
+        });
+        assert!(output_lz4_pool().lock().unwrap().len() <= OUTPUT_COMPRESSION_POOL_WORKERS);
+        assert!(output_zstd_pool().lock().unwrap().len() <= OUTPUT_COMPRESSION_POOL_WORKERS);
+    }
 
     #[tokio::test]
     async fn event_broadcasts_share_one_event_allocation() {

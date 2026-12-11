@@ -6,6 +6,7 @@ use crate::terminal as shell;
 use hl_mux::client::{MuxClient, OutputChunk};
 use hl_mux::model::{PaneStatus, SessionId};
 use hl_mux::wire::{Request, Response, SpawnRequest};
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -14,7 +15,9 @@ use tokio::sync::{broadcast, mpsc};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
 const PING_INTERVAL: Duration = Duration::from_secs(5);
-const PING_TIMEOUT: Duration = Duration::from_millis(1500);
+const PING_TIMEOUT: Duration = Duration::from_secs(3);
+const RESYNC_TIMEOUT: Duration = Duration::from_secs(10);
+const RESYNC_PENDING_WIRE_BYTES: usize = 128 * 1024;
 
 #[derive(Clone)]
 struct RemoteConnection {
@@ -307,6 +310,11 @@ async fn connect_remote(
     Ok((client, outputs, connection, None, Some(0), None))
 }
 
+struct ResyncedRemote {
+    output_offset: u64,
+    end_of_stream: bool,
+}
+
 async fn watch_remote(
     pane: shell::PaneId,
     client: Arc<MuxClient>,
@@ -324,6 +332,7 @@ async fn watch_remote(
     loop {
         tokio::select! {
             output = outputs.recv() => {
+                ping.reset();
                 match output {
                     Some(chunk) => {
                         if chunk.pane != pane_id {
@@ -333,16 +342,22 @@ async fn watch_remote(
                             if chunk.offset.is_some() {
                                 let Some(resynced) = resync_remote(
                                     pane,
-                                    &client,
                                     connection,
+                                    &mut outputs,
+                                    &pane_id,
                                     &actions,
                                     &flow,
                                     expected_output_offset,
                                 )
-                                .await else {
+                                .await
+                                else {
                                     return WatchOutcome::Disconnected;
                                 };
-                                expected_output_offset = Some(resynced);
+                                expected_output_offset = Some(resynced.output_offset);
+                                if resynced.end_of_stream {
+                                    return finish_remote_end(pane, &client, connection, &actions)
+                                        .await;
+                                }
                             }
                             continue;
                         };
@@ -357,16 +372,22 @@ async fn watch_remote(
                                 }
                                 let Some(resynced) = resync_remote(
                                     pane,
-                                    &client,
                                     connection,
+                                    &mut outputs,
+                                    &pane_id,
                                     &actions,
                                     &flow,
                                     expected_output_offset,
                                 )
-                                .await else {
+                                .await
+                                else {
                                     return WatchOutcome::Disconnected;
                                 };
-                                expected_output_offset = Some(resynced);
+                                expected_output_offset = Some(resynced.output_offset);
+                                if resynced.end_of_stream {
+                                    return finish_remote_end(pane, &client, connection, &actions)
+                                        .await;
+                                }
                             }
                             if !end_of_stream && let Some(expected) = expected_output_offset {
                                 if offset > expected {
@@ -386,10 +407,7 @@ async fn watch_remote(
                             if std::env::var_os("HL_DEBUG_REMOTE").is_some() {
                                 eprintln!("eof offset={:?} expected={:?}", chunk.offset, expected_output_offset);
                             }
-                            let status = inspect_exit_status(&client, connection).await;
-                            let _ = actions.send(Action::Terminal(shell::Msg::Exited(pane, status)));
-                            let _ = actions.send(Action::Terminal(shell::Msg::Drained(pane)));
-                            return WatchOutcome::Ended;
+                            return finish_remote_end(pane, &client, connection, &actions).await;
                         }
                         let len = bytes.len();
                         if !flow.take_async(len).await {
@@ -433,54 +451,142 @@ async fn watch_remote(
     }
 }
 
+async fn send_chunked_output(
+    pane: shell::PaneId,
+    bytes: Vec<u8>,
+    actions: &ActionSender,
+    flow: &Arc<ShellFlow>,
+) -> bool {
+    let bytes = bytes::Bytes::from(bytes);
+    for start in (0..bytes.len()).step_by(IO_CHUNK_BYTES) {
+        let chunk = bytes.slice(start..(start + IO_CHUNK_BYTES).min(bytes.len()));
+        let len = chunk.len();
+        if !flow.take_async(len).await {
+            return false;
+        }
+        let _ = actions.send(Action::Terminal(shell::Msg::Output {
+            pane,
+            bytes: chunk,
+            len,
+        }));
+    }
+    true
+}
+
 async fn resync_remote(
     pane: shell::PaneId,
-    client: &Arc<MuxClient>,
     connection: &RemoteConnection,
+    outputs: &mut mpsc::Receiver<OutputChunk>,
+    pane_id: &str,
     actions: &ActionSender,
     flow: &Arc<ShellFlow>,
     since_output_offset: Option<u64>,
-) -> Option<u64> {
+) -> Option<ResyncedRemote> {
     let _ = actions.send(Action::Terminal(shell::Msg::Connection {
         pane,
         connection: shell::PaneConnection::Syncing,
     }));
-    let response = tokio::time::timeout(
-        Duration::from_secs(2),
-        client.request(Request::StreamPane {
-            pane: connection.pane.to_string(),
-            session: Some(connection.session.to_string()),
-            compressed: true,
-            since_output_offset,
-        }),
-    )
-    .await
-    .ok()?
-    .ok()?;
+    let request = connection.client.request(Request::StreamPane {
+        pane: connection.pane.to_string(),
+        session: Some(connection.session.to_string()),
+        compressed: true,
+        since_output_offset,
+    });
+    tokio::pin!(request);
+    let timeout = tokio::time::sleep(RESYNC_TIMEOUT);
+    tokio::pin!(timeout);
+    let mut pending = VecDeque::new();
+    let mut pending_wire_bytes = 0usize;
+    let response = loop {
+        tokio::select! {
+            response = &mut request => {
+                let Ok(response) = response else {
+                    return None;
+                };
+                break response;
+            }
+            output = outputs.recv() => {
+                let chunk = output?;
+                if chunk.pane != pane_id {
+                    continue;
+                }
+                pending_wire_bytes += chunk.wire_bytes.max(1);
+                pending.push_back(chunk);
+                while pending_wire_bytes > RESYNC_PENDING_WIRE_BYTES && pending.len() > 1 {
+                    let Some(old) = pending.pop_front() else {
+                        break;
+                    };
+                    pending_wire_bytes = pending_wire_bytes.saturating_sub(old.wire_bytes.max(1));
+                }
+            }
+            _ = &mut timeout => return None,
+        }
+    };
     let Response::Capture(baseline) = response else {
         return None;
     };
     let bytes = baseline.decode_bytes()?;
-    let output_offset = baseline.output_offset?;
+    let mut output_offset = baseline.output_offset?;
     if baseline.output_delta {
-        for chunk in bytes.chunks(IO_CHUNK_BYTES) {
-            if !flow.take_async(chunk.len()).await {
+        if !send_chunked_output(pane, bytes, actions, flow).await {
+            return None;
+        }
+    } else if bytes.len() <= IO_CHUNK_BYTES {
+        let _ = actions.send(Action::Terminal(shell::Msg::Resync { pane, bytes }));
+    } else {
+        let _ = actions.send(Action::Terminal(shell::Msg::ResyncStart(pane)));
+        if !send_chunked_output(pane, bytes, actions, flow).await {
+            return None;
+        }
+    }
+
+    let mut end_of_stream = false;
+    while let Some(chunk) = pending.pop_front() {
+        let mut bytes = chunk.bytes()?;
+        let empty = bytes.is_empty();
+        if let Some(offset) = chunk.offset {
+            if offset > output_offset {
                 return None;
             }
-            let _ = actions.send(Action::Terminal(shell::Msg::Output {
-                pane,
-                bytes: bytes::Bytes::copy_from_slice(chunk),
-                len: chunk.len(),
-            }));
+            if offset < output_offset {
+                let overlap = usize::try_from(output_offset - offset).unwrap_or(usize::MAX);
+                if overlap >= bytes.len() {
+                    continue;
+                }
+                bytes = bytes.slice(overlap..);
+            }
+            output_offset += bytes.len() as u64;
         }
-    } else {
-        let _ = actions.send(Action::Terminal(shell::Msg::Resync { pane, bytes }));
+        if empty {
+            end_of_stream = true;
+            continue;
+        }
+        let len = bytes.len();
+        if !flow.take_async(len).await {
+            return None;
+        }
+        let _ = actions.send(Action::Terminal(shell::Msg::Output { pane, bytes, len }));
     }
     let _ = actions.send(Action::Terminal(shell::Msg::Connection {
         pane,
         connection: shell::PaneConnection::Live,
     }));
-    Some(output_offset)
+    Some(ResyncedRemote {
+        output_offset,
+        end_of_stream,
+    })
+}
+
+async fn finish_remote_end(
+    pane: shell::PaneId,
+    client: &Arc<MuxClient>,
+    connection: &RemoteConnection,
+    actions: &ActionSender,
+) -> WatchOutcome {
+    let status = inspect_exit_status(client, connection).await;
+    let _ = actions.send(Action::Terminal(shell::Msg::Exited(pane, status)));
+    let _ = actions.send(Action::Terminal(shell::Msg::Drained(pane)));
+    WatchOutcome::Ended
 }
 
 async fn inspect_exit_status(
@@ -508,7 +614,10 @@ async fn inspect_exit_status(
 }
 
 fn fatal_remote_setup_error(error: &eyre::Error) -> bool {
-    error.to_string().starts_with("remote host not found:")
+    let text = error.to_string();
+    text.starts_with("remote host not found:")
+        || text == "not an ssh endpoint"
+        || text.contains("invalid ssh mux endpoint")
 }
 
 async fn remote_shell_task(
@@ -551,7 +660,7 @@ async fn remote_shell_task(
                     }
                     if fatal {
                         let text = format!(
-                            "Remote host '{host}' is not registered.\r\nRun `hyperlattice hosts add {host} ssh://...` to configure it.\r\n"
+                            "Remote host '{host}' could not be opened: {error}\r\nRun `hyperlattice hosts add {host} ssh://...` to configure it, or `hyperlattice hosts ls` to inspect existing hosts.\r\n"
                         );
                         let _ = actions.send(Action::Terminal(shell::Msg::Resync {
                             pane,
