@@ -205,6 +205,10 @@ pub enum MuxCommand {
         #[arg(long, short)]
         session: Option<String>,
         #[arg(long)]
+        pane: Option<String>,
+        #[arg(long)]
+        window: Option<String>,
+        #[arg(long)]
         all: bool,
         #[arg(
             long = "kind",
@@ -989,6 +993,8 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand, connection: ConnectionA
         }
         MuxCommand::Events {
             session,
+            pane,
+            window,
             all,
             kinds,
             json,
@@ -996,6 +1002,8 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand, connection: ConnectionA
             client
                 .request(Request::SubscribeEvents {
                     session,
+                    pane: pane.clone(),
+                    window: window.clone(),
                     all,
                     kinds,
                 })
@@ -1009,6 +1017,14 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand, connection: ConnectionA
                 };
                 if event.kind == "mux_disconnected" {
                     bail!("mux server disconnected");
+                }
+                if !event_id_matches(event.pane.as_ref().map(|id| id.as_str()), pane.as_ref())
+                    || !event_id_matches(
+                        event.window.as_ref().map(|id| id.as_str()),
+                        window.as_ref(),
+                    )
+                {
+                    continue;
                 }
                 if json {
                     println!("{}", serde_json::to_string(&event)?);
@@ -1038,8 +1054,10 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand, connection: ConnectionA
             client
                 .request(Request::SubscribeEvents {
                     session,
+                    pane: pane.clone(),
+                    window: window.clone(),
                     all,
-                    kinds: Vec::new(),
+                    kinds: vec![kind.clone()],
                 })
                 .await?;
             let mut events = client.events();

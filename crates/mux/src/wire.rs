@@ -227,6 +227,10 @@ pub enum Request {
     },
     SubscribeEvents {
         session: Option<String>,
+        #[serde(default)]
+        pane: Option<String>,
+        #[serde(default)]
+        window: Option<String>,
         all: bool,
         kinds: Vec<String>,
     },

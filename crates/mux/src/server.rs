@@ -1673,10 +1673,12 @@ async fn handle_request(
             .map(Response::Renamed),
         Request::SubscribeEvents {
             session,
+            pane,
+            window,
             all,
             kinds,
         } => {
-            subscribe_events(state, session, all, kinds, outgoing)?;
+            subscribe_events(state, session, pane, window, all, kinds, outgoing)?;
             Ok(Response::EventsSubscribed)
         }
         Request::AutomationAdd {
@@ -4479,6 +4481,47 @@ fn window_for_pane(
         .map(|index| session.windows[*index].id.clone())
 }
 
+fn resolve_event_window(
+    state: &Arc<ServerState>,
+    session_filter: Option<&SessionId>,
+    target: &str,
+) -> Result<WindowId> {
+    let numeric = target.parse::<usize>().is_ok();
+    let inner = state.inner.read().unwrap();
+    let matches: Vec<_> = inner
+        .sessions
+        .values()
+        .filter(|session| session_filter.is_none_or(|id| session.id == *id))
+        .flat_map(|session| &session.windows)
+        .filter(|window| {
+            window.id.as_str() == target
+                || (!numeric && window.label.as_deref() == Some(target))
+                || matches_id(window.id.as_str(), target)
+        })
+        .map(|window| window.id.clone())
+        .collect();
+    match matches.len() {
+        1 => return Ok(matches[0].clone()),
+        0 => {}
+        _ => return Err(eyre!("window target is ambiguous: {target}")),
+    }
+
+    if numeric {
+        let session_id = match session_filter {
+            Some(session) => session.clone(),
+            None if inner.sessions.len() == 1 => inner.sessions.values().next().unwrap().id.clone(),
+            None => bail!("no session selected"),
+        };
+        let session = inner
+            .sessions
+            .get(&session_id)
+            .ok_or_else(|| eyre!("session not found"))?;
+        let index = resolve_window_in(session, Some(target))?;
+        return Ok(session.windows[index].id.clone());
+    }
+    Err(eyre!("window not found: {target}"))
+}
+
 fn cached_event_frame(state: &Arc<ServerState>, event: &Event) -> std::io::Result<Frame> {
     let mut cache = state.event_frames.lock().unwrap();
     if let Some(frame) = cache.get(&event.sequence) {
@@ -4495,6 +4538,8 @@ fn cached_event_frame(state: &Arc<ServerState>, event: &Event) -> std::io::Resul
 fn subscribe_events(
     state: Arc<ServerState>,
     session: Option<String>,
+    pane: Option<String>,
+    window: Option<String>,
     all: bool,
     kinds: Vec<String>,
     outgoing: mpsc::Sender<Frame>,
@@ -4502,10 +4547,25 @@ fn subscribe_events(
     let session_filter = session
         .map(|target| resolve_session(&state, Some(&target)))
         .transpose()?;
+    let pane_filter = pane
+        .map(|target| {
+            resolve_pane(
+                &state,
+                Some(&target),
+                session_filter.as_ref().map(|id| id.as_str()),
+            )
+            .map(|pane| pane.id.clone())
+        })
+        .transpose()?;
+    let window_filter = window
+        .map(|target| resolve_event_window(&state, session_filter.as_ref(), &target))
+        .transpose()?;
     let mut events = state.events.subscribe();
     tokio::spawn(async move {
         loop {
-            match events.recv().await {
+            tokio::select! {
+                _ = outgoing.closed() => break,
+                event = events.recv() => match event {
                 Ok(event) => {
                     if !all && event.kind.starts_with("client_") {
                         continue;
@@ -4519,6 +4579,25 @@ fn subscribe_events(
                     {
                         continue;
                     }
+                    if pane_filter
+                        .as_ref()
+                        .is_some_and(|pane| event.pane.as_ref() != Some(pane))
+                    {
+                        continue;
+                    }
+                    if let Some(window) = window_filter.as_ref() {
+                        let event_window = event.window.clone().or_else(|| {
+                            match (event.session.as_ref(), event.pane.as_ref()) {
+                                (Some(session), Some(pane)) => {
+                                    window_for_pane(&state, session, pane)
+                                }
+                                _ => None,
+                            }
+                        });
+                        if event_window.as_ref() != Some(window) {
+                            continue;
+                        }
+                    }
                     let Ok(frame) = cached_event_frame(&state, &event) else {
                         continue;
                     };
@@ -4528,6 +4607,7 @@ fn subscribe_events(
                 }
                 Err(broadcast::error::RecvError::Closed) => break,
                 Err(broadcast::error::RecvError::Lagged(_)) => {}
+            }
             }
         }
     });
@@ -5034,6 +5114,86 @@ mod tests {
         parser.process(b"d");
         assert_eq!(parser.screen().cell(0, 2).unwrap().contents(), "c");
         assert_eq!(parser.screen().cell(1, 0).unwrap().contents(), "d");
+    }
+
+    #[test]
+    fn numeric_window_short_ids_resolve_before_positions() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = std::sync::Arc::new(ServerState::new(
+            temp.path().to_path_buf(),
+            "tcp://127.0.0.1:1".into(),
+            "token".into(),
+            100,
+            chrono::Utc::now(),
+        ));
+        let pane: PaneId = "pane:test".parse().unwrap();
+        let window: WindowId = "window:00000000-0000-0000-0000-000000123456"
+            .parse()
+            .unwrap();
+        for (session_index, window_id) in [
+            "window:00000000-0000-0000-0000-000000abcdef",
+            window.as_str(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let session: SessionId = format!("session:test{session_index}").parse().unwrap();
+            let mut session_state = Session {
+                id: session.clone(),
+                label: None,
+                windows: vec![Window {
+                    id: window_id.parse().unwrap(),
+                    label: None,
+                    layout: Layout::Pane(pane.clone()),
+                    focused: pane.clone(),
+                    previous_focused: None,
+                    zoomed: None,
+                }],
+                window_target_index: WindowTargetIndex::default(),
+                pane_window_index: hashbrown::HashMap::default(),
+                active_window: 0,
+                revision: 0,
+                rows: 24,
+                cols: 80,
+            };
+            session_state.rebuild_window_target_index();
+            state
+                .inner
+                .write()
+                .unwrap()
+                .sessions
+                .insert(session, session_state);
+        }
+
+        assert_eq!(
+            resolve_event_window(&state, None, "123456")
+                .unwrap()
+                .as_str(),
+            window.as_str()
+        );
+    }
+
+    #[tokio::test]
+    async fn subscriptions_stop_when_client_channel_closes() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = std::sync::Arc::new(ServerState::new(
+            temp.path().to_path_buf(),
+            "tcp://127.0.0.1:1".into(),
+            "token".into(),
+            100,
+            chrono::Utc::now(),
+        ));
+        let before = state.events.receiver_count();
+        let (outgoing, incoming) = mpsc::channel(1);
+        subscribe_events(state.clone(), None, None, None, false, Vec::new(), outgoing).unwrap();
+        assert_eq!(state.events.receiver_count(), before + 1);
+
+        drop(incoming);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while state.events.receiver_count() != before {
+            assert!(std::time::Instant::now() < deadline);
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
     }
 
     #[test]
