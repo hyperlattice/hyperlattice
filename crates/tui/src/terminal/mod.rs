@@ -118,6 +118,7 @@ struct Pane {
     cwd: Option<PathBuf>,
     host: Option<String>,
     connection: PaneConnection,
+    latency_ms: Option<u32>,
     scrollback: usize,
     parser: Option<vt100::Parser<Replies>>,
     ended: bool,
@@ -177,6 +178,7 @@ impl State {
             cwd: cx.model.active_session().map(|session| session.cwd.clone()),
             host: None,
             connection: PaneConnection::Local,
+            latency_ms: None,
             scrollback: SCROLLBACK,
             parser: None,
             ended: false,
@@ -235,6 +237,10 @@ pub enum Msg {
     Connection {
         pane: PaneId,
         connection: PaneConnection,
+    },
+    Latency {
+        pane: PaneId,
+        latency_ms: u32,
     },
     Exited(PaneId, Option<u32>),
     Drained(PaneId),
@@ -1785,6 +1791,14 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
         Msg::Connection { pane, connection } => {
             if let Some(pane) = state.by_id(pane) {
                 pane.connection = connection;
+                if !matches!(connection, PaneConnection::Live) {
+                    pane.latency_ms = None;
+                }
+            }
+        }
+        Msg::Latency { pane, latency_ms } => {
+            if let Some(pane) = state.by_id(pane) {
+                pane.latency_ms = Some(latency_ms);
             }
         }
         Msg::Exited(pane, status) => {
@@ -2154,6 +2168,15 @@ fn render_screen(
     }
 }
 
+fn latency_note(pane: &Pane) -> String {
+    if !matches!(pane.connection, PaneConnection::Live) {
+        return String::new();
+    }
+    pane.latency_ms
+        .map(|latency| format!(" · {latency}ms"))
+        .unwrap_or_default()
+}
+
 pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
     let focused = cx.focus == Focus::Terminal;
     let Some(tab) = state.tabs.get(state.tab) else {
@@ -2181,8 +2204,13 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
         PaneConnection::Syncing => " · resyncing…",
         PaneConnection::Live | PaneConnection::Local => "",
     };
+    let active_latency = if tab.panes.len() > 1 && !tab.zoomed {
+        String::new()
+    } else {
+        latency_note(shell)
+    };
     let title = format!(
-        " Terminal {}/{}{zoom}{sync}{orchestrator}{status} · {active_label}{host}{connection} · {} pane(s) ",
+        " Terminal {}/{}{zoom}{sync}{orchestrator}{status} · {active_label}{host}{connection}{active_latency} · {} pane(s) ",
         state.tab + 1,
         state.tabs.len(),
         tab.panes.len()
@@ -2291,6 +2319,7 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
                 PaneConnection::Syncing => " · resyncing…",
                 PaneConnection::Live | PaneConnection::Local => "",
             };
+            let latency_note = latency_note(pane);
             let ended_note = if pane.ended { " · exited" } else { "" };
             let sync_note = if tab.orchestrator == Some(pane.id) {
                 " · orchestrator"
@@ -2317,7 +2346,7 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
                 rect.x,
                 rect.y,
                 format!(
-                    " {mark} [{}] {name}{host_note}{connection_note}{ended_note}{sync_note}",
+                    " {mark} [{}] {name}{host_note}{connection_note}{latency_note}{ended_note}{sync_note}",
                     pane_index + 1
                 ),
                 usize::from(rect.width),
@@ -3366,6 +3395,41 @@ mod tests {
     }
 
     #[test]
+    fn live_remote_shell_latency_is_visible() {
+        let mut state = booted(160, 34);
+        let effects = update(
+            &mut state,
+            Action::Command(crate::commands::Command::with_arg(
+                "terminal.spawn",
+                "--node builder",
+            )),
+        );
+        let pane = effects
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::Terminal(Operation::Spawn { pane, .. }) => Some(*pane),
+                _ => None,
+            })
+            .expect("remote shell spawn");
+        update(
+            &mut state,
+            Action::Terminal(Msg::Connection {
+                pane,
+                connection: PaneConnection::Live,
+            }),
+        );
+        update(
+            &mut state,
+            Action::Terminal(Msg::Latency {
+                pane,
+                latency_ms: 42,
+            }),
+        );
+        let rendered = render(&state);
+        assert!(rendered.contains("42ms"), "{rendered}");
+    }
+
+    #[test]
     fn resyncing_remote_shell_state_is_visible() {
         let mut state = booted(160, 34);
         let effects = update(
@@ -3658,6 +3722,7 @@ mod tests {
                 parser: None,
                 host: None,
                 connection: PaneConnection::Local,
+                latency_ms: None,
                 scrollback: 0,
                 ended: false,
                 pending_input: Vec::new(),

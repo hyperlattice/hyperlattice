@@ -14,7 +14,6 @@ use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
-const PING_INTERVAL: Duration = Duration::from_secs(5);
 const PING_MIN_TIMEOUT: Duration = Duration::from_secs(3);
 const PING_MAX_TIMEOUT: Duration = Duration::from_secs(15);
 const RESYNC_TIMEOUT: Duration = Duration::from_secs(10);
@@ -23,6 +22,19 @@ const RESYNC_PENDING_WIRE_BYTES: usize = 128 * 1024;
 
 fn adaptive_ping_timeout(round_trip: Duration) -> Duration {
     (round_trip * 3 + Duration::from_secs(1)).clamp(PING_MIN_TIMEOUT, PING_MAX_TIMEOUT)
+}
+
+fn adaptive_ping_interval(round_trip: Duration) -> Duration {
+    (round_trip * 10 + Duration::from_millis(500))
+        .clamp(Duration::from_secs(1), Duration::from_secs(5))
+}
+
+fn latency_update_needed(previous: Option<u32>, current: u32) -> bool {
+    let Some(previous) = previous else {
+        return true;
+    };
+    let delta = previous.abs_diff(current);
+    delta >= 5 && u64::from(delta) * 10 >= u64::from(previous)
 }
 
 #[derive(Clone)]
@@ -373,13 +385,16 @@ async fn watch_remote(
     let pane_id = connection.pane.to_string();
     let mut expected_output_offset = initial_output_offset;
     *latest_output_offset = initial_output_offset;
-    let mut ping = tokio::time::interval(PING_INTERVAL);
-    ping.tick().await;
     let mut ping_round_trip = Duration::from_secs(2);
+    let mut last_latency_ms = None;
+    let ping_delay = tokio::time::sleep(adaptive_ping_interval(ping_round_trip));
+    tokio::pin!(ping_delay);
     loop {
         tokio::select! {
             output = outputs.recv() => {
-                ping.reset();
+                ping_delay.as_mut().reset(
+                    tokio::time::Instant::now() + adaptive_ping_interval(ping_round_trip),
+                );
                 match output {
                     Some(chunk) => {
                         if chunk.pane != pane_id {
@@ -493,7 +508,7 @@ async fn watch_remote(
                     _ => {}
                 }
             }
-            _ = ping.tick() => {
+            _ = &mut ping_delay => {
                 let started = Instant::now();
                 let request = connection.client.request(Request::Ping);
                 let healthy = matches!(
@@ -503,7 +518,18 @@ async fn watch_remote(
                 if !healthy {
                     return WatchOutcome::Disconnected;
                 }
-                ping_round_trip = (ping_round_trip * 3 + started.elapsed()) / 4;
+                let latency = started.elapsed();
+                ping_round_trip = (ping_round_trip * 3 + latency) / 4;
+                let latency_ms = u32::try_from(latency.as_millis()).unwrap_or(u32::MAX);
+                if latency_update_needed(last_latency_ms, latency_ms) {
+                    last_latency_ms = Some(latency_ms);
+                    let _ = actions.send(Action::Terminal(
+                        crate::terminal::Msg::Latency { pane, latency_ms },
+                    ));
+                }
+                ping_delay.as_mut().reset(
+                    tokio::time::Instant::now() + adaptive_ping_interval(ping_round_trip),
+                );
             }
         }
     }
@@ -798,6 +824,30 @@ mod tests {
     use super::*;
     use hl_mux::server::run_server;
     use hl_mux::wire::SpawnRequest;
+
+    #[test]
+    fn insignificant_latency_changes_do_not_repaint() {
+        assert!(latency_update_needed(None, 10));
+        assert!(!latency_update_needed(Some(100), 105));
+        assert!(latency_update_needed(Some(100), 110));
+        assert!(latency_update_needed(Some(10), 15));
+    }
+
+    #[test]
+    fn ping_interval_adapts_to_slow_links_with_bounds() {
+        assert_eq!(
+            adaptive_ping_interval(Duration::from_millis(10)),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            adaptive_ping_interval(Duration::from_millis(200)),
+            Duration::from_millis(2500)
+        );
+        assert_eq!(
+            adaptive_ping_interval(Duration::from_secs(2)),
+            Duration::from_secs(5)
+        );
+    }
 
     #[test]
     fn ping_timeout_adapts_to_slow_links_with_bounds() {
