@@ -345,6 +345,16 @@ fn history_text_includes_deferred(history: &AgentEvent, deferred: &AgentEvent) -
     }
 }
 
+fn history_text_is_a_deferred_prefix(history: &AgentEvent, deferred: &AgentEvent) -> bool {
+    match (history, deferred) {
+        (AgentEvent::TextDelta(history), AgentEvent::TextDelta(deferred))
+        | (AgentEvent::ThoughtDelta(history), AgentEvent::ThoughtDelta(deferred)) => {
+            !history.is_empty() && deferred.starts_with(history)
+        }
+        _ => false,
+    }
+}
+
 impl Model {
     pub fn new(now: DateTime<Utc>) -> Self {
         Self {
@@ -622,6 +632,9 @@ impl Model {
                                     && pending.front().map(PendingHistoryEvent::fingerprint)
                                         == Some(history_event_fingerprint(deferred))
                             });
+                            let deferred_prefix = deferred_front.is_some_and(|deferred| {
+                                history_text_is_a_deferred_prefix(&event, deferred)
+                            });
                             if deferred_matches || deferred_suffix {
                                 self.deferred_history_events
                                     .get_mut(&session)
@@ -630,7 +643,7 @@ impl Model {
                                     pending.pop_front();
                                 }
                                 existing.apply_owned(event);
-                            } else if !pending_matches {
+                            } else if !deferred_prefix && !pending_matches {
                                 existing.apply_owned(event);
                             }
                         }
@@ -1862,6 +1875,51 @@ mod tests {
                 .iter()
                 .any(|item| matches!(item, crate::transcript::Item::User(text) if text == "later"))
         );
+    }
+
+    #[test]
+    fn forward_sync_does_not_duplicate_a_prefix_of_still_streaming_text() {
+        let id = SessionId::from_u128(1);
+        let mut model = Model::new(Utc::now());
+        model.apply(EngineEvent::History {
+            session: id,
+            events: vec![AgentEvent::UserMessage("old".into())],
+            complete: false,
+            base_seq: 0,
+            next_seq: 1,
+            cursor_hash: 11,
+            reset: true,
+            speculative_tail: false,
+            has_more: false,
+        });
+        model.begin_forward_sync(id);
+        for text in ["hel", "lo", "!"] {
+            model.apply(EngineEvent::Agent {
+                session: id,
+                event: AgentEvent::TextDelta(text.into()),
+            });
+        }
+        model.apply(EngineEvent::History {
+            session: id,
+            events: vec![AgentEvent::TextDelta("hello".into())],
+            complete: false,
+            base_seq: 1,
+            next_seq: 2,
+            cursor_hash: 22,
+            reset: false,
+            speculative_tail: false,
+            has_more: false,
+        });
+
+        let assistant: Vec<_> = model.transcripts[&id]
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                crate::transcript::Item::Assistant(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(assistant, ["hello!"]);
     }
 
     #[test]

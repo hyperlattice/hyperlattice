@@ -983,6 +983,11 @@ fn read_journal_events(
     Some(events)
 }
 
+fn invalidate_journal(cache: &Path) {
+    let _ = std::fs::remove_file(journal_events_path(cache));
+    let _ = std::fs::remove_file(journal_index_path(cache));
+}
+
 fn rebuild_journal(
     source: &Source,
     cache: &Path,
@@ -1458,6 +1463,7 @@ fn load_cached_page_impl(
     };
     let (start, end) = (start_seq as usize, end_seq as usize);
     let Some(events) = read_journal_events(&cache, &image, start, end) else {
+        invalidate_journal(&cache);
         return direct_history_page(source, tool_content);
     };
     let cursor = journal_cursor(&cache, &image, end_seq);
@@ -1511,6 +1517,7 @@ pub fn load_cached_range_page(
     };
     let start = end.saturating_sub(limit);
     let Some(events) = read_journal_events(&cache, &image, start as usize, end as usize) else {
+        invalidate_journal(&cache);
         return direct_history_page(source, tool_content);
     };
     let speculative_tail =
@@ -1609,8 +1616,15 @@ pub fn ensure_history_tail_page(
     let Some(_lock) = lock_journal(&cache_path) else {
         return Ok(None);
     };
-    Ok(ensure_journal(source, cache_dir, tool_content, None)?
-        .and_then(|(cache, image)| journal_tail_page(&cache, &image)))
+    Ok(
+        ensure_journal(source, cache_dir, tool_content, None)?.and_then(|(cache, image)| {
+            let page = journal_tail_page(&cache, &image);
+            if page.is_none() {
+                invalidate_journal(&cache);
+            }
+            page
+        }),
+    )
 }
 
 pub fn load_cached(source: &Source, cache_dir: &Path) -> Result<Vec<AgentEvent>, String> {
@@ -3767,6 +3781,11 @@ mod tests {
 
         let page = load_cached_page(&source, &cache_dir, true, None).unwrap();
         assert_eq!(page.events, load(&source).unwrap());
+        assert!(
+            ensure_history_tail_page(&source, &cache_dir, true)
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[test]
