@@ -15,7 +15,7 @@ use serde::de::value::MapAccessDeserializer;
 use serde::de::{Deserialize, DeserializeOwned, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -627,6 +627,22 @@ struct JournalImage {
     header: JournalHeader,
 }
 
+struct JournalState {
+    cache: PathBuf,
+    image: JournalImage,
+    appended_base: u64,
+    appended: VecDeque<AgentEvent>,
+}
+
+// Newly written events are retained only for the bounded page being served;
+// unbounded catch-ups must not defeat streaming memory bounds.
+fn remember_appended_event(appended: &mut VecDeque<AgentEvent>, event: AgentEvent) {
+    if appended.len() == JOURNAL_REPLAY_EVENTS {
+        appended.pop_front();
+    }
+    appended.push_back(event);
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct HistoryPage {
     pub base_seq: u64,
@@ -660,6 +676,7 @@ fn put_journal_u64(bytes: &mut [u8], at: usize, value: u64) {
 
 const JOURNAL_HEADER_FIELDS_BYTES: usize = 64;
 const JOURNAL_IO_BUFFER_BYTES: usize = 64 * 1024;
+const JOURNAL_REPLAY_EVENTS: usize = MAX_EVENTS + 1;
 
 fn encode_journal_header(header: JournalHeader) -> [u8; JOURNAL_HEADER_FIELDS_BYTES] {
     let mut bytes = [0; JOURNAL_HEADER_FIELDS_BYTES];
@@ -1142,10 +1159,10 @@ fn update_journal_incrementally(
     image: JournalImage,
     tool_content: bool,
     target_event_count: Option<u64>,
-) -> Result<Option<JournalImage>, String> {
+) -> Result<Option<(JournalImage, u64, VecDeque<AgentEvent>)>, String> {
     let count = image.header.event_count;
     if target_event_count.is_some_and(|target| target < count) {
-        return Ok(Some(image));
+        return Ok(Some((image, count, VecDeque::new())));
     }
     let event_limit = target_event_count
         .map(|target| usize::try_from(target.saturating_sub(count)).unwrap_or(usize::MAX));
@@ -1203,6 +1220,7 @@ fn update_journal_incrementally(
     }
 
     let mut entries = Vec::new();
+    let mut appended = VecDeque::new();
     let mut position = image.header.index_offset;
     let mut chain_hash = tail_entry.map_or_else(journal_chain_seed, |entry| entry.hash);
     let mut write_error = None;
@@ -1218,6 +1236,7 @@ fn update_journal_incrementally(
                         entries.push(entry);
                         chain_hash = next_hash;
                         position = next_position;
+                        remember_appended_event(&mut appended, event);
                     }
                     Err(error) => write_error = Some(error),
                 }
@@ -1233,17 +1252,16 @@ fn update_journal_incrementally(
             )
         };
         let result = result.map(|result| {
-            result.map(|(builder, end, completed)| {
+            result.map(|(mut builder, end, completed)| {
+                let tail = builder.events.split_off(seed_len);
                 if write_error.is_none() {
-                    match write_journal_events(
-                        &mut writer,
-                        position,
-                        chain_hash,
-                        &builder.events[seed_len..],
-                    ) {
+                    match write_journal_events(&mut writer, position, chain_hash, &tail) {
                         Ok((rest, next_position)) => {
                             entries.extend(rest);
                             position = next_position;
+                            for event in tail {
+                                remember_appended_event(&mut appended, event);
+                            }
                         }
                         Err(error) => write_error = Some(error),
                     }
@@ -1266,7 +1284,7 @@ fn update_journal_incrementally(
         return Ok(None);
     }
     if end == image.header.parsed_offset {
-        return Ok(Some(image));
+        return Ok(Some((image, count, VecDeque::new())));
     }
     if write_journal_index(&mut index_file, &entries)
         .and_then(|()| index_file.flush())
@@ -1292,7 +1310,9 @@ fn update_journal_incrementally(
     .and_then(|()| events_file.flush())
     .is_ok()
     {
-        return Ok(read_journal_image(cache));
+        let total = count + entries.len() as u64;
+        let appended_base = total.saturating_sub(appended.len() as u64);
+        return Ok(read_journal_image(cache).map(|image| (image, appended_base, appended)));
     }
     Ok(None)
 }
@@ -1325,7 +1345,7 @@ fn ensure_journal(
     cache_dir: &Path,
     tool_content: bool,
     target_event_count: Option<u64>,
-) -> Result<Option<(PathBuf, JournalImage)>, String> {
+) -> Result<Option<JournalState>, String> {
     let (kind, path) = match source {
         Source::Codex(path) => ("codex", path),
         Source::Claude(path) => ("claude", path),
@@ -1341,7 +1361,12 @@ fn ensure_journal(
         if length == image.header.parsed_offset
             || target_event_count.is_some_and(|target| target < image.header.event_count)
         {
-            return Ok(Some((cache, image)));
+            return Ok(Some(JournalState {
+                cache,
+                image,
+                appended_base: image.header.event_count,
+                appended: VecDeque::new(),
+            }));
         }
         let refresh_target = target_event_count.map(|target| {
             if target == image.header.event_count {
@@ -1351,13 +1376,25 @@ fn ensure_journal(
             }
         });
         if length > image.header.parsed_offset
-            && let Some(updated) =
+            && let Some((updated, appended_base, appended)) =
                 update_journal_incrementally(source, &cache, image, tool_content, refresh_target)?
         {
-            return Ok(Some((cache, updated)));
+            return Ok(Some(JournalState {
+                cache,
+                image: updated,
+                appended_base,
+                appended,
+            }));
         }
     }
-    Ok(rebuild_journal(source, &cache, tool_content)?.map(|image| (cache, image)))
+    Ok(
+        rebuild_journal(source, &cache, tool_content)?.map(|image| JournalState {
+            cache,
+            image,
+            appended_base: image.header.event_count,
+            appended: VecDeque::new(),
+        }),
+    )
 }
 
 fn direct_history_page(source: &Source, tool_content: bool) -> Result<HistoryPage, String> {
@@ -1425,11 +1462,13 @@ fn load_cached_page_impl(
     } else {
         None
     };
-    let Some((cache, image)) = ensure_journal(source, cache_dir, tool_content, target_event_count)?
-    else {
+    let Some(state) = ensure_journal(source, cache_dir, tool_content, target_event_count)? else {
         return direct_history_page(source, tool_content);
     };
-    let mut image = image;
+    let cache = state.cache;
+    let mut image = state.image;
+    let mut appended_base = state.appended_base;
+    let mut appended = state.appended;
     let mut total = image.header.event_count;
     let mut valid_after = after.is_some_and(|cursor| {
         cursor.seq <= total && journal_cursor(&cache, &image, cursor.seq).hash == cursor.hash
@@ -1442,10 +1481,11 @@ fn load_cached_page_impl(
             Source::Devin { .. } | Source::Cursor { .. } => false,
         };
         if source_incomplete
-            && let Some((_, complete_image)) =
-                ensure_journal(source, cache_dir, tool_content, None)?
+            && let Some(complete_state) = ensure_journal(source, cache_dir, tool_content, None)?
         {
-            image = complete_image;
+            image = complete_state.image;
+            appended_base = complete_state.appended_base;
+            appended = complete_state.appended;
             total = image.header.event_count;
             valid_after = after.is_some_and(|cursor| {
                 cursor.seq <= total
@@ -1468,11 +1508,33 @@ fn load_cached_page_impl(
     } else {
         base_seq
     };
-    let (start, end) = (start_seq as usize, end_seq as usize);
-    let Some(events) = read_journal_events(&cache, &image, start, end) else {
-        invalidate_journal(&cache);
-        return direct_history_page(source, tool_content);
+    let replaying_appended = start_seq >= appended_base && end_seq <= total && !appended.is_empty();
+    let mut events = if replaying_appended {
+        let start_index = usize::try_from(start_seq - appended_base).unwrap_or(usize::MAX);
+        let end_index = usize::try_from(end_seq - appended_base).unwrap_or(usize::MAX);
+        if start_index <= end_index && end_index <= appended.len() {
+            appended.truncate(end_index);
+            appended.drain(..start_index);
+            Vec::from(appended)
+        } else {
+            Vec::new()
+        }
+    } else {
+        let (start, end) = (start_seq as usize, end_seq as usize);
+        let Some(events) = read_journal_events(&cache, &image, start, end) else {
+            invalidate_journal(&cache);
+            return direct_history_page(source, tool_content);
+        };
+        events
     };
+    if replaying_appended
+        && end_seq == total
+        && image.header.open_turn
+        && image.header.scan_complete
+        && !events.is_empty()
+    {
+        events.push(AgentEvent::TurnEnded(StopReason::EndTurn));
+    }
     let cursor = journal_cursor(&cache, &image, end_seq);
     let speculative_tail = end_seq == total
         && image.header.open_turn
@@ -1505,10 +1567,11 @@ pub fn load_cached_range_page(
     let Some(_lock) = lock_journal(&cache_path) else {
         return direct_history_page(source, tool_content);
     };
-    let Some((cache, image)) = ensure_journal(source, cache_dir, tool_content, Some(after.seq))?
-    else {
+    let Some(state) = ensure_journal(source, cache_dir, tool_content, Some(after.seq))? else {
         return direct_history_page(source, tool_content);
     };
+    let cache = state.cache;
+    let image = state.image;
     let total = image.header.event_count;
     let valid_after =
         after.seq <= total && journal_cursor(&cache, &image, after.seq).hash == after.hash;
@@ -1624,10 +1687,10 @@ pub fn ensure_history_tail_page(
         return Ok(None);
     };
     Ok(
-        ensure_journal(source, cache_dir, tool_content, None)?.and_then(|(cache, image)| {
-            let page = journal_tail_page(&cache, &image);
+        ensure_journal(source, cache_dir, tool_content, None)?.and_then(|state| {
+            let page = journal_tail_page(&state.cache, &state.image);
             if page.is_none() {
-                invalidate_journal(&cache);
+                invalidate_journal(&state.cache);
             }
             page
         }),
