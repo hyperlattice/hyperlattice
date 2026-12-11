@@ -1868,6 +1868,38 @@ mod tests {
     }
 
     #[test]
+    fn initial_history_load_orders_deferred_live_events_after_history() {
+        let id = SessionId::from_u128(1);
+        let mut model = Model::new(Utc::now());
+        model.begin_forward_sync(id);
+        model.apply(EngineEvent::Agent {
+            session: id,
+            event: AgentEvent::UserMessage("live".into()),
+        });
+        model.apply(EngineEvent::History {
+            session: id,
+            events: vec![AgentEvent::UserMessage("old".into())],
+            complete: false,
+            base_seq: 0,
+            next_seq: 1,
+            cursor_hash: 11,
+            reset: true,
+            speculative_tail: false,
+            has_more: false,
+        });
+
+        let users: Vec<_> = model.transcripts[&id]
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                crate::transcript::Item::User(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(users, ["old", "live"]);
+    }
+
+    #[test]
     fn forward_sync_consumes_live_text_already_included_in_a_journaled_message() {
         let id = SessionId::from_u128(1);
         let mut model = Model::new(Utc::now());

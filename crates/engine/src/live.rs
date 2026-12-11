@@ -2906,10 +2906,7 @@ impl Live {
                         session,
                         events: page.events,
                         complete: complete
-                            || (!page.reset
-                                && !page.has_more
-                                && page.base_seq == 0
-                                && page.cursor_hash != 0),
+                            || (!page.has_more && page.base_seq == 0 && page.cursor_hash != 0),
                         base_seq: page.base_seq,
                         next_seq: page.next_seq,
                         cursor_hash: page.cursor_hash,
@@ -2936,7 +2933,7 @@ impl Live {
                     self.emit(EngineEvent::History {
                         session,
                         events: page.events,
-                        complete: false,
+                        complete: page.base_seq == 0 && page.cursor_hash != 0,
                         base_seq: page.base_seq,
                         next_seq: page.next_seq,
                         cursor_hash: page.cursor_hash,
@@ -3631,6 +3628,36 @@ mod tests {
             events.try_recv(),
             Ok(EngineEvent::HistoryError { session: got, error })
                 if got == session && error == "read failed"
+        ));
+    }
+
+    #[test]
+    fn reset_history_from_the_beginning_is_complete_when_it_has_a_cursor() {
+        let (_data, mut live, mut events, _notices) =
+            test_live(mock_connector(Vec::new(), |_, _| async move {}));
+        let session = SessionId::from_u128(1);
+        live.history_generation.insert(session, 1);
+        live.complete(Job::History(
+            session,
+            1,
+            Ok(history::HistoryPage {
+                base_seq: 0,
+                events: vec![AgentEvent::UserMessage("whole".into())],
+                next_seq: 1,
+                cursor_hash: 11,
+                reset: true,
+                speculative_tail: false,
+                has_more: false,
+            }),
+            false,
+        ));
+        assert!(matches!(
+            events.try_recv(),
+            Ok(EngineEvent::History {
+                complete: true,
+                reset: true,
+                ..
+            })
         ));
     }
 

@@ -1016,9 +1016,11 @@ fn retarget(state: &mut AppState, target: Option<terminal::PaneId>) -> Vec<Actio
         state.model.unread.remove(&session);
         actions.push(Action::Sidebar(sidebar::Msg::Reveal(session)));
         if !state.model.transcripts.contains_key(&session) {
-            actions.push(Action::Effect(Effect::Engine(EngineCommand::LoadHistory {
-                session,
-            })));
+            if !state.model.forward_syncing(session) {
+                actions.push(Action::Effect(Effect::Engine(EngineCommand::LoadHistory {
+                    session,
+                })));
+            }
         } else if !state.model.forward_syncing(session)
             && let Some(after) = state.model.history_cursor(session)
         {
@@ -1455,8 +1457,15 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
             if let Some(session) = history_session {
                 state.history_loading.insert(session);
             }
-            if let Effect::Engine(EngineCommand::SyncFrom { session, .. }) = &effect {
-                state.model.begin_forward_sync(*session);
+            let forward_session = match &effect {
+                Effect::Engine(
+                    EngineCommand::LoadHistory { session }
+                    | EngineCommand::SyncFrom { session, .. },
+                ) => Some(*session),
+                _ => None,
+            };
+            if let Some(session) = forward_session {
+                state.model.begin_forward_sync(session);
             }
             if matches!(effect, Effect::SavePrefs) {
                 let mut prefs = Prefs::default();
@@ -1806,11 +1815,18 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
             }
             follow_ups.push(Action::Composer(composer::Msg::SessionRemoved(*session)));
         }
-        EngineEvent::SessionReplaced { old, .. }
+        EngineEvent::SessionReplaced { old, new } => {
+            if state.history_complete.remove(old) {
+                state.history_complete.insert(new.id);
+            }
+            if state.history_loading.remove(old) {
+                state.history_loading.insert(new.id);
+            }
             if !state.model.session_tags(*old).is_empty()
-                || state.model.session_note(*old).is_some() =>
-        {
-            follow_ups.push(Action::Effect(Effect::SavePrefs));
+                || state.model.session_note(*old).is_some()
+            {
+                follow_ups.push(Action::Effect(Effect::SavePrefs));
+            }
         }
         EngineEvent::TokenUsage { session, usage } => {
             if let Some(pct) = usage.context_pct() {
@@ -2133,9 +2149,11 @@ fn select_session(state: &mut AppState, session: SessionId) -> Vec<Action> {
         Action::Effect(Effect::SavePrefs),
     ];
     if !state.model.transcripts.contains_key(&session) {
-        actions.push(Action::Effect(Effect::Engine(EngineCommand::LoadHistory {
-            session,
-        })));
+        if !state.model.forward_syncing(session) {
+            actions.push(Action::Effect(Effect::Engine(EngineCommand::LoadHistory {
+                session,
+            })));
+        }
     } else if !state.model.forward_syncing(session)
         && let Some(after) = state.model.history_cursor(session)
     {
@@ -5298,6 +5316,17 @@ mod tests {
     use crate::testing::{booted, press, render, type_text, with_prefs};
     use chrono::Timelike;
     use hl_core::{AgentQuestion, RequestId};
+
+    #[test]
+    fn initial_history_load_begins_event_deferral() {
+        let mut state = booted(100, 30);
+        let session = state.model.active.unwrap();
+        update(
+            &mut state,
+            Action::Effect(Effect::Engine(EngineCommand::LoadHistory { session })),
+        );
+        assert!(state.model.forward_syncing(session));
+    }
 
     #[test]
     fn status_window_title_leads_with_attention_thread_and_project() {
@@ -8584,6 +8613,8 @@ mod tests {
         type_text(&mut state, "/tag release");
         assert_eq!(press(&mut state, "enter"), vec![Effect::SavePrefs]);
 
+        state.history_complete.insert(old);
+        state.history_loading.insert(old);
         let effects = update(
             &mut state,
             Action::Engine(EngineEvent::SessionReplaced {
@@ -8592,6 +8623,10 @@ mod tests {
             }),
         );
         assert!(effects.contains(&Effect::SavePrefs));
+        assert!(state.history_complete.contains(&replacement.id));
+        assert!(state.history_loading.contains(&replacement.id));
+        assert!(!state.history_complete.contains(&old));
+        assert!(!state.history_loading.contains(&old));
         let saved = state.prefs();
         assert_eq!(
             saved.session_tags.get(&replacement.id),
