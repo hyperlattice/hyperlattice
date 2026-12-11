@@ -547,7 +547,11 @@ fn import_reads_round_tripped_list_output_file() {
         "worker-a",
         &["set", "contract", "sqlite", "--run", RUN],
     ));
-    let exported = context(source.path(), "reader", &["list", "--run", RUN, "--json"]);
+    let exported = context(
+        source.path(),
+        "reader",
+        &["list", "--run", RUN, "--json", "--values"],
+    );
     assert_ok(&exported);
     let file = dir.path().join("entries.ndjson");
     std::fs::write(&file, &exported.stdout).unwrap();
