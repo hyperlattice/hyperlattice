@@ -4,12 +4,13 @@ use crate::model::{
     WindowLayoutPreset, even_layout, layout_rects,
 };
 use crate::render::{
-    Snapshot, SnapshotPane, capture_html, capture_text, capture_vt, encode_snapshot, pane_rows,
+    Snapshot, SnapshotPane, capture_html_limited, capture_text_limited, capture_vt_limited,
+    encode_snapshot, pane_rows,
 };
 use crate::wire::{
     self, AttachAccept, ClipboardContents, CreatedPane, CreatedSession, Frame, MAX_CLIPBOARD_BYTES,
-    PaneCwdResult, RenameResult, Request, RequestEnvelope, Response, ResponseEnvelope,
-    ServerStatus, WaitResult,
+    PaneCwdResult, PaneListResult, RenameResult, Request, RequestEnvelope, Response,
+    ResponseEnvelope, ServerStatus, WaitResult, WindowListResult,
 };
 use base64::Engine as _;
 use eyre::{Context as _, Result, bail, eyre};
@@ -199,6 +200,7 @@ struct Session {
     label: Option<String>,
     windows: Vec<Window>,
     window_target_index: WindowTargetIndex,
+    pane_window_index: hashbrown::HashMap<PaneId, usize>,
     active_window: usize,
     revision: u64,
     rows: u16,
@@ -233,8 +235,14 @@ impl Session {
 
     fn rebuild_window_target_index(&mut self) {
         self.window_target_index.clear();
+        self.pane_window_index.clear();
         for index in 0..self.windows.len() {
             self.index_window(index);
+            for pane in self.windows[index].layout.pane_ids() {
+                // Match scan semantics: the lowest-positioned window wins when a
+                // pane is duplicated across windows.
+                self.pane_window_index.entry(pane).or_insert(index);
+            }
         }
     }
 
@@ -747,6 +755,7 @@ impl PaneHandle {
             core.rows = rows;
             core.cols = cols;
             core.parser.screen_mut().set_size(rows, cols);
+            self.dirty.fetch_add(1, Ordering::Relaxed);
         }
         if let Some(master) = self.master.lock().unwrap().as_ref() {
             master
@@ -758,7 +767,6 @@ impl PaneHandle {
                 })
                 .map_err(|err| eyre!(err.to_string()))?;
         }
-        self.dirty.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
@@ -795,6 +803,7 @@ struct Tombstone {
 type PaneTargetIndex = hashbrown::HashMap<String, Vec<PaneId>>;
 type SessionTargetIndex = hashbrown::HashMap<String, Vec<SessionId>>;
 type WindowTargetIndex = hashbrown::HashMap<String, Vec<usize>>;
+type TombstoneTargetIndex = hashbrown::HashMap<String, Vec<String>>;
 
 struct Inner {
     sessions: HashMap<SessionId, Session>,
@@ -802,6 +811,7 @@ struct Inner {
     panes: HashMap<PaneId, Arc<PaneHandle>>,
     pane_target_index: PaneTargetIndex,
     tombstones: HashMap<String, Tombstone>,
+    tombstone_target_index: TombstoneTargetIndex,
     next_tombstone: u64,
 }
 
@@ -943,17 +953,37 @@ impl Inner {
         Some(session)
     }
 
+    fn tombstone_keys(id: &str) -> (String, String) {
+        let start = id.len().saturating_sub(6);
+        let short = id[start..].to_owned();
+        let suffix = id.split_once(':').map_or(id, |(_, suffix)| suffix);
+        let prefix = suffix.chars().filter(|ch| *ch != '-').take(6).collect();
+        (short, prefix)
+    }
+
+    fn unindex_tombstone(&mut self, id: &str) {
+        let (short, prefix) = Self::tombstone_keys(id);
+        Self::remove_indexed(&mut self.tombstone_target_index, &short, &id.to_owned());
+        Self::remove_indexed(&mut self.tombstone_target_index, &prefix, &id.to_owned());
+    }
+
     fn insert_tombstone(&mut self, id: String, kind: String, status: Option<i32>) {
         let sequence = self.next_tombstone;
         self.next_tombstone = self.next_tombstone.wrapping_add(1);
+        let is_new = !self.tombstones.contains_key(&id);
         self.tombstones.insert(
-            id,
+            id.clone(),
             Tombstone {
                 kind,
                 status,
                 sequence,
             },
         );
+        if is_new {
+            let (short, prefix) = Self::tombstone_keys(&id);
+            Self::insert_indexed(&mut self.tombstone_target_index, short, &id);
+            Self::insert_indexed(&mut self.tombstone_target_index, prefix, &id);
+        }
         if self.tombstones.len() > 1024 {
             let mut sequences: Vec<_> = self
                 .tombstones
@@ -963,14 +993,19 @@ impl Inner {
             sequences.select_nth_unstable(255);
             let cutoff = sequences[255];
             let mut evicted = 0;
-            self.tombstones.retain(|_, tombstone| {
+            let mut evicted_ids = Vec::new();
+            self.tombstones.retain(|id, tombstone| {
                 if evicted < 256 && tombstone.sequence <= cutoff {
                     evicted += 1;
+                    evicted_ids.push(id.clone());
                     false
                 } else {
                     true
                 }
             });
+            for id in evicted_ids {
+                self.unindex_tombstone(&id);
+            }
         }
     }
 }
@@ -988,6 +1023,25 @@ pub struct ServerState {
     started: chrono::DateTime<chrono::Utc>,
     clipboard: SharedClipboard,
     event_frames: Mutex<HashMap<u64, Frame>>,
+    runtime: Option<tokio::runtime::Handle>,
+}
+
+fn record_automation_result(
+    automations: &Arc<RwLock<HashMap<String, crate::wire::AutomationInfo>>>,
+    automation_id: &str,
+    result: std::io::Result<std::process::ExitStatus>,
+) {
+    if let Some(stored) = automations.write().unwrap().get_mut(automation_id) {
+        match result {
+            Ok(status) => {
+                stored.last_exit_status = status.code();
+                stored.last_error = None;
+            }
+            Err(error) => {
+                stored.last_error = Some(error.to_string());
+            }
+        }
+    }
 }
 
 fn automations_file(root: &Path) -> PathBuf {
@@ -1030,6 +1084,7 @@ impl ServerState {
                 panes: HashMap::new(),
                 pane_target_index: PaneTargetIndex::default(),
                 tombstones: HashMap::new(),
+                tombstone_target_index: TombstoneTargetIndex::default(),
                 next_tombstone: 0,
             }),
             automations: Arc::new(RwLock::new(automations)),
@@ -1042,6 +1097,7 @@ impl ServerState {
             started,
             clipboard: Arc::new(RwLock::new(None)),
             event_frames: Mutex::new(HashMap::new()),
+            runtime: tokio::runtime::Handle::try_current().ok(),
         }
     }
 
@@ -1158,6 +1214,34 @@ impl ServerState {
             let event_session = event_session.clone();
             let event_window = event_window.clone();
             let event_pane = event_pane.clone();
+            if let Some(runtime) = &self.runtime {
+                runtime.spawn(async move {
+                    let _guard = guard;
+                    let Some((program, args)) = automation.command.split_first() else {
+                        return;
+                    };
+                    let mut command = tokio::process::Command::new(program);
+                    command.args(args);
+                    command.env("HL_MUX_EVENT_JSON", event_json.as_ref());
+                    command.env("HL_MUX_EVENT_KIND", event_kind.as_ref());
+                    command.env("HL_MUX_AUTOMATION_ID", &automation_id);
+                    if let Some(session) = &event_session {
+                        command.env("HL_MUX_SESSION", session.as_ref());
+                    }
+                    if let Some(window) = &event_window {
+                        command.env("HL_MUX_WINDOW", window.as_ref());
+                    }
+                    if let Some(pane) = &event_pane {
+                        command.env("HL_MUX_PANE", pane.as_ref());
+                    }
+                    let result = match command.spawn() {
+                        Ok(mut child) => child.wait().await,
+                        Err(error) => Err(error),
+                    };
+                    record_automation_result(&automations, &automation_id, result);
+                });
+                continue;
+            }
             std::thread::spawn(move || {
                 let _guard = guard;
                 let Some((program, args)) = automation.command.split_first() else {
@@ -1197,7 +1281,11 @@ impl ServerState {
         let inner = self.inner.read().unwrap();
         ServerStatus {
             version: env!("CARGO_PKG_VERSION").into(),
-            capabilities: vec!["pane_scrollback".into()],
+            capabilities: vec![
+                "pane_scrollback".into(),
+                "conditional_capture".into(),
+                "tail_capture".into(),
+            ],
             pid: std::process::id(),
             endpoint: self.endpoint.clone(),
             sessions: inner.sessions.len(),
@@ -1221,7 +1309,25 @@ fn rss_bytes() -> Option<u64> {
             .ok()?;
         value.checked_mul(1024)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        let output = std::process::Command::new("/bin/ps")
+            .args(["-o", "rss=", "-p", &std::process::id().to_string()])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let kb = String::from_utf8(output.stdout)
+            .ok()?
+            .trim()
+            .parse::<u64>()
+            .ok()?;
+        kb.checked_mul(1024)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         None
     }
@@ -1370,8 +1476,26 @@ async fn handle_request(
             &state, session, window, anchor, direction, ratio, new_window, focus, spawn,
         )
         .map(Response::CreatedPane),
-        Request::ListWindows { session } => list_windows(&state, session).map(Response::Windows),
-        Request::ListPanes { session } => list_panes(&state, session).map(Response::Panes),
+        Request::ListWindows {
+            session,
+            since_revision,
+        } => {
+            if let Some(since_revision) = since_revision {
+                list_windows_conditional(&state, session, since_revision).map(Response::WindowList)
+            } else {
+                list_windows(&state, session).map(Response::Windows)
+            }
+        }
+        Request::ListPanes {
+            session,
+            since_revision,
+        } => {
+            if let Some(since_revision) = since_revision {
+                list_panes_conditional(&state, session, since_revision).map(Response::PaneList)
+            } else {
+                list_panes(&state, session).map(Response::Panes)
+            }
+        }
         Request::InspectPane { target, session } => {
             inspect_pane(&state, &target, session).map(Response::Pane)
         }
@@ -1453,7 +1577,22 @@ async fn handle_request(
             format,
             trim,
             unwrap,
-        } => capture(&state, pane, session, window, format, trim, unwrap).map(Response::Capture),
+            since_revision,
+            lines,
+        } => capture(
+            &state,
+            pane,
+            session,
+            window,
+            CaptureOptions {
+                format,
+                trim,
+                unwrap,
+                since_revision,
+                lines,
+            },
+        )
+        .map(Response::Capture),
         Request::SwapPanes { first, second } => {
             swap_panes(&state, &first, &second)?;
             Ok(Response::Done)
@@ -1778,7 +1917,7 @@ fn spawn_process(
                 Ok(0) | Err(_) => break,
                 Ok(count) => count,
             };
-            let (replies, title, resize, clipboard_copy) = {
+            let (replies, title, _resize, clipboard_copy) = {
                 let mut core = read_core.lock().unwrap();
                 core.parser.process(&bytes[..count]);
                 core.output_bytes += count as u64;
@@ -1795,18 +1934,17 @@ fn spawn_process(
                         .as_ref()
                         .map(|title_bytes| String::from_utf8_lossy(title_bytes).into_owned());
                 }
+                if let Some((rows, cols)) = resize {
+                    core.rows = rows;
+                    core.cols = cols;
+                    core.parser.screen_mut().set_size(rows, cols);
+                }
+                dirty.fetch_add(1, Ordering::Relaxed);
                 (replies, title, resize, clipboard_copy)
             };
             for reply in replies {
                 let _ = read_input.send(reply);
             }
-            if let Some((rows, cols)) = resize {
-                let mut core = read_core.lock().unwrap();
-                core.rows = rows;
-                core.cols = cols;
-                core.parser.screen_mut().set_size(rows, cols);
-            }
-            dirty.fetch_add(1, Ordering::Relaxed);
             if let Some(title) = title {
                 let session_id = handle_for_read.session_id();
                 let window = window_for_pane(&state_for_read, &session_id, &pane_for_read);
@@ -1845,8 +1983,8 @@ fn spawn_process(
             if matches!(core.status, PaneStatus::Running) {
                 core.status = PaneStatus::Exited(code);
             }
+            exit_dirty.fetch_add(1, Ordering::Relaxed);
         }
-        exit_dirty.fetch_add(1, Ordering::Relaxed);
         let exit_session = exit_handle.session_id();
         let window = window_for_pane(&exit_state, &exit_session, &exit_pane);
         exit_state.event_for(
@@ -1877,6 +2015,17 @@ fn shell_quote(value: &str) -> String {
     }
 }
 
+fn interactive_shell_args(shell: &Path) -> &'static [&'static str] {
+    let name = shell.file_name();
+    if !cfg!(windows) && name.is_some_and(|name| name == "zsh") {
+        return &["-o", "nopromptsp"];
+    }
+    if cfg!(target_os = "macos") && name.is_some_and(|name| name == "bash") {
+        return &["-l"];
+    }
+    &[]
+}
+
 fn build_command(spec: &crate::model::CommandSpec) -> Result<CommandBuilder> {
     let shell_env = if cfg!(windows) { "COMSPEC" } else { "SHELL" };
     let fallback = if cfg!(windows) { "cmd.exe" } else { "/bin/sh" };
@@ -1890,7 +2039,11 @@ fn build_command(spec: &crate::model::CommandSpec) -> Result<CommandBuilder> {
         if spec.shell_none {
             bail!("--shell=none requires a command");
         }
-        CommandBuilder::new(shell)
+        let mut command = CommandBuilder::new(shell.clone());
+        for arg in interactive_shell_args(Path::new(&shell)) {
+            command.arg(arg);
+        }
+        command
     } else if spec.shell_none {
         let program = spec.argv.first().unwrap();
         let mut command = CommandBuilder::new(program);
@@ -1947,6 +2100,7 @@ fn new_session(
         label,
         windows: vec![window],
         window_target_index: WindowTargetIndex::default(),
+        pane_window_index: hashbrown::HashMap::default(),
         active_window: 0,
         revision: 1,
         rows: DEFAULT_ROWS,
@@ -2262,6 +2416,7 @@ fn swap_panes(state: &Arc<ServerState>, first_target: &str, second_target: &str)
                 }
             }
             if dirty {
+                session.rebuild_window_target_index();
                 session.revision += 1;
             }
         }
@@ -2386,9 +2541,7 @@ fn create_pane(
             .sessions
             .get_mut(&session_id)
             .ok_or_else(|| eyre!("session not found"))?;
-        let mut windows_changed = false;
         let window_id = if new_window || session.windows.is_empty() {
-            windows_changed = true;
             let window_id = WindowId::new();
             session.windows.push(Window {
                 id: window_id.clone(),
@@ -2406,9 +2559,9 @@ fn create_pane(
             let window_index = if window_target.is_none() && anchor_target.is_some() {
                 let anchor = PaneId::from_str_lenient(anchor_target.as_deref().unwrap());
                 session
-                    .windows
-                    .iter()
-                    .position(|window| window.layout.contains(&anchor))
+                    .pane_window_index
+                    .get(&anchor)
+                    .copied()
                     .ok_or_else(|| eyre!("split anchor is not in the session"))?
             } else {
                 resolve_window_in(session, window_target.as_deref())?
@@ -2432,9 +2585,7 @@ fn create_pane(
             }
             window.id.clone()
         };
-        if windows_changed {
-            session.rebuild_window_target_index();
-        }
+        session.rebuild_window_target_index();
         session.revision += 1;
         let revision = session.revision;
         inner.index_pane(&pane);
@@ -2481,15 +2632,159 @@ fn list_windows(
         .collect())
 }
 
-fn list_panes(state: &Arc<ServerState>, session_target: Option<String>) -> Result<Vec<PaneInfo>> {
-    let needs_session = session_target.is_some() || state.inner.read().unwrap().sessions.len() == 1;
-    let session_id = if needs_session {
-        Some(resolve_session(state, session_target.as_deref())?)
-    } else {
-        None
-    };
+fn list_windows_conditional(
+    state: &Arc<ServerState>,
+    session_target: Option<String>,
+    since_revision: u64,
+) -> Result<WindowListResult> {
+    let session_id = resolve_session(state, session_target.as_deref())?;
     let inner = state.inner.read().unwrap();
-    let mut out = Vec::new();
+    let session = inner
+        .sessions
+        .get(&session_id)
+        .ok_or_else(|| eyre!("session not found"))?;
+    let mut revision = 0xcbf29ce484222325_u64;
+    revision = mux_list_mix_bytes(revision, session.id.as_str().as_bytes());
+    revision = mux_list_mix_u64(revision, session.windows.len() as u64);
+    for (index, window) in session.windows.iter().enumerate() {
+        revision = mux_list_mix_bytes(revision, window.id.as_str().as_bytes());
+        revision = mux_list_mix_u64(revision, u64::from(window.label.is_some()));
+        if let Some(label) = window.label.as_ref() {
+            revision = mux_list_mix_bytes(revision, label.as_bytes());
+        }
+        revision = mux_list_mix_u64(revision, u64::from(index == session.active_window));
+        revision = mux_list_mix_bytes(revision, window.focused.as_str().as_bytes());
+        let panes = window.layout.pane_ids();
+        revision = mux_list_mix_u64(revision, panes.len() as u64);
+        for pane in panes {
+            revision = mux_list_mix_bytes(revision, pane.as_str().as_bytes());
+        }
+    }
+    if since_revision == revision {
+        return Ok(WindowListResult {
+            revision,
+            unchanged: true,
+            windows: Vec::new(),
+        });
+    }
+    let windows = session
+        .windows
+        .iter()
+        .enumerate()
+        .map(|(index, window)| WindowInfo {
+            id: window.id.clone(),
+            label: window.label.clone(),
+            active: index == session.active_window,
+            focused_pane: Some(window.focused.clone()),
+            panes: window.layout.pane_ids(),
+        })
+        .collect();
+    Ok(WindowListResult {
+        revision,
+        unchanged: false,
+        windows,
+    })
+}
+
+fn mux_list_mix_bytes(mut revision: u64, bytes: &[u8]) -> u64 {
+    for byte in bytes {
+        revision = (revision ^ u64::from(*byte)).wrapping_mul(0x100000001b3);
+    }
+    revision
+}
+
+fn mux_list_mix_u64(revision: u64, value: u64) -> u64 {
+    mux_list_mix_bytes(revision, &value.to_le_bytes())
+}
+
+fn pane_list_scope(
+    state: &Arc<ServerState>,
+    session_target: Option<&str>,
+) -> Result<Option<SessionId>> {
+    let needs_session = session_target.is_some() || state.inner.read().unwrap().sessions.len() == 1;
+    if needs_session {
+        resolve_session(state, session_target).map(Some)
+    } else {
+        Ok(None)
+    }
+}
+
+fn pane_list_revision(inner: &Inner, session_id: Option<&SessionId>) -> u64 {
+    let mut revision = 0xcbf29ce484222325_u64;
+    if let Some(session_id) = session_id {
+        revision = mux_list_mix_bytes(revision, session_id.as_str().as_bytes());
+    }
+    let mut pane_count = 0_u64;
+    for pane in inner.panes.values() {
+        if session_id.is_some_and(|id| pane.session_id() != *id) {
+            continue;
+        }
+        pane_count += 1;
+        let pane_session = pane.session_id();
+        let window = inner.sessions.get(&pane_session).and_then(|session| {
+            session
+                .windows
+                .iter()
+                .find(|window| window.layout.contains(&pane.id))
+        });
+        let mut pane_revision = 0x9e3779b97f4a7c15_u64;
+        pane_revision = mux_list_mix_bytes(pane_revision, pane.id.as_str().as_bytes());
+        pane_revision = mux_list_mix_bytes(pane_revision, pane_session.as_str().as_bytes());
+        if let Some(window) = window {
+            pane_revision = mux_list_mix_bytes(pane_revision, window.id.as_str().as_bytes());
+        }
+        {
+            let label = pane.label.read().unwrap();
+            pane_revision = mux_list_mix_u64(pane_revision, u64::from(label.is_some()));
+            if let Some(label) = label.as_ref() {
+                pane_revision = mux_list_mix_bytes(pane_revision, label.as_bytes());
+            }
+        }
+        {
+            let core = pane.core.lock().unwrap();
+            let (status, status_code) = match core.status {
+                PaneStatus::Running => (0_u64, 0_u64),
+                PaneStatus::Exited(code) => (1_u64, code as u32 as u64),
+                PaneStatus::Closed => (2_u64, 0_u64),
+            };
+            pane_revision = mux_list_mix_u64(pane_revision, status);
+            pane_revision = mux_list_mix_u64(pane_revision, status_code);
+            pane_revision = mux_list_mix_u64(pane_revision, u64::from(core.rows));
+            pane_revision = mux_list_mix_u64(pane_revision, u64::from(core.cols));
+            pane_revision = mux_list_mix_u64(pane_revision, core.output_bytes);
+            pane_revision = mux_list_mix_u64(pane_revision, u64::from(core.title.is_some()));
+            if let Some(title) = core.title.as_ref() {
+                pane_revision = mux_list_mix_bytes(pane_revision, title.as_bytes());
+            }
+        }
+        pane_revision = mux_list_mix_u64(
+            pane_revision,
+            u64::from(pane.input_locked.load(Ordering::Relaxed)),
+        );
+        if let Some(session) = inner.sessions.get(&pane_session) {
+            pane_revision = mux_list_mix_u64(pane_revision, session.revision);
+        }
+        revision = revision.wrapping_add(pane_revision);
+    }
+    mux_list_mix_u64(revision, pane_count)
+}
+
+fn list_panes_conditional(
+    state: &Arc<ServerState>,
+    session_target: Option<String>,
+    since_revision: u64,
+) -> Result<PaneListResult> {
+    let session_id = pane_list_scope(state, session_target.as_deref())?;
+    let inner = state.inner.read().unwrap();
+    let revision = pane_list_revision(&inner, session_id.as_ref());
+    if since_revision == revision {
+        return Ok(PaneListResult {
+            revision,
+            unchanged: true,
+            panes: Vec::new(),
+        });
+    }
+    let mut entries = Vec::new();
     for pane in inner.panes.values() {
         if session_id
             .as_ref()
@@ -2507,6 +2802,43 @@ fn list_panes(state: &Arc<ServerState>, session_target: Option<String>) -> Resul
                     .find(|window| window.layout.contains(&pane.id))
             })
             .map(|window| window.id.clone());
+        entries.push((pane.clone(), window));
+    }
+    entries.sort_by(|(first, _), (second, _)| first.id.as_str().cmp(second.id.as_str()));
+    drop(inner);
+    let panes = entries
+        .into_iter()
+        .map(|(pane, window)| pane.info(window))
+        .collect();
+    Ok(PaneListResult {
+        revision,
+        unchanged: false,
+        panes,
+    })
+}
+
+fn list_panes(state: &Arc<ServerState>, session_target: Option<String>) -> Result<Vec<PaneInfo>> {
+    let needs_session = session_target.is_some() || state.inner.read().unwrap().sessions.len() == 1;
+    let session_id = if needs_session {
+        Some(resolve_session(state, session_target.as_deref())?)
+    } else {
+        None
+    };
+    let inner = state.inner.read().unwrap();
+    let mut out = Vec::new();
+    for pane in inner.panes.values() {
+        if session_id
+            .as_ref()
+            .is_some_and(|id| pane.session_id() != *id)
+        {
+            continue;
+        }
+        let window = inner.sessions.get(&pane.session_id()).and_then(|session| {
+            session
+                .pane_window_index
+                .get(&pane.id)
+                .map(|index| session.windows[*index].id.clone())
+        });
         out.push(pane.info(window));
     }
     out.sort_by(|a, b| a.id.as_str().cmp(b.id.as_str()));
@@ -2520,16 +2852,12 @@ fn inspect_pane(
 ) -> Result<PaneInfo> {
     let pane = resolve_pane(state, Some(target), session.as_deref())?;
     let inner = state.inner.read().unwrap();
-    let window = inner
-        .sessions
-        .get(&pane.session_id())
-        .and_then(|session| {
-            session
-                .windows
-                .iter()
-                .find(|window| window.layout.contains(&pane.id))
-        })
-        .map(|window| window.id.clone());
+    let window = inner.sessions.get(&pane.session_id()).and_then(|session| {
+        session
+            .pane_window_index
+            .get(&pane.id)
+            .map(|index| session.windows[*index].id.clone())
+    });
     Ok(pane.info(window))
 }
 
@@ -2540,11 +2868,78 @@ fn process_cwd(pid: u32) -> Option<String> {
             .ok()
             .map(|path| path.display().to_string())
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        let output = std::process::Command::new("/usr/sbin/lsof")
+            .args(["-a", "-p", &pid.to_string(), "-d", "cwd", "-Fn"])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        output
+            .stdout
+            .split(|byte| *byte == b'\n')
+            .filter_map(|line| line.strip_prefix(b"n"))
+            .filter(|path| !path.is_empty())
+            .find_map(unescape_lsof_path)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = pid;
         None
     }
+}
+
+#[cfg(target_os = "macos")]
+fn unescape_lsof_path(bytes: &[u8]) -> Option<String> {
+    fn hex(byte: u8) -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            b'A'..=b'F' => Some(byte - b'A' + 10),
+            _ => None,
+        }
+    }
+
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] != b'\\' {
+            out.push(bytes[index]);
+            index += 1;
+            continue;
+        }
+        let escaped = *bytes.get(index + 1)?;
+        match escaped {
+            b'\\' => {
+                out.push(b'\\');
+                index += 2;
+            }
+            b'n' => {
+                out.push(b'\n');
+                index += 2;
+            }
+            b'r' => {
+                out.push(b'\r');
+                index += 2;
+            }
+            b't' => {
+                out.push(b'\t');
+                index += 2;
+            }
+            b'x' => {
+                let high = hex(*bytes.get(index + 2)?)?;
+                let low = hex(*bytes.get(index + 3)?)?;
+                out.push(high * 16 + low);
+                index += 4;
+            }
+            _ => return None,
+        }
+    }
+    Some(String::from_utf8_lossy(&out).into_owned())
 }
 
 fn pane_cwd(
@@ -2595,9 +2990,9 @@ fn close_panes(
 
 fn remove_pane_from_session(session: &mut Session, pane_id: &PaneId) -> Result<WindowId> {
     let window_index = session
-        .windows
-        .iter()
-        .position(|window| window.layout.contains(pane_id))
+        .pane_window_index
+        .get(pane_id)
+        .copied()
         .ok_or_else(|| eyre!("pane is not placed in a window"))?;
     let window_id = session.windows[window_index].id.clone();
     let was_root =
@@ -2624,9 +3019,7 @@ fn remove_pane_from_session(session: &mut Session, pane_id: &PaneId) -> Result<W
             window.zoomed = None;
         }
     }
-    if was_root {
-        session.rebuild_window_target_index();
-    }
+    session.rebuild_window_target_index();
     session.revision += 1;
     Ok(window_id)
 }
@@ -2639,7 +3032,6 @@ fn insert_pane_into_session(
     ratio: u8,
     focus: bool,
 ) -> Result<WindowId> {
-    let mut windows_changed = false;
     let window_index = if let Some(target_window) = target_window {
         session
             .windows
@@ -2647,7 +3039,6 @@ fn insert_pane_into_session(
             .position(|window| window.id == *target_window)
             .ok_or_else(|| eyre!("target window not found"))?
     } else {
-        windows_changed = true;
         session.windows.push(Window {
             id: WindowId::new(),
             label: None,
@@ -2671,9 +3062,7 @@ fn insert_pane_into_session(
         session.active_window = window_index;
     }
     let window_id = window.id.clone();
-    if windows_changed {
-        session.rebuild_window_target_index();
-    }
+    session.rebuild_window_target_index();
     session.revision += 1;
     Ok(window_id)
 }
@@ -2718,10 +3107,9 @@ fn move_pane(
                 .ok_or_else(|| eyre!("target session not found"))?
         };
         let source_window_id = source_session
-            .windows
-            .iter()
-            .find(|window| window.layout.contains(&pane_id))
-            .map(|window| window.id.clone())
+            .pane_window_index
+            .get(&pane_id)
+            .map(|index| source_session.windows[*index].id.clone())
             .ok_or_else(|| eyre!("pane is not placed in a window"))?;
         let target_window_id = if new_window || target_session.windows.is_empty() {
             None
@@ -2785,10 +3173,9 @@ fn move_pane(
 
     resize_window_panes(state, &source_session_id, &source_window_id);
     let target_window_id = target_session
-        .windows
-        .iter()
-        .find(|window| window.layout.contains(&pane_id))
-        .map(|window| window.id.clone())
+        .pane_window_index
+        .get(&pane_id)
+        .map(|index| target_session.windows[*index].id.clone())
         .ok_or_else(|| eyre!("moved pane is not placed in a window"))?;
     resize_window_panes(state, &target_session_id, &target_window_id);
     if source_empty && target_session_id != source_session_id {
@@ -3133,15 +3520,28 @@ fn resolve_pane_with_window(
     Ok(pane)
 }
 
+struct CaptureOptions {
+    format: CaptureFormat,
+    trim: bool,
+    unwrap: bool,
+    since_revision: Option<String>,
+    lines: Option<usize>,
+}
+
 fn capture(
     state: &Arc<ServerState>,
     pane: Option<String>,
     session: Option<String>,
     window: Option<String>,
-    format: CaptureFormat,
-    trim: bool,
-    unwrap: bool,
+    options: CaptureOptions,
 ) -> Result<wire::CaptureResult> {
+    let CaptureOptions {
+        format,
+        trim,
+        unwrap,
+        since_revision,
+        lines,
+    } = options;
     let pane = resolve_pane_with_window(
         state,
         pane.as_deref(),
@@ -3149,15 +3549,41 @@ fn capture(
         window.as_deref(),
     )?;
     let core = pane.core.lock().unwrap();
-    let bytes = match format {
-        CaptureFormat::Text => capture_text(core.parser.screen(), trim, unwrap).into_bytes(),
-        CaptureFormat::Vt => capture_vt(core.parser.screen(), trim, unwrap),
-        CaptureFormat::Html => capture_html(core.parser.screen(), trim, unwrap).into_bytes(),
+    let format_bits = match format {
+        CaptureFormat::Text => 0,
+        CaptureFormat::Vt => 1,
+        CaptureFormat::Html => 2,
+    };
+    // Revisions are opaque to clients. They include pane identity and rendering
+    // options so focus or capture-option changes cannot reuse an incompatible payload.
+    let revision = format!(
+        "{}:{}:{format_bits}:{}:{}:{}",
+        pane.id,
+        pane.dirty.load(Ordering::Relaxed),
+        u8::from(trim),
+        u8::from(unwrap),
+        lines.map_or("all".into(), |lines| lines.to_string())
+    );
+    let unchanged = since_revision.as_deref() == Some(revision.as_str());
+    let bytes = if unchanged {
+        Vec::new()
+    } else {
+        match format {
+            CaptureFormat::Text => {
+                capture_text_limited(core.parser.screen(), trim, unwrap, lines).into_bytes()
+            }
+            CaptureFormat::Vt => capture_vt_limited(core.parser.screen(), trim, unwrap, lines),
+            CaptureFormat::Html => {
+                capture_html_limited(core.parser.screen(), trim, unwrap, lines).into_bytes()
+            }
+        }
     };
     Ok(wire::CaptureResult {
         pane: pane.id.clone(),
         bytes_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
         status: core.status.clone(),
+        revision,
+        unchanged,
     })
 }
 
@@ -3247,8 +3673,13 @@ fn directional_pane(layout: &Layout, focused: &PaneId, area: Rect, target: &str)
 fn focus(state: &Arc<ServerState>, session_target: Option<String>, target: &str) -> Result<()> {
     let session_id = resolve_session(state, session_target.as_deref())?;
     let mut inner = state.inner.write().unwrap();
-    let session = inner
-        .sessions
+    let Inner {
+        sessions,
+        pane_target_index,
+        panes,
+        ..
+    } = &mut *inner;
+    let session = sessions
         .get_mut(&session_id)
         .ok_or_else(|| eyre!("session not found"))?;
     if let Some(direction) = target.strip_prefix("direction:") {
@@ -3313,21 +3744,73 @@ fn focus(state: &Arc<ServerState>, session_target: Option<String>, target: &str)
         session.revision += 1;
         return Ok(());
     }
-    for (window_index, window) in session.windows.iter().enumerate() {
-        if window.id.as_str() == target
-            || window.label.as_deref() == Some(target)
-            || matches_id(window.id.as_str(), target)
-        {
+    if target.len() == 6 {
+        let window_matches = indexed_window_matches(session, target).unwrap_or_default();
+        let mut pane_matches: Vec<PaneId> = Vec::new();
+        if let Some(ids) = pane_target_index.get(target) {
+            for id in ids {
+                if pane_matches.contains(id) {
+                    continue;
+                }
+                if let Some(pane) = panes.get(id)
+                    && pane.session_id() == session_id
+                    && matches_id(pane.id.as_str(), target)
+                {
+                    pane_matches.push(id.clone());
+                }
+            }
+        }
+        let best_window = window_matches.iter().min().copied();
+        let mut best_pane: Option<(usize, PaneId)> = None;
+        for pane_id in &pane_matches {
+            if let Some(position) = session.pane_window_index.get(pane_id).copied()
+                && best_pane
+                    .as_ref()
+                    .is_none_or(|(best_position, _)| position < *best_position)
+            {
+                best_pane = Some((position, pane_id.clone()));
+            }
+        }
+        let pane_wins = match (&best_window, &best_pane) {
+            (Some(window), Some((pane, _))) => pane < window,
+            (None, Some(_)) => true,
+            _ => false,
+        };
+        if pane_wins {
+            let (window_index, _) = best_pane.unwrap();
+            let pane = session.windows[window_index]
+                .layout
+                .pane_ids()
+                .into_iter()
+                .find(|id| pane_matches.contains(id));
+            if let Some(pane) = pane {
+                session.active_window = window_index;
+                session.windows[window_index].focus_pane(&pane);
+                session.revision += 1;
+                return Ok(());
+            }
+        } else if let Some(window_index) = best_window {
             session.active_window = window_index;
             session.revision += 1;
             return Ok(());
         }
-        let panes = window.layout.pane_ids();
-        if let Some(pane) = panes.iter().find(|pane| matches_id(pane.as_str(), target)) {
-            session.active_window = window_index;
-            session.windows[window_index].focus_pane(pane);
-            session.revision += 1;
-            return Ok(());
+    } else {
+        for (window_index, window) in session.windows.iter().enumerate() {
+            if window.id.as_str() == target
+                || window.label.as_deref() == Some(target)
+                || matches_id(window.id.as_str(), target)
+            {
+                session.active_window = window_index;
+                session.revision += 1;
+                return Ok(());
+            }
+            let panes = window.layout.pane_ids();
+            if let Some(pane) = panes.iter().find(|pane| matches_id(pane.as_str(), target)) {
+                session.active_window = window_index;
+                session.windows[window_index].focus_pane(pane);
+                session.revision += 1;
+                return Ok(());
+            }
         }
     }
     drop(inner);
@@ -3555,28 +4038,21 @@ fn rename_target(
     let selected = {
         let inner = state.inner.read().unwrap();
         let mut matches = Vec::new();
-        if kind_filter.is_none_or(|kind| kind == "pane") {
-            for pane in inner.panes.values() {
-                if session_filter
-                    .as_ref()
-                    .is_some_and(|session| pane.session_id() != *session)
-                {
-                    continue;
-                }
-                if pane.id.as_str() == target
-                    || pane.label.read().unwrap().as_deref() == Some(target)
-                    || matches_id(pane.id.as_str(), target)
-                {
-                    let window = inner
-                        .sessions
-                        .get(&pane.session_id())
-                        .and_then(|session| {
-                            session
-                                .windows
-                                .iter()
-                                .find(|window| window.layout.contains(&pane.id))
-                        })
-                        .map(|window| window.id.clone());
+        if target.len() == 6 {
+            if kind_filter.is_none_or(|kind| kind == "pane") {
+                for pane in indexed_pane_matches(&inner, target).unwrap_or_default() {
+                    if session_filter
+                        .as_ref()
+                        .is_some_and(|session| pane.session_id() != *session)
+                    {
+                        continue;
+                    }
+                    let window = inner.sessions.get(&pane.session_id()).and_then(|session| {
+                        session
+                            .pane_window_index
+                            .get(&pane.id)
+                            .map(|index| session.windows[*index].id.clone())
+                    });
                     matches.push(RenameMatch {
                         kind: "pane",
                         session: pane.session_id(),
@@ -3586,20 +4062,16 @@ fn rename_target(
                     });
                 }
             }
-        }
-        if kind_filter.is_none_or(|kind| kind == "window") {
-            for session in inner.sessions.values() {
-                if session_filter
-                    .as_ref()
-                    .is_some_and(|selected| session.id != *selected)
-                {
-                    continue;
-                }
-                for window in &session.windows {
-                    if window.id.as_str() == target
-                        || window.label.as_deref() == Some(target)
-                        || matches_id(window.id.as_str(), target)
+            if kind_filter.is_none_or(|kind| kind == "window") {
+                for session in inner.sessions.values() {
+                    if session_filter
+                        .as_ref()
+                        .is_some_and(|selected| session.id != *selected)
                     {
+                        continue;
+                    }
+                    for index in indexed_window_matches(session, target).unwrap_or_default() {
+                        let window = &session.windows[index];
                         matches.push(RenameMatch {
                             kind: "window",
                             session: session.id.clone(),
@@ -3610,26 +4082,96 @@ fn rename_target(
                     }
                 }
             }
-        }
-        if kind_filter.is_none_or(|kind| kind == "session") {
-            for session in inner.sessions.values() {
-                if session_filter
-                    .as_ref()
-                    .is_some_and(|selected| session.id != *selected)
-                {
-                    continue;
-                }
-                if session.id.as_str() == target
-                    || session.label.as_deref() == Some(target)
-                    || matches_id(session.id.as_str(), target)
-                {
+            if kind_filter.is_none_or(|kind| kind == "session") {
+                for id in indexed_session_matches(&inner, target).unwrap_or_default() {
+                    if session_filter
+                        .as_ref()
+                        .is_some_and(|selected| id != *selected)
+                    {
+                        continue;
+                    }
                     matches.push(RenameMatch {
                         kind: "session",
-                        session: session.id.clone(),
+                        session: id.clone(),
                         window: None,
                         pane: None,
-                        target: session.id.as_str().to_owned(),
+                        target: id.as_str().to_owned(),
                     });
+                }
+            }
+        } else {
+            if kind_filter.is_none_or(|kind| kind == "pane") {
+                for pane in inner.panes.values() {
+                    if session_filter
+                        .as_ref()
+                        .is_some_and(|session| pane.session_id() != *session)
+                    {
+                        continue;
+                    }
+                    if pane.id.as_str() == target
+                        || pane.label.read().unwrap().as_deref() == Some(target)
+                        || matches_id(pane.id.as_str(), target)
+                    {
+                        let window = inner.sessions.get(&pane.session_id()).and_then(|session| {
+                            session
+                                .pane_window_index
+                                .get(&pane.id)
+                                .map(|index| session.windows[*index].id.clone())
+                        });
+                        matches.push(RenameMatch {
+                            kind: "pane",
+                            session: pane.session_id(),
+                            window,
+                            pane: Some(pane.id.clone()),
+                            target: pane.id.as_str().to_owned(),
+                        });
+                    }
+                }
+            }
+            if kind_filter.is_none_or(|kind| kind == "window") {
+                for session in inner.sessions.values() {
+                    if session_filter
+                        .as_ref()
+                        .is_some_and(|selected| session.id != *selected)
+                    {
+                        continue;
+                    }
+                    for window in &session.windows {
+                        if window.id.as_str() == target
+                            || window.label.as_deref() == Some(target)
+                            || matches_id(window.id.as_str(), target)
+                        {
+                            matches.push(RenameMatch {
+                                kind: "window",
+                                session: session.id.clone(),
+                                window: Some(window.id.clone()),
+                                pane: None,
+                                target: window.id.as_str().to_owned(),
+                            });
+                        }
+                    }
+                }
+            }
+            if kind_filter.is_none_or(|kind| kind == "session") {
+                for session in inner.sessions.values() {
+                    if session_filter
+                        .as_ref()
+                        .is_some_and(|selected| session.id != *selected)
+                    {
+                        continue;
+                    }
+                    if session.id.as_str() == target
+                        || session.label.as_deref() == Some(target)
+                        || matches_id(session.id.as_str(), target)
+                    {
+                        matches.push(RenameMatch {
+                            kind: "session",
+                            session: session.id.clone(),
+                            window: None,
+                            pane: None,
+                            target: session.id.as_str().to_owned(),
+                        });
+                    }
                 }
             }
         }
@@ -3805,31 +4347,55 @@ fn target_state(
             pane.id.as_str().to_owned(),
         ));
     }
-    for pane in inner.panes.values() {
-        if pane.id.as_str() == target
-            || matches_id(pane.id.as_str(), target)
-            || pane.label.read().unwrap().as_deref() == Some(target)
+    let pane_matches: Vec<Arc<PaneHandle>> = if target.len() == 6 {
+        indexed_pane_matches(&inner, target).unwrap_or_default()
+    } else {
+        inner
+            .panes
+            .values()
+            .filter(|pane| {
+                pane.id.as_str() == target
+                    || matches_id(pane.id.as_str(), target)
+                    || pane.label.read().unwrap().as_deref() == Some(target)
+            })
+            .cloned()
+            .collect()
+    };
+    for pane in pane_matches {
+        if let Some(session) = session_filter.as_ref()
+            && pane.session_id() != *session
         {
-            if let Some(session) = session_filter.as_ref()
-                && pane.session_id() != *session
-            {
-                continue;
-            }
-            let status = pane.core.lock().unwrap().status.clone();
-            return Some((
-                "pane".into(),
-                match status {
-                    PaneStatus::Exited(code) => Some(code),
-                    _ => None,
-                },
-                !matches!(status, PaneStatus::Running),
-                pane.id.as_str().to_owned(),
-            ));
+            continue;
         }
+        let status = pane.core.lock().unwrap().status.clone();
+        return Some((
+            "pane".into(),
+            match status {
+                PaneStatus::Exited(code) => Some(code),
+                _ => None,
+            },
+            !matches!(status, PaneStatus::Running),
+            pane.id.as_str().to_owned(),
+        ));
     }
-    for (id, tombstone) in &inner.tombstones {
-        if matches_id(id, target) {
-            return Some((tombstone.kind.clone(), tombstone.status, true, id.clone()));
+    if target.len() == 6 {
+        let mut seen = Vec::new();
+        if let Some(ids) = inner.tombstone_target_index.get(target) {
+            for id in ids {
+                if seen.contains(id) {
+                    continue;
+                }
+                seen.push(id.clone());
+                if let Some(tombstone) = inner.tombstones.get(id) {
+                    return Some((tombstone.kind.clone(), tombstone.status, true, id.clone()));
+                }
+            }
+        }
+    } else {
+        for (id, tombstone) in &inner.tombstones {
+            if matches_id(id, target) {
+                return Some((tombstone.kind.clone(), tombstone.status, true, id.clone()));
+            }
         }
     }
     if let Some(session) = inner.sessions.get(target) {
@@ -3839,6 +4405,32 @@ fn target_state(
             false,
             session.id.as_str().to_owned(),
         ));
+    }
+    if target.len() == 6 {
+        for session in inner.sessions.values() {
+            if session.id.as_str() == target
+                || session.label.as_deref() == Some(target)
+                || matches_id(session.id.as_str(), target)
+            {
+                return Some((
+                    "session".into(),
+                    None,
+                    false,
+                    session.id.as_str().to_owned(),
+                ));
+            }
+            if let Some(positions) = indexed_window_matches(session, target)
+                && let Some(index) = positions.iter().min()
+            {
+                return Some((
+                    "window".into(),
+                    None,
+                    false,
+                    session.windows[*index].id.as_str().to_owned(),
+                ));
+            }
+        }
+        return None;
     }
     for session in inner.sessions.values() {
         if session.id.as_str() == target
@@ -3880,13 +4472,11 @@ fn window_for_pane(
     pane_id: &PaneId,
 ) -> Option<WindowId> {
     let inner = state.inner.read().unwrap();
-    inner
-        .sessions
-        .get(session_id)?
-        .windows
-        .iter()
-        .find(|window| window.layout.contains(pane_id))
-        .map(|window| window.id.clone())
+    let session = inner.sessions.get(session_id)?;
+    session
+        .pane_window_index
+        .get(pane_id)
+        .map(|index| session.windows[*index].id.clone())
 }
 
 fn cached_event_frame(state: &Arc<ServerState>, event: &Event) -> std::io::Result<Frame> {
@@ -4319,6 +4909,84 @@ mod tests {
     }
 
     #[test]
+    fn macos_bash_shells_start_as_login_shells() {
+        let command = build_command(&crate::model::CommandSpec {
+            argv: Vec::new(),
+            shell: Some("/bin/bash".into()),
+            shell_none: false,
+            interactive: false,
+            env: Vec::new(),
+        })
+        .unwrap();
+        let has_login = command.get_argv().iter().any(|arg| arg == "-l");
+        assert_eq!(has_login, cfg!(target_os = "macos"));
+    }
+
+    #[test]
+    fn zsh_shells_disable_the_prompt_spacer() {
+        let command = build_command(&crate::model::CommandSpec {
+            argv: Vec::new(),
+            shell: Some("/bin/zsh".into()),
+            shell_none: false,
+            interactive: false,
+            env: Vec::new(),
+        })
+        .unwrap();
+        let args: Vec<_> = command
+            .get_argv()
+            .iter()
+            .skip(1)
+            .map(|arg| arg.to_string_lossy())
+            .collect();
+        if cfg!(windows) {
+            assert!(args.is_empty());
+        } else {
+            assert_eq!(args, ["-o", "nopromptsp"]);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_reports_process_memory_and_current_directory() {
+        assert!(rss_bytes().is_some());
+        assert!(process_cwd(std::process::id()).is_some());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn lsof_path_unescaping_preserves_bytes() {
+        assert_eq!(
+            unescape_lsof_path(b"/tmp/caf\\xc3\\xa9/back\\\\slash"),
+            Some("/tmp/caf\u{e9}/back\\slash".to_owned())
+        );
+        assert_eq!(
+            unescape_lsof_path(b"/tmp/new\\nline"),
+            Some("/tmp/new\nline".to_owned())
+        );
+        assert_eq!(unescape_lsof_path(b"/tmp/bad\\q"), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_current_directory_preserves_unicode_paths() {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = root.path().join("caf\u{e9}");
+        std::fs::create_dir(&cwd).unwrap();
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "sleep 5"])
+            .current_dir(&cwd)
+            .spawn()
+            .unwrap();
+        let reported = process_cwd(child.id());
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(
+            reported.as_deref().map(Path::new),
+            std::fs::canonicalize(&cwd).ok().as_deref()
+        );
+    }
+
+    #[test]
     fn id_prefix_matching_ignores_uuid_hyphens() {
         let id = "pane:123e4567-e89b-42d3-a456-426614174000";
         assert!(matches_id(id, id));
@@ -4376,6 +5044,7 @@ mod tests {
             panes: HashMap::new(),
             pane_target_index: PaneTargetIndex::default(),
             tombstones: HashMap::new(),
+            tombstone_target_index: TombstoneTargetIndex::default(),
             next_tombstone: 0,
         };
         for index in 0..1_280 {
@@ -4385,5 +5054,17 @@ mod tests {
         assert!(!inner.tombstones.contains_key("pane:255"));
         assert!(inner.tombstones.contains_key("pane:256"));
         assert!(inner.tombstones.contains_key("pane:1279"));
+        let indexed_ids: std::collections::HashSet<_> =
+            inner.tombstone_target_index.values().flatten().collect();
+        for id in inner.tombstones.keys() {
+            assert!(indexed_ids.contains(id));
+        }
+        assert!(
+            inner
+                .tombstone_target_index
+                .values()
+                .flatten()
+                .all(|id| inner.tombstones.contains_key(id))
+        );
     }
 }

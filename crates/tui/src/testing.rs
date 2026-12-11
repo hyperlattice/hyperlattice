@@ -36,6 +36,15 @@ pub fn with_prefs(width: u16, height: u16, prefs: Prefs) -> AppState {
     })
 }
 
+pub fn snooze_sessions(
+    state: &mut AppState,
+    sessions: impl IntoIterator<Item = hl_core::SessionId>,
+) {
+    for session in sessions {
+        crate::sidebar::snooze(&mut state.sidebar, &state.model, session, None);
+    }
+}
+
 pub fn booted(width: u16, height: u16) -> AppState {
     booted_with_prefs(width, height, test_prefs())
 }

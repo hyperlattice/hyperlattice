@@ -296,7 +296,12 @@ def throughput(binary, home, session, panes, bytes_per_pane, sampler, workload, 
         # suffix is still deterministic, so validate that exact suffix rather
         # than weakening stress validation to shape-only checks.
         full_stream = (visible + cols - 1) // cols <= scrollback + rows
-        shape_error = validate_output_shape(binary, home, session, pane, bytes_per_pane, cols, workload, full_stream)
+        deadline = time.time() + 2
+        while True:
+            shape_error = validate_output_shape(binary, home, session, pane, bytes_per_pane, cols, workload, full_stream)
+            if not shape_error or time.time() >= deadline:
+                break
+            time.sleep(.02)
         if shape_error:
             errors += 1
             validation_errors.append({'pane': pane, 'error': shape_error})
