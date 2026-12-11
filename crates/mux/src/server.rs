@@ -2829,15 +2829,15 @@ impl ServerState {
         event.window = window.cloned();
         event.pane = pane.cloned();
         event.data = data;
-        let (event, frame) = {
+        let event = {
             let mut journal = self.event_journal.lock().unwrap();
-            match journal.publish(event) {
-                Ok((event, frame)) => (event, frame),
-                Err(_) => return,
-            }
+            let Ok((event, frame)) = journal.publish(event) else {
+                return;
+            };
+            let event = Arc::new(event);
+            let _ = self.events.send((Arc::clone(&event), frame));
+            event
         };
-        let event = Arc::new(event);
-        let _ = self.events.send((Arc::clone(&event), frame));
         self.notify_completion_waiters(&event);
         self.run_automations(&event);
     }
