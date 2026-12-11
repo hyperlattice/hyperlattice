@@ -1666,12 +1666,17 @@ fn event_id_matches(id: Option<&str>, target: Option<&String>) -> bool {
     target.is_none_or(|target| id.is_some_and(|id| id == target || id.ends_with(target.as_str())))
 }
 
-async fn reconnect_mux_client(root: PathBuf, connection: ConnectionArgs) -> Result<MuxClient> {
+async fn reconnect_mux_client(
+    root: PathBuf,
+    connection: ConnectionArgs,
+    attempts: Arc<std::sync::atomic::AtomicU64>,
+) -> Result<MuxClient> {
     let mut backoff = std::time::Duration::from_millis(100);
     loop {
         if connection.server.is_none() && read_server_file(&root).is_none() {
             return Err(eyre!("mux server stopped"));
         }
+        attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         match connect_mux(&root, false, &connection).await {
             Ok(client) => return Ok(client),
             Err(_) => {
@@ -1691,7 +1696,13 @@ async fn run_attach_command(
     let reconnect: attach::MuxReconnect = {
         let root = root.to_path_buf();
         let connection = connection.clone();
-        Arc::new(move || Box::pin(reconnect_mux_client(root.clone(), connection.clone())))
+        Arc::new(move |attempts| {
+            Box::pin(reconnect_mux_client(
+                root.clone(),
+                connection.clone(),
+                attempts,
+            ))
+        })
     };
     attach::attach_reconnecting(initial_client, session, reconnect).await
 }

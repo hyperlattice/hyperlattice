@@ -8,10 +8,11 @@ use std::future::Future;
 use std::io::Write as _;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use unicode_width::UnicodeWidthChar;
 
 pub type MuxReconnectFuture = Pin<Box<dyn Future<Output = Result<MuxClient>> + Send>>;
-pub type MuxReconnect = Arc<dyn Fn() -> MuxReconnectFuture + Send + Sync>;
+pub type MuxReconnect = Arc<dyn Fn(Arc<AtomicU64>) -> MuxReconnectFuture + Send + Sync>;
 
 const PENDING_INPUT_LIMIT: usize = 64 * 1024;
 
@@ -116,6 +117,7 @@ async fn attach_inner(
     let mut pending_input = Vec::new();
     let mut reconnect_future: Option<MuxReconnectFuture> = None;
     let mut reconnect_started: Option<std::time::Instant> = None;
+    let mut reconnect_attempts: Option<Arc<AtomicU64>> = None;
     let mut events = event::EventStream::new();
     let mut reconnect_tick = tokio::time::interval(std::time::Duration::from_secs(1));
     use futures_util::StreamExt as _;
@@ -128,6 +130,7 @@ async fn attach_inner(
                             &reconnect,
                             &mut reconnect_future,
                             &mut reconnect_started,
+                            &mut reconnect_attempts,
                             cols,
                             rows,
                             pending_input.len(),
@@ -140,6 +143,7 @@ async fn attach_inner(
                             &reconnect,
                             &mut reconnect_future,
                             &mut reconnect_started,
+                            &mut reconnect_attempts,
                             cols,
                             rows,
                             pending_input.len(),
@@ -159,6 +163,7 @@ async fn attach_inner(
             } => {
                 reconnect_future = None;
                 reconnect_started = None;
+                reconnect_attempts = None;
                 let reconnected = reconnected?;
                 client = Arc::new(reconnected);
                 match attach_request(&client, session, cols, rows).await {
@@ -178,6 +183,7 @@ async fn attach_inner(
                                     &reconnect,
                                     &mut reconnect_future,
                                     &mut reconnect_started,
+                                    &mut reconnect_attempts,
                                     cols,
                                     rows,
                                     pending_input.len(),
@@ -193,6 +199,7 @@ async fn attach_inner(
                             &reconnect,
                             &mut reconnect_future,
                             &mut reconnect_started,
+                            &mut reconnect_attempts,
                             cols,
                             rows,
                             pending_input.len(),
@@ -220,6 +227,7 @@ async fn attach_inner(
                                 &reconnect,
                                 &mut reconnect_future,
                                 &mut reconnect_started,
+                                &mut reconnect_attempts,
                                 cols,
                                 rows,
                                 pending_input.len(),
@@ -239,6 +247,7 @@ async fn attach_inner(
                         .map(|started| started.elapsed())
                         .unwrap_or_default(),
                     pending_input.len(),
+                    reconnect_attempt_count(&reconnect_attempts),
                 )?;
             }
             key = events.next() => {
@@ -259,6 +268,7 @@ async fn attach_inner(
                                             .map(|started| started.elapsed())
                                             .unwrap_or_default(),
                                         pending_input.len(),
+                                        reconnect_attempt_count(&reconnect_attempts),
                                     )?;
                                 }
                             } else if key.code == KeyCode::Char('b') && key.modifiers == KeyModifiers::CONTROL {
@@ -274,6 +284,7 @@ async fn attach_inner(
                                         .map(|started| started.elapsed())
                                         .unwrap_or_default(),
                                     pending_input.len(),
+                                    reconnect_attempt_count(&reconnect_attempts),
                                 )?;
                             }
                         } else if prefix {
@@ -286,6 +297,7 @@ async fn attach_inner(
                                         &reconnect,
                                         &mut reconnect_future,
                                         &mut reconnect_started,
+                                        &mut reconnect_attempts,
                                         cols,
                                         rows,
                                         pending_input.len(),
@@ -308,6 +320,7 @@ async fn attach_inner(
                                     &reconnect,
                                     &mut reconnect_future,
                                     &mut reconnect_started,
+                                    &mut reconnect_attempts,
                                     cols,
                                     rows,
                                     pending_input.len(),
@@ -329,6 +342,7 @@ async fn attach_inner(
                                     .map(|started| started.elapsed())
                                     .unwrap_or_default(),
                                 pending_input.len(),
+                                reconnect_attempt_count(&reconnect_attempts),
                             )?;
                         } else {
                             let client = Arc::clone(&client);
@@ -354,6 +368,7 @@ async fn attach_inner(
                                     .map(|started| started.elapsed())
                                     .unwrap_or_default(),
                                 pending_input.len(),
+                                reconnect_attempt_count(&reconnect_attempts),
                             )?;
                         } else if let Some(pane) = latest.as_ref().and_then(focused_pane)
                             && let Err(error) = client.input(&pane, text.as_bytes()).await
@@ -363,6 +378,7 @@ async fn attach_inner(
                                     &reconnect,
                                     &mut reconnect_future,
                                     &mut reconnect_started,
+                                    &mut reconnect_attempts,
                                     cols,
                                     rows,
                                     pending_input.len(),
@@ -387,6 +403,7 @@ fn begin_reconnect(
     reconnect: &Option<MuxReconnect>,
     reconnect_future: &mut Option<MuxReconnectFuture>,
     reconnect_started: &mut Option<std::time::Instant>,
+    reconnect_attempts: &mut Option<Arc<AtomicU64>>,
     cols: u16,
     rows: u16,
     buffered_input: usize,
@@ -398,9 +415,18 @@ fn begin_reconnect(
         return Ok(false);
     };
     *reconnect_started = Some(std::time::Instant::now());
-    draw_reconnecting(cols, rows, std::time::Duration::ZERO, buffered_input)?;
-    *reconnect_future = Some(reconnect());
+    draw_reconnecting(cols, rows, std::time::Duration::ZERO, buffered_input, 0)?;
+    let attempts = Arc::new(AtomicU64::new(0));
+    *reconnect_future = Some(reconnect(Arc::clone(&attempts)));
+    *reconnect_attempts = Some(attempts);
     Ok(true)
+}
+
+fn reconnect_attempt_count(attempts: &Option<Arc<AtomicU64>>) -> u64 {
+    attempts
+        .as_ref()
+        .map(|attempts| attempts.load(Ordering::Relaxed))
+        .unwrap_or(0)
 }
 
 fn disconnect_error(error: &eyre::Error) -> bool {
@@ -421,6 +447,7 @@ fn draw_reconnecting(
     rows: u16,
     elapsed: std::time::Duration,
     buffered_input: usize,
+    attempts: u64,
 ) -> Result<()> {
     let mut out = std::io::stdout().lock();
     write_move(&mut out, 0, rows.saturating_sub(1))?;
@@ -432,8 +459,13 @@ fn draw_reconnecting(
     } else {
         format!("{buffered_input}B typeahead")
     };
+    let attempt_state = if attempts == 0 {
+        "connecting".to_owned()
+    } else {
+        format!("try {attempts}")
+    };
     let status = format!(
-        " reconnecting to mux... {}s elapsed  |  {input_state}  |  Ctrl-B d detach  Ctrl-B u clear ",
+        " mux reconnecting {}s | {attempt_state} | {input_state} | ^B d detach  ^B u clear ",
         elapsed.as_secs()
     );
     out.write_all(clip_display_width(&status, cols).as_bytes())?;

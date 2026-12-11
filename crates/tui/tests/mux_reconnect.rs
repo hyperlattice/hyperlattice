@@ -255,7 +255,8 @@ fn mux_attach_reconnects_and_replays_terminal_input() {
         screen.wait_for("attach-1before")?;
         server.kill().unwrap();
         server.wait().unwrap();
-        screen.wait_for("reconnecting to mux")?;
+        screen.wait_for("mux reconnecting")?;
+        screen.wait_for("try ")?;
         screen.send(b"echo attach-cleared\n");
         screen.wait_for("B typeahead")?;
         screen.send(b"\x02u");
@@ -270,7 +271,7 @@ fn mux_attach_reconnects_and_replays_terminal_input() {
             "mux server restart",
         );
         if let Err(error) = screen.wait_until("the reconnect overlay to clear", |text| {
-            !text.contains("reconnecting to mux")
+            !text.contains("mux reconnecting")
         }) {
             restarted.kill().unwrap();
             restarted.wait().unwrap();
