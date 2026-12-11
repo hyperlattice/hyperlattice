@@ -74,12 +74,20 @@ pub fn usage_role(pct: f32) -> Role {
     }
 }
 
-pub fn meter(pct: f32, width: u16, theme: &Theme) -> [Span<'static>; 2] {
+pub fn usage_display(used_pct: f32, show_remaining: bool) -> (f32, &'static str) {
+    if show_remaining {
+        ((100.0 - used_pct).clamp(0.0, 100.0), "left")
+    } else {
+        (used_pct.clamp(0.0, 100.0), "used")
+    }
+}
+
+pub fn meter_with_role(pct: f32, width: u16, theme: &Theme, role: Role) -> [Span<'static>; 2] {
     let width = usize::from(width);
     let filled = (pct.clamp(0.0, 100.0) / 100.0 * width as f32).round() as usize;
     let filled = filled.max(usize::from(pct > 0.0)).min(width);
     [
-        Span::styled("━".repeat(filled), theme.fg(usage_role(pct))),
+        Span::styled("━".repeat(filled), theme.fg(role)),
         Span::styled("─".repeat(width - filled), theme.fg(Role::UsageTrack)),
     ]
 }
