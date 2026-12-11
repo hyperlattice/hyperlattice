@@ -3504,6 +3504,7 @@ const SLASH_NAMES: &[(&str, &str)] = &[
     ("copy", "transcript.copy"),
     ("copy-last", "transcript.copyLast"),
     ("verbose", "transcript.toggleVerbose"),
+    ("work", "transcript.workVisibility"),
     ("thinking", "transcript.toggleThinking"),
     ("raw", "transcript.toggleRaw"),
     ("clear-view", "transcript.clearView"),

@@ -23,6 +23,16 @@ pub struct CommandUse {
     pub count: u32,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkVisibility {
+    #[default]
+    ShowAll,
+    HideSuccessful,
+    HideAll,
+    Zen,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SnoozeAttention {
@@ -79,6 +89,7 @@ pub struct Prefs {
     pub vim_mode: bool,
     pub show_thinking: bool,
     pub verbose_transcript: bool,
+    pub work_visibility: WorkVisibility,
     pub raw_output: bool,
     pub usage_show_remaining: bool,
     pub auto_verify: Vec<PathBuf>,
@@ -110,6 +121,7 @@ impl Default for Prefs {
             vim_mode: false,
             show_thinking: true,
             verbose_transcript: false,
+            work_visibility: WorkVisibility::ShowAll,
             raw_output: false,
             usage_show_remaining: false,
             auto_verify: Vec::new(),
@@ -209,6 +221,7 @@ mod tests {
             vim_mode: true,
             show_thinking: false,
             verbose_transcript: true,
+            work_visibility: WorkVisibility::HideSuccessful,
             raw_output: true,
             usage_show_remaining: true,
             auto_verify: vec![PathBuf::from("/project")],
