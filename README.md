@@ -209,7 +209,7 @@ hyperlattice mux --host builder ls
 hyperlattice hosts remove builder
 ```
 
-`hyperlattice hosts ls` prints endpoints and the configured authentication mode without exposing mux tokens. `hyperlattice hosts sessions` concurrently lists mux sessions across the local node and registered hosts, deduplicating registrations that resolve to the same stable `NodeId` and preserving the last successful owner-only session cache when a node later goes offline; use `--json` for federated automation, `--cached` for instant read-only browsing, then attach directly with `hyperlattice hosts attach HOST SESSION`.
+`hyperlattice hosts ls` prints endpoints and the configured authentication mode without exposing mux tokens. `hyperlattice hosts sessions` concurrently lists mux sessions across the local node and registered hosts, deduplicating registrations that resolve to the same stable `NodeId` and preserving the last successful owner-only session cache when a node later goes offline; use `--json` for federated automation, `--cached` for instant read-only browsing, then attach directly with `hyperlattice hosts attach HOST SESSION`. Remote shell panes keep a bounded compressed output journal on the mux server, so reconnects and congested streams replay only missing bytes when possible instead of recapturing the terminal; they use zero server-side scrollback because the local pane remains the scrollback store.
 
 `hyperlattice hosts discover` reads `tailscale status --json` and prints Tailscale peer names, platforms, mesh IP addresses, and suggested `tcp://<ip>:7411` endpoints; use `--online` to omit offline peers. Discovery never stores credentials or modifies the registry, so registering a peer remains an explicit `hosts add` decision.
 

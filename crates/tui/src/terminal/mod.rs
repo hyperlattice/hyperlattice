@@ -229,7 +229,7 @@ pub enum Msg {
     },
     Resync {
         pane: PaneId,
-        bytes: Vec<u8>,
+        bytes: bytes::Bytes,
     },
     Connection {
         pane: PaneId,

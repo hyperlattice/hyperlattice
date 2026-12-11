@@ -267,6 +267,7 @@ async fn stream_baseline_round(
                 rows: None,
                 cols: None,
                 compressed,
+                after: None,
             })
             .await
             .unwrap()

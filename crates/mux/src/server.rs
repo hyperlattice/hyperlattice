@@ -20,7 +20,7 @@ use bytes::Bytes;
 use eyre::{Context as _, Result, bail, eyre};
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BinaryHeap, HashMap};
+use std::collections::{BTreeMap, BinaryHeap, HashMap, VecDeque};
 use std::io::{Read as _, Write as _};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -1431,6 +1431,166 @@ fn ansi_palette_color(index: u8) -> (u8, u8, u8) {
     }
 }
 
+const OUTPUT_JOURNAL_BYTES: usize = 64 * 1024;
+
+#[derive(Default)]
+struct OutputJournal {
+    chunks: VecDeque<OutputJournalChunk>,
+    tail: bytes::BytesMut,
+    start: u64,
+    len: usize,
+    front_skip: usize,
+    enabled: bool,
+}
+
+enum OutputJournalChunk {
+    Raw(Bytes),
+    Compressed { bytes: Bytes, len: usize },
+}
+
+impl OutputJournalChunk {
+    fn len(&self) -> usize {
+        match self {
+            Self::Raw(bytes) => bytes.len(),
+            Self::Compressed { len, .. } => *len,
+        }
+    }
+
+    fn compressed_or_raw(bytes: Bytes) -> Self {
+        if bytes.len() >= 2048 {
+            let compressed = with_compressed_zstd_block(&bytes, |compressed| {
+                (compressed.len() * 4 < bytes.len() * 3).then(|| Bytes::copy_from_slice(compressed))
+            })
+            .flatten();
+            if let Some(compressed) = compressed {
+                return Self::Compressed {
+                    bytes: compressed,
+                    len: bytes.len(),
+                };
+            }
+        }
+        Self::Raw(bytes)
+    }
+
+    fn bytes_after(&self, skip: usize) -> Option<Bytes> {
+        match self {
+            Self::Raw(bytes) => (skip < bytes.len()).then(|| bytes.slice(skip..)),
+            Self::Compressed { bytes, len } => {
+                if skip >= *len {
+                    return None;
+                }
+                zstd::bulk::decompress(bytes, *len)
+                    .ok()
+                    .map(|decoded| Bytes::from(decoded).slice(skip..))
+            }
+        }
+    }
+}
+
+impl OutputJournal {
+    fn enable(&mut self, start: u64) {
+        if !self.enabled {
+            self.enabled = true;
+            self.start = start;
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn flush_tail(&mut self) {
+        if !self.tail.is_empty() {
+            self.chunks.push_back(OutputJournalChunk::compressed_or_raw(
+                self.tail.split().freeze(),
+            ));
+        }
+    }
+
+    fn push(&mut self, start: u64, bytes: &[u8]) {
+        const INLINE_CHUNK_BYTES: usize = 1024;
+        const TAIL_BLOCK_BYTES: usize = 4096;
+
+        if !self.enabled || bytes.is_empty() {
+            return;
+        }
+        let len = bytes.len();
+        if self.len == 0 {
+            self.start = start;
+        } else if self.start + self.len as u64 != start {
+            self.chunks.clear();
+            self.tail.clear();
+            self.len = 0;
+            self.front_skip = 0;
+            self.start = start;
+        }
+        if len < INLINE_CHUNK_BYTES {
+            self.tail.extend_from_slice(bytes);
+            if self.tail.len() >= TAIL_BLOCK_BYTES {
+                self.flush_tail();
+            }
+        } else {
+            self.flush_tail();
+            self.chunks.push_back(OutputJournalChunk::compressed_or_raw(
+                Bytes::copy_from_slice(bytes),
+            ));
+        }
+        self.len += len;
+        if self.len <= OUTPUT_JOURNAL_BYTES {
+            return;
+        }
+        let excess = self.len - OUTPUT_JOURNAL_BYTES;
+        self.len -= excess;
+        self.start += excess as u64;
+        let mut skip = self.front_skip + excess;
+        while let Some(front) = self.chunks.front() {
+            let front_len = front.len();
+            if front_len > skip {
+                break;
+            }
+            skip -= front_len;
+            self.chunks.pop_front();
+        }
+        if self.chunks.is_empty() {
+            self.front_skip = 0;
+            let drop_len = skip.min(self.tail.len());
+            let _ = self.tail.split_to(drop_len);
+        } else {
+            self.front_skip = skip;
+        }
+    }
+
+    fn available_from(&self, end: u64) -> u64 {
+        if self.len == 0 { end } else { self.start }
+    }
+
+    fn parts_after(&self, after: u64) -> Vec<Bytes> {
+        let mut skip = after
+            .saturating_sub(self.start)
+            .saturating_add(self.front_skip as u64);
+        let mut parts = Vec::new();
+        for chunk in &self.chunks {
+            let chunk_len = chunk.len() as u64;
+            if skip >= chunk_len {
+                skip -= chunk_len;
+                continue;
+            }
+            let index = skip as usize;
+            skip = 0;
+            if let Some(bytes) = chunk.bytes_after(index) {
+                parts.push(bytes);
+            }
+        }
+        if !self.tail.is_empty() {
+            let tail_len = self.tail.len() as u64;
+            if skip < tail_len {
+                parts.push(Bytes::copy_from_slice(&self.tail[skip as usize..]));
+            }
+        }
+        parts
+    }
+}
+
 struct PaneCore {
     parser: vt100::Parser<PaneCallbacks>,
     status: PaneStatus,
@@ -1708,6 +1868,7 @@ struct PaneHandle {
     output_lock: Mutex<()>,
     output_subscribers: Mutex<Vec<OutputSubscriber>>,
     output_batch: Arc<OutputBatch>,
+    output_journal: Mutex<OutputJournal>,
     output_offset: AtomicU64,
 }
 
@@ -1931,6 +2092,10 @@ impl PaneHandle {
     }
 
     fn subscribe_output(&self, mut outgoing: OutputSubscriber) {
+        self.output_journal
+            .lock()
+            .unwrap()
+            .enable(self.output_offset.load(Ordering::SeqCst));
         let mut subscribers = self.output_subscribers.lock().unwrap();
         if let Some(existing) = subscribers
             .iter()
@@ -2011,6 +2176,7 @@ impl PaneHandle {
     /// Sends terminal output to subscribers. Callers must hold `output_lock` so
     /// stream resynchronization cannot interleave a baseline with live output.
     fn publish_output_locked(&self, bytes: &[u8], offset: u64) {
+        self.output_journal.lock().unwrap().push(offset, bytes);
         let mut subscribers = self.output_subscribers.lock().unwrap();
         subscribers.retain(|subscriber| !subscriber.sender.is_closed());
         if subscribers.is_empty() {
@@ -3651,6 +3817,7 @@ async fn handle_connection(
                 wire::CAPABILITY_OUTPUT_LZ4.into(),
                 wire::CAPABILITY_OUTPUT_ZSTD.into(),
                 wire::CAPABILITY_OUTPUT_V2.into(),
+                wire::CAPABILITY_STREAM_RESUME.into(),
             ],
         },
     )?;
@@ -4198,6 +4365,7 @@ async fn handle_request_inner(
             rows,
             cols,
             compressed,
+            after,
         } => stream_pane(
             &state,
             &pane,
@@ -4205,6 +4373,7 @@ async fn handle_request_inner(
             output_subscriber(rows, cols),
             compressed,
             capabilities.capture_zstd,
+            after,
         )
         .map(Response::Capture),
         Request::AutomationAdd {
@@ -4522,6 +4691,7 @@ fn spawn_process_with_id(
             }
         }
     });
+    let journal_output = stream_output.is_some();
     let handle = Arc::new(PaneHandle {
         id: id.clone(),
         session: RwLock::new(session.clone()),
@@ -4564,8 +4734,12 @@ fn spawn_process_with_id(
         output_lock: Mutex::new(()),
         output_subscribers: Mutex::new(stream_output.into_iter().collect()),
         output_batch: Arc::new(OutputBatch::new()),
+        output_journal: Mutex::new(OutputJournal::default()),
         output_offset: AtomicU64::new(0),
     });
+    if journal_output {
+        handle.output_journal.lock().unwrap().enable(0);
+    }
     let weak_for_flush = Arc::downgrade(&handle);
     std::thread::spawn(move || {
         loop {
@@ -6528,6 +6702,7 @@ fn stream_pane(
     outgoing: OutputSubscriber,
     compress: bool,
     zstd: bool,
+    after: Option<u64>,
 ) -> Result<wire::CaptureResult> {
     let resize = outgoing.rows.zip(outgoing.cols);
     let client_id = outgoing.id.clone();
@@ -6539,7 +6714,25 @@ fn stream_pane(
     }
     pane.subscribe_output(outgoing);
     let core = pane.core.lock().unwrap();
-    let bytes = capture_vt_limited(core.parser.screen(), false, false, None);
+    let end = core.output_bytes;
+    let (available_from, resumed, bytes) = {
+        let journal = pane.output_journal.lock().unwrap();
+        let available_from = journal.available_from(end);
+        let resumed = after.is_some_and(|after| {
+            after >= available_from && after <= end && (after == end || !journal.is_empty())
+        });
+        let bytes = if resumed {
+            let parts = journal.parts_after(after.unwrap_or(0));
+            let mut bytes = Vec::with_capacity(parts.iter().map(|part| part.len()).sum());
+            for part in parts {
+                bytes.extend_from_slice(&part);
+            }
+            bytes
+        } else {
+            capture_vt_limited(core.parser.screen(), false, false, None)
+        };
+        (available_from, resumed, bytes)
+    };
     let compressed = compress.then(|| {
         if zstd
             && bytes.len() >= OUTPUT_ZSTD_MIN_BYTES
@@ -6565,7 +6758,9 @@ fn stream_pane(
         status: core.status.clone(),
         revision: format!("stream:{}:{}", pane.id, pane.dirty.load(Ordering::Relaxed)),
         unchanged: false,
-        output_offset: Some(core.output_bytes),
+        output_offset: Some(end),
+        available_from: Some(available_from),
+        resumed,
     })
 }
 
@@ -6639,6 +6834,8 @@ fn capture(
         revision,
         unchanged,
         output_offset: Some(core.output_bytes),
+        available_from: None,
+        resumed: false,
     })
 }
 
@@ -8308,6 +8505,54 @@ mod tests {
             reported.as_deref().map(Path::new),
             std::fs::canonicalize(&cwd).ok().as_deref()
         );
+    }
+
+    #[test]
+    fn output_journal_keeps_a_bounded_contiguous_tail() {
+        let mut journal = OutputJournal::default();
+        journal.enable(0);
+        journal.push(0, &vec![b'a'; 40_000]);
+        journal.push(40_000, &vec![b'b'; 40_000]);
+        assert_eq!(journal.available_from(80_000), 14_464);
+        let parts = journal.parts_after(32_000);
+        assert_eq!(parts.iter().map(|part| part.len()).sum::<usize>(), 48_000);
+        assert!(parts.concat()[..8_000].iter().all(|byte| *byte == b'a'));
+        assert!(parts.concat()[8_000..].iter().all(|byte| *byte == b'b'));
+    }
+
+    #[test]
+    fn output_journal_coalesces_small_chunks_in_order() {
+        let mut journal = OutputJournal::default();
+        journal.enable(3);
+        journal.push(3, b"abc");
+        journal.push(6, b"def");
+        journal.push(9, b"ghij");
+        let parts = journal.parts_after(4);
+        assert_eq!(parts.concat(), b"bcdefghij");
+    }
+
+    #[test]
+    fn output_journal_compresses_large_repetitive_chunks() {
+        let mut journal = OutputJournal::default();
+        journal.enable(0);
+        journal.push(0, &vec![b'a'; 40_000]);
+        assert!(
+            journal
+                .chunks
+                .iter()
+                .any(|chunk| matches!(chunk, OutputJournalChunk::Compressed { .. }))
+        );
+        assert_eq!(journal.parts_after(20_000).concat(), vec![b'a'; 20_000]);
+    }
+
+    #[test]
+    fn output_journal_restarts_after_a_sequence_gap() {
+        let mut journal = OutputJournal::default();
+        journal.enable(0);
+        journal.push(0, b"0123456789");
+        journal.push(105, b"abcde");
+        assert_eq!(journal.available_from(110), 105);
+        assert_eq!(journal.parts_after(106).concat(), b"bcde");
     }
 
     #[test]

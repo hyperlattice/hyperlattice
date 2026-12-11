@@ -292,6 +292,7 @@ impl MuxClient {
                         wire::CAPABILITY_OUTPUT_LZ4.into(),
                         wire::CAPABILITY_OUTPUT_ZSTD.into(),
                         wire::CAPABILITY_OUTPUT_V2.into(),
+                        wire::CAPABILITY_STREAM_RESUME.into(),
                         wire::CAPABILITY_SNAPSHOT_LZ4.into(),
                         wire::CAPABILITY_SNAPSHOT_ZSTD.into(),
                         wire::CAPABILITY_SNAPSHOT_DELTA.into(),

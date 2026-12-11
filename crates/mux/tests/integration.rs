@@ -137,6 +137,7 @@ async fn smallest_resize_policy_uses_the_smallest_attached_client() {
             rows: Some(20),
             cols: Some(80),
             compressed: false,
+            after: None,
         })
         .await
         .unwrap()
@@ -198,6 +199,7 @@ async fn smallest_resize_policy_keeps_stream_sizes_across_resync_subscriptions()
             rows: Some(20),
             cols: Some(80),
             compressed: false,
+            after: None,
         })
         .await
         .unwrap()
@@ -213,6 +215,7 @@ async fn smallest_resize_policy_keeps_stream_sizes_across_resync_subscriptions()
             rows: None,
             cols: None,
             compressed: false,
+            after: None,
         })
         .await
         .unwrap()
@@ -430,6 +433,7 @@ async fn fixed_resize_policy_keeps_the_server_viewport() {
             rows: Some(20),
             cols: Some(80),
             compressed: false,
+            after: None,
         })
         .await
         .unwrap()
@@ -540,6 +544,7 @@ async fn binary_capture_transport_preserves_large_compressed_baselines() {
             rows: None,
             cols: None,
             compressed: true,
+            after: None,
         })
         .await
         .unwrap()
@@ -4998,6 +5003,144 @@ async fn capture_lines_returns_only_the_tail() {
 }
 
 #[tokio::test]
+async fn stream_pane_exactly_resumes_missed_output_after_reconnect() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("stream-exact-resume".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let pane = created.pane_ids[0].to_string();
+    let first_stream = MuxClient::connect_root(_temp.path(), false).await.unwrap();
+    let Response::Capture(initial) = first_stream
+        .request(Request::StreamPane {
+            pane: pane.clone(),
+            session: Some(session.clone()),
+            rows: Some(24),
+            cols: Some(80),
+            compressed: true,
+            after: None,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected initial stream response");
+    };
+    assert!(!initial.resumed);
+    let position = initial.output_offset.unwrap();
+    drop(first_stream);
+
+    client
+        .input(&created.pane_ids[0], b"echo exact-resume-marker\n")
+        .await
+        .unwrap();
+    capture_contains(&client, &session, &pane, "exact-resume-marker").await;
+
+    let resumed_stream = MuxClient::connect_root(_temp.path(), false).await.unwrap();
+    let Response::Capture(replay) = resumed_stream
+        .request(Request::StreamPane {
+            pane: pane.clone(),
+            session: Some(session.clone()),
+            rows: Some(24),
+            cols: Some(80),
+            compressed: true,
+            after: Some(position),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected resume response");
+    };
+    assert!(replay.resumed, "reconnect did not exact-resume");
+    assert!(replay.available_from.unwrap() <= position);
+    let end = replay.output_offset.unwrap();
+    let replay_bytes = replay.decode_bytes().unwrap();
+    assert_eq!(end - position, replay_bytes.len() as u64);
+    assert!(
+        String::from_utf8_lossy(&replay_bytes).contains("exact-resume-marker"),
+        "exact replay missed output: {}",
+        String::from_utf8_lossy(&replay_bytes)
+    );
+}
+
+#[tokio::test]
+async fn stream_pane_falls_back_to_baseline_when_replay_is_evicted() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("stream-resume-evicted".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let pane = created.pane_ids[0].to_string();
+    let first_stream = MuxClient::connect_root(_temp.path(), false).await.unwrap();
+    let Response::Capture(initial) = first_stream
+        .request(Request::StreamPane {
+            pane: pane.clone(),
+            session: Some(session.clone()),
+            rows: Some(24),
+            cols: Some(80),
+            compressed: true,
+            after: None,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected initial stream response");
+    };
+    let position = initial.output_offset.unwrap();
+    drop(first_stream);
+
+    client
+        .input(
+            &created.pane_ids[0],
+            b"python3 -c \"print('x'*90000);print('resume-evicted-end')\"\n",
+        )
+        .await
+        .unwrap();
+    capture_contains(&client, &session, &pane, "resume-evicted-end").await;
+
+    let resumed_stream = MuxClient::connect_root(_temp.path(), false).await.unwrap();
+    let Response::Capture(fallback) = resumed_stream
+        .request(Request::StreamPane {
+            pane,
+            session: Some(session),
+            rows: Some(24),
+            cols: Some(80),
+            compressed: true,
+            after: Some(position),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected fallback response");
+    };
+    assert!(
+        !fallback.resumed,
+        "evicted replay incorrectly exact-resumed"
+    );
+    assert!(fallback.available_from.unwrap() > position);
+    let baseline = fallback.decode_bytes().unwrap();
+    assert!(
+        String::from_utf8_lossy(&baseline).contains("resume-evicted-end"),
+        "fallback baseline missing final output"
+    );
+}
+
+#[tokio::test]
 async fn streamed_output_arrives_as_ordered_binary_frames() {
     let (_temp, client) = server_client().await;
     let mut outputs = client.outputs();
@@ -5099,6 +5242,7 @@ async fn stream_pane_resynchronizes_existing_output_then_streams_live_bytes() {
             rows: Some(31),
             cols: Some(97),
             compressed: true,
+            after: None,
         })
         .await
         .unwrap()
@@ -5142,6 +5286,7 @@ async fn stream_pane_resynchronizes_existing_output_then_streams_live_bytes() {
             rows: None,
             cols: None,
             compressed: true,
+            after: None,
         })
         .await
         .unwrap()

@@ -35,6 +35,7 @@ pub const CAPABILITY_CAPTURE_BINARY: &str = "capture-binary";
 pub const CAPABILITY_OUTPUT_LZ4: &str = "output-lz4";
 pub const CAPABILITY_OUTPUT_ZSTD: &str = "output-zstd";
 pub const CAPABILITY_OUTPUT_V2: &str = "output-v2";
+pub const CAPABILITY_STREAM_RESUME: &str = "stream-resume-v1";
 
 pub const MAX_FRAME: usize = 96 * 1024 * 1024;
 pub const MAX_OUTPUT_V2_UNCOMPRESSED: usize = 1024 * 1024;
@@ -313,6 +314,8 @@ pub enum Request {
         cols: Option<u16>,
         #[serde(default)]
         compressed: bool,
+        #[serde(default)]
+        after: Option<u64>,
     },
     SetClipboard {
         selection: String,
@@ -406,6 +409,10 @@ pub struct CaptureResult {
     pub unchanged: bool,
     #[serde(default)]
     pub output_offset: Option<u64>,
+    #[serde(default)]
+    pub available_from: Option<u64>,
+    #[serde(default)]
+    pub resumed: bool,
 }
 
 impl Serialize for CaptureResult {
@@ -423,7 +430,7 @@ impl Serialize for CaptureResult {
         } else {
             &self.bytes_base64
         };
-        let field_count = 7 + usize::from(self.encoding.is_some());
+        let field_count = 9 + usize::from(self.encoding.is_some());
         let mut state = serializer.serialize_struct("CaptureResult", field_count)?;
         state.serialize_field("pane", &self.pane)?;
         state.serialize_field("bytes_base64", bytes_base64)?;
@@ -435,6 +442,8 @@ impl Serialize for CaptureResult {
         state.serialize_field("revision", &self.revision)?;
         state.serialize_field("unchanged", &self.unchanged)?;
         state.serialize_field("output_offset", &self.output_offset)?;
+        state.serialize_field("available_from", &self.available_from)?;
+        state.serialize_field("resumed", &self.resumed)?;
         state.end()
     }
 }
@@ -451,13 +460,15 @@ impl CaptureResult {
         }
     }
 
-    pub fn decode_bytes(&self) -> Option<Vec<u8>> {
+    pub fn decode_bytes_shared(&self) -> Option<Bytes> {
         let bytes = if let Some(bytes) = &self.binary_bytes {
-            bytes.to_vec()
+            bytes.clone()
         } else {
-            base64::engine::general_purpose::STANDARD
-                .decode(&self.bytes_base64)
-                .ok()?
+            Bytes::from(
+                base64::engine::general_purpose::STANDARD
+                    .decode(&self.bytes_base64)
+                    .ok()?,
+            )
         };
         match self.encoding.as_deref() {
             None | Some("identity") => Some(bytes),
@@ -466,11 +477,17 @@ impl CaptureResult {
                 if size > MAX_FRAME {
                     return None;
                 }
-                lz4_flex::block::decompress_size_prepended(&bytes).ok()
+                lz4_flex::block::decompress_size_prepended(&bytes)
+                    .ok()
+                    .map(Bytes::from)
             }
-            Some("zstd") => decode_zstd_frame(&bytes, MAX_FRAME),
+            Some("zstd") => decode_zstd_frame(&bytes, MAX_FRAME).map(Bytes::from),
             _ => None,
         }
+    }
+
+    pub fn decode_bytes(&self) -> Option<Vec<u8>> {
+        self.decode_bytes_shared().map(|bytes| bytes.to_vec())
     }
 }
 
