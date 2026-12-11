@@ -2046,7 +2046,7 @@ fn spawn_process(
                 Ok(0) | Err(_) => break,
                 Ok(count) => count,
             };
-            let (replies, title, _resize, clipboard_copy) = {
+            let (replies, title, clipboard_copy) = {
                 let mut core = read_core.lock().unwrap();
                 core.parser.process(&bytes[..count]);
                 core.output_bytes += count as u64;
@@ -2068,17 +2068,10 @@ fn spawn_process(
                     core.cols = cols;
                     core.parser.screen_mut().set_size(rows, cols);
                 }
-                dirty.fetch_add(1, Ordering::Relaxed);
-                (replies, title, resize, clipboard_copy)
+                (replies, title, clipboard_copy)
             };
             for reply in replies {
                 let _ = read_input.send(reply);
-            }
-            if let Some((rows, cols)) = resize {
-                let mut core = read_core.lock().unwrap();
-                core.rows = rows;
-                core.cols = cols;
-                core.parser.screen_mut().set_size(rows, cols);
             }
             handle_for_read.mark_dirty();
             if let Some(title) = title {
@@ -2118,7 +2111,6 @@ fn spawn_process(
             if matches!(core.status, PaneStatus::Running) {
                 core.status = PaneStatus::Exited(code);
             }
-            exit_dirty.fetch_add(1, Ordering::Relaxed);
         }
         exit_handle.mark_dirty();
         let exit_session = exit_handle.session_id();
