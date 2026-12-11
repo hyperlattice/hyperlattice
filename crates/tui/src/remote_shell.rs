@@ -504,6 +504,18 @@ async fn watch_remote(
             event = events.recv() => {
                 match event {
                     Ok(event) if event.kind == "mux_disconnected" => return WatchOutcome::Disconnected,
+                    Ok(event) if event.kind == "pane_title_changed"
+                        && event.pane.as_ref() == Some(&connection.pane) =>
+                    {
+                        if let Some(title) = event.data.get("title").and_then(|title| title.as_str())
+                            && !title.trim().is_empty()
+                        {
+                            let _ = actions.send(Action::Terminal(shell::Msg::Label {
+                                pane,
+                                label: title.to_owned(),
+                            }));
+                        }
+                    }
                     Err(broadcast::error::RecvError::Closed) => return WatchOutcome::Disconnected,
                     Err(broadcast::error::RecvError::Lagged(_)) => {}
                     _ => {}

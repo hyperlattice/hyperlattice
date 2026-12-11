@@ -115,6 +115,7 @@ struct Pane {
     kind: PaneKind,
     session: Option<SessionId>,
     label: Option<String>,
+    manual_label: bool,
     cwd: Option<PathBuf>,
     host: Option<String>,
     connection: PaneConnection,
@@ -175,6 +176,7 @@ impl State {
             kind,
             session: None,
             label: None,
+            manual_label: false,
             cwd: cx.model.active_session().map(|session| session.cwd.clone()),
             host: None,
             connection: PaneConnection::Local,
@@ -241,6 +243,10 @@ pub enum Msg {
     Latency {
         pane: PaneId,
         latency_ms: u32,
+    },
+    Label {
+        pane: PaneId,
+        label: String,
     },
     Exited(PaneId, Option<u32>),
     Drained(PaneId),
@@ -1221,6 +1227,7 @@ fn command(state: &mut State, command: &Command, cx: &UpdateCx) -> Vec<Action> {
                 .filter(|s| !s.is_empty())
             {
                 if let Some(pane) = state.active() {
+                    pane.manual_label = true;
                     pane.label = Some(name.to_owned());
                 }
                 return Vec::new();
@@ -1696,6 +1703,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
         Msg::Picked { tag, value } if tag == "rename" => {
             if let Some(pane) = state.active() {
                 let trimmed = value.trim();
+                pane.manual_label = !trimmed.is_empty();
                 pane.label = (!trimmed.is_empty()).then(|| trimmed.to_owned());
             }
         }
@@ -1799,6 +1807,14 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
         Msg::Latency { pane, latency_ms } => {
             if let Some(pane) = state.by_id(pane) {
                 pane.latency_ms = Some(latency_ms);
+            }
+        }
+        Msg::Label { pane, label } => {
+            if let Some(pane) = state.by_id(pane)
+                && !pane.manual_label
+                && !label.trim().is_empty()
+            {
+                pane.label = Some(label);
             }
         }
         Msg::Exited(pane, status) => {
@@ -3395,6 +3411,47 @@ mod tests {
     }
 
     #[test]
+    fn automatic_remote_titles_do_not_replace_manual_labels() {
+        let mut state = booted(160, 34);
+        let effects = update(
+            &mut state,
+            Action::Command(crate::commands::Command::new("terminal.spawn")),
+        );
+        let pane = effects
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::Terminal(Operation::Spawn { pane, .. }) => Some(*pane),
+                _ => None,
+            })
+            .expect("shell spawn");
+        update(
+            &mut state,
+            Action::Terminal(Msg::Label {
+                pane,
+                label: "remote editor".into(),
+            }),
+        );
+        assert!(render(&state).contains("remote editor"));
+        update(
+            &mut state,
+            Action::Command(crate::commands::Command::with_arg(
+                "terminal.renamePane",
+                "chosen name",
+            )),
+        );
+        update(
+            &mut state,
+            Action::Terminal(Msg::Label {
+                pane,
+                label: "new remote title".into(),
+            }),
+        );
+        let rendered = render(&state);
+        assert!(rendered.contains("chosen name"), "{rendered}");
+        assert!(!rendered.contains("new remote title"), "{rendered}");
+    }
+
+    #[test]
     fn live_remote_shell_latency_is_visible() {
         let mut state = booted(160, 34);
         let effects = update(
@@ -3718,6 +3775,7 @@ mod tests {
                 kind: PaneKind::Shell,
                 session: None,
                 label: None,
+                manual_label: false,
                 cwd: None,
                 parser: None,
                 host: None,

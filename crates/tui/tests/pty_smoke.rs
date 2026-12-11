@@ -723,6 +723,8 @@ fn remote_mux_shell_streams_output_in_the_split_screen() {
         })?;
         screen.send(b"echo REMOTE_INPUT_OK\r");
         screen.wait_for("REMOTE_INPUT_OK")?;
+        screen.send(b"printf '\\033]0;REMOTE_TITLE\\007'\r");
+        screen.wait_for("REMOTE_TITLE")?;
         Ok::<(), String>(())
     })();
     let _ = child.kill();
