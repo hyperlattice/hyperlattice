@@ -4409,7 +4409,7 @@ mod tests {
         assert!(!screen.contains("[3 attached]"), "{screen}");
     }
 
-
+    #[test]
     fn project_slash_commands_expand_with_attachments() {
         let mut state = booted(100, 30);
         press(&mut state, "alt+4");
