@@ -79,11 +79,15 @@ pub enum Purpose {
         project: ProjectId,
     },
     ResumeSession,
+    OpenSession,
     GlobalSearch,
     GlobalSearchResult,
     Recall,
     RecallResult,
     UnarchiveSession,
+    SnoozeSession(SessionId),
+    SnoozeCustomInput(SessionId),
+    WakeSession,
     ComparePrompt,
     Compare,
     RenameSession(SessionId),
@@ -93,6 +97,7 @@ pub enum Purpose {
     UntagSession(SessionId),
     FilterTag,
     DeleteSession(SessionId),
+    MoveSession(SessionId),
     FinishWorktree(SessionId),
     RewindTurn {
         session: SessionId,
@@ -622,6 +627,14 @@ mod tests {
         assert!(item.folded_detail.is_none());
         assert!(item.matches("session"));
         assert!(item.matches("project"));
+    }
+
+    #[test]
+    fn non_ascii_items_match_unaccented_and_curly_apostrophe_queries() {
+        let accented = Item::new("value", "Créer une discussion");
+        assert!(accented.matches("creer"));
+        let curly = Item::new("value", "l’atelier");
+        assert!(curly.matches("l'atelier"));
     }
 
     #[test]
