@@ -2228,6 +2228,70 @@ mod tests {
     }
 
     #[test]
+    fn forward_sync_reassembles_fragmented_live_text_overlap_matrix() {
+        let full = "hello world!";
+        for visible_len in 1..6 {
+            for deferred_len in 0..5 {
+                let id = SessionId::from_u128(1);
+                let mut model = Model::new(Utc::now());
+                model.apply(EngineEvent::History {
+                    session: id,
+                    events: vec![AgentEvent::UserMessage("old".into())],
+                    complete: false,
+                    base_seq: 0,
+                    next_seq: 1,
+                    cursor_hash: 11,
+                    reset: true,
+                    speculative_tail: false,
+                    has_more: false,
+                });
+                model.apply(EngineEvent::Agent {
+                    session: id,
+                    event: AgentEvent::TextDelta(full[..visible_len].into()),
+                });
+                model.begin_forward_sync(id);
+                let deferred_end = visible_len + deferred_len.min(full.len() - visible_len);
+                if deferred_end > visible_len {
+                    model.apply(EngineEvent::Agent {
+                        session: id,
+                        event: AgentEvent::TextDelta(full[visible_len..deferred_end].into()),
+                    });
+                }
+                model.apply(EngineEvent::History {
+                    session: id,
+                    events: vec![AgentEvent::TextDelta(full.into())],
+                    complete: false,
+                    base_seq: 1,
+                    next_seq: 2,
+                    cursor_hash: 22,
+                    reset: false,
+                    speculative_tail: false,
+                    has_more: false,
+                });
+                for byte in full[deferred_end..].chars() {
+                    model.apply(EngineEvent::Agent {
+                        session: id,
+                        event: AgentEvent::TextDelta(byte.to_string()),
+                    });
+                }
+                let assistant: Vec<_> = model.transcripts[&id]
+                    .items
+                    .iter()
+                    .filter_map(|item| match item {
+                        crate::transcript::Item::Assistant(text) => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(
+                    assistant,
+                    [full],
+                    "visible_len={visible_len} deferred_len={deferred_len}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn forward_sync_consumes_live_text_already_included_in_a_journaled_message() {
         let id = SessionId::from_u128(1);
         let mut model = Model::new(Utc::now());

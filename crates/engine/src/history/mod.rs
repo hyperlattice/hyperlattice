@@ -3773,6 +3773,98 @@ mod tests {
     }
 
     #[test]
+    fn every_forward_chunk_size_reassembles_the_same_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let transcript = dir.path().join("chat.jsonl");
+        std::fs::write(&transcript, codex_turn(0)).unwrap();
+        let source = Source::Codex(transcript.clone());
+        let initial_cache = dir.path().join("initial-cache");
+        let initial = load_cached_page(&source, &initial_cache, true, None).unwrap();
+        let initial_cursor = HistoryCursor {
+            seq: initial.next_seq,
+            hash: initial.cursor_hash,
+        };
+
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&transcript)
+            .unwrap();
+        for turn in 1..9 {
+            write!(file, "{}", codex_turn(turn)).unwrap();
+        }
+        drop(file);
+
+        let expected = load_cached_complete(&source, &dir.path().join("full-cache"), true).unwrap()
+            [initial_cursor.seq as usize..]
+            .to_vec();
+        assert!(expected.len() > 12);
+        for chunk in 1..=7 {
+            let cache_dir = dir.path().join(format!("cache-{chunk}"));
+            let mut cursor = initial_cursor;
+            let mut actual = Vec::new();
+            for _ in 0..100 {
+                let page =
+                    load_cached_forward_page(&source, &cache_dir, true, cursor, chunk).unwrap();
+                assert!(
+                    !page.events.is_empty() || !page.has_more,
+                    "chunk size {chunk} stalled at sequence {}",
+                    cursor.seq
+                );
+                actual.extend(page.events);
+                cursor = HistoryCursor {
+                    seq: page.next_seq,
+                    hash: page.cursor_hash,
+                };
+                if !page.has_more {
+                    break;
+                }
+            }
+            assert_eq!(actual, expected, "chunk size {chunk}");
+        }
+    }
+
+    #[test]
+    fn every_backward_chunk_size_reassembles_the_same_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let transcript = dir.path().join("chat.jsonl");
+        let mut text = String::new();
+        for turn in 0..9 {
+            text.push_str(&codex_turn(turn));
+        }
+        std::fs::write(&transcript, text).unwrap();
+        let source = Source::Codex(transcript.clone());
+
+        let warm = ensure_history_tail_page(&source, &dir.path().join("warm-cache"), true)
+            .unwrap()
+            .unwrap();
+        let cursor = HistoryCursor {
+            seq: warm.next_seq,
+            hash: warm.cursor_hash,
+        };
+        let expected = load_cached_complete(&source, &dir.path().join("full-cache"), true).unwrap();
+        assert!(expected.len() > 12);
+        for chunk in 1..=7 {
+            let cache_dir = dir.path().join(format!("backward-cache-{chunk}"));
+            let mut before_seq = cursor.seq;
+            let mut chunks = Vec::new();
+            for _ in 0..100 {
+                let page =
+                    load_cached_range_page(&source, &cache_dir, true, cursor, before_seq, chunk)
+                        .unwrap();
+                assert!(!page.events.is_empty() || page.base_seq == 0);
+                chunks.insert(0, page.events);
+                before_seq = page.base_seq;
+                if before_seq == 0 {
+                    break;
+                }
+            }
+            assert_eq!(before_seq, 0, "chunk size {chunk}");
+            let actual: Vec<_> = chunks.into_iter().flatten().collect();
+            assert_eq!(actual, expected, "chunk size {chunk}");
+        }
+    }
+
+    #[test]
     fn cached_pages_reset_when_the_cursor_no_longer_matches() {
         let dir = tempfile::tempdir().unwrap();
         let transcript = dir.path().join("chat.jsonl");
