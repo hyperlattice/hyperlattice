@@ -758,6 +758,7 @@ pub fn encode_event(event: &Event) -> std::io::Result<Frame> {
 }
 
 const MAX_EVENT_BATCH_BYTES: usize = 32 * 1024 * 1024;
+const MAX_EVENT_BATCH_FRAMES: usize = 1024;
 
 pub fn encode_event_batch_zstd(frames: &[Frame]) -> std::io::Result<Frame> {
     if frames.len() > u32::MAX as usize {
@@ -807,6 +808,9 @@ pub fn decode_event_batch_zstd_with(
     let bytes = Bytes::from(decoded);
     let mut position = 0_usize;
     let count = read_u32(&bytes, &mut position)? as usize;
+    if count > MAX_EVENT_BATCH_FRAMES {
+        return None;
+    }
     let mut frames = Vec::with_capacity(count);
     for _ in 0..count {
         let len = read_u32(&bytes, &mut position)? as usize;
@@ -852,6 +856,12 @@ mod tests {
             decoded[1].payload,
             serde_json::to_vec(&serde_json::json!({"n": 2})).unwrap()
         );
+    }
+
+    #[test]
+    fn compressed_event_batches_reject_excessive_frame_counts() {
+        let payload = zstd::bulk::compress(&1_025_u32.to_le_bytes(), 1).unwrap();
+        assert!(decode_event_batch_zstd(&payload).is_none());
     }
 
     #[tokio::test]
