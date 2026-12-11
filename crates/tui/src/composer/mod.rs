@@ -609,9 +609,11 @@ fn image_blob_file(mime: &str, data: &[u8]) -> PathBuf {
 fn stash_entry(
     text: String,
     attachments: Vec<Attachment>,
+    original: Option<String>,
 ) -> (PromptStashEntry, Vec<(PathBuf, Vec<u8>)>, u64) {
     let mut entry = PromptStashEntry {
         text,
+        original,
         ..PromptStashEntry::default()
     };
     let mut blobs = Vec::new();
@@ -647,6 +649,11 @@ fn finish_restore_stash(
     state.pending_stash_restore = false;
     reset_input(state);
     state.input.insert_str(&entry.text);
+    if let Some(original) = entry.original.as_deref() {
+        let mut draft = TextArea::default();
+        draft.insert_str(original);
+        state.history = Some((0, draft));
+    }
     state.attachments = stash_file_attachments(&entry);
     state.attachments.extend(images);
     let text = if missing == 0 {
@@ -755,7 +762,11 @@ fn stash_or_restore(state: &mut State) -> Vec<Action> {
                 })];
             }
             let attachments = std::mem::take(&mut state.attachments);
-            let (entry, blobs, _) = stash_entry(text, attachments);
+            let original = state
+                .history
+                .as_ref()
+                .map(|(_, draft)| draft.lines().join("\n"));
+            let (entry, blobs, _) = stash_entry(text, attachments, original);
             for (file, data) in blobs {
                 state.prompt_stash_blobs.insert(file, data);
             }
