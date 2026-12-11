@@ -1995,7 +1995,7 @@ mod tests {
         update(&mut state, mouse(MouseButton::Left, 2));
         update(&mut state, mouse(MouseButton::Right, 3));
         assert!(render(&state).contains("Copy path"));
-        for _ in 0..5 {
+        for _ in 0..6 {
             press(&mut state, "down");
         }
         let path = state
