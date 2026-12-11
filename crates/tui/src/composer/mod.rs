@@ -211,6 +211,10 @@ pub fn commands() -> Vec<CommandSpec> {
             "Composer: send the oldest queued follow-up now",
         ),
         (
+            "composer.queueMove",
+            "Composer: reorder queued follow-up prompts",
+        ),
+        (
             "composer.research",
             "Composer: research a topic with math and diagrams",
         ),
@@ -329,6 +333,104 @@ fn enqueue_with_shortcuts(
     } else {
         dispatch_prompt(state, session, prompt, cx)
     }
+}
+
+fn queue_overview(state: &State, session: Option<SessionId>) -> Vec<Action> {
+    let Some(session) = session else {
+        return vec![Action::Notify(Notice {
+            level: NoticeLevel::Info,
+            text: "Open a chat before inspecting queued follow-ups.".into(),
+        })];
+    };
+    let Some(queue) = state.queues.get(&session).filter(|queue| !queue.is_empty()) else {
+        return vec![Action::Notify(Notice {
+            level: NoticeLevel::Info,
+            text: "No follow-ups are queued. Type a message after /queue to add one.".into(),
+        })];
+    };
+    let items = queue
+        .iter()
+        .enumerate()
+        .map(|(index, prompt)| {
+            let one_line = prompt.text.split_whitespace().collect::<Vec<_>>().join(" ");
+            let summary: String = one_line.chars().take(72).collect();
+            let attachments = if prompt.attachments.is_empty() {
+                String::new()
+            } else {
+                format!(" · {} attachment(s)", prompt.attachments.len())
+            };
+            Item::new(prompt.text.clone(), format!("{}. {summary}", index + 1)).detail(format!(
+                "position {} of {}{attachments}",
+                index + 1,
+                queue.len()
+            ))
+        })
+        .collect();
+    vec![Action::OpenPicker(Spec {
+        title: "Queued follow-ups (Enter copies)".into(),
+        kind: Kind::List(items),
+        purpose: Purpose::CopyChoice,
+    })]
+}
+
+fn move_queued(state: &mut State, session: Option<SessionId>, arg: Option<String>) -> Vec<Action> {
+    let notice = |text: String| {
+        vec![Action::Notify(Notice {
+            level: NoticeLevel::Info,
+            text,
+        })]
+    };
+    let Some(session) = session else {
+        return notice("Open a chat before reordering queued follow-ups.".into());
+    };
+    let usage = "Use /queue-move <position> <up|down|new-position>.";
+    let Some(arg) = arg.filter(|arg| !arg.trim().is_empty()) else {
+        return notice(usage.into());
+    };
+    let parts = arg.split_whitespace().collect::<Vec<_>>();
+    let [from, direction] = parts.as_slice() else {
+        return notice(usage.into());
+    };
+    let Ok(from) = from.parse::<usize>() else {
+        return notice(usage.into());
+    };
+    let Some(queue) = state
+        .queues
+        .get_mut(&session)
+        .filter(|queue| !queue.is_empty())
+    else {
+        return notice("No follow-ups are queued.".into());
+    };
+    if from == 0 || from > queue.len() {
+        return notice(format!(
+            "Queued position {from} is outside 1 through {}.",
+            queue.len()
+        ));
+    }
+    let to = if direction.eq_ignore_ascii_case("up") {
+        from.saturating_sub(1)
+    } else if direction.eq_ignore_ascii_case("down") {
+        if from == queue.len() { from } else { from + 1 }
+    } else {
+        match direction.parse::<usize>() {
+            Ok(to) => to,
+            Err(_) => return notice(usage.into()),
+        }
+    };
+    if to == 0 || to > queue.len() {
+        return notice(format!(
+            "New position {to} is outside 1 through {}.",
+            queue.len()
+        ));
+    }
+    if to == from {
+        return notice(format!(
+            "Queued follow-up {from} is already in that position."
+        ));
+    }
+    let prompt = queue.remove(from - 1).expect("validated queue position");
+    queue.insert(to - 1, prompt);
+    notice(format!("Moved queued follow-up from {from} to {to}."))
 }
 
 fn send_with_shortcuts(
@@ -1126,10 +1228,7 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             "composer.queue" => {
                 if let Some(session) = command.target {
                     let Some(text) = command.arg.filter(|v| !v.trim().is_empty()) else {
-                        return vec![Action::Notify(Notice {
-                            level: NoticeLevel::Info,
-                            text: "Type a message after /queue to queue a follow-up.".into(),
-                        })];
+                        return queue_overview(state, command.target);
                     };
                     let prompt = Prompt {
                         text,
@@ -1147,12 +1246,12 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     .filter(|v| !v.trim().is_empty())
                     .unwrap_or_else(|| state.input.lines().join("\n").trim().to_owned());
                 if text.is_empty() && state.attachments.is_empty() {
-                    return vec![Action::Notify(Notice {
-                        level: NoticeLevel::Info,
-                        text: "Type a message after /queue to queue a follow-up.".into(),
-                    })];
+                    return queue_overview(state, cx.active);
                 }
                 return enqueue_with_shortcuts(state, cx, text, !state.suppress_input_shortcuts);
+            }
+            "composer.queueMove" => {
+                return move_queued(state, command.target.or(cx.active), command.arg);
             }
             "composer.research" => {
                 let topic = if command.target.is_some() {
@@ -3094,8 +3193,13 @@ fn footer_status(state: &State, model: &Model, active: Option<SessionId>) -> Str
     let Some(session) = active else {
         return String::new();
     };
+    let running = if state.vim_enabled && state.vim_mode == VimMode::Insert {
+        "Running"
+    } else {
+        "Running · Esc stop"
+    };
     let status = match model.status_of(session) {
-        SessionStatus::Running => "Running",
+        SessionStatus::Running => running,
         SessionStatus::WaitingPermission => "Permission needed",
         _ => "",
     };
@@ -3328,6 +3432,7 @@ struct SlashEntry {
 fn slash_usage(name: &str) -> &'static str {
     match name {
         "side" | "steer" | "queue" | "compare" => " <prompt>",
+        "queue-move" => " <position> <up|down|new-position>",
         "research" => " <topic>",
         "grid" => " <count>",
         "spawn" => " [command]",
@@ -3428,6 +3533,7 @@ const SLASH_NAMES: &[(&str, &str)] = &[
     ("steer", "composer.steer"),
     ("queue", "composer.queue"),
     ("send-queued", "composer.steerQueued"),
+    ("queue-move", "composer.queueMove"),
     ("research", "composer.research"),
     ("mention", "composer.mention"),
     ("attach", "composer.attach"),
@@ -4354,6 +4460,85 @@ mod tests {
                 attachments: Vec::new(),
             })]
         );
+    }
+
+    #[test]
+    fn queued_followups_can_be_reordered_before_they_dispatch() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        type_text(&mut state, "initial");
+        press(&mut state, "enter");
+        type_text(&mut state, "/queue first follow-up");
+        press(&mut state, "enter");
+        type_text(&mut state, "/queue second follow-up");
+        press(&mut state, "enter");
+        type_text(&mut state, "/queue-move 2 up");
+        press(&mut state, "enter");
+
+        let queue = state.composer.queues.get(&session).unwrap();
+        assert_eq!(queue[0].text, "second follow-up");
+        assert_eq!(queue[1].text, "first follow-up");
+        assert!(render(&state).contains("Moved queued follow-up from 2 to 1"));
+
+        let effects = update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::TurnEnded(StopReason::EndTurn),
+            }),
+        );
+        assert_eq!(
+            effects,
+            vec![Effect::Engine(EngineCommand::Prompt {
+                session,
+                text: "second follow-up".into(),
+                attachments: Vec::new(),
+            })]
+        );
+    }
+
+    #[test]
+    fn queue_without_text_lists_numbered_followups() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        type_text(&mut state, "initial");
+        press(&mut state, "enter");
+        type_text(&mut state, "/queue first follow-up");
+        press(&mut state, "enter");
+        type_text(&mut state, "/queue second follow-up");
+        press(&mut state, "enter");
+        type_text(&mut state, "/queue");
+        press(&mut state, "enter");
+
+        let screen = render(&state);
+        assert!(screen.contains("Queued follow-ups"), "{screen}");
+        assert!(screen.contains("1. first follow-up"), "{screen}");
+        assert!(screen.contains("2. second follow-up"), "{screen}");
+        assert!(screen.contains("position 2 of 2"), "{screen}");
+    }
+
+    #[test]
+    fn a_running_footer_shows_the_stop_shortcut() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        type_text(&mut state, "initial");
+        press(&mut state, "enter");
+        assert!(render(&state).contains("Running · Esc stop"));
+    }
+
+    #[test]
+    fn queue_move_rejects_positions_outside_the_queue() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        type_text(&mut state, "initial");
+        press(&mut state, "enter");
+        type_text(&mut state, "/queue only follow-up");
+        press(&mut state, "enter");
+        type_text(&mut state, "/queue-move 2 down");
+        press(&mut state, "enter");
+
+        assert!(render(&state).contains("outside 1 through 1"));
     }
 
     #[test]
