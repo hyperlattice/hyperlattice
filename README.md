@@ -235,6 +235,7 @@ SSH transport authenticates with the local OpenSSH client. When no `--token` is 
 | `/cd <path>` | Change the chat's working folder |
 | `/move` | Move the chat to another project workspace |
 | `/research <topic>` | Ask for a research brief using LaTeX and diagrams where useful |
+| `/search-all <text>` | Search all chats; unquoted words can be apart, and double quotes require words together |
 | `/attach <path>` | Attach a file or folder to the next prompt |
 | `/recall <text>` | Search other chats, choose a match, and insert bounded relevant context into the current prompt |
 | `Alt+G` or `/diff` | Review Git changes in the active session's workspace |

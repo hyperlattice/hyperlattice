@@ -411,6 +411,15 @@ pub fn folded_search_range(text: &str, query: &str) -> Option<(usize, usize)> {
     let folded = fold_search_text(text);
     let folded_at = folded.find(query)?;
     let folded_end = folded_at + query.len();
+    original_span_for_folded_match(text, folded_at, folded_end)
+}
+
+/// Maps a byte range in `fold_search_text(text)` back to the original text.
+pub fn original_span_for_folded_match(
+    text: &str,
+    folded_at: usize,
+    folded_end: usize,
+) -> Option<(usize, usize)> {
     let mut folding_latin = false;
     let mut scratch = String::new();
     let mut folded_pos = 0;
