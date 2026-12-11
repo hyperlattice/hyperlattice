@@ -2315,6 +2315,16 @@ fn print_created(response: Response, json: bool) -> Result<()> {
     Ok(())
 }
 
+fn format_size(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.1} KiB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
 async fn server_command(
     client: &Arc<MuxClient>,
     root: &Path,
@@ -2336,18 +2346,18 @@ async fn server_command(
                         println!("sessions: {}", status.sessions);
                         println!("panes: {}", status.panes);
                         if let Some(bytes) = status.memory_bytes {
-                            println!("memory: {:.1} MiB", bytes as f64 / 1024.0 / 1024.0);
+                            println!("memory: {}", format_size(bytes));
                         }
                         if let Some(journal) = status.event_journal {
                             println!(
-                                "event-journal: seq {}..{} ({} events, {:.1} MiB{}, cap {} events/{:.1} MiB)",
+                                "event-journal: seq {}..{} ({} events, {}{}, cap {} events/{})",
                                 journal.oldest_sequence,
                                 journal.latest_sequence,
                                 journal.retained_events,
-                                journal.retained_bytes as f64 / 1024.0 / 1024.0,
+                                format_size(journal.retained_bytes as u64),
                                 if journal.durable { ", durable" } else { "" },
                                 journal.capacity_events,
-                                journal.capacity_bytes as f64 / 1024.0 / 1024.0,
+                                format_size(journal.capacity_bytes as u64),
                             );
                         }
                     }
