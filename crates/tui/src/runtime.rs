@@ -484,6 +484,7 @@ async fn event_loop(
                             label: session.label.clone(),
                             panes: session.panes,
                             age_seconds,
+                            online: report.online,
                         });
                         if session.panes > 1 {
                             for pane in session.pane_ids {
@@ -494,6 +495,7 @@ async fn event_loop(
                                     label: session.label.clone(),
                                     panes: session.panes,
                                     age_seconds,
+                                    online: report.online,
                                 });
                             }
                         }

@@ -99,6 +99,7 @@ pub struct RemoteSessionChoice {
     pub label: Option<String>,
     pub panes: usize,
     pub age_seconds: Option<u64>,
+    pub online: bool,
 }
 
 pub struct State {
@@ -1339,7 +1340,8 @@ fn command(state: &mut State, command: &Command, cx: &UpdateCx) -> Vec<Action> {
                             |pane| format!("{}/{}", short_id(&choice.session), short_id(pane)),
                         );
                         let mut detail = format!(
-                            "{} · {} pane{}",
+                            "{}{} · {} pane{}",
+                            if choice.online { "" } else { "offline · " },
                             choice.label.as_deref().unwrap_or("unlabeled"),
                             choice.panes,
                             if choice.panes == 1 { "" } else { "s" }
@@ -1363,12 +1365,13 @@ fn command(state: &mut State, command: &Command, cx: &UpdateCx) -> Vec<Action> {
                         )
                         .detail(detail)
                         .search(&format!(
-                            "{} {} {} {} {}",
+                            "{} {} {} {} {} {}",
                             choice.host,
                             target_session,
                             display_session,
                             choice.label.as_deref().unwrap_or(""),
-                            choice.pane.as_deref().unwrap_or("")
+                            choice.pane.as_deref().unwrap_or(""),
+                            if choice.online { "online" } else { "offline" }
                         ))
                     })
                     .collect::<Vec<_>>();
@@ -3637,6 +3640,7 @@ mod tests {
                     label: Some("build".into()),
                     panes: 2,
                     age_seconds: Some(0),
+                    online: true,
                 },
                 super::RemoteSessionChoice {
                     host: "builder".into(),
@@ -3645,6 +3649,7 @@ mod tests {
                     label: Some("build".into()),
                     panes: 2,
                     age_seconds: Some(0),
+                    online: false,
                 },
             ])),
         );
@@ -3656,6 +3661,7 @@ mod tests {
         assert!(rendered.contains("builder:7f3a"), "{rendered}");
         assert!(rendered.contains("builder:7f3a/a1b2"), "{rendered}");
         assert!(rendered.contains("2 panes"), "{rendered}");
+        assert!(rendered.contains("offline"), "{rendered}");
     }
 
     #[test]
