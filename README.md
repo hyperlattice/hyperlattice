@@ -6,38 +6,18 @@ When you send a message, Hyperlattice runs that account's agent in the backgroun
 
 ## Run
 
-Hyperlattice's repository is private, so install through GitHub CLI. Install `gh`, run `gh auth login` once, then install the current release on macOS or Linux with one command:
+Install [Rust 1.95 or newer](https://rustup.rs/) and Git. On macOS, Linux or Windows, build the CLI from the public repository with Cargo.
 
 ```sh
-gh api repos/hyperlattice/hyperlattice-cli/contents/scripts/install.sh --header 'Accept: application/vnd.github.raw' | sh
+cargo install --locked --git https://github.com/hyperlattice/hyperlattice.git hyperlattice
 ```
 
-On Windows, run PowerShell and install with:
-
-```powershell
-iex (gh api repos/hyperlattice/hyperlattice-cli/contents/scripts/install.ps1 --header 'Accept: application/vnd.github.raw' | Out-String)
-```
-
-The installer authenticates release downloads with GitHub CLI, picks the correct build for your machine, verifies its checksum, installs Hyperlattice for your user, and adds a marked PATH entry to your shell profile when needed. Rerun the installer to update. If no prebuilt release exists for your machine, the macOS and Linux installer falls back to building with Cargo through your GitHub credentials.
-
-On macOS and Linux, the installer accepts `--version`, `--install-dir`, `--repo`, `--release-base` and `--no-path`; run it with `--help` for details. Because the installer is piped into the shell, pass options after `sh -s --`, for example `gh api repos/hyperlattice/hyperlattice-cli/contents/scripts/install.sh --header 'Accept: application/vnd.github.raw' | sh -s -- --install-dir "$HOME/bin"`. The Windows installer accepts matching parameters, including `-NoPath`. The same settings remain available through `HYPERLATTICE_VERSION`, `HYPERLATTICE_INSTALL_DIR`, `HYPERLATTICE_REPO`, `HYPERLATTICE_RELEASE_BASE` and `HYPERLATTICE_NO_PATH=1`.
-
-To build from source instead, install Rust 1.95 or newer and run this from the repository root:
-
-```sh
-cargo install --locked --path crates/tui
-```
+If you already cloned the repository, run `cargo install --locked --path crates/tui` from its root instead. If your shell cannot find `hyperlattice`, reopen the terminal and check that Cargo's bin directory is on your PATH.
 
 With Hyperlattice on your `PATH`, start it from any directory in an interactive terminal.
 
 ```sh
 hyperlattice
-```
-
-To launch a development build from the repository root, use Cargo.
-
-```sh
-cargo run -p hyperlattice
 ```
 
 Hyperlattice opens a new chat in the folder you start it from. If that folder is a system folder, such as `C:\Windows\System32` or a drive root, it opens your home folder instead and says so.
@@ -53,6 +33,20 @@ When no agent CLI is present, the wizard can install them interactively. Use `hy
 Use `hyperlattice setup --json` for machine-readable diagnostics in bootstrap scripts.
 
 Use `hyperlattice setup --check` for the same diagnostics without prompts, and add `--strict` when automation should fail unless an agent CLI and signed-in account are ready.
+
+One working account is enough. Claude Code needs either `npx` (included with Node.js) or `claude-agent-acp` to launch. Add other accounts later with `/accounts`.
+
+<details>
+<summary>Development builds and release installers</summary>
+
+Run `cargo run -p hyperlattice` from a checkout for a development build.
+
+When release assets are available, use `sh scripts/install.sh` on macOS or Linux or `.\scripts\install.ps1` in Windows PowerShell from a checkout. The installers verify the archive checksum and configure your user PATH. GitHub CLI is optional for public downloads. The Unix installer falls back to Cargo if downloads fail. On Windows, use the Cargo command above if there is no release for your machine.
+
+Run `sh scripts/install.sh --help` for version, destination, repository and PATH options. Windows accepts `-Version`, `-InstallDir`, `-Repo`, `-ReleaseBase` and `-NoPath`.
+
+</details>
+
 
 Optional shell completions are available with `hyperlattice completion bash` (or `zsh`, `fish`, `powershell`, `elvish`); save the output in your shell's completion directory. Bash, fish and zsh users can install them automatically with `hyperlattice completion bash --install`, `hyperlattice completion fish --install` or `hyperlattice completion zsh --install`.
 
