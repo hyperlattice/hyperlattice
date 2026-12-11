@@ -1457,6 +1457,7 @@ struct OutputSubscriber {
 
 const OUTPUT_JOURNAL_BYTES: usize = 128 * 1024;
 const OUTPUT_JOURNAL_MAX_CATCHUP_BYTES: u64 = 1024 * 1024;
+const OUTPUT_INCREMENTAL_COMPARE_BYTES: usize = 32 * 1024;
 
 #[derive(Clone, Copy)]
 enum OutputJournalEncoding {
@@ -3371,7 +3372,7 @@ async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result
 
     // Keep small control responses ahead of bulk terminal output on slow links.
     let (control_outgoing, mut control_rx) = mpsc::channel::<Frame>(32);
-    let (bulk_outgoing, mut bulk_rx) = mpsc::channel::<Frame>(32);
+    let (bulk_outgoing, mut bulk_rx) = mpsc::channel::<Frame>(16);
     let writer_task = tokio::spawn(async move {
         loop {
             let frame = tokio::select! {
@@ -6196,15 +6197,26 @@ fn stream_pane(
             .unwrap()
             .bytes_since(since, current_output_offset)
     });
-    let (bytes, output_delta) = if let Some(bytes) = incremental {
-        (bytes, true)
+    let (bytes, encoding, output_delta) = if let Some(bytes) = incremental {
+        let (incremental_bytes, incremental_encoding) =
+            compress_stream_capture_bytes(bytes, compress, zstd);
+        if incremental_bytes.len() <= OUTPUT_INCREMENTAL_COMPARE_BYTES {
+            (incremental_bytes, incremental_encoding, true)
+        } else {
+            let full_bytes = capture_vt_limited(core.parser.screen(), false, false, None);
+            let (full_bytes, full_encoding) =
+                compress_stream_capture_bytes(full_bytes, compress, zstd);
+            if incremental_bytes.len() <= full_bytes.len() {
+                (incremental_bytes, incremental_encoding, true)
+            } else {
+                (full_bytes, full_encoding, false)
+            }
+        }
     } else {
-        (
-            capture_vt_limited(core.parser.screen(), false, false, None),
-            false,
-        )
+        let bytes = capture_vt_limited(core.parser.screen(), false, false, None);
+        let (bytes, encoding) = compress_stream_capture_bytes(bytes, compress, zstd);
+        (bytes, encoding, false)
     };
-    let (bytes, encoding) = compress_stream_capture_bytes(bytes, compress, zstd);
     drop(output_guard);
     Ok(wire::CaptureResult {
         pane: pane.id.clone(),

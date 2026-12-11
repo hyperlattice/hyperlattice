@@ -26,6 +26,7 @@ struct Transport {
 }
 
 const OUTPUT_QUEUE_FRAMES: usize = 8;
+const SSH_CONTROL_PERSIST_SECONDS: i64 = 600;
 
 #[derive(Clone, Copy)]
 enum OutputCompression {
@@ -693,7 +694,7 @@ async fn connect_ssh_forwarded(
         _child: None,
     };
     let client = tokio::time::timeout(
-        std::time::Duration::from_secs(2),
+        std::time::Duration::from_secs(5),
         MuxClient::connect_transport(transport, &cached.token),
     )
     .await??;
@@ -743,7 +744,9 @@ fn load_ssh_connection_cache(endpoint: &str) -> Option<SshConnectionCache> {
     let cache: BTreeMap<String, SshConnectionCache> = serde_json::from_slice(&bytes).ok()?;
     let cached = cache.get(endpoint)?;
     let age = chrono::Utc::now().timestamp() - cached.updated_at;
-    (0..=65).contains(&age).then(|| cached.clone())
+    (0..=SSH_CONTROL_PERSIST_SECONDS + 5)
+        .contains(&age)
+        .then(|| cached.clone())
 }
 
 fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -901,7 +904,7 @@ fn ssh_control_args() -> Vec<String> {
         "-o".into(),
         "ControlMaster=auto".into(),
         "-o".into(),
-        "ControlPersist=60".into(),
+        format!("ControlPersist={SSH_CONTROL_PERSIST_SECONDS}"),
         "-o".into(),
         format!("ControlPath={}", root.join("%C").display()),
     ]
@@ -955,7 +958,7 @@ async fn request_ssh_forward(
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     matches!(
-        tokio::time::timeout(std::time::Duration::from_secs(3), command.status()).await,
+        tokio::time::timeout(std::time::Duration::from_secs(5), command.status()).await,
         Ok(Ok(status)) if status.success()
     )
 }

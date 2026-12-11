@@ -510,11 +510,21 @@ async fn main() {
     let (congested_frames, congested_uncompressed, congested_wire) =
         congested_queue_round(&client, lines * 4, mixed).await;
     println!(
-        "lines={lines} poll-interval={interval_ms}ms mode={}",
+        "lines={lines} poll-interval={interval_ms}ms mode={} network={}",
         if mode.is_empty() {
             "loop"
         } else {
             mode.as_str()
+        },
+        if latency_ms > 0 || rate_bytes.is_some() {
+            format!(
+                "latency={latency_ms}ms rate={}B/s",
+                rate_bytes
+                    .map(|rate| rate.to_string())
+                    .unwrap_or_else(|| "unlimited".into())
+            )
+        } else {
+            "local".into()
         }
     );
     println!(

@@ -4738,6 +4738,87 @@ async fn stream_pane_since_output_offset_returns_incremental_bytes() {
 }
 
 #[tokio::test]
+async fn stream_pane_large_incremental_catchup_falls_back_when_full_capture_is_smaller() {
+    let (_temp, client) = server_client().await;
+    let mut spawn = shell_spawn();
+    spawn.argv = vec![
+        "python3".into(),
+        "-c".into(),
+        "import sys,random;r=random.Random(17);chars=[chr(33+i) for i in range(94)];[(sys.stdout.write(''.join(chars[r.randrange(94)] for _ in range(79))+'\\n')) for _ in range(1024)];sys.stdout.write('INCOMPRESSIBLE_DONE\\n');sys.stdout.flush()".into(),
+    ];
+    spawn.keep_open = true;
+    spawn.stream_output = true;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("large-incremental-fallback".into()),
+            window_label: None,
+            spawn,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let pane = created.pane_ids[0].to_string();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let Response::Capture(capture) = client
+            .request(Request::Capture {
+                pane: Some(pane.clone()),
+                session: Some(created.session_id.to_string()),
+                window: None,
+                format: hl_mux::model::CaptureFormat::Text,
+                trim: true,
+                unwrap: false,
+                since_revision: None,
+                lines: None,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        if String::from_utf8_lossy(&capture.decode_bytes().unwrap()).contains("INCOMPRESSIBLE_DONE")
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "missing incompressible output");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let Response::Capture(baseline) = client
+        .request(Request::StreamPane {
+            pane: pane.clone(),
+            session: Some(created.session_id.to_string()),
+            compressed: true,
+            since_output_offset: None,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let output_offset = baseline.output_offset.unwrap();
+    let Response::Capture(catchup) = client
+        .request(Request::StreamPane {
+            pane,
+            session: Some(created.session_id.to_string()),
+            compressed: true,
+            since_output_offset: Some(output_offset - 65_536),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert!(
+        !catchup.output_delta,
+        "large incompressible catch-up should use the smaller full baseline"
+    );
+    assert!(catchup.transport_len() < 65_536);
+}
+
+#[tokio::test]
 async fn stream_pane_resynchronizes_existing_output_then_streams_live_bytes() {
     let (_temp, client) = server_client().await;
     let Response::CreatedSession(created) = client
