@@ -12,6 +12,7 @@ use hl_engine::live::{self, LiveOptions};
 use hyperlattice::automation::{self, AutomationCommand};
 use hyperlattice::clipboard::{self, ClipboardEntry};
 use hyperlattice::context_cli::ContextCommand;
+use hyperlattice::daemon::{self, DaemonCommand};
 use hyperlattice::headless::{self, Permission as ExecPermission};
 use hyperlattice::hosts;
 use hyperlattice::orchestrate::{OrchestrateCommand, OrchestrateContext};
@@ -95,12 +96,29 @@ struct Args {
         help = "Use one absolute folder for config and data"
     )]
     home: Option<PathBuf>,
+    #[arg(
+        long,
+        value_name = "tcp://host:port",
+        help = "Connect the interactive UI to a remote Hyperlattice daemon"
+    )]
+    engine_server: Option<String>,
+    #[arg(
+        long,
+        value_name = "TOKEN",
+        help = "Remote Hyperlattice daemon token (or HYPERLATTICE_ENGINE_TOKEN)"
+    )]
+    engine_token: Option<String>,
     #[command(subcommand)]
     command: Option<CliCommand>,
 }
 
 #[derive(Debug, Subcommand)]
 enum CliCommand {
+    #[command(about = "Run and manage the distributed Hyperlattice daemon")]
+    Daemon {
+        #[command(subcommand)]
+        command: DaemonCommand,
+    },
     #[command(about = "Manage persistent terminal multiplexor sessions")]
     Mux {
         #[command(flatten)]
@@ -387,6 +405,10 @@ enum CliCommand {
         output_last_message: Option<PathBuf>,
         #[arg(long, help = "Print newline-delimited JSON events")]
         json: bool,
+        #[arg(long, value_name = "HOST", help = "Run on a federated daemon node")]
+        node: Option<String>,
+        #[command(flatten)]
+        placement: daemon::PlacementOptions,
         #[arg(long, help = "Attach an image to the prompt")]
         image: Vec<PathBuf>,
         #[arg(long, help = "Attach a file to the prompt")]
@@ -544,6 +566,33 @@ fn is_broken_pipe(error: &eyre::Report) -> bool {
         cause
             .downcast_ref::<std::io::Error>()
             .is_some_and(|error| error.kind() == std::io::ErrorKind::BrokenPipe)
+    })
+}
+
+async fn remote_client_options(
+    paths: &Paths,
+    endpoint: String,
+    token_override: Option<String>,
+    client: String,
+) -> Result<hl_engine::remote::RemoteClientOptions> {
+    let token = match token_override
+        .or_else(|| std::env::var("HYPERLATTICE_ENGINE_TOKEN").ok())
+        .or_else(|| daemon::token_for_endpoint(paths, &endpoint))
+    {
+        Some(token) => token,
+        None if endpoint.starts_with("ssh://") => {
+            hl_engine::remote::ensure_ssh_daemon(&endpoint).await?
+        }
+        None => {
+            return Err(eyre!(
+                "remote engine requires --engine-token or HYPERLATTICE_ENGINE_TOKEN"
+            ));
+        }
+    };
+    Ok(hl_engine::remote::RemoteClientOptions {
+        endpoint,
+        token,
+        client,
     })
 }
 
@@ -724,7 +773,7 @@ async fn run_set_archived(
     Ok(())
 }
 
-async fn run_cli(args: Args) -> Result<()> {
+async fn run_cli(mut args: Args) -> Result<()> {
     let adopt_defaults = args.data_dir.is_none()
         && args.home.is_none()
         && std::env::var_os("HYPERLATTICE_DATA_DIR").is_none()
@@ -737,12 +786,48 @@ async fn run_cli(args: Args) -> Result<()> {
         && std::env::var_os("HYPERLATTICE_HOME").is_none();
     let explicit_config_path = args.config_dir.is_some() || args.home.is_some();
     let explicit_data_path = args.data_dir.is_some() || args.home.is_some();
-    let live_engine = matches!(args.engine, EngineKind::Live);
+    let daemon_connect = match &args.command {
+        Some(CliCommand::Daemon {
+            command:
+                DaemonCommand::Connect {
+                    node,
+                    placement,
+                    session,
+                },
+        }) => Some((node.clone(), placement.clone(), session.clone())),
+        _ => None,
+    };
+    if let Some((node, placement, session)) = daemon_connect {
+        let paths = Paths::resolve(
+            args.config_dir.clone(),
+            args.data_dir.clone(),
+            args.home.clone(),
+        )?;
+        args.engine_server = Some(if let Some(node) = node {
+            if node == "auto" {
+                daemon::choose_node_endpoint(&paths, adopt_defaults, &placement)
+                    .await?
+                    .endpoint
+            } else if placement.is_default() {
+                daemon::remote_node_endpoint(&paths, &node)
+            } else {
+                return Err(eyre!("placement constraints require --node auto"));
+            }
+        } else {
+            daemon::connect_or_start(&paths, adopt_defaults).await?
+        });
+        args.command = session.map(|session| CliCommand::Open { session });
+    }
+    let live_engine = matches!(args.engine, EngineKind::Live) && args.engine_server.is_none();
     let requested_session = match &args.command {
         Some(CliCommand::Open { session }) => Some(session.clone()),
         _ => None,
     };
     match args.command {
+        Some(CliCommand::Daemon { command }) => {
+            let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
+            return daemon::run(&paths, adopt_defaults, command).await;
+        }
         Some(CliCommand::Mux {
             command,
             mut connection,
@@ -2455,6 +2540,7 @@ async fn run_cli(args: Args) -> Result<()> {
                         output_last_message: None,
                         json,
                         prefs_path: paths.prefs(),
+                        remote_repository: None,
                     },
                 )
                 .await;
@@ -2487,6 +2573,8 @@ async fn run_cli(args: Args) -> Result<()> {
             timeout,
             output_last_message,
             json,
+            node,
+            placement,
             image,
             file,
         }) => {
@@ -2548,19 +2636,60 @@ async fn run_cli(args: Args) -> Result<()> {
                 Err(report) => return Err(report),
             };
             let scan_history = !sessions.is_empty() || last || fork.is_some();
-            let spawn_engine = || match args.engine {
-                EngineKind::Live => live::spawn(LiveOptions {
-                    data: paths.data.clone(),
-                    adopt: adopt_defaults,
-                    workspace: Some(cwd.clone()),
-                    scan_history,
-                    startup_usage: false,
-                    startup_spend: false,
-                }),
-                EngineKind::Fake => fake::spawn(FakeOptions {
-                    fixture_root: Some(cwd.clone()),
-                    ..FakeOptions::default()
-                }),
+            let engine_server = match node.as_deref() {
+                Some(_) if args.engine_server.is_some() => {
+                    bail!("--node cannot be used with --engine-server")
+                }
+                Some("auto") => Some(
+                    daemon::choose_node_endpoint(&paths, adopt_defaults, &placement)
+                        .await?
+                        .endpoint,
+                ),
+                Some(node) if placement.is_default() => {
+                    Some(daemon::remote_node_endpoint(&paths, node))
+                }
+                Some(_) => bail!("placement constraints require --node auto"),
+                None if !placement.is_default() => Some(
+                    daemon::choose_node_endpoint(&paths, adopt_defaults, &placement)
+                        .await?
+                        .endpoint,
+                ),
+                None => args.engine_server.clone(),
+            };
+            let remote_engine = if let Some(endpoint) = engine_server {
+                if !matches!(args.engine, EngineKind::Live) {
+                    bail!("remote execution requires the live engine");
+                }
+                Some(
+                    remote_client_options(
+                        &paths,
+                        endpoint,
+                        args.engine_token.clone(),
+                        "hyperlattice-exec".into(),
+                    )
+                    .await?,
+                )
+            } else {
+                None
+            };
+            let spawn_engine = || {
+                if let Some(options) = remote_engine.clone() {
+                    return hl_engine::remote::connect_remote(options);
+                }
+                match args.engine {
+                    EngineKind::Live => live::spawn(LiveOptions {
+                        data: paths.data.clone(),
+                        adopt: adopt_defaults,
+                        workspace: Some(cwd.clone()),
+                        scan_history,
+                        startup_usage: false,
+                        startup_spend: false,
+                    }),
+                    EngineKind::Fake => fake::spawn(FakeOptions {
+                        fixture_root: Some(cwd.clone()),
+                        ..FakeOptions::default()
+                    }),
+                }
             };
             let options_for = |session| headless::ExecOptions {
                 cwd: cwd.clone(),
@@ -2579,6 +2708,13 @@ async fn run_cli(args: Args) -> Result<()> {
                 output_last_message: output_last_message.clone(),
                 json,
                 prefs_path: paths.prefs(),
+                remote_repository: remote_engine.as_ref().map(|_| {
+                    placement.repository.clone().unwrap_or_else(|| {
+                        cwd.file_name()
+                            .map(|name| name.to_string_lossy().into_owned())
+                            .unwrap_or_default()
+                    })
+                }),
             };
             if sessions.len() <= 1 {
                 let code =
@@ -2661,25 +2797,45 @@ async fn run_cli(args: Args) -> Result<()> {
         std::env::set_current_dir(home)?;
     }
     let workspace = launch.dir().map(PathBuf::from);
-    let (engine, live) = match args.engine {
-        EngineKind::Live => (
-            live::spawn(LiveOptions {
-                data: paths.data.clone(),
-                adopt: adopt_defaults,
-                workspace,
-                scan_history: true,
-                startup_usage: true,
-                startup_spend: true,
-            }),
-            true,
-        ),
-        EngineKind::Fake => (
-            fake::spawn(FakeOptions {
-                fixture_root: workspace,
-                ..FakeOptions::default()
-            }),
-            false,
-        ),
+    let remote_engine = if let Some(endpoint) = args.engine_server {
+        if !matches!(args.engine, EngineKind::Live) {
+            bail!("--engine-server requires the live engine");
+        }
+        Some(hl_engine::remote::connect_remote(
+            remote_client_options(
+                &paths,
+                endpoint,
+                args.engine_token,
+                "hyperlattice-tui".into(),
+            )
+            .await?,
+        ))
+    } else {
+        None
+    };
+    let (engine, live) = if let Some(engine) = remote_engine {
+        (engine, true)
+    } else {
+        match args.engine {
+            EngineKind::Live => (
+                live::spawn(LiveOptions {
+                    data: paths.data.clone(),
+                    adopt: adopt_defaults,
+                    workspace,
+                    scan_history: true,
+                    startup_usage: true,
+                    startup_spend: true,
+                }),
+                true,
+            ),
+            EngineKind::Fake => (
+                fake::spawn(FakeOptions {
+                    fixture_root: workspace,
+                    ..FakeOptions::default()
+                }),
+                false,
+            ),
+        }
     };
     runtime::run(engine, paths, live, launch, requested_session).await
 }

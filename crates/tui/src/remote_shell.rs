@@ -1,20 +1,77 @@
 use crate::app::{Action, ActionSender};
 use crate::hosts;
 use crate::paths::Paths;
-use crate::shell_flow::ShellFlow;
+use crate::shell_flow::{IO_CHUNK_BYTES, ShellFlow};
 use crate::terminal as shell;
-use hl_mux::client::{MuxClient, OutputChunk};
+use hl_mux::client::{InputDeliveryError, MuxClient, OutputSubscription};
 use hl_mux::model::{PaneStatus, SessionId};
 use hl_mux::wire::{Request, Response, SpawnRequest};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::Duration;
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::broadcast;
+
+#[derive(Clone)]
+pub(crate) enum ShellHost {
+    Local,
+    Remote(String),
+}
+
+impl ShellHost {
+    fn describe(&self) -> String {
+        match self {
+            ShellHost::Local => "local mux".to_owned(),
+            ShellHost::Remote(host) => host.clone(),
+        }
+    }
+}
+
+const LOCAL_SESSION_LABEL: &str = "hyperlattice-shell-local";
+
+fn local_pane_label(cwd: Option<&std::path::Path>) -> String {
+    match cwd {
+        Some(cwd) => format!("tui-shell:{}", cwd.display()),
+        None => "tui-shell:".to_owned(),
+    }
+}
+
+fn claimed_local_panes() -> &'static std::sync::Mutex<HashSet<hl_mux::model::PaneId>> {
+    static CLAIMED: std::sync::OnceLock<std::sync::Mutex<HashSet<hl_mux::model::PaneId>>> =
+        std::sync::OnceLock::new();
+    CLAIMED.get_or_init(|| std::sync::Mutex::new(HashSet::new()))
+}
+
+fn reattach_scan_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
-const PING_INTERVAL: Duration = Duration::from_secs(5);
-const PING_TIMEOUT: Duration = Duration::from_millis(1500);
+const PING_MIN_TIMEOUT: Duration = Duration::from_secs(3);
+const PING_MAX_TIMEOUT: Duration = Duration::from_secs(15);
+const RESYNC_TIMEOUT: Duration = Duration::from_secs(10);
+const INPUT_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const RESYNC_PENDING_WIRE_BYTES: usize = 128 * 1024;
+const ACTIVE_OUTPUT_PING_INTERVAL: Duration = Duration::from_secs(5);
+
+fn adaptive_ping_timeout(round_trip: Duration) -> Duration {
+    (round_trip * 3 + Duration::from_secs(1)).clamp(PING_MIN_TIMEOUT, PING_MAX_TIMEOUT)
+}
+
+fn adaptive_ping_interval(round_trip: Duration) -> Duration {
+    (round_trip * 10 + Duration::from_millis(500))
+        .clamp(Duration::from_secs(1), Duration::from_secs(5))
+}
+
+fn latency_update_needed(previous: Option<u32>, current: u32) -> bool {
+    let Some(previous) = previous else {
+        return true;
+    };
+    let delta = previous.abs_diff(current);
+    delta >= 5 && u64::from(delta) * 10 >= u64::from(previous)
+}
 
 #[derive(Clone)]
 struct RemoteConnection {
@@ -25,9 +82,12 @@ struct RemoteConnection {
 
 struct RemoteSharedState {
     connection: Option<RemoteConnection>,
+    input_live: bool,
     rows: u16,
     cols: u16,
+    applied_size: Option<(u16, u16)>,
     closed: bool,
+    kill_requested: bool,
 }
 
 pub(crate) struct RemoteShared {
@@ -40,9 +100,12 @@ impl RemoteShared {
         Self {
             state: Mutex::new(RemoteSharedState {
                 connection: None,
+                input_live: false,
                 rows,
                 cols,
+                applied_size: None,
                 closed: false,
+                kill_requested: false,
             }),
             changed: Condvar::new(),
         }
@@ -52,9 +115,9 @@ impl RemoteShared {
         self.state.lock().unwrap().connection.clone()
     }
 
-    fn wait_connection(&self) -> Option<RemoteConnection> {
+    fn wait_input_connection(&self) -> Option<RemoteConnection> {
         let mut state = self.state.lock().unwrap();
-        while state.connection.is_none() && !state.closed {
+        while (state.connection.is_none() || !state.input_live) && !state.closed {
             state = self.changed.wait(state).unwrap();
         }
         if state.closed {
@@ -64,10 +127,18 @@ impl RemoteShared {
         }
     }
 
+    fn mark_input_live(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.input_live = true;
+        drop(state);
+        self.changed.notify_all();
+    }
+
     fn set_connection(&self, connection: RemoteConnection) {
         let mut state = self.state.lock().unwrap();
         if !state.closed {
             state.connection = Some(connection);
+            state.input_live = false;
         }
         drop(state);
         self.changed.notify_all();
@@ -81,14 +152,31 @@ impl RemoteShared {
             .is_some_and(|connection| Arc::ptr_eq(&connection.client, client))
         {
             state.connection = None;
+            state.input_live = false;
         }
         drop(state);
         self.changed.notify_all();
     }
 
-    fn resize(&self, rows: u16, cols: u16) {
-        self.state.lock().unwrap().rows = rows;
-        self.state.lock().unwrap().cols = cols;
+    fn resize(&self, rows: u16, cols: u16) -> bool {
+        let mut state = self.state.lock().unwrap();
+        if (state.rows, state.cols) != (rows, cols) {
+            state.applied_size = None;
+        }
+        state.rows = rows;
+        state.cols = cols;
+        state.applied_size != Some((rows, cols))
+    }
+
+    fn applied_size(&self) -> Option<(u16, u16)> {
+        self.state.lock().unwrap().applied_size
+    }
+
+    fn mark_size_applied_if_current(&self, rows: u16, cols: u16) {
+        let mut state = self.state.lock().unwrap();
+        if (state.rows, state.cols) == (rows, cols) {
+            state.applied_size = Some((rows, cols));
+        }
     }
 
     fn size(&self) -> (u16, u16) {
@@ -99,6 +187,7 @@ impl RemoteShared {
     fn close(&self) -> Option<RemoteConnection> {
         let mut state = self.state.lock().unwrap();
         state.closed = true;
+        state.input_live = false;
         let connection = state.connection.take();
         drop(state);
         self.changed.notify_all();
@@ -108,6 +197,14 @@ impl RemoteShared {
     fn closed(&self) -> bool {
         self.state.lock().unwrap().closed
     }
+
+    fn request_kill(&self) {
+        self.state.lock().unwrap().kill_requested = true;
+    }
+
+    fn kill_requested(&self) -> bool {
+        self.state.lock().unwrap().kill_requested
+    }
 }
 
 pub(crate) struct RemoteShell {
@@ -115,14 +212,18 @@ pub(crate) struct RemoteShell {
     pub input_queued: Arc<AtomicUsize>,
     shared: Arc<RemoteShared>,
     task: tokio::task::JoinHandle<()>,
+    kill_on_close: bool,
 }
 
 impl RemoteShell {
     pub fn resize(&self, rows: u16, cols: u16) {
-        self.shared.resize(rows, cols);
+        if !self.shared.resize(rows, cols) {
+            return;
+        }
         if let Some(connection) = self.shared.connection() {
+            let shared = Arc::clone(&self.shared);
             tokio::spawn(async move {
-                let _ = connection
+                if connection
                     .client
                     .request(Request::ResizePane {
                         pane: connection.pane.to_string(),
@@ -130,15 +231,42 @@ impl RemoteShell {
                         rows,
                         cols,
                     })
-                    .await;
+                    .await
+                    .is_ok()
+                {
+                    shared.mark_size_applied_if_current(rows, cols);
+                }
             });
         }
     }
 
+    pub fn kill(&self) {
+        let Some(connection) = self.shared.connection() else {
+            self.shared.request_kill();
+            return;
+        };
+        claimed_local_panes()
+            .lock()
+            .unwrap()
+            .remove(&connection.pane);
+        tokio::spawn(async move {
+            let _ = connection
+                .client
+                .request(Request::ClosePanes {
+                    targets: vec![connection.pane.to_string()],
+                    session: Some(connection.session.to_string()),
+                })
+                .await;
+        });
+    }
+
     pub fn close(&mut self) {
+        let kill = self.kill_on_close;
         let connection = self.shared.close();
-        self.task.abort();
-        if let Some(connection) = connection {
+        if !self.shared.kill_requested() {
+            self.task.abort();
+        }
+        if kill && let Some(connection) = connection {
             tokio::spawn(async move {
                 let _ = connection
                     .client
@@ -155,10 +283,12 @@ impl RemoteShell {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn open_remote_shell(
     pane: shell::PaneId,
-    host: String,
+    host: ShellHost,
+    requirements: Vec<String>,
     cwd: Option<PathBuf>,
     rows: u16,
     cols: u16,
+    scrollback: usize,
     actions: ActionSender,
     paths: Paths,
     queue_chunks: usize,
@@ -171,37 +301,242 @@ pub(crate) fn open_remote_shell(
     let input_shared = Arc::clone(&shared);
     let writer_queued = Arc::clone(&input_queued);
     std::thread::spawn(move || {
-        for bytes in queued {
+        while let Ok(first) = queued.recv() {
             writer_queued.fetch_sub(1, Ordering::Relaxed);
+            let mut bytes = first;
+            while bytes.len() < 16 * 1024 {
+                match queued.try_recv() {
+                    Ok(next) => {
+                        writer_queued.fetch_sub(1, Ordering::Relaxed);
+                        bytes.extend_from_slice(&next);
+                    }
+                    Err(_) => break,
+                }
+            }
             loop {
-                let Some(connection) = input_shared.wait_connection() else {
+                let Some(connection) = input_shared.wait_input_connection() else {
                     return;
                 };
                 let client = Arc::clone(&connection.client);
-                let result = runtime.block_on(connection.client.input(&connection.pane, &bytes));
-                if result.is_ok() {
+                let result = runtime.block_on(connection.client.input_reliable(
+                    &connection.pane,
+                    &bytes,
+                    INPUT_WRITE_TIMEOUT,
+                ));
+                let Err(error) = result else {
                     break;
+                };
+                match error.downcast_ref::<InputDeliveryError>() {
+                    Some(InputDeliveryError::Rejected) => break,
+                    Some(InputDeliveryError::Unacknowledged) => {
+                        input_shared.clear_connection(&client);
+                        break;
+                    }
+                    None => input_shared.clear_connection(&client),
                 }
-                input_shared.clear_connection(&client);
             }
         }
     });
+    let kill_on_close = matches!(host, ShellHost::Remote(_));
     let task_shared = Arc::clone(&shared);
     let task = tokio::spawn(remote_shell_task(
         pane,
         host,
+        requirements,
         cwd,
         actions,
         paths,
         task_shared,
         flow,
+        scrollback,
     ));
     RemoteShell {
         input: Some(input),
         input_queued,
         shared,
         task,
+        kill_on_close,
     }
+}
+
+fn ssh_client_pool() -> &'static Mutex<HashMap<String, Weak<MuxClient>>> {
+    static POOL: OnceLock<Mutex<HashMap<String, Weak<MuxClient>>>> = OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+async fn connect_ssh_shared(endpoint: &str) -> eyre::Result<Arc<MuxClient>> {
+    {
+        let mut pool = ssh_client_pool().lock().unwrap();
+        pool.retain(|_, client| client.upgrade().is_some_and(|client| client.connected()));
+        if let Some(client) = pool.get(endpoint).and_then(Weak::upgrade) {
+            return Ok(client);
+        }
+    }
+
+    let client =
+        Arc::new(tokio::time::timeout(CONNECT_TIMEOUT, MuxClient::connect_ssh(endpoint)).await??);
+    let mut pool = ssh_client_pool().lock().unwrap();
+    if let Some(existing) = pool.get(endpoint).and_then(Weak::upgrade)
+        && existing.connected()
+    {
+        return Ok(existing);
+    }
+    pool.insert(endpoint.to_owned(), Arc::downgrade(&client));
+    Ok(client)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+struct AutoHostScore {
+    panes: usize,
+    latency_micros: u64,
+}
+
+fn best_auto_host(candidates: Vec<(String, AutoHostScore)>) -> Option<String> {
+    candidates
+        .into_iter()
+        .min_by_key(|(_, score)| *score)
+        .map(|(name, _)| name)
+}
+
+fn static_requirements_match(host: &crate::hosts::RemoteHost, requirements: &[String]) -> bool {
+    requirements.iter().all(|requirement| {
+        if let Some(tag) = requirement.strip_prefix("tag:") {
+            host.tags.iter().any(|candidate| candidate == tag)
+        } else if let Some(repo) = requirement.strip_prefix("repo:") {
+            host.repos.iter().any(|candidate| candidate == repo)
+        } else {
+            true
+        }
+    })
+}
+
+fn dynamic_requirements_match(
+    status: &hl_mux::wire::ServerStatus,
+    requirements: &[String],
+) -> bool {
+    requirements.iter().all(|requirement| {
+        if let Some(os) = requirement.strip_prefix("os:") {
+            status.os == os
+        } else if let Some(arch) = requirement.strip_prefix("arch:") {
+            status.arch == arch
+        } else {
+            true
+        }
+    })
+}
+
+enum AutoProbeOutcome {
+    Candidate(String, AutoHostScore, Arc<MuxClient>),
+    Incompatible,
+    Unreachable,
+}
+
+async fn probe_auto_host(
+    host: crate::hosts::RemoteHost,
+    requirements: Vec<String>,
+) -> AutoProbeOutcome {
+    let client =
+        tokio::time::timeout(Duration::from_secs(4), connect_ssh_shared(&host.endpoint)).await;
+    let Ok(Ok(client)) = client else {
+        return AutoProbeOutcome::Unreachable;
+    };
+    let started = std::time::Instant::now();
+    let response = tokio::time::timeout(
+        Duration::from_secs(2),
+        client.request(Request::ServerStatus),
+    )
+    .await;
+    let Ok(Ok(Response::ServerStatus(status))) = response else {
+        return AutoProbeOutcome::Unreachable;
+    };
+    if !dynamic_requirements_match(&status, &requirements) {
+        return AutoProbeOutcome::Incompatible;
+    }
+    let latency = started.elapsed();
+    AutoProbeOutcome::Candidate(
+        host.name,
+        AutoHostScore {
+            panes: status.active_panes.unwrap_or(status.panes),
+            latency_micros: latency.as_micros().min(u128::from(u64::MAX)) as u64,
+        },
+        client,
+    )
+}
+
+struct AutoHostSelection {
+    name: String,
+    score: AutoHostScore,
+    client: Arc<MuxClient>,
+}
+
+async fn select_auto_host(
+    paths: &Paths,
+    requirements: &[String],
+) -> eyre::Result<AutoHostSelection> {
+    let hosts = hosts::load(paths)?;
+    if hosts.is_empty() {
+        eyre::bail!(
+            "`--node auto` needs at least one registered host; run `hyperlattice hosts add <name> ssh://...`"
+        );
+    }
+    use futures_util::StreamExt as _;
+    use futures_util::stream::FuturesUnordered;
+
+    let hosts: Vec<_> = hosts
+        .into_values()
+        .filter(|host| static_requirements_match(host, requirements))
+        .collect();
+    if hosts.is_empty() {
+        eyre::bail!(
+            "no registered host matches {}; use `hyperlattice hosts add --tag <tag> --repo <repo> ...` to add capabilities",
+            requirements.join(" ")
+        );
+    }
+    let mut pending: FuturesUnordered<_> = hosts
+        .into_iter()
+        .map(|host| probe_auto_host(host, requirements.to_vec()))
+        .collect();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let mut probes = Vec::new();
+    let mut incompatible = 0usize;
+    while !pending.is_empty() {
+        let Ok(probe) = tokio::time::timeout_at(deadline, pending.next()).await else {
+            break;
+        };
+        match probe {
+            Some(AutoProbeOutcome::Candidate(name, score, client)) => {
+                probes.push((name, score, client));
+            }
+            Some(AutoProbeOutcome::Incompatible) => incompatible += 1,
+            Some(AutoProbeOutcome::Unreachable) => {}
+            None => break,
+        }
+    }
+    let selected = best_auto_host(
+        probes
+            .iter()
+            .map(|(name, score, _)| (name.clone(), *score))
+            .collect(),
+    )
+    .ok_or_else(|| {
+        if incompatible > 0 {
+            eyre::eyre!(
+                "no reachable host matches {}; {incompatible} otherwise-eligible host(s) advertise a different os/arch",
+                requirements.join(" ")
+            )
+        } else {
+            eyre::eyre!("`--node auto` could not reach any registered host; run `hyperlattice hosts status <name>`")
+        }
+    })?;
+    let (_, score, client) = probes
+        .into_iter()
+        .find(|(name, _, _)| name == &selected)
+        .expect("selected host probe exists");
+    Ok(AutoHostSelection {
+        name: selected,
+        score,
+        client,
+    })
 }
 
 enum WatchOutcome {
@@ -209,39 +544,143 @@ enum WatchOutcome {
     Disconnected,
 }
 
+async fn scan_reattach(
+    client: &Arc<MuxClient>,
+    cwd: Option<&PathBuf>,
+) -> Option<(SessionId, hl_mux::model::PaneId)> {
+    let wanted = local_pane_label(cwd.map(|path| path.as_path()));
+    let Response::Sessions(sessions) = client.request(Request::ListSessions).await.ok()? else {
+        return None;
+    };
+    let mut stale_sessions = Vec::new();
+    let mut found = None;
+    for session in sessions
+        .iter()
+        .filter(|session| session.label.as_deref() == Some(LOCAL_SESSION_LABEL))
+    {
+        let Response::Panes(panes) = client
+            .request(Request::ListPanes {
+                session: Some(session.id.to_string()),
+                since_revision: None,
+            })
+            .await
+            .ok()?
+        else {
+            continue;
+        };
+        let mut live = false;
+        for pane in panes {
+            if matches!(pane.status, PaneStatus::Running) {
+                live = true;
+                let claimed = claimed_local_panes().lock().unwrap().contains(&pane.id);
+                let watched = pane.output_subscribers > 0;
+                if found.is_none()
+                    && !claimed
+                    && !watched
+                    && pane.label.as_deref() == Some(wanted.as_str())
+                {
+                    claimed_local_panes()
+                        .lock()
+                        .unwrap()
+                        .insert(pane.id.clone());
+                    found = Some((session.id.clone(), pane.id.clone()));
+                }
+            }
+        }
+        if !live {
+            stale_sessions.push(session.id.to_string());
+        }
+    }
+    for stale in stale_sessions {
+        let _ = client
+            .request(Request::KillSessions {
+                targets: vec![stale],
+            })
+            .await;
+    }
+    found
+}
+
 async fn connect_remote(
-    host: &str,
+    host: &ShellHost,
     cwd: Option<&PathBuf>,
     ids: Option<&(SessionId, hl_mux::model::PaneId)>,
+    resume_output_offset: Option<u64>,
     shared: &Arc<RemoteShared>,
     paths: &Paths,
+    scrollback: usize,
 ) -> eyre::Result<(
     Arc<MuxClient>,
-    mpsc::Receiver<OutputChunk>,
+    OutputSubscription,
     RemoteConnection,
     Option<Vec<u8>>,
     Option<u64>,
+    bool,
     Option<i32>,
 )> {
-    let endpoint = hosts::resolve(paths, host)?;
-    let client =
-        Arc::new(tokio::time::timeout(CONNECT_TIMEOUT, MuxClient::connect_ssh(&endpoint)).await??);
+    let client = match host {
+        ShellHost::Local => {
+            let root = paths.data.join("mux");
+            Arc::new(
+                tokio::time::timeout(CONNECT_TIMEOUT, MuxClient::connect_root(&root, true))
+                    .await??,
+            )
+        }
+        ShellHost::Remote(host) => match hosts::resolve(paths, host) {
+            Ok(endpoint) => connect_ssh_shared(&endpoint).await?,
+            Err(host_error) => {
+                let Some((unified, fallback)) = crate::daemon::peer_mux_endpoints(paths, host)
+                else {
+                    return Err(host_error);
+                };
+                let probed = tokio::time::timeout(
+                    CONNECT_TIMEOUT,
+                    MuxClient::connect_ssh_existing(&unified),
+                )
+                .await;
+                match probed {
+                    Ok(Ok(client)) => Arc::new(client),
+                    _ if fallback.is_some() => {
+                        connect_ssh_shared(fallback.as_deref().unwrap_or_default()).await?
+                    }
+                    Ok(Err(error)) => return Err(error),
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        },
+    };
     let outputs = client.outputs();
     let (rows, cols) = shared.size();
+    let scan_guard = if ids.is_none() && matches!(host, ShellHost::Local) {
+        Some(reattach_scan_lock().lock().await)
+    } else {
+        None
+    };
+    let reattached = if ids.is_none() && matches!(host, ShellHost::Local) {
+        scan_reattach(&client, cwd).await
+    } else {
+        None
+    };
+    let ids = reattached.as_ref().or(ids);
     if let Some((session, pane)) = ids {
-        client
-            .request(Request::ResizePane {
-                pane: pane.to_string(),
-                session: Some(session.to_string()),
-                rows,
-                cols,
-            })
-            .await?;
+        outputs.set_pane(pane.as_str());
+        if shared.applied_size() != Some((rows, cols)) {
+            client
+                .request(Request::ResizePane {
+                    pane: pane.to_string(),
+                    session: Some(session.to_string()),
+                    rows,
+                    cols,
+                })
+                .await?;
+            shared.mark_size_applied_if_current(rows, cols);
+        }
         let Response::Capture(baseline) = client
             .request(Request::StreamPane {
                 pane: pane.to_string(),
                 session: Some(session.to_string()),
                 compressed: true,
+                since_output_offset: resume_output_offset,
             })
             .await?
         else {
@@ -265,14 +704,19 @@ async fn connect_remote(
             connection,
             Some(bytes),
             baseline.output_offset,
+            baseline.output_delta,
             status,
         ));
     }
 
+    let host_label = match host {
+        ShellHost::Local => "local".to_owned(),
+        ShellHost::Remote(host) => host.clone(),
+    };
     let Response::CreatedSession(created) = client
         .request(Request::NewSession {
-            label: Some(format!("hyperlattice-remote-{host}")),
-            window_label: Some(host.to_owned()),
+            label: Some(format!("hyperlattice-shell-{host_label}")),
+            window_label: Some(host_label.clone()),
             spawn: SpawnRequest {
                 argv: Vec::new(),
                 cwd: cwd.map(|path| path.display().to_string()),
@@ -281,8 +725,14 @@ async fn connect_remote(
                 shell_none: false,
                 interactive: false,
                 env: Vec::new(),
-                label: Some(host.to_owned()),
-                scrollback: None,
+                label: Some(match host {
+                    ShellHost::Local => local_pane_label(cwd.map(|path| path.as_path())),
+                    ShellHost::Remote(_) => host_label.clone(),
+                }),
+                scrollback: match host {
+                    ShellHost::Local => Some(scrollback),
+                    ShellHost::Remote(_) => Some(0),
+                },
                 rows: Some(rows),
                 cols: Some(cols),
                 stream_output: true,
@@ -298,92 +748,139 @@ async fn connect_remote(
         .first()
         .cloned()
         .ok_or_else(|| eyre::eyre!("remote mux did not create a pane"))?;
+    if matches!(host, ShellHost::Local) {
+        claimed_local_panes().lock().unwrap().insert(pane.clone());
+    }
+    drop(scan_guard);
+    outputs.set_pane(pane.as_str());
     let connection = RemoteConnection {
         client: Arc::clone(&client),
         session: created.session_id,
         pane,
     };
-    Ok((client, outputs, connection, None, Some(0), None))
+    shared.mark_size_applied_if_current(rows, cols);
+    Ok((client, outputs, connection, None, Some(0), false, None))
+}
+
+struct ResyncedRemote {
+    output_offset: u64,
+    end_of_stream: bool,
 }
 
 async fn watch_remote(
     pane: shell::PaneId,
-    client: Arc<MuxClient>,
     connection: &RemoteConnection,
-    mut outputs: mpsc::Receiver<OutputChunk>,
+    mut outputs: OutputSubscription,
     actions: ActionSender,
     flow: Arc<ShellFlow>,
     initial_output_offset: Option<u64>,
+    latest_output_offset: &mut Option<u64>,
 ) -> WatchOutcome {
-    let mut events = client.events();
+    let mut events = connection.client.events();
     let pane_id = connection.pane.to_string();
     let mut expected_output_offset = initial_output_offset;
-    let mut ping = tokio::time::interval(PING_INTERVAL);
-    ping.tick().await;
+    *latest_output_offset = initial_output_offset;
+    let mut ping_round_trip = Duration::from_secs(2);
+    let mut last_latency_ms = None;
+    let ping_delay = tokio::time::sleep(Duration::from_secs(1));
+    tokio::pin!(ping_delay);
     loop {
         tokio::select! {
             output = outputs.recv() => {
+                ping_delay.as_mut().reset(
+                    tokio::time::Instant::now() + ACTIVE_OUTPUT_PING_INTERVAL,
+                );
                 match output {
                     Some(chunk) => {
                         if chunk.pane != pane_id {
                             continue;
                         }
-                        let Some(mut bytes) = chunk.bytes() else {
-                            if chunk.offset.is_some() {
-                                let Some(resynced) = resync_remote(pane, &client, connection, &actions).await else {
-                                    return WatchOutcome::Disconnected;
-                                };
-                                expected_output_offset = Some(resynced);
-                            }
-                            continue;
-                        };
-                        let end_of_stream = bytes.is_empty();
-                        if std::env::var_os("HL_DEBUG_REMOTE").is_some() {
-                            eprintln!("chunk offset={:?} len={} expected={:?}", chunk.offset, bytes.len(), expected_output_offset);
-                        }
+                        let end_of_stream = chunk.is_empty();
                         if let Some(offset) = chunk.offset {
                             if Some(offset) > expected_output_offset {
                                 if std::env::var_os("HL_DEBUG_REMOTE").is_some() {
                                     eprintln!("resync before offset={offset} expected={expected_output_offset:?}");
                                 }
-                                let Some(resynced) = resync_remote(pane, &client, connection, &actions).await else {
+                                let Some(resynced) = resync_remote(
+                                    pane,
+                                    connection,
+                                    &mut outputs,
+                                    &pane_id,
+                                    &actions,
+                                    &flow,
+                                    expected_output_offset,
+                                )
+                                .await
+                                else {
                                     return WatchOutcome::Disconnected;
                                 };
-                                expected_output_offset = Some(resynced);
+                                expected_output_offset = Some(resynced.output_offset);
+                                *latest_output_offset = expected_output_offset;
+                                if resynced.end_of_stream {
+                                    return finish_remote_end(pane, &connection.client, connection, &actions)
+                                        .await;
+                                }
                             }
-                            if !end_of_stream && let Some(expected) = expected_output_offset {
-                                if offset > expected {
+                            if !end_of_stream
+                                && let Some(expected) = expected_output_offset
+                                && offset.saturating_add(chunk.len() as u64) <= expected
+                            {
+                                continue;
+                            }
+                        }
+                        let Some(mut bytes) = chunk.bytes() else {
+                            if chunk.offset.is_some() {
+                                let Some(resynced) = resync_remote(
+                                    pane,
+                                    connection,
+                                    &mut outputs,
+                                    &pane_id,
+                                    &actions,
+                                    &flow,
+                                    expected_output_offset,
+                                )
+                                .await
+                                else {
+                                    return WatchOutcome::Disconnected;
+                                };
+                                expected_output_offset = Some(resynced.output_offset);
+                                *latest_output_offset = expected_output_offset;
+                                if resynced.end_of_stream {
+                                    return finish_remote_end(pane, &connection.client, connection, &actions)
+                                        .await;
+                                }
+                            }
+                            continue;
+                        };
+                        if let Some(offset) = chunk.offset
+                            && !end_of_stream
+                            && let Some(expected) = expected_output_offset
+                        {
+                            if offset > expected {
+                                continue;
+                            }
+                            if offset < expected {
+                                let overlap = usize::try_from(expected - offset).unwrap_or(usize::MAX);
+                                if overlap >= bytes.len() {
                                     continue;
                                 }
-                                if offset < expected {
-                                    let overlap = usize::try_from(expected - offset).unwrap_or(usize::MAX);
-                                    if overlap >= bytes.len() {
-                                        continue;
-                                    }
-                                    bytes = bytes.slice(overlap..);
-                                }
-                                expected_output_offset = Some(expected.max(offset) + bytes.len() as u64);
+                                bytes = bytes.slice(overlap..);
                             }
+                            expected_output_offset = Some(expected.max(offset) + bytes.len() as u64);
+                            *latest_output_offset = expected_output_offset;
                         }
                         if end_of_stream {
                             if std::env::var_os("HL_DEBUG_REMOTE").is_some() {
                                 eprintln!("eof offset={:?} expected={:?}", chunk.offset, expected_output_offset);
                             }
-                            let status = inspect_exit_status(&client, connection).await;
-                            let _ = actions.send(Action::Terminal(shell::Msg::Exited(pane, status)));
-                            let _ = actions.send(Action::Terminal(shell::Msg::Drained(pane)));
-                            return WatchOutcome::Ended;
+                            return finish_remote_end(pane, &connection.client, connection, &actions).await;
                         }
                         let len = bytes.len();
                         if !flow.take_async(len).await {
                             return WatchOutcome::Disconnected;
                         }
                         if actions
-                            .send(Action::Terminal(shell::Msg::Output {
-                                pane,
-                                bytes,
-                                len,
-                            }))
+                            .send(Action::Terminal(shell::Msg::Output { pane, bytes, len }))
                             .is_err()
                         {
                             return WatchOutcome::Disconnected;
@@ -397,57 +894,199 @@ async fn watch_remote(
             event = events.recv() => {
                 match event {
                     Ok(event) if event.kind == "mux_disconnected" => return WatchOutcome::Disconnected,
+                    Ok(event) if event.kind == "pane_title_changed"
+                        && event.pane.as_ref() == Some(&connection.pane) =>
+                    {
+                        if let Some(title) = event.data.get("title").and_then(|title| title.as_str())
+                            && !title.trim().is_empty()
+                        {
+                            let label = title
+                                .chars()
+                                .filter(|character| !character.is_control())
+                                .collect::<String>();
+                            if !label.is_empty() {
+                                let _ = actions.send(Action::Terminal(shell::Msg::Label {
+                                    pane,
+                                    label,
+                                }));
+                            }
+                        }
+                    }
                     Err(broadcast::error::RecvError::Closed) => return WatchOutcome::Disconnected,
                     Err(broadcast::error::RecvError::Lagged(_)) => {}
                     _ => {}
                 }
             }
-            _ = ping.tick() => {
-                let request = client.request(Request::Ping);
-                let healthy = matches!(
-                    tokio::time::timeout(PING_TIMEOUT, request).await,
-                    Ok(Ok(Response::Pong))
-                );
-                if !healthy {
+            _ = &mut ping_delay => {
+                let ping = tokio::time::timeout(
+                    adaptive_ping_timeout(ping_round_trip),
+                    connection.client.ping_coalesced(Duration::from_secs(4)),
+                )
+                .await;
+                let Ok(Ok(latency)) = ping else {
                     return WatchOutcome::Disconnected;
+                };
+                ping_round_trip = (ping_round_trip * 3 + latency) / 4;
+                let latency_ms = u32::try_from(latency.as_millis()).unwrap_or(u32::MAX);
+                if latency_update_needed(last_latency_ms, latency_ms) {
+                    last_latency_ms = Some(latency_ms);
+                    let _ = actions.send(Action::Terminal(
+                        crate::terminal::Msg::Latency { pane, latency_ms },
+                    ));
                 }
+                ping_delay.as_mut().reset(
+                    tokio::time::Instant::now() + adaptive_ping_interval(ping_round_trip),
+                );
             }
         }
     }
 }
 
+async fn send_chunked_output(
+    pane: shell::PaneId,
+    bytes: Vec<u8>,
+    actions: &ActionSender,
+    flow: &Arc<ShellFlow>,
+) -> bool {
+    let bytes = bytes::Bytes::from(bytes);
+    for start in (0..bytes.len()).step_by(IO_CHUNK_BYTES) {
+        let chunk = bytes.slice(start..(start + IO_CHUNK_BYTES).min(bytes.len()));
+        let len = chunk.len();
+        if !flow.take_async(len).await {
+            return false;
+        }
+        let _ = actions.send(Action::Terminal(shell::Msg::Output {
+            pane,
+            bytes: chunk,
+            len,
+        }));
+    }
+    true
+}
+
+async fn apply_remote_baseline(
+    pane: shell::PaneId,
+    bytes: Vec<u8>,
+    output_delta: bool,
+    actions: &ActionSender,
+    flow: &Arc<ShellFlow>,
+) -> bool {
+    if output_delta {
+        return send_chunked_output(pane, bytes, actions, flow).await;
+    }
+    if bytes.len() <= IO_CHUNK_BYTES {
+        let _ = actions.send(Action::Terminal(shell::Msg::Resync { pane, bytes }));
+        return true;
+    }
+    let _ = actions.send(Action::Terminal(shell::Msg::ResyncStart(pane)));
+    send_chunked_output(pane, bytes, actions, flow).await
+}
+
 async fn resync_remote(
     pane: shell::PaneId,
-    client: &Arc<MuxClient>,
     connection: &RemoteConnection,
+    outputs: &mut OutputSubscription,
+    pane_id: &str,
     actions: &ActionSender,
-) -> Option<u64> {
+    flow: &Arc<ShellFlow>,
+    since_output_offset: Option<u64>,
+) -> Option<ResyncedRemote> {
     let _ = actions.send(Action::Terminal(shell::Msg::Connection {
         pane,
         connection: shell::PaneConnection::Syncing,
     }));
-    let response = tokio::time::timeout(
-        Duration::from_secs(2),
-        client.request(Request::StreamPane {
-            pane: connection.pane.to_string(),
-            session: Some(connection.session.to_string()),
-            compressed: true,
-        }),
-    )
-    .await
-    .ok()?
-    .ok()?;
+    let request = connection.client.request(Request::StreamPane {
+        pane: connection.pane.to_string(),
+        session: Some(connection.session.to_string()),
+        compressed: true,
+        since_output_offset,
+    });
+    tokio::pin!(request);
+    let timeout = tokio::time::sleep(RESYNC_TIMEOUT);
+    tokio::pin!(timeout);
+    let mut pending = VecDeque::new();
+    let mut pending_wire_bytes = 0usize;
+    let response = loop {
+        tokio::select! {
+            response = &mut request => {
+                let Ok(response) = response else {
+                    return None;
+                };
+                break response;
+            }
+            output = outputs.recv() => {
+                let chunk = output?;
+                if chunk.pane != pane_id {
+                    continue;
+                }
+                pending_wire_bytes += chunk.wire_bytes.max(1);
+                pending.push_back(chunk);
+                while pending_wire_bytes > RESYNC_PENDING_WIRE_BYTES && pending.len() > 1 {
+                    let Some(old) = pending.pop_front() else {
+                        break;
+                    };
+                    pending_wire_bytes = pending_wire_bytes.saturating_sub(old.wire_bytes.max(1));
+                }
+            }
+            _ = &mut timeout => return None,
+        }
+    };
     let Response::Capture(baseline) = response else {
         return None;
     };
     let bytes = baseline.decode_bytes()?;
-    let output_offset = baseline.output_offset?;
-    let _ = actions.send(Action::Terminal(shell::Msg::Resync { pane, bytes }));
+    let mut output_offset = baseline.output_offset?;
+    if !apply_remote_baseline(pane, bytes, baseline.output_delta, actions, flow).await {
+        return None;
+    }
+
+    let mut end_of_stream = false;
+    while let Some(chunk) = pending.pop_front() {
+        let mut bytes = chunk.bytes()?;
+        let empty = bytes.is_empty();
+        if let Some(offset) = chunk.offset {
+            if offset > output_offset {
+                return None;
+            }
+            if offset < output_offset {
+                let overlap = usize::try_from(output_offset - offset).unwrap_or(usize::MAX);
+                if overlap >= bytes.len() {
+                    continue;
+                }
+                bytes = bytes.slice(overlap..);
+            }
+            output_offset += bytes.len() as u64;
+        }
+        if empty {
+            end_of_stream = true;
+            continue;
+        }
+        let len = bytes.len();
+        if !flow.take_async(len).await {
+            return None;
+        }
+        let _ = actions.send(Action::Terminal(shell::Msg::Output { pane, bytes, len }));
+    }
     let _ = actions.send(Action::Terminal(shell::Msg::Connection {
         pane,
         connection: shell::PaneConnection::Live,
     }));
-    Some(output_offset)
+    Some(ResyncedRemote {
+        output_offset,
+        end_of_stream,
+    })
+}
+
+async fn finish_remote_end(
+    pane: shell::PaneId,
+    client: &Arc<MuxClient>,
+    connection: &RemoteConnection,
+    actions: &ActionSender,
+) -> WatchOutcome {
+    let status = inspect_exit_status(client, connection).await;
+    let _ = actions.send(Action::Terminal(shell::Msg::Exited(pane, status)));
+    let _ = actions.send(Action::Terminal(shell::Msg::Drained(pane)));
+    WatchOutcome::Ended
 }
 
 async fn inspect_exit_status(
@@ -474,20 +1113,71 @@ async fn inspect_exit_status(
     }
 }
 
+fn fatal_remote_setup_error(error: &eyre::Error) -> bool {
+    let text = error.to_string();
+    text.starts_with("remote host not found:")
+        || text == "not an ssh endpoint"
+        || text.contains("invalid ssh mux endpoint")
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn remote_shell_task(
     pane: shell::PaneId,
-    host: String,
+    host: ShellHost,
+    requirements: Vec<String>,
     cwd: Option<PathBuf>,
     actions: ActionSender,
     paths: Paths,
     shared: Arc<RemoteShared>,
     flow: Arc<ShellFlow>,
+    scrollback: usize,
 ) {
+    let mut warmed_auto_client = None;
+    let host = if matches!(&host, ShellHost::Remote(name) if name == "auto") {
+        match select_auto_host(&paths, &requirements).await {
+            Ok(selected) => {
+                let _ = actions.send(Action::Terminal(shell::Msg::Host {
+                    pane,
+                    host: selected.name.clone(),
+                }));
+                let _ = actions.send(Action::Notify(hl_core::Notice {
+                    level: hl_core::NoticeLevel::Info,
+                    text: format!(
+                        "Auto-selected remote host '{}' ({} panes, {}ms).",
+                        selected.name,
+                        selected.score.panes,
+                        selected.score.latency_micros / 1000
+                    ),
+                }));
+                warmed_auto_client = Some(selected.client);
+                ShellHost::Remote(selected.name)
+            }
+            Err(error) => {
+                let _ = actions.send(Action::Notify(hl_core::Notice {
+                    level: hl_core::NoticeLevel::Warning,
+                    text: format!("Could not auto-select a remote host: {error}"),
+                }));
+                let text = format!(
+                    "Could not auto-select a remote host: {error}\r\nRegister one with `hyperlattice hosts add <name> ssh://...`, or choose a host explicitly with `/spawn --node <name>`.\r\n"
+                );
+                let _ = actions.send(Action::Terminal(shell::Msg::Resync {
+                    pane,
+                    bytes: text.into_bytes(),
+                }));
+                let _ = actions.send(Action::Terminal(shell::Msg::Exited(pane, Some(1))));
+                let _ = actions.send(Action::Terminal(shell::Msg::Drained(pane)));
+                return;
+            }
+        }
+    } else {
+        host
+    };
     let mut ids: Option<(SessionId, hl_mux::model::PaneId)> = None;
+    let mut resume_output_offset = None;
     let mut reconnect_delay = Duration::from_millis(100);
     let mut reported_error = false;
     loop {
-        if shared.closed() {
+        if shared.closed() && !shared.kill_requested() {
             break;
         }
         let state = if ids.is_some() {
@@ -499,17 +1189,45 @@ async fn remote_shell_task(
             pane,
             connection: state,
         }));
-        let established = connect_remote(&host, cwd.as_ref(), ids.as_ref(), &shared, &paths).await;
-        let (client, outputs, connection, baseline, output_offset, initial_status) =
+        let keep_auto_probe_warm = warmed_auto_client.take();
+        let established = connect_remote(
+            &host,
+            cwd.as_ref(),
+            ids.as_ref(),
+            resume_output_offset,
+            &shared,
+            &paths,
+            scrollback,
+        )
+        .await;
+        drop(keep_auto_probe_warm);
+        let (client, outputs, connection, baseline, output_offset, baseline_delta, initial_status) =
             match established {
                 Ok(established) => established,
                 Err(error) => {
+                    if shared.closed() {
+                        break;
+                    }
+                    let fatal = ids.is_none() && fatal_remote_setup_error(&error);
                     if ids.is_none() && !reported_error {
                         let _ = actions.send(Action::Notify(hl_core::Notice {
                             level: hl_core::NoticeLevel::Warning,
-                            text: format!("Could not open remote shell on {host}: {error}"),
+                            text: format!("Could not open shell on {}: {error}", host.describe()),
                         }));
                         reported_error = true;
+                    }
+                    if fatal {
+                        let host = host.describe();
+                        let text = format!(
+                            "Remote host '{host}' could not be opened: {error}\r\nRun `hyperlattice hosts add {host} ssh://...` to configure it, or `hyperlattice hosts ls` to inspect existing hosts.\r\n"
+                        );
+                        let _ = actions.send(Action::Terminal(shell::Msg::Resync {
+                            pane,
+                            bytes: text.into_bytes(),
+                        }));
+                        let _ = actions.send(Action::Terminal(shell::Msg::Exited(pane, Some(1))));
+                        let _ = actions.send(Action::Terminal(shell::Msg::Drained(pane)));
+                        break;
                     }
                     if ids.is_none() {
                         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -520,18 +1238,34 @@ async fn remote_shell_task(
                     continue;
                 }
             };
+        if shared.closed() && shared.kill_requested() {
+            claimed_local_panes()
+                .lock()
+                .unwrap()
+                .remove(&connection.pane);
+            let _ = client
+                .request(Request::ClosePanes {
+                    targets: vec![connection.pane.to_string()],
+                    session: Some(connection.session.to_string()),
+                })
+                .await;
+            break;
+        }
         reconnect_delay = Duration::from_millis(100);
         if ids.is_none() {
             ids = Some((connection.session.clone(), connection.pane.clone()));
         }
         shared.set_connection(connection.clone());
-        if let Some(bytes) = baseline {
-            let _ = actions.send(Action::Terminal(shell::Msg::Resync { pane, bytes }));
+        if let Some(bytes) = baseline
+            && !apply_remote_baseline(pane, bytes, baseline_delta, &actions, &flow).await
+        {
+            break;
         }
         let _ = actions.send(Action::Terminal(shell::Msg::Connection {
             pane,
             connection: shell::PaneConnection::Live,
         }));
+        shared.mark_input_live();
         if let Some(status) = initial_status.and_then(|status| u32::try_from(status).ok()) {
             let _ = actions.send(Action::Terminal(shell::Msg::Exited(pane, Some(status))));
             let _ = actions.send(Action::Terminal(shell::Msg::Drained(pane)));
@@ -539,12 +1273,12 @@ async fn remote_shell_task(
         }
         match watch_remote(
             pane,
-            Arc::clone(&client),
             &connection,
             outputs,
             actions.clone(),
             Arc::clone(&flow),
             output_offset,
+            &mut resume_output_offset,
         )
         .await
         {
@@ -561,6 +1295,261 @@ mod tests {
     use super::*;
     use hl_mux::server::run_server;
     use hl_mux::wire::SpawnRequest;
+
+    #[test]
+    fn auto_host_scoring_prefers_less_load_then_lower_latency() {
+        let selected = best_auto_host(vec![
+            (
+                "busy-fast".into(),
+                AutoHostScore {
+                    panes: 4,
+                    latency_micros: 1,
+                },
+            ),
+            (
+                "idle-slow".into(),
+                AutoHostScore {
+                    panes: 1,
+                    latency_micros: 100_000,
+                },
+            ),
+            (
+                "idle-fast".into(),
+                AutoHostScore {
+                    panes: 1,
+                    latency_micros: 10_000,
+                },
+            ),
+        ]);
+        assert_eq!(selected.as_deref(), Some("idle-fast"));
+    }
+
+    #[test]
+    fn dynamic_host_requirements_match_os_and_arch() {
+        let status = hl_mux::wire::ServerStatus {
+            version: "test".into(),
+            capabilities: Vec::new(),
+            pid: 1,
+            endpoint: "tcp://localhost".into(),
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            sessions: 0,
+            panes: 0,
+            active_panes: Some(0),
+            memory_bytes: None,
+            started: chrono::Utc::now(),
+            event_journal: None,
+        };
+        assert!(dynamic_requirements_match(
+            &status,
+            &["os:linux".into(), "arch:x86_64".into()]
+        ));
+        assert!(!dynamic_requirements_match(&status, &["os:macos".into()]));
+        assert!(!dynamic_requirements_match(
+            &status,
+            &["arch:aarch64".into()]
+        ));
+    }
+
+    #[test]
+    fn static_host_requirements_match_tags_and_repos() {
+        let host = crate::hosts::RemoteHost {
+            name: "builder".into(),
+            endpoint: "ssh://builder.example.com".into(),
+            tags: vec!["linux".into(), "gpu".into()],
+            repos: vec!["hyperlattice".into()],
+            engine_endpoint: None,
+        };
+        assert!(static_requirements_match(
+            &host,
+            &["tag:linux".into(), "repo:hyperlattice".into()]
+        ));
+        assert!(!static_requirements_match(&host, &["tag:macos".into()]));
+        assert!(!static_requirements_match(&host, &["repo:other".into()]));
+    }
+
+    #[tokio::test]
+    async fn auto_selection_without_hosts_is_actionable() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config: temp.path().join("config"),
+            data: temp.path().join("data"),
+        };
+        let error = match select_auto_host(&paths, &[]).await {
+            Err(error) => error.to_string(),
+            Ok(_) => panic!("auto selection without hosts unexpectedly succeeded"),
+        };
+        assert!(error.contains("hyperlattice hosts add"));
+    }
+
+    #[tokio::test]
+    async fn auto_selection_rejects_unmatched_static_requirements() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config: temp.path().join("config"),
+            data: temp.path().join("data"),
+        };
+        std::fs::create_dir_all(&paths.config).unwrap();
+        let hosts = vec![crate::hosts::RemoteHost {
+            name: "local".into(),
+            endpoint: "ssh://localhost/127.0.0.1:7411".into(),
+            tags: vec!["linux".into()],
+            repos: vec!["hyperlattice".into()],
+            engine_endpoint: None,
+        }];
+        std::fs::write(
+            paths.config.join("hosts.json"),
+            serde_json::to_vec(&hosts).unwrap(),
+        )
+        .unwrap();
+        let error = match select_auto_host(&paths, &["tag:gpu".into()]).await {
+            Err(error) => error.to_string(),
+            Ok(_) => panic!("unmatched auto selection unexpectedly succeeded"),
+        };
+        assert!(error.contains("no registered host matches"));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires local sshd and hyperlattice installed in ~/.local/bin"]
+    async fn auto_selects_registered_local_host() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config: temp.path().join("config"),
+            data: temp.path().join("data"),
+        };
+        std::fs::create_dir_all(&paths.config).unwrap();
+        let hosts = vec![crate::hosts::RemoteHost {
+            name: "local".into(),
+            endpoint: "ssh://localhost/127.0.0.1:7411".into(),
+            tags: vec!["linux".into()],
+            repos: vec!["hyperlattice".into()],
+            engine_endpoint: None,
+        }];
+        std::fs::write(
+            paths.config.join("hosts.json"),
+            serde_json::to_vec(&hosts).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            select_auto_host(
+                &paths,
+                &[
+                    "tag:linux".into(),
+                    "repo:hyperlattice".into(),
+                    "os:linux".into(),
+                    "arch:x86_64".into(),
+                ]
+            )
+            .await
+            .unwrap()
+            .name,
+            "local"
+        );
+    }
+
+    #[test]
+    fn insignificant_latency_changes_do_not_repaint() {
+        assert!(latency_update_needed(None, 10));
+        assert!(!latency_update_needed(Some(100), 105));
+        assert!(latency_update_needed(Some(100), 110));
+        assert!(latency_update_needed(Some(10), 15));
+    }
+
+    #[test]
+    fn ping_interval_adapts_to_slow_links_with_bounds() {
+        assert_eq!(
+            adaptive_ping_interval(Duration::from_millis(10)),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            adaptive_ping_interval(Duration::from_millis(200)),
+            Duration::from_millis(2500)
+        );
+        assert_eq!(
+            adaptive_ping_interval(Duration::from_secs(2)),
+            Duration::from_secs(5)
+        );
+    }
+
+    #[test]
+    fn ping_timeout_adapts_to_slow_links_with_bounds() {
+        assert_eq!(
+            adaptive_ping_timeout(Duration::from_millis(10)),
+            Duration::from_secs(3)
+        );
+        assert_eq!(
+            adaptive_ping_timeout(Duration::from_secs(4)),
+            Duration::from_secs(13)
+        );
+        assert_eq!(
+            adaptive_ping_timeout(Duration::from_secs(30)),
+            Duration::from_secs(15)
+        );
+    }
+
+    #[test]
+    fn remote_resize_tracking_deduplicates_unchanged_sizes() {
+        let shared = RemoteShared::new(24, 80);
+        assert!(shared.resize(24, 80));
+        shared.mark_size_applied_if_current(24, 80);
+        assert!(!shared.resize(24, 80));
+        assert!(shared.resize(25, 80));
+        shared.mark_size_applied_if_current(24, 80);
+        assert_eq!(shared.applied_size(), None);
+        shared.mark_size_applied_if_current(25, 80);
+        assert_eq!(shared.applied_size(), Some((25, 80)));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires local sshd and hyperlattice installed in ~/.local/bin"]
+    async fn remote_ssh_clients_are_shared_for_one_host() {
+        let endpoint = "ssh://localhost/127.0.0.1:7411";
+        let first = connect_ssh_shared(endpoint).await.unwrap();
+        let second = connect_ssh_shared(endpoint).await.unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+    }
+
+    #[tokio::test]
+    async fn unregistered_remote_host_fails_visibly_instead_of_retrying_forever() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config: temp.path().join("config"),
+            data: temp.path().join("data"),
+        };
+        let (actions, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let pane = shell::PaneId::from_number(1);
+        remote_shell_task(
+            pane,
+            ShellHost::Remote("missing-builder".into()),
+            Vec::new(),
+            None,
+            actions,
+            paths,
+            Arc::new(RemoteShared::new(24, 80)),
+            Arc::new(ShellFlow::new()),
+            2000,
+        )
+        .await;
+
+        let mut terminal_error = None;
+        let mut exit_status = None;
+        let mut drained = false;
+        while let Some(action) = received.recv().await {
+            match action {
+                Action::Terminal(shell::Msg::Resync { bytes, .. }) => {
+                    terminal_error = Some(String::from_utf8_lossy(&bytes).into_owned());
+                }
+                Action::Terminal(shell::Msg::Exited(_, status)) => exit_status = status,
+                Action::Terminal(shell::Msg::Drained(_)) => drained = true,
+                _ => {}
+            }
+        }
+        let terminal_error = terminal_error.expect("missing inline terminal error");
+        assert!(terminal_error.contains("missing-builder"));
+        assert!(terminal_error.contains("hyperlattice hosts add"));
+        assert_eq!(exit_status, Some(1));
+        assert!(drained);
+    }
 
     #[tokio::test]
     async fn congested_output_resynchronizes_instead_of_blocking_the_remote_shell() {
@@ -619,12 +1608,20 @@ mod tests {
             while let Some(action) = received.recv().await {
                 match action {
                     Action::Terminal(shell::Msg::Output { bytes, .. }) => {
+                        let mut seen = consumer_seen.lock().unwrap();
+                        seen.1 |= String::from_utf8_lossy(&bytes).contains("REMOTE_RESYNC_DONE");
+                        drop(seen);
                         consumer_flow.finish(bytes);
                     }
                     Action::Terminal(shell::Msg::Resync { bytes, .. }) => {
                         let mut seen = consumer_seen.lock().unwrap();
-                        seen.0 = true;
                         seen.1 |= String::from_utf8_lossy(&bytes).contains("REMOTE_RESYNC_DONE");
+                    }
+                    Action::Terminal(shell::Msg::Connection {
+                        connection: shell::PaneConnection::Syncing,
+                        ..
+                    }) => {
+                        consumer_seen.lock().unwrap().0 = true;
                     }
                     _ => {}
                 }
@@ -632,19 +1629,19 @@ mod tests {
         });
         let outcome = watch_remote(
             shell::PaneId::from_number(1),
-            client,
             &connection,
             outputs,
             actions,
             flow,
             Some(0),
+            &mut None,
         )
         .await;
         assert!(matches!(outcome, WatchOutcome::Ended));
         consumer.await.unwrap();
 
-        let (resynced, final_output) = *seen.lock().unwrap();
-        assert!(resynced, "congested stream did not resynchronize");
-        assert!(final_output, "resync baseline missed final output");
+        let (resyncing, final_output) = *seen.lock().unwrap();
+        assert!(resyncing, "congested stream did not resynchronize");
+        assert!(final_output, "stream catch-up missed final output");
     }
 }

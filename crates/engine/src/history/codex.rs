@@ -1,6 +1,6 @@
 use super::{
-    AccountRef, Builder, FileFingerprint, Found, HeaderScanCache, OutputText, Source, lines,
-    parallel_filter_map, scan_header, tail_values, text_of, title_from, user_text,
+    AccountRef, Builder, FileFingerprint, Found, HeaderScanCache, OutputText, Source, ToolDetail,
+    lines, parallel_filter_map, scan_header, tail_values, text_of, title_from, user_text,
 };
 use serde::de::{Deserialize, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
@@ -178,11 +178,11 @@ pub(super) fn load(path: &Path) -> Result<Builder, String> {
     let len = std::fs::metadata(path)
         .map_err(|error| format!("{}: {error}", path.display()))?
         .len();
-    if len > super::LOAD_TAIL_BYTES
+    if len > super::LOAD_TAIL_MIN_BYTES
         && let Some(values) = tail_values(path, markers, None)?
     {
         let builder = build(values);
-        if builder.enough() {
+        if !builder.events.is_empty() {
             return Ok(builder);
         }
     }
@@ -194,11 +194,11 @@ pub(super) fn load_light(path: &Path) -> Result<Builder, String> {
     let len = std::fs::metadata(path)
         .map_err(|error| format!("{}: {error}", path.display()))?
         .len();
-    if len > super::LOAD_TAIL_BYTES
+    if len > super::LOAD_TAIL_MIN_BYTES
         && let Some(values) = tail_values(path, markers, Some(super::strip_light_outputs))?
     {
         let builder = build(values.into_iter().map(|record: LightRecord| record.0));
-        if builder.enough() {
+        if !builder.events.is_empty() {
             return Ok(builder);
         }
     }
@@ -209,46 +209,83 @@ pub(super) fn load_light(path: &Path) -> Result<Builder, String> {
 }
 
 pub(super) fn build(entries: impl IntoIterator<Item = Record>) -> Builder {
-    let mut builder = Builder::default();
-    for entry in entries {
-        if entry.kind.as_deref() != Some("response_item") {
-            continue;
-        }
-        let Some(item) = entry.payload else {
-            continue;
-        };
-        let call = item.call_id.as_deref().unwrap_or_default();
-        match item.kind.as_deref().unwrap_or_default() {
-            "message" => match item.role.as_deref() {
-                Some("user") => {
-                    let content = &item.content;
-                    if user_text(&content.text).is_some() {
-                        builder.user(&content.text);
-                    } else if content.attachment {
-                        builder.user("[attachment]");
-                    }
+    build_with(entries, Builder::default())
+}
+
+fn apply_record(builder: &mut Builder, entry: Record) {
+    if entry.kind.as_deref() != Some("response_item") {
+        return;
+    }
+    let Some(item) = entry.payload else {
+        return;
+    };
+    let call = item.call_id.as_deref().unwrap_or_default();
+    match item.kind.as_deref().unwrap_or_default() {
+        "message" => match item.role.as_deref() {
+            Some("user") => {
+                let content = &item.content;
+                if user_text(&content.text).is_some() {
+                    builder.user(&content.text);
+                } else if content.attachment {
+                    builder.user("[attachment]");
                 }
-                Some("assistant") => builder.assistant(&item.content.text),
-                _ => {}
-            },
-            "reasoning" => builder.thought(&item.summary.text),
-            "function_call" => builder.tool(
-                call,
-                item.name.as_deref().unwrap_or("tool"),
-                &item.arguments,
-            ),
-            "custom_tool_call" => {
-                builder.tool(call, item.name.as_deref().unwrap_or("tool"), &item.input)
             }
-            "local_shell_call" => builder.tool(call, "shell", &item.action),
-            "web_search_call" => builder.tool(call, "web search", &item.action),
-            "function_call_output" | "custom_tool_call_output" => {
-                builder.output_clipped(call, item.output.0);
-            }
+            Some("assistant") => builder.assistant_owned(item.content.text),
             _ => {}
+        },
+        "reasoning" => builder.thought_owned(item.summary.text),
+        "function_call" => {
+            builder.tool_detail(call, item.name.as_deref().unwrap_or("tool"), item.arguments)
         }
+        "custom_tool_call" => {
+            builder.tool_detail(call, item.name.as_deref().unwrap_or("tool"), item.input)
+        }
+        "local_shell_call" => builder.tool_detail(call, "shell", item.action),
+        "web_search_call" => builder.tool_detail(call, "web search", item.action),
+        "function_call_output" | "custom_tool_call_output" => {
+            builder.output_clipped(call, item.output.0);
+        }
+        _ => {}
+    }
+}
+
+fn build_with(entries: impl IntoIterator<Item = Record>, mut builder: Builder) -> Builder {
+    for entry in entries {
+        apply_record(&mut builder, entry);
     }
     builder
+}
+
+pub(super) fn build_since_streaming(
+    path: &Path,
+    start: u64,
+    tool_content: bool,
+    mut builder: Builder,
+    preserve_prefix: usize,
+    event_limit: Option<usize>,
+    mut flush: impl FnMut(hl_core::AgentEvent),
+) -> Result<(Builder, u64, bool), String> {
+    let markers = &["\"response_item\""];
+    let mut produced = 0;
+    let mut apply = |record| {
+        let before = builder.events.len();
+        apply_record(&mut builder, record);
+        produced += builder.events.len() - before;
+        builder.drain_committed(preserve_prefix, &mut flush);
+        event_limit.is_none_or(|limit| produced < limit)
+    };
+    let (end, completed) = if tool_content {
+        super::records_since::<Record>(path, start, markers, |_| None, &mut apply)?
+    } else {
+        super::records_since::<LightRecord>(
+            path,
+            start,
+            markers,
+            super::strip_light_outputs,
+            |record| apply(record.0),
+        )?
+    };
+    Ok((builder, end, completed))
 }
 
 #[derive(Default)]
@@ -266,9 +303,9 @@ struct Payload {
     content: Content,
     summary: Content,
     output: OutputText,
-    arguments: Value,
-    input: Value,
-    action: Value,
+    arguments: ToolDetail,
+    input: ToolDetail,
+    action: ToolDetail,
 }
 
 #[derive(Default)]
@@ -477,11 +514,15 @@ impl<'de> Visitor<'de> for ContentVisitor {
         while let Some(part) = seq.next_element::<Part>()? {
             content.attachment |= part.attachment;
             if let Some(text) = part.text {
-                if !first {
-                    content.text.push('\n');
+                if first && content.text.is_empty() {
+                    content.text = text;
+                } else {
+                    if !first {
+                        content.text.push('\n');
+                    }
+                    content.text.push_str(&text);
                 }
                 first = false;
-                content.text.push_str(&text);
             }
         }
         Ok(content)

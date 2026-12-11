@@ -4,8 +4,8 @@ use crate::app::{Action, Effect, UpdateCx, ViewCx};
 use crate::commands::{Command, CommandSpec};
 use crate::picker::{Kind, Purpose, Spec};
 use crate::prefs::Prefs;
-use crate::{theme::Role, ui};
-use hl_core::{AccountId, EngineCommand, ProviderId};
+use crate::{model::Model, theme::Role, ui};
+use hl_core::{AccountId, EngineCommand, Notice, NoticeLevel, ProviderId};
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Margin, Rect};
@@ -18,15 +18,17 @@ pub enum Page {
     Theme,
     Keybindings,
     Defaults,
+    Nodes,
 }
 
 impl Page {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Accounts,
         Self::Providers,
         Self::Theme,
         Self::Keybindings,
         Self::Defaults,
+        Self::Nodes,
     ];
 
     pub fn id(self) -> &'static str {
@@ -36,6 +38,7 @@ impl Page {
             Self::Theme => "theme",
             Self::Keybindings => "keybindings",
             Self::Defaults => "defaults",
+            Self::Nodes => "nodes",
         }
     }
 
@@ -46,6 +49,7 @@ impl Page {
             Page::Theme => "Theme",
             Page::Keybindings => "Keybindings",
             Page::Defaults => "Default account",
+            Page::Nodes => "Nodes",
         }
     }
 }
@@ -78,6 +82,7 @@ pub enum Msg {
 pub fn commands() -> Vec<CommandSpec> {
     vec![
         CommandSpec::new("settings.open", "Settings: open"),
+        CommandSpec::new("settings.openNodes", "Nodes: open federated node sessions"),
         CommandSpec::new("settings.close", "Settings: close").hidden(),
         CommandSpec::new("settings.apply", "Settings: apply the selected option").hidden(),
     ]
@@ -118,6 +123,14 @@ fn show(state: &mut State, page: Page, cx: &UpdateCx) -> Vec<Action> {
         return vec![Action::Effect(Effect::ReadProviderVersions)];
     }
     Vec::new()
+}
+
+fn node_connect_command(peer: &str, session: Option<hl_core::SessionId>) -> String {
+    let mut command = format!("hyperlattice daemon connect --node {peer}");
+    if let Some(session) = session {
+        command.push_str(&format!(" --session {session}"));
+    }
+    command
 }
 
 fn select(state: &mut State, cx: &UpdateCx) -> Vec<Action> {
@@ -175,8 +188,88 @@ fn select(state: &mut State, cx: &UpdateCx) -> Vec<Action> {
             }
             Vec::new()
         }
+        Some(Page::Nodes) => {
+            let rows = node_rows(cx.model);
+            let Some(row) = rows.get(state.cursor) else {
+                return Vec::new();
+            };
+            let Some(peer) = &row.peer else {
+                return Vec::new();
+            };
+            if !row.connected {
+                return vec![Action::Notify(Notice {
+                    level: NoticeLevel::Warning,
+                    text: format!("{peer} is offline"),
+                })];
+            }
+            state.open = None;
+            vec![Action::Effect(Effect::RunInTerminal {
+                cwd: None,
+                command: node_connect_command(peer, row.session),
+            })]
+        }
         _ => Vec::new(),
     }
+}
+
+struct NodeRow {
+    line: String,
+    peer: Option<String>,
+    connected: bool,
+    session: Option<hl_core::SessionId>,
+}
+
+fn node_rows(model: &Model) -> Vec<NodeRow> {
+    if model.remote_peers.is_empty() {
+        return vec![NodeRow {
+            line: "No federated peers".into(),
+            peer: None,
+            connected: false,
+            session: None,
+        }];
+    }
+    let mut rows = Vec::new();
+    for peer in model.remote_peers.values() {
+        let mut parts = vec![
+            if peer.connected {
+                "online".into()
+            } else {
+                "offline".into()
+            },
+            format!("{} chats", peer.sessions.len()),
+        ];
+        if let Some(load) = &peer.load {
+            if load.active_turns > 0 {
+                parts.push(format!("{} active", load.active_turns));
+            }
+            if let Some(cpu) = load.cpu_load {
+                parts.push(format!("{:.0}% cpu", cpu * 100.0));
+            }
+            if let Some(memory) = load.memory_available_bytes {
+                parts.push(format!("{:.1} GiB free", memory as f64 / 1024_f64.powi(3)));
+            }
+        }
+        rows.push(NodeRow {
+            line: format!("{}  ·  {}", peer.name, parts.join("  ·  ")),
+            peer: Some(peer.name.clone()),
+            connected: peer.connected,
+            session: None,
+        });
+        for session in &peer.sessions {
+            let status = format!("{:?}", session.status).to_lowercase();
+            rows.push(NodeRow {
+                line: format!("  {status}  {}  —  {}", session.project_name, session.title),
+                peer: Some(peer.name.clone()),
+                connected: peer.connected,
+                session: Some(session.session),
+            });
+        }
+    }
+    rows
+}
+
+fn node_lines(model: &Model) -> Vec<String> {
+    node_rows(model).into_iter().map(|row| row.line).collect()
 }
 
 fn count(page: Page, cx: &UpdateCx) -> usize {
@@ -186,6 +279,7 @@ fn count(page: Page, cx: &UpdateCx) -> usize {
         Page::Theme => cx.themes.len(),
         Page::Keybindings => cx.keymap.bindings().len(),
         Page::Defaults => cx.model.session_accounts().count() + 1,
+        Page::Nodes => node_lines(cx.model).len(),
     }
 }
 
@@ -206,6 +300,7 @@ fn first_visible(cursor: usize, area: Rect) -> usize {
 pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
     match msg {
         Msg::Command(command) => match command.id.as_str() {
+            "settings.openNodes" => return show(state, Page::Nodes, cx),
             "settings.open" => {
                 let page = Page::ALL
                     .into_iter()
@@ -243,6 +338,13 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 KeyCode::Home => state.cursor = 0,
                 KeyCode::End => state.cursor = limit,
                 KeyCode::Enter => return vec![Action::Command(Command::new("settings.apply"))],
+                KeyCode::Char('d') if page == Page::Nodes => {
+                    state.open = None;
+                    return vec![Action::Effect(Effect::RunInTerminal {
+                        cwd: None,
+                        command: "hyperlattice daemon discover --add".into(),
+                    })];
+                }
                 KeyCode::Char('r') if page == Page::Accounts => {
                     return vec![Action::Command(Command::new("usage.refresh"))];
                 }
@@ -368,6 +470,7 @@ fn lines(state: &State, page: Page, cx: &ViewCx) -> Vec<String> {
                 )
             })
             .collect(),
+        Page::Nodes => node_lines(cx.model),
         Page::Defaults => std::iter::once((None, "No preferred account".to_owned()))
             .chain(
                 cx.model
@@ -399,6 +502,7 @@ pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
     let hint = match page {
         Page::Theme | Page::Defaults => "Enter apply   ·   Tab next page   ·   Esc close",
         Page::Keybindings => "Enter rebind   ·   Tab next page   ·   Esc close",
+        Page::Nodes => "Enter open   ·   d discover   ·   Tab next page   ·   Esc close",
         _ => "Tab next page   ·   Esc close",
     };
     buf.set_stringn(
@@ -425,8 +529,10 @@ pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
 
 #[cfg(test)]
 mod tests {
+    use super::node_connect_command;
     use crate::app::{Action, Effect, update};
     use crate::commands::Command;
+    use crate::terminal::Operation;
     use crate::testing::{booted, press, render};
     use hl_core::{AccountSlot, EngineCommand, LoginMethod, Profile, UsageState};
 
@@ -705,5 +811,69 @@ mod tests {
         crate::testing::type_text(&mut state, "add");
         press(&mut state, "enter");
         assert!(render(&state).contains("Add account: choose a provider"));
+    }
+    #[test]
+    fn the_nodes_screen_lists_federated_peer_sessions() {
+        let mut state = booted(110, 30);
+        update(
+            &mut state,
+            Action::Engine(hl_core::EngineEvent::PeerNode {
+                node: hl_core::NodeId::from_u128(1),
+                name: "earth".into(),
+                connected: true,
+                sessions: vec![hl_core::NodeSessionSummary {
+                    session: hl_core::SessionId::from_u128(2),
+                    project: hl_core::ProjectId::from_u128(3),
+                    project_name: "hyperlattice".into(),
+                    title: "distributed shell".into(),
+                    status: hl_core::SessionStatus::Running,
+                    updated_at: chrono::Utc::now(),
+                }],
+                capabilities: None,
+                load: Some(hl_core::NodeLoad {
+                    active_turns: 2,
+                    sessions: 1,
+                    cpu_load: Some(0.5),
+                    memory_available_bytes: Some(8 * 1024 * 1024 * 1024),
+                    provider_headroom: Default::default(),
+                }),
+            }),
+        );
+        update(
+            &mut state,
+            Action::Command(Command::new("settings.openNodes")),
+        );
+        let screen = render(&state);
+        assert!(
+            screen
+                .contains("earth  ·  online  ·  1 chats  ·  2 active  ·  50% cpu  ·  8.0 GiB free"),
+            "{screen}"
+        );
+        assert!(
+            screen.contains("running  hyperlattice  —  distributed shell"),
+            "{screen}"
+        );
+        assert!(screen.contains("d discover"), "{screen}");
+        let effects = press(&mut state, "d");
+        assert!(effects.iter().any(|effect| matches!(
+            effect,
+            Effect::Terminal(Operation::Write { bytes, .. })
+                if String::from_utf8_lossy(bytes).contains("hyperlattice daemon discover --add")
+        )));
+        update(
+            &mut state,
+            Action::Command(Command::new("settings.openNodes")),
+        );
+        press(&mut state, "down");
+        let effects = press(&mut state, "enter");
+        assert!(effects.iter().any(|effect| matches!(
+            effect,
+            Effect::Terminal(Operation::Write { bytes, .. })
+                if String::from_utf8_lossy(bytes).contains("hyperlattice daemon connect --node earth --session 00000000-0000-0000-0000-000000000002")
+        )));
+        assert_eq!(
+            node_connect_command("earth", Some(hl_core::SessionId::from_u128(2))),
+            "hyperlattice daemon connect --node earth --session 00000000-0000-0000-0000-000000000002"
+        );
     }
 }

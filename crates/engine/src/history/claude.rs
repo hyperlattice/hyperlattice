@@ -1,5 +1,5 @@
 use super::{
-    AccountRef, Builder, FileFingerprint, Found, HeaderScanCache, OutputText, Source,
+    AccountRef, Builder, FileFingerprint, Found, HeaderScanCache, OutputText, Source, ToolDetail,
     contains_any_marker, lines, parallel_filter_map, scan_header, tail_values, text_of, title_from,
 };
 use serde::de::{Deserialize, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
@@ -122,11 +122,11 @@ pub(super) fn load(path: &Path) -> Result<Builder, String> {
     let len = std::fs::metadata(path)
         .map_err(|error| format!("{}: {error}", path.display()))?
         .len();
-    if len > super::LOAD_TAIL_BYTES
+    if len > super::LOAD_TAIL_MIN_BYTES
         && let Some(values) = tail_values(path, markers, None)?
     {
         let builder = build(values);
-        if builder.enough() {
+        if !builder.events.is_empty() {
             return Ok(builder);
         }
     }
@@ -138,11 +138,11 @@ pub(super) fn load_light(path: &Path) -> Result<Builder, String> {
     let len = std::fs::metadata(path)
         .map_err(|error| format!("{}: {error}", path.display()))?
         .len();
-    if len > super::LOAD_TAIL_BYTES
+    if len > super::LOAD_TAIL_MIN_BYTES
         && let Some(values) = tail_values(path, markers, Some(super::strip_light_outputs))?
     {
         let builder = build(values.into_iter().map(|record: LightRecord| record.0));
-        if builder.enough() {
+        if !builder.events.is_empty() {
             return Ok(builder);
         }
     }
@@ -153,62 +153,105 @@ pub(super) fn load_light(path: &Path) -> Result<Builder, String> {
 }
 
 pub(super) fn build(entries: impl IntoIterator<Item = Record>) -> Builder {
-    let mut builder = Builder::default();
-    for mut entry in entries {
-        if entry.sidechain || entry.meta {
-            continue;
-        }
-        match entry.kind.as_deref() {
-            Some("user") => {
-                if let Content::Blocks(blocks) = &entry.content {
-                    let text = blocks
-                        .iter()
-                        .filter(|block| block.kind.as_deref() == Some("text"))
-                        .filter_map(|block| block.text.as_deref())
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    let blocks = std::mem::take(&mut entry.content);
-                    if let Content::Blocks(blocks) = blocks {
-                        for block in blocks {
-                            if block.kind.as_deref() == Some("tool_result") {
-                                builder.output_clipped(
-                                    block.tool_use_id.as_deref().unwrap_or_default(),
-                                    block.output.0,
-                                );
-                            }
-                        }
-                    }
-                    builder.user(&text);
-                } else if let Content::Scalar(text) = &entry.content {
-                    builder.user(text);
-                }
-            }
-            Some("assistant") => {
-                if let Content::Blocks(blocks) = &entry.content {
+    build_with(entries, Builder::default())
+}
+
+fn apply_record(builder: &mut Builder, mut entry: Record) {
+    if entry.sidechain || entry.meta {
+        return;
+    }
+    match entry.kind.as_deref() {
+        Some("user") => {
+            if let Content::Blocks(blocks) = &entry.content {
+                let text = blocks
+                    .iter()
+                    .filter(|block| block.kind.as_deref() == Some("text"))
+                    .filter_map(|block| block.text.as_deref())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let blocks = std::mem::take(&mut entry.content);
+                if let Content::Blocks(blocks) = blocks {
                     for block in blocks {
-                        match block.kind.as_deref() {
-                            Some("text") => {
-                                builder.assistant(block.text.as_deref().unwrap_or_default())
-                            }
-                            Some("thinking") => {
-                                builder.thought(block.thinking.as_deref().unwrap_or_default())
-                            }
-                            Some("tool_use") => builder.tool(
-                                block.id.as_deref().unwrap_or_default(),
-                                block.name.as_deref().unwrap_or("tool"),
-                                &block.input,
-                            ),
-                            _ => {}
+                        if block.kind.as_deref() == Some("tool_result") {
+                            builder.output_clipped(
+                                block.tool_use_id.as_deref().unwrap_or_default(),
+                                block.output.0,
+                            );
                         }
                     }
-                } else if let Content::Scalar(text) = &entry.content {
-                    builder.assistant(text);
+                }
+                builder.user(&text);
+            } else if let Content::Scalar(text) = &entry.content {
+                builder.user(text);
+            }
+        }
+        Some("assistant") => match std::mem::take(&mut entry.content) {
+            Content::Blocks(blocks) => {
+                for block in blocks {
+                    match block.kind.as_deref() {
+                        Some("text") => {
+                            if let Some(text) = block.text {
+                                builder.assistant_owned(text);
+                            }
+                        }
+                        Some("thinking") => {
+                            if let Some(text) = block.thinking {
+                                builder.thought_owned(text);
+                            }
+                        }
+                        Some("tool_use") => builder.tool_detail(
+                            block.id.as_deref().unwrap_or_default(),
+                            block.name.as_deref().unwrap_or("tool"),
+                            block.input,
+                        ),
+                        _ => {}
+                    }
                 }
             }
-            _ => {}
-        }
+            Content::Scalar(text) => builder.assistant_owned(text),
+            Content::Other => {}
+        },
+        _ => {}
+    }
+}
+
+fn build_with(entries: impl IntoIterator<Item = Record>, mut builder: Builder) -> Builder {
+    for entry in entries {
+        apply_record(&mut builder, entry);
     }
     builder
+}
+
+pub(super) fn build_since_streaming(
+    path: &Path,
+    start: u64,
+    tool_content: bool,
+    mut builder: Builder,
+    preserve_prefix: usize,
+    event_limit: Option<usize>,
+    mut flush: impl FnMut(hl_core::AgentEvent),
+) -> Result<(Builder, u64, bool), String> {
+    let markers = &["\"user\"", "\"assistant\""];
+    let mut produced = 0;
+    let mut apply = |record| {
+        let before = builder.events.len();
+        apply_record(&mut builder, record);
+        produced += builder.events.len() - before;
+        builder.drain_committed(preserve_prefix, &mut flush);
+        event_limit.is_none_or(|limit| produced < limit)
+    };
+    let (end, completed) = if tool_content {
+        super::records_since::<Record>(path, start, markers, |_| None, &mut apply)?
+    } else {
+        super::records_since::<LightRecord>(
+            path,
+            start,
+            markers,
+            super::strip_light_outputs,
+            |record| apply(record.0),
+        )?
+    };
+    Ok((builder, end, completed))
 }
 
 #[derive(Default)]
@@ -235,7 +278,7 @@ struct Block {
     id: Option<String>,
     name: Option<String>,
     tool_use_id: Option<String>,
-    input: Value,
+    input: ToolDetail,
     output: OutputText,
 }
 

@@ -5,6 +5,7 @@ async fn main() -> eyre::Result<()> {
     let mut root = None::<PathBuf>;
     let mut scrollback = hl_mux::model::DEFAULT_SCROLLBACK;
     let mut listen = hl_mux::server::ListenOptions::default();
+    let mut event_journal = hl_mux::journal::EventJournalOptions::default();
     let mut args = std::env::args_os().skip(1);
     while let Some(arg) = args.next() {
         if arg == "--root" {
@@ -30,6 +31,18 @@ async fn main() -> eyre::Result<()> {
                     .parse()
                     .map_err(|_| eyre::eyre!("invalid --port"))?;
             }
+        } else if arg == "--event-journal-events" {
+            if let Some(value) = args.next() {
+                event_journal.capacity_events =
+                    hl_mux::journal::parse_nonzero_usize(&value.to_string_lossy())
+                        .map_err(|error| eyre::eyre!(error))?;
+            }
+        } else if arg == "--event-journal-bytes" {
+            if let Some(value) = args.next() {
+                event_journal.capacity_bytes =
+                    hl_mux::journal::parse_byte_size(&value.to_string_lossy())
+                        .map_err(|error| eyre::eyre!(error))?;
+            }
         } else {
             return Err(eyre::eyre!(
                 "unknown mux server argument: {}",
@@ -38,5 +51,5 @@ async fn main() -> eyre::Result<()> {
         }
     }
     let root = root.ok_or_else(|| eyre::eyre!("missing --root"))?;
-    hl_mux::server::run_server_with_listen(root, scrollback, listen).await
+    hl_mux::server::run_server_with_event_journal(root, scrollback, listen, event_journal).await
 }

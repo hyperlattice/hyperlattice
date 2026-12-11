@@ -6,7 +6,7 @@ use crate::paths::Launch;
 use crate::paths::Paths;
 use crate::prefs::Prefs;
 use crate::prompt_history;
-use crate::remote_shell::{RemoteShell, open_remote_shell};
+use crate::remote_shell::{RemoteShell, ShellHost, open_remote_shell};
 use crate::shell_flow::{IO_CHUNK_BYTES, ShellFlow};
 use crate::theme::{ColorDepth, Theme};
 use crate::{
@@ -31,7 +31,6 @@ use ratatui::crossterm::event::{
 use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, SetTitle, disable_raw_mode, enable_raw_mode,
-    supports_keyboard_enhancement,
 };
 use rayon::prelude::*;
 use std::collections::{HashMap, VecDeque};
@@ -57,7 +56,7 @@ const SIZE_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_IMPORT_FILE_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_DISCOVERY_FILE_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_BATCH: usize = 512;
-const FRAME_INTERVAL: Duration = Duration::from_millis(33);
+const FRAME_INTERVAL: Duration = Duration::from_millis(16);
 const INLINE_SHELL_TIMEOUT: Duration = Duration::from_secs(30);
 const INLINE_SHELL_OUTPUT_LIMIT: usize = 64 * 1024;
 const VERIFICATION_SHELL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
@@ -184,13 +183,15 @@ fn enter_modes() -> io::Result<()> {
         EnableMouseCapture,
         EnableBracketedPaste
     )?;
-    if supports_keyboard_enhancement().unwrap_or(false) {
-        execute!(
-            stdout(),
-            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
-        )?;
-        KEYBOARD_ENHANCED.store(true, Ordering::SeqCst);
-    }
+    // Push the enhancement flags unconditionally: terminals without
+    // support ignore the sequence, and querying first blocks startup for
+    // the full detection timeout (up to two seconds) on every terminal
+    // that does not answer.
+    execute!(
+        stdout(),
+        PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+    )?;
+    KEYBOARD_ENHANCED.store(true, Ordering::SeqCst);
     Ok(())
 }
 
@@ -444,6 +445,19 @@ fn input_driven(action: &Action) -> bool {
     )
 }
 
+/// Small terminal writes are almost always echo or prompt updates that
+/// follow a keystroke; rendering them immediately instead of waiting for
+/// the next frame interval measurably lowers input latency. Large writes
+/// (flood output, full-screen repaints) stay frame-capped so bulk output
+/// cannot starve the loop with render work.
+fn echo_driven(action: &Action) -> bool {
+    const ECHO_BYTES: usize = 256;
+    matches!(
+        action,
+        Action::Terminal(shell::Msg::Output { len, .. }) if *len <= ECHO_BYTES
+    )
+}
+
 fn needs_redraw(state: &AppState, action: &Action) -> bool {
     match action {
         Action::Tick(now) => tick_needs_redraw(state, *now),
@@ -465,11 +479,23 @@ async fn event_loop(
         input,
     } = channels;
     let mut shells = HashMap::<shell::PaneId, ShellProcess>::new();
+    if !direct_local_shell() {
+        // Warm the local mux daemon in the background so the first shell
+        // pane opens without waiting for server autostart.
+        let root = paths.data.join("mux");
+        tokio::spawn(async move {
+            let _ = hl_mux::client::MuxClient::connect_root(&root, true).await;
+        });
+    }
+    let mut pending_restore = read_shell_layout(paths);
+    let mut last_layout = pending_restore.as_ref().map(|(_, bytes)| bytes.clone());
     let mut redraw = true;
     let mut last_title = "Hyperlattice".to_owned();
     let mut last_draw = None::<Instant>;
     let mut pending = VecDeque::new();
     let mut immediate_redraw = false;
+    let mut immediate_echo = false;
+    let mut last_echo_draw = None::<Instant>;
     let mut last_size_check = Instant::now();
     loop {
         let mut effects = if last_size_check.elapsed() >= SIZE_CHECK_INTERVAL {
@@ -484,9 +510,18 @@ async fn event_loop(
         } else {
             Vec::new()
         };
+        // Echo-driven redraws skip the frame cap, but not each other:
+        // bursts of small writes (spinners, progress bars) coalesce to one
+        // immediate draw per 4ms and otherwise fall back to the frame cap.
+        if immediate_echo
+            && last_echo_draw.is_some_and(|at| at.elapsed() < Duration::from_millis(4))
+        {
+            immediate_echo = false;
+        }
+        let skip_frame_cap = immediate_redraw || immediate_echo;
         let mut draw_now = redraw;
         if redraw
-            && !immediate_redraw
+            && !skip_frame_cap
             && let Some(wait) = last_draw.and_then(|at| FRAME_INTERVAL.checked_sub(at.elapsed()))
         {
             if pending.is_empty() {
@@ -500,8 +535,13 @@ async fn event_loop(
                 draw_now = false;
             }
         }
+        let echo_draw = immediate_echo;
         immediate_redraw = false;
+        immediate_echo = false;
         if draw_now {
+            if echo_draw {
+                last_echo_draw = Some(Instant::now());
+            }
             last_draw = Some(Instant::now());
             let title = app::window_title(state);
             if title != last_title {
@@ -521,22 +561,39 @@ async fn event_loop(
             action
         };
         let input_action = input_driven(&action);
+        let echo_action = echo_driven(&action);
         retire_shell_action(&mut shells, &action);
         let action = prepare_large_paste(state, action, paths, actions);
         let needed = apply_action(state, action, &mut effects);
         redraw |= needed;
         immediate_redraw |= needed && input_action;
+        immediate_echo |= needed && echo_action;
         for _ in 0..MAX_BATCH {
             match inbox.try_recv() {
                 Ok(action) => {
                     let input_action = input_driven(&action);
+                    let echo_action = echo_driven(&action);
                     retire_shell_action(&mut shells, &action);
                     let action = prepare_large_paste(state, action, paths, actions);
                     let needed = apply_action(state, action, &mut effects);
                     redraw |= needed;
                     immediate_redraw |= needed && input_action;
+                    immediate_echo |= needed && echo_action;
                 }
                 Err(_) => break,
+            }
+        }
+        if pending_restore.is_none() {
+            write_shell_layout(paths, state, &mut last_layout);
+        } else if app::chat_session_settled(state)
+            && let Some((cwds, _)) = pending_restore.take()
+        {
+            for cwd in cwds {
+                let command = match cwd {
+                    Some(cwd) => crate::commands::Command::with_arg("terminal.newShell", cwd),
+                    None => crate::commands::Command::new("terminal.newShell"),
+                };
+                let _ = actions.send(Action::Command(command));
             }
         }
         for effect in effects {
@@ -1018,6 +1075,68 @@ fn pty_size(rows: u16, cols: u16) -> PtySize {
     }
 }
 
+fn direct_local_shell() -> bool {
+    std::env::var_os("HYPERLATTICE_TUI_DIRECT_SHELL").is_some_and(|value| !value.is_empty())
+}
+
+/// Shell panes outlive the TUI inside the mux daemon, so the open-shell
+/// layout is persisted per workspace directory: restarting the TUI in the
+/// same directory restores the panes, and the mux reattach logic connects
+/// them back to the shells that kept running.
+fn shell_layout_path(paths: &Paths) -> Option<PathBuf> {
+    use std::hash::{Hash, Hasher};
+    let cwd = std::env::current_dir().ok()?;
+    let key = cwd.canonicalize().unwrap_or(cwd);
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    key.hash(&mut hasher);
+    Some(
+        paths
+            .data
+            .join("shell-layout")
+            .join(format!("{:016x}.json", hasher.finish())),
+    )
+}
+
+fn write_shell_layout(paths: &Paths, state: &AppState, last: &mut Option<Vec<u8>>) {
+    let cwds: Vec<Option<String>> = shell::shell_tasks(&state.terminal)
+        .into_iter()
+        .filter(|task| !task.ended)
+        .map(|task| task.cwd.map(|cwd| cwd.display().to_string()))
+        .collect();
+    let serialized = serde_json::json!({ "shells": cwds });
+    let Ok(bytes) = serde_json::to_vec(&serialized) else {
+        return;
+    };
+    if last.as_deref() == Some(bytes.as_slice()) {
+        return;
+    }
+    let Some(path) = shell_layout_path(paths) else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if std::fs::write(&path, &bytes).is_ok() {
+        *last = Some(bytes);
+    }
+}
+
+fn read_shell_layout(paths: &Paths) -> Option<(Vec<Option<String>>, Vec<u8>)> {
+    let path = shell_layout_path(paths)?;
+    let bytes = std::fs::read(&path).ok()?;
+    let saved = serde_json::from_slice::<serde_json::Value>(&bytes).ok()?;
+    let cwds = saved["shells"]
+        .as_array()
+        .map(|shells| {
+            shells
+                .iter()
+                .map(|cwd| cwd.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    Some((cwds, bytes))
+}
+
 fn interactive_shell_args(shell: &Path) -> &'static [&'static str] {
     let name = shell.file_name();
     if !cfg!(windows) && name.is_some_and(|name| name == "zsh") {
@@ -1136,15 +1255,24 @@ fn shell_operation(
             rows,
             cols,
             host,
+            requirements,
+            scrollback,
         } => {
-            if let Some(host) = host {
+            let mux_host = match host {
+                Some(host) => Some(ShellHost::Remote(host)),
+                None if direct_local_shell() => None,
+                None => Some(ShellHost::Local),
+            };
+            if let Some(host) = mux_host {
                 let flow = Arc::new(ShellFlow::new());
                 let remote = open_remote_shell(
                     pane,
                     host,
+                    requirements,
                     cwd,
                     rows,
                     cols,
+                    scrollback,
                     actions.clone(),
                     paths.clone(),
                     SHELL_INPUT_QUEUE_CHUNKS,
@@ -1225,6 +1353,11 @@ fn shell_operation(
             None
         }
         shell::Operation::Close(pane) => {
+            if let Some(process) = shells.get(&pane)
+                && let Some(remote) = &process.remote
+            {
+                remote.kill();
+            }
             shells.remove(&pane);
             None
         }

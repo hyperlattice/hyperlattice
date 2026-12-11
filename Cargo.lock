@@ -1168,9 +1168,12 @@ dependencies = [
  "bincode",
  "chrono",
  "dirs",
+ "eyre",
  "form_urlencoded",
  "futures-util",
  "hl-core",
+ "hl-transport",
+ "lz4_flex",
  "memchr",
  "open",
  "rayon",
@@ -1182,12 +1185,15 @@ dependencies = [
  "sha1 0.11.0",
  "sha2",
  "sonic-rs",
+ "stats_alloc",
  "tempfile",
  "tokio",
  "tokio-tungstenite",
  "toml",
  "unicode-normalization",
  "uuid",
+ "xxhash-rust",
+ "zstd",
 ]
 
 [[package]]
@@ -1204,9 +1210,13 @@ dependencies = [
  "futures-util",
  "hashbrown 0.17.2",
  "lz4_flex",
+ "nix 0.32.0",
+ "parking_lot",
  "portable-pty",
+ "rustix",
  "serde",
  "serde_json",
+ "smallvec",
  "stats_alloc",
  "tempfile",
  "tokio",
@@ -1214,6 +1224,14 @@ dependencies = [
  "uuid",
  "vt100",
  "zstd",
+]
+
+[[package]]
+name = "hl-transport"
+version = "0.1.0"
+dependencies = [
+ "eyre",
+ "tokio",
 ]
 
 [[package]]
@@ -1331,6 +1349,7 @@ version = "0.1.0"
 dependencies = [
  "arboard",
  "base64 0.23.1",
+ "bincode",
  "bytes",
  "chrono",
  "clap",
@@ -1369,6 +1388,7 @@ dependencies = [
  "unicode-width",
  "uuid",
  "vt100",
+ "xxhash-rust",
 ]
 
 [[package]]
@@ -3873,6 +3893,7 @@ version = "0.15.0"
 dependencies = [
  "arrayvec",
  "memchr",
+ "smallvec",
 ]
 
 [[package]]

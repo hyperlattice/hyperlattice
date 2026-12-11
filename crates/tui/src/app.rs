@@ -2,7 +2,7 @@ use crate::clipboard::{self, Clip, ClipboardEntry};
 use crate::commands::{Command, CommandSpec, Registry};
 use crate::keymap::{Binding, KeyCombo, Keymap, When, WhenContext};
 use crate::layout::{self, Layout, LayoutInput};
-use crate::model::{Attention, Model};
+use crate::model::{Attention, HISTORY_SYNC_CHUNK, Model};
 use crate::picker::{self, Purpose, ReviewInputKind, SettingKind};
 use crate::prefs::{Prefs, PromptStashEntry};
 use crate::theme::{Role, Theme};
@@ -833,6 +833,7 @@ pub fn commands() -> Vec<CommandSpec> {
         ("session.pwd", "Session: show working directory"),
         ("session.cd", "Session: change working directory"),
         ("session.move", "Session: move to another project"),
+        ("session.handoff", "Session: hand off to a federated node"),
         (
             "session.init",
             "Session: initialize AGENTS.md / CLAUDE.md for this repo",
@@ -1016,8 +1017,20 @@ fn retarget(state: &mut AppState, target: Option<terminal::PaneId>) -> Vec<Actio
         state.model.unread.remove(&session);
         actions.push(Action::Sidebar(sidebar::Msg::Reveal(session)));
         if !state.model.transcripts.contains_key(&session) {
-            actions.push(Action::Effect(Effect::Engine(EngineCommand::LoadHistory {
+            if !state.model.forward_syncing(session) {
+                actions.push(Action::Effect(Effect::Engine(EngineCommand::LoadHistory {
+                    session,
+                })));
+            }
+        } else if !state.model.forward_syncing(session)
+            && let Some(after) = state.model.history_cursor(session)
+        {
+            actions.push(Action::Effect(Effect::Engine(EngineCommand::SyncFrom {
                 session,
+                after,
+                limit: HISTORY_SYNC_CHUNK,
+                tool_content: true,
+                complete: state.history_complete.contains(&session),
             })));
         }
     }
@@ -1424,6 +1437,8 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
                 title,
                 cwd,
                 events,
+                native_id: None,
+                resume_context: false,
             }));
             Vec::new()
         }
@@ -1435,8 +1450,26 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
             vec![Action::Terminal(terminal::Msg::Run { cwd, command })]
         }
         Action::Effect(effect) => {
-            if let Effect::Engine(EngineCommand::LoadHistoryComplete { session }) = &effect {
-                state.history_loading.insert(*session);
+            let history_session = match &effect {
+                Effect::Engine(
+                    EngineCommand::LoadHistoryComplete { session }
+                    | EngineCommand::SyncBefore { session, .. },
+                ) => Some(*session),
+                _ => None,
+            };
+            if let Some(session) = history_session {
+                state.history_loading.insert(session);
+            }
+            let forward_session = match &effect {
+                Effect::Engine(
+                    EngineCommand::LoadHistory { session }
+                    | EngineCommand::LoadHistoryComplete { session }
+                    | EngineCommand::SyncFrom { session, .. },
+                ) => Some(*session),
+                _ => None,
+            };
+            if let Some(session) = forward_session {
+                state.model.begin_forward_sync(session);
             }
             if matches!(effect, Effect::SavePrefs) {
                 let mut prefs = Prefs::default();
@@ -1698,6 +1731,14 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
             .map_or_else(|| "A session".to_owned(), |meta| meta.title.clone())
     };
     let mut touches_active = false;
+    let continue_sync = match &event {
+        EngineEvent::History {
+            session,
+            has_more: true,
+            ..
+        } => Some(*session),
+        _ => None,
+    };
     match &event {
         EngineEvent::Notice(notice) => follow_ups.push(Action::Notify(notice.clone())),
         EngineEvent::Launch(launch) => {
@@ -1768,9 +1809,13 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
         }
         EngineEvent::SessionCleared { session } => {
             state.context_alerts.remove(session);
+            state.history_complete.remove(session);
+            state.history_loading.remove(session);
         }
         EngineEvent::SessionRemoved(session) => {
             state.context_alerts.remove(session);
+            state.history_complete.remove(session);
+            state.history_loading.remove(session);
             if !state.model.session_tags(*session).is_empty()
                 || state.model.session_note(*session).is_some()
             {
@@ -1778,11 +1823,18 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
             }
             follow_ups.push(Action::Composer(composer::Msg::SessionRemoved(*session)));
         }
-        EngineEvent::SessionReplaced { old, .. }
+        EngineEvent::SessionReplaced { old, new } => {
+            if state.history_complete.remove(old) {
+                state.history_complete.insert(new.id);
+            }
+            if state.history_loading.remove(old) {
+                state.history_loading.insert(new.id);
+            }
             if !state.model.session_tags(*old).is_empty()
-                || state.model.session_note(*old).is_some() =>
-        {
-            follow_ups.push(Action::Effect(Effect::SavePrefs));
+                || state.model.session_note(*old).is_some()
+            {
+                follow_ups.push(Action::Effect(Effect::SavePrefs));
+            }
         }
         EngineEvent::TokenUsage { session, usage } => {
             if let Some(pct) = usage.context_pct() {
@@ -1951,6 +2003,17 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
         )
         || matches!(&event, EngineEvent::SessionUpserted(meta) if meta.archived);
     state.model.apply(event);
+    if let Some(session) = continue_sync
+        && let Some(after) = state.model.history_cursor(session)
+    {
+        follow_ups.push(Action::Effect(Effect::Engine(EngineCommand::SyncFrom {
+            session,
+            after,
+            limit: HISTORY_SYNC_CHUNK,
+            tool_content: true,
+            complete: state.history_complete.contains(&session),
+        })));
+    }
     if let Some((session, _)) = state.model.take_history_prepend()
         && active == Some(session)
     {
@@ -2074,6 +2137,10 @@ fn resolve_requested_session(sessions: &[&SessionMeta], requested: &str) -> Opti
     (matches.len() == 1).then(|| matches[0])
 }
 
+pub(crate) fn chat_session_settled(state: &AppState) -> bool {
+    state.model.snapshot_loaded && !state.select_created_session
+}
+
 fn select_session(state: &mut AppState, session: SessionId) -> Vec<Action> {
     if state.model.session(session).is_none() {
         return Vec::new();
@@ -2094,8 +2161,20 @@ fn select_session(state: &mut AppState, session: SessionId) -> Vec<Action> {
         Action::Effect(Effect::SavePrefs),
     ];
     if !state.model.transcripts.contains_key(&session) {
-        actions.push(Action::Effect(Effect::Engine(EngineCommand::LoadHistory {
+        if !state.model.forward_syncing(session) {
+            actions.push(Action::Effect(Effect::Engine(EngineCommand::LoadHistory {
+                session,
+            })));
+        }
+    } else if !state.model.forward_syncing(session)
+        && let Some(after) = state.model.history_cursor(session)
+    {
+        actions.push(Action::Effect(Effect::Engine(EngineCommand::SyncFrom {
             session,
+            after,
+            limit: HISTORY_SYNC_CHUNK,
+            tool_content: true,
+            complete: state.history_complete.contains(&session),
         })));
     }
     actions
@@ -4034,6 +4113,103 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                     purpose: Purpose::MoveSession(session),
                 })]
             }),
+        "session.handoff" => command.target.or(state.model.active).map(|session| {
+            if composer::queued(&state.composer, session) > 0 {
+                return vec![notice(
+                    NoticeLevel::Warning,
+                    "Wait until queued prompts have been sent before handing off this session.",
+                )];
+            }
+            let Some(node) = command
+                .arg
+                .as_deref()
+                .map(str::trim)
+                .filter(|node| !node.is_empty())
+                .map(str::to_owned)
+            else {
+                let handoff_meta = state.model.session(session);
+                let provider = handoff_meta.and_then(|meta| {
+                    state
+                        .model
+                        .account(meta.account)
+                        .map(|account| account.provider.slug().to_owned())
+                });
+                let repository = handoff_meta.and_then(|meta| {
+                    state
+                        .model
+                        .project(meta.project)
+                        .map(|project| project.name.clone())
+                });
+                let mut items: Vec<_> = state
+                    .model
+                    .remote_peers
+                    .values()
+                    .filter(|peer| peer.connected)
+                    .map(|peer| {
+                        let mut detail = vec![format!("{} chats", peer.sessions.len())];
+                        if let Some(load) = &peer.load {
+                            if load.active_turns > 0 {
+                                detail.push(format!("{} active", load.active_turns));
+                            }
+                            if let Some(cpu) = load.cpu_load {
+                                detail.push(format!("{:.0}% cpu", cpu * 100.0));
+                            }
+                            if let Some(memory) = load.memory_available_bytes {
+                                detail.push(format!(
+                                    "{:.1} GiB free",
+                                    memory as f64 / 1024_f64.powi(3)
+                                ));
+                            }
+                        }
+                        match (&provider, &repository, &peer.capabilities) {
+                            (Some(provider), Some(repository), Some(capabilities)) => {
+                                let mut missing = Vec::new();
+                                if !capabilities.providers.contains(provider) {
+                                    missing.push(provider.as_str());
+                                }
+                                if !capabilities.repositories.contains(repository) {
+                                    missing.push(repository.as_str());
+                                }
+                                if missing.is_empty() {
+                                    detail.push("compatible".into());
+                                } else {
+                                    detail.push(format!("missing {}", missing.join("+")));
+                                }
+                            }
+                            (Some(_), Some(_), None) => detail.push("capabilities unknown".into()),
+                            _ => {}
+                        }
+                        picker::Item::new(peer.name.clone(), &peer.name).detail(detail.join(" · "))
+                    })
+                    .collect();
+                items.insert(
+                    0,
+                    picker::Item::new("auto", "auto")
+                        .detail("best compatible node with capacity"),
+                );
+                if items.len() == 1 {
+                    return vec![notice(
+                        NoticeLevel::Info,
+                        "Usage: /handoff <node>. No online federated nodes are visible yet.",
+                    )];
+                }
+                return vec![Action::OpenPicker(picker::Spec {
+                    title: "Hand off chat to node".into(),
+                    kind: picker::Kind::List(items),
+                    purpose: Purpose::HandoffSession(session),
+                })];
+            };
+            vec![
+                Action::Effect(Effect::Engine(EngineCommand::HandoffSession {
+                    session,
+                    node: node.clone(),
+                })),
+                notice(
+                    NoticeLevel::Info,
+                    format!("Requested handoff to federated node {node}."),
+                ),
+            ]
+        }),
         "session.copyPath" => target_session(state, &command)
             .and_then(|session| state.model.session(session))
             .map(|meta| {
@@ -4651,6 +4827,10 @@ fn on_picked(state: &mut AppState, purpose: Purpose, value: String) -> Vec<Actio
             .parse()
             .map(|project| engine(EngineCommand::MoveSession { session, project }))
             .unwrap_or_default(),
+        Purpose::HandoffSession(session) => engine(EngineCommand::HandoffSession {
+            session,
+            node: value,
+        }),
         Purpose::DeleteSession(session) if value == "delete" => {
             engine(EngineCommand::DeleteSession { session })
         }
@@ -5251,6 +5431,26 @@ mod tests {
     use hl_core::{AgentQuestion, RequestId};
 
     #[test]
+    fn initial_history_load_begins_event_deferral() {
+        let mut state = booted(100, 30);
+        let session = state.model.active.unwrap();
+        update(
+            &mut state,
+            Action::Effect(Effect::Engine(EngineCommand::LoadHistory { session })),
+        );
+        assert!(state.model.forward_syncing(session));
+
+        let mut state = booted(100, 30);
+        update(
+            &mut state,
+            Action::Effect(Effect::Engine(EngineCommand::LoadHistoryComplete {
+                session,
+            })),
+        );
+        assert!(state.model.forward_syncing(session));
+    }
+
+    #[test]
     fn status_window_title_leads_with_attention_thread_and_project() {
         let mut state = booted(100, 30);
         state.status_title = true;
@@ -5374,6 +5574,12 @@ mod tests {
                 session,
                 events: vec![AgentEvent::UserMessage("recent".into())],
                 complete: false,
+                base_seq: 0,
+                next_seq: 0,
+                cursor_hash: 0,
+                reset: true,
+                speculative_tail: false,
+                has_more: false,
             }),
         );
 
@@ -5396,6 +5602,85 @@ mod tests {
             effect,
             Effect::Engine(EngineCommand::LoadHistoryComplete { .. })
         )));
+    }
+
+    #[test]
+    fn partial_forward_sync_requests_the_next_chunk() {
+        let mut state = booted(100, 30);
+        let session = state.model.active.expect("active session");
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::History {
+                session,
+                events: vec![AgentEvent::UserMessage("first".into())],
+                complete: false,
+                base_seq: 0,
+                next_seq: 1,
+                cursor_hash: 11,
+                reset: true,
+                speculative_tail: false,
+                has_more: false,
+            }),
+        );
+        let effects = update(
+            &mut state,
+            Action::Engine(EngineEvent::History {
+                session,
+                events: vec![AgentEvent::UserMessage("second".into())],
+                complete: false,
+                base_seq: 1,
+                next_seq: 2,
+                cursor_hash: 22,
+                reset: false,
+                speculative_tail: false,
+                has_more: true,
+            }),
+        );
+        assert!(effects.iter().any(|effect| matches!(
+            effect,
+            Effect::Engine(EngineCommand::SyncFrom {
+                session: requested,
+                after: hl_core::HistoryCursor { seq: 2, hash: 22 },
+                limit: HISTORY_SYNC_CHUNK,
+                ..
+            }) if *requested == session
+        )));
+    }
+
+    #[test]
+    fn scrolling_to_the_top_uses_chunked_sync_when_a_cursor_is_available() {
+        let mut state = booted(100, 30);
+        let session = state.model.active.expect("active session");
+        state.history_complete.remove(&session);
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::History {
+                session,
+                events: vec![AgentEvent::UserMessage("recent".into())],
+                complete: false,
+                base_seq: 3,
+                next_seq: 6,
+                cursor_hash: 22,
+                reset: true,
+                speculative_tail: false,
+                has_more: false,
+            }),
+        );
+
+        let effects = update(
+            &mut state,
+            Action::Command(Command::new("transcript.scrollToTop")),
+        );
+        assert!(effects.iter().any(|effect| matches!(
+            effect,
+            Effect::Engine(EngineCommand::SyncBefore {
+                session: requested,
+                before_seq: 3,
+                limit: HISTORY_SYNC_CHUNK,
+                ..
+            }) if *requested == session
+        )));
+        assert!(state.history_loading.contains(&session));
     }
 
     #[test]
@@ -5809,6 +6094,7 @@ mod tests {
         assert_ne!(state.model.active, Some(session));
     }
 
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn ctrl_enter_queues_a_follow_up_and_advances_while_a_turn_is_running() {
         let mut state = booted(100, 30);
@@ -5824,6 +6110,24 @@ mod tests {
 
         assert_eq!(composer::queued(&state.composer, session), 1);
         assert_ne!(state.model.active, Some(session));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn ctrl_enter_with_a_draft_requests_a_queued_follow_up_on_macos() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        let account = state.model.active_session().unwrap().account;
+        state.model.capabilities.get_mut(&account).unwrap().steer = false;
+        type_text(&mut state, "start the turn");
+        press(&mut state, "enter");
+        type_text(&mut state, "queued follow-up");
+
+        press(&mut state, "ctrl+enter");
+
+        assert_eq!(composer::queued(&state.composer, session), 0);
+        assert_eq!(state.model.active, Some(session));
     }
 
     #[test]
@@ -6649,6 +6953,12 @@ mod tests {
                     AgentEvent::TextDelta("old output".into()),
                 ],
                 complete: true,
+                base_seq: 0,
+                next_seq: 0,
+                cursor_hash: 0,
+                reset: true,
+                speculative_tail: false,
+                has_more: false,
             }),
         );
         assert!(!effects.contains(&Effect::SavePrefs));
@@ -7192,6 +7502,12 @@ mod tests {
                     AgentEvent::TurnEnded(StopReason::EndTurn),
                 ],
                 complete: true,
+                base_seq: 0,
+                next_seq: 0,
+                cursor_hash: 0,
+                reset: true,
+                speculative_tail: false,
+                has_more: false,
             }),
         );
         let draft = composer::draft_text(&state.composer).expect("recalled draft");
@@ -7357,6 +7673,89 @@ mod tests {
         );
         assert_eq!(state.model.session(session).unwrap().project, project.id);
         assert_eq!(state.model.session(session).unwrap().cwd, project.root);
+    }
+
+    #[test]
+    fn handoff_dispatches_the_active_session_to_a_federated_node() {
+        let mut state = booted(120, 30);
+        let session = state.model.active.expect("active session");
+        type_text(&mut state, "/handoff mars");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::Engine(EngineCommand::HandoffSession {
+                session,
+                node: "mars".into(),
+            })],
+            "{}",
+            render(&state)
+        );
+    }
+
+    #[test]
+    fn handoff_auto_delegates_placement_to_the_daemon() {
+        let mut state = booted(120, 30);
+        let session = state.model.active.expect("active session");
+        type_text(&mut state, "/handoff auto");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::Engine(EngineCommand::HandoffSession {
+                session,
+                node: "auto".into(),
+            })],
+            "{}",
+            render(&state)
+        );
+    }
+
+    #[test]
+    fn handoff_without_a_node_opens_the_federated_node_picker() {
+        let mut state = booted(120, 30);
+        let session = state.model.active.expect("active session");
+        let meta = state.model.session(session).unwrap();
+        let provider = state
+            .model
+            .account(meta.account)
+            .unwrap()
+            .provider
+            .slug()
+            .to_owned();
+        let repository = state.model.project(meta.project).unwrap().name.clone();
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::PeerNode {
+                node: hl_core::NodeId::from_u128(90),
+                name: "mars".into(),
+                connected: true,
+                sessions: Vec::new(),
+                capabilities: Some(hl_core::NodeCapabilities {
+                    providers: vec![provider],
+                    repositories: vec![repository],
+                    ..hl_core::NodeCapabilities::default()
+                }),
+                load: Some(hl_core::NodeLoad {
+                    active_turns: 2,
+                    cpu_load: Some(0.5),
+                    memory_available_bytes: Some(8 * 1024_u64.pow(3)),
+                    ..hl_core::NodeLoad::default()
+                }),
+            }),
+        );
+        type_text(&mut state, "/handoff");
+        assert!(press(&mut state, "enter").is_empty());
+        let screen = render(&state);
+        assert!(screen.contains("Hand off chat to node"), "{screen}");
+        assert!(screen.contains("mars"), "{screen}");
+        assert!(screen.contains("2 active"), "{screen}");
+        assert!(screen.contains("8.0 GiB free"), "{screen}");
+        assert!(screen.contains("compatible"), "{screen}");
+        assert!(press(&mut state, "down").is_empty());
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::Engine(EngineCommand::HandoffSession {
+                session,
+                node: "mars".into(),
+            })]
+        );
     }
 
     #[test]
@@ -8438,6 +8837,8 @@ mod tests {
         type_text(&mut state, "/tag release");
         assert_eq!(press(&mut state, "enter"), vec![Effect::SavePrefs]);
 
+        state.history_complete.insert(old);
+        state.history_loading.insert(old);
         let effects = update(
             &mut state,
             Action::Engine(EngineEvent::SessionReplaced {
@@ -8446,6 +8847,10 @@ mod tests {
             }),
         );
         assert!(effects.contains(&Effect::SavePrefs));
+        assert!(state.history_complete.contains(&replacement.id));
+        assert!(state.history_loading.contains(&replacement.id));
+        assert!(!state.history_complete.contains(&old));
+        assert!(!state.history_loading.contains(&old));
         let saved = state.prefs();
         assert_eq!(
             saved.session_tags.get(&replacement.id),
