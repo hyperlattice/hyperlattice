@@ -599,7 +599,6 @@ struct JournalHeader {
     head_hash: u64,
     boundary_hash: u64,
     open_turn: bool,
-    newline: bool,
     scan_complete: bool,
 }
 
@@ -653,9 +652,7 @@ fn encode_journal_header(header: JournalHeader) -> [u8; JOURNAL_HEADER_BYTES] {
     put_journal_u64(&mut bytes, 24, header.index_offset);
     put_journal_u64(&mut bytes, 32, header.head_hash);
     put_journal_u64(&mut bytes, 40, header.boundary_hash);
-    bytes[48] = u8::from(header.open_turn)
-        | (u8::from(header.newline) << 1)
-        | (u8::from(header.scan_complete) << 2);
+    bytes[48] = u8::from(header.open_turn) | (u8::from(header.scan_complete) << 1);
     bytes
 }
 
@@ -671,8 +668,7 @@ fn decode_journal_header(bytes: &[u8; JOURNAL_HEADER_BYTES]) -> Option<JournalHe
         head_hash: journal_u64(bytes, 32),
         boundary_hash: journal_u64(bytes, 40),
         open_turn: flags & 1 != 0,
-        newline: flags & 2 != 0,
-        scan_complete: flags & 4 != 0,
+        scan_complete: flags & 2 != 0,
     })
 }
 
@@ -1080,7 +1076,6 @@ fn rebuild_journal(
             head_hash,
             boundary_hash,
             open_turn,
-            newline: true,
             scan_complete,
         },
     )
@@ -1100,7 +1095,7 @@ fn update_journal_incrementally(
     target_event_count: Option<u64>,
 ) -> Result<Option<JournalImage>, String> {
     let count = image.header.event_count;
-    if target_event_count.is_some_and(|target| target <= count) {
+    if target_event_count.is_some_and(|target| target < count) {
         return Ok(Some(image));
     }
     let event_limit = target_event_count
@@ -1243,7 +1238,6 @@ fn update_journal_incrementally(
             head_hash,
             boundary_hash,
             open_turn: builder.open_turn,
-            newline: true,
             scan_complete,
         },
     )
@@ -1297,19 +1291,20 @@ fn ensure_journal(
         && journal_prefix_valid(path, image.header)
     {
         if length == image.header.parsed_offset
-            || target_event_count.is_some_and(|target| target <= image.header.event_count)
+            || target_event_count.is_some_and(|target| target < image.header.event_count)
         {
             return Ok(Some((cache, image)));
         }
+        let refresh_target = target_event_count.map(|target| {
+            if target == image.header.event_count {
+                target.saturating_add(1)
+            } else {
+                target
+            }
+        });
         if length > image.header.parsed_offset
-            && image.header.newline
-            && let Some(updated) = update_journal_incrementally(
-                source,
-                &cache,
-                image,
-                tool_content,
-                target_event_count,
-            )?
+            && let Some(updated) =
+                update_journal_incrementally(source, &cache, image, tool_content, refresh_target)?
         {
             return Ok(Some((cache, updated)));
         }
@@ -1420,7 +1415,12 @@ fn load_cached_page_impl(
     } else {
         total
     };
-    let (start, end) = (base_seq as usize, end_seq as usize);
+    let start_seq = if reset && limit > 0 {
+        end_seq.saturating_sub(limit)
+    } else {
+        base_seq
+    };
+    let (start, end) = (start_seq as usize, end_seq as usize);
     let Some(events) = read_journal_events(&cache, &image, start, end) else {
         return direct_history_page(source, tool_content);
     };
@@ -1432,7 +1432,7 @@ fn load_cached_page_impl(
     let has_more =
         valid_after && (end_seq < total || (!events.is_empty() && !image.header.scan_complete));
     Ok(HistoryPage {
-        base_seq,
+        base_seq: start_seq,
         events,
         next_seq: cursor.seq,
         cursor_hash: cursor.hash,
@@ -1835,7 +1835,7 @@ pub fn count_matches_cached(
     if truncate_turn.is_some() {
         return Ok(direct_count(load_cached_complete(
             source,
-            &cache_root.join("history-events-complete"),
+            &cache_root.join("history-events"),
             true,
         )?));
     }
@@ -1857,11 +1857,11 @@ pub fn count_matches_cached(
         return Ok(matches);
     }
     if ascii_file_may_contain(path, &fold_search_text(query)) == Some(false)
-        && !cached_events_fresh(source, &cache_root.join("history-events-complete"), true)
+        && !cached_events_fresh(source, &cache_root.join("history-events"), true)
     {
         return Ok(0);
     }
-    let event_cache_dir = cache_root.join("history-events-complete");
+    let event_cache_dir = cache_root.join("history-events");
     let events = if cached_events_fresh(source, &event_cache_dir, true) {
         load_cached_complete(source, &event_cache_dir, true)?
     } else {
@@ -3569,6 +3569,48 @@ mod tests {
     }
 
     #[test]
+    fn exact_chunk_boundaries_still_refresh_appended_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let transcript = dir.path().join("chat.jsonl");
+        std::fs::write(&transcript, codex_turn(0)).unwrap();
+        let source = Source::Codex(transcript.clone());
+        let cache_dir = dir.path().join("cache");
+        let first = load_cached_page(&source, &cache_dir, true, None).unwrap();
+        let first_cursor = HistoryCursor {
+            seq: first.next_seq,
+            hash: first.cursor_hash,
+        };
+
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&transcript)
+            .unwrap();
+        write!(file, "{}", codex_turn(1)).unwrap();
+        drop(file);
+        let second = load_cached_page(&source, &cache_dir, true, Some(first_cursor)).unwrap();
+        let second_cursor = HistoryCursor {
+            seq: second.next_seq,
+            hash: second.cursor_hash,
+        };
+        let turn_events = second_cursor.seq - first_cursor.seq;
+
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&transcript)
+            .unwrap();
+        write!(file, "{}", codex_turn(2)).unwrap();
+        drop(file);
+        let chunk =
+            load_cached_forward_page(&source, &cache_dir, true, first_cursor, turn_events as u32)
+                .unwrap();
+        assert_eq!(chunk.next_seq, second_cursor.seq);
+        assert_eq!(chunk.events.len(), turn_events as usize);
+        assert!(!chunk.speculative_tail);
+        assert!(chunk.has_more);
+    }
+
+    #[test]
     fn cached_pages_reset_when_the_cursor_no_longer_matches() {
         let dir = tempfile::tempdir().unwrap();
         let transcript = dir.path().join("chat.jsonl");
@@ -3591,6 +3633,34 @@ mod tests {
         assert!(second.reset);
         assert_eq!(second.base_seq, 0);
         assert_eq!(second.events, load_complete(&source, true).unwrap());
+    }
+
+    #[test]
+    fn limited_forward_resets_only_read_the_current_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let transcript = dir.path().join("chat.jsonl");
+        std::fs::write(&transcript, codex_turn(0)).unwrap();
+        let source = Source::Codex(transcript.clone());
+        let cache_dir = dir.path().join("cache");
+        let first = load_cached_page(&source, &cache_dir, true, None).unwrap();
+        let rewritten = (1..8).map(codex_turn).collect::<String>();
+        std::fs::write(&transcript, rewritten).unwrap();
+
+        let page = load_cached_forward_page(
+            &source,
+            &cache_dir,
+            true,
+            HistoryCursor {
+                seq: first.next_seq,
+                hash: first.cursor_hash,
+            },
+            4,
+        )
+        .unwrap();
+        assert!(page.reset);
+        assert_eq!(page.base_seq + 4, page.next_seq);
+        assert!(page.events.len() <= 5);
+        assert!(page.events.len() < load_complete(&source, true).unwrap().len());
     }
 
     #[test]

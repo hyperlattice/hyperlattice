@@ -1795,11 +1795,7 @@ impl Live {
         {
             Some((Some(source), cutoff)) => {
                 let cutoff = truncate_turn.or(cutoff);
-                let cache_dir = self.data.join(if complete {
-                    "history-events-complete"
-                } else {
-                    "history-events"
-                });
+                let cache_dir = self.data.join("history-events");
                 self.tasks.spawn(async move {
                     let result = tokio::task::spawn_blocking(move || {
                         let cache_fresh =
@@ -1914,7 +1910,7 @@ impl Live {
                 Some((session, entry.source.clone(), entry.history_cutoff))
             })
             .collect();
-        let cache_dir = self.data.join("history-events-complete");
+        let cache_dir = self.data.join("history-events");
         let events = self.events.clone();
         self.tasks.spawn(async move {
             tokio::task::spawn_blocking(move || {
@@ -2890,7 +2886,10 @@ impl Live {
                         session,
                         events: page.events,
                         complete: complete
-                            || (!page.reset && page.base_seq == 0 && page.cursor_hash != 0),
+                            || (!page.reset
+                                && !page.has_more
+                                && page.base_seq == 0
+                                && page.cursor_hash != 0),
                         base_seq: page.base_seq,
                         next_seq: page.next_seq,
                         cursor_hash: page.cursor_hash,
@@ -3581,6 +3580,36 @@ mod tests {
             events.try_recv(),
             Ok(EngineEvent::HistoryError { session: got, error })
                 if got == session && error == "read failed"
+        ));
+    }
+
+    #[tokio::test]
+    async fn partial_forward_history_from_the_beginning_is_not_complete() {
+        let (_data, mut live, mut events, _notices) =
+            test_live(mock_connector(Vec::new(), |_, _| async move {}));
+        let session = SessionId::from_u128(1);
+        live.history_generation.insert(session, 1);
+        live.complete(Job::History(
+            session,
+            1,
+            Ok(history::HistoryPage {
+                base_seq: 0,
+                events: vec![AgentEvent::UserMessage("first".into())],
+                next_seq: 1,
+                cursor_hash: 11,
+                reset: false,
+                speculative_tail: false,
+                has_more: true,
+            }),
+            false,
+        ));
+        assert!(matches!(
+            events.try_recv(),
+            Ok(EngineEvent::History {
+                complete: false,
+                has_more: true,
+                ..
+            })
         ));
     }
 
