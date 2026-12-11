@@ -755,20 +755,28 @@ async fn run_cli(mut args: Args) -> Result<()> {
         && std::env::var_os("HYPERLATTICE_HOME").is_none();
     let explicit_config_path = args.config_dir.is_some() || args.home.is_some();
     let explicit_data_path = args.data_dir.is_some() || args.home.is_some();
-    let daemon_connect_node = match &args.command {
+    let daemon_connect = match &args.command {
         Some(CliCommand::Daemon {
-            command: DaemonCommand::Connect { node },
-        }) => Some(node.clone()),
+            command: DaemonCommand::Connect { node, placement },
+        }) => Some((node.clone(), placement.clone())),
         _ => None,
     };
-    if let Some(node) = daemon_connect_node {
+    if let Some((node, placement)) = daemon_connect {
         let paths = Paths::resolve(
             args.config_dir.clone(),
             args.data_dir.clone(),
             args.home.clone(),
         )?;
         args.engine_server = Some(if let Some(node) = node {
-            daemon::remote_node_endpoint(&paths, &node)
+            if node == "auto" {
+                daemon::choose_node_endpoint(&paths, adopt_defaults, &placement)
+                    .await?
+                    .endpoint
+            } else if placement.is_default() {
+                daemon::remote_node_endpoint(&paths, &node)
+            } else {
+                return Err(eyre!("placement constraints require --node auto"));
+            }
         } else {
             daemon::connect_or_start(&paths, adopt_defaults).await?
         });

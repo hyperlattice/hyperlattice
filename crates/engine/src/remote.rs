@@ -1,16 +1,20 @@
 use crate::EngineHandle;
 use crate::live::{self, LiveOptions};
 use eyre::{Context as _, Result, bail, eyre};
-use hl_core::{EngineCommand, EngineEvent, NodeId, Notice, NoticeLevel};
+use hl_core::{
+    AccountId, AgentEvent, EngineCommand, EngineEvent, NodeCapabilities, NodeId, NodeLoad,
+    NodeSessionSummary, Notice, NoticeLevel, ProjectId, ProviderId, SessionId, SessionMeta,
+    SessionStatus, UsageState,
+};
 use hl_transport::{Transport, open_transport, ssh_command, ssh_remote_address};
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::tcp::OwnedWriteHalf;
@@ -18,7 +22,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, Semaphore, broadcast, mpsc};
 use uuid::Uuid;
 
-pub const REMOTE_ENGINE_PROTOCOL: u16 = 2;
+pub const REMOTE_ENGINE_PROTOCOL: u16 = 5;
 pub const MAX_REMOTE_FRAME: usize = 96 * 1024 * 1024;
 pub const DEFAULT_REMOTE_ENGINE_PORT: u16 = 7412;
 const FRAME_COMPRESSED_LZ4: u32 = 1 << 31;
@@ -27,12 +31,13 @@ const FRAME_FLAGS: u32 = FRAME_COMPRESSED_LZ4 | FRAME_COMPRESSED_ZSTD;
 const COMPRESSION_THRESHOLD: usize = 256;
 const ZSTD_COMPRESSION_THRESHOLD: usize = 4096;
 const JOURNAL_EVENT_LIMIT: usize = 4096;
-const JOURNAL_BYTE_LIMIT: usize = 32 * 1024 * 1024;
+const JOURNAL_BYTE_LIMIT: usize = 16 * 1024 * 1024;
 const JOURNAL_COMPACT_BYTES: u64 = (JOURNAL_BYTE_LIMIT * 2) as u64;
 const JOURNAL_MAGIC: &[u8; 8] = b"HLENJRN1";
 const JOURNAL_WRITE_BATCH_BYTES: usize = 64 * 1024;
 const CLIENT_QUEUE: usize = 4096;
-const CLIENT_QUEUE_BYTES: usize = 32 * 1024 * 1024;
+const CLIENT_QUEUE_BYTES: usize = 8 * 1024 * 1024;
+const EVENT_COALESCE_LIMIT: usize = 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(4);
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(12);
@@ -79,6 +84,9 @@ pub enum EngineServerFrame {
         node: NodeId,
         node_name: String,
         latest_seq: u64,
+        capabilities: NodeCapabilities,
+        load: NodeLoad,
+        sessions: Vec<NodeSessionSummary>,
     },
     Event {
         seq: u64,
@@ -101,6 +109,9 @@ enum EngineServerFrameRef<'a> {
         node: NodeId,
         node_name: &'a str,
         latest_seq: u64,
+        capabilities: &'a NodeCapabilities,
+        load: &'a NodeLoad,
+        sessions: &'a [NodeSessionSummary],
     },
     Event {
         seq: u64,
@@ -153,6 +164,23 @@ pub struct DaemonPeer {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DaemonPeerStatus {
+    pub name: String,
+    pub endpoint: String,
+    pub node: Option<NodeId>,
+    pub node_name: Option<String>,
+    pub connected: bool,
+    #[serde(default)]
+    pub capabilities: Option<NodeCapabilities>,
+    #[serde(default)]
+    pub load: Option<NodeLoad>,
+    #[serde(default)]
+    pub sessions: Vec<NodeSessionSummary>,
+    pub checked: chrono::DateTime<chrono::Utc>,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct DaemonIdentity {
     node: NodeId,
     token: String,
@@ -168,6 +196,15 @@ pub fn daemon_log(root: &Path) -> PathBuf {
 
 pub fn daemon_peers_file(root: &Path) -> PathBuf {
     root.join("peers.json")
+}
+
+pub fn daemon_peer_status_file(root: &Path) -> PathBuf {
+    root.join("peers.status.json")
+}
+
+pub fn read_daemon_peer_status(root: &Path) -> Vec<DaemonPeerStatus> {
+    serde_json::from_slice(&std::fs::read(daemon_peer_status_file(root)).unwrap_or_default())
+        .unwrap_or_default()
 }
 
 fn read_daemon_peers_result(root: &Path) -> Result<Vec<DaemonPeer>> {
@@ -188,6 +225,7 @@ pub fn read_daemon_peers(root: &Path) -> Vec<DaemonPeer> {
 }
 
 pub fn write_daemon_peers(root: &Path, peers: &[DaemonPeer]) -> Result<()> {
+    std::fs::create_dir_all(root)?;
     write_json_private(&daemon_peers_file(root), &peers)
 }
 
@@ -592,6 +630,194 @@ impl Journal {
     }
 }
 
+fn executable_in_path(binary: &str) -> bool {
+    std::env::var_os("PATH").is_some_and(|path| {
+        std::env::split_paths(&path).any(|directory| {
+            let executable = directory.join(binary);
+            executable.is_file() || directory.join(format!("{binary}.exe")).is_file()
+        })
+    })
+}
+
+fn installed_providers() -> Vec<String> {
+    let mut providers: Vec<_> = ProviderId::ALL
+        .into_iter()
+        .filter(|provider| {
+            provider
+                .cli_binaries()
+                .iter()
+                .any(|binary| executable_in_path(binary))
+        })
+        .map(|provider| provider.slug().to_owned())
+        .collect();
+    providers.sort();
+    providers.dedup();
+    providers
+}
+
+fn local_capabilities() -> NodeCapabilities {
+    NodeCapabilities {
+        os: std::env::consts::OS.into(),
+        arch: std::env::consts::ARCH.into(),
+        tags: Vec::new(),
+        repositories: Vec::new(),
+        providers: Vec::new(),
+        max_concurrency: std::thread::available_parallelism()
+            .map(|parallelism| parallelism.get().saturating_mul(4))
+            .unwrap_or(4),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn system_cpu_load() -> Option<f32> {
+    let load = std::fs::read_to_string("/proc/loadavg").ok()?;
+    let one_minute = load.split_whitespace().next()?.parse::<f32>().ok()?;
+    let cpus = std::thread::available_parallelism()
+        .map(|parallelism| parallelism.get() as f32)
+        .unwrap_or(1.0);
+    Some((one_minute / cpus).clamp(0.0, 1.0))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn system_cpu_load() -> Option<f32> {
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn system_memory_available_bytes() -> Option<u64> {
+    let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let kib = meminfo
+        .lines()
+        .find_map(|line| line.strip_prefix("MemAvailable:"))?
+        .split_whitespace()
+        .next()?
+        .parse::<u64>()
+        .ok()?;
+    Some(kib.saturating_mul(1024))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn system_memory_available_bytes() -> Option<u64> {
+    None
+}
+
+fn superseded_by_next(current: &EngineEvent, next: &EngineEvent) -> bool {
+    match (current, next) {
+        (
+            EngineEvent::TokenUsage { session: first, .. },
+            EngineEvent::TokenUsage {
+                session: second, ..
+            },
+        )
+        | (
+            EngineEvent::SessionStatus { session: first, .. },
+            EngineEvent::SessionStatus {
+                session: second, ..
+            },
+        )
+        | (
+            EngineEvent::SessionConfig { session: first, .. },
+            EngineEvent::SessionConfig {
+                session: second, ..
+            },
+        )
+        | (
+            EngineEvent::SessionGoal { session: first, .. },
+            EngineEvent::SessionGoal {
+                session: second, ..
+            },
+        )
+        | (
+            EngineEvent::PromptCommands { session: first, .. },
+            EngineEvent::PromptCommands {
+                session: second, ..
+            },
+        ) => first == second,
+        (
+            EngineEvent::Capabilities { account: first, .. },
+            EngineEvent::Capabilities {
+                account: second, ..
+            },
+        )
+        | (
+            EngineEvent::Usage { account: first, .. },
+            EngineEvent::Usage {
+                account: second, ..
+            },
+        )
+        | (
+            EngineEvent::TokenSpend { account: first, .. },
+            EngineEvent::TokenSpend {
+                account: second, ..
+            },
+        )
+        | (
+            EngineEvent::McpStatus { account: first, .. },
+            EngineEvent::McpStatus {
+                account: second, ..
+            },
+        ) => first == second,
+        _ => false,
+    }
+}
+
+fn usage_headroom(state: &UsageState) -> f32 {
+    let windows = state.windows();
+    if windows.is_empty() {
+        return match state {
+            UsageState::SignedOut => 0.0,
+            _ => 50.0,
+        };
+    }
+    windows
+        .iter()
+        .map(|window| (100.0_f32 - window.used_pct).clamp(0.0, 100.0))
+        .fold(100.0, f32::min)
+}
+
+fn delta_event(event: &EngineEvent) -> Option<(SessionId, bool, &str)> {
+    match event {
+        EngineEvent::Agent {
+            session,
+            event: AgentEvent::TextDelta(text),
+        } => Some((*session, true, text)),
+        EngineEvent::Agent {
+            session,
+            event: AgentEvent::ThoughtDelta(text),
+        } => Some((*session, false, text)),
+        _ => None,
+    }
+}
+
+fn coalesce_delta_events(current: &mut EngineEvent, next: &EngineEvent) -> bool {
+    let compatible = match (delta_event(current), delta_event(next)) {
+        (Some((session, kind, text)), Some((next_session, next_kind, next_text))) => {
+            session == next_session
+                && kind == next_kind
+                && text.len().saturating_add(next_text.len()) <= 64 * 1024
+        }
+        _ => false,
+    };
+    if !compatible {
+        return false;
+    }
+    let Some((_, _, next_text)) = delta_event(next) else {
+        return false;
+    };
+    match current {
+        EngineEvent::Agent {
+            event: AgentEvent::TextDelta(text),
+            ..
+        } => text.push_str(next_text),
+        EngineEvent::Agent {
+            event: AgentEvent::ThoughtDelta(text),
+            ..
+        } => text.push_str(next_text),
+        _ => return false,
+    }
+    true
+}
+
 struct Hub {
     token: String,
     node: NodeId,
@@ -601,12 +827,101 @@ struct Hub {
     broadcast: broadcast::Sender<u64>,
     commands: mpsc::UnboundedSender<EngineCommand>,
     processed_commands: RwLock<HashMap<String, u64>>,
+    capabilities: RwLock<NodeCapabilities>,
+    session_status: RwLock<HashMap<SessionId, SessionStatus>>,
+    sessions: RwLock<HashSet<SessionId>>,
+    session_meta: RwLock<HashMap<SessionId, SessionMeta>>,
+    accounts: RwLock<HashMap<AccountId, String>>,
+    usage: RwLock<HashMap<AccountId, UsageState>>,
+    projects: RwLock<HashMap<ProjectId, String>>,
     shutdown: Notify,
     stopped: AtomicBool,
 }
 
 impl Hub {
     fn append_event(&self, seq: u64, event: &EngineEvent) -> Result<()> {
+        match event {
+            EngineEvent::Snapshot(snapshot) => {
+                *self.sessions.write().unwrap() =
+                    snapshot.sessions.iter().map(|session| session.id).collect();
+                *self.session_meta.write().unwrap() = snapshot
+                    .sessions
+                    .iter()
+                    .map(|session| (session.id, session.clone()))
+                    .collect();
+                *self.accounts.write().unwrap() = snapshot
+                    .accounts
+                    .iter()
+                    .map(|account| (account.id, account.provider.slug().to_owned()))
+                    .collect();
+                *self.projects.write().unwrap() = snapshot
+                    .projects
+                    .iter()
+                    .map(|project| (project.id, project.name.clone()))
+                    .collect();
+                *self.usage.write().unwrap() = snapshot.usage.iter().cloned().collect();
+                self.refresh_capabilities();
+            }
+            EngineEvent::AccountUpserted(account) => {
+                self.accounts
+                    .write()
+                    .unwrap()
+                    .insert(account.id, account.provider.slug().to_owned());
+                self.refresh_capabilities();
+            }
+            EngineEvent::AccountRemoved(account) => {
+                self.accounts.write().unwrap().remove(account);
+                self.usage.write().unwrap().remove(account);
+                self.refresh_capabilities();
+            }
+            EngineEvent::ProjectUpserted(project) => {
+                self.projects
+                    .write()
+                    .unwrap()
+                    .insert(project.id, project.name.clone());
+                self.refresh_capabilities();
+            }
+            EngineEvent::ProjectRemoved(project) => {
+                self.projects.write().unwrap().remove(project);
+                self.refresh_capabilities();
+            }
+            EngineEvent::Usage { account, state } => {
+                self.usage.write().unwrap().insert(*account, state.clone());
+            }
+            EngineEvent::SessionUpserted(session) => {
+                self.sessions.write().unwrap().insert(session.id);
+                self.session_meta
+                    .write()
+                    .unwrap()
+                    .insert(session.id, session.clone());
+            }
+            EngineEvent::SessionStatus { session, status } => {
+                self.session_status
+                    .write()
+                    .unwrap()
+                    .insert(*session, *status);
+            }
+            EngineEvent::SessionRemoved(session) => {
+                self.session_status.write().unwrap().remove(session);
+                self.sessions.write().unwrap().remove(session);
+                self.session_meta.write().unwrap().remove(session);
+            }
+            EngineEvent::SessionReplaced { old, new } => {
+                let mut statuses = self.session_status.write().unwrap();
+                if statuses.remove(old).is_some() {
+                    statuses.insert(new.id, SessionStatus::Idle);
+                }
+                drop(statuses);
+                let mut sessions = self.sessions.write().unwrap();
+                sessions.remove(old);
+                sessions.insert(new.id);
+                drop(sessions);
+                let mut metas = self.session_meta.write().unwrap();
+                metas.remove(old);
+                metas.insert(new.id, new.clone());
+            }
+            _ => {}
+        }
         let frame = Arc::new(encode_frame(&EngineServerFrameRef::Event { seq, event })?);
         let entry = Arc::new(JournalEntry { seq, frame });
         self.journal
@@ -617,10 +932,96 @@ impl Hub {
         Ok(())
     }
 
+    fn session_summaries(&self) -> Vec<NodeSessionSummary> {
+        let metas = self.session_meta.read().unwrap().clone();
+        let statuses = self.session_status.read().unwrap().clone();
+        let projects = self.projects.read().unwrap().clone();
+        let mut sessions: Vec<_> = metas
+            .values()
+            .filter(|session| !session.archived)
+            .map(|session| NodeSessionSummary {
+                session: session.id,
+                project: session.project,
+                project_name: projects
+                    .get(&session.project)
+                    .cloned()
+                    .unwrap_or_else(|| "unknown".into()),
+                title: session.title.clone(),
+                status: statuses
+                    .get(&session.id)
+                    .copied()
+                    .unwrap_or(SessionStatus::Idle),
+                updated_at: session.updated_at,
+            })
+            .collect();
+        sessions.sort_by_key(|session| std::cmp::Reverse(session.updated_at));
+        sessions.truncate(64);
+        sessions
+    }
+
+    fn refresh_capabilities(&self) {
+        let installed: HashSet<_> = installed_providers().into_iter().collect();
+        let mut providers: Vec<_> = self
+            .accounts
+            .read()
+            .unwrap()
+            .values()
+            .filter(|provider| installed.contains(*provider))
+            .cloned()
+            .collect();
+        providers.sort();
+        providers.dedup();
+        let mut repositories: Vec<_> = self.projects.read().unwrap().values().cloned().collect();
+        repositories.sort();
+        repositories.dedup();
+        let mut capabilities = self.capabilities.write().unwrap();
+        capabilities.providers = providers;
+        capabilities.repositories = repositories;
+    }
+
+    fn load(&self) -> NodeLoad {
+        let active_turns = self
+            .session_status
+            .read()
+            .unwrap()
+            .values()
+            .filter(|status| {
+                matches!(
+                    status,
+                    SessionStatus::Running | SessionStatus::WaitingPermission
+                )
+            })
+            .count();
+        let accounts = self.accounts.read().unwrap().clone();
+        let usage = self.usage.read().unwrap().clone();
+        let mut provider_headroom = std::collections::BTreeMap::new();
+        for (account, provider) in accounts {
+            let headroom = usage.get(&account).map(usage_headroom).unwrap_or(0.0);
+            provider_headroom
+                .entry(provider)
+                .and_modify(|existing: &mut f32| *existing = existing.max(headroom))
+                .or_insert(headroom);
+        }
+        NodeLoad {
+            active_turns,
+            sessions: self.sessions.read().unwrap().len(),
+            cpu_load: system_cpu_load(),
+            memory_available_bytes: system_memory_available_bytes(),
+            provider_headroom,
+        }
+    }
+
     fn replay(&self, after_seq: Option<u64>) -> (u64, Vec<Arc<JournalEntry>>) {
         let journal = self.journal.read().unwrap();
         (journal.latest_seq(), journal.replay(after_seq))
     }
+}
+
+#[derive(Default)]
+struct RemoteServerExtras {
+    journal_path: Option<PathBuf>,
+    peers: Vec<DaemonPeer>,
+    node_tags: Vec<String>,
 }
 
 pub async fn serve_remote_engine(
@@ -630,7 +1031,15 @@ pub async fn serve_remote_engine(
     node_name: String,
     engine: EngineHandle,
 ) -> Result<()> {
-    serve_remote_engine_inner(listener, token, node, node_name, engine, None, Vec::new()).await
+    serve_remote_engine_inner(
+        listener,
+        token,
+        node,
+        node_name,
+        engine,
+        RemoteServerExtras::default(),
+    )
+    .await
 }
 
 async fn serve_remote_engine_inner(
@@ -639,14 +1048,14 @@ async fn serve_remote_engine_inner(
     node: NodeId,
     node_name: String,
     engine: EngineHandle,
-    journal_path: Option<PathBuf>,
-    peers: Vec<DaemonPeer>,
+    extras: RemoteServerExtras,
 ) -> Result<()> {
-    let peers_root = journal_path
+    let peers_root = extras
+        .journal_path
         .as_deref()
         .and_then(Path::parent)
         .map(Path::to_path_buf);
-    let journal = if let Some(path) = journal_path {
+    let journal = if let Some(path) = extras.journal_path {
         Journal::load(&path)?
     } else {
         Journal::default()
@@ -662,20 +1071,49 @@ async fn serve_remote_engine_inner(
         broadcast,
         commands: engine.commands.clone(),
         processed_commands: RwLock::new(HashMap::new()),
+        capabilities: RwLock::new(NodeCapabilities {
+            tags: extras.node_tags,
+            ..local_capabilities()
+        }),
+        session_status: RwLock::new(HashMap::new()),
+        sessions: RwLock::new(HashSet::new()),
+        session_meta: RwLock::new(HashMap::new()),
+        accounts: RwLock::new(HashMap::new()),
+        usage: RwLock::new(HashMap::new()),
+        projects: RwLock::new(HashMap::new()),
         shutdown: Notify::new(),
         stopped: AtomicBool::new(false),
     });
     let forward_hub = Arc::clone(&hub);
     tokio::spawn(async move {
         let mut events = engine.events;
-        while let Some(event) = events.recv().await {
+        while let Some(mut event) = events.recv().await {
+            let mut drained = 0_usize;
+            while drained < EVENT_COALESCE_LIMIT {
+                let Ok(next) = events.try_recv() else {
+                    break;
+                };
+                drained += 1;
+                if superseded_by_next(&event, &next) {
+                    event = next;
+                    continue;
+                }
+                if coalesce_delta_events(&mut event, &next) {
+                    continue;
+                }
+                let seq = forward_hub.next_seq.fetch_add(1, Ordering::Relaxed);
+                if let Err(error) = forward_hub.append_event(seq, &event) {
+                    eprintln!("could not encode remote engine event: {error}");
+                }
+                event = next;
+            }
             let seq = forward_hub.next_seq.fetch_add(1, Ordering::Relaxed);
             if let Err(error) = forward_hub.append_event(seq, &event) {
                 eprintln!("could not encode remote engine event: {error}");
             }
         }
     });
-    spawn_peer_manager(&hub, peers, peers_root.as_deref());
+    spawn_peer_manager(&hub, extras.peers, peers_root.as_deref());
     loop {
         tokio::select! {
             accepted = listener.accept() => {
@@ -697,6 +1135,83 @@ async fn serve_remote_engine_inner(
     Ok(())
 }
 
+#[derive(Clone)]
+struct PeerStatusWriter {
+    root: PathBuf,
+    statuses: Arc<Mutex<BTreeMap<String, DaemonPeerStatus>>>,
+}
+
+fn same_observed_load(first: &NodeLoad, second: &NodeLoad) -> bool {
+    let cpu_close = match (first.cpu_load, second.cpu_load) {
+        (Some(first), Some(second)) => (first - second).abs() < 0.05,
+        (None, None) => true,
+        _ => false,
+    };
+    let memory_close = match (first.memory_available_bytes, second.memory_available_bytes) {
+        (Some(first), Some(second)) => first.abs_diff(second) < 64 * 1024 * 1024,
+        (None, None) => true,
+        _ => false,
+    };
+    first.active_turns == second.active_turns
+        && first.sessions == second.sessions
+        && cpu_close
+        && memory_close
+        && first.provider_headroom == second.provider_headroom
+}
+
+fn same_optional_load(first: &Option<NodeLoad>, second: &Option<NodeLoad>) -> bool {
+    match (first, second) {
+        (Some(first), Some(second)) => same_observed_load(first, second),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+impl PeerStatusWriter {
+    fn write(&self) {
+        let statuses: Vec<_> = self.statuses.lock().unwrap().values().cloned().collect();
+        if let Err(error) = write_json_private(&daemon_peer_status_file(&self.root), &statuses) {
+            eprintln!("could not write remote engine peer status: {error}");
+        }
+    }
+
+    fn update(&self, status: DaemonPeerStatus) {
+        let unchanged = self
+            .statuses
+            .lock()
+            .unwrap()
+            .get(&status.name)
+            .is_some_and(|previous| {
+                previous.endpoint == status.endpoint
+                    && previous.node == status.node
+                    && previous.node_name == status.node_name
+                    && previous.connected == status.connected
+                    && previous.capabilities == status.capabilities
+                    && same_optional_load(&previous.load, &status.load)
+                    && previous.sessions == status.sessions
+                    && previous.error == status.error
+                    && chrono::Utc::now()
+                        .signed_duration_since(previous.checked)
+                        .num_seconds()
+                        < 60
+            });
+        if unchanged {
+            return;
+        }
+        self.statuses
+            .lock()
+            .unwrap()
+            .insert(status.name.clone(), status);
+        self.write();
+    }
+
+    fn remove(&self, name: &str) {
+        if self.statuses.lock().unwrap().remove(name).is_some() {
+            self.write();
+        }
+    }
+}
+
 fn append_hub_event(hub: &Hub, event: EngineEvent) {
     let seq = hub.next_seq.fetch_add(1, Ordering::Relaxed);
     if let Err(error) = hub.append_event(seq, &event) {
@@ -704,22 +1219,106 @@ fn append_hub_event(hub: &Hub, event: EngineEvent) {
     }
 }
 
-fn spawn_peer_watcher(hub: Arc<Hub>, peer: DaemonPeer) -> tokio::task::JoinHandle<()> {
+struct PeerProbe {
+    node: Option<NodeId>,
+    node_name: Option<String>,
+    capabilities: Option<NodeCapabilities>,
+    load: Option<NodeLoad>,
+    sessions: Vec<NodeSessionSummary>,
+}
+
+fn peer_status(
+    peer: &DaemonPeer,
+    probe: PeerProbe,
+    connected: bool,
+    error: Option<String>,
+) -> DaemonPeerStatus {
+    DaemonPeerStatus {
+        name: peer.name.clone(),
+        endpoint: peer.endpoint.clone(),
+        node: probe.node,
+        node_name: probe.node_name,
+        connected,
+        capabilities: probe.capabilities,
+        load: probe.load,
+        sessions: probe.sessions,
+        checked: chrono::Utc::now(),
+        error,
+    }
+}
+
+fn record_peer_failure(
+    hub: &Hub,
+    peer: &DaemonPeer,
+    status: Option<&PeerStatusWriter>,
+    current: &mut Option<(NodeId, String, bool, usize)>,
+    error: String,
+) {
+    if let Some((node, name, connected, _)) = current
+        && *connected
+    {
+        append_hub_event(
+            hub,
+            EngineEvent::PeerNode {
+                node: *node,
+                name: name.clone(),
+                connected: false,
+                sessions: 0,
+            },
+        );
+        *connected = false;
+    }
+    if let Some(status) = status {
+        let (node, node_name) = current
+            .as_ref()
+            .map(|(node, name, _, _)| (Some(*node), Some(name.clone())))
+            .unwrap_or((None, None));
+        let previous = status.statuses.lock().unwrap().get(&peer.name).cloned();
+        status.update(peer_status(
+            peer,
+            PeerProbe {
+                node,
+                node_name,
+                capabilities: previous
+                    .as_ref()
+                    .and_then(|status| status.capabilities.clone()),
+                load: previous.as_ref().and_then(|status| status.load.clone()),
+                sessions: previous.map(|status| status.sessions).unwrap_or_default(),
+            },
+            false,
+            Some(error),
+        ));
+    }
+}
+
+fn spawn_peer_watcher(
+    hub: Arc<Hub>,
+    peer: DaemonPeer,
+    status: Option<PeerStatusWriter>,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let mut current: Option<(NodeId, String, bool)> = None;
+        let mut current: Option<(NodeId, String, bool, usize)> = None;
         loop {
             if hub.stopped.load(Ordering::Relaxed) {
                 return;
             }
             match ping_remote(&peer.endpoint, &peer.token).await {
                 Ok(EngineServerFrame::HelloOk {
-                    node, node_name, ..
+                    node,
+                    node_name,
+                    capabilities,
+                    load,
+                    sessions,
+                    ..
                 }) => {
-                    let changed = current
-                        .as_ref()
-                        .is_none_or(|(old_node, old_name, connected)| {
-                            *old_node != node || old_name != &node_name || !connected
-                        });
+                    let changed = current.as_ref().is_none_or(
+                        |(old_node, old_name, connected, old_sessions)| {
+                            *old_node != node
+                                || old_name != &node_name
+                                || !connected
+                                || *old_sessions != sessions.len()
+                        },
+                    );
                     if changed {
                         append_hub_event(
                             &hub,
@@ -727,26 +1326,40 @@ fn spawn_peer_watcher(hub: Arc<Hub>, peer: DaemonPeer) -> tokio::task::JoinHandl
                                 node,
                                 name: node_name.clone(),
                                 connected: true,
+                                sessions: sessions.len(),
                             },
                         );
                     }
-                    current = Some((node, node_name, true));
-                }
-                Ok(_) | Err(_) => {
-                    if let Some((node, name, connected)) = &mut current
-                        && *connected
-                    {
-                        append_hub_event(
-                            &hub,
-                            EngineEvent::PeerNode {
-                                node: *node,
-                                name: name.clone(),
-                                connected: false,
+                    current = Some((node, node_name.clone(), true, sessions.len()));
+                    if let Some(status) = &status {
+                        status.update(peer_status(
+                            &peer,
+                            PeerProbe {
+                                node: Some(node),
+                                node_name: Some(node_name),
+                                capabilities: Some(capabilities),
+                                load: Some(load),
+                                sessions,
                             },
-                        );
-                        *connected = false;
+                            true,
+                            None,
+                        ));
                     }
                 }
+                Ok(_) => record_peer_failure(
+                    &hub,
+                    &peer,
+                    status.as_ref(),
+                    &mut current,
+                    "unexpected remote engine peer response".to_owned(),
+                ),
+                Err(error) => record_peer_failure(
+                    &hub,
+                    &peer,
+                    status.as_ref(),
+                    &mut current,
+                    error.to_string(),
+                ),
             }
             tokio::select! {
                 () = tokio::time::sleep(Duration::from_secs(10)) => {}
@@ -759,15 +1372,19 @@ fn spawn_peer_watcher(hub: Arc<Hub>, peer: DaemonPeer) -> tokio::task::JoinHandl
 fn spawn_peer_manager(hub: &Arc<Hub>, initial: Vec<DaemonPeer>, root: Option<&Path>) {
     let Some(root) = root.map(Path::to_path_buf) else {
         for peer in initial {
-            spawn_peer_watcher(Arc::clone(hub), peer);
+            spawn_peer_watcher(Arc::clone(hub), peer, None);
         }
         return;
     };
     let hub = Arc::clone(hub);
     tokio::spawn(async move {
+        let status = PeerStatusWriter {
+            root: root.clone(),
+            statuses: Arc::new(Mutex::new(BTreeMap::new())),
+        };
         let mut watchers = HashMap::<String, (DaemonPeer, tokio::task::JoinHandle<()>)>::new();
         for peer in initial {
-            let handle = spawn_peer_watcher(Arc::clone(&hub), peer.clone());
+            let handle = spawn_peer_watcher(Arc::clone(&hub), peer.clone(), Some(status.clone()));
             watchers.insert(peer.name.clone(), (peer, handle));
         }
         loop {
@@ -789,6 +1406,7 @@ fn spawn_peer_manager(hub: &Arc<Hub>, initial: Vec<DaemonPeer>, root: Option<&Pa
                 let keep = desired.contains_key(name);
                 if !keep {
                     handle.abort();
+                    status.remove(name);
                 }
                 keep
             });
@@ -802,7 +1420,8 @@ fn spawn_peer_manager(hub: &Arc<Hub>, initial: Vec<DaemonPeer>, root: Option<&Pa
                 if let Some((_, handle)) = watchers.remove(&name) {
                     handle.abort();
                 }
-                let handle = spawn_peer_watcher(Arc::clone(&hub), peer.clone());
+                let handle =
+                    spawn_peer_watcher(Arc::clone(&hub), peer.clone(), Some(status.clone()));
                 watchers.insert(name, (peer, handle));
             }
         }
@@ -817,6 +1436,18 @@ fn token_matches(given: &str, expected: &str) -> bool {
         .zip(expected.iter())
         .fold(0_u8, |different, (a, b)| different | (a ^ b))
         == 0
+}
+
+fn is_expected_disconnect(error: &eyre::Error) -> bool {
+    error.downcast_ref::<std::io::Error>().is_some_and(|error| {
+        matches!(
+            error.kind(),
+            std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::ConnectionAborted
+                | std::io::ErrorKind::BrokenPipe
+                | std::io::ErrorKind::UnexpectedEof
+        )
+    })
 }
 
 async fn handle_client(stream: TcpStream, hub: Arc<Hub>) -> Result<()> {
@@ -865,9 +1496,7 @@ async fn handle_client(stream: TcpStream, hub: Arc<Hub>) -> Result<()> {
     let (control_sender, control_receiver) = mpsc::unbounded_channel();
     let (write_sender, write_receiver) = frame_queue(CLIENT_QUEUE_BYTES);
     tokio::spawn(async move {
-        if let Err(error) = write_wire_frames(writer, write_receiver).await {
-            eprintln!("remote engine socket writer error: {error}");
-        }
+        let _ = write_wire_frames(writer, write_receiver).await;
     });
     let write_hub = Arc::clone(&hub);
     tokio::spawn(async move {
@@ -880,14 +1509,18 @@ async fn handle_client(stream: TcpStream, hub: Arc<Hub>) -> Result<()> {
             control_receiver,
         )
         .await
+            && !is_expected_disconnect(&error)
         {
             eprintln!("remote engine writer error: {error}");
         }
     });
 
     loop {
-        let Some(payload) = read_frame(&mut reader).await? else {
-            return Ok(());
+        let payload = match read_frame(&mut reader).await {
+            Ok(Some(payload)) => payload,
+            Ok(None) => return Ok(()),
+            Err(error) if is_expected_disconnect(&error) => return Ok(()),
+            Err(error) => return Err(error),
         };
         match decode_frame::<EngineClientFrame>(&payload)? {
             EngineClientFrame::Command { id, command } => {
@@ -1048,6 +1681,9 @@ async fn write_client(
             node: hub.node,
             node_name: hub.node_name.clone(),
             latest_seq,
+            capabilities: hub.capabilities.read().unwrap().clone(),
+            load: hub.load(),
+            sessions: hub.session_summaries(),
         },
     )?;
     let mut written = 0;
@@ -1098,6 +1734,7 @@ pub async fn run_daemon(
     listen: ListenOptions,
     live_options: LiveOptions,
     node_name: Option<String>,
+    node_tags: Vec<String>,
 ) -> Result<()> {
     std::fs::create_dir_all(&root)
         .with_context(|| format!("could not create {}", root.display()))?;
@@ -1122,6 +1759,7 @@ pub async fn run_daemon(
         started: chrono::Utc::now(),
     };
     write_json_private(&daemon_file(&root), &file)?;
+    let _ = std::fs::remove_file(daemon_peer_status_file(&root));
     let engine = live::spawn(live_options);
     let result = serve_remote_engine_inner(
         listener,
@@ -1129,11 +1767,15 @@ pub async fn run_daemon(
         identity.node,
         node_name,
         engine,
-        Some(root.join("events.journal")),
-        read_daemon_peers(&root),
+        RemoteServerExtras {
+            journal_path: Some(root.join("events.journal")),
+            peers: read_daemon_peers(&root),
+            node_tags,
+        },
     )
     .await;
     let _ = std::fs::remove_file(daemon_file(&root));
+    let _ = std::fs::remove_file(daemon_peer_status_file(&root));
     result
 }
 
@@ -1270,7 +1912,7 @@ pub struct RemoteClientOptions {
 }
 
 enum ConnectionMessage {
-    Frame(EngineServerFrame),
+    Frame(Box<EngineServerFrame>),
     Disconnected,
 }
 
@@ -1289,7 +1931,7 @@ async fn read_connection(
         let frame = tokio::time::timeout(HEARTBEAT_TIMEOUT, read_frame(&mut reader)).await;
         let message = match frame.unwrap_or(Ok(None)) {
             Ok(Some(payload)) => match decode_frame::<EngineServerFrame>(&payload) {
-                Ok(frame) => ConnectionMessage::Frame(frame),
+                Ok(frame) => ConnectionMessage::Frame(Box::new(frame)),
                 Err(_) => ConnectionMessage::Disconnected,
             },
             Ok(None) | Err(_) => ConnectionMessage::Disconnected,
@@ -1463,20 +2105,22 @@ async fn run_remote_connection(
             }
             message = connection_inbox.recv() => {
                 match message {
-                    Some(ConnectionMessage::Frame(EngineServerFrame::Event { seq, event })) => {
-                        *after_seq = Some(after_seq.map_or(seq, |seen| seen.max(seq)));
-                        if events.send(event).is_err() {
-                            return false;
+                    Some(ConnectionMessage::Frame(frame)) => match *frame {
+                        EngineServerFrame::Event { seq, event } => {
+                            *after_seq = Some(after_seq.map_or(seq, |seen| seen.max(seq)));
+                            if events.send(event).is_err() {
+                                return false;
+                            }
                         }
-                    }
-                    Some(ConnectionMessage::Frame(EngineServerFrame::CommandAck { id })) => {
-                        unacked.remove(&id);
-                    }
-                    Some(ConnectionMessage::Frame(EngineServerFrame::Error { message })) => {
-                        notice(events, NoticeLevel::Error, format!("Remote engine error: {message}"));
-                        return true;
-                    }
-                    Some(ConnectionMessage::Frame(EngineServerFrame::HelloOk { .. } | EngineServerFrame::Ping)) => {}
+                        EngineServerFrame::CommandAck { id } => {
+                            unacked.remove(&id);
+                        }
+                        EngineServerFrame::Error { message } => {
+                            notice(events, NoticeLevel::Error, format!("Remote engine error: {message}"));
+                            return true;
+                        }
+                        EngineServerFrame::HelloOk { .. } | EngineServerFrame::Ping => {}
+                    },
                     Some(ConnectionMessage::Disconnected) | None => return true,
                 }
             }
@@ -1493,6 +2137,78 @@ mod tests {
     fn frame_roundtrip(frame: EngineClientFrame) {
         let bytes = encode_frame(&frame).unwrap();
         assert!(bytes.len() > 4);
+    }
+
+    #[test]
+    fn usage_headroom_uses_the_most_constraining_window() {
+        let usage = UsageState::Fresh(vec![
+            hl_core::UsageWindow {
+                label: "5h".into(),
+                used_pct: 20.0,
+                resets_at: None,
+            },
+            hl_core::UsageWindow {
+                label: "week".into(),
+                used_pct: 70.0,
+                resets_at: None,
+            },
+        ]);
+        assert_eq!(usage_headroom(&usage), 30.0);
+        assert_eq!(usage_headroom(&UsageState::SignedOut), 0.0);
+    }
+
+    #[test]
+    fn adjacent_agent_deltas_coalesce_without_crossing_sessions() {
+        let session = hl_core::SessionId::from_u128(60);
+        let other = hl_core::SessionId::from_u128(61);
+        let mut first = EngineEvent::Agent {
+            session,
+            event: AgentEvent::TextDelta("hello".into()),
+        };
+        let matching = EngineEvent::Agent {
+            session,
+            event: AgentEvent::TextDelta(" world".into()),
+        };
+        assert!(coalesce_delta_events(&mut first, &matching));
+        assert!(matches!(
+            &first,
+            EngineEvent::Agent {
+                event: AgentEvent::TextDelta(text),
+                ..
+            } if text == "hello world"
+        ));
+        let different = EngineEvent::Agent {
+            session: other,
+            event: AgentEvent::TextDelta("other".into()),
+        };
+        assert!(!coalesce_delta_events(&mut first, &different));
+        let thought = EngineEvent::Agent {
+            session,
+            event: AgentEvent::ThoughtDelta("thought".into()),
+        };
+        assert!(!coalesce_delta_events(&mut first, &thought));
+    }
+
+    #[test]
+    fn consecutive_state_updates_keep_only_the_latest() {
+        let session = hl_core::SessionId::from_u128(62);
+        let first = EngineEvent::TokenUsage {
+            session,
+            usage: hl_core::TokenUsage::default(),
+        };
+        let next = EngineEvent::TokenUsage {
+            session,
+            usage: hl_core::TokenUsage {
+                output_tokens: 10,
+                ..hl_core::TokenUsage::default()
+            },
+        };
+        assert!(superseded_by_next(&first, &next));
+        let status = EngineEvent::SessionStatus {
+            session,
+            status: SessionStatus::Running,
+        };
+        assert!(!superseded_by_next(&first, &status));
     }
 
     #[tokio::test]
@@ -1801,8 +2517,10 @@ mod tests {
                 commands: server_commands,
                 events: engine_events,
             },
-            Some(path),
-            Vec::new(),
+            RemoteServerExtras {
+                journal_path: Some(path),
+                ..RemoteServerExtras::default()
+            },
         ));
         tokio::task::yield_now().await;
         let (_stream, hello) =
@@ -1813,6 +2531,114 @@ mod tests {
             hello,
             EngineServerFrame::HelloOk { latest_seq: 41, .. }
         ));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn hello_reports_node_capabilities_and_load() {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let endpoint = format!("tcp://{}", listener.local_addr().unwrap());
+        let (server_commands, _engine_inbox) = mpsc::unbounded_channel();
+        let (_engine_outbox, engine_events) = mpsc::unbounded_channel();
+        let server = tokio::spawn(serve_remote_engine_inner(
+            listener,
+            "token".into(),
+            NodeId::from_u128(41),
+            "tagged-node".into(),
+            EngineHandle {
+                commands: server_commands,
+                events: engine_events,
+            },
+            RemoteServerExtras {
+                node_tags: vec!["heavy".into()],
+                ..RemoteServerExtras::default()
+            },
+        ));
+        tokio::task::yield_now().await;
+        let hello = ping_remote(&endpoint, "token").await.unwrap();
+        let EngineServerFrame::HelloOk {
+            capabilities, load, ..
+        } = hello
+        else {
+            panic!("expected hello ok");
+        };
+        assert_eq!(capabilities.tags, vec!["heavy"]);
+        assert_eq!(capabilities.os, std::env::consts::OS);
+        assert_eq!(load.active_turns, 0);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn hello_reports_recent_session_summaries() {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let endpoint = format!("tcp://{}", listener.local_addr().unwrap());
+        let (server_commands, _engine_inbox) = mpsc::unbounded_channel();
+        let (engine_outbox, engine_events) = mpsc::unbounded_channel();
+        let server = tokio::spawn(serve_remote_engine(
+            listener,
+            "token".into(),
+            NodeId::from_u128(42),
+            "session-node".into(),
+            EngineHandle {
+                commands: server_commands,
+                events: engine_events,
+            },
+        ));
+        tokio::task::yield_now().await;
+        let project = hl_core::Project {
+            id: ProjectId::from_u128(43),
+            root: "/tmp/project".into(),
+            name: "website".into(),
+        };
+        let session = hl_core::SessionMeta {
+            id: SessionId::from_u128(44),
+            account: AccountId::from_u128(45),
+            project: project.id,
+            title: "distributed shell".into(),
+            cwd: "/tmp/project".into(),
+            branch: None,
+            updated_at: chrono::Utc::now(),
+            archived: false,
+            worktree: false,
+            parent: None,
+        };
+        engine_outbox
+            .send(EngineEvent::Snapshot(hl_core::Snapshot {
+                accounts: Vec::new(),
+                projects: vec![project],
+                sessions: vec![session.clone()],
+                usage: Vec::new(),
+                capabilities: Vec::new(),
+                workspace: None,
+            }))
+            .unwrap();
+        engine_outbox
+            .send(EngineEvent::SessionStatus {
+                session: session.id,
+                status: SessionStatus::Running,
+            })
+            .unwrap();
+
+        let mut summaries = Vec::new();
+        for _ in 0..20 {
+            if let Ok(EngineServerFrame::HelloOk { sessions, .. }) =
+                ping_remote(&endpoint, "token").await
+            {
+                summaries = sessions;
+                if summaries.len() == 1 && summaries[0].status == SessionStatus::Running {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].title, "distributed shell");
+        assert_eq!(summaries[0].project_name, "website");
+        assert_eq!(summaries[0].status, SessionStatus::Running);
         server.abort();
     }
 
@@ -1853,8 +2679,10 @@ mod tests {
                 commands: earth_commands,
                 events: earth_events,
             },
-            Some(root.join("events.journal")),
-            Vec::new(),
+            RemoteServerExtras {
+                journal_path: Some(root.join("events.journal")),
+                ..RemoteServerExtras::default()
+            },
         ));
         tokio::task::yield_now().await;
         let mut client = connect_remote(RemoteClientOptions {
@@ -1889,8 +2717,187 @@ mod tests {
         .await
         .unwrap_or(false);
         assert!(saw_peer);
+        let statuses = read_daemon_peer_status(&root);
+        assert_eq!(statuses.len(), 1);
+        assert!(statuses[0].connected);
+        assert_eq!(statuses[0].node, Some(NodeId::from_u128(30)));
+        assert_eq!(statuses[0].node_name.as_deref(), Some("mars"));
+        assert!(statuses[0].capabilities.is_some());
+        assert!(statuses[0].load.is_some());
         earth.abort();
         mars.abort();
+    }
+
+    #[tokio::test]
+    #[ignore = "manual network performance benchmark"]
+    async fn benchmark_network_throughput() {
+        use std::time::Instant;
+
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let endpoint = format!("tcp://{}", listener.local_addr().unwrap());
+        let (server_commands, mut engine_inbox) = mpsc::unbounded_channel();
+        let (engine_outbox, engine_events) = mpsc::unbounded_channel();
+        let server = tokio::spawn(serve_remote_engine(
+            listener,
+            "token".into(),
+            NodeId::from_u128(50),
+            "benchmark-node".into(),
+            EngineHandle {
+                commands: server_commands,
+                events: engine_events,
+            },
+        ));
+        tokio::task::yield_now().await;
+        let mut client = connect_remote(RemoteClientOptions {
+            endpoint,
+            token: "token".into(),
+            client: "benchmark".into(),
+        });
+        const COUNT: usize = 4096;
+        let event = |index: usize| EngineEvent::Agent {
+            session: hl_core::SessionId::from_u128(51 + index as u128),
+            event: hl_core::AgentEvent::TextDelta("benchmark delta".into()),
+        };
+
+        let events_start = Instant::now();
+        for index in 0..COUNT {
+            engine_outbox.send(event(index)).unwrap();
+        }
+        let mut received = 0;
+        let events_result = tokio::time::timeout(Duration::from_secs(10), async {
+            while received < COUNT {
+                match client.events.recv().await {
+                    Some(EngineEvent::Agent { .. }) => received += 1,
+                    Some(_) => {}
+                    None => break,
+                }
+            }
+            received
+        })
+        .await;
+        let event_elapsed = events_start.elapsed();
+        let received_events = events_result.unwrap_or(0);
+
+        let consumer = tokio::spawn(async move {
+            let mut received = 0;
+            while received < COUNT {
+                if engine_inbox.recv().await.is_some() {
+                    received += 1;
+                } else {
+                    break;
+                }
+            }
+            received
+        });
+        let commands_start = Instant::now();
+        for _ in 0..COUNT {
+            client
+                .commands
+                .send(EngineCommand::SearchHistory {
+                    query: "benchmark".into(),
+                    limit: 1,
+                })
+                .unwrap();
+        }
+        let received_commands = tokio::time::timeout(Duration::from_secs(10), consumer)
+            .await
+            .map(|joined| joined.unwrap_or(0))
+            .unwrap_or(0);
+        let command_elapsed = commands_start.elapsed();
+
+        let delta_session = hl_core::SessionId::from_u128(20_000);
+        let coalesced_start = Instant::now();
+        for _ in 0..COUNT {
+            engine_outbox
+                .send(EngineEvent::Agent {
+                    session: delta_session,
+                    event: hl_core::AgentEvent::TextDelta("x".into()),
+                })
+                .unwrap();
+        }
+        let mut coalesced_output_events = 0_usize;
+        let mut coalesced_chars = 0_usize;
+        let _ = tokio::time::timeout(Duration::from_secs(10), async {
+            while coalesced_chars < COUNT {
+                match client.events.recv().await {
+                    Some(EngineEvent::Agent {
+                        session,
+                        event: hl_core::AgentEvent::TextDelta(text),
+                    }) if session == delta_session => {
+                        coalesced_output_events += 1;
+                        coalesced_chars += text.len();
+                    }
+                    Some(_) => {}
+                    None => break,
+                }
+            }
+        })
+        .await;
+        let coalesced_elapsed = coalesced_start.elapsed();
+
+        let report = serde_json::json!({
+            "events_requested": COUNT,
+            "events_received": received_events,
+            "event_elapsed_ms": event_elapsed.as_secs_f64() * 1000.0,
+            "events_per_second": received_events as f64 / event_elapsed.as_secs_f64().max(0.000001),
+            "commands_requested": COUNT,
+            "commands_received": received_commands,
+            "command_elapsed_ms": command_elapsed.as_secs_f64() * 1000.0,
+            "commands_per_second": received_commands as f64 / command_elapsed.as_secs_f64().max(0.000001),
+            "coalesced_input_deltas": COUNT,
+            "coalesced_output_events": coalesced_output_events,
+            "coalesced_output_chars": coalesced_chars,
+            "coalesced_event_reduction": COUNT as f64 / coalesced_output_events.max(1) as f64,
+            "coalesced_elapsed_ms": coalesced_elapsed.as_secs_f64() * 1000.0,
+            "coalesced_deltas_per_second": coalesced_chars as f64 / coalesced_elapsed.as_secs_f64().max(0.000001),
+        });
+        let path = std::env::temp_dir().join("hyperlattice-remote-network-benchmark.json");
+        std::fs::write(&path, serde_json::to_string_pretty(&report).unwrap()).unwrap();
+        println!(
+            "remote network benchmark written to {}\n{}",
+            path.display(),
+            serde_json::to_string_pretty(&report).unwrap()
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a reachable SSH test host in HL_TEST_SSH_TARGET"]
+    async fn ssh_transport_connects_remote_engine() {
+        let Ok(target) = std::env::var("HL_TEST_SSH_TARGET") else {
+            return;
+        };
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (server_commands, _engine_inbox) = mpsc::unbounded_channel();
+        let (_engine_outbox, engine_events) = mpsc::unbounded_channel();
+        let server = tokio::spawn(serve_remote_engine(
+            listener,
+            "ssh-token".into(),
+            NodeId::from_u128(40),
+            "ssh-node".into(),
+            EngineHandle {
+                commands: server_commands,
+                events: engine_events,
+            },
+        ));
+        tokio::task::yield_now().await;
+        let endpoint = format!("ssh://{target}/127.0.0.1:{port}");
+        let (_stream, hello) = connect_and_hello(&endpoint, "ssh-token", "test", "ssh-test", None)
+            .await
+            .unwrap();
+        assert!(matches!(
+            hello,
+            EngineServerFrame::HelloOk {
+                node,
+                ..
+            } if node == NodeId::from_u128(40)
+        ));
+        server.abort();
     }
 
     #[tokio::test]
@@ -1920,6 +2927,9 @@ mod tests {
                         node: NodeId::from_u128(14),
                         node_name: "test-node".into(),
                         latest_seq: 0,
+                        capabilities: NodeCapabilities::default(),
+                        load: NodeLoad::default(),
+                        sessions: Vec::new(),
                     },
                 )
                 .await

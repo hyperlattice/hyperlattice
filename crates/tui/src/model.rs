@@ -133,6 +133,7 @@ pub struct RemoteNode {
     pub node: NodeId,
     pub name: String,
     pub connected: bool,
+    pub sessions: usize,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -494,12 +495,14 @@ impl Model {
                     node,
                     name,
                     connected,
+                    sessions: 0,
                 });
             }
             EngineEvent::PeerNode {
                 node,
                 name,
                 connected,
+                sessions,
             } => {
                 self.remote_peers.insert(
                     node,
@@ -507,6 +510,7 @@ impl Model {
                         node,
                         name,
                         connected,
+                        sessions,
                     },
                 );
             }

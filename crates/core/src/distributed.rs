@@ -1,6 +1,9 @@
-use crate::ids::{NodeId, NodeName, SessionId};
+use crate::ids::{NodeId, NodeName, ProjectId, SessionId};
+use crate::session::SessionStatus;
+use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 pub struct GlobalSessionId {
@@ -28,14 +31,28 @@ pub struct NodeCapabilities {
     pub max_concurrency: usize,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeSessionSummary {
+    pub session: SessionId,
+    pub project: ProjectId,
+    pub project_name: String,
+    pub title: String,
+    pub status: SessionStatus,
+    pub updated_at: DateTime<Utc>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct NodeLoad {
     #[serde(default)]
     pub active_turns: usize,
     #[serde(default)]
+    pub sessions: usize,
+    #[serde(default)]
     pub cpu_load: Option<f32>,
     #[serde(default)]
     pub memory_available_bytes: Option<u64>,
+    #[serde(default)]
+    pub provider_headroom: BTreeMap<String, f32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -105,12 +122,13 @@ pub fn placement_score(status: &NodeStatus) -> Option<u64> {
         return None;
     }
     let concurrency = active.saturating_mul(10_000) / maximum;
+    let occupancy = (status.load.sessions as u64).saturating_mul(3_000) / maximum;
     let cpu = status
         .load
         .cpu_load
         .map(|load| (load.clamp(0.0, 1.0) * 10_000.0) as u64)
         .unwrap_or(0);
-    Some(concurrency.saturating_add(cpu))
+    Some(concurrency.saturating_add(occupancy).saturating_add(cpu))
 }
 
 pub fn place_node<'a>(
@@ -120,7 +138,22 @@ pub fn place_node<'a>(
     nodes
         .iter()
         .filter(|node| node.capabilities.satisfies(constraints))
-        .filter_map(|node| placement_score(node).map(|score| (score, node)))
+        .filter_map(|node| {
+            let mut score = placement_score(node)?;
+            if let Some(provider) = constraints.provider.as_deref() {
+                let headroom = node
+                    .load
+                    .provider_headroom
+                    .get(provider)
+                    .copied()
+                    .unwrap_or(0.0);
+                if headroom <= 0.0 {
+                    return None;
+                }
+                score = score.saturating_add(((100.0 - headroom).clamp(0.0, 100.0) * 100.0) as u64);
+            }
+            Some((score, node))
+        })
         .min_by_key(|(score, _)| *score)
         .map(|(_, node)| node)
 }
@@ -143,8 +176,10 @@ mod tests {
             },
             load: NodeLoad {
                 active_turns,
+                sessions: 0,
                 cpu_load,
                 memory_available_bytes: None,
+                provider_headroom: std::collections::BTreeMap::from([("codex".into(), 100.0)]),
             },
             online: true,
         }
@@ -167,6 +202,29 @@ mod tests {
         let nodes = [busy, idle];
         let selected = place_node(&nodes, &constraints).unwrap();
         assert_eq!(selected.name.0, "idle");
+    }
+
+    #[test]
+    fn placement_prefers_provider_quota_headroom() {
+        let mut constrained = node(0, 4, None);
+        constrained.name = NodeName::new("constrained");
+        constrained
+            .load
+            .provider_headroom
+            .insert("codex".into(), 20.0);
+        let mut open = node(1, 4, None);
+        open.node = NodeId::from_u128(2);
+        open.name = NodeName::new("open");
+        open.load.provider_headroom.insert("codex".into(), 95.0);
+        let constraints = PlacementConstraints {
+            provider: Some("codex".into()),
+            ..PlacementConstraints::default()
+        };
+        let nodes = [constrained, open.clone()];
+        assert_eq!(place_node(&nodes, &constraints).unwrap().name.0, "open");
+        open.load.provider_headroom.clear();
+        let nodes = [open];
+        assert!(place_node(&nodes, &constraints).is_none());
     }
 
     #[test]

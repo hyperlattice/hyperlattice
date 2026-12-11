@@ -172,11 +172,20 @@ fn left_items(model: &Model, layout: &Layout, theme: &Theme, area: Rect, limit: 
             .filter(|peer| peer.connected)
             .count();
         let offline = model.remote_peers.len() - connected;
-        let label = if offline == 0 {
-            format!("[+{connected} nodes]")
-        } else {
-            format!("[+{connected} nodes {offline} offline]")
-        };
+        let sessions = model
+            .remote_peers
+            .values()
+            .filter(|peer| peer.connected)
+            .map(|peer| peer.sessions)
+            .sum::<usize>();
+        let mut label = format!("[+{connected} nodes");
+        if sessions > 0 {
+            label.push_str(&format!(" {sessions} chats"));
+        }
+        if offline > 0 {
+            label.push_str(&format!(" {offline} offline"));
+        }
+        label.push(']');
         add(
             label,
             if offline == 0 {
@@ -343,6 +352,7 @@ mod tests {
                 node: hl_core::NodeId::from_u128(1),
                 name: "earth".into(),
                 connected: true,
+                sessions: 3,
             }),
         );
         update(
@@ -351,10 +361,11 @@ mod tests {
                 node: hl_core::NodeId::from_u128(2),
                 name: "mars".into(),
                 connected: false,
+                sessions: 0,
             }),
         );
         let header = render(&state).lines().next().unwrap().to_owned();
-        assert!(header.contains("[+1 nodes 1 offline]"), "{header}");
+        assert!(header.contains("[+1 nodes 3 chats 1 offline]"), "{header}");
     }
 
     #[test]

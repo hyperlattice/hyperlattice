@@ -344,6 +344,7 @@ pub enum EngineEvent {
         node: NodeId,
         name: String,
         connected: bool,
+        sessions: usize,
     },
 }
 

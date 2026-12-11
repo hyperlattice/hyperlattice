@@ -168,7 +168,7 @@ hyperlattice orchestrate events --tail 20
 Hyperlattice can run its live engine as a persistent daemon and serve multiple interactive clients over TCP or SSH. The daemon keeps a stable node identity and token in the data directory, persists a bounded engine-event journal with monotonic sequence numbers, compresses large frames, retransmits unacknowledged commands exactly once across reconnects, and replays only the events a client missed.
 
 ```sh
-hyperlattice daemon start --host 127.0.0.1 --port 7412 --node-name earth
+hyperlattice daemon start --host 127.0.0.1 --port 7412 --node-name earth --tag heavy
 hyperlattice daemon status
 hyperlattice daemon connect-info
 hyperlattice daemon connect
@@ -176,12 +176,21 @@ hyperlattice daemon connect --node builder
 hyperlattice daemon connect --node ssh://builder.example.com
 hyperlattice daemon peer add builder
 hyperlattice daemon peer ls
+hyperlattice daemon peer sessions builder
+hyperlattice daemon place --provider codex
+hyperlattice daemon connect --node auto --provider codex
 hyperlattice daemon stop
 ```
 
-`connect-info --json` prints the endpoint, token, node id, node name, daemon pid, and Hyperlattice version. Token authentication is required for every client. `daemon connect` starts the local daemon if needed, reads its token automatically, and opens the interactive interface against it. `daemon connect --node HOST` uses a registered SSH host or a bare SSH alias, starts the remote daemon when needed, discovers its owner-only token, and connects through `ssh -W` without copying credentials. Explicit remote clients use `hyperlattice --engine-server tcp://host:port` or `hyperlattice --engine-server ssh://host`, with `--engine-token <token>` or `HYPERLATTICE_ENGINE_TOKEN` when token discovery is not available. Daemon state files are written with owner-only permissions. The default listener is localhost-only; choose an explicit non-loopback `--host` only on a trusted private network or behind a secure tunnel. The interactive interface shows the node name in the header while connected and marks it as reconnecting after a network interruption. `daemon peer add NAME` registers another SSH daemon (or `daemon peer add NAME tcp://host:port --token TOKEN` for a TCP peer), starts SSH peers when needed, stores the token in an owner-only file, and hot-reloads peer changes without restarting the daemon. The header summarizes how many peer nodes are online or offline.
+`connect-info --json` prints the endpoint, token, node id, node name, daemon pid, and Hyperlattice version. Token authentication is required for every client. `daemon connect` starts the local daemon if needed, reads its token automatically, and opens the interactive interface against it. `daemon connect --node HOST` uses a registered SSH host or a bare SSH alias, starts the remote daemon when needed, discovers its owner-only token, and connects through `ssh -W` without copying credentials. Explicit remote clients use `hyperlattice --engine-server tcp://host:port` or `hyperlattice --engine-server ssh://host`, with `--engine-token <token>` or `HYPERLATTICE_ENGINE_TOKEN` when token discovery is not available. Daemon state files are written with owner-only permissions. The default listener is localhost-only; choose an explicit non-loopback `--host` only on a trusted private network or behind a secure tunnel.
 
-This is an incremental distributed-systems slice: engine commands and events use the daemon transport, while terminal panes use the existing multiplexor transport (including `/spawn --node` remote mux panes). A single unified engine+mux endpoint, federated multi-node session browsing, handoff, discovery, and full scheduling integration remain follow-up work.
+The interactive interface shows the node name in the header while connected and marks it as reconnecting after a network interruption.
+
+`daemon peer add NAME` registers another SSH daemon (or `daemon peer add NAME tcp://host:port --token TOKEN` for a TCP peer), starts SSH peers when needed, stores the token in an owner-only file, and hot-reloads peer changes without restarting the daemon.
+
+The header summarizes how many peer nodes are online or offline and how many chats they report. `daemon peer ls` includes presence, sessions, active turns, CPU load, capabilities, and the last connection error. `daemon peer sessions` lists recent non-archived session titles, projects, statuses, and update times reported by online peers. Nodes advertise OS, architecture, projects, providers, concurrency, and optional operator-supplied `--tag` labels. `daemon place` chooses the online node with the best provider quota headroom and lowest load matching `--tag`, `--os`, `--arch`, `--repository`, and `--provider` constraints; `daemon connect --node auto` attaches to that node directly.
+
+This is an incremental distributed-systems slice: engine commands and events use the daemon transport, while terminal panes use the existing multiplexor transport (including `/spawn --node` remote mux panes). A single unified engine+mux endpoint, interactive federated multi-node session browsing, handoff, automatic discovery, and scheduling work execution (rather than placement of the attached control node) remain follow-up work.
 
 ## Terminal multiplexor
 
