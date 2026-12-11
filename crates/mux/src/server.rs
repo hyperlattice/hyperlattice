@@ -1207,51 +1207,156 @@ const OUTPUT_JOURNAL_BYTES: usize = 64 * 1024;
 
 #[derive(Default)]
 struct OutputJournal {
-    bytes: VecDeque<u8>,
+    chunks: VecDeque<OutputJournalChunk>,
+    tail: bytes::BytesMut,
     start: u64,
+    len: usize,
+}
+
+enum OutputJournalChunk {
+    Raw(bytes::Bytes),
+    Compressed { bytes: bytes::Bytes, len: usize },
+}
+
+impl OutputJournalChunk {
+    fn len(&self) -> usize {
+        match self {
+            Self::Raw(bytes) => bytes.len(),
+            Self::Compressed { len, .. } => *len,
+        }
+    }
+
+    fn compressed_or_raw(bytes: bytes::Bytes) -> Self {
+        if bytes.len() >= 2048
+            && let Ok(compressed) = zstd::bulk::compress(&bytes, 1)
+            && compressed.len() * 4 < bytes.len() * 3
+        {
+            return Self::Compressed {
+                bytes: bytes::Bytes::from(compressed),
+                len: bytes.len(),
+            };
+        }
+        Self::Raw(bytes)
+    }
+
+    fn bytes_after(&self, skip: usize) -> Option<bytes::Bytes> {
+        match self {
+            Self::Raw(bytes) => (skip < bytes.len()).then(|| bytes.slice(skip..)),
+            Self::Compressed { bytes, len } => {
+                if skip >= *len {
+                    return None;
+                }
+                zstd::bulk::decompress(bytes, *len)
+                    .ok()
+                    .map(|decoded| bytes::Bytes::from(decoded).slice(skip..))
+            }
+        }
+    }
+
+    fn drop_prefix(&mut self, prefix: usize) {
+        if let Some(bytes) = self.bytes_after(prefix) {
+            *self = Self::compressed_or_raw(bytes);
+        }
+    }
 }
 
 impl OutputJournal {
     fn is_empty(&self) -> bool {
-        self.bytes.is_empty()
+        self.len == 0
     }
 
-    fn push(&mut self, end: u64, bytes: &[u8]) {
+    fn flush_tail(&mut self) {
+        if !self.tail.is_empty() {
+            self.chunks.push_back(OutputJournalChunk::compressed_or_raw(
+                self.tail.split().freeze(),
+            ));
+        }
+    }
+
+    fn push(&mut self, end: u64, bytes: bytes::Bytes) {
+        const INLINE_CHUNK_BYTES: usize = 1024;
+        const TAIL_BLOCK_BYTES: usize = 4096;
+
         if bytes.is_empty() {
             return;
         }
-        let chunk_start = end.saturating_sub(bytes.len() as u64);
-        if self.bytes.is_empty() {
+        let len = bytes.len();
+        let chunk_start = end.saturating_sub(len as u64);
+        if self.len == 0 {
             self.start = chunk_start;
-        } else if self.start + self.bytes.len() as u64 != chunk_start {
-            self.bytes.clear();
+        } else if self.start + self.len as u64 != chunk_start {
+            self.chunks.clear();
+            self.tail.clear();
+            self.len = 0;
             self.start = chunk_start;
         }
-        self.bytes.extend(bytes.iter().copied());
-        if self.bytes.len() > OUTPUT_JOURNAL_BYTES {
-            let excess = self.bytes.len() - OUTPUT_JOURNAL_BYTES;
-            self.bytes.drain(..excess);
-            self.start += excess as u64;
+        if len < INLINE_CHUNK_BYTES {
+            self.tail.extend_from_slice(&bytes);
+            if self.tail.len() >= TAIL_BLOCK_BYTES {
+                self.flush_tail();
+            }
+        } else {
+            self.flush_tail();
+            self.chunks
+                .push_back(OutputJournalChunk::compressed_or_raw(bytes));
+        }
+        self.len += len;
+        if self.len <= OUTPUT_JOURNAL_BYTES {
+            return;
+        }
+        let mut excess = self.len - OUTPUT_JOURNAL_BYTES;
+        while excess > 0 {
+            if let Some(front) = self.chunks.front_mut() {
+                let front_len = front.len();
+                if front_len <= excess {
+                    excess -= front_len;
+                    self.len -= front_len;
+                    self.start += front_len as u64;
+                    self.chunks.pop_front();
+                } else {
+                    front.drop_prefix(excess);
+                    self.len -= excess;
+                    self.start += excess as u64;
+                    excess = 0;
+                }
+            } else if !self.tail.is_empty() {
+                let drop_len = excess.min(self.tail.len());
+                let _ = self.tail.split_to(drop_len);
+                excess -= drop_len;
+                self.len -= drop_len;
+                self.start += drop_len as u64;
+            } else {
+                break;
+            }
         }
     }
 
     fn available_from(&self, end: u64) -> u64 {
-        if self.bytes.is_empty() {
-            end
-        } else {
-            self.start
-        }
+        if self.len == 0 { end } else { self.start }
     }
 
-    fn slices_after(&self, after: u64) -> (&[u8], &[u8]) {
-        let index = after.saturating_sub(self.start) as usize;
-        let (front, back) = self.bytes.as_slices();
-        if index < front.len() {
-            (&front[index..], back)
-        } else {
-            let back_index = index.saturating_sub(front.len());
-            (&back[back_index..], &[])
+    fn parts_after(&self, after: u64) -> Vec<bytes::Bytes> {
+        let mut skip = after.saturating_sub(self.start);
+        let mut parts = Vec::new();
+        for chunk in &self.chunks {
+            let chunk_len = chunk.len() as u64;
+            if skip >= chunk_len {
+                skip -= chunk_len;
+                continue;
+            }
+            let index = skip as usize;
+            skip = 0;
+            if let Some(bytes) = chunk.bytes_after(index) {
+                parts.push(bytes);
+            }
         }
+        if !self.tail.is_empty() {
+            let tail_len = self.tail.len() as u64;
+            if skip < tail_len {
+                parts.push(bytes::Bytes::copy_from_slice(&self.tail[skip as usize..]));
+            }
+        }
+        parts
     }
 }
 
@@ -3796,7 +3901,10 @@ fn spawn_process_with_id(
                     let offset = wire::output_payload_bytes_offset(&pane_for_read);
                     core.output_journal.push(
                         output_end,
-                        &output_payload.as_ref().expect("stream output payload")[offset..],
+                        output_payload
+                            .as_ref()
+                            .expect("stream output payload")
+                            .slice(offset..),
                     );
                 }
                 core.output_bytes = output_end;
@@ -5707,13 +5815,14 @@ fn replay_frame_after(
     if position >= end {
         return None;
     }
-    let (first, second) = journal.slices_after(position);
-    if first.is_empty() && second.is_empty() {
+    let parts = journal.parts_after(position);
+    if parts.is_empty() {
         return None;
     }
+    let part_refs = parts.iter().map(|part| part.as_ref()).collect::<Vec<_>>();
     Some(Frame {
         kind: wire::FRAME_OUTPUT,
-        payload: wire::encode_output_parts(pane, end, &[first, second]),
+        payload: wire::encode_output_parts(pane, end, &part_refs),
     })
 }
 
@@ -7971,28 +8080,62 @@ mod tests {
     #[test]
     fn output_journal_keeps_a_bounded_contiguous_tail() {
         let mut journal = OutputJournal::default();
-        journal.push(40_000, &vec![b'a'; 40_000]);
-        journal.push(80_000, &vec![b'b'; 40_000]);
+        journal.push(40_000, bytes::Bytes::from(vec![b'a'; 40_000]));
+        journal.push(80_000, bytes::Bytes::from(vec![b'b'; 40_000]));
         assert_eq!(
             journal.available_from(80_000),
             80_000 - OUTPUT_JOURNAL_BYTES as u64
         );
         let after = 80_000 - 32_000;
-        let (first, second) = journal.slices_after(after);
-        assert_eq!(first.len() + second.len(), 32_000);
-        assert!(first.iter().chain(second.iter()).all(|byte| *byte == b'b'));
+        let parts = journal.parts_after(after);
+        assert_eq!(parts.iter().map(|part| part.len()).sum::<usize>(), 32_000);
+        assert!(
+            parts
+                .iter()
+                .flat_map(|part| part.iter())
+                .all(|byte| *byte == b'b')
+        );
+    }
+
+    #[test]
+    fn output_journal_coalesces_small_chunks_in_order() {
+        let mut journal = OutputJournal::default();
+        journal.push(3, bytes::Bytes::from_static(b"abc"));
+        journal.push(6, bytes::Bytes::from_static(b"def"));
+        journal.push(10, bytes::Bytes::from_static(b"ghij"));
+        let parts = journal.parts_after(2);
+        assert_eq!(parts, vec![bytes::Bytes::from_static(b"cdefghij")]);
+    }
+
+    #[test]
+    fn output_journal_compresses_and_trims_large_chunks() {
+        let mut journal = OutputJournal::default();
+        journal.push(40_000, bytes::Bytes::from(vec![b'a'; 40_000]));
+        journal.push(80_000, bytes::Bytes::from(vec![b'b'; 40_000]));
+        assert!(
+            journal
+                .chunks
+                .iter()
+                .any(|chunk| matches!(chunk, OutputJournalChunk::Compressed { .. }))
+        );
+        let parts = journal.parts_after(32_000);
+        let bytes = parts.concat();
+        assert_eq!(bytes.len(), 48_000);
+        assert!(bytes[..8_000].iter().all(|byte| *byte == b'a'));
+        assert!(bytes[8_000..].iter().all(|byte| *byte == b'b'));
     }
 
     #[test]
     fn output_journal_restarts_when_streaming_starts_late() {
         let mut journal = OutputJournal::default();
-        journal.push(10, b"0123456789");
-        journal.bytes.clear();
-        journal.push(105, b"abcde");
+        journal.push(10, bytes::Bytes::from_static(b"0123456789"));
+        journal.chunks.clear();
+        journal.tail.clear();
+        journal.len = 0;
+        journal.push(105, bytes::Bytes::from_static(b"abcde"));
         assert_eq!(journal.available_from(105), 100);
-        let (first, second) = journal.slices_after(101);
-        assert_eq!(first, b"bcde");
-        assert!(second.is_empty());
+        let parts = journal.parts_after(101);
+        assert_eq!(parts, vec![bytes::Bytes::from_static(b"bcde")]);
     }
 
     #[test]

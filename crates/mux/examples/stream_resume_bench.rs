@@ -85,14 +85,19 @@ async fn main() {
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     };
-    let ping_started = Instant::now();
+    assert!(matches!(
+        client.request(Request::Ping).await.unwrap(),
+        Response::Pong
+    ));
+    let mut ping_floor = Duration::MAX;
     for _ in 0..rounds {
+        let started = Instant::now();
         assert!(matches!(
             client.request(Request::Ping).await.unwrap(),
             Response::Pong
         ));
+        ping_floor = ping_floor.min(started.elapsed());
     }
-    let ping_time = ping_started.elapsed();
     let mut outputs = client.outputs();
     let Response::CreatedSession(created) = client
         .request(Request::NewSession {
@@ -141,7 +146,11 @@ async fn main() {
             .extend_from_slice(format!("line-{line:04}-abcdefghijklmnopqrstuvwxyz\n").as_bytes());
     }
     let memory_0 = parser_memory_bytes(0, &parser_output);
-    let memory_20 = parser_memory_bytes(20, &parser_output);
+    let journal_len = parser_output.len().min(64 * 1024);
+    let journal_sample = &parser_output[parser_output.len() - journal_len..];
+    let journal_compressed = zstd::bulk::compress(journal_sample, 1)
+        .map(|bytes| bytes.len())
+        .unwrap_or(journal_len);
     let memory_2000 = parser_memory_bytes(2000, &parser_output);
 
     let mut capture_time = Duration::ZERO;
@@ -167,18 +176,24 @@ async fn main() {
         }
     }
     println!("rounds={rounds} missed-bytes={missed_bytes} output-end={position}");
-    println!("request-floor ping={:?}", ping_time / rounds as u32);
+    println!("request-floor ping={ping_floor:?}");
     println!(
-        "remote-scrollback-memory 2000-rows={}B 20-rows={}B reduction={:.1}x zero-rows={}B zero-reduction={:.1}x",
+        "remote-scrollback-memory retained={}B active=0B total-parser 2000-rows={}B 0-rows={}B reduction={:.1}x",
+        memory_2000.saturating_sub(memory_0),
         memory_2000,
-        memory_20,
-        memory_2000 as f64 / memory_20.max(1) as f64,
         memory_0,
         memory_2000 as f64 / memory_0.max(1) as f64
     );
+    println!(
+        "remote-journal-memory logical={}B compressed~={}B reduction={:.1}x combined-reduction={:.1}x",
+        journal_len,
+        journal_compressed,
+        journal_len as f64 / journal_compressed.max(1) as f64,
+        memory_2000 as f64 / (memory_0 + journal_compressed).max(1) as f64
+    );
     let capture_avg = capture_time / rounds as u32;
     let resume_avg = resume_time / rounds as u32;
-    let ping_avg = ping_time / rounds as u32;
+    let ping_avg = ping_floor;
     let capture_work = capture_avg.saturating_sub(ping_avg).as_secs_f64();
     let resume_work = resume_avg.saturating_sub(ping_avg).as_secs_f64();
     println!(
