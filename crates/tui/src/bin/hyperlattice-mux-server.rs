@@ -5,6 +5,7 @@ async fn main() -> eyre::Result<()> {
     let mut root = None::<PathBuf>;
     let mut scrollback = hl_mux::model::DEFAULT_SCROLLBACK;
     let mut listen = hl_mux::server::ListenOptions::default();
+    let mut node = hl_mux::server::NodeOptions::default();
     let mut args = std::env::args_os().skip(1);
     while let Some(arg) = args.next() {
         if arg == "--root" {
@@ -30,6 +31,14 @@ async fn main() -> eyre::Result<()> {
                     .parse()
                     .map_err(|_| eyre::eyre!("invalid --port"))?;
             }
+        } else if arg == "--node-name" {
+            node.name = args
+                .next()
+                .map(|value| value.to_string_lossy().into_owned());
+        } else if arg == "--node-tag" {
+            if let Some(value) = args.next() {
+                node.tags.push(value.to_string_lossy().into_owned());
+            }
         } else {
             return Err(eyre::eyre!(
                 "unknown mux server argument: {}",
@@ -38,5 +47,5 @@ async fn main() -> eyre::Result<()> {
         }
     }
     let root = root.ok_or_else(|| eyre::eyre!("missing --root"))?;
-    hl_mux::server::run_server_with_listen(root, scrollback, listen).await
+    hl_mux::server::run_server_with_node(root, scrollback, listen, node).await
 }

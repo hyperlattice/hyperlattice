@@ -243,6 +243,15 @@ pub async fn run(
     let (theme, theme_warnings) = Theme::load(&paths.config, prefs.theme.as_deref());
     let color_depth = terminal_color_depth();
     let (actions, mut inbox) = mpsc::unbounded_channel::<Action>();
+    let mux_root = paths.data.join("mux");
+    let node_name = std::fs::create_dir_all(&mux_root)
+        .ok()
+        .and_then(|()| {
+            hl_mux::server::load_or_create_node(&mux_root, hl_mux::server::NodeOptions::default())
+                .ok()
+        })
+        .map(|node| node.name)
+        .unwrap_or_else(hl_mux::server::default_node_name);
 
     let _restore = TerminalRestore;
     let mut terminal = enter_terminal()?;
@@ -256,6 +265,7 @@ pub async fn run(
         now: Utc::now(),
         actions: actions.clone(),
         requested_session,
+        node_name,
     });
     for text in keymap_warnings.into_iter().chain(theme_warnings) {
         let _ = actions.send(Action::Notify(Notice {

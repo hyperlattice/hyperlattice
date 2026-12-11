@@ -15,6 +15,9 @@ pub struct WindowId(String);
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PaneId(String);
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct NodeId(String);
+
 macro_rules! id_type {
     ($ty:ty, $prefix:literal) => {
         impl $ty {
@@ -67,6 +70,29 @@ macro_rules! id_type {
 id_type!(SessionId, "session");
 id_type!(WindowId, "window");
 id_type!(PaneId, "pane");
+id_type!(NodeId, "node");
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeInfo {
+    pub id: NodeId,
+    pub name: String,
+    pub os: String,
+    pub arch: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+}
+
+impl NodeInfo {
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            id: NodeId::new(),
+            name: name.into(),
+            os: std::env::consts::OS.into(),
+            arch: std::env::consts::ARCH.into(),
+            tags: Vec::new(),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SplitDirection {

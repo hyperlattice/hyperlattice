@@ -2,10 +2,13 @@ use crate::paths::Paths;
 use clap::Subcommand;
 use eyre::{Result, bail, eyre};
 use hl_mux::client::MuxClient;
+use hl_mux::model::NodeInfo;
 use hl_mux::wire::{Request, Response};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RemoteHost {
@@ -75,6 +78,243 @@ pub fn resolve(paths: &Paths, name: &str) -> Result<String> {
         .get(name)
         .map(|host| host.endpoint.clone())
         .ok_or_else(|| eyre!("remote host not found: {name}"))
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct NodeReport {
+    pub name: String,
+    pub endpoint: String,
+    pub online: bool,
+    pub node: Option<NodeInfo>,
+    pub sessions: Option<usize>,
+    pub panes: Option<usize>,
+    pub memory_bytes: Option<u64>,
+    pub rtt_ms: Option<f64>,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct NodeTarget {
+    index: usize,
+    name: String,
+    endpoint: Option<String>,
+    autostart: bool,
+}
+
+async fn probe_node(
+    root: std::path::PathBuf,
+    target: NodeTarget,
+    timeout_duration: Duration,
+) -> NodeReport {
+    let endpoint_label = target.endpoint.clone().unwrap_or_else(|| "local".into());
+    let connect = async {
+        match target.endpoint.as_deref() {
+            Some(endpoint) if target.autostart => MuxClient::connect_ssh(endpoint).await,
+            Some(endpoint) => MuxClient::connect_ssh_existing(endpoint).await,
+            None => MuxClient::connect_root(&root, target.autostart).await,
+        }
+    };
+    let client = match tokio::time::timeout(timeout_duration, connect).await {
+        Ok(Ok(client)) => client,
+        Ok(Err(error)) => {
+            return NodeReport {
+                name: target.name,
+                endpoint: endpoint_label,
+                online: false,
+                node: None,
+                sessions: None,
+                panes: None,
+                memory_bytes: None,
+                rtt_ms: None,
+                error: Some(error.to_string()),
+            };
+        }
+        Err(_) => {
+            return NodeReport {
+                name: target.name,
+                endpoint: endpoint_label,
+                online: false,
+                node: None,
+                sessions: None,
+                panes: None,
+                memory_bytes: None,
+                rtt_ms: None,
+                error: Some(format!(
+                    "timed out after {:.1}s",
+                    timeout_duration.as_secs_f64()
+                )),
+            };
+        }
+    };
+    let started = Instant::now();
+    let status =
+        tokio::time::timeout(timeout_duration, client.request(Request::ServerStatus)).await;
+    let rtt_ms = started.elapsed().as_secs_f64() * 1000.0;
+    match status {
+        Ok(Ok(Response::ServerStatus(status))) => NodeReport {
+            name: target.name,
+            endpoint: status.endpoint,
+            online: true,
+            node: status.node,
+            sessions: Some(status.sessions),
+            panes: Some(status.panes),
+            memory_bytes: status.memory_bytes,
+            rtt_ms: Some(rtt_ms),
+            error: None,
+        },
+        Ok(Ok(_)) => NodeReport {
+            name: target.name,
+            endpoint: endpoint_label,
+            online: false,
+            node: None,
+            sessions: None,
+            panes: None,
+            memory_bytes: None,
+            rtt_ms: Some(rtt_ms),
+            error: Some("unexpected mux response".into()),
+        },
+        Ok(Err(error)) => NodeReport {
+            name: target.name,
+            endpoint: endpoint_label,
+            online: false,
+            node: None,
+            sessions: None,
+            panes: None,
+            memory_bytes: None,
+            rtt_ms: Some(rtt_ms),
+            error: Some(error.to_string()),
+        },
+        Err(_) => NodeReport {
+            name: target.name,
+            endpoint: endpoint_label,
+            online: false,
+            node: None,
+            sessions: None,
+            panes: None,
+            memory_bytes: None,
+            rtt_ms: Some(rtt_ms),
+            error: Some(format!(
+                "timed out after {:.1}s",
+                timeout_duration.as_secs_f64()
+            )),
+        },
+    }
+}
+
+pub fn parse_nodes_timeout(value: &str) -> Result<Duration> {
+    let (number, scale) = if let Some(number) = value.strip_suffix("ms") {
+        (number, 1)
+    } else if let Some(number) = value.strip_suffix('s') {
+        (number, 1_000)
+    } else if let Some(number) = value.strip_suffix('m') {
+        (number, 60_000)
+    } else {
+        (value, 1_000)
+    };
+    let number: f64 = number
+        .parse()
+        .map_err(|_| eyre!("invalid duration: {value}"))?;
+    if !number.is_finite() || number <= 0.0 {
+        bail!("duration must be positive");
+    }
+    Ok(Duration::from_secs_f64(number * f64::from(scale) / 1000.0))
+}
+
+fn memory_text(bytes: Option<u64>) -> String {
+    bytes.map_or_else(
+        || "-".into(),
+        |bytes| format!("{:.1}MiB", bytes as f64 / 1024.0 / 1024.0),
+    )
+}
+
+fn node_text(report: &NodeReport) -> String {
+    report.node.as_ref().map_or_else(
+        || "-".into(),
+        |node| format!("{}#{}", node.name, node.id.short()),
+    )
+}
+
+fn platform_text(report: &NodeReport) -> String {
+    report
+        .node
+        .as_ref()
+        .map_or_else(|| "-".into(), |node| format!("{}/{}", node.os, node.arch))
+}
+
+pub async fn nodes(
+    paths: &Paths,
+    json: bool,
+    timeout: Duration,
+    jobs: usize,
+    autostart: bool,
+) -> Result<Vec<NodeReport>> {
+    let jobs = jobs.clamp(1, 64);
+    let mut targets = vec![NodeTarget {
+        index: 0,
+        name: "local".into(),
+        endpoint: None,
+        autostart,
+    }];
+    targets.extend(
+        load(paths)?
+            .into_values()
+            .enumerate()
+            .map(|(offset, host)| NodeTarget {
+                index: offset + 1,
+                name: host.name,
+                endpoint: Some(host.endpoint),
+                autostart,
+            }),
+    );
+    let root = paths.data.join("mux");
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(jobs));
+    let mut tasks = tokio::task::JoinSet::new();
+    for target in targets {
+        let permit = semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| eyre!("node probe scheduler closed"))?;
+        let root = root.clone();
+        tasks.spawn(async move {
+            let _permit = permit;
+            let index = target.index;
+            (index, probe_node(root, target, timeout).await)
+        });
+    }
+    let mut reports = Vec::new();
+    while let Some(result) = tasks.join_next().await {
+        reports.push(result?);
+    }
+    reports.sort_by_key(|(index, _)| *index);
+    let reports: Vec<_> = reports.into_iter().map(|(_, report)| report).collect();
+    if json {
+        println!("{}", serde_json::to_string_pretty(&reports)?);
+    } else {
+        println!("NAME\tSTATUS\tNODE\tPLATFORM\tSESSIONS\tPANES\tMEMORY\tRTT\tENDPOINT");
+        for report in &reports {
+            println!(
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                report.name,
+                if report.online { "online" } else { "offline" },
+                node_text(report),
+                platform_text(report),
+                report
+                    .sessions
+                    .map_or_else(|| "-".into(), |n| n.to_string()),
+                report.panes.map_or_else(|| "-".into(), |n| n.to_string()),
+                memory_text(report.memory_bytes),
+                report
+                    .rtt_ms
+                    .map_or_else(|| "-".into(), |rtt| format!("{rtt:.1}ms")),
+                report.endpoint,
+            );
+            if let Some(error) = &report.error {
+                println!("  error: {error}");
+            }
+        }
+    }
+    Ok(reports)
 }
 
 pub async fn run(paths: &Paths, command: HostsCommand) -> Result<()> {

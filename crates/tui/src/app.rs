@@ -263,6 +263,7 @@ pub struct ViewCx<'a> {
     pub focus: Focus,
     pub active: Option<SessionId>,
     pub usage_show_remaining: bool,
+    pub node_name: &'a str,
 }
 
 macro_rules! active_lookups {
@@ -290,6 +291,7 @@ pub struct AppOptions {
     pub now: DateTime<Utc>,
     pub actions: ActionSender,
     pub requested_session: Option<String>,
+    pub node_name: String,
 }
 
 #[derive(Clone, Debug)]
@@ -340,6 +342,7 @@ pub struct AppState {
     pub help: help::State,
     pub tree: tree::State,
     usage_show_remaining: bool,
+    node_name: String,
     target: Option<terminal::PaneId>,
     main_session: Option<SessionId>,
     idle_transcript: transcript::State,
@@ -436,6 +439,7 @@ impl AppState {
             help: help::State::default(),
             tree: tree::State::default(),
             usage_show_remaining: options.prefs.usage_show_remaining,
+            node_name: options.node_name,
             target: None,
             main_session: None,
             idle_transcript,
@@ -5140,6 +5144,7 @@ pub fn view(state: &AppState, frame: &mut Frame) {
         focus: state.focus,
         active: state.model.active,
         usage_show_remaining: state.usage_show_remaining,
+        node_name: &state.node_name,
     };
     let buf = frame.buffer_mut();
     buf.set_style(layout.area, state.theme.pair(Role::Text, Role::Bg));

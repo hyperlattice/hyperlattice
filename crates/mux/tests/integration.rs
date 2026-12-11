@@ -1011,6 +1011,56 @@ async fn configured_listener_accepts_remote_style_clients() {
 }
 
 #[tokio::test]
+async fn server_status_reports_stable_node_identity_and_tags() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().to_path_buf();
+    tokio::spawn(hl_mux::server::run_server_with_node(
+        root.clone(),
+        100,
+        hl_mux::server::ListenOptions::default(),
+        hl_mux::server::NodeOptions {
+            name: Some("test-mac".into()),
+            tags: vec!["macos".into(), "heavy".into()],
+        },
+    ));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let client = loop {
+        if let Ok(client) = MuxClient::connect_root(&root, false).await {
+            break client;
+        }
+        assert!(Instant::now() < deadline, "server did not start");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    let Response::ServerStatus(status) = client.request(Request::ServerStatus).await.unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let node = status.node.expect("node identity missing");
+    assert_eq!(node.name, "test-mac");
+    assert_eq!(node.os, std::env::consts::OS);
+    assert_eq!(node.arch, std::env::consts::ARCH);
+    assert_eq!(node.tags, vec!["heavy", "macos"]);
+    assert!(
+        status
+            .capabilities
+            .iter()
+            .any(|capability| capability == "node_identity")
+    );
+
+    let reloaded = hl_mux::server::load_or_create_node(
+        &root,
+        hl_mux::server::NodeOptions {
+            name: None,
+            tags: Vec::new(),
+        },
+    )
+    .unwrap();
+    assert_eq!(reloaded.id, node.id);
+    assert_eq!(reloaded.name, "test-mac");
+    assert_eq!(reloaded.tags, vec!["heavy", "macos"]);
+}
+
+#[tokio::test]
 async fn shared_clipboard_copy_paste_and_clear() {
     let (_temp, client) = server_client().await;
     client

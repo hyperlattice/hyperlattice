@@ -12,6 +12,7 @@ use hl_engine::live::{self, LiveOptions};
 use hyperlattice::automation::{self, AutomationCommand};
 use hyperlattice::clipboard::{self, ClipboardEntry};
 use hyperlattice::context_cli::ContextCommand;
+use hyperlattice::daemon::{self, DaemonCommand};
 use hyperlattice::headless::{self, Permission as ExecPermission};
 use hyperlattice::hosts;
 use hyperlattice::orchestrate::{OrchestrateCommand, OrchestrateContext};
@@ -112,6 +113,28 @@ enum CliCommand {
     Hosts {
         #[command(subcommand)]
         command: hosts::HostsCommand,
+    },
+    #[command(about = "Run and manage the local Hyperlattice daemon")]
+    Daemon {
+        #[command(subcommand)]
+        command: DaemonCommand,
+    },
+    #[command(about = "Probe the local and named remote mux nodes")]
+    Nodes {
+        #[arg(long, help = "Print machine-readable JSON")]
+        json: bool,
+        #[arg(long, default_value = "3s", help = "Per-node connect/status timeout")]
+        timeout: String,
+        #[arg(
+            long,
+            default_value_t = 16,
+            help = "Maximum concurrent node probes (1-64)"
+        )]
+        jobs: usize,
+        #[arg(long, help = "Do not start missing mux servers while probing")]
+        no_autostart: bool,
+        #[arg(long, help = "Fail when any node is offline")]
+        strict: bool,
     },
     #[command(about = "Coordinate multiple agent workers")]
     Orchestrate {
@@ -756,6 +779,25 @@ async fn run_cli(args: Args) -> Result<()> {
         Some(CliCommand::Hosts { command }) => {
             let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
             return hosts::run(&paths, command).await;
+        }
+        Some(CliCommand::Daemon { command }) => {
+            let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
+            return daemon::run(&paths, command).await;
+        }
+        Some(CliCommand::Nodes {
+            json,
+            timeout,
+            jobs,
+            no_autostart,
+            strict,
+        }) => {
+            let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
+            let timeout = hosts::parse_nodes_timeout(&timeout)?;
+            let reports = hosts::nodes(&paths, json, timeout, jobs, !no_autostart).await?;
+            if strict && reports.iter().any(|report| !report.online) {
+                bail!("one or more mux nodes are offline");
+            }
+            return Ok(());
         }
         Some(CliCommand::Orchestrate { command }) => {
             let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;

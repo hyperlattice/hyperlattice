@@ -2,7 +2,7 @@ use crate::attach;
 use crate::client::MuxClient;
 use crate::model::{CaptureFormat, PaneStatus, SplitDirection, WindowLayoutPreset};
 use crate::server::{
-    ListenOptions, read_server_file, run_server_with_listen, start_detached_with_listen,
+    ListenOptions, NodeOptions, read_server_file, run_server_with_node, start_detached_with_node,
 };
 #[cfg(unix)]
 use crate::server::{server_executable, server_executable_is_companion};
@@ -580,12 +580,20 @@ pub enum ServerCommand {
         host: IpAddr,
         #[arg(long, default_value_t = 0)]
         port: u16,
+        #[arg(long, help = "Human-friendly name advertised by this mux node")]
+        node_name: Option<String>,
+        #[arg(long, help = "Capability tag advertised by this mux node; repeatable")]
+        node_tag: Vec<String>,
     },
     Start {
         #[arg(long, default_value_t = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))]
         host: IpAddr,
         #[arg(long, default_value_t = 0)]
         port: u16,
+        #[arg(long, help = "Human-friendly name advertised by this mux node")]
+        node_name: Option<String>,
+        #[arg(long, help = "Capability tag advertised by this mux node; repeatable")]
+        node_tag: Vec<String>,
     },
     Status {
         #[arg(long)]
@@ -607,6 +615,8 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand, connection: ConnectionA
                 scrollback,
                 host,
                 port,
+                node_name,
+                node_tag,
             },
     } = command
     {
@@ -627,13 +637,27 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand, connection: ConnectionA
                 .exec();
             return Err(error.into());
         }
-        return run_server_with_listen(root, scrollback, listen).await;
+        let node = NodeOptions {
+            name: node_name,
+            tags: node_tag,
+        };
+        return run_server_with_node(root, scrollback, listen, node).await;
     }
     if let MuxCommand::Server {
-        command: ServerCommand::Start { host, port },
+        command:
+            ServerCommand::Start {
+                host,
+                port,
+                node_name,
+                node_tag,
+            },
     } = command
     {
-        start_detached_with_listen(&root, ListenOptions { host, port }).await?;
+        let node = NodeOptions {
+            name: node_name,
+            tags: node_tag,
+        };
+        start_detached_with_node(&root, ListenOptions { host, port }, node).await?;
         return Ok(());
     }
     let autostart = !matches!(
@@ -1875,6 +1899,13 @@ async fn server_command(
                         println!("endpoint: {}", status.endpoint);
                         println!("pid: {}", status.pid);
                         println!("version: {}", status.version);
+                        if let Some(node) = &status.node {
+                            println!("node: {} ({})", node.name, node.id.short());
+                            println!("platform: {} {}", node.os, node.arch);
+                            if !node.tags.is_empty() {
+                                println!("tags: {}", node.tags.join(","));
+                            }
+                        }
                         println!("sessions: {}", status.sessions);
                         println!("panes: {}", status.panes);
                         if let Some(bytes) = status.memory_bytes {

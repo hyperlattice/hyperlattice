@@ -2173,13 +2173,12 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
             };
             let bar = Rect::new(rect.x, rect.y, rect.width, 1);
             buf.set_style(bar, bar_style);
-            buf.set_stringn(
-                rect.x,
-                rect.y,
-                format!(" {mark} [{}] {name}{ended_note}{sync_note}", pane_index + 1),
-                usize::from(rect.width),
-                bar_style,
-            );
+            let mut label = format!(" {mark} [{}] {name}{ended_note}{sync_note}", pane_index + 1);
+            if rect.width >= 48 {
+                label.push_str(" · ");
+                label.push_str(cx.node_name);
+            }
+            buf.set_stringn(rect.x, rect.y, label, usize::from(rect.width), bar_style);
         }
         let content = pane_content(pane.kind, pane_count, tab.zoomed, rect);
         if content.is_empty() {

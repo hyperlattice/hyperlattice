@@ -1,7 +1,7 @@
 use crate::model::{
-    CaptureFormat, DEFAULT_COLS, DEFAULT_ROWS, Event, Layout, PaneId, PaneInfo, PaneStatus, Rect,
-    SessionId, SessionInfo, SessionInspection, SplitAxis, SplitDirection, WindowId, WindowInfo,
-    WindowLayoutPreset, even_layout, layout_rects,
+    CaptureFormat, DEFAULT_COLS, DEFAULT_ROWS, Event, Layout, NodeId, NodeInfo, PaneId, PaneInfo,
+    PaneStatus, Rect, SessionId, SessionInfo, SessionInspection, SplitAxis, SplitDirection,
+    WindowId, WindowInfo, WindowLayoutPreset, even_layout, layout_rects,
 };
 use crate::render::{
     Snapshot, SnapshotPane, capture_html_limited, capture_text_limited, capture_vt_limited,
@@ -62,6 +62,147 @@ impl Default for ListenOptions {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct NodeOptions {
+    pub name: Option<String>,
+    pub tags: Vec<String>,
+}
+
+impl NodeOptions {
+    pub fn with_env_fallback(mut self) -> Self {
+        if self.name.is_none() {
+            self.name = std::env::var("HYPERLATTICE_NODE_NAME").ok();
+        }
+        if self.tags.is_empty()
+            && let Some(tags) = std::env::var("HYPERLATTICE_NODE_TAGS").ok()
+        {
+            self.tags = tags
+                .split(',')
+                .map(str::trim)
+                .filter(|tag| !tag.is_empty())
+                .map(str::to_owned)
+                .collect();
+        }
+        self
+    }
+}
+
+pub fn node_file(root: &Path) -> PathBuf {
+    root.join("node.json")
+}
+
+fn valid_node_name(name: &str) -> bool {
+    !name.is_empty() && name.chars().count() <= 64 && name.chars().all(|ch| !ch.is_control())
+}
+
+fn normalize_tags(tags: &[String]) -> Vec<String> {
+    let mut normalized = Vec::new();
+    for tag in tags {
+        let tag = tag.trim().to_ascii_lowercase();
+        if !tag.is_empty()
+            && tag.len() <= 64
+            && tag
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+            && !normalized.contains(&tag)
+        {
+            normalized.push(tag);
+        }
+    }
+    normalized.sort();
+    normalized
+}
+
+fn command_output_text(program: &str, args: &[&str]) -> Option<String> {
+    let output = std::process::Command::new(program)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    (!text.is_empty()).then_some(text)
+}
+
+pub fn default_node_name() -> String {
+    if let Some(name) = std::env::var_os("HYPERLATTICE_NODE_NAME")
+        .map(|value| value.to_string_lossy().trim().to_owned())
+        .filter(|name| valid_node_name(name))
+    {
+        return name;
+    }
+    if let Some(name) = std::env::var_os("HOSTNAME")
+        .map(|value| value.to_string_lossy().trim().to_owned())
+        .filter(|name| valid_node_name(name))
+    {
+        return name;
+    }
+    if cfg!(target_os = "macos")
+        && let Some(name) = command_output_text("scutil", &["--get", "LocalHostName"])
+            .filter(|name| valid_node_name(name))
+    {
+        return name;
+    }
+    if let Some(name) = command_output_text("hostname", &[]).filter(|name| valid_node_name(name)) {
+        return name;
+    }
+    if let Some(name) = std::env::var_os("COMPUTERNAME")
+        .map(|value| value.to_string_lossy().trim().to_owned())
+        .filter(|name| valid_node_name(name))
+    {
+        return name;
+    }
+    "node".into()
+}
+
+fn write_json_owner_only(path: &Path, value: &impl Serialize) -> Result<()> {
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_vec_pretty(value)?)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+    }
+    std::fs::rename(tmp, path)?;
+    Ok(())
+}
+
+pub fn load_or_create_node(root: &Path, options: NodeOptions) -> Result<NodeInfo> {
+    let options = options.with_env_fallback();
+    let path = node_file(root);
+    let stored = std::fs::read(&path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<NodeInfo>(&bytes).ok());
+    let mut node = stored.unwrap_or_else(|| NodeInfo {
+        id: NodeId::new(),
+        name: default_node_name(),
+        os: std::env::consts::OS.into(),
+        arch: std::env::consts::ARCH.into(),
+        tags: Vec::new(),
+    });
+    let original = node.clone();
+    if let Some(name) = options
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| valid_node_name(name))
+    {
+        node.name = name.to_owned();
+    }
+    if !options.tags.is_empty() {
+        node.tags = normalize_tags(&options.tags);
+    }
+    node.os = std::env::consts::OS.into();
+    node.arch = std::env::consts::ARCH.into();
+    if node != original || !path.exists() {
+        write_json_owner_only(&path, &node)?;
+    }
+    Ok(node)
+}
+
 pub async fn run_server(root: PathBuf, scrollback: usize) -> Result<()> {
     run_server_with_listen(root, scrollback, ListenOptions::default()).await
 }
@@ -71,8 +212,18 @@ pub async fn run_server_with_listen(
     scrollback: usize,
     listen: ListenOptions,
 ) -> Result<()> {
+    run_server_with_node(root, scrollback, listen, NodeOptions::default()).await
+}
+
+pub async fn run_server_with_node(
+    root: PathBuf,
+    scrollback: usize,
+    listen: ListenOptions,
+    node_options: NodeOptions,
+) -> Result<()> {
     std::fs::create_dir_all(&root)
         .with_context(|| format!("could not create {}", root.display()))?;
+    let node = load_or_create_node(&root, node_options)?;
     let listener = TcpListener::bind((listen.host, listen.port)).await?;
     let endpoint = format!("tcp://{}", listener.local_addr()?);
     let file = ServerFile {
@@ -89,6 +240,7 @@ pub async fn run_server_with_listen(
         file.token.clone(),
         scrollback,
         file.started,
+        node,
     ));
     let shutdown = Arc::clone(&state.shutdown);
     let accept_state = Arc::clone(&state);
@@ -162,6 +314,14 @@ pub async fn start_detached(root: &Path) -> Result<()> {
 }
 
 pub async fn start_detached_with_listen(root: &Path, listen: ListenOptions) -> Result<()> {
+    start_detached_with_node(root, listen, NodeOptions::default()).await
+}
+
+pub async fn start_detached_with_node(
+    root: &Path,
+    listen: ListenOptions,
+    node: NodeOptions,
+) -> Result<()> {
     std::fs::create_dir_all(root)?;
     let exe = server_executable();
     let log = std::fs::OpenOptions::new()
@@ -185,6 +345,12 @@ pub async fn start_detached_with_listen(root: &Path, listen: ListenOptions) -> R
         .arg(listen.host.to_string())
         .arg("--port")
         .arg(listen.port.to_string());
+    if let Some(name) = node.name {
+        command.arg("--node-name").arg(name);
+    }
+    for tag in node.tags {
+        command.arg("--node-tag").arg(tag);
+    }
     command
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::from(log))
@@ -1053,6 +1219,7 @@ impl Inner {
 
 pub struct ServerState {
     root: PathBuf,
+    node: NodeInfo,
     inner: RwLock<Inner>,
     automations: Arc<RwLock<HashMap<String, crate::wire::AutomationInfo>>>,
     automation_inflight: Arc<AtomicUsize>,
@@ -1068,6 +1235,7 @@ pub struct ServerState {
     snapshot_frames: Mutex<HashMap<SessionId, (SnapshotCacheKey, bytes::Bytes)>>,
     completion_waiters: Mutex<CompletionWaiters>,
     next_completion_waiter: AtomicU64,
+    memory_cache: Mutex<Option<(std::time::Instant, u64)>>,
     runtime: Option<tokio::runtime::Handle>,
 }
 
@@ -1118,11 +1286,13 @@ impl ServerState {
         token: String,
         scrollback: usize,
         started: chrono::DateTime<chrono::Utc>,
+        node: NodeInfo,
     ) -> Self {
         let (events, _) = broadcast::channel(1024);
         let automations = load_automations(&root);
         Self {
             root,
+            node,
             inner: RwLock::new(Inner {
                 sessions: HashMap::new(),
                 session_target_index: SessionTargetIndex::default(),
@@ -1146,6 +1316,7 @@ impl ServerState {
             snapshot_frames: Mutex::new(HashMap::new()),
             completion_waiters: Mutex::new(CompletionWaiters::default()),
             next_completion_waiter: AtomicU64::new(1),
+            memory_cache: Mutex::new(None),
             runtime: tokio::runtime::Handle::try_current().ok(),
         }
     }
@@ -1405,7 +1576,24 @@ impl ServerState {
         }
     }
 
+    fn memory_bytes(&self) -> Option<u64> {
+        const MEMORY_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(1);
+        let now = std::time::Instant::now();
+        let cached = *self.memory_cache.lock().unwrap();
+        if let Some((at, bytes)) = cached
+            && now.duration_since(at) < MEMORY_CACHE_TTL
+        {
+            return Some(bytes);
+        }
+        let measured = rss_bytes();
+        if let Some(bytes) = measured {
+            *self.memory_cache.lock().unwrap() = Some((now, bytes));
+        }
+        measured.or(cached.map(|(_, bytes)| bytes))
+    }
+
     fn status(&self) -> ServerStatus {
+        let memory_bytes = self.memory_bytes();
         let inner = self.inner.read().unwrap();
         ServerStatus {
             version: env!("CARGO_PKG_VERSION").into(),
@@ -1413,12 +1601,14 @@ impl ServerState {
                 "pane_scrollback".into(),
                 "conditional_capture".into(),
                 "tail_capture".into(),
+                "node_identity".into(),
             ],
+            node: Some(self.node.clone()),
             pid: std::process::id(),
             endpoint: self.endpoint.clone(),
             sessions: inner.sessions.len(),
             panes: inner.panes.len(),
-            memory_bytes: rss_bytes(),
+            memory_bytes,
             started: self.started,
         }
     }
@@ -4964,6 +5154,7 @@ mod tests {
             "token".into(),
             100,
             chrono::Utc::now(),
+            NodeInfo::new("test"),
         ));
         let mut first = state.events.subscribe();
         let mut second = state.events.subscribe();
@@ -4982,6 +5173,7 @@ mod tests {
             "token".into(),
             100,
             chrono::Utc::now(),
+            NodeInfo::new("test"),
         ));
         let session = SessionId::new();
         let snapshot = Snapshot {
@@ -5345,6 +5537,7 @@ mod tests {
             "token".into(),
             100,
             chrono::Utc::now(),
+            NodeInfo::new("test"),
         ));
         let pane: PaneId = "pane:test".parse().unwrap();
         let window: WindowId = "window:00000000-0000-0000-0000-000000123456"
@@ -5402,6 +5595,7 @@ mod tests {
             "token".into(),
             100,
             chrono::Utc::now(),
+            NodeInfo::new("test"),
         ));
         let before = state.events.receiver_count();
         let (outgoing, incoming) = mpsc::channel(1);
