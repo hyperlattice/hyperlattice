@@ -89,11 +89,16 @@ fn main() {
     drop(initial_tail);
 
     let warm_started = Instant::now();
-    let warm = load_cached_page(&source, &cache, true, None).unwrap();
+    let warm_region = Region::new(GLOBAL);
+    let warm = ensure_history_tail_page(&source, &cache, true)
+        .unwrap()
+        .unwrap();
+    let warm_allocated = warm_region.change().bytes_allocated;
     println!(
-        "warm events={} elapsed_ms={:.3} peak_rss_mib={:.1}",
+        "cold_journal_warm events={} elapsed_ms={:.3} allocated_mib={:.2} peak_rss_mib={:.1}",
         warm.events.len(),
         warm_started.elapsed().as_secs_f64() * 1000.0,
+        warm_allocated as f64 / (1024.0 * 1024.0),
         peak_rss_kib() as f64 / 1024.0
     );
     let started = Instant::now();

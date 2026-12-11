@@ -658,8 +658,10 @@ fn put_journal_u64(bytes: &mut [u8], at: usize, value: u64) {
     bytes[at..at + 8].copy_from_slice(&value.to_le_bytes());
 }
 
-fn encode_journal_header(header: JournalHeader) -> [u8; JOURNAL_HEADER_BYTES] {
-    let mut bytes = [0; JOURNAL_HEADER_BYTES];
+const JOURNAL_HEADER_FIELDS_BYTES: usize = 64;
+
+fn encode_journal_header(header: JournalHeader) -> [u8; JOURNAL_HEADER_FIELDS_BYTES] {
+    let mut bytes = [0; JOURNAL_HEADER_FIELDS_BYTES];
     bytes[..8].copy_from_slice(JOURNAL_MAGIC);
     put_journal_u64(&mut bytes, 8, header.parsed_offset);
     put_journal_u64(&mut bytes, 16, header.event_count);
