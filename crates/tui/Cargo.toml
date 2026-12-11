@@ -24,6 +24,7 @@ hl-core.workspace = true
 hl-engine.workspace = true
 hl-mux.workspace = true
 image.workspace = true
+lz4_flex.workspace = true
 memchr.workspace = true
 nucleo-matcher.workspace = true
 notify.workspace = true

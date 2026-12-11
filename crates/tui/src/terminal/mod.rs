@@ -55,6 +55,7 @@ pub enum PaneConnection {
     Connecting,
     Live,
     Reconnecting,
+    Syncing,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,7 +86,7 @@ pub enum Operation {
     },
     Acknowledge {
         pane: PaneId,
-        bytes: Vec<u8>,
+        bytes: bytes::Bytes,
     },
     Close(PaneId),
 }
@@ -223,7 +224,7 @@ pub enum Msg {
     },
     Output {
         pane: PaneId,
-        bytes: Vec<u8>,
+        bytes: bytes::Bytes,
         len: usize,
     },
     Resync {
@@ -2179,6 +2180,7 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
     let connection = match shell.connection {
         PaneConnection::Connecting => " · connecting…",
         PaneConnection::Reconnecting => " · reconnecting…",
+        PaneConnection::Syncing => " · resyncing…",
         PaneConnection::Live | PaneConnection::Local => "",
     };
     let title = format!(
@@ -2288,6 +2290,7 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
             let connection_note = match pane.connection {
                 PaneConnection::Connecting => " · connecting…",
                 PaneConnection::Reconnecting => " · reconnecting…",
+                PaneConnection::Syncing => " · resyncing…",
                 PaneConnection::Live | PaneConnection::Local => "",
             };
             let ended_note = if pane.ended { " · exited" } else { "" };
@@ -2304,7 +2307,7 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
                 theme.pair(Role::Error, Role::HeaderBg)
             } else if matches!(
                 pane.connection,
-                PaneConnection::Connecting | PaneConnection::Reconnecting
+                PaneConnection::Connecting | PaneConnection::Reconnecting | PaneConnection::Syncing
             ) {
                 theme.pair(Role::Warning, Role::HeaderBg)
             } else {
@@ -2431,14 +2434,14 @@ mod tests {
             Action::Terminal(Msg::Output {
                 pane,
                 len: bytes.len(),
-                bytes: bytes.to_vec(),
+                bytes: bytes.to_vec().into(),
             })
         };
         assert_eq!(
             update(&mut state, output(b"abc\x1b[6")),
             vec![Effect::Terminal(Operation::Acknowledge {
                 pane,
-                bytes: b"abc\x1b[6".to_vec(),
+                bytes: b"abc\x1b[6".to_vec().into(),
             })]
         );
         assert_eq!(
@@ -2446,7 +2449,7 @@ mod tests {
             vec![
                 Effect::Terminal(Operation::Acknowledge {
                     pane,
-                    bytes: b"n".to_vec(),
+                    bytes: b"n".to_vec().into(),
                 }),
                 Effect::Terminal(Operation::Write {
                     pane,
@@ -2524,7 +2527,7 @@ mod tests {
             Action::Terminal(Msg::Output {
                 pane,
                 len: 15,
-                bytes: b"finished output".to_vec(),
+                bytes: b"finished output".to_vec().into(),
             }),
         );
         let before = state.terminal.tabs[state.terminal.tab].panes[0]
@@ -2571,7 +2574,7 @@ mod tests {
             Action::Terminal(Msg::Output {
                 pane,
                 len: output.len(),
-                bytes: output.into_bytes(),
+                bytes: output.into_bytes().into(),
             }),
         );
         let offset = |state: &crate::app::AppState| {
@@ -2610,7 +2613,7 @@ mod tests {
             Action::Terminal(Msg::Output {
                 pane,
                 len: 8,
-                bytes: b"\x1b[?1049h".to_vec(),
+                bytes: b"\x1b[?1049h".to_vec().into(),
             }),
         );
         assert_eq!(
@@ -2638,7 +2641,7 @@ mod tests {
             Action::Terminal(Msg::Output {
                 pane,
                 len: output.len(),
-                bytes: output.into_bytes(),
+                bytes: output.into_bytes().into(),
             }),
         );
         update(
@@ -2675,7 +2678,7 @@ mod tests {
             Action::Terminal(Msg::Output {
                 pane,
                 len: output.len(),
-                bytes: output.into_bytes(),
+                bytes: output.into_bytes().into(),
             }),
         );
         update(
@@ -2845,7 +2848,7 @@ mod tests {
             Action::Terminal(Msg::Output {
                 pane,
                 len: 7,
-                bytes: b"copy me".to_vec(),
+                bytes: b"copy me".to_vec().into(),
             }),
         );
         let effects = update(
@@ -2891,7 +2894,7 @@ mod tests {
             Action::Terminal(Msg::Output {
                 pane,
                 len: output.len(),
-                bytes: output.into_bytes(),
+                bytes: output.into_bytes().into(),
             }),
         );
         let effects = update(
@@ -2931,7 +2934,7 @@ mod tests {
             Action::Terminal(Msg::Output {
                 pane,
                 len: 8,
-                bytes: b"clear me".to_vec(),
+                bytes: b"clear me".to_vec().into(),
             }),
         );
         let cursor_before = state.terminal.tabs[state.terminal.tab]
@@ -2973,7 +2976,7 @@ mod tests {
             Action::Terminal(Msg::Output {
                 pane,
                 len: modes.len(),
-                bytes: modes,
+                bytes: modes.into(),
             }),
         );
         update(
@@ -3009,7 +3012,7 @@ mod tests {
             Action::Terminal(Msg::Output {
                 pane,
                 len: 7,
-                bytes: b"keep me".to_vec(),
+                bytes: b"keep me".to_vec().into(),
             }),
         );
         update(
@@ -3049,7 +3052,7 @@ mod tests {
             Action::Terminal(Msg::Output {
                 pane,
                 len: 9 + wrapped.len(),
-                bytes: format!("copy me\r\n{wrapped}").into_bytes(),
+                bytes: format!("copy me\r\n{wrapped}").into_bytes().into(),
             }),
         );
         let effects = update(
@@ -3371,6 +3374,34 @@ mod tests {
         let rendered = render(&state);
         assert!(rendered.contains("[builder]"), "{rendered}");
         assert!(rendered.contains("connecting"), "{rendered}");
+    }
+
+    #[test]
+    fn resyncing_remote_shell_state_is_visible() {
+        let mut state = booted(160, 34);
+        let effects = update(
+            &mut state,
+            Action::Command(crate::commands::Command::with_arg(
+                "terminal.spawn",
+                "--node builder",
+            )),
+        );
+        let pane = effects
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::Terminal(Operation::Spawn { pane, .. }) => Some(*pane),
+                _ => None,
+            })
+            .expect("remote shell spawn");
+        update(
+            &mut state,
+            Action::Terminal(Msg::Connection {
+                pane,
+                connection: PaneConnection::Syncing,
+            }),
+        );
+        let rendered = render(&state);
+        assert!(rendered.contains("resyncing"), "{rendered}");
     }
 
     #[test]

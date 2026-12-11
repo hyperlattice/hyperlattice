@@ -1,4 +1,3 @@
-use base64::Engine as _;
 use hl_mux::client::MuxClient;
 use hl_mux::model::{CaptureFormat, PaneActivity};
 use hl_mux::server::run_server;
@@ -105,11 +104,9 @@ async fn main() {
         else {
             panic!("unexpected response");
         };
-        let decoded = base64::engine::general_purpose::STANDARD
-            .decode(&capture.bytes_base64)
-            .unwrap();
+        let decoded = capture.decode_bytes().unwrap();
         let text = String::from_utf8(decoded).unwrap();
-        capture_memory += capture.bytes_base64.len() + text.len();
+        capture_memory += capture.transport_len() + text.len();
         capture_matches += usize::from(text.contains("Do you want to approve this plan?"));
     }
     let capture_elapsed = capture_started.elapsed();

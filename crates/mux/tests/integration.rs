@@ -136,6 +136,7 @@ async fn smallest_resize_policy_uses_the_smallest_attached_client() {
             session: Some(session.clone()),
             rows: Some(20),
             cols: Some(80),
+            compressed: false,
         })
         .await
         .unwrap()
@@ -167,6 +168,67 @@ async fn smallest_resize_policy_uses_the_smallest_attached_client() {
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+}
+
+#[tokio::test]
+async fn smallest_resize_policy_keeps_stream_sizes_across_resync_subscriptions() {
+    let listen = ListenOptions {
+        resize_policy: ResizePolicy::Smallest,
+        ..ListenOptions::default()
+    };
+    let (_temp, root, first) = server_client_with_listen(listen).await;
+    let second = MuxClient::connect_root(&root, false).await.unwrap();
+    let Response::CreatedSession(created) = first
+        .request(Request::NewSession {
+            label: Some("smallest-resync".into()),
+            window_label: None,
+            spawn: sized_stream_spawn(40, 120),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let pane = created.pane_ids[0].to_string();
+    let Response::Capture(_) = second
+        .request(Request::StreamPane {
+            pane: pane.clone(),
+            session: Some(session.clone()),
+            rows: Some(20),
+            cols: Some(80),
+            compressed: false,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected stream response");
+    };
+    assert_eq!(pane_size(&first, &session, &pane).await, (20, 80));
+
+    let Response::Capture(_) = second
+        .request(Request::StreamPane {
+            pane: pane.clone(),
+            session: Some(session.clone()),
+            rows: None,
+            cols: None,
+            compressed: false,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected resync response");
+    };
+    first
+        .request(Request::ResizePane {
+            pane: pane.clone(),
+            session: Some(session.clone()),
+            rows: 30,
+            cols: 100,
+        })
+        .await
+        .unwrap();
+    assert_eq!(pane_size(&first, &session, &pane).await, (20, 80));
 }
 
 #[tokio::test]
@@ -367,6 +429,7 @@ async fn fixed_resize_policy_keeps_the_server_viewport() {
             session: Some(session.clone()),
             rows: Some(20),
             cols: Some(80),
+            compressed: false,
         })
         .await
         .unwrap()
@@ -421,6 +484,84 @@ async fn direct_input_frames_reach_panes() {
         assert!(Instant::now() < deadline, "capture missing output: {text}");
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
+}
+
+#[tokio::test]
+async fn binary_capture_transport_preserves_large_compressed_baselines() {
+    let (_temp, client) = server_client().await;
+    let mut spawn = shell_spawn();
+    spawn.argv = vec![
+        "python3".into(),
+        "-c".into(),
+        "import sys;sys.stdout.write(''.join('worker-%02d request id=%08x duration=%dms status=%s\\n' % (i%32,(i*1103515245+12345)&0xffffffff,8+i%97,'retry' if i%11==0 else 'ok') for i in range(512)))".into(),
+    ];
+    spawn.keep_open = true;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("binary-capture".into()),
+            window_label: None,
+            spawn,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let pane = created.pane_ids[0].clone();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let Response::Capture(capture) = client
+            .request(Request::Capture {
+                pane: Some(pane.to_string()),
+                session: Some(created.session_id.to_string()),
+                window: None,
+                format: hl_mux::model::CaptureFormat::Vt,
+                trim: false,
+                unwrap: false,
+                since_revision: None,
+                lines: None,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        if String::from_utf8_lossy(&capture.decode_bytes().unwrap()).contains("worker-00") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "missing binary capture output");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let Response::Capture(baseline) = client
+        .request(Request::StreamPane {
+            pane: pane.to_string(),
+            session: Some(created.session_id.to_string()),
+            rows: None,
+            cols: None,
+            compressed: true,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert!(
+        baseline.binary,
+        "large capture did not use binary transport"
+    );
+    assert!(baseline.bytes_base64.is_empty());
+    assert!(baseline.binary_bytes.is_some());
+    assert!(matches!(baseline.encoding.as_deref(), Some("lz4" | "zstd")));
+    let decoded = baseline.decode_bytes().unwrap();
+    assert!(String::from_utf8_lossy(&decoded).contains("worker-00"));
+    let json = serde_json::to_value(&baseline).unwrap();
+    assert!(
+        json["bytes_base64"]
+            .as_str()
+            .is_some_and(|encoded| !encoded.is_empty()),
+        "binary captures should still serialize capture bytes as base64"
+    );
 }
 
 #[tokio::test]
@@ -4529,6 +4670,7 @@ async fn compressed_attach_snapshots_decode() {
         .input(&pane, b"echo compressed-snapshot-ok\n")
         .await
         .unwrap();
+    let mut snapshots = client.snapshots();
     let Response::Attach(_) = client
         .request(Request::Attach {
             session: created.session_id.to_string(),
@@ -4541,7 +4683,6 @@ async fn compressed_attach_snapshots_decode() {
         panic!("unexpected response");
     };
 
-    let mut snapshots = client.snapshots();
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         tokio::time::timeout(Duration::from_millis(500), snapshots.changed())
@@ -4883,17 +5024,17 @@ async fn streamed_output_arrives_as_ordered_binary_frames() {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         assert!(Instant::now() < deadline, "stream did not finish");
-        let (id, bytes) = tokio::time::timeout(Duration::from_secs(1), outputs.recv())
+        let chunk = tokio::time::timeout(Duration::from_secs(1), outputs.recv())
             .await
             .unwrap()
             .unwrap();
-        if id.as_ref() != pane {
+        if chunk.pane != pane {
             continue;
         }
-        if bytes.is_empty() {
+        if chunk.is_empty() {
             break;
         }
-        streamed.extend_from_slice(&bytes);
+        streamed.extend_from_slice(&chunk.bytes().unwrap());
     }
     let text = String::from_utf8_lossy(&streamed);
     let one = text.find("stream-one").unwrap();
@@ -4957,6 +5098,7 @@ async fn stream_pane_resynchronizes_existing_output_then_streams_live_bytes() {
             session: Some(created.session_id.to_string()),
             rows: Some(31),
             cols: Some(97),
+            compressed: true,
         })
         .await
         .unwrap()
@@ -4975,7 +5117,7 @@ async fn stream_pane_resynchronizes_existing_output_then_streams_live_bytes() {
         panic!("unexpected response");
     };
     assert_eq!((info.rows, info.cols), (31, 97));
-    assert_eq!(baseline.encoding.as_deref(), Some("zstd"));
+    assert!(matches!(baseline.encoding.as_deref(), Some("lz4" | "zstd")));
     let compressed_len = base64::Engine::decode(
         &base64::engine::general_purpose::STANDARD,
         &baseline.bytes_base64,
@@ -4984,13 +5126,36 @@ async fn stream_pane_resynchronizes_existing_output_then_streams_live_bytes() {
     .len();
     let baseline = baseline.decode_bytes().unwrap();
     assert!(
-        compressed_len * 4 < baseline.len(),
+        compressed_len * 3 < baseline.len(),
         "stream baseline compressed to {compressed_len} of {} bytes",
         baseline.len()
     );
     assert!(
         String::from_utf8_lossy(&baseline).contains("baseline-output"),
         "stream baseline missing prior output"
+    );
+
+    let Response::Capture(compressed_baseline) = client
+        .request(Request::StreamPane {
+            pane: pane.to_string(),
+            session: Some(created.session_id.to_string()),
+            rows: None,
+            cols: None,
+            compressed: true,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert!(matches!(
+        compressed_baseline.encoding.as_deref(),
+        Some("lz4" | "zstd")
+    ));
+    let compressed_baseline = compressed_baseline.decode_bytes().unwrap();
+    assert!(
+        String::from_utf8_lossy(&compressed_baseline).contains("baseline-output"),
+        "compressed stream baseline missing prior output"
     );
 
     client
@@ -5001,15 +5166,126 @@ async fn stream_pane_resynchronizes_existing_output_then_streams_live_bytes() {
     let mut streamed = Vec::new();
     loop {
         assert!(Instant::now() < deadline, "missing live streamed output");
-        let (id, bytes) = tokio::time::timeout(Duration::from_secs(1), outputs.recv())
+        let chunk = tokio::time::timeout(Duration::from_secs(1), outputs.recv())
             .await
             .unwrap()
             .unwrap();
-        if id.as_ref() == pane.as_str() && !bytes.is_empty() {
-            streamed.extend_from_slice(&bytes);
+        if chunk.pane == pane.to_string() && !chunk.is_empty() {
+            streamed.extend_from_slice(&chunk.bytes().unwrap());
             if String::from_utf8_lossy(&streamed).contains("live-stream-output") {
                 break;
             }
         }
     }
+}
+
+#[tokio::test]
+async fn compressible_streamed_output_uses_compressed_frames_without_reordering() {
+    let (_temp, client) = server_client().await;
+    let mut outputs = client.outputs();
+    let mut spawn = shell_spawn();
+    spawn.argv = vec![
+        "python3".into(),
+        "-c".into(),
+        "import sys;sys.stdout.write('compressible mux stream line \\n'*1024);sys.stdout.write('COMPRESSED_STREAM_DONE\\n')".into(),
+    ];
+    spawn.keep_open = true;
+    spawn.stream_output = true;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("stream-compressed".into()),
+            window_label: None,
+            spawn,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let pane = created.pane_ids[0].to_string();
+    let mut streamed = Vec::new();
+    let mut wire_bytes = 0usize;
+    let mut compressed_frames = 0usize;
+    let mut next_offset = 0u64;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "compressed stream did not finish"
+        );
+        let chunk = tokio::time::timeout(Duration::from_secs(1), outputs.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if chunk.pane != pane {
+            continue;
+        }
+        let offset = chunk.offset.expect("sequenced output chunk");
+        if chunk.is_empty() {
+            assert_eq!(offset, next_offset, "EOF offset skipped output");
+            break;
+        }
+        assert_eq!(offset, next_offset, "stream output offset gap");
+        next_offset += chunk.len() as u64;
+        wire_bytes += chunk.wire_bytes;
+        compressed_frames += usize::from(chunk.compressed);
+        streamed.extend_from_slice(&chunk.bytes().unwrap());
+    }
+    let text = String::from_utf8_lossy(&streamed);
+    assert!(text.contains("COMPRESSED_STREAM_DONE"));
+    assert!(compressed_frames > 0, "compressible output stayed raw");
+    assert!(
+        wire_bytes * 10 < streamed.len(),
+        "compressed wire bytes {} did not shrink output {}",
+        wire_bytes,
+        streamed.len()
+    );
+}
+
+#[tokio::test]
+async fn congested_sequenced_output_drops_with_visible_offsets_but_eof_survives() {
+    let (_temp, client) = server_client().await;
+    let mut outputs = client.outputs();
+    let mut spawn = shell_spawn();
+    spawn.argv = vec![
+        "python3".into(),
+        "-c".into(),
+        "import sys;sys.stdout.write('congested mux stream output line \\n'*32768)".into(),
+    ];
+    spawn.keep_open = true;
+    spawn.stream_output = true;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("stream-congestion".into()),
+            window_label: None,
+            spawn,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let pane = created.pane_ids[0].to_string();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let mut chunks = Vec::new();
+    while let Ok(Some(chunk)) =
+        tokio::time::timeout(Duration::from_millis(100), outputs.recv()).await
+    {
+        if chunk.pane == pane {
+            chunks.push(chunk);
+        }
+    }
+    assert!(chunks.len() >= 2, "missing congested output chunks");
+    let first = &chunks[0];
+    assert_eq!(first.offset, Some(0));
+    let first_end = first.len() as u64;
+    let last = chunks.last().unwrap();
+    assert!(last.is_empty(), "final chunk should be reliable EOF");
+    assert!(
+        last.offset.unwrap() > first_end,
+        "congestion did not produce a visible sequence gap: first_end={first_end} eof={:?} chunks={}",
+        last.offset,
+        chunks.len()
+    );
 }
