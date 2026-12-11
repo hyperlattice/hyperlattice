@@ -17,7 +17,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
 const PING_MIN_TIMEOUT: Duration = Duration::from_secs(3);
 const PING_MAX_TIMEOUT: Duration = Duration::from_secs(15);
 const RESYNC_TIMEOUT: Duration = Duration::from_secs(10);
-const INPUT_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+const INPUT_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const RESYNC_PENDING_WIRE_BYTES: usize = 128 * 1024;
 const ACTIVE_OUTPUT_PING_INTERVAL: Duration = Duration::from_secs(5);
 
@@ -47,6 +47,7 @@ struct RemoteConnection {
 
 struct RemoteSharedState {
     connection: Option<RemoteConnection>,
+    input_live: bool,
     rows: u16,
     cols: u16,
     applied_size: Option<(u16, u16)>,
@@ -63,6 +64,7 @@ impl RemoteShared {
         Self {
             state: Mutex::new(RemoteSharedState {
                 connection: None,
+                input_live: false,
                 rows,
                 cols,
                 applied_size: None,
@@ -76,9 +78,9 @@ impl RemoteShared {
         self.state.lock().unwrap().connection.clone()
     }
 
-    fn wait_connection(&self) -> Option<RemoteConnection> {
+    fn wait_input_connection(&self) -> Option<RemoteConnection> {
         let mut state = self.state.lock().unwrap();
-        while state.connection.is_none() && !state.closed {
+        while (state.connection.is_none() || !state.input_live) && !state.closed {
             state = self.changed.wait(state).unwrap();
         }
         if state.closed {
@@ -88,10 +90,18 @@ impl RemoteShared {
         }
     }
 
+    fn mark_input_live(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.input_live = true;
+        drop(state);
+        self.changed.notify_all();
+    }
+
     fn set_connection(&self, connection: RemoteConnection) {
         let mut state = self.state.lock().unwrap();
         if !state.closed {
             state.connection = Some(connection);
+            state.input_live = false;
         }
         drop(state);
         self.changed.notify_all();
@@ -105,6 +115,7 @@ impl RemoteShared {
             .is_some_and(|connection| Arc::ptr_eq(&connection.client, client))
         {
             state.connection = None;
+            state.input_live = false;
         }
         drop(state);
         self.changed.notify_all();
@@ -139,6 +150,7 @@ impl RemoteShared {
     fn close(&self) -> Option<RemoteConnection> {
         let mut state = self.state.lock().unwrap();
         state.closed = true;
+        state.input_live = false;
         let connection = state.connection.take();
         drop(state);
         self.changed.notify_all();
@@ -218,17 +230,27 @@ pub(crate) fn open_remote_shell(
     let input_shared = Arc::clone(&shared);
     let writer_queued = Arc::clone(&input_queued);
     std::thread::spawn(move || {
-        for bytes in queued {
+        while let Ok(first) = queued.recv() {
             writer_queued.fetch_sub(1, Ordering::Relaxed);
+            let mut bytes = first;
+            while bytes.len() < 16 * 1024 {
+                match queued.try_recv() {
+                    Ok(next) => {
+                        writer_queued.fetch_sub(1, Ordering::Relaxed);
+                        bytes.extend_from_slice(&next);
+                    }
+                    Err(_) => break,
+                }
+            }
             loop {
-                let Some(connection) = input_shared.wait_connection() else {
+                let Some(connection) = input_shared.wait_input_connection() else {
                     return;
                 };
                 let client = Arc::clone(&connection.client);
                 let result = runtime.block_on(async {
                     tokio::time::timeout(
                         INPUT_WRITE_TIMEOUT,
-                        connection.client.input(&connection.pane, &bytes),
+                        connection.client.input_reliable(&connection.pane, &bytes),
                     )
                     .await
                     .unwrap_or_else(|_| Err(eyre::eyre!("remote input write timed out")))
@@ -814,6 +836,7 @@ async fn remote_shell_task(
             pane,
             connection: shell::PaneConnection::Live,
         }));
+        shared.mark_input_live();
         if let Some(status) = initial_status.and_then(|status| u32::try_from(status).ok()) {
             let _ = actions.send(Action::Terminal(shell::Msg::Exited(pane, Some(status))));
             let _ = actions.send(Action::Terminal(shell::Msg::Drained(pane)));

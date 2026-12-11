@@ -878,3 +878,93 @@ fn remote_mux_shell_recovers_contiguous_output_after_transport_reconnect() {
     let _ = child.wait();
     result.unwrap();
 }
+
+#[test]
+#[ignore = "requires local sshd and hyperlattice installed in ~/.local/bin"]
+#[cfg(not(windows))]
+fn remote_mux_shell_recovers_input_after_server_restart() {
+    let home = std::env::temp_dir().join(format!("hl-remote-restart-{}", uuid::Uuid::new_v4()));
+    let config = home.join("config");
+    let data = home.join("data");
+    let workspace = home.join("workspace");
+    fs::create_dir_all(&config).unwrap();
+    fs::create_dir_all(&data).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+    fs::write(
+        config.join("hosts.json"),
+        "[{\"name\":\"local\",\"endpoint\":\"ssh://localhost/127.0.0.1:7411\"}]",
+    )
+    .unwrap();
+
+    let pty = native_pty_system()
+        .openpty(PtySize {
+            rows: ROWS,
+            cols: COLS,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .expect("a pseudo terminal");
+    let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_hyperlattice"));
+    command.cwd(workspace);
+    command.env("COLORTERM", "truecolor");
+    let runtime_id = uuid::Uuid::new_v4().simple().to_string();
+    let runtime_dir = std::env::temp_dir().join(format!("h{}", &runtime_id[..8]));
+    fs::create_dir_all(&runtime_dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&runtime_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    command.env("XDG_RUNTIME_DIR", &runtime_dir);
+    command.env("SHELL", "/bin/sh");
+    command.arg("--config-dir");
+    command.arg(config);
+    command.arg("--data-dir");
+    command.arg(data);
+    command.args(["--engine", "fake"]);
+    let mut child = pty.slave.spawn_command(command).expect("the binary starts");
+    drop(pty.slave);
+
+    let mut reader = pty.master.try_clone_reader().unwrap();
+    let (sender, output) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buffer = [0u8; 8192];
+        while let Ok(count) = reader.read(&mut buffer) {
+            if count == 0 || sender.send(buffer[..count].to_vec()).is_err() {
+                break;
+            }
+        }
+    });
+    let mut screen = Screen {
+        output,
+        input: pty.master.take_writer().unwrap(),
+        parser: vt100::Parser::new(ROWS, COLS, 0),
+        raw: Vec::new(),
+    };
+
+    let result = (|| {
+        screen.wait_for("≡  Workspace")?;
+        screen.send(b"/spawn --node local\r");
+        screen.wait_for("[local]")?;
+        screen.wait_until("the remote connection becomes live", |text| {
+            !text.contains("connecting") && !text.contains("reconnecting")
+        })?;
+        screen.send(b"echo HL_BEFORE_RESTART\r");
+        screen.wait_for("HL_BEFORE_RESTART")?;
+        let status = Command::new(env!("CARGO_BIN_EXE_hyperlattice"))
+            .args(["mux", "server", "stop"])
+            .status()
+            .expect("mux server stop runs");
+        if !status.success() {
+            return Err("could not stop the mux server".into());
+        }
+        screen.send(b"echo HL_AFTER_RESTART\r");
+        screen.wait_until("remote input resumes after mux server restart", |text| {
+            text.contains("HL_AFTER_RESTART")
+        })?;
+        Ok::<(), String>(())
+    })();
+    let _ = child.kill();
+    let _ = child.wait();
+    result.unwrap();
+}

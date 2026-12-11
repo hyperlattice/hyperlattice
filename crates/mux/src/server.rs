@@ -3422,6 +3422,7 @@ async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result
                 wire::CAPABILITY_OUTPUT_ZSTD.into(),
                 wire::CAPABILITY_OUTPUT_V2.into(),
                 wire::CAPABILITY_OUTPUT_V3.into(),
+                wire::CAPABILITY_INPUT_V2.into(),
             ],
         },
     )?;
@@ -3500,6 +3501,26 @@ async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result
                     if let Some(handle) = handle {
                         let _ = handle.write_input(bytes);
                     }
+                }
+            }
+            wire::FRAME_INPUT_V2 => {
+                if let Some((stream, sequence, bytes)) = wire::decode_input_v2(&frame.payload) {
+                    let handle = {
+                        let inner = state.inner.read().unwrap();
+                        inner
+                            .panes
+                            .iter()
+                            .find(|(pane, _)| wire::output_stream_id(pane.as_str()) == stream)
+                            .map(|(_, handle)| handle.clone())
+                    };
+                    if let Some(handle) = handle {
+                        let _ = handle.write_input(bytes);
+                    }
+                    let ack = Frame {
+                        kind: wire::FRAME_INPUT_ACK,
+                        payload: wire::encode_input_ack(sequence),
+                    };
+                    let _ = control_outgoing.send(ack).await;
                 }
             }
             wire::FRAME_DETACH => break,

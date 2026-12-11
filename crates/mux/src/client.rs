@@ -16,6 +16,7 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 type PendingRequests = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Response, String>>>>>;
+type PendingInputs = Arc<Mutex<HashMap<u64, oneshot::Sender<()>>>>;
 type TransportReader = Box<dyn AsyncRead + Unpin + Send>;
 type TransportWriter = Box<dyn AsyncWrite + Unpin + Send>;
 
@@ -298,7 +299,10 @@ pub struct MuxClient {
     writer: tokio::sync::Mutex<TransportWriter>,
     _transport_child: Option<tokio::process::Child>,
     pending: PendingRequests,
+    pending_inputs: PendingInputs,
     next: AtomicU64,
+    next_input: AtomicU64,
+    input_v2: bool,
     events: broadcast::Sender<Event>,
     outputs: Arc<OutputHub>,
     snapshots: watch::Sender<Option<Snapshot>>,
@@ -375,6 +379,7 @@ impl MuxClient {
                         wire::CAPABILITY_SNAPSHOT_DELTA.into(),
                         wire::CAPABILITY_CAPTURE_ZSTD.into(),
                         wire::CAPABILITY_CAPTURE_BINARY.into(),
+                        wire::CAPABILITY_INPUT_V2.into(),
                     ],
                 },
             )?,
@@ -386,11 +391,22 @@ impl MuxClient {
         if hello.kind != wire::FRAME_HELLO_OK {
             bail!("mux server rejected the handshake");
         }
+        let input_v2 = hello
+            .parse_json::<wire::HelloOk>()
+            .map(|hello| {
+                hello
+                    .capabilities
+                    .iter()
+                    .any(|capability| capability == wire::CAPABILITY_INPUT_V2)
+            })
+            .unwrap_or(false);
         let pending: PendingRequests = Arc::new(Mutex::new(HashMap::new()));
+        let pending_inputs: PendingInputs = Arc::new(Mutex::new(HashMap::new()));
         let (events, _) = broadcast::channel(256);
         let outputs = Arc::new(OutputHub::new());
         let (snapshots, _) = watch::channel(None);
         let read_pending = Arc::clone(&pending);
+        let read_pending_inputs = Arc::clone(&pending_inputs);
         let read_events = events.clone();
         let read_outputs = Arc::clone(&outputs);
         let read_snapshots = snapshots.clone();
@@ -427,6 +443,14 @@ impl MuxClient {
                                 };
                                 let _ = sender.send(result);
                             }
+                        }
+                    }
+                    wire::FRAME_INPUT_ACK => {
+                        if let Some(sequence) = wire::decode_input_ack(&frame.payload)
+                            && let Some(sender) =
+                                read_pending_inputs.lock().unwrap().remove(&sequence)
+                        {
+                            let _ = sender.send(());
                         }
                     }
                     wire::FRAME_CAPTURE_BINARY => {
@@ -681,13 +705,17 @@ impl MuxClient {
             for (_, sender) in read_pending.lock().unwrap().drain() {
                 let _ = sender.send(Err("mux server disconnected".into()));
             }
+            read_pending_inputs.lock().unwrap().clear();
             let _ = read_events.send(Event::new("mux_disconnected"));
         });
         Ok(Self {
             writer: tokio::sync::Mutex::new(writer),
             _transport_child: _child,
             pending,
+            pending_inputs,
             next: AtomicU64::new(1),
+            next_input: AtomicU64::new(1),
+            input_v2,
             events,
             outputs,
             snapshots,
@@ -711,6 +739,46 @@ impl MuxClient {
     }
 
     pub async fn input(&self, pane: &PaneId, bytes: &[u8]) -> Result<()> {
+        self.input_inner(pane, bytes, false).await
+    }
+
+    pub async fn input_reliable(&self, pane: &PaneId, bytes: &[u8]) -> Result<()> {
+        self.input_inner(pane, bytes, true).await
+    }
+
+    async fn input_inner(&self, pane: &PaneId, bytes: &[u8], wait_for_ack: bool) -> Result<()> {
+        if self.input_v2 {
+            let sequence = self.next_input.fetch_add(1, Ordering::Relaxed);
+            let payload =
+                wire::encode_input_v2(wire::output_stream_id(pane.as_str()), sequence, bytes);
+            if payload.len() + 5 > wire::MAX_FRAME {
+                bail!("mux input frame is too large");
+            }
+            let (sender, receiver) = oneshot::channel();
+            self.pending_inputs.lock().unwrap().insert(sequence, sender);
+            let frame = Frame {
+                kind: wire::FRAME_INPUT_V2,
+                payload,
+            };
+            let written = {
+                let mut writer = self.writer.lock().await;
+                match wire::write_frame(&mut *writer, &frame).await {
+                    Ok(()) => writer.flush().await,
+                    Err(error) => Err(error),
+                }
+            };
+            if let Err(error) = written {
+                self.pending_inputs.lock().unwrap().remove(&sequence);
+                return Err(error.into());
+            }
+            if wait_for_ack {
+                receiver
+                    .await
+                    .map_err(|_| eyre!("mux input acknowledgement task stopped"))?;
+            }
+            return Ok(());
+        }
+
         let id = pane.as_str().as_bytes();
         let payload_len = 2_usize
             .checked_add(id.len())
