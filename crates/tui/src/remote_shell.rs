@@ -3,7 +3,6 @@ use crate::hosts;
 use crate::paths::Paths;
 use crate::shell_flow::ShellFlow;
 use crate::terminal as shell;
-use base64::Engine as _;
 use hl_mux::client::MuxClient;
 use hl_mux::model::{PaneStatus, SessionId};
 use hl_mux::wire::{Request, Response, SpawnRequest};
@@ -278,6 +277,7 @@ async fn connect_remote(
                 rows: Some(rows),
                 cols: Some(cols),
                 stream_output: true,
+                resume: false,
             },
         })
         .await?
