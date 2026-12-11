@@ -6401,6 +6401,7 @@ mod tests {
                     AgentEvent::UserMessage("old prompt".into()),
                     AgentEvent::TextDelta("old output".into()),
                 ],
+                complete: true,
             }),
         );
         assert!(!effects.contains(&Effect::SavePrefs));
