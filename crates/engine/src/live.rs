@@ -7,7 +7,6 @@ use crate::agent::{
 use crate::history::{self, AccountRef, Found, Source, Stores};
 use crate::{acp, codex_app, spend};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
-#[cfg(test)]
 use hl_core::AgentEvent;
 use hl_core::{
     AccountId, AccountSlot, Capabilities, EngineCommand, EngineEvent, HistoryCursor,
@@ -178,6 +177,30 @@ struct PendingRevert {
 
 const MAX_INLINE_JOURNAL_CATCHUP_BYTES: u64 = 1024 * 1024;
 
+struct Xxh3Writer(u64);
+
+impl std::io::Write for Xxh3Writer {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 = xxhash_rust::xxh3::xxh3_64_with_seed(bytes, self.0);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn history_tail_fingerprint(events: &[AgentEvent]) -> u64 {
+    let mut hash = xxhash_rust::xxh3::xxh3_64(b"hyperlattice-history-tail-v1");
+    for event in events {
+        let mut writer = Xxh3Writer(hash);
+        if bincode::serialize_into(&mut writer, event).is_ok() {
+            hash = writer.0;
+        }
+    }
+    hash
+}
+
 struct HistoryLoadOptions {
     truncate_turn: Option<usize>,
     query: Option<String>,
@@ -206,6 +229,7 @@ struct Live {
     history_generation: HashMap<SessionId, u64>,
     cursor_warm_pending: HashMap<SessionId, u64>,
     cursor_warming: HashSet<SessionId>,
+    history_tail_fingerprints: HashMap<SessionId, u64>,
     cleared_native: HashSet<String>,
     steered: HashSet<SessionId>,
     reverting: HashMap<SessionId, PendingRevert>,
@@ -515,6 +539,7 @@ async fn run(
         history_generation: HashMap::new(),
         cursor_warm_pending: HashMap::new(),
         cursor_warming: HashSet::new(),
+        history_tail_fingerprints: HashMap::new(),
         cleared_native: load_cleared_native(&options.data),
         steered: HashSet::new(),
         reverting: HashMap::new(),
@@ -1802,6 +1827,7 @@ impl Live {
             let generation = self.history_generation.entry(session).or_insert(0);
             *generation += 1;
             self.cursor_warm_pending.remove(&session);
+            self.history_tail_fingerprints.remove(&session);
             *generation
         };
         match self
@@ -2940,6 +2966,14 @@ impl Live {
                 }
                 let warm_cursor =
                     !complete && result.as_ref().is_ok_and(|page| page.cursor_hash == 0);
+                let warm_fingerprint = warm_cursor
+                    .then(|| {
+                        result
+                            .as_ref()
+                            .ok()
+                            .map(|page| history_tail_fingerprint(&page.events))
+                    })
+                    .flatten();
                 match result {
                     Ok(page) => self.emit(EngineEvent::History {
                         session,
@@ -2962,6 +2996,9 @@ impl Live {
                     }
                 }
                 if warm_cursor {
+                    if let Some(fingerprint) = warm_fingerprint {
+                        self.history_tail_fingerprints.insert(session, fingerprint);
+                    }
                     self.cursor_warm_pending.insert(session, generation);
                     self.warm_history_cursor(session);
                 }
@@ -2971,17 +3008,21 @@ impl Live {
                 if self.cursor_warm_pending.get(&session).copied() == Some(generation) {
                     self.cursor_warm_pending.remove(&session);
                 }
+                let expected_fingerprint = self.history_tail_fingerprints.remove(&session);
                 if self.history_generation.get(&session).copied() == Some(generation)
                     && let Ok(Some(page)) = result
                 {
+                    let unchanged = expected_fingerprint.is_some_and(|fingerprint| {
+                        fingerprint == history_tail_fingerprint(&page.events)
+                    });
                     self.emit(EngineEvent::History {
                         session,
-                        events: page.events,
+                        events: if unchanged { Vec::new() } else { page.events },
                         complete: page.base_seq == 0 && page.cursor_hash != 0,
                         base_seq: page.base_seq,
                         next_seq: page.next_seq,
                         cursor_hash: page.cursor_hash,
-                        reset: true,
+                        reset: !unchanged,
                         speculative_tail: page.speculative_tail,
                         has_more: false,
                     });
@@ -3530,6 +3571,7 @@ mod tests {
             history_generation: HashMap::new(),
             cursor_warm_pending: HashMap::new(),
             cursor_warming: HashSet::new(),
+            history_tail_fingerprints: HashMap::new(),
             cleared_native: HashSet::new(),
             steered: HashSet::new(),
             reverting: HashMap::new(),
@@ -3823,6 +3865,73 @@ mod tests {
             }
         }
         assert!(!live.cursor_warm_pending.contains_key(&session));
+    }
+
+    #[tokio::test]
+    async fn unchanged_cursor_warm_only_sends_history_metadata() {
+        let (_data, mut live, mut events, _notices) =
+            test_live(mock_connector(Vec::new(), |_, _| async move {}));
+        let dir = tempfile::tempdir().unwrap();
+        let transcript = dir.path().join("chat.jsonl");
+        std::fs::write(
+            &transcript,
+            concat!(
+                r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"question"}]}}
+"#,
+                r#"{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"answer"}]}}
+"#
+            ),
+        )
+        .unwrap();
+        let session = SessionId::random();
+        let account = AccountSlot::CodexMain.id();
+        live.sessions.insert(
+            session,
+            Entry {
+                meta: SessionMeta {
+                    id: session,
+                    account,
+                    project: ProjectId::random(),
+                    title: "sync".into(),
+                    cwd: dir.path().to_owned(),
+                    branch: None,
+                    updated_at: Utc::now(),
+                    archived: false,
+                    worktree: false,
+                    parent: None,
+                },
+                account,
+                native: None,
+                source: Some(Source::Codex(transcript)),
+                fork: None,
+                history_cutoff: None,
+            },
+        );
+
+        live.handle(EngineCommand::LoadHistory { session });
+        while let Some(job) = live.tasks.join_next().await {
+            live.complete(job.unwrap());
+        }
+
+        let mut histories = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if let EngineEvent::History {
+                events: items,
+                cursor_hash,
+                reset,
+                ..
+            } = event
+            {
+                histories.push((items, cursor_hash, reset));
+            }
+        }
+        assert_eq!(histories.len(), 2);
+        assert!(!histories[0].0.is_empty());
+        assert_eq!(histories[0].1, 0);
+        assert!(histories[0].2);
+        assert!(histories[1].0.is_empty());
+        assert_ne!(histories[1].1, 0);
+        assert!(!histories[1].2);
     }
 
     #[tokio::test]

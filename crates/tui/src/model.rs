@@ -690,6 +690,7 @@ impl Model {
                 speculative_tail,
                 has_more,
             } => {
+                let events_empty = events.is_empty();
                 let backward = !reset
                     && cursor_hash != 0
                     && self
@@ -946,13 +947,15 @@ impl Model {
                 if speculative_tail && !stale_forward {
                     self.speculative_history_tails.insert(session);
                 }
-                if cursor_hash != 0 && reset {
+                if cursor_hash != 0 && (reset || events_empty) {
                     self.history_base_seqs
                         .entry(session)
                         .and_modify(|base| *base = (*base).min(base_seq))
                         .or_insert(base_seq);
                 }
-                if cursor_hash != 0 && (reset || incremental || (!backward && base_seq == 0)) {
+                if cursor_hash != 0
+                    && (reset || incremental || (!backward && (base_seq == 0 || events_empty)))
+                {
                     self.history_cursors.insert(
                         session,
                         hl_core::HistoryCursor {
@@ -2315,6 +2318,43 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn empty_history_metadata_installs_a_cursor_without_touching_transcript() {
+        let id = SessionId::from_u128(1);
+        let mut model = Model::new(Utc::now());
+        model.apply(EngineEvent::History {
+            session: id,
+            events: vec![AgentEvent::UserMessage("old".into())],
+            complete: false,
+            base_seq: 0,
+            next_seq: 0,
+            cursor_hash: 0,
+            reset: true,
+            speculative_tail: false,
+            has_more: false,
+        });
+        let before = model.transcripts[&id].items.clone();
+
+        model.apply(EngineEvent::History {
+            session: id,
+            events: Vec::new(),
+            complete: false,
+            base_seq: 10,
+            next_seq: 20,
+            cursor_hash: 99,
+            reset: false,
+            speculative_tail: false,
+            has_more: false,
+        });
+
+        assert_eq!(model.transcripts[&id].items, before);
+        assert_eq!(model.history_base_seq(id), Some(10));
+        assert_eq!(
+            model.history_cursor(id),
+            Some(hl_core::HistoryCursor { seq: 20, hash: 99 })
+        );
     }
 
     #[test]
