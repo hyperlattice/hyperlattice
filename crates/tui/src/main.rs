@@ -131,6 +131,27 @@ enum CliCommand {
         #[command(subcommand)]
         command: hosts::HostsCommand,
     },
+    #[command(about = "Probe the local and named remote mux nodes")]
+    Nodes {
+        #[arg(long, help = "Print machine-readable JSON")]
+        json: bool,
+        #[arg(long, default_value = "3s", help = "Per-node connect/status timeout")]
+        timeout: String,
+        #[arg(
+            long,
+            default_value_t = 16,
+            help = "Maximum concurrent node probes (1-64)"
+        )]
+        jobs: usize,
+        #[arg(long, help = "Do not start missing mux servers while probing")]
+        no_autostart: bool,
+        #[arg(long, help = "Read the last probe results without contacting nodes")]
+        cached: bool,
+        #[arg(long, help = "Fail when any node is offline")]
+        strict: bool,
+        #[arg(long, help = "Continuously refresh the live node table")]
+        watch: bool,
+    },
     #[command(about = "Coordinate multiple agent workers")]
     Orchestrate {
         #[command(subcommand)]
@@ -834,13 +855,45 @@ async fn run_cli(mut args: Args) -> Result<()> {
         }) => {
             let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
             if let Some(host) = connection.host.take() {
-                connection.server = Some(hosts::resolve(&paths, &host)?);
+                let remote = hosts::resolve(&paths, &host)?;
+                connection = hosts::connection_args(&remote);
             }
             return hl_mux::cli::run_mux(paths.data.join("mux"), command, connection).await;
         }
         Some(CliCommand::Hosts { command }) => {
             let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
             return hosts::run(&paths, command).await;
+        }
+        Some(CliCommand::Nodes {
+            json,
+            timeout,
+            jobs,
+            no_autostart,
+            cached,
+            strict,
+            watch,
+        }) => {
+            let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
+            let timeout = hosts::parse_nodes_timeout(&timeout)?;
+            if watch {
+                if json || cached {
+                    bail!("--watch requires live table output");
+                }
+                loop {
+                    print!("\x1b[2J\x1b[H");
+                    let reports =
+                        hosts::nodes(&paths, false, timeout, jobs, !no_autostart, false).await?;
+                    if strict && reports.iter().any(|report| !report.online) {
+                        bail!("one or more mux nodes are offline");
+                    }
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                }
+            }
+            let reports = hosts::nodes(&paths, json, timeout, jobs, !no_autostart, cached).await?;
+            if strict && reports.iter().any(|report| !report.online) {
+                bail!("one or more mux nodes are offline");
+            }
+            return Ok(());
         }
         Some(CliCommand::Orchestrate { command }) => {
             let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;

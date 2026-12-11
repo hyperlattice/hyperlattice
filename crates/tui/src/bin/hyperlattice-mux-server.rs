@@ -6,6 +6,7 @@ async fn main() -> eyre::Result<()> {
     let mut scrollback = hl_mux::model::DEFAULT_SCROLLBACK;
     let mut listen = hl_mux::server::ListenOptions::default();
     let mut event_journal = hl_mux::journal::EventJournalOptions::default();
+    let mut node = hl_mux::server::NodeOptions::default();
     let mut args = std::env::args_os().skip(1);
     while let Some(arg) = args.next() {
         if arg == "--root" {
@@ -43,6 +44,25 @@ async fn main() -> eyre::Result<()> {
                     hl_mux::journal::parse_byte_size(&value.to_string_lossy())
                         .map_err(|error| eyre::eyre!(error))?;
             }
+        } else if arg == "--tailscale-auth" {
+            listen.tailscale_auth = true;
+        } else if arg == "--resize-policy" {
+            if let Some(value) = args.next() {
+                listen.resize_policy = match value.to_string_lossy().as_ref() {
+                    "active-client" => hl_mux::server::ResizePolicy::ActiveClient,
+                    "smallest" => hl_mux::server::ResizePolicy::Smallest,
+                    "fixed" => hl_mux::server::ResizePolicy::Fixed,
+                    _ => return Err(eyre::eyre!("invalid --resize-policy")),
+                };
+            }
+        } else if arg == "--node-name" {
+            node.name = args
+                .next()
+                .map(|value| value.to_string_lossy().into_owned());
+        } else if arg == "--node-tag" {
+            if let Some(value) = args.next() {
+                node.tags.push(value.to_string_lossy().into_owned());
+            }
         } else {
             return Err(eyre::eyre!(
                 "unknown mux server argument: {}",
@@ -51,5 +71,12 @@ async fn main() -> eyre::Result<()> {
         }
     }
     let root = root.ok_or_else(|| eyre::eyre!("missing --root"))?;
-    hl_mux::server::run_server_with_event_journal(root, scrollback, listen, event_journal).await
+    hl_mux::server::run_server_with_node_and_event_journal(
+        root,
+        scrollback,
+        listen,
+        node,
+        event_journal,
+    )
+    .await
 }

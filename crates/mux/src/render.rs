@@ -60,6 +60,7 @@ pub fn compress_encoded_snapshot_zstd_with(
     compressor
         .compress_to_buffer(encoded, &mut compressed)
         .ok()?;
+    compressed.shrink_to_fit();
     Some(Bytes::from(compressed))
 }
 

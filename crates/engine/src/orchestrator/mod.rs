@@ -475,14 +475,17 @@ mod tests {
     #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
     fn launch_worker_file_uses_the_native_symlink_path() {
-        use std::ffi::OsString;
         use std::os::unix::ffi::OsStrExt as _;
-        use std::os::unix::ffi::OsStringExt as _;
+        #[cfg(not(target_os = "macos"))]
+        use std::{ffi::OsString, os::unix::ffi::OsStringExt as _};
 
         let temporary = tempfile::tempdir().unwrap();
+        #[cfg(not(target_os = "macos"))]
         let target = temporary
             .path()
             .join(OsString::from_vec(b"target-\xff".to_vec()));
+        #[cfg(target_os = "macos")]
+        let target = temporary.path().join("target-ü");
         std::fs::create_dir(&target).unwrap();
         let link = temporary.path().join("data-link");
         std::os::unix::fs::symlink(&target, &link).unwrap();
