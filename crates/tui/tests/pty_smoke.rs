@@ -671,7 +671,7 @@ fn remote_mux_shell_streams_output_in_the_split_screen() {
     fs::create_dir_all(&workspace).unwrap();
     fs::write(
         config.join("hosts.json"),
-        "[{\"name\":\"local\",\"endpoint\":\"ssh://localhost/127.0.0.1:7411\"}]",
+        "[{\"name\":\"local\",\"endpoint\":\"ssh://localhost/127.0.0.1:7411\",\"tags\":[\"linux\"],\"repos\":[\"hyperlattice\"]}]",
     )
     .unwrap();
 
@@ -715,7 +715,7 @@ fn remote_mux_shell_streams_output_in_the_split_screen() {
 
     let result = (|| {
         screen.wait_for("≡  Workspace")?;
-        screen.send(b"/spawn --node auto echo REMOTE_PANE_OK\r");
+        screen.send(b"/spawn --node auto --require tag:linux --require repo:hyperlattice echo REMOTE_PANE_OK\r");
         screen.wait_for("[local]")?;
         screen.wait_for("REMOTE_PANE_OK")?;
         screen.wait_until("the remote connection becomes live", |text| {

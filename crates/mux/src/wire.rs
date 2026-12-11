@@ -646,6 +646,10 @@ pub struct ServerStatus {
     pub capabilities: Vec<String>,
     pub pid: u32,
     pub endpoint: String,
+    #[serde(default)]
+    pub os: String,
+    #[serde(default)]
+    pub arch: String,
     pub sessions: usize,
     pub panes: usize,
     pub memory_bytes: Option<u64>,

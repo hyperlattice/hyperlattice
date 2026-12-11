@@ -1136,12 +1136,14 @@ fn shell_operation(
             rows,
             cols,
             host,
+            requirements,
         } => {
             if let Some(host) = host {
                 let flow = Arc::new(ShellFlow::new());
                 let remote = open_remote_shell(
                     pane,
                     host,
+                    requirements,
                     cwd,
                     rows,
                     cols,

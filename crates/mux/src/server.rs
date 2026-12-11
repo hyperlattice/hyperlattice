@@ -3007,6 +3007,8 @@ impl ServerState {
             ],
             pid: std::process::id(),
             endpoint: self.endpoint.clone(),
+            os: std::env::consts::OS.into(),
+            arch: std::env::consts::ARCH.into(),
             sessions: inner.sessions.len(),
             panes: inner.panes.len(),
             memory_bytes: rss_bytes(),

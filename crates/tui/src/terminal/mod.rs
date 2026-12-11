@@ -72,6 +72,7 @@ pub enum Operation {
         pane: PaneId,
         cwd: Option<PathBuf>,
         host: Option<String>,
+        requirements: Vec<String>,
         rows: u16,
         cols: u16,
     },
@@ -118,6 +119,7 @@ struct Pane {
     manual_label: bool,
     cwd: Option<PathBuf>,
     host: Option<String>,
+    requirements: Vec<String>,
     connection: PaneConnection,
     latency_ms: Option<u32>,
     scrollback: usize,
@@ -179,6 +181,7 @@ impl State {
             manual_label: false,
             cwd: cx.model.active_session().map(|session| session.cwd.clone()),
             host: None,
+            requirements: Vec::new(),
             connection: PaneConnection::Local,
             latency_ms: None,
             scrollback: SCROLLBACK,
@@ -654,6 +657,7 @@ fn sync_layout(
                 pane: pane.id,
                 cwd: pane.cwd.clone(),
                 host: pane.host.clone(),
+                requirements: pane.requirements.clone(),
                 rows,
                 cols,
             }));
@@ -825,9 +829,27 @@ fn terminal_hint() -> Action {
     )
 }
 
-fn parse_spawn_target(arg: Option<&str>) -> Result<(Option<String>, Option<String>), String> {
+fn parse_requirement(value: &str) -> Result<String, String> {
+    let valid = ["tag:", "repo:", "os:", "arch:"].iter().any(|prefix| {
+        value.strip_prefix(prefix).is_some_and(|item| {
+            !item.is_empty()
+                && item
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+        })
+    });
+    if valid {
+        Ok(value.to_owned())
+    } else {
+        Err("--require needs tag:<name>, repo:<name>, os:<name>, or arch:<name>".into())
+    }
+}
+
+type ParsedSpawnTarget = (Option<String>, Vec<String>, Option<String>);
+
+fn parse_spawn_target(arg: Option<&str>) -> Result<ParsedSpawnTarget, String> {
     let Some(mut rest) = arg.map(str::trim).filter(|arg| !arg.is_empty()) else {
-        return Ok((None, None));
+        return Ok((None, Vec::new(), None));
     };
     let mut host = None;
     if let Some(after) = rest.strip_prefix("--node=") {
@@ -838,7 +860,7 @@ fn parse_spawn_target(arg: Option<&str>) -> Result<(Option<String>, Option<Strin
         }
         host = Some(name.to_owned());
         rest = after[end..].trim_start();
-    } else if rest == "--node" || rest.starts_with("--node ") || rest.starts_with("--node\t") {
+    } else if rest == "--node" || rest.starts_with("--node ") || rest.starts_with("--node	") {
         rest = rest[6..].trim_start();
         let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
         let name = &rest[..end];
@@ -848,8 +870,36 @@ fn parse_spawn_target(arg: Option<&str>) -> Result<(Option<String>, Option<Strin
         host = Some(name.to_owned());
         rest = rest[end..].trim_start();
     }
+
+    let mut requirements = Vec::new();
+    loop {
+        if let Some(after) = rest.strip_prefix("--require=") {
+            let end = after.find(char::is_whitespace).unwrap_or(after.len());
+            requirements.push(parse_requirement(&after[..end])?);
+            rest = after[end..].trim_start();
+        } else if rest == "--require"
+            || rest.starts_with("--require ")
+            || rest.starts_with("--require	")
+        {
+            rest = rest[9..].trim_start();
+            let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+            let value = &rest[..end];
+            if value.is_empty() {
+                return Err(
+                    "--require needs tag:<name>, repo:<name>, os:<name>, or arch:<name>".into(),
+                );
+            }
+            requirements.push(parse_requirement(value)?);
+            rest = rest[end..].trim_start();
+        } else {
+            break;
+        }
+    }
+    if !requirements.is_empty() && host.as_deref() != Some("auto") {
+        return Err("--require can only be used with --node auto".into());
+    }
     let command = (!rest.is_empty()).then(|| rest.to_owned());
-    Ok((host, command))
+    Ok((host, requirements, command))
 }
 
 fn close_pane_at(
@@ -1168,7 +1218,7 @@ fn command(state: &mut State, command: &Command, cx: &UpdateCx) -> Vec<Action> {
             })];
         }
         "terminal.spawn" => {
-            let (host, cmd) = match parse_spawn_target(command.arg.as_deref()) {
+            let (host, requirements, cmd) = match parse_spawn_target(command.arg.as_deref()) {
                 Ok(parsed) => parsed,
                 Err(error) => {
                     return vec![Action::Notify(Notice {
@@ -1187,6 +1237,7 @@ fn command(state: &mut State, command: &Command, cx: &UpdateCx) -> Vec<Action> {
                 let mut pane = state.pane(cx, PaneKind::Shell);
                 pane.label = label;
                 pane.host = host.clone();
+                pane.requirements = requirements.clone();
                 pane.connection = if host.is_some() {
                     PaneConnection::Connecting
                 } else {
@@ -1206,6 +1257,7 @@ fn command(state: &mut State, command: &Command, cx: &UpdateCx) -> Vec<Action> {
                 let mut pane = state.pane(cx, PaneKind::Shell);
                 pane.label = label;
                 pane.host = host.clone();
+                pane.requirements = requirements.clone();
                 pane.connection = if host.is_some() {
                     PaneConnection::Connecting
                 } else {
@@ -1352,9 +1404,15 @@ fn command(state: &mut State, command: &Command, cx: &UpdateCx) -> Vec<Action> {
                 let host = (kind == PaneKind::Shell)
                     .then(|| tab.panes[tab.active].host.clone())
                     .flatten();
+                let requirements = if kind == PaneKind::Shell {
+                    tab.panes[tab.active].requirements.clone()
+                } else {
+                    Vec::new()
+                };
                 let mut pane = state.pane(cx, kind);
                 pane.cwd = cwd;
                 pane.host = host;
+                pane.requirements = requirements;
                 pane.connection = if pane.host.is_some() {
                     PaneConnection::Connecting
                 } else {
@@ -3467,14 +3525,31 @@ old-two
     fn spawn_target_parses_remote_node_and_command() {
         assert_eq!(
             parse_spawn_target(Some("--node builder htop -s cpu")).unwrap(),
-            (Some("builder".into()), Some("htop -s cpu".into()))
+            (
+                Some("builder".into()),
+                Vec::new(),
+                Some("htop -s cpu".into())
+            )
         );
         assert_eq!(
             parse_spawn_target(Some("--node=builder")).unwrap(),
-            (Some("builder".into()), None)
+            (Some("builder".into()), Vec::new(), None)
         );
-        assert_eq!(parse_spawn_target(None).unwrap(), (None, None));
+        assert_eq!(parse_spawn_target(None).unwrap(), (None, Vec::new(), None));
+        assert_eq!(
+            parse_spawn_target(Some(
+                "--node auto --require tag:linux --require=repo:hyperlattice cargo test"
+            ))
+            .unwrap(),
+            (
+                Some("auto".into()),
+                vec!["tag:linux".into(), "repo:hyperlattice".into()],
+                Some("cargo test".into())
+            )
+        );
         assert!(parse_spawn_target(Some("--node")).is_err());
+        assert!(parse_spawn_target(Some("--node auto --require gpu")).is_err());
+        assert!(parse_spawn_target(Some("--node builder --require tag:linux")).is_err());
     }
 
     #[test]
@@ -3906,6 +3981,7 @@ old-two
                 cwd: None,
                 parser: None,
                 host: None,
+                requirements: Vec::new(),
                 connection: PaneConnection::Local,
                 latency_ms: None,
                 scrollback: 0,

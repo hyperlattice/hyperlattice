@@ -215,6 +215,7 @@ impl RemoteShell {
 pub(crate) fn open_remote_shell(
     pane: shell::PaneId,
     host: String,
+    requirements: Vec<String>,
     cwd: Option<PathBuf>,
     rows: u16,
     cols: u16,
@@ -266,6 +267,7 @@ pub(crate) fn open_remote_shell(
     let task = tokio::spawn(remote_shell_task(
         pane,
         host,
+        requirements,
         cwd,
         actions,
         paths,
@@ -319,11 +321,38 @@ fn best_auto_host(candidates: Vec<(String, AutoHostScore)>) -> Option<String> {
         .map(|(name, _)| name)
 }
 
+fn static_requirements_match(host: &crate::hosts::RemoteHost, requirements: &[String]) -> bool {
+    requirements.iter().all(|requirement| {
+        if let Some(tag) = requirement.strip_prefix("tag:") {
+            host.tags.iter().any(|candidate| candidate == tag)
+        } else if let Some(repo) = requirement.strip_prefix("repo:") {
+            host.repos.iter().any(|candidate| candidate == repo)
+        } else {
+            true
+        }
+    })
+}
+
+fn dynamic_requirements_match(
+    status: &hl_mux::wire::ServerStatus,
+    requirements: &[String],
+) -> bool {
+    requirements.iter().all(|requirement| {
+        if let Some(os) = requirement.strip_prefix("os:") {
+            status.os == os
+        } else if let Some(arch) = requirement.strip_prefix("arch:") {
+            status.arch == arch
+        } else {
+            true
+        }
+    })
+}
+
 async fn probe_auto_host(
-    name: String,
-    endpoint: String,
+    host: crate::hosts::RemoteHost,
+    requirements: Vec<String>,
 ) -> Option<(String, AutoHostScore, Arc<MuxClient>)> {
-    let client = tokio::time::timeout(Duration::from_secs(4), connect_ssh_shared(&endpoint))
+    let client = tokio::time::timeout(Duration::from_secs(4), connect_ssh_shared(&host.endpoint))
         .await
         .ok()?
         .ok()?;
@@ -338,9 +367,12 @@ async fn probe_auto_host(
     else {
         return None;
     };
+    if !dynamic_requirements_match(&status, &requirements) {
+        return None;
+    }
     let latency = started.elapsed();
     Some((
-        name,
+        host.name,
         AutoHostScore {
             panes: status.panes,
             latency_micros: latency.as_micros().min(u128::from(u64::MAX)) as u64,
@@ -354,7 +386,10 @@ struct AutoHostSelection {
     client: Arc<MuxClient>,
 }
 
-async fn select_auto_host(paths: &Paths) -> eyre::Result<AutoHostSelection> {
+async fn select_auto_host(
+    paths: &Paths,
+    requirements: &[String],
+) -> eyre::Result<AutoHostSelection> {
     let hosts = hosts::load(paths)?;
     if hosts.is_empty() {
         eyre::bail!(
@@ -364,9 +399,19 @@ async fn select_auto_host(paths: &Paths) -> eyre::Result<AutoHostSelection> {
     use futures_util::StreamExt as _;
     use futures_util::stream::FuturesUnordered;
 
-    let mut pending: FuturesUnordered<_> = hosts
+    let hosts: Vec<_> = hosts
         .into_values()
-        .map(|host| probe_auto_host(host.name.clone(), host.endpoint.clone()))
+        .filter(|host| static_requirements_match(host, requirements))
+        .collect();
+    if hosts.is_empty() {
+        eyre::bail!(
+            "no registered host matches {}; use `hyperlattice hosts add --tag <tag> --repo <repo> ...` to add capabilities",
+            requirements.join(" ")
+        );
+    }
+    let mut pending: FuturesUnordered<_> = hosts
+        .into_iter()
+        .map(|host| probe_auto_host(host, requirements.to_vec()))
         .collect();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     let mut probes = Vec::new();
@@ -872,9 +917,11 @@ fn fatal_remote_setup_error(error: &eyre::Error) -> bool {
         || text.contains("invalid ssh mux endpoint")
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn remote_shell_task(
     pane: shell::PaneId,
     host: String,
+    requirements: Vec<String>,
     cwd: Option<PathBuf>,
     actions: ActionSender,
     paths: Paths,
@@ -883,7 +930,7 @@ async fn remote_shell_task(
 ) {
     let mut warmed_auto_client = None;
     let host = if host == "auto" {
-        match select_auto_host(&paths).await {
+        match select_auto_host(&paths, &requirements).await {
             Ok(selected) => {
                 let _ = actions.send(Action::Terminal(shell::Msg::Host {
                     pane,
@@ -1050,6 +1097,47 @@ mod tests {
         assert_eq!(selected.as_deref(), Some("idle-fast"));
     }
 
+    #[test]
+    fn dynamic_host_requirements_match_os_and_arch() {
+        let status = hl_mux::wire::ServerStatus {
+            version: "test".into(),
+            capabilities: Vec::new(),
+            pid: 1,
+            endpoint: "tcp://localhost".into(),
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            sessions: 0,
+            panes: 0,
+            memory_bytes: None,
+            started: chrono::Utc::now(),
+        };
+        assert!(dynamic_requirements_match(
+            &status,
+            &["os:linux".into(), "arch:x86_64".into()]
+        ));
+        assert!(!dynamic_requirements_match(&status, &["os:macos".into()]));
+        assert!(!dynamic_requirements_match(
+            &status,
+            &["arch:aarch64".into()]
+        ));
+    }
+
+    #[test]
+    fn static_host_requirements_match_tags_and_repos() {
+        let host = crate::hosts::RemoteHost {
+            name: "builder".into(),
+            endpoint: "ssh://builder.example.com".into(),
+            tags: vec!["linux".into(), "gpu".into()],
+            repos: vec!["hyperlattice".into()],
+        };
+        assert!(static_requirements_match(
+            &host,
+            &["tag:linux".into(), "repo:hyperlattice".into()]
+        ));
+        assert!(!static_requirements_match(&host, &["tag:macos".into()]));
+        assert!(!static_requirements_match(&host, &["repo:other".into()]));
+    }
+
     #[tokio::test]
     async fn auto_selection_without_hosts_is_actionable() {
         let temp = tempfile::tempdir().unwrap();
@@ -1057,11 +1145,37 @@ mod tests {
             config: temp.path().join("config"),
             data: temp.path().join("data"),
         };
-        let error = match select_auto_host(&paths).await {
+        let error = match select_auto_host(&paths, &[]).await {
             Err(error) => error.to_string(),
             Ok(_) => panic!("auto selection without hosts unexpectedly succeeded"),
         };
         assert!(error.contains("hyperlattice hosts add"));
+    }
+
+    #[tokio::test]
+    async fn auto_selection_rejects_unmatched_static_requirements() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config: temp.path().join("config"),
+            data: temp.path().join("data"),
+        };
+        std::fs::create_dir_all(&paths.config).unwrap();
+        let hosts = vec![crate::hosts::RemoteHost {
+            name: "local".into(),
+            endpoint: "ssh://localhost/127.0.0.1:7411".into(),
+            tags: vec!["linux".into()],
+            repos: vec!["hyperlattice".into()],
+        }];
+        std::fs::write(
+            paths.config.join("hosts.json"),
+            serde_json::to_vec(&hosts).unwrap(),
+        )
+        .unwrap();
+        let error = match select_auto_host(&paths, &["tag:gpu".into()]).await {
+            Err(error) => error.to_string(),
+            Ok(_) => panic!("unmatched auto selection unexpectedly succeeded"),
+        };
+        assert!(error.contains("no registered host matches"));
     }
 
     #[tokio::test]
@@ -1076,13 +1190,29 @@ mod tests {
         let hosts = vec![crate::hosts::RemoteHost {
             name: "local".into(),
             endpoint: "ssh://localhost/127.0.0.1:7411".into(),
+            tags: vec!["linux".into()],
+            repos: vec!["hyperlattice".into()],
         }];
         std::fs::write(
             paths.config.join("hosts.json"),
             serde_json::to_vec(&hosts).unwrap(),
         )
         .unwrap();
-        assert_eq!(select_auto_host(&paths).await.unwrap().name, "local");
+        assert_eq!(
+            select_auto_host(
+                &paths,
+                &[
+                    "tag:linux".into(),
+                    "repo:hyperlattice".into(),
+                    "os:linux".into(),
+                    "arch:x86_64".into(),
+                ]
+            )
+            .await
+            .unwrap()
+            .name,
+            "local"
+        );
     }
 
     #[test]
@@ -1159,6 +1289,7 @@ mod tests {
         remote_shell_task(
             pane,
             "missing-builder".into(),
+            Vec::new(),
             None,
             actions,
             paths,
