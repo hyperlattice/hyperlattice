@@ -946,6 +946,15 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires local sshd and hyperlattice installed in ~/.local/bin"]
+    async fn remote_ssh_clients_are_shared_for_one_host() {
+        let endpoint = "ssh://localhost/127.0.0.1:7411";
+        let first = connect_ssh_shared(endpoint).await.unwrap();
+        let second = connect_ssh_shared(endpoint).await.unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+    }
+
+    #[tokio::test]
     async fn unregistered_remote_host_fails_visibly_instead_of_retrying_forever() {
         let temp = tempfile::tempdir().unwrap();
         let paths = Paths {
