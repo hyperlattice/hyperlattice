@@ -5,7 +5,8 @@ use crate::model::{
 };
 use crate::render::{
     Snapshot, SnapshotPane, capture_html_limited, capture_text_limited, capture_vt_limited,
-    encode_snapshot, pane_rows,
+    compress_encoded_snapshot, compress_encoded_snapshot_zstd_with, encode_snapshot,
+    encode_snapshot_delta, pane_rows, snapshot_zstd_compressor,
 };
 use crate::wire::{
     self, AttachAccept, ClipboardContents, CreatedPane, CreatedSession, Frame, MAX_CLIPBOARD_BYTES,
@@ -1889,6 +1890,10 @@ impl ServerState {
                 "tail_capture".into(),
                 "node_identity".into(),
                 "session_restore".into(),
+                wire::CAPABILITY_SNAPSHOT_LZ4.into(),
+                wire::CAPABILITY_SNAPSHOT_ZSTD.into(),
+                wire::CAPABILITY_SNAPSHOT_DELTA.into(),
+                wire::CAPABILITY_CAPTURE_ZSTD.into(),
             ],
             node: Some(self.node.clone()),
             pid: std::process::id(),
@@ -2253,6 +2258,22 @@ async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result
     if hello.protocol != crate::model::PROTOCOL_VERSION {
         bail!("unsupported mux protocol {}", hello.protocol);
     }
+    let snapshot_lz4 = hello
+        .capabilities
+        .iter()
+        .any(|capability| capability == wire::CAPABILITY_SNAPSHOT_LZ4);
+    let snapshot_zstd = hello
+        .capabilities
+        .iter()
+        .any(|capability| capability == wire::CAPABILITY_SNAPSHOT_ZSTD);
+    let snapshot_delta = hello
+        .capabilities
+        .iter()
+        .any(|capability| capability == wire::CAPABILITY_SNAPSHOT_DELTA);
+    let capture_zstd = hello
+        .capabilities
+        .iter()
+        .any(|capability| capability == wire::CAPABILITY_CAPTURE_ZSTD);
     let client_id = uuid::Uuid::new_v4().to_string();
     state.event_for(
         "client_connected",
@@ -2286,7 +2307,16 @@ async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result
                 let state = Arc::clone(&state);
                 let outgoing = outgoing.clone();
                 tokio::spawn(async move {
-                    let response = match handle_request(state, envelope.op, outgoing.clone()).await
+                    let response = match handle_request(
+                        state,
+                        envelope.op,
+                        outgoing.clone(),
+                        snapshot_lz4,
+                        snapshot_zstd,
+                        snapshot_delta,
+                        capture_zstd,
+                    )
+                    .await
                     {
                         Ok(response) => ResponseEnvelope::ok(envelope.request_id, response),
                         Err(error) => {
@@ -2364,9 +2394,22 @@ async fn handle_request(
     state: Arc<ServerState>,
     op: Request,
     outgoing: mpsc::Sender<Frame>,
+    snapshot_lz4: bool,
+    snapshot_zstd: bool,
+    snapshot_delta: bool,
+    capture_zstd: bool,
 ) -> Result<Response> {
     let updates_session_store = request_updates_session_store(&op);
-    let response = handle_request_inner(Arc::clone(&state), op, outgoing).await;
+    let response = handle_request_inner(
+        Arc::clone(&state),
+        op,
+        outgoing,
+        snapshot_lz4,
+        snapshot_zstd,
+        snapshot_delta,
+        capture_zstd,
+    )
+    .await;
     if updates_session_store && response.is_ok() {
         state.note_persistent_mutation();
     }
@@ -2377,6 +2420,10 @@ async fn handle_request_inner(
     state: Arc<ServerState>,
     op: Request,
     outgoing: mpsc::Sender<Frame>,
+    snapshot_lz4: bool,
+    snapshot_zstd: bool,
+    snapshot_delta: bool,
+    capture_zstd: bool,
 ) -> Result<Response> {
     match op {
         Request::Ping => Ok(Response::Pong),
@@ -2544,6 +2591,7 @@ async fn handle_request_inner(
                 unwrap,
                 since_revision,
                 lines,
+                zstd: capture_zstd,
             },
         )
         .map(Response::Capture),
@@ -2595,6 +2643,9 @@ async fn handle_request_inner(
                 Arc::clone(&state),
                 accepted.session.clone(),
                 outgoing,
+                snapshot_lz4,
+                snapshot_zstd,
+                snapshot_delta,
             ));
             Ok(Response::Attach(accepted))
         }
@@ -2640,8 +2691,15 @@ async fn handle_request_inner(
             session,
             rows,
             cols,
-        } => stream_pane(&state, &pane, session.as_deref(), rows.zip(cols), outgoing)
-            .map(Response::Capture),
+        } => stream_pane(
+            &state,
+            &pane,
+            session.as_deref(),
+            rows.zip(cols),
+            capture_zstd,
+            outgoing,
+        )
+        .map(Response::Capture),
         Request::AutomationAdd {
             name,
             event,
@@ -4544,12 +4602,22 @@ fn resolve_pane_with_window(
     Ok(pane)
 }
 
+fn compress_capture_zstd(payload: &[u8]) -> Option<Vec<u8>> {
+    let mut compressor = snapshot_zstd_compressor()?;
+    let mut compressed = Vec::with_capacity(payload.len().saturating_sub(1));
+    compressor
+        .compress_to_buffer(payload, &mut compressed)
+        .ok()?;
+    Some(compressed)
+}
+
 struct CaptureOptions {
     format: CaptureFormat,
     trim: bool,
     unwrap: bool,
     since_revision: Option<String>,
     lines: Option<usize>,
+    zstd: bool,
 }
 
 fn stream_pane(
@@ -4557,6 +4625,7 @@ fn stream_pane(
     pane_target: &str,
     session_target: Option<&str>,
     resize: Option<(u16, u16)>,
+    zstd: bool,
     outgoing: mpsc::Sender<Frame>,
 ) -> Result<wire::CaptureResult> {
     let pane = resolve_pane(state, Some(pane_target), session_target)?;
@@ -4568,9 +4637,19 @@ fn stream_pane(
     let core = pane.core.lock().unwrap();
     let bytes = capture_vt_limited(core.parser.screen(), false, false, None);
     drop(output_guard);
+    let mut encoding = None;
+    let mut payload = bytes;
+    if zstd
+        && let Some(compressed) = compress_capture_zstd(&payload)
+        && compressed.len() < payload.len()
+    {
+        encoding = Some("zstd".into());
+        payload = compressed;
+    }
     Ok(wire::CaptureResult {
         pane: pane.id.clone(),
-        bytes_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
+        bytes_base64: base64::engine::general_purpose::STANDARD.encode(payload),
+        encoding,
         status: core.status.clone(),
         revision: format!("stream:{}:{}", pane.id, pane.dirty.load(Ordering::Relaxed)),
         unchanged: false,
@@ -4590,6 +4669,7 @@ fn capture(
         unwrap,
         since_revision,
         lines,
+        zstd: capture_zstd,
     } = options;
     let pane = resolve_pane_with_window(
         state,
@@ -4627,9 +4707,19 @@ fn capture(
             }
         }
     };
+    let mut encoding = None;
+    let mut payload = bytes;
+    if capture_zstd
+        && let Some(compressed) = compress_capture_zstd(&payload)
+        && compressed.len() < payload.len()
+    {
+        encoding = Some("zstd".into());
+        payload = compressed;
+    }
     Ok(wire::CaptureResult {
         pane: pane.id.clone(),
-        bytes_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
+        bytes_base64: base64::engine::general_purpose::STANDARD.encode(payload),
+        encoding,
         status: core.status.clone(),
         revision,
         unchanged,
@@ -5700,11 +5790,20 @@ pub async fn render_attached(
     state: Arc<ServerState>,
     session_id: SessionId,
     outgoing: mpsc::Sender<Frame>,
+    snapshot_lz4: bool,
+    snapshot_zstd: bool,
+    snapshot_delta: bool,
 ) {
     let mut interval = tokio::time::interval(std::time::Duration::from_millis(16));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last: Option<SnapshotCacheKey> = None;
     let mut last_checkpoint = None;
+    let mut sent_snapshot: Option<Snapshot> = None;
+    let mut zstd_compressor = if snapshot_zstd {
+        snapshot_zstd_compressor()
+    } else {
+        None
+    };
     loop {
         if outgoing.is_closed() {
             break;
@@ -5718,23 +5817,81 @@ pub async fn render_attached(
         }
         match build_snapshot(&state, &session_id, last.as_ref()) {
             Some((cache_key, SnapshotBuild::Snapshot(snapshot))) => {
-                let frame = Frame {
-                    kind: wire::FRAME_SNAPSHOT,
-                    payload: cached_snapshot_frame(&state, &session_id, &cache_key, &snapshot),
+                let delta_payload = if snapshot_delta {
+                    sent_snapshot
+                        .as_ref()
+                        .and_then(|previous| encode_snapshot_delta(previous, &snapshot))
+                } else {
+                    None
                 };
-                last = Some(cache_key);
-                last_checkpoint = Some(checkpoint);
-                if outgoing.try_send(frame).is_err() {
-                    tokio::time::sleep(std::time::Duration::from_millis(16)).await;
+                let (raw_kind, lz4_kind, zstd_kind, payload) = if let Some(payload) = delta_payload
+                {
+                    (
+                        wire::FRAME_SNAPSHOT_DELTA,
+                        wire::FRAME_SNAPSHOT_DELTA_LZ4,
+                        wire::FRAME_SNAPSHOT_DELTA_ZSTD,
+                        payload,
+                    )
+                } else {
+                    (
+                        wire::FRAME_SNAPSHOT,
+                        wire::FRAME_SNAPSHOT_LZ4,
+                        wire::FRAME_SNAPSHOT_ZSTD,
+                        cached_snapshot_frame(&state, &session_id, &cache_key, &snapshot),
+                    )
+                };
+                let zstd_compressed = zstd_compressor
+                    .as_mut()
+                    .and_then(|compressor| {
+                        compress_encoded_snapshot_zstd_with(compressor, &payload)
+                    })
+                    .filter(|compressed| compressed.len() < payload.len());
+                let frame = if let Some(compressed) = zstd_compressed {
+                    Frame {
+                        kind: zstd_kind,
+                        payload: compressed,
+                    }
+                } else if snapshot_lz4 {
+                    let compressed = compress_encoded_snapshot(&payload);
+                    if compressed.len() < payload.len() {
+                        Frame {
+                            kind: lz4_kind,
+                            payload: compressed,
+                        }
+                    } else {
+                        Frame {
+                            kind: raw_kind,
+                            payload,
+                        }
+                    }
+                } else {
+                    Frame {
+                        kind: raw_kind,
+                        payload,
+                    }
+                };
+                if outgoing.try_send(frame).is_ok() {
+                    last = Some(cache_key);
+                    last_checkpoint = Some(checkpoint);
+                    sent_snapshot = Some(snapshot);
+                } else {
+                    // A congested client is already behind, so batch the next refresh
+                    // into a newer delta instead of queueing every intermediate frame.
+                    tokio::time::sleep(std::time::Duration::from_millis(32)).await;
                 }
             }
             Some((cache_key, SnapshotBuild::CachedFrame(payload))) => {
-                last = Some(cache_key);
+                // Cached frames are shared across clients, so they are only available
+                // as full snapshots; a client-specific delta chain restarts afterwards.
                 let frame = Frame {
                     kind: wire::FRAME_SNAPSHOT,
                     payload,
                 };
-                if outgoing.try_send(frame).is_err() {
+                if outgoing.try_send(frame).is_ok() {
+                    last = Some(cache_key);
+                    last_checkpoint = Some(checkpoint);
+                    sent_snapshot = None;
+                } else {
                     tokio::time::sleep(std::time::Duration::from_millis(16)).await;
                 }
             }
