@@ -4209,6 +4209,88 @@ async fn pane_idle_events_resume_after_output_quiets() {
 }
 
 #[tokio::test]
+async fn detaching_active_attachment_restores_previous_attach_size() {
+    let (temp, first) = server_client().await;
+    let Response::CreatedSession(created) = first
+        .request(Request::NewSession {
+            label: Some("attach-size-restore".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let pane = created.pane_ids[0].clone();
+
+    let Response::Attach(_) = first
+        .request(Request::Attach {
+            session: session.clone(),
+            rows: 20,
+            cols: 100,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let second = MuxClient::connect_root(temp.path(), false).await.unwrap();
+    let Response::Attach(_) = second
+        .request(Request::Attach {
+            session: session.clone(),
+            rows: 10,
+            cols: 40,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+
+    let pane_size = async |client: &MuxClient| {
+        let Response::Pane(inspected) = client
+            .request(Request::InspectPane {
+                since_revision: None,
+                target: pane.to_string(),
+                session: Some(session.clone()),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        (inspected.rows, inspected.cols)
+    };
+    assert_eq!(pane_size(&first).await, (10, 40));
+
+    first
+        .request(Request::AttachResize {
+            session: session.clone(),
+            rows: 18,
+            cols: 90,
+        })
+        .await
+        .unwrap();
+    assert_eq!(pane_size(&first).await, (10, 40));
+
+    second.detach().await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if pane_size(&first).await == (18, 90) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "detaching the active client did not restore the previous attach size"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    first.detach().await.unwrap();
+}
+
+#[tokio::test]
 async fn compressed_attach_snapshots_decode() {
     let (_temp, client) = server_client().await;
     let Response::CreatedSession(created) = client

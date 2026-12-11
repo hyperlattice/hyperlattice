@@ -2183,6 +2183,13 @@ impl Inner {
     }
 }
 
+struct AttachmentSize {
+    session: SessionId,
+    client: String,
+    rows: u16,
+    cols: u16,
+}
+
 pub struct ServerState {
     root: PathBuf,
     inner: RwLock<Inner>,
@@ -2205,6 +2212,8 @@ pub struct ServerState {
     snapshot_frames: Mutex<HashMap<SessionId, (SnapshotCacheKey, bytes::Bytes)>>,
     completion_waiters: Mutex<CompletionWaiters>,
     next_completion_waiter: AtomicU64,
+    attachments: Mutex<BTreeMap<u64, AttachmentSize>>,
+    next_attachment: AtomicU64,
     runtime: Option<tokio::runtime::Handle>,
 }
 
@@ -2455,6 +2464,8 @@ impl ServerState {
             snapshot_frames: Mutex::new(HashMap::new()),
             completion_waiters: Mutex::new(CompletionWaiters::default()),
             next_completion_waiter: AtomicU64::new(1),
+            attachments: Mutex::new(BTreeMap::new()),
+            next_attachment: AtomicU64::new(1),
             runtime: tokio::runtime::Handle::try_current().ok(),
         }
     }
@@ -3683,10 +3694,11 @@ async fn handle_request_inner(
             rows,
             cols,
         } => {
-            let accepted = attach(&state, &session, rows, cols)?;
+            let (accepted, attachment_id) = attach(&state, &session, rows, cols, &client_id)?;
             tokio::spawn(render_attached(
                 Arc::clone(&state),
                 accepted.session.clone(),
+                attachment_id,
                 outgoing,
                 capabilities.snapshot_lz4,
                 capabilities.snapshot_zstd,
@@ -3699,12 +3711,7 @@ async fn handle_request_inner(
             rows,
             cols,
         } => {
-            apply_window_size(
-                &state,
-                &resolve_session(&state, Some(&session))?,
-                rows,
-                cols,
-            )?;
+            resize_attachment(&state, &session, &client_id, rows, cols)?;
             Ok(Response::Done)
         }
         Request::Wait {
@@ -6537,22 +6544,117 @@ fn resize_window_panes(state: &Arc<ServerState>, session_id: &SessionId, window_
     }
 }
 
-fn attach(state: &Arc<ServerState>, target: &str, rows: u16, cols: u16) -> Result<AttachAccept> {
+fn active_attachment_size(
+    attachments: &BTreeMap<u64, AttachmentSize>,
+    session: &SessionId,
+) -> Option<(u16, u16)> {
+    attachments
+        .iter()
+        .rfind(|(_, attachment)| attachment.session == *session)
+        .map(|(_, attachment)| (attachment.rows, attachment.cols))
+}
+
+fn apply_active_attachment_size(
+    state: &Arc<ServerState>,
+    session: &SessionId,
+    attachments: &BTreeMap<u64, AttachmentSize>,
+) -> Result<()> {
+    if let Some((rows, cols)) = active_attachment_size(attachments, session) {
+        apply_window_size(state, session, rows, cols)?;
+    }
+    Ok(())
+}
+
+fn register_attachment(
+    state: &Arc<ServerState>,
+    session: SessionId,
+    client: &str,
+    rows: u16,
+    cols: u16,
+) -> Result<u64> {
+    let id = state.next_attachment.fetch_add(1, Ordering::Relaxed);
+    let mut attachments = state.attachments.lock().unwrap();
+    attachments.insert(
+        id,
+        AttachmentSize {
+            session: session.clone(),
+            client: client.to_owned(),
+            rows,
+            cols,
+        },
+    );
+    if let Err(error) = apply_active_attachment_size(state, &session, &attachments) {
+        attachments.remove(&id);
+        return Err(error);
+    }
+    Ok(id)
+}
+
+fn unregister_attachment(state: &Arc<ServerState>, id: u64) {
+    let mut attachments = state.attachments.lock().unwrap();
+    let Some(removed) = attachments.remove(&id) else {
+        return;
+    };
+    if let Err(error) = apply_active_attachment_size(state, &removed.session, &attachments) {
+        tracingless_eprintln(format_args!(
+            "could not restore mux attach size after detach: {error}\n"
+        ));
+    }
+}
+
+fn resize_attachment(
+    state: &Arc<ServerState>,
+    target: &str,
+    client: &str,
+    rows: u16,
+    cols: u16,
+) -> Result<()> {
+    let session = resolve_session(state, Some(target))?;
+    let mut attachments = state.attachments.lock().unwrap();
+    let updated = if let Some((_, attachment)) = attachments
+        .iter_mut()
+        .rfind(|(_, attachment)| attachment.session == session && attachment.client == client)
+    {
+        attachment.rows = rows;
+        attachment.cols = cols;
+        true
+    } else {
+        false
+    };
+    if updated {
+        apply_active_attachment_size(state, &session, &attachments)
+    } else {
+        // Older clients and automation callers use AttachResize as a direct
+        // session resize without holding an interactive attachment.
+        apply_window_size(state, &session, rows, cols)
+    }
+}
+
+fn attach(
+    state: &Arc<ServerState>,
+    target: &str,
+    rows: u16,
+    cols: u16,
+    client: &str,
+) -> Result<(AttachAccept, u64)> {
     let session_id = resolve_session(state, Some(target))?;
-    apply_window_size(state, &session_id, rows, cols)?;
+    let attachment_id = register_attachment(state, session_id.clone(), client, rows, cols)?;
     let inner = state.inner.read().unwrap();
     let session = inner
         .sessions
         .get(&session_id)
         .ok_or_else(|| eyre!("session not found"))?;
-    Ok(AttachAccept {
-        session: session_id,
-        window: session
-            .windows
-            .get(session.active_window)
-            .map(|window| window.id.clone()),
-        revision: session.revision,
-    })
+    Ok((
+        AttachAccept {
+            session: session_id,
+            window: session
+                .windows
+                .get(session.active_window)
+                .map(|window| window.id.clone()),
+            revision: session.revision,
+        },
+        attachment_id,
+    ))
 }
 
 fn apply_window_size(
@@ -7505,6 +7607,28 @@ fn snapshot_checkpoint(state: &Arc<ServerState>, session_id: &SessionId) -> Opti
 }
 
 pub async fn render_attached(
+    state: Arc<ServerState>,
+    session_id: SessionId,
+    attachment_id: u64,
+    outgoing: mpsc::Sender<Frame>,
+    snapshot_lz4: bool,
+    snapshot_zstd: bool,
+    snapshot_delta: bool,
+) {
+    let cleanup_state = Arc::clone(&state);
+    render_attached_inner(
+        state,
+        session_id,
+        outgoing,
+        snapshot_lz4,
+        snapshot_zstd,
+        snapshot_delta,
+    )
+    .await;
+    unregister_attachment(&cleanup_state, attachment_id);
+}
+
+async fn render_attached_inner(
     state: Arc<ServerState>,
     session_id: SessionId,
     outgoing: mpsc::Sender<Frame>,
