@@ -67,6 +67,7 @@ fn cursor_value(path: &std::path::Path) -> Option<u64> {
 struct AttachScreen {
     output: mpsc::Receiver<Vec<u8>>,
     input: Box<dyn Write + Send>,
+    master: Box<dyn portable_pty::MasterPty + Send>,
     parser: vt100::Parser,
     raw: Vec<u8>,
 }
@@ -102,6 +103,18 @@ impl AttachScreen {
         self.input.write_all(bytes).unwrap();
         self.input.flush().unwrap();
     }
+
+    fn resize(&mut self, rows: u16, cols: u16) {
+        self.master
+            .resize(PtySize {
+                rows,
+                cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .unwrap();
+        self.parser.screen_mut().set_size(rows, cols);
+    }
 }
 
 fn attach_screen(
@@ -123,6 +136,7 @@ fn attach_screen(
     let child = pty.slave.spawn_command(command).unwrap();
     drop(pty.slave);
     let mut reader = pty.master.try_clone_reader().unwrap();
+    let input = pty.master.take_writer().unwrap();
     let (sender, output) = mpsc::channel();
     std::thread::spawn(move || {
         let mut buffer = [0_u8; 8192];
@@ -135,7 +149,8 @@ fn attach_screen(
     (
         AttachScreen {
             output,
-            input: pty.master.take_writer().unwrap(),
+            input,
+            master: pty.master,
             parser: vt100::Parser::new(24, 100, 0),
             raw: Vec::new(),
         },
@@ -263,6 +278,7 @@ fn mux_attach_reconnects_and_replays_terminal_input() {
         screen.wait_for("typeahead on")?;
         screen.send(b"echo attach-$((2))after\n");
         screen.wait_for("B typeahead")?;
+        screen.resize(30, 110);
 
         let mut restarted = start_server(&home);
         wait_until(
@@ -273,6 +289,12 @@ fn mux_attach_reconnects_and_replays_terminal_input() {
         if let Err(error) = screen.wait_until("the reconnect overlay to clear", |text| {
             !text.contains("mux reconnecting")
         }) {
+            restarted.kill().unwrap();
+            restarted.wait().unwrap();
+            return Err(error);
+        }
+        screen.send(b"stty size\n");
+        if let Err(error) = screen.wait_for("29 110") {
             restarted.kill().unwrap();
             restarted.wait().unwrap();
             return Err(error);
