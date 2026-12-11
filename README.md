@@ -165,7 +165,7 @@ hyperlattice orchestrate events --tail 20
 
 ## Distributed engine daemon
 
-Hyperlattice can run its live engine as a persistent daemon and serve multiple interactive clients over TCP. The daemon keeps a stable node identity and token in the data directory, journals engine events with monotonic sequence numbers, compresses large frames, and replays only the events a reconnecting client missed.
+Hyperlattice can run its live engine as a persistent daemon and serve multiple interactive clients over TCP. The daemon keeps a stable node identity and token in the data directory, persists a bounded engine-event journal with monotonic sequence numbers, compresses large frames, retransmits unacknowledged commands exactly once across reconnects, and replays only the events a client missed.
 
 ```sh
 hyperlattice daemon start --host 127.0.0.1 --port 7412 --node-name earth
@@ -177,7 +177,7 @@ hyperlattice daemon stop
 
 `connect-info --json` prints the endpoint, token, node id, node name, daemon pid, and Hyperlattice version. Token authentication is required for every client. `daemon connect` starts the local daemon if needed, reads its token automatically, and opens the interactive interface against it. Remote clients use `hyperlattice --engine-server tcp://host:port --engine-token <token>` or `HYPERLATTICE_ENGINE_TOKEN`. Daemon state files are written with owner-only permissions. The default listener is localhost-only; choose an explicit non-loopback `--host` only on a trusted private network or behind a secure tunnel. The interactive interface shows the node name in the header while connected and marks it as reconnecting after a network interruption.
 
-This is the first distributed-systems slice: engine commands and events are remote today, while terminal panes still use the separate multiplexor transport. Federated multi-node browsing, cross-machine split panes, handoff, discovery, and scheduling remain follow-up work.
+This is an incremental distributed-systems slice: engine commands and events use the daemon transport, while terminal panes use the existing multiplexor transport (including `/spawn --node` remote mux panes). A single unified engine+mux endpoint, federated multi-node browsing, handoff, discovery, and full scheduling integration remain follow-up work.
 
 ## Terminal multiplexor
 

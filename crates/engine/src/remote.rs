@@ -4,7 +4,8 @@ use eyre::{Context as _, Result, bail, eyre};
 use hl_core::{EngineCommand, EngineEvent, NodeId, Notice, NoticeLevel};
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -26,6 +27,8 @@ const COMPRESSION_THRESHOLD: usize = 256;
 const ZSTD_COMPRESSION_THRESHOLD: usize = 4096;
 const JOURNAL_EVENT_LIMIT: usize = 4096;
 const JOURNAL_BYTE_LIMIT: usize = 32 * 1024 * 1024;
+const JOURNAL_COMPACT_BYTES: u64 = (JOURNAL_BYTE_LIMIT * 2) as u64;
+const JOURNAL_MAGIC: &[u8; 8] = b"HLENJRN1";
 const CLIENT_QUEUE: usize = 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(4);
@@ -38,9 +41,31 @@ pub enum EngineClientFrame {
         token: String,
         protocol: u16,
         client: String,
+        client_id: String,
         after_seq: Option<u64>,
     },
-    Command(EngineCommand),
+    Command {
+        id: u64,
+        command: EngineCommand,
+    },
+    Stop,
+}
+
+#[derive(Serialize)]
+enum EngineClientFrameRef<'a> {
+    #[allow(dead_code)]
+    Hello {
+        token: &'a str,
+        protocol: u16,
+        client: &'a str,
+        client_id: &'a str,
+        after_seq: Option<u64>,
+    },
+    Command {
+        id: u64,
+        command: &'a EngineCommand,
+    },
+    #[allow(dead_code)]
     Stop,
 }
 
@@ -60,6 +85,9 @@ pub enum EngineServerFrame {
         message: String,
     },
     Ping,
+    CommandAck {
+        id: u64,
+    },
 }
 
 #[derive(Serialize)]
@@ -81,6 +109,10 @@ enum EngineServerFrameRef<'a> {
     },
     #[allow(dead_code)]
     Ping,
+    #[allow(dead_code)]
+    CommandAck {
+        id: u64,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -209,15 +241,6 @@ where
     Ok(())
 }
 
-async fn write_encoded_frame<W>(writer: &mut W, bytes: &[u8]) -> Result<()>
-where
-    W: AsyncWrite + Unpin,
-{
-    writer.write_all(bytes).await?;
-    writer.flush().await?;
-    Ok(())
-}
-
 async fn read_frame<R>(reader: &mut R) -> Result<Option<Vec<u8>>>
 where
     R: AsyncRead + Unpin,
@@ -272,14 +295,164 @@ struct JournalEntry {
     frame: Arc<Vec<u8>>,
 }
 
+struct JournalStorage {
+    path: PathBuf,
+    file: std::fs::File,
+    len: u64,
+}
+
+impl JournalStorage {
+    fn open(path: &Path) -> std::io::Result<Self> {
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).write(true).create(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let file = options.open(path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        }
+        Ok(Self {
+            path: path.to_path_buf(),
+            len: file.metadata()?.len(),
+            file,
+        })
+    }
+
+    fn write_header(&mut self) -> std::io::Result<()> {
+        self.file.set_len(0)?;
+        self.file.seek(SeekFrom::Start(0))?;
+        self.file.write_all(JOURNAL_MAGIC)?;
+        self.len = JOURNAL_MAGIC.len() as u64;
+        Ok(())
+    }
+
+    fn clear(&mut self) -> std::io::Result<()> {
+        self.write_header()
+    }
+
+    fn append(&mut self, seq: u64, frame: &[u8]) -> std::io::Result<()> {
+        self.file.seek(SeekFrom::End(0))?;
+        self.file.write_all(&seq.to_le_bytes())?;
+        self.file.write_all(&(frame.len() as u32).to_le_bytes())?;
+        self.file.write_all(frame)?;
+        self.len += 8 + 4 + frame.len() as u64;
+        Ok(())
+    }
+
+    fn compact(&mut self, entries: &[Arc<JournalEntry>]) -> std::io::Result<()> {
+        let tmp = self.path.with_extension("journal.tmp");
+        {
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                options.mode(0o600);
+            }
+            let mut tmp_file = options.open(&tmp)?;
+            tmp_file.write_all(JOURNAL_MAGIC)?;
+            for entry in entries {
+                tmp_file.write_all(&entry.seq.to_le_bytes())?;
+                tmp_file.write_all(&(entry.frame.len() as u32).to_le_bytes())?;
+                tmp_file.write_all(&entry.frame)?;
+            }
+            tmp_file.sync_all()?;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+        }
+        std::fs::rename(&tmp, &self.path)?;
+        self.file = Self::open(&self.path)?.file;
+        self.len = JOURNAL_MAGIC.len() as u64
+            + entries
+                .iter()
+                .map(|entry| 8 + 4 + entry.frame.len() as u64)
+                .sum::<u64>();
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 struct Journal {
     entries: VecDeque<Arc<JournalEntry>>,
     bytes: usize,
+    storage: Option<JournalStorage>,
 }
 
 impl Journal {
-    fn push(&mut self, entry: Arc<JournalEntry>, replaces_state: bool) {
+    fn load(path: &Path) -> Result<Self> {
+        let mut storage = JournalStorage::open(path)?;
+        if storage.len == 0 {
+            storage.write_header()?;
+        }
+        let mut journal = Journal {
+            entries: VecDeque::new(),
+            bytes: 0,
+            storage: None,
+        };
+        let mut magic = [0_u8; 8];
+        storage.file.seek(SeekFrom::Start(0))?;
+        if storage.file.read_exact(&mut magic).is_err() || magic != *JOURNAL_MAGIC {
+            storage.write_header()?;
+        }
+        let mut valid_len = JOURNAL_MAGIC.len() as u64;
+        let mut last_seq = 0;
+        loop {
+            let mut header = [0_u8; 12];
+            if let Err(error) = storage.file.read_exact(&mut header) {
+                if error.kind() == std::io::ErrorKind::UnexpectedEof {
+                    break;
+                }
+                return Err(error.into());
+            }
+            let seq = u64::from_le_bytes(header[..8].try_into()?);
+            let len = u32::from_le_bytes(header[8..].try_into()?) as usize;
+            if !(5..=MAX_REMOTE_FRAME + 4).contains(&len) || seq <= last_seq {
+                break;
+            }
+            let mut frame = vec![0_u8; len];
+            if let Err(error) = storage.file.read_exact(&mut frame) {
+                if error.kind() == std::io::ErrorKind::UnexpectedEof {
+                    break;
+                }
+                return Err(error.into());
+            }
+            last_seq = seq;
+            journal.push_in_memory(
+                Arc::new(JournalEntry {
+                    seq,
+                    frame: Arc::new(frame),
+                }),
+                false,
+            );
+            valid_len = storage.file.stream_position()?;
+        }
+        if valid_len != storage.len {
+            storage.file.set_len(valid_len)?;
+            storage.len = valid_len;
+        }
+        journal.storage = Some(storage);
+        if journal
+            .storage
+            .as_ref()
+            .is_some_and(|storage| storage.len > JOURNAL_COMPACT_BYTES)
+        {
+            let entries: Vec<_> = journal.entries.iter().cloned().collect();
+            if let Some(storage) = &mut journal.storage {
+                storage.compact(&entries)?;
+            }
+        }
+        Ok(journal)
+    }
+
+    fn push_in_memory(&mut self, entry: Arc<JournalEntry>, replaces_state: bool) {
         if replaces_state {
             self.entries.clear();
             self.bytes = 0;
@@ -293,6 +466,27 @@ impl Journal {
                 self.bytes = self.bytes.saturating_sub(entry.frame.len());
             }
         }
+    }
+
+    fn push(&mut self, entry: Arc<JournalEntry>, replaces_state: bool) -> Result<()> {
+        if replaces_state && let Some(storage) = &mut self.storage {
+            storage.clear()?;
+        }
+        if let Some(storage) = &mut self.storage {
+            storage.append(entry.seq, &entry.frame)?;
+        }
+        self.push_in_memory(entry, replaces_state);
+        if self
+            .storage
+            .as_ref()
+            .is_some_and(|storage| storage.len > JOURNAL_COMPACT_BYTES)
+        {
+            let entries: Vec<_> = self.entries.iter().cloned().collect();
+            if let Some(storage) = &mut self.storage {
+                storage.compact(&entries)?;
+            }
+        }
+        Ok(())
     }
 
     fn replay(&self, after_seq: Option<u64>) -> Vec<Arc<JournalEntry>> {
@@ -326,6 +520,7 @@ struct Hub {
     journal: RwLock<Journal>,
     broadcast: broadcast::Sender<Arc<JournalEntry>>,
     commands: mpsc::UnboundedSender<EngineCommand>,
+    processed_commands: RwLock<HashMap<String, u64>>,
     shutdown: Notify,
 }
 
@@ -336,7 +531,7 @@ impl Hub {
         self.journal.write().unwrap().push(
             Arc::clone(&entry),
             matches!(event, EngineEvent::Snapshot(_)),
-        );
+        )?;
         let _ = self.broadcast.send(entry);
         Ok(())
     }
@@ -354,15 +549,33 @@ pub async fn serve_remote_engine(
     node_name: String,
     engine: EngineHandle,
 ) -> Result<()> {
+    serve_remote_engine_inner(listener, token, node, node_name, engine, None).await
+}
+
+async fn serve_remote_engine_inner(
+    listener: TcpListener,
+    token: String,
+    node: NodeId,
+    node_name: String,
+    engine: EngineHandle,
+    journal_path: Option<PathBuf>,
+) -> Result<()> {
+    let journal = if let Some(path) = journal_path {
+        Journal::load(&path)?
+    } else {
+        Journal::default()
+    };
+    let next_seq = journal.latest_seq().saturating_add(1).max(1);
     let (broadcast, _) = broadcast::channel(CLIENT_QUEUE);
     let hub = Arc::new(Hub {
         token,
         node,
         node_name,
-        next_seq: AtomicU64::new(1),
-        journal: RwLock::new(Journal::default()),
+        next_seq: AtomicU64::new(next_seq),
+        journal: RwLock::new(journal),
         broadcast,
         commands: engine.commands.clone(),
+        processed_commands: RwLock::new(HashMap::new()),
         shutdown: Notify::new(),
     });
     let forward_hub = Arc::clone(&hub);
@@ -416,6 +629,7 @@ async fn handle_client(stream: TcpStream, hub: Arc<Hub>) -> Result<()> {
         token,
         protocol,
         client: _,
+        client_id,
         after_seq,
     } = hello
     else {
@@ -446,9 +660,24 @@ async fn handle_client(stream: TcpStream, hub: Arc<Hub>) -> Result<()> {
 
     let subscription = hub.broadcast.subscribe();
     let (latest_seq, replay) = hub.replay(after_seq);
+    let (control_sender, control_receiver) = mpsc::unbounded_channel();
+    let (write_sender, write_receiver) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        if let Err(error) = write_wire_frames(writer, write_receiver).await {
+            eprintln!("remote engine socket writer error: {error}");
+        }
+    });
     let write_hub = Arc::clone(&hub);
     tokio::spawn(async move {
-        if let Err(error) = write_client(writer, write_hub, latest_seq, replay, subscription).await
+        if let Err(error) = write_client(
+            write_sender,
+            write_hub,
+            latest_seq,
+            replay,
+            subscription,
+            control_receiver,
+        )
+        .await
         {
             eprintln!("remote engine writer error: {error}");
         }
@@ -459,13 +688,30 @@ async fn handle_client(stream: TcpStream, hub: Arc<Hub>) -> Result<()> {
             return Ok(());
         };
         match decode_frame::<EngineClientFrame>(&payload)? {
-            EngineClientFrame::Command(command) => {
-                if matches!(command, EngineCommand::Shutdown) {
+            EngineClientFrame::Command { id, command } => {
+                if matches!(command, EngineCommand::Shutdown) || id == 0 {
                     continue;
                 }
-                if hub.commands.send(command).is_err() {
+                let duplicate = {
+                    let mut processed = hub.processed_commands.write().unwrap();
+                    let latest = processed.get(&client_id).copied().unwrap_or(0);
+                    if id <= latest {
+                        true
+                    } else {
+                        if processed.len() >= 1024
+                            && !processed.contains_key(&client_id)
+                            && let Some(oldest) = processed.keys().next().cloned()
+                        {
+                            processed.remove(&oldest);
+                        }
+                        processed.insert(client_id.clone(), id);
+                        false
+                    }
+                };
+                if !duplicate && hub.commands.send(command).is_err() {
                     return Ok(());
                 }
+                let _ = control_sender.send(id);
             }
             EngineClientFrame::Stop => {
                 hub.shutdown.notify_one();
@@ -476,34 +722,78 @@ async fn handle_client(stream: TcpStream, hub: Arc<Hub>) -> Result<()> {
     }
 }
 
-async fn write_client(
+async fn write_wire_frames(
     mut writer: OwnedWriteHalf,
+    mut frames: mpsc::UnboundedReceiver<Arc<Vec<u8>>>,
+) -> Result<()> {
+    while let Some(first) = frames.recv().await {
+        let mut frames_in_batch = 1_usize;
+        let mut bytes_in_batch = first.len();
+        let mut batch = Vec::with_capacity(bytes_in_batch);
+        batch.extend_from_slice(&first);
+        while frames_in_batch < 64 && bytes_in_batch < 256 * 1024 {
+            match frames.try_recv() {
+                Ok(frame) => {
+                    frames_in_batch += 1;
+                    bytes_in_batch += frame.len();
+                    batch.extend_from_slice(&frame);
+                }
+                Err(mpsc::error::TryRecvError::Empty) => break,
+                Err(mpsc::error::TryRecvError::Disconnected) => break,
+            }
+        }
+        writer.write_all(&batch).await?;
+        writer.flush().await?;
+    }
+    Ok(())
+}
+
+fn queue_encoded_frame(
+    sender: &mpsc::UnboundedSender<Arc<Vec<u8>>>,
+    frame: &Arc<Vec<u8>>,
+) -> Result<()> {
+    sender
+        .send(Arc::clone(frame))
+        .map_err(|_| eyre!("remote engine socket writer closed"))
+}
+
+fn queue_frame(sender: &mpsc::UnboundedSender<Arc<Vec<u8>>>, frame: &impl Serialize) -> Result<()> {
+    queue_encoded_frame(sender, &Arc::new(encode_frame(frame)?))
+}
+
+async fn write_client(
+    writer: mpsc::UnboundedSender<Arc<Vec<u8>>>,
     hub: Arc<Hub>,
     latest_seq: u64,
     replay: Vec<Arc<JournalEntry>>,
     mut subscription: broadcast::Receiver<Arc<JournalEntry>>,
+    mut control: mpsc::UnboundedReceiver<u64>,
 ) -> Result<()> {
-    write_frame(
-        &mut writer,
+    queue_frame(
+        &writer,
         &EngineServerFrame::HelloOk {
             protocol: REMOTE_ENGINE_PROTOCOL,
             node: hub.node,
             node_name: hub.node_name.clone(),
             latest_seq,
         },
-    )
-    .await?;
+    )?;
     let mut written = 0;
     for entry in replay {
         written = written.max(entry.seq);
-        write_encoded_frame(&mut writer, &entry.frame).await?;
+        queue_encoded_frame(&writer, &entry.frame)?;
     }
+    let ping = Arc::new(encode_frame(&EngineServerFrame::Ping)?);
     let mut heartbeat = tokio::time::interval(HEARTBEAT_INTERVAL);
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
-            _ = heartbeat.tick() => {
-                write_frame(&mut writer, &EngineServerFrame::Ping).await?;
+            biased;
+            ack = control.recv() => {
+                let Some(id) = ack else {
+                    return Ok(());
+                };
+                queue_frame(&writer, &EngineServerFrame::CommandAck { id })?;
             }
             entry = subscription.recv() => {
                 match entry {
@@ -512,11 +802,14 @@ async fn write_client(
                             continue;
                         }
                         written = written.max(entry.seq);
-                        write_encoded_frame(&mut writer, &entry.frame).await?;
+                        queue_encoded_frame(&writer, &entry.frame)?;
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => return Ok(()),
                     Err(broadcast::error::RecvError::Closed) => return Ok(()),
                 }
+            }
+            _ = heartbeat.tick() => {
+                queue_encoded_frame(&writer, &ping)?;
             }
         }
     }
@@ -552,8 +845,15 @@ pub async fn run_daemon(
     };
     write_json_private(&daemon_file(&root), &file)?;
     let engine = live::spawn(live_options);
-    let result =
-        serve_remote_engine(listener, identity.token, identity.node, node_name, engine).await;
+    let result = serve_remote_engine_inner(
+        listener,
+        identity.token,
+        identity.node,
+        node_name,
+        engine,
+        Some(root.join("events.journal")),
+    )
+    .await;
     let _ = std::fs::remove_file(daemon_file(&root));
     result
 }
@@ -566,6 +866,7 @@ async fn connect_and_hello(
     endpoint: &str,
     token: &str,
     client: &str,
+    client_id: &str,
     after_seq: Option<u64>,
 ) -> Result<(TcpStream, EngineServerFrame)> {
     let mut stream =
@@ -577,6 +878,7 @@ async fn connect_and_hello(
             token: token.to_owned(),
             protocol: REMOTE_ENGINE_PROTOCOL,
             client: client.to_owned(),
+            client_id: client_id.to_owned(),
             after_seq,
         },
     )
@@ -588,19 +890,35 @@ async fn connect_and_hello(
     match frame {
         EngineServerFrame::HelloOk { .. } => Ok((stream, frame)),
         EngineServerFrame::Error { message } => bail!(message),
-        EngineServerFrame::Event { .. } | EngineServerFrame::Ping => {
+        EngineServerFrame::Event { .. }
+        | EngineServerFrame::Ping
+        | EngineServerFrame::CommandAck { .. } => {
             bail!("remote engine sent an event before handshake")
         }
     }
 }
 
 pub async fn ping_remote(endpoint: &str, token: &str) -> Result<EngineServerFrame> {
-    let (_, hello) = connect_and_hello(endpoint, token, "hyperlattice-cli", None).await?;
+    let (_, hello) = connect_and_hello(
+        endpoint,
+        token,
+        "hyperlattice-cli",
+        "hyperlattice-cli",
+        None,
+    )
+    .await?;
     Ok(hello)
 }
 
 pub async fn stop_remote(endpoint: &str, token: &str) -> Result<()> {
-    let (mut stream, _) = connect_and_hello(endpoint, token, "hyperlattice-cli", None).await?;
+    let (mut stream, _) = connect_and_hello(
+        endpoint,
+        token,
+        "hyperlattice-cli",
+        "hyperlattice-cli",
+        None,
+    )
+    .await?;
     write_frame(&mut stream, &EngineClientFrame::Stop).await
 }
 
@@ -652,7 +970,10 @@ async fn remote_client_loop(
     mut inbox: mpsc::UnboundedReceiver<EngineCommand>,
     events: mpsc::UnboundedSender<EngineEvent>,
 ) {
+    let client_id = Uuid::new_v4().to_string();
     let mut after_seq = None::<u64>;
+    let mut next_command_id = 1_u64;
+    let mut unacked = BTreeMap::new();
     let mut backoff = Duration::from_millis(200);
     let mut was_connected = false;
     loop {
@@ -660,6 +981,7 @@ async fn remote_client_loop(
             &options.endpoint,
             &options.token,
             &options.client,
+            &client_id,
             after_seq,
         )
         .await;
@@ -712,15 +1034,24 @@ async fn remote_client_loop(
         was_connected = true;
         let (reader, writer) = stream.into_split();
         let (connection_sender, mut connection_inbox) = mpsc::unbounded_channel();
-        tokio::spawn(read_connection(reader, connection_sender));
-        let disconnected = run_remote_connection(
+        tokio::spawn(read_connection(reader, connection_sender.clone()));
+        let (outgoing_commands, outgoing_receiver) = mpsc::unbounded_channel();
+        let command_writer = tokio::spawn(write_command_queue(
             writer,
+            outgoing_receiver,
+            connection_sender,
+        ));
+        let disconnected = run_remote_connection(
+            outgoing_commands,
             &mut inbox,
             &mut connection_inbox,
             &events,
             &mut after_seq,
+            &mut next_command_id,
+            &mut unacked,
         )
         .await;
+        command_writer.abort();
         if !disconnected {
             return;
         }
@@ -737,17 +1068,41 @@ async fn remote_client_loop(
     }
 }
 
-async fn write_command(writer: &mut OwnedWriteHalf, command: EngineCommand) -> Result<()> {
-    write_frame(writer, &EngineClientFrame::Command(command)).await
+async fn write_command(
+    writer: &mut OwnedWriteHalf,
+    id: u64,
+    command: &EngineCommand,
+) -> Result<()> {
+    write_frame(writer, &EngineClientFrameRef::Command { id, command }).await
+}
+
+async fn write_command_queue(
+    mut writer: OwnedWriteHalf,
+    mut outgoing: mpsc::UnboundedReceiver<(u64, Arc<EngineCommand>)>,
+    connection_sender: mpsc::UnboundedSender<ConnectionMessage>,
+) {
+    while let Some((id, command)) = outgoing.recv().await {
+        if write_command(&mut writer, id, &command).await.is_err() {
+            let _ = connection_sender.send(ConnectionMessage::Disconnected);
+            return;
+        }
+    }
 }
 
 async fn run_remote_connection(
-    mut writer: OwnedWriteHalf,
+    outgoing_commands: mpsc::UnboundedSender<(u64, Arc<EngineCommand>)>,
     inbox: &mut mpsc::UnboundedReceiver<EngineCommand>,
     connection_inbox: &mut mpsc::UnboundedReceiver<ConnectionMessage>,
     events: &mpsc::UnboundedSender<EngineEvent>,
     after_seq: &mut Option<u64>,
+    next_command_id: &mut u64,
+    unacked: &mut BTreeMap<u64, Arc<EngineCommand>>,
 ) -> bool {
+    for (id, command) in unacked.iter() {
+        if outgoing_commands.send((*id, Arc::clone(command))).is_err() {
+            return true;
+        }
+    }
     loop {
         tokio::select! {
             command = inbox.recv() => {
@@ -757,7 +1112,11 @@ async fn run_remote_connection(
                 if matches!(command, EngineCommand::Shutdown) {
                     return false;
                 }
-                if write_command(&mut writer, command).await.is_err() {
+                let id = *next_command_id;
+                *next_command_id = next_command_id.saturating_add(1).max(1);
+                let command = Arc::new(command);
+                unacked.insert(id, Arc::clone(&command));
+                if outgoing_commands.send((id, command)).is_err() {
                     return true;
                 }
             }
@@ -768,6 +1127,9 @@ async fn run_remote_connection(
                         if events.send(event).is_err() {
                             return false;
                         }
+                    }
+                    Some(ConnectionMessage::Frame(EngineServerFrame::CommandAck { id })) => {
+                        unacked.remove(&id);
                     }
                     Some(ConnectionMessage::Frame(EngineServerFrame::Error { message })) => {
                         notice(events, NoticeLevel::Error, format!("Remote engine error: {message}"));
@@ -801,13 +1163,15 @@ mod tests {
     fn journal_replays_only_missed_contiguous_events() {
         let mut journal = Journal::default();
         for seq in 1..=4 {
-            journal.push(
-                Arc::new(JournalEntry {
-                    seq,
-                    frame: Arc::new(vec![seq as u8]),
-                }),
-                false,
-            );
+            journal
+                .push(
+                    Arc::new(JournalEntry {
+                        seq,
+                        frame: Arc::new(vec![seq as u8]),
+                    }),
+                    false,
+                )
+                .unwrap();
         }
         let replay = journal.replay(Some(2));
         let sequences: Vec<_> = replay.iter().map(|entry| entry.seq).collect();
@@ -818,13 +1182,15 @@ mod tests {
     fn journal_resynchronizes_when_a_gap_is_detected() {
         let mut journal = Journal::default();
         for seq in 3..=4 {
-            journal.push(
-                Arc::new(JournalEntry {
-                    seq,
-                    frame: Arc::new(vec![seq as u8]),
-                }),
-                false,
-            );
+            journal
+                .push(
+                    Arc::new(JournalEntry {
+                        seq,
+                        frame: Arc::new(vec![seq as u8]),
+                    }),
+                    false,
+                )
+                .unwrap();
         }
         let replay = journal.replay(Some(1));
         let sequences: Vec<_> = replay.iter().map(|entry| entry.seq).collect();
@@ -956,9 +1322,275 @@ mod tests {
             },
         ));
         tokio::task::yield_now().await;
-        let result = connect_and_hello(&endpoint, "wrong", "test", None).await;
+        let result = connect_and_hello(&endpoint, "wrong", "test", "test-client", None).await;
         assert!(result.is_err());
         server.abort();
+    }
+
+    #[test]
+    fn persistent_journal_reloads_sequences_and_snapshots_replace_state() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("events.journal");
+        let frame = |seq: u64| {
+            Arc::new(
+                encode_frame(&EngineServerFrame::Event {
+                    seq,
+                    event: EngineEvent::Snapshot(Snapshot::default()),
+                })
+                .unwrap(),
+            )
+        };
+        let mut journal = Journal::load(&path).unwrap();
+        journal
+            .push(
+                Arc::new(JournalEntry {
+                    seq: 1,
+                    frame: frame(1),
+                }),
+                false,
+            )
+            .unwrap();
+        drop(journal);
+
+        let mut journal = Journal::load(&path).unwrap();
+        assert_eq!(journal.latest_seq(), 1);
+        assert_eq!(journal.replay(None).len(), 1);
+        journal
+            .push(
+                Arc::new(JournalEntry {
+                    seq: 2,
+                    frame: frame(2),
+                }),
+                true,
+            )
+            .unwrap();
+        drop(journal);
+
+        let journal = Journal::load(&path).unwrap();
+        assert_eq!(journal.latest_seq(), 2);
+        assert_eq!(journal.replay(None).len(), 1);
+        assert_eq!(journal.replay(Some(1)).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn persistent_journal_continues_sequence_numbers_after_restart() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("events.journal");
+        let event = EngineEvent::Snapshot(Snapshot::default());
+        let frame = Arc::new(
+            encode_frame(&EngineServerFrameRef::Event {
+                seq: 41,
+                event: &event,
+            })
+            .unwrap(),
+        );
+        let mut journal = Journal::load(&path).unwrap();
+        journal
+            .push(Arc::new(JournalEntry { seq: 41, frame }), false)
+            .unwrap();
+        drop(journal);
+
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let endpoint = format!("tcp://{}", listener.local_addr().unwrap());
+        let (server_commands, _engine_inbox) = mpsc::unbounded_channel();
+        let (_engine_outbox, engine_events) = mpsc::unbounded_channel();
+        let server = tokio::spawn(serve_remote_engine_inner(
+            listener,
+            "token".into(),
+            NodeId::from_u128(12),
+            "test-node".into(),
+            EngineHandle {
+                commands: server_commands,
+                events: engine_events,
+            },
+            Some(path),
+        ));
+        tokio::task::yield_now().await;
+        let (_stream, hello) =
+            connect_and_hello(&endpoint, "token", "test", "test-client", Some(41))
+                .await
+                .unwrap();
+        assert!(matches!(
+            hello,
+            EngineServerFrame::HelloOk { latest_seq: 41, .. }
+        ));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn client_retransmits_unacked_commands_after_reconnecting() {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let endpoint = format!("tcp://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let mut first_client_id = None;
+            for connection in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let payload = read_frame(&mut stream).await.unwrap().unwrap();
+                let hello: EngineClientFrame = decode_frame(&payload).unwrap();
+                let EngineClientFrame::Hello { client_id, .. } = hello else {
+                    panic!("client did not hello");
+                };
+                if let Some(first) = &first_client_id {
+                    assert_eq!(first, &client_id);
+                } else {
+                    first_client_id = Some(client_id);
+                }
+                write_frame(
+                    &mut stream,
+                    &EngineServerFrame::HelloOk {
+                        protocol: REMOTE_ENGINE_PROTOCOL,
+                        node: NodeId::from_u128(14),
+                        node_name: "test-node".into(),
+                        latest_seq: 0,
+                    },
+                )
+                .await
+                .unwrap();
+                let payload = tokio::time::timeout(Duration::from_secs(2), read_frame(&mut stream))
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                let frame: EngineClientFrame = decode_frame(&payload).unwrap();
+                assert!(matches!(
+                    frame,
+                    EngineClientFrame::Command {
+                        id: 1,
+                        command: EngineCommand::SearchHistory { .. }
+                    }
+                ));
+                if connection == 1 {
+                    write_frame(&mut stream, &EngineServerFrame::CommandAck { id: 1 })
+                        .await
+                        .unwrap();
+                }
+            }
+        });
+        let client = connect_remote(RemoteClientOptions {
+            endpoint,
+            token: "unused-by-this-server".into(),
+            client: "test".into(),
+        });
+        client
+            .commands
+            .send(EngineCommand::SearchHistory {
+                query: "needle".into(),
+                limit: 3,
+            })
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), server)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn duplicate_command_ids_are_acknowledged_but_forwarded_once() {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let endpoint = format!("tcp://{}", listener.local_addr().unwrap());
+        let (server_commands, mut engine_inbox) = mpsc::unbounded_channel();
+        let (_engine_outbox, engine_events) = mpsc::unbounded_channel();
+        let server = tokio::spawn(serve_remote_engine(
+            listener,
+            "token".into(),
+            NodeId::from_u128(13),
+            "test-node".into(),
+            EngineHandle {
+                commands: server_commands,
+                events: engine_events,
+            },
+        ));
+        tokio::task::yield_now().await;
+        let (mut stream, _hello) =
+            connect_and_hello(&endpoint, "token", "test", "stable-client", None)
+                .await
+                .unwrap();
+        let command = || EngineCommand::SearchHistory {
+            query: "needle".into(),
+            limit: 3,
+        };
+        write_frame(
+            &mut stream,
+            &EngineClientFrame::Command {
+                id: 1,
+                command: command(),
+            },
+        )
+        .await
+        .unwrap();
+        let mut acks = 0;
+        while acks < 1 {
+            let payload = tokio::time::timeout(Duration::from_secs(2), read_frame(&mut stream))
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            if matches!(
+                decode_frame::<EngineServerFrame>(&payload).unwrap(),
+                EngineServerFrame::CommandAck { id: 1 }
+            ) {
+                acks += 1;
+            }
+        }
+        let first = tokio::time::timeout(Duration::from_secs(2), engine_inbox.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(first, EngineCommand::SearchHistory { .. }));
+
+        write_frame(
+            &mut stream,
+            &EngineClientFrame::Command {
+                id: 1,
+                command: command(),
+            },
+        )
+        .await
+        .unwrap();
+        while acks < 2 {
+            let payload = tokio::time::timeout(Duration::from_secs(2), read_frame(&mut stream))
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            if matches!(
+                decode_frame::<EngineServerFrame>(&payload).unwrap(),
+                EngineServerFrame::CommandAck { id: 1 }
+            ) {
+                acks += 1;
+            }
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), engine_inbox.recv())
+                .await
+                .is_err()
+        );
+        server.abort();
+    }
+
+    #[test]
+    fn borrowed_command_encoding_matches_owned_wire_format() {
+        let command = EngineCommand::SearchHistory {
+            query: "needle".into(),
+            limit: 3,
+        };
+        let owned = encode_frame(&EngineClientFrame::Command {
+            id: 9,
+            command: command.clone(),
+        })
+        .unwrap();
+        let borrowed = encode_frame(&EngineClientFrameRef::Command {
+            id: 9,
+            command: &command,
+        })
+        .unwrap();
+        assert_eq!(owned, borrowed);
     }
 
     #[test]
@@ -1043,7 +1675,9 @@ mod tests {
             let frame = Arc::new(
                 encode_frame(&EngineServerFrameRef::Event { seq, event: &event }).unwrap(),
             );
-            journal.push(Arc::new(JournalEntry { seq, frame }), false);
+            journal
+                .push(Arc::new(JournalEntry { seq, frame }), false)
+                .unwrap();
         }
         let encode_elapsed = encode_start.elapsed();
 
