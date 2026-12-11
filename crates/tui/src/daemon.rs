@@ -137,7 +137,7 @@ pub enum DaemonCommand {
         #[arg(long)]
         json: bool,
     },
-    #[command(about = "Discover running Hyperlattice daemons on SSH config hosts")]
+    #[command(about = "Discover running Hyperlattice daemons on SSH config and Tailscale hosts")]
     Discover {
         #[arg(long, help = "Register discovered daemons as federated peers")]
         add: bool,
@@ -473,6 +473,48 @@ fn discovered_ssh_hosts() -> Vec<String> {
         .unwrap_or_default()
 }
 
+fn tailscale_dns_names(status: &str) -> Vec<String> {
+    let Ok(status) = serde_json::from_str::<serde_json::Value>(status) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = status
+        .get("Peer")
+        .and_then(serde_json::Value::as_object)
+        .into_iter()
+        .flat_map(|peers| peers.values())
+        .filter(|peer| peer.get("Online").and_then(serde_json::Value::as_bool) != Some(false))
+        .filter_map(|peer| peer.get("DNSName").and_then(serde_json::Value::as_str))
+        .map(|name| name.trim_end_matches('.').to_owned())
+        .filter(|name| valid_peer_name(name))
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+fn discovered_tailscale_hosts() -> Vec<String> {
+    let Ok(output) = std::process::Command::new("tailscale")
+        .args(["status", "--json"])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    String::from_utf8(output.stdout)
+        .map(|status| tailscale_dns_names(&status))
+        .unwrap_or_default()
+}
+
+fn discovered_daemon_hosts() -> Vec<String> {
+    let mut hosts = discovered_ssh_hosts();
+    hosts.extend(discovered_tailscale_hosts());
+    hosts.sort();
+    hosts.dedup();
+    hosts
+}
+
 fn discovered_ssh_endpoint(endpoint: &str, advertised: &str) -> String {
     let address = advertised.strip_prefix("tcp://").unwrap_or(advertised);
     let remote = address
@@ -522,9 +564,9 @@ async fn probe_ssh_daemon(name: String) -> Option<DiscoveredPeer> {
 async fn discover_ssh_daemons(paths: &Paths, add: bool, json_output: bool) -> Result<()> {
     use futures_util::StreamExt as _;
 
-    let hosts = discovered_ssh_hosts();
+    let hosts = discovered_daemon_hosts();
     if hosts.is_empty() {
-        println!("no SSH host aliases found in ~/.ssh/config");
+        println!("no SSH host aliases or online Tailscale peers found");
         return Ok(());
     }
     let mut discovered: Vec<_> =
@@ -1053,6 +1095,18 @@ mod tests {
             discovered_ssh_endpoint("ssh://builder", "tcp://0.0.0.0:9999"),
             "ssh://builder/127.0.0.1:9999"
         );
+    }
+
+    #[test]
+    fn tailscale_discovery_uses_online_peer_dns_names() {
+        let status = r#"{
+            "Peer": {
+                "one": {"DNSName":"builder.tailnet.ts.net.","Online":true},
+                "two": {"DNSName":"offline.tailnet.ts.net.","Online":false},
+                "three": {"DNSName":"bad name.tailnet.ts.net.","Online":true}
+            }
+        }"#;
+        assert_eq!(tailscale_dns_names(status), vec!["builder.tailnet.ts.net"]);
     }
 
     #[test]

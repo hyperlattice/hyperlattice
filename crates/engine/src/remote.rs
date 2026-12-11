@@ -1757,14 +1757,26 @@ async fn perform_handoff(hub: Arc<Hub>, session: SessionId, node: String) -> Res
     .await
     .map_err(|_| eyre!("timed out waiting for the target daemon to import the session"))??;
 
+    if hub
+        .commands
+        .send(EngineCommand::ArchiveSession { session })
+        .is_err()
+    {
+        hub_notice(
+            &hub,
+            NoticeLevel::Warning,
+            "The handoff finished, but the source engine stopped before archiving the source chat."
+                .into(),
+        );
+    }
     let summary = if continuation {
         format!(
-            "Handed off {:?} to {} with its native checkpoint; future prompts resume provider context. The source chat was left intact.",
+            "Handed off {:?} to {}; provider-native resume will be attempted, with compact transcript context as a fallback. The source chat was archived.",
             meta.title, peer.name
         )
     } else {
         format!(
-            "Handed off {:?} to {} as a transcript copy; no native checkpoint was available, so future prompts start without provider-native context. The source chat was left intact.",
+            "Handed off {:?} to {} as a transcript copy; future prompts carry compact transcript context but no provider-native checkpoint. The source chat was archived.",
             meta.title, peer.name
         )
     };
@@ -3950,16 +3962,23 @@ mod tests {
         ];
         let history_for_engine = history_events.clone();
         let source_events_outbox = source_outbox.clone();
+        let (archived_sender, mut archived) = mpsc::unbounded_channel();
         let source_actor = tokio::spawn(async move {
             while let Some(command) = source_inbox.recv().await {
-                if let EngineCommand::LoadHistoryComplete { session } = command {
-                    source_events_outbox
-                        .send(EngineEvent::History {
-                            session,
-                            events: history_for_engine.clone(),
-                            complete: true,
-                        })
-                        .unwrap();
+                match command {
+                    EngineCommand::LoadHistoryComplete { session } => {
+                        source_events_outbox
+                            .send(EngineEvent::History {
+                                session,
+                                events: history_for_engine.clone(),
+                                complete: true,
+                            })
+                            .unwrap();
+                    }
+                    EngineCommand::ArchiveSession { session } => {
+                        archived_sender.send(session).unwrap();
+                    }
+                    _ => {}
                 }
             }
         });
@@ -3996,13 +4015,18 @@ mod tests {
         assert_eq!(received.4, history_events);
         assert_eq!(received.5.as_deref(), Some("native-thread-1"));
         assert!(received.6);
+        let archived_session = tokio::time::timeout(Duration::from_secs(5), archived.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(archived_session, session.id);
         let saw_success = tokio::time::timeout(Duration::from_secs(5), async {
             while let Some(event) = client.events.recv().await {
                 if matches!(
                     &event,
                     EngineEvent::Notice(notice)
                         if notice.level == NoticeLevel::Success
-                            && notice.text.contains("native checkpoint")
+                            && notice.text.contains("provider-native resume")
                 ) {
                     return true;
                 }
