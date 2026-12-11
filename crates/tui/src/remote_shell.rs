@@ -174,6 +174,10 @@ impl RemoteShell {
 
     pub fn kill(&self) {
         if let Some(connection) = self.shared.connection() {
+            claimed_local_panes()
+                .lock()
+                .unwrap()
+                .remove(&connection.pane);
             tokio::spawn(async move {
                 let _ = connection
                     .client

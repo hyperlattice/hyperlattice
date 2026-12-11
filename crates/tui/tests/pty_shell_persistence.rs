@@ -165,13 +165,12 @@ fn local_shells_reattach_after_restarting_the_tui() {
 
     let mut second = boot(&home);
     second.screen.wait_for("Hyperlattice").unwrap();
-    second.screen.send(b"\x14");
-    std::thread::sleep(Duration::from_millis(500));
-    second.screen.send(b"\x1b[100;7u");
+    // The shell layout was persisted on quit, so the pane reopens on its
+    // own and the mux reattach resyncs the running shell's scrollback.
     second
         .screen
         .wait_for("PERSIST_42")
-        .expect("the reattached shell did not resync its scrollback");
+        .expect("the shell did not restore and reattach its scrollback");
     quit(second);
 
     let after = shell_sessions(&data);
@@ -198,12 +197,9 @@ fn a_second_tui_spawns_its_own_shell_instead_of_stealing() {
     first.screen.wait_for("FIRST_64").unwrap();
 
     // While the first TUI keeps running, a second TUI on the same project
-    // must not steal its shell: it spawns a sibling instead.
+    // must not steal its shell: the restored pane spawns a sibling instead.
     let mut second = boot(&home);
     second.screen.wait_for("Hyperlattice").unwrap();
-    second.screen.send(b"\x14");
-    std::thread::sleep(Duration::from_millis(500));
-    second.screen.send(b"\x1b[100;7u");
     second.screen.wait_for("HL_SHELL>").unwrap();
     second.screen.send(b"echo SECOND_$((80+6))\r");
     second.screen.wait_for("SECOND_86").unwrap();

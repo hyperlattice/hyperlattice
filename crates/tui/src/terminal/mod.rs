@@ -41,6 +41,7 @@ pub struct ShellTask {
     pub id: u64,
     pub label: String,
     pub ended: bool,
+    pub cwd: Option<std::path::PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -367,6 +368,7 @@ pub fn shell_tasks(state: &State) -> Vec<ShellTask> {
                 .clone()
                 .unwrap_or_else(|| format!("Shell {}", pane.id.number())),
             ended: pane.ended,
+            cwd: pane.cwd.clone(),
         })
         .collect()
 }

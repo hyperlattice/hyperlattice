@@ -487,6 +487,7 @@ async fn event_loop(
             let _ = hl_mux::client::MuxClient::connect_root(&root, true).await;
         });
     }
+    let mut last_layout = restore_shell_layout(paths, actions);
     let mut redraw = true;
     let mut last_title = "Hyperlattice".to_owned();
     let mut last_draw = None::<Instant>;
@@ -563,6 +564,7 @@ async fn event_loop(
                 Err(_) => break,
             }
         }
+        write_shell_layout(paths, state, &mut last_layout);
         for effect in effects {
             let failure = match effect {
                 Effect::Alert => io::stdout()
@@ -1044,6 +1046,61 @@ fn pty_size(rows: u16, cols: u16) -> PtySize {
 
 fn direct_local_shell() -> bool {
     std::env::var_os("HYPERLATTICE_TUI_DIRECT_SHELL").is_some_and(|value| !value.is_empty())
+}
+
+/// Shell panes outlive the TUI inside the mux daemon, so the open-shell
+/// layout is persisted per workspace directory: restarting the TUI in the
+/// same directory restores the panes, and the mux reattach logic connects
+/// them back to the shells that kept running.
+fn shell_layout_path(paths: &Paths) -> Option<PathBuf> {
+    use std::hash::{Hash, Hasher};
+    let cwd = std::env::current_dir().ok()?;
+    let key = cwd.canonicalize().unwrap_or(cwd);
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    key.hash(&mut hasher);
+    Some(
+        paths
+            .data
+            .join("shell-layout")
+            .join(format!("{:016x}.json", hasher.finish())),
+    )
+}
+
+fn write_shell_layout(paths: &Paths, state: &AppState, last: &mut Option<Vec<u8>>) {
+    let cwds: Vec<Option<String>> = shell::shell_tasks(&state.terminal)
+        .into_iter()
+        .filter(|task| !task.ended)
+        .map(|task| task.cwd.map(|cwd| cwd.display().to_string()))
+        .collect();
+    let serialized = serde_json::json!({ "shells": cwds });
+    let Ok(bytes) = serde_json::to_vec(&serialized) else {
+        return;
+    };
+    if last.as_deref() == Some(bytes.as_slice()) {
+        return;
+    }
+    let Some(path) = shell_layout_path(paths) else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if std::fs::write(&path, &bytes).is_ok() {
+        *last = Some(bytes);
+    }
+}
+
+fn restore_shell_layout(paths: &Paths, actions: &ActionSender) -> Option<Vec<u8>> {
+    let path = shell_layout_path(paths)?;
+    let bytes = std::fs::read(&path).ok()?;
+    let saved = serde_json::from_slice::<serde_json::Value>(&bytes).ok()?;
+    let count = saved["shells"].as_array().map_or(0, Vec::len);
+    for _ in 0..count {
+        let _ = actions.send(Action::Command(crate::commands::Command::new(
+            "terminal.newShell",
+        )));
+    }
+    Some(bytes)
 }
 
 fn interactive_shell_args(shell: &Path) -> &'static [&'static str] {
