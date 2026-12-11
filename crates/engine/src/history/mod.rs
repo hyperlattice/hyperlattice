@@ -23,13 +23,17 @@ use std::sync::Mutex;
 use std::thread;
 
 const PER_STORE: usize = 200;
-const MAX_EVENTS: usize = 1200;
+const MAX_EVENTS: usize = 300;
 const MAX_OUTPUT: usize = 4000;
 const HEADER_BYTES: u64 = 2 * 1024 * 1024;
 #[cfg(not(test))]
 const LOAD_TAIL_BYTES: u64 = 64 * 1024 * 1024;
 #[cfg(test)]
 const LOAD_TAIL_BYTES: u64 = 512 * 1024;
+#[cfg(not(test))]
+const LOAD_TAIL_MIN_BYTES: u64 = 1024 * 1024;
+#[cfg(test)]
+const LOAD_TAIL_MIN_BYTES: u64 = 64 * 1024;
 const LOAD_TAIL_RECORDS: usize = MAX_EVENTS + MAX_EVENTS / 2;
 const MAX_HISTORY_LINE_BYTES: usize = 16 * 1024 * 1024;
 #[cfg(not(test))]
@@ -584,6 +588,16 @@ pub fn load_complete(source: &Source, tool_content: bool) -> Result<Vec<AgentEve
     Ok(builder.finish_unbounded())
 }
 
+// History journals are append-only materializations of the immutable `AgentEvent`
+// chain inferred from a provider transcript. `events.bin` contains length-prefixed
+// bincode events after a fixed header; `index.bin` contains one `(offset, hash)`
+// pair per event. The hash is chained with the previous event hash, so a cursor
+// validates both its position and every preceding journal event. The header is
+// written last when rebuilding and updated last when appending: bytes beyond
+// `index_offset` are treated as crash debris and truncated before the next append.
+// `parsed_offset` is always newline-aligned in the source transcript. When a
+// bounded sync stops parsing early, `scan_complete` is false and terminal events
+// inferred only for presentation are withheld until the source tail is scanned.
 const JOURNAL_MAGIC: &[u8; 8] = b"HLJRN004";
 const JOURNAL_HEADER_BYTES: usize = 128;
 const JOURNAL_INDEX_ENTRY_BYTES: usize = 16;
@@ -1544,15 +1558,6 @@ pub fn cached_events_fresh(source: &Source, cache_dir: &Path, tool_content: bool
     })
 }
 
-pub fn cached_events_exist(source: &Source, cache_dir: &Path, tool_content: bool) -> bool {
-    let (kind, path) = match source {
-        Source::Codex(path) => ("codex", path),
-        Source::Claude(path) => ("claude", path),
-        Source::Devin { .. } | Source::Cursor { .. } => return false,
-    };
-    read_journal_image(&cache_dir.join(event_cache_key(kind, path, tool_content))).is_some()
-}
-
 fn journal_tail_page(cache: &Path, image: &JournalImage) -> Option<HistoryPage> {
     let total = image.header.event_count;
     let start = total.saturating_sub(MAX_EVENTS as u64);
@@ -1939,7 +1944,7 @@ impl<'de> Visitor<'de> for OutputTextVisitor {
     }
 
     fn visit_string<E>(self, text: String) -> Result<OutputText, E> {
-        Ok(OutputText(clipped_output(&text)))
+        Ok(OutputText(clip_owned(text, MAX_OUTPUT)))
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<OutputText, A::Error> {
@@ -1958,7 +1963,7 @@ impl<'de> Visitor<'de> for OutputTextVisitor {
                 text.push_str(&part);
             }
         }
-        Ok(OutputText(clipped_output(&text)))
+        Ok(OutputText(clip_owned(text, MAX_OUTPUT)))
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<OutputText, A::Error> {
@@ -2947,6 +2952,25 @@ fn tool_title(name: &str, input: &Value) -> String {
     clip(&title, 140)
 }
 
+fn trim_owned(mut text: String) -> String {
+    let start = text.len() - text.trim_start().len();
+    let end = text.trim_end().len();
+    if start > 0 {
+        text.drain(..start);
+    }
+    text.truncate(end.saturating_sub(start));
+    text
+}
+
+fn clip_owned(text: String, limit: usize) -> String {
+    let mut text = trim_owned(text);
+    if let Some((end, _)) = text.char_indices().nth(limit) {
+        text.truncate(end);
+        text.push('…');
+    }
+    text
+}
+
 #[derive(Default)]
 struct Builder {
     events: Vec<AgentEvent>,
@@ -2963,14 +2987,6 @@ impl Builder {
         }
     }
 
-    fn enough(&self) -> bool {
-        self.events.len() > MAX_EVENTS
-            && self
-                .events
-                .iter()
-                .any(|event| matches!(event, AgentEvent::UserMessage(_)))
-    }
-
     fn user(&mut self, text: &str) {
         let Some(text) = user_text(text) else {
             return;
@@ -2983,24 +2999,36 @@ impl Builder {
     }
 
     fn assistant(&mut self, text: &str) {
-        let text = text.trim();
+        self.assistant_owned(text.to_owned());
+    }
+
+    fn assistant_owned(&mut self, text: String) {
+        let text = trim_owned(text);
         if text.is_empty() {
             return;
         }
         let text = if matches!(self.events.last(), Some(AgentEvent::TextDelta(_))) {
             format!("\n\n{text}")
         } else {
-            text.to_owned()
+            text
         };
         self.events.push(AgentEvent::TextDelta(text));
     }
 
     fn thought(&mut self, text: &str) {
-        let text = text.replace("**", "");
-        let text = text.trim();
+        self.thought_owned(text.to_owned());
+    }
+
+    fn thought_owned(&mut self, text: String) {
+        let text = if text.contains("**") {
+            text.replace("**", "")
+        } else {
+            text
+        };
+        let text = trim_owned(text);
         if !text.is_empty() {
             self.events
-                .push(AgentEvent::ThoughtDelta(clip(text, MAX_OUTPUT)));
+                .push(AgentEvent::ThoughtDelta(clip_owned(text, MAX_OUTPUT)));
         }
     }
 
@@ -3098,17 +3126,6 @@ mod tests {
         let mut entries = lines::<Value>(file.path(), &["\"response_item\""]).unwrap();
         assert!(entries.next().is_some());
         assert!(entries.next().is_none());
-    }
-
-    #[test]
-    fn a_tail_without_a_turn_start_is_not_enough() {
-        let mut builder = Builder::default();
-        for _ in 0..=MAX_EVENTS {
-            builder.assistant("answer");
-        }
-        assert!(!builder.enough());
-        builder.user("question");
-        assert!(builder.enough());
     }
 
     #[test]
@@ -3636,6 +3653,56 @@ mod tests {
     }
 
     #[test]
+    fn bounded_loads_use_the_tail_once_a_file_is_large() {
+        let dir = tempfile::tempdir().unwrap();
+        let transcript = dir.path().join("chat.jsonl");
+        let filler = format!(
+            "{}\n",
+            r#"{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"filler"}]}}"#
+        )
+        .repeat(LOAD_TAIL_RECORDS * 2);
+        std::fs::write(
+            &transcript,
+            format!("{}{}{}", codex_turn(0), filler, codex_turn(1)),
+        )
+        .unwrap();
+        assert!(std::fs::metadata(&transcript).unwrap().len() > LOAD_TAIL_MIN_BYTES);
+
+        let events = load(&Source::Codex(transcript)).unwrap();
+        assert!(
+            events.iter().any(
+                |event| matches!(event, AgentEvent::UserMessage(text) if text == "question 1")
+            )
+        );
+        assert!(
+            !events.iter().any(
+                |event| matches!(event, AgentEvent::UserMessage(text) if text == "question 0")
+            )
+        );
+    }
+
+    #[test]
+    fn fresh_journal_tail_pages_do_not_materialize_the_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let transcript = dir.path().join("chat.jsonl");
+        let contents = (0..700).map(codex_turn).collect::<String>();
+        std::fs::write(&transcript, contents).unwrap();
+        let source = Source::Codex(transcript);
+        let cache_dir = dir.path().join("cache");
+        let full = load_cached_page(&source, &cache_dir, true, None).unwrap();
+
+        let tail = ensure_history_tail_page(&source, &cache_dir, true)
+            .unwrap()
+            .unwrap();
+        assert!(tail.reset);
+        assert!(tail.base_seq > 0);
+        assert_eq!(tail.next_seq, full.next_seq);
+        assert_eq!(tail.cursor_hash, full.cursor_hash);
+        assert!(tail.events.len() <= MAX_EVENTS + 1);
+        assert!(tail.events.len() < full.events.len());
+    }
+
+    #[test]
     fn limited_forward_resets_only_read_the_current_tail() {
         let dir = tempfile::tempdir().unwrap();
         let transcript = dir.path().join("chat.jsonl");
@@ -3933,7 +4000,12 @@ mod tests {
         }
         let events = builder.finish();
         assert!(events.len() <= MAX_EVENTS);
-        assert!(matches!(&events[0], AgentEvent::UserMessage(text) if text == "question 600"));
+        assert!(matches!(&events[0], AgentEvent::UserMessage(_)));
+        assert!(
+            !events.iter().any(
+                |event| matches!(event, AgentEvent::UserMessage(text) if text == "question 0")
+            )
+        );
         assert!(matches!(events.last(), Some(AgentEvent::TurnEnded(_))));
     }
 

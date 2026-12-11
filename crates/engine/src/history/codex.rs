@@ -178,11 +178,11 @@ pub(super) fn load(path: &Path) -> Result<Builder, String> {
     let len = std::fs::metadata(path)
         .map_err(|error| format!("{}: {error}", path.display()))?
         .len();
-    if len > super::LOAD_TAIL_BYTES
+    if len > super::LOAD_TAIL_MIN_BYTES
         && let Some(values) = tail_values(path, markers, None)?
     {
         let builder = build(values);
-        if builder.enough() {
+        if !builder.events.is_empty() {
             return Ok(builder);
         }
     }
@@ -194,11 +194,11 @@ pub(super) fn load_light(path: &Path) -> Result<Builder, String> {
     let len = std::fs::metadata(path)
         .map_err(|error| format!("{}: {error}", path.display()))?
         .len();
-    if len > super::LOAD_TAIL_BYTES
+    if len > super::LOAD_TAIL_MIN_BYTES
         && let Some(values) = tail_values(path, markers, Some(super::strip_light_outputs))?
     {
         let builder = build(values.into_iter().map(|record: LightRecord| record.0));
-        if builder.enough() {
+        if !builder.events.is_empty() {
             return Ok(builder);
         }
     }
@@ -230,10 +230,10 @@ fn apply_record(builder: &mut Builder, entry: Record) {
                     builder.user("[attachment]");
                 }
             }
-            Some("assistant") => builder.assistant(&item.content.text),
+            Some("assistant") => builder.assistant_owned(item.content.text),
             _ => {}
         },
-        "reasoning" => builder.thought(&item.summary.text),
+        "reasoning" => builder.thought_owned(item.summary.text),
         "function_call" => builder.tool(
             call,
             item.name.as_deref().unwrap_or("tool"),

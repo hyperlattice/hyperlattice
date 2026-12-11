@@ -1819,16 +1819,32 @@ impl Live {
                                 speculative_tail: false,
                                 has_more: false,
                             })
-                        } else if cache_fresh
-                            || (cache_events
-                                && (complete
-                                    || after.is_some()
-                                    || history::cached_events_exist(
-                                        &source,
-                                        &cache_dir,
-                                        tool_content,
-                                    )))
-                        {
+                        } else if cache_fresh && !complete && after.is_none() && before.is_none() {
+                            match history::ensure_history_tail_page(
+                                &source,
+                                &cache_dir,
+                                tool_content,
+                            ) {
+                                Ok(Some(page)) => Ok(page),
+                                Ok(None) => {
+                                    let events = if tool_content {
+                                        history::load(&source)
+                                    } else {
+                                        history::load_without_tool_outputs(&source)
+                                    };
+                                    events.map(|events| history::HistoryPage {
+                                        base_seq: 0,
+                                        events,
+                                        next_seq: 0,
+                                        cursor_hash: 0,
+                                        reset: true,
+                                        speculative_tail: false,
+                                        has_more: false,
+                                    })
+                                }
+                                Err(error) => Err(error),
+                            }
+                        } else if cache_fresh || (cache_events && (complete || after.is_some())) {
                             if let (Some(after), Some((before_seq, limit))) = (after, before) {
                                 history::load_cached_range_page(
                                     &source,

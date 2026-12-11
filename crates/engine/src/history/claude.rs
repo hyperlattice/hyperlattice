@@ -122,11 +122,11 @@ pub(super) fn load(path: &Path) -> Result<Builder, String> {
     let len = std::fs::metadata(path)
         .map_err(|error| format!("{}: {error}", path.display()))?
         .len();
-    if len > super::LOAD_TAIL_BYTES
+    if len > super::LOAD_TAIL_MIN_BYTES
         && let Some(values) = tail_values(path, markers, None)?
     {
         let builder = build(values);
-        if builder.enough() {
+        if !builder.events.is_empty() {
             return Ok(builder);
         }
     }
@@ -138,11 +138,11 @@ pub(super) fn load_light(path: &Path) -> Result<Builder, String> {
     let len = std::fs::metadata(path)
         .map_err(|error| format!("{}: {error}", path.display()))?
         .len();
-    if len > super::LOAD_TAIL_BYTES
+    if len > super::LOAD_TAIL_MIN_BYTES
         && let Some(values) = tail_values(path, markers, Some(super::strip_light_outputs))?
     {
         let builder = build(values.into_iter().map(|record: LightRecord| record.0));
-        if builder.enough() {
+        if !builder.events.is_empty() {
             return Ok(builder);
         }
     }
@@ -185,15 +185,19 @@ fn apply_record(builder: &mut Builder, mut entry: Record) {
                 builder.user(text);
             }
         }
-        Some("assistant") => {
-            if let Content::Blocks(blocks) = &entry.content {
+        Some("assistant") => match std::mem::take(&mut entry.content) {
+            Content::Blocks(blocks) => {
                 for block in blocks {
                     match block.kind.as_deref() {
                         Some("text") => {
-                            builder.assistant(block.text.as_deref().unwrap_or_default())
+                            if let Some(text) = block.text {
+                                builder.assistant_owned(text);
+                            }
                         }
                         Some("thinking") => {
-                            builder.thought(block.thinking.as_deref().unwrap_or_default())
+                            if let Some(text) = block.thinking {
+                                builder.thought_owned(text);
+                            }
                         }
                         Some("tool_use") => builder.tool(
                             block.id.as_deref().unwrap_or_default(),
@@ -203,10 +207,10 @@ fn apply_record(builder: &mut Builder, mut entry: Record) {
                         _ => {}
                     }
                 }
-            } else if let Content::Scalar(text) = &entry.content {
-                builder.assistant(text);
             }
-        }
+            Content::Scalar(text) => builder.assistant_owned(text),
+            Content::Other => {}
+        },
         _ => {}
     }
 }

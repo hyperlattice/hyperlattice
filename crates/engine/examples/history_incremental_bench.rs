@@ -1,6 +1,7 @@
 use hl_core::HistoryCursor;
 use hl_engine::history::{
-    Source, load_cached_forward_page, load_cached_page, load_cached_range_page,
+    Source, ensure_history_tail_page, load, load_cached_forward_page, load_cached_page,
+    load_cached_range_page,
 };
 use stats_alloc::{INSTRUMENTED_SYSTEM, Region};
 use std::fmt::Write as _;
@@ -75,6 +76,18 @@ fn main() {
     drop(initial);
     let source = Source::Codex(path.clone());
 
+    let started = Instant::now();
+    let region = Region::new(GLOBAL);
+    let initial_tail = load(&source).unwrap();
+    let initial_tail_allocated = region.change().bytes_allocated;
+    println!(
+        "initial_tail_parse events={} elapsed_ms={:.3} allocated_kib={:.1}",
+        initial_tail.len(),
+        started.elapsed().as_secs_f64() * 1000.0,
+        initial_tail_allocated as f64 / 1024.0
+    );
+    drop(initial_tail);
+
     let warm_started = Instant::now();
     let warm = load_cached_page(&source, &cache, true, None).unwrap();
     println!(
@@ -83,6 +96,20 @@ fn main() {
         warm_started.elapsed().as_secs_f64() * 1000.0,
         peak_rss_kib() as f64 / 1024.0
     );
+    let started = Instant::now();
+    let region = Region::new(GLOBAL);
+    let cached_tail = ensure_history_tail_page(&source, &cache, true)
+        .unwrap()
+        .unwrap();
+    let cached_tail_allocated = region.change().bytes_allocated;
+    println!(
+        "cached_tail events={} base_seq={} elapsed_ms={:.3} allocated_kib={:.1}",
+        cached_tail.events.len(),
+        cached_tail.base_seq,
+        started.elapsed().as_secs_f64() * 1000.0,
+        cached_tail_allocated as f64 / 1024.0
+    );
+
     let mut cursor = HistoryCursor {
         seq: warm.next_seq,
         hash: warm.cursor_hash,
