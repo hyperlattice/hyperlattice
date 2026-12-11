@@ -20,6 +20,14 @@ fn note_stream_position(position: &AtomicU64, offset: u64) {
     position.fetch_max(offset, Ordering::Relaxed);
 }
 
+fn note_initial_stream_position(position: &AtomicU64, offset: u64, resync: bool) {
+    if resync {
+        position.store(offset, Ordering::Relaxed);
+    } else {
+        note_stream_position(position, offset);
+    }
+}
+
 fn remote_target_missing(error: &eyre::Report) -> bool {
     let text = error.to_string();
     text.contains("pane not found") || text.contains("session not found")
@@ -595,8 +603,9 @@ async fn remote_shell_task(
             ids = Some((connection.session.clone(), connection.pane.clone()));
         }
         shared.set_connection(connection.clone());
+        let reset_stream_position = matches!(baseline, Some(RemoteInitialOutput::Resync(_)));
         if let Some(offset) = output_offset {
-            note_stream_position(&stream_position, offset);
+            note_initial_stream_position(&stream_position, offset, reset_stream_position);
         }
         if let Some(initial) = baseline {
             match initial {
@@ -649,6 +658,17 @@ mod tests {
     use super::*;
     use hl_mux::server::run_server;
     use hl_mux::wire::SpawnRequest;
+
+    #[test]
+    fn full_stream_resync_rewinds_the_resume_position() {
+        let position = AtomicU64::new(1_000);
+        note_initial_stream_position(&position, 1_020, false);
+        assert_eq!(position.load(Ordering::Relaxed), 1_020);
+        note_initial_stream_position(&position, 12, true);
+        assert_eq!(position.load(Ordering::Relaxed), 12);
+        note_initial_stream_position(&position, 8, false);
+        assert_eq!(position.load(Ordering::Relaxed), 12);
+    }
 
     #[test]
     fn recognizes_missing_remote_session_or_pane_errors() {
