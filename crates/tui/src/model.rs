@@ -130,6 +130,52 @@ impl StatusMap {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+struct JournaledTextTail {
+    text: String,
+    offset: usize,
+}
+
+fn filter_journaled_text_tail(
+    tails: &mut HashMap<(SessionId, bool), JournaledTextTail>,
+    session: SessionId,
+    event: AgentEvent,
+) -> Option<AgentEvent> {
+    let Some((thought, fragment)) = text_event_parts(&event) else {
+        return Some(event);
+    };
+    let key = (session, thought);
+    let Some(state) = tails.get_mut(&key) else {
+        return Some(event);
+    };
+    let tail = &state.text[state.offset..];
+    let common = tail.len().min(fragment.len());
+    if tail.as_bytes()[..common] != fragment.as_bytes()[..common] {
+        tails.remove(&key);
+        return Some(event);
+    }
+    if fragment.len() <= tail.len() {
+        state.offset += fragment.len();
+        if state.offset == state.text.len() {
+            tails.remove(&key);
+        }
+        return None;
+    }
+    let overflow = tail.len();
+    tails.remove(&key);
+    match event {
+        AgentEvent::TextDelta(mut text) => {
+            let rest = text.split_off(overflow);
+            Some(AgentEvent::TextDelta(rest))
+        }
+        AgentEvent::ThoughtDelta(mut text) => {
+            let rest = text.split_off(overflow);
+            Some(AgentEvent::ThoughtDelta(rest))
+        }
+        other => Some(other),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct Model {
     pub accounts: Vec<Account>,
     pub(crate) projects: Vec<Project>,
@@ -152,6 +198,7 @@ pub struct Model {
     speculative_history_tails: HashSet<SessionId>,
     forward_syncing: HashSet<SessionId>,
     deferred_history_events: HashMap<SessionId, VecDeque<AgentEvent>>,
+    journaled_text_tails: HashMap<(SessionId, bool), JournaledTextTail>,
     pub prompt_commands: HashMap<SessionId, Vec<PromptCommand>>,
     pub token_usage: HashMap<SessionId, TokenUsage>,
     pub spend: HashMap<AccountId, TokenSpend>,
@@ -410,6 +457,7 @@ impl Model {
             speculative_history_tails: HashSet::new(),
             forward_syncing: HashSet::new(),
             deferred_history_events: HashMap::new(),
+            journaled_text_tails: HashMap::new(),
             prompt_commands: HashMap::new(),
             token_usage: HashMap::new(),
             spend: HashMap::new(),
@@ -568,6 +616,11 @@ impl Model {
                 if let Some(deferred) = self.deferred_history_events.remove(&old) {
                     self.deferred_history_events.insert(id, deferred);
                 }
+                for thought in [false, true] {
+                    if let Some(tail) = self.journaled_text_tails.remove(&(old, thought)) {
+                        self.journaled_text_tails.insert((id, thought), tail);
+                    }
+                }
                 self.session_order_revision += 1;
                 if self.active == Some(old) {
                     self.active = Some(id);
@@ -588,6 +641,8 @@ impl Model {
                 self.speculative_history_tails.remove(&session);
                 self.forward_syncing.remove(&session);
                 self.deferred_history_events.remove(&session);
+                self.journaled_text_tails.remove(&(session, false));
+                self.journaled_text_tails.remove(&(session, true));
                 self.token_usage.remove(&session);
                 self.goals.remove(&session);
                 self.attention_pending.remove(&session);
@@ -690,7 +745,7 @@ impl Model {
                                         deferred_parts.map(|(_, text)| text).unwrap_or_default();
                                     let visible =
                                         transcript_text_tail(existing, thought).unwrap_or_default();
-                                    let (_combined, fingerprint) = streaming_text_overlap(
+                                    let (combined, fingerprint) = streaming_text_overlap(
                                         history_text,
                                         visible,
                                         deferred_text,
@@ -700,14 +755,24 @@ impl Model {
                                         == Some(fingerprint))
                                     .then_some((
                                         visible.len(),
+                                        combined,
                                         history_text,
                                         thought,
                                         has_deferred_text,
                                     ))
                                 });
-                            if let Some((visible, history_text, thought, has_deferred)) =
+                            if let Some((visible, combined, history_text, thought, has_deferred)) =
                                 streaming_overlap
                             {
+                                if combined < history_text.len() {
+                                    self.journaled_text_tails.insert(
+                                        (session, thought),
+                                        JournaledTextTail {
+                                            text: history_text[combined..].to_owned(),
+                                            offset: 0,
+                                        },
+                                    );
+                                }
                                 if has_deferred {
                                     self.deferred_history_events
                                         .get_mut(&session)
@@ -854,6 +919,15 @@ impl Model {
             | EngineEvent::LoginLink { .. }
             | EngineEvent::HistorySearch { .. } => {}
             EngineEvent::Agent { session, event } => {
+                let Some(event) =
+                    filter_journaled_text_tail(&mut self.journaled_text_tails, session, event)
+                else {
+                    return;
+                };
+                if history_durable(&event) && pending_text_kind(&event).is_none() {
+                    self.journaled_text_tails.remove(&(session, false));
+                    self.journaled_text_tails.remove(&(session, true));
+                }
                 match event {
                     AgentEvent::UserMessage(_) | AgentEvent::TurnEnded(_) => {
                         self.speculative_history_tails.remove(&session);
@@ -2028,6 +2102,24 @@ mod tests {
             })
             .collect();
         assert_eq!(assistant, ["hello world"]);
+
+        model.apply(EngineEvent::Agent {
+            session: id,
+            event: AgentEvent::TextDelta(" ".into()),
+        });
+        model.apply(EngineEvent::Agent {
+            session: id,
+            event: AgentEvent::TextDelta("world!".into()),
+        });
+        let assistant: Vec<_> = model.transcripts[&id]
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                crate::transcript::Item::Assistant(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(assistant, ["hello world!"]);
     }
 
     #[test]
