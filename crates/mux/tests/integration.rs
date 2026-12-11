@@ -5088,6 +5088,24 @@ async fn stream_pane_exactly_resumes_missed_output_after_reconnect() {
         "exact replay missed output: {}",
         String::from_utf8_lossy(&replay_bytes)
     );
+
+    let Response::Capture(exhausted) = resumed_stream
+        .request(Request::StreamPane {
+            pane: pane.clone(),
+            session: Some(session.clone()),
+            rows: Some(24),
+            cols: Some(80),
+            compressed: true,
+            after: Some(end),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected exhausted replay response");
+    };
+    assert!(exhausted.resumed);
+    assert_eq!(exhausted.output_offset, Some(end));
+    assert!(exhausted.decode_bytes().unwrap().is_empty());
 }
 
 #[tokio::test]

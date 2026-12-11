@@ -322,6 +322,7 @@ impl MuxClient {
                         wire::CAPABILITY_OUTPUT_ZSTD.into(),
                         wire::CAPABILITY_OUTPUT_V2.into(),
                         wire::CAPABILITY_STREAM_RESUME.into(),
+                        wire::CAPABILITY_STREAM_BINARY.into(),
                         wire::CAPABILITY_SNAPSHOT_LZ4.into(),
                         wire::CAPABILITY_SNAPSHOT_ZSTD.into(),
                         wire::CAPABILITY_SNAPSHOT_DELTA.into(),
@@ -371,6 +372,16 @@ impl MuxClient {
                                     _ => Err("empty mux response".into()),
                                 };
                                 let _ = sender.send(result);
+                            }
+                        }
+                    }
+                    wire::FRAME_STREAM_RESPONSE => {
+                        if let Some((request_id, capture)) =
+                            wire::decode_stream_response(&frame.payload)
+                        {
+                            let sender = read_pending.lock().unwrap().remove(&request_id);
+                            if let Some(sender) = sender {
+                                let _ = sender.send(Ok(Response::Capture(capture)));
                             }
                         }
                     }
