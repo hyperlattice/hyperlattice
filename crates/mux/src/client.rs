@@ -25,10 +25,126 @@ struct Transport {
     _child: Option<tokio::process::Child>,
 }
 
-const OUTPUT_QUEUE_FRAMES: usize = 16;
+const OUTPUT_QUEUE_FRAMES: usize = 8;
+
+#[derive(Clone, Copy)]
+enum OutputCompression {
+    Lz4,
+    Zstd,
+}
+
+thread_local! {
+    static OUTPUT_ZSTD_DECOMPRESSOR: std::cell::RefCell<
+        Option<zstd::bulk::Decompressor<'static>>,
+    > = const { std::cell::RefCell::new(None) };
+}
+
+fn decode_output_zstd(compressed: &[u8]) -> Option<Vec<u8>> {
+    OUTPUT_ZSTD_DECOMPRESSOR.with(|decompressor| {
+        let mut decompressor = decompressor.borrow_mut();
+        if decompressor.is_none() {
+            *decompressor = zstd::bulk::Decompressor::new().ok();
+        }
+        wire::decode_zstd_frame_with(
+            decompressor.as_mut()?,
+            compressed,
+            wire::MAX_OUTPUT_V2_UNCOMPRESSED,
+        )
+    })
+}
+
+#[derive(Clone)]
+enum OutputData {
+    Raw(Bytes),
+    Compressed {
+        codec: OutputCompression,
+        compressed: Bytes,
+        decompressed: std::sync::Arc<std::sync::OnceLock<Option<Bytes>>>,
+    },
+}
+
+#[derive(Clone)]
+pub struct OutputChunk {
+    pub pane: String,
+    data: OutputData,
+    uncompressed_len: usize,
+    pub wire_bytes: usize,
+    pub compressed: bool,
+    pub offset: Option<u64>,
+}
+
+impl OutputChunk {
+    fn raw(
+        pane: &str,
+        bytes: Bytes,
+        wire_bytes: usize,
+        compressed: bool,
+        offset: Option<u64>,
+    ) -> Self {
+        Self {
+            pane: pane.to_owned(),
+            uncompressed_len: bytes.len(),
+            data: OutputData::Raw(bytes),
+            wire_bytes,
+            compressed,
+            offset,
+        }
+    }
+
+    fn compressed(
+        pane: &str,
+        codec: OutputCompression,
+        compressed: Bytes,
+        uncompressed_len: usize,
+        wire_bytes: usize,
+        offset: Option<u64>,
+    ) -> Self {
+        Self {
+            pane: pane.to_owned(),
+            uncompressed_len,
+            data: OutputData::Compressed {
+                codec,
+                compressed,
+                decompressed: std::sync::Arc::new(std::sync::OnceLock::new()),
+            },
+            wire_bytes,
+            compressed: true,
+            offset,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.uncompressed_len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.uncompressed_len == 0
+    }
+
+    pub fn bytes(&self) -> Option<Bytes> {
+        let bytes = match &self.data {
+            OutputData::Raw(bytes) => Some(bytes.clone()),
+            OutputData::Compressed {
+                codec,
+                compressed,
+                decompressed,
+            } => decompressed
+                .get_or_init(|| match codec {
+                    OutputCompression::Lz4 => {
+                        lz4_flex::block::decompress_size_prepended(compressed)
+                            .ok()
+                            .map(Bytes::from)
+                    }
+                    OutputCompression::Zstd => decode_output_zstd(compressed).map(Bytes::from),
+                })
+                .clone(),
+        }?;
+        (bytes.len() == self.uncompressed_len).then_some(bytes)
+    }
+}
 
 struct OutputHub {
-    subscribers: Mutex<Vec<mpsc::Sender<(String, Bytes)>>>,
+    subscribers: Mutex<Vec<mpsc::Sender<OutputChunk>>>,
 }
 
 impl OutputHub {
@@ -38,7 +154,7 @@ impl OutputHub {
         }
     }
 
-    fn subscribe(&self) -> mpsc::Receiver<(String, Bytes)> {
+    fn subscribe(&self) -> mpsc::Receiver<OutputChunk> {
         let (sender, receiver) = mpsc::channel(OUTPUT_QUEUE_FRAMES);
         let mut subscribers = self.subscribers.lock().unwrap();
         subscribers.retain(|sender| !sender.is_closed());
@@ -46,7 +162,23 @@ impl OutputHub {
         receiver
     }
 
-    async fn send(&self, pane: &str, bytes: Bytes) {
+    async fn send(&self, chunk: OutputChunk) {
+        if chunk.offset.is_some() && !chunk.is_empty() {
+            let mut subscribers = self.subscribers.lock().unwrap();
+            subscribers.retain(|sender| !sender.is_closed());
+            let subscriber_count = subscribers.len();
+            let mut chunk = Some(chunk);
+            for (index, sender) in subscribers.iter().enumerate() {
+                let outgoing = if index + 1 == subscriber_count {
+                    chunk.take().unwrap()
+                } else {
+                    chunk.as_ref().unwrap().clone()
+                };
+                let _ = sender.try_send(outgoing);
+            }
+            subscribers.retain(|sender| !sender.is_closed());
+            return;
+        }
         let senders = {
             let mut subscribers = self.subscribers.lock().unwrap();
             subscribers.retain(|sender| !sender.is_closed());
@@ -57,7 +189,15 @@ impl OutputHub {
         }
         let mut failed = false;
         for sender in senders {
-            failed |= sender.send((pane.to_owned(), bytes.clone())).await.is_err();
+            if chunk.offset.is_some() {
+                let sender = sender.clone();
+                let chunk = chunk.clone();
+                tokio::spawn(async move {
+                    let _ = sender.send(chunk).await;
+                });
+            } else {
+                failed |= sender.send(chunk.clone()).await.is_err();
+            }
         }
         if failed {
             self.subscribers
@@ -143,10 +283,14 @@ impl MuxClient {
                     protocol: crate::model::PROTOCOL_VERSION,
                     client: "hyperlattice-cli".into(),
                     capabilities: vec![
+                        wire::CAPABILITY_OUTPUT_LZ4.into(),
+                        wire::CAPABILITY_OUTPUT_ZSTD.into(),
+                        wire::CAPABILITY_OUTPUT_V2.into(),
                         wire::CAPABILITY_SNAPSHOT_LZ4.into(),
                         wire::CAPABILITY_SNAPSHOT_ZSTD.into(),
                         wire::CAPABILITY_SNAPSHOT_DELTA.into(),
                         wire::CAPABILITY_CAPTURE_ZSTD.into(),
+                        wire::CAPABILITY_CAPTURE_BINARY.into(),
                         wire::CAPABILITY_EVENT_BATCH_ZSTD.into(),
                     ],
                 },
@@ -170,6 +314,7 @@ impl MuxClient {
         let read_task = tokio::spawn(async move {
             let mut current_snapshot = None;
             let mut zstd_decompressor = None;
+            let mut binary_captures = HashMap::new();
             loop {
                 let frame = match wire::read_frame(&mut reader).await {
                     Ok(Some(frame)) => frame,
@@ -177,7 +322,12 @@ impl MuxClient {
                 };
                 match frame.kind {
                     wire::FRAME_RESPONSE => {
-                        if let Ok(envelope) = frame.parse_json::<ResponseEnvelope>() {
+                        if let Ok(mut envelope) = frame.parse_json::<ResponseEnvelope>() {
+                            if let Some(Response::Capture(capture)) = envelope.response.as_mut()
+                                && capture.binary
+                            {
+                                capture.binary_bytes = binary_captures.remove(&envelope.request_id);
+                            }
                             let sender = read_pending.lock().unwrap().remove(&envelope.request_id);
                             if let Some(sender) = sender {
                                 let result = match (envelope.response, envelope.error) {
@@ -187,6 +337,13 @@ impl MuxClient {
                                 };
                                 let _ = sender.send(result);
                             }
+                        }
+                    }
+                    wire::FRAME_CAPTURE_BINARY => {
+                        if let Some((request_id, bytes)) =
+                            wire::decode_capture_binary(&frame.payload)
+                        {
+                            binary_captures.insert(request_id, bytes);
                         }
                     }
                     wire::FRAME_EVENT => {
@@ -269,7 +426,105 @@ impl MuxClient {
                     }
                     wire::FRAME_OUTPUT => {
                         if let Some((pane, bytes)) = wire::decode_output(&frame.payload) {
-                            read_outputs.send(pane, bytes).await;
+                            read_outputs
+                                .send(OutputChunk::raw(
+                                    pane,
+                                    bytes,
+                                    frame.payload.len() + 5,
+                                    false,
+                                    None,
+                                ))
+                                .await;
+                        }
+                    }
+                    wire::FRAME_OUTPUT_LZ4 => {
+                        let Some(uncompressed_bytes) = frame
+                            .payload
+                            .get(..4)
+                            .map(|prefix| u32::from_le_bytes(prefix.try_into().unwrap()) as usize)
+                        else {
+                            continue;
+                        };
+                        if uncompressed_bytes > wire::MAX_FRAME {
+                            continue;
+                        }
+                        if let Ok(decompressed) =
+                            lz4_flex::block::decompress_size_prepended(&frame.payload)
+                        {
+                            let decompressed = Bytes::from(decompressed);
+                            if let Some((pane, bytes)) = wire::decode_output(&decompressed) {
+                                read_outputs
+                                    .send(OutputChunk::raw(
+                                        pane,
+                                        bytes,
+                                        frame.payload.len() + 5,
+                                        true,
+                                        None,
+                                    ))
+                                    .await;
+                            }
+                        }
+                    }
+                    wire::FRAME_OUTPUT_V2 => {
+                        if let Some((pane, offset, bytes)) = wire::decode_output_seq(&frame.payload)
+                        {
+                            read_outputs
+                                .send(OutputChunk::raw(
+                                    pane,
+                                    bytes,
+                                    frame.payload.len() + 5,
+                                    false,
+                                    Some(offset),
+                                ))
+                                .await;
+                        }
+                    }
+                    wire::FRAME_OUTPUT_V2_LZ4 => {
+                        if let Some((pane, offset, compressed)) =
+                            wire::decode_output_seq(&frame.payload)
+                        {
+                            let Some(uncompressed_bytes) = compressed.get(..4).map(|prefix| {
+                                u32::from_le_bytes(prefix.try_into().unwrap()) as usize
+                            }) else {
+                                continue;
+                            };
+                            if uncompressed_bytes > wire::MAX_OUTPUT_V2_UNCOMPRESSED {
+                                continue;
+                            }
+                            read_outputs
+                                .send(OutputChunk::compressed(
+                                    pane,
+                                    OutputCompression::Lz4,
+                                    compressed,
+                                    uncompressed_bytes,
+                                    frame.payload.len() + 5,
+                                    Some(offset),
+                                ))
+                                .await;
+                        }
+                    }
+                    wire::FRAME_OUTPUT_V2_ZSTD => {
+                        if let Some((pane, offset, compressed)) =
+                            wire::decode_output_seq(&frame.payload)
+                        {
+                            let Ok(Some(uncompressed_bytes)) =
+                                zstd::zstd_safe::get_frame_content_size(&compressed)
+                            else {
+                                continue;
+                            };
+                            if uncompressed_bytes > wire::MAX_OUTPUT_V2_UNCOMPRESSED as u64 {
+                                continue;
+                            }
+                            read_outputs
+                                .send(OutputChunk::compressed(
+                                    pane,
+                                    OutputCompression::Zstd,
+                                    compressed,
+                                    uncompressed_bytes as usize,
+                                    frame.payload.len() + 5,
+                                    Some(offset),
+                                ))
+                                .await;
                         }
                     }
                     _ => {}
@@ -322,8 +577,7 @@ impl MuxClient {
         header.extend_from_slice(&(id.len() as u16).to_le_bytes());
         header.extend_from_slice(id);
         let mut writer = self.writer.lock().await;
-        writer.write_all(&header).await?;
-        writer.write_all(bytes).await?;
+        wire::write_two_parts(&mut *writer, &header, bytes).await?;
         writer.flush().await?;
         Ok(())
     }
@@ -342,7 +596,7 @@ impl MuxClient {
         self.events.subscribe()
     }
 
-    pub fn outputs(&self) -> mpsc::Receiver<(String, Bytes)> {
+    pub fn outputs(&self) -> mpsc::Receiver<OutputChunk> {
         self.outputs.subscribe()
     }
 
