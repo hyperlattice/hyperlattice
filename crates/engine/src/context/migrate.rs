@@ -28,7 +28,7 @@ pub(super) fn table_has_column(connection: &Connection, table: &str, column: &st
 pub(super) fn migrate_context_schema(connection: &mut Connection) -> Result<()> {
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version: i64 = transaction.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    if version >= 5 {
+    if version >= 3 {
         transaction.commit()?;
         return Ok(());
     }
@@ -36,9 +36,14 @@ pub(super) fn migrate_context_schema(connection: &mut Connection) -> Result<()> 
     migrate_step_a981f196(&transaction, version)?;
     migrate_step_15fd2911(&transaction, version)?;
     migrate_step_90045424(&transaction, version)?;
-    migrate_step_80766327(&transaction, version)?;
-    migrate_step_1beb8ec2(&transaction, version)?;
-    transaction.pragma_update(None, "user_version", 5)?;
+    if table_exists(&transaction, "handoffs")? {
+        transaction.execute_batch(
+            "DROP INDEX IF EXISTS handoffs_scope_preamble;
+             CREATE INDEX handoffs_scope_preamble
+                ON handoffs(scope, updated_at DESC, worker, worker_label, verification_status, summary_preview);",
+        )?;
+    }
+    transaction.pragma_update(None, "user_version", 3)?;
     transaction.commit()?;
     Ok(())
 }
@@ -70,9 +75,6 @@ fn migrate_step_11ee5e66(transaction: &Transaction<'_>, version: i64) -> Result<
         };
         for (scope, worker, worker_label) in workers {
             let canonical = worker.parse::<uuid::Uuid>().is_ok();
-            if canonical && !worker_label.is_empty() {
-                continue;
-            }
             let label = if worker_label.is_empty() {
                 worker.clone()
             } else {
@@ -106,11 +108,6 @@ fn migrate_step_a981f196(transaction: &Transaction<'_>, version: i64) -> Result<
                 "ALTER TABLE ownership ADD COLUMN worker_label TEXT NOT NULL DEFAULT '';",
             )?;
         }
-        if !table_has_column(transaction, "ownership", "owned_globs_preview")? {
-            transaction.execute_batch(
-                "ALTER TABLE ownership ADD COLUMN owned_globs_preview TEXT NOT NULL DEFAULT '';",
-            )?;
-        }
         let workers: Vec<(String, String, String, Option<String>)> = {
             let mut statement = transaction
                 .prepare("SELECT scope, worker, worker_label, worktree_path FROM ownership")?;
@@ -125,15 +122,12 @@ fn migrate_step_a981f196(transaction: &Transaction<'_>, version: i64) -> Result<
             rows.collect::<std::result::Result<_, _>>()?
         };
         for (scope, worker, worker_label, worktree) in workers {
-            let canonical = worker.parse::<uuid::Uuid>().is_ok();
-            if canonical && !worker_label.is_empty() {
-                continue;
-            }
             if worktree.is_none() {
                 return Err(invalid(
                     "cannot migrate ownership row without a worktree path to the canonical schema",
                 ));
             }
+            let canonical = worker.parse::<uuid::Uuid>().is_ok();
             let label = if worker_label.is_empty() {
                 worker.clone()
             } else {
@@ -150,15 +144,6 @@ fn migrate_step_a981f196(transaction: &Transaction<'_>, version: i64) -> Result<
                 params![scope, worker, worker_id, label],
             )?;
         }
-        transaction.execute(
-            "UPDATE ownership
-             SET owned_globs_preview = COALESCE(substr((
-                 SELECT group_concat(value, ', ')
-                 FROM json_each(ownership.owned_globs_json)
-             ), 1, 160), '')
-             WHERE owned_globs_preview = '' AND owned_globs_json <> ''",
-            [],
-        )?;
     }
     Ok(())
 }
@@ -214,22 +199,6 @@ fn migrate_step_90045424(transaction: &Transaction<'_>, version: i64) -> Result<
                 params![id, worker_id],
             )?;
         }
-    }
-    Ok(())
-}
-
-#[allow(unused_variables)]
-fn migrate_step_80766327(transaction: &Transaction<'_>, version: i64) -> Result<()> {
-    if version < 3 && table_exists(transaction, "handoffs")? {
-        transaction.execute_batch("DROP INDEX IF EXISTS handoffs_scope_preamble;")?;
-    }
-    Ok(())
-}
-
-#[allow(unused_variables)]
-fn migrate_step_1beb8ec2(transaction: &Transaction<'_>, version: i64) -> Result<()> {
-    if version < 5 && table_exists(transaction, "ownership")? {
-        transaction.execute_batch("DROP INDEX IF EXISTS ownership_scope_preamble;")?;
     }
     Ok(())
 }
