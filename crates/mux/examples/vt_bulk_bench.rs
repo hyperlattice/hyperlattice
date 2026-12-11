@@ -14,9 +14,13 @@ fn main() {
         .nth(3)
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(32);
+    let scrollback = std::env::args()
+        .nth(4)
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(0);
     let bytes = vec![b'x'; mib * 1024 * 1024];
     let started = Instant::now();
-    let mut parser = vt100::Parser::new(rows, cols, 0);
+    let mut parser = vt100::Parser::new(rows, cols, scrollback);
     for chunk in bytes.chunks(1024) {
         parser.process(chunk);
     }

@@ -215,6 +215,7 @@ pub(crate) fn open_remote_shell(
     cwd: Option<PathBuf>,
     rows: u16,
     cols: u16,
+    scrollback: usize,
     actions: ActionSender,
     paths: Paths,
     queue_chunks: usize,
@@ -252,6 +253,7 @@ pub(crate) fn open_remote_shell(
         paths,
         task_shared,
         flow,
+        scrollback,
     ));
     RemoteShell {
         input: Some(input),
@@ -330,6 +332,7 @@ async fn connect_remote(
     ids: Option<&(SessionId, hl_mux::model::PaneId)>,
     shared: &Arc<RemoteShared>,
     paths: &Paths,
+    scrollback: usize,
 ) -> eyre::Result<(
     Arc<MuxClient>,
     mpsc::Receiver<OutputChunk>,
@@ -427,7 +430,7 @@ async fn connect_remote(
                     ShellHost::Local => local_pane_label(cwd.map(|path| path.as_path())),
                     ShellHost::Remote(_) => host_label.clone(),
                 }),
-                scrollback: None,
+                scrollback: Some(scrollback),
                 rows: Some(rows),
                 cols: Some(cols),
                 stream_output: true,
@@ -619,6 +622,7 @@ async fn inspect_exit_status(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn remote_shell_task(
     pane: shell::PaneId,
     host: ShellHost,
@@ -627,6 +631,7 @@ async fn remote_shell_task(
     paths: Paths,
     shared: Arc<RemoteShared>,
     flow: Arc<ShellFlow>,
+    scrollback: usize,
 ) {
     let mut ids: Option<(SessionId, hl_mux::model::PaneId)> = None;
     let mut reconnect_delay = Duration::from_millis(100);
@@ -644,7 +649,15 @@ async fn remote_shell_task(
             pane,
             connection: state,
         }));
-        let established = connect_remote(&host, cwd.as_ref(), ids.as_ref(), &shared, &paths).await;
+        let established = connect_remote(
+            &host,
+            cwd.as_ref(),
+            ids.as_ref(),
+            &shared,
+            &paths,
+            scrollback,
+        )
+        .await;
         let (client, outputs, connection, baseline, output_offset, initial_status) =
             match established {
                 Ok(established) => established,

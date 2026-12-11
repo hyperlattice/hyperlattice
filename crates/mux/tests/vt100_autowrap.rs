@@ -100,3 +100,76 @@ fn bulk_printable_output_matches_byte_at_a_time_across_chunk_boundaries() {
         );
     }
 }
+
+#[test]
+fn bulk_printable_output_matches_byte_at_a_time_for_partial_final_rows() {
+    for (rows, cols, prefix, len, chunk) in [
+        (4u16, 5u16, "", 1027usize, 256usize),
+        (5, 17, "abc", 1031, 300),
+        (24, 80, "shell$ ", 4097, 1024),
+        (3, 31, "1234567890123456789012345678901", 977, 512),
+    ] {
+        let mut chunked = vt100::Parser::new(rows, cols, 0);
+        let mut reference = vt100::Parser::new(rows, cols, 0);
+        chunked.process(prefix.as_bytes());
+        reference.process(prefix.as_bytes());
+        let bytes: Vec<u8> = (0..len).map(|index| b'a' + (index % 23) as u8).collect();
+        for part in bytes.chunks(chunk) {
+            chunked.process(part);
+        }
+        for byte in &bytes {
+            reference.process(&[*byte]);
+        }
+
+        assert_eq!(chunked.screen().contents(), reference.screen().contents());
+        assert_eq!(
+            chunked.screen().cursor_position(),
+            reference.screen().cursor_position()
+        );
+        for row in 0..rows {
+            assert_eq!(
+                chunked.screen().row_wrapped(row),
+                reference.screen().row_wrapped(row)
+            );
+        }
+    }
+}
+
+#[test]
+fn bulk_printable_output_preserves_scrollback() {
+    for (rows, cols, prefix, len, chunk, scrollback) in [
+        (4u16, 5u16, "", 257usize, 64usize, 100usize),
+        (5, 17, "abc", 1031, 300, 128),
+        (24, 80, "shell$ ", 4097, 1024, 2000),
+        (3, 31, "1234567890123456789012345678901", 977, 512, 12),
+    ] {
+        let mut chunked = vt100::Parser::new(rows, cols, scrollback);
+        let mut reference = vt100::Parser::new(rows, cols, scrollback);
+        chunked.process(prefix.as_bytes());
+        reference.process(prefix.as_bytes());
+        let bytes: Vec<u8> = (0..len).map(|index| b'a' + (index % 23) as u8).collect();
+        for part in bytes.chunks(chunk) {
+            chunked.process(part);
+        }
+        for byte in &bytes {
+            reference.process(&[*byte]);
+        }
+
+        assert_eq!(
+            chunked.screen().scrollback_rows(),
+            reference.screen().scrollback_rows()
+        );
+        let chunked_scrollback: Vec<_> =
+            chunked.screen().scrollback_rows_detailed(0, cols).collect();
+        let reference_scrollback: Vec<_> = reference
+            .screen()
+            .scrollback_rows_detailed(0, cols)
+            .collect();
+        assert_eq!(chunked_scrollback, reference_scrollback);
+        assert_eq!(chunked.screen().contents(), reference.screen().contents());
+        assert_eq!(
+            chunked.screen().cursor_position(),
+            reference.screen().cursor_position()
+        );
+    }
+}

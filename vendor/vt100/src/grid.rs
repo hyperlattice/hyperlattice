@@ -702,7 +702,6 @@ impl Grid {
         if rows == 0
             || cols == 0
             || bytes.len() < cols
-            || self.scrollback_len != 0
             || self.scroll_top != 0
             || self.scroll_bottom != self.size.rows - 1
             || (self.pos.col != 0 && !pending_wrap)
@@ -726,14 +725,49 @@ impl Grid {
         }
         let capacity = rows.saturating_sub(start_row);
         let scroll = logical_rows.saturating_sub(capacity);
-        if scroll > 0 {
-            if scroll < rows {
-                rotate_rows_left(&mut self.rows, 0, rows - 1, scroll);
+        if scroll > 0 && self.scrollback_len > 0 {
+            let existing_archived = scroll.min(start_row);
+            let skip = scroll.saturating_sub(self.scrollback_len);
+            for sequence in skip..scroll {
+                let archived = if sequence < existing_archived {
+                    let slot = &mut self.rows[sequence];
+                    if let Some(row) = slot.as_deref_mut() {
+                        row.compress();
+                        if let Some(archived) = row.repeated_plain_archive() {
+                            archived
+                        } else {
+                            crate::row::Row::archive_uncompressed(row.clone())
+                        }
+                    } else {
+                        crate::row::Row::archive_uncompressed(self.blank_row.clone())
+                    }
+                } else {
+                    let logical_row = sequence - existing_archived;
+                    let start = logical_row * cols;
+                    let end = (start + cols).min(bytes.len());
+                    let row_bytes = &bytes[start..end];
+                    let mut row = crate::row::Row::new(self.size.cols);
+                    if attrs != crate::attrs::Attrs::default()
+                        || !row.overwrite_ascii_row(row_bytes)
+                    {
+                        row.clear(attrs);
+                        row.write_ascii_run(0, row_bytes, attrs);
+                    }
+                    row.wrap(logical_row + 1 < logical_rows);
+                    row.compress();
+                    row.repeated_plain_archive()
+                        .unwrap_or_else(|| crate::row::Row::archive_uncompressed(row))
+                };
+                self.push_compressed_scrollback(archived);
             }
-            let blanked = scroll.min(rows);
-            for row in self.rows.iter_mut().skip(rows - blanked) {
-                Self::materialize_slot(row, self.size.cols).clear(attrs);
+            if self.scrollback_offset > 0 {
+                self.scrollback_offset = self
+                    .scrollback_row_count
+                    .min(self.scrollback_offset + scroll);
             }
+        }
+        if scroll > 0 && scroll < rows {
+            rotate_rows_left(&mut self.rows, 0, rows - 1, scroll);
         }
 
         let first_visible_logical_row = scroll.saturating_sub(start_row);
@@ -745,7 +779,11 @@ impl Grid {
             let start = logical_row * cols;
             let end = (start + cols).min(bytes.len());
             let row = Self::materialize_slot(&mut self.rows[screen_row], self.size.cols);
-            row.write_ascii_run(0, &bytes[start..end], attrs);
+            let row_bytes = &bytes[start..end];
+            if attrs != crate::attrs::Attrs::default() || !row.overwrite_ascii_row(row_bytes) {
+                row.clear(attrs);
+                row.write_ascii_run(0, row_bytes, attrs);
+            }
             row.wrap(logical_row + 1 < logical_rows);
         }
 

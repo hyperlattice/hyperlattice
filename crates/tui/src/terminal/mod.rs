@@ -75,6 +75,7 @@ pub enum Operation {
         host: Option<String>,
         rows: u16,
         cols: u16,
+        scrollback: usize,
     },
     Resize {
         pane: PaneId,
@@ -648,6 +649,7 @@ fn sync_layout(
                 host: pane.host.clone(),
                 rows,
                 cols,
+                scrollback: pane.scrollback,
             }));
             for cmd in std::mem::take(&mut pane.pending_input) {
                 actions.push(effect(Operation::Write {
@@ -2422,10 +2424,15 @@ mod tests {
     #[test]
     fn a_shell_gets_cursor_position_reports_even_across_reads() {
         let mut state = booted(100, 30);
-        let [Effect::Terminal(Operation::Spawn { pane, .. })] = press(&mut state, "ctrl+alt+d")[..]
+        let [
+            Effect::Terminal(Operation::Spawn {
+                pane, scrollback, ..
+            }),
+        ] = press(&mut state, "ctrl+alt+d")[..]
         else {
             panic!("splitting with a shell did not spawn one");
         };
+        assert_eq!(scrollback, super::SCROLLBACK);
         assert!(render(&state).contains("Terminal 1/1"));
         let output = |bytes: &[u8]| {
             Action::Terminal(Msg::Output {

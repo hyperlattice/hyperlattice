@@ -630,6 +630,16 @@ struct TitleState {
     stack: TitleStack,
 }
 
+#[derive(Default)]
+struct ProgramStatusState {
+    records: BTreeMap<String, crate::model::ProgramStatusRecord>,
+    updates: BTreeMap<String, u64>,
+    next_update: u64,
+    changed: bool,
+    reports: Vec<crate::model::ProgramStatusRecord>,
+    activity_records: Vec<Option<crate::model::ProgramStatusRecord>>,
+}
+
 struct PaneCallbacks {
     replies: Vec<u8>,
     reply_chunks: Vec<bytes::Bytes>,
@@ -637,12 +647,7 @@ struct PaneCallbacks {
     resize: Option<(u16, u16)>,
     clipboard: SharedClipboard,
     copied: Option<(String, usize)>,
-    program_records: BTreeMap<String, crate::model::ProgramStatusRecord>,
-    program_record_updates: BTreeMap<String, u64>,
-    next_program_record_update: u64,
-    program_status_changed: bool,
-    program_status_reports: Vec<crate::model::ProgramStatusRecord>,
-    program_activity_records: Vec<Option<crate::model::ProgramStatusRecord>>,
+    program_status: Option<Box<ProgramStatusState>>,
 }
 
 fn dec_mode_state(screen: &vt100::Screen, mode: u16) -> Option<bool> {
@@ -671,12 +676,7 @@ impl PaneCallbacks {
             clipboard,
             copied: None,
             reply_chunks: Vec::new(),
-            program_records: BTreeMap::new(),
-            program_record_updates: BTreeMap::new(),
-            next_program_record_update: 0,
-            program_status_changed: false,
-            program_status_reports: Vec::new(),
-            program_activity_records: Vec::new(),
+            program_status: None,
         }
     }
 
@@ -705,73 +705,91 @@ impl PaneCallbacks {
         self.title_state.as_ref()?.title.clone()
     }
 
+    fn program_records(&self) -> &BTreeMap<String, crate::model::ProgramStatusRecord> {
+        static EMPTY: BTreeMap<String, crate::model::ProgramStatusRecord> = BTreeMap::new();
+        self.program_status
+            .as_deref()
+            .map_or(&EMPTY, |state| &state.records)
+    }
+
     fn note_program_records_changed(&mut self) {
-        if self.program_activity_records.len() >= 256 {
-            self.program_activity_records.remove(0);
+        let Some(state) = self.program_status.as_deref_mut() else {
+            return;
+        };
+        if state.activity_records.len() >= 256 {
+            state.activity_records.remove(0);
         }
-        self.program_activity_records
-            .push(effective_program_record(&self.program_records).cloned());
+        state
+            .activity_records
+            .push(effective_program_record(&state.records).cloned());
     }
 
     fn clear_transient_program_records(&mut self) {
-        let before = self.program_records.len();
-        self.program_records.retain(|_, record| {
+        let Some(state) = self.program_status.as_deref_mut() else {
+            return;
+        };
+        let before = state.records.len();
+        state.records.retain(|_, record| {
             !matches!(
                 record.state,
                 crate::model::ProgramState::Working | crate::model::ProgramState::Blocked
             )
         });
-        self.program_record_updates
-            .retain(|id, _| self.program_records.contains_key(id));
-        if before != self.program_records.len() {
-            self.program_status_changed = true;
+        state.updates.retain(|id, _| state.records.contains_key(id));
+        if before != state.records.len() {
+            state.changed = true;
             self.note_program_records_changed();
         }
     }
 
     fn clear_program_record_tree(&mut self, id: &str) {
-        let before = self.program_records.len();
+        let Some(state) = self.program_status.as_deref_mut() else {
+            return;
+        };
+        let before = state.records.len();
         if id.is_empty() {
-            self.program_records.clear();
-            self.program_record_updates.clear();
+            state.records.clear();
+            state.updates.clear();
         } else {
             let prefix = format!("{id}/");
-            self.program_records
+            state
+                .records
                 .retain(|key, _| key != id && !key.starts_with(&prefix));
-            self.program_record_updates
+            state
+                .updates
                 .retain(|key, _| key != id && !key.starts_with(&prefix));
         }
-        if before != self.program_records.len() {
-            self.program_status_changed = true;
+        if before != state.records.len() {
+            state.changed = true;
             self.note_program_records_changed();
         }
     }
 
     fn insert_program_record(&mut self, record: crate::model::ProgramStatusRecord) {
         let id = record.id.clone();
-        if !self.program_records.contains_key(&id)
-            && self.program_records.len() >= 256
-            && let Some((evict, _)) = self
-                .program_record_updates
+        let state = self.program_status.get_or_insert_with(Box::default);
+        if !state.records.contains_key(&id)
+            && state.records.len() >= 256
+            && let Some((evict, _)) = state
+                .updates
                 .iter()
                 .min_by_key(|(_, updated)| *updated)
                 .map(|(id, updated)| (id.clone(), *updated))
         {
-            self.program_records.remove(&evict);
-            self.program_record_updates.remove(&evict);
+            state.records.remove(&evict);
+            state.updates.remove(&evict);
         }
-        let changed = self.program_records.get(&id) != Some(&record);
-        self.program_status_changed |= changed;
+        let changed = state.records.get(&id) != Some(&record);
+        state.changed |= changed;
         if changed {
-            if self.program_status_reports.len() >= 256 {
-                self.program_status_reports.remove(0);
+            if state.reports.len() >= 256 {
+                state.reports.remove(0);
             }
-            self.program_status_reports.push(record.clone());
+            state.reports.push(record.clone());
         }
-        self.program_records.insert(id.clone(), record);
-        self.program_record_updates
-            .insert(id, self.next_program_record_update);
-        self.next_program_record_update = self.next_program_record_update.wrapping_add(1);
+        state.records.insert(id.clone(), record);
+        state.updates.insert(id, state.next_update);
+        state.next_update = state.next_update.wrapping_add(1);
         if changed {
             self.note_program_records_changed();
         }
@@ -1127,12 +1145,15 @@ impl vt100::Callbacks for PaneCallbacks {
     }
 
     fn full_reset(&mut self, _: &mut vt100::Screen) {
-        if !self.program_records.is_empty() {
-            self.program_status_changed = true;
-            self.program_records.clear();
-            self.program_record_updates.clear();
-            self.note_program_records_changed();
+        if self.program_records().is_empty() {
+            return;
         }
+        if let Some(state) = self.program_status.as_deref_mut() {
+            state.changed = true;
+            state.records.clear();
+            state.updates.clear();
+        }
+        self.note_program_records_changed();
     }
 
     fn unhandled_osc(&mut self, _: &mut vt100::Screen, params: &[&[u8]]) {
@@ -1318,13 +1339,14 @@ struct ProgramStatusChange {
 
 fn take_program_status_change(core: &mut PaneCore) -> Option<ProgramStatusChange> {
     let callbacks = core.parser.callbacks_mut();
-    if !std::mem::take(&mut callbacks.program_status_changed) {
+    let state = callbacks.program_status.as_deref_mut()?;
+    if !std::mem::take(&mut state.changed) {
         return None;
     }
     Some(ProgramStatusChange {
-        records: program_records_with_inherited_apps(&callbacks.program_records),
-        reports: std::mem::take(&mut callbacks.program_status_reports),
-        activity_records: std::mem::take(&mut callbacks.program_activity_records),
+        records: program_records_with_inherited_apps(&state.records),
+        reports: std::mem::take(&mut state.reports),
+        activity_records: std::mem::take(&mut state.activity_records),
     })
 }
 
@@ -1367,13 +1389,13 @@ fn pane_activity_with_record(
 }
 
 fn pane_activity(core: &PaneCore, idle_timeout: Duration) -> crate::model::PaneActivity {
-    let record = effective_program_record(&core.parser.callbacks().program_records);
+    let record = effective_program_record(core.parser.callbacks().program_records());
     pane_activity_with_record(core, idle_timeout, record)
 }
 
 fn pane_heuristic_idle(core: &PaneCore, idle_timeout: Duration) -> bool {
     matches!(core.status, PaneStatus::Running)
-        && effective_program_record(&core.parser.callbacks().program_records).is_none()
+        && effective_program_record(core.parser.callbacks().program_records()).is_none()
         && core.last_output_at.elapsed() >= idle_timeout
 }
 
@@ -1665,7 +1687,7 @@ impl PaneHandle {
             status: core.status.clone(),
             activity: pane_activity(&core, idle_timeout),
             program_records: program_records_with_inherited_apps(
-                &core.parser.callbacks().program_records,
+                core.parser.callbacks().program_records(),
             ),
             rows: core.rows,
             cols: core.cols,
@@ -1693,7 +1715,7 @@ impl PaneHandle {
             status: core.status.clone(),
             activity: pane_activity(&core, idle_timeout),
             program_records: program_records_with_inherited_apps(
-                &core.parser.callbacks().program_records,
+                core.parser.callbacks().program_records(),
             ),
         }
     }
@@ -8176,7 +8198,7 @@ mod tests {
             b"\x1b]7501;state=blocked:kind=permission:progress=42:app=terraform:msg=QXBwbHk/\x1b\\",
         );
         let callbacks = parser.callbacks_mut();
-        let record = callbacks.program_records.get("").unwrap();
+        let record = callbacks.program_records().get("").unwrap();
         assert_eq!(record.state, crate::model::ProgramState::Blocked);
         assert_eq!(
             record.kind,
@@ -8185,9 +8207,9 @@ mod tests {
         assert_eq!(record.progress, Some(42));
         assert_eq!(record.app.as_deref(), Some("terraform"));
         assert_eq!(record.message.as_deref(), Some("Apply?"));
-        assert!(callbacks.program_status_changed);
+        assert!(callbacks.program_status.as_ref().unwrap().changed);
 
-        callbacks.program_status_changed = false;
+        callbacks.program_status.as_deref_mut().unwrap().changed = false;
         parser.process(b"\x1b]7501;?\x1b\\");
         assert_eq!(
             parser.callbacks_mut().replies,
@@ -8200,27 +8222,27 @@ mod tests {
         let mut parser = vt100::Parser::new_with_callbacks(24, 80, 0, PaneCallbacks::default());
         parser.process(b"\x1b]7501;state=working:id=build\x07");
         parser.process(b"\x1b]7501;state=blocked:id=build/test\x07");
-        assert_eq!(parser.callbacks().program_records.len(), 2);
+        assert_eq!(parser.callbacks().program_records().len(), 2);
         parser.process(b"\x1b]133;A\x07");
-        assert!(parser.callbacks().program_records.is_empty());
+        assert!(parser.callbacks().program_records().is_empty());
 
         parser.process(b"\x1b]7501;state=done:id=build\x07");
         parser.process(b"\x1b]7501;state=error:id=build/test\x07");
         parser.process(b"\x1b]133;A\x07");
-        assert_eq!(parser.callbacks().program_records.len(), 2);
+        assert_eq!(parser.callbacks().program_records().len(), 2);
         parser.process(b"\x1b]7501;state=clear:id=build\x07");
-        assert!(parser.callbacks().program_records.is_empty());
+        assert!(parser.callbacks().program_records().is_empty());
 
         parser.process(b"\x1b]7501;state=idle:msg=Cg==\x07");
-        assert!(parser.callbacks().program_records.is_empty());
+        assert!(parser.callbacks().program_records().is_empty());
 
         parser.process(b"\x1b]7501;state=done:id=build\x07");
         parser.process(b"\x1bc");
-        assert!(parser.callbacks().program_records.is_empty());
+        assert!(parser.callbacks().program_records().is_empty());
 
         parser.process(b"\x1b]7501;state=idle:app=cargo:id=build\x07");
         parser.process(b"\x1b]7501;state=working:id=build/test\x07");
-        let records = program_records_with_inherited_apps(&parser.callbacks().program_records);
+        let records = program_records_with_inherited_apps(parser.callbacks().program_records());
         assert_eq!(
             records
                 .iter()
@@ -8235,32 +8257,47 @@ mod tests {
     fn osc_program_status_enforces_report_and_record_limits() {
         let mut parser = vt100::Parser::new_with_callbacks(24, 80, 0, PaneCallbacks::default());
         parser.process(b"\x1b]7501;state=idle:thiskeyisfartoolong=1\x07");
-        assert!(parser.callbacks().program_records.is_empty());
+        assert!(parser.callbacks().program_records().is_empty());
 
         let oversized = format!("\x1b]7501;state=idle:app={}\x07", "a".repeat(4087));
         parser.process(oversized.as_bytes());
-        assert!(parser.callbacks().program_records.is_empty());
+        assert!(parser.callbacks().program_records().is_empty());
 
         for index in 0..257 {
             parser.process(format!("\x1b]7501;state=idle:id=record-{index}\x07").as_bytes());
         }
-        assert_eq!(parser.callbacks().program_records.len(), 256);
-        assert!(!parser.callbacks().program_records.contains_key("record-0"));
+        assert_eq!(parser.callbacks().program_records().len(), 256);
+        assert!(
+            !parser
+                .callbacks()
+                .program_records()
+                .contains_key("record-0")
+        );
         assert!(
             parser
                 .callbacks()
-                .program_records
+                .program_records()
                 .contains_key("record-256")
         );
 
         parser.process(b"\x1b]7501;state=idle:id=record-1\x07");
         parser.process(b"\x1b]7501;state=idle:id=record-257\x07");
-        assert!(parser.callbacks().program_records.contains_key("record-1"));
-        assert!(!parser.callbacks().program_records.contains_key("record-2"));
         assert!(
             parser
                 .callbacks()
-                .program_records
+                .program_records()
+                .contains_key("record-1")
+        );
+        assert!(
+            !parser
+                .callbacks()
+                .program_records()
+                .contains_key("record-2")
+        );
+        assert!(
+            parser
+                .callbacks()
+                .program_records()
                 .contains_key("record-257")
         );
     }
