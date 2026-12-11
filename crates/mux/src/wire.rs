@@ -558,7 +558,7 @@ pub fn encode_stream_response(request_id: u64, result: &CaptureResult) -> Option
     payload.extend_from_slice(&exit_code.to_le_bytes());
     payload.extend_from_slice(&end.to_le_bytes());
     payload.extend_from_slice(&available_from.to_le_bytes());
-    payload.push(u8::from(result.resumed));
+    payload.push(u8::from(result.resumed) | (u8::from(result.output_delta) << 1));
     payload.push(encoding);
     payload.extend_from_slice(&payload_len.to_le_bytes());
     payload.extend_from_slice(pane);
@@ -579,7 +579,8 @@ pub fn decode_stream_response(payload: &Bytes) -> Option<(u64, CaptureResult)> {
     let exit_code = i32::from_le_bytes(payload[11..15].try_into().ok()?);
     let end = u64::from_le_bytes(payload[15..23].try_into().ok()?);
     let available_from = u64::from_le_bytes(payload[23..31].try_into().ok()?);
-    let resumed = payload[31] != 0;
+    let resumed = payload[31] & 1 != 0;
+    let output_delta = payload[31] & 2 != 0;
     let encoding = match payload[32] {
         STREAM_ENCODING_IDENTITY => None,
         STREAM_ENCODING_ZSTD => Some("zstd".into()),
@@ -611,7 +612,7 @@ pub fn decode_stream_response(payload: &Bytes) -> Option<(u64, CaptureResult)> {
             revision: format!("stream-binary:{end}"),
             unchanged: false,
             output_offset: Some(end),
-            output_delta: false,
+            output_delta,
             available_from: Some(available_from),
             resumed,
         },
