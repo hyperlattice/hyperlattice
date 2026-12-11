@@ -98,6 +98,32 @@ fn nodes_and_daemon_status_report_the_local_node() {
     assert_eq!(public[0]["token_configured"], true);
     assert_eq!(public[0]["tailscale_auth"], false);
 
+    let new = hyperlattice(home.path(), &["mux", "new", "global-federation"]);
+    assert!(
+        new.status.success(),
+        "mux new failed: {}",
+        String::from_utf8_lossy(&new.stderr)
+    );
+    let sessions = hyperlattice(
+        home.path(),
+        &["hosts", "sessions", "--json", "--no-autostart"],
+    );
+    assert!(
+        sessions.status.success(),
+        "hosts sessions failed: {}",
+        String::from_utf8_lossy(&sessions.stderr)
+    );
+    let rows: serde_json::Value = serde_json::from_slice(&sessions.stdout).unwrap();
+    assert_eq!(rows.as_array().unwrap().len(), 1);
+    assert_eq!(rows[0]["node"]["name"], "integration-mac");
+    assert!(
+        rows[0]["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|session| session["label"] == "global-federation")
+    );
+
     let doctor = hyperlattice(home.path(), &["daemon", "doctor", "--json"]);
     assert!(
         doctor.status.success(),

@@ -777,7 +777,10 @@ async fn run_cli(args: Args) -> Result<()> {
                 let remote = hosts::resolve(&paths, &host)?;
                 connection.server = Some(remote.endpoint);
                 if connection.token.is_none() {
-                    connection.token = remote.token;
+                    connection.token = remote.token.or_else(|| {
+                        (remote.tailscale && remote.endpoint.starts_with("tcp://"))
+                            .then(String::new)
+                    });
                 }
             }
             return hl_mux::cli::run_mux(paths.data.join("mux"), command, connection).await;

@@ -1654,7 +1654,15 @@ fn compressed_output_frame(pane: &PaneId, bytes: &[u8]) -> Option<Frame> {
     if bytes.len() < 256 {
         return None;
     }
-    let compressed = compress_capture_zstd(bytes)?;
+    static COMPRESSOR: std::sync::OnceLock<Mutex<Option<zstd::bulk::Compressor<'static>>>> =
+        std::sync::OnceLock::new();
+    let mut guard = COMPRESSOR.get_or_init(|| Mutex::new(None)).lock().unwrap();
+    if guard.is_none() {
+        *guard = snapshot_zstd_compressor();
+    }
+    let compressed = guard
+        .as_mut()
+        .and_then(|compressor| compress_capture_zstd_with(compressor, bytes))?;
     (compressed.len() < bytes.len()).then(|| Frame {
         kind: wire::FRAME_OUTPUT_ZSTD,
         payload: wire::encode_output(pane, &compressed),
@@ -5939,13 +5947,19 @@ fn resolve_pane_with_window(
     Ok(pane)
 }
 
-fn compress_capture_zstd(payload: &[u8]) -> Option<Vec<u8>> {
-    let mut compressor = snapshot_zstd_compressor()?;
+fn compress_capture_zstd_with(
+    compressor: &mut zstd::bulk::Compressor<'static>,
+    payload: &[u8],
+) -> Option<Vec<u8>> {
     let mut compressed = Vec::with_capacity(payload.len().saturating_sub(1));
     compressor
         .compress_to_buffer(payload, &mut compressed)
         .ok()?;
     Some(compressed)
+}
+
+fn compress_capture_zstd(payload: &[u8]) -> Option<Vec<u8>> {
+    compress_capture_zstd_with(&mut snapshot_zstd_compressor()?, payload)
 }
 
 struct CaptureOptions {

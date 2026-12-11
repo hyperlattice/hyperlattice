@@ -203,11 +203,12 @@ hyperlattice hosts add tailscale-builder tcp://100.64.0.3:7411 --tailscale
 hyperlattice hosts discover --online
 hyperlattice hosts ls --json
 hyperlattice hosts status builder
+hyperlattice hosts sessions
 hyperlattice mux --host builder ls
 hyperlattice hosts remove builder
 ```
 
-`hyperlattice hosts ls` prints endpoints and the configured authentication mode without exposing mux tokens.
+`hyperlattice hosts ls` prints endpoints and the configured authentication mode without exposing mux tokens. `hyperlattice hosts sessions` concurrently lists mux sessions across the local node and registered hosts, deduplicating registrations that resolve to the same stable `NodeId`; use `--json` for federated automation.
 
 `hyperlattice hosts discover` reads `tailscale status --json` and prints Tailscale peer names, platforms, mesh IP addresses, and suggested `tcp://<ip>:7411` endpoints; use `--online` to omit offline peers. Discovery never stores credentials or modifies the registry, so registering a peer remains an explicit `hosts add` decision.
 
