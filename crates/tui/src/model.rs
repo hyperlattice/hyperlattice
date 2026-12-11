@@ -978,9 +978,6 @@ impl Model {
 
     pub fn begin_forward_sync(&mut self, session: SessionId) {
         self.forward_syncing.insert(session);
-        if let Some(pending) = self.pending_history_events.get_mut(&session) {
-            close_pending_text(pending);
-        }
     }
 
     pub fn forward_syncing(&self, session: SessionId) -> bool {
@@ -996,13 +993,6 @@ impl Model {
         };
         let transcript = self.transcripts.entry(session).or_default();
         while let Some(event) = deferred.pop_front() {
-            if history_durable(&event)
-                && let Some(pending) = self.pending_history_events.get_mut(&session)
-                && pending.front().map(PendingHistoryEvent::fingerprint)
-                    == Some(history_event_fingerprint(&event))
-            {
-                pending.pop_front();
-            }
             transcript.apply_owned(event);
         }
     }
@@ -2107,6 +2097,117 @@ mod tests {
             })
             .collect();
         assert_eq!(users, ["old", "live", "later"]);
+    }
+
+    #[test]
+    fn deferred_live_events_are_not_duplicated_by_a_later_sync() {
+        let id = SessionId::from_u128(1);
+        let mut model = Model::new(Utc::now());
+        model.apply(EngineEvent::History {
+            session: id,
+            events: vec![AgentEvent::UserMessage("old".into())],
+            complete: false,
+            base_seq: 0,
+            next_seq: 1,
+            cursor_hash: 11,
+            reset: true,
+            speculative_tail: false,
+            has_more: false,
+        });
+        model.begin_forward_sync(id);
+        model.apply(EngineEvent::Agent {
+            session: id,
+            event: AgentEvent::UserMessage("live".into()),
+        });
+        model.apply(EngineEvent::History {
+            session: id,
+            events: Vec::new(),
+            complete: false,
+            base_seq: 1,
+            next_seq: 1,
+            cursor_hash: 11,
+            reset: false,
+            speculative_tail: false,
+            has_more: false,
+        });
+        model.apply(EngineEvent::History {
+            session: id,
+            events: vec![AgentEvent::UserMessage("live".into())],
+            complete: false,
+            base_seq: 1,
+            next_seq: 2,
+            cursor_hash: 22,
+            reset: false,
+            speculative_tail: false,
+            has_more: false,
+        });
+
+        let count = model.transcripts[&id]
+            .items
+            .iter()
+            .filter(|item| matches!(item, crate::transcript::Item::User(text) if text == "live"))
+            .count();
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn live_text_fingerprints_continue_across_a_finished_forward_sync() {
+        let id = SessionId::from_u128(1);
+        let mut model = Model::new(Utc::now());
+        model.apply(EngineEvent::History {
+            session: id,
+            events: vec![AgentEvent::UserMessage("old".into())],
+            complete: false,
+            base_seq: 0,
+            next_seq: 1,
+            cursor_hash: 11,
+            reset: true,
+            speculative_tail: false,
+            has_more: false,
+        });
+        model.begin_forward_sync(id);
+        for text in ["hel", "lo"] {
+            model.apply(EngineEvent::Agent {
+                session: id,
+                event: AgentEvent::TextDelta(text.into()),
+            });
+        }
+        model.apply(EngineEvent::History {
+            session: id,
+            events: Vec::new(),
+            complete: false,
+            base_seq: 1,
+            next_seq: 1,
+            cursor_hash: 11,
+            reset: false,
+            speculative_tail: false,
+            has_more: false,
+        });
+        model.apply(EngineEvent::Agent {
+            session: id,
+            event: AgentEvent::TextDelta("!".into()),
+        });
+        model.apply(EngineEvent::History {
+            session: id,
+            events: vec![AgentEvent::TextDelta("hello!".into())],
+            complete: false,
+            base_seq: 1,
+            next_seq: 2,
+            cursor_hash: 22,
+            reset: false,
+            speculative_tail: false,
+            has_more: false,
+        });
+
+        let assistant: Vec<_> = model.transcripts[&id]
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                crate::transcript::Item::Assistant(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(assistant, ["hello!"]);
     }
 
     #[test]
