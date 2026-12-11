@@ -4597,7 +4597,7 @@ async fn stream_pane_since_output_offset_returns_incremental_bytes() {
     spawn.argv = vec![
         "python3".into(),
         "-c".into(),
-        "import sys,termios;fd=sys.stdin.fileno();attrs=termios.tcgetattr(fd);attrs[3]&=~termios.ECHO;termios.tcsetattr(fd,termios.TCSANOW,attrs);sys.stdin.read(2);sys.stdout.write('INCREMENTAL_FIRST\\n');sys.stdout.flush();sys.stdin.read(2);sys.stdout.write('INCREMENTAL_SECOND\\n');sys.stdout.flush()".into(),
+        "import sys,termios;fd=sys.stdin.fileno();attrs=termios.tcgetattr(fd);attrs[3]&=~termios.ECHO;termios.tcsetattr(fd,termios.TCSANOW,attrs);sys.stdin.read(2);sys.stdout.write('INCREMENTAL_FIRST\\n');sys.stdout.flush();sys.stdin.read(2);sys.stdout.write('INCREMENTAL_SECOND\\n');sys.stdout.flush();sys.stdin.read(2);sys.stdout.write('INCREMENTAL_THIRD\\n');sys.stdout.flush()".into(),
     ];
     spawn.keep_open = true;
     spawn.stream_output = true;
@@ -4682,6 +4682,58 @@ async fn stream_pane_since_output_offset_returns_incremental_bytes() {
     assert_eq!(
         bytes.len() as u64,
         catchup.output_offset.unwrap() - expected_offset
+    );
+
+    let pre_resize_offset = catchup.output_offset.unwrap();
+    client
+        .request(Request::ResizePane {
+            pane: pane.clone(),
+            session: Some(created.session_id.to_string()),
+            rows: 30,
+            cols: 100,
+        })
+        .await
+        .unwrap();
+    client.input(&pane_id, b"c\n").await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let Response::Capture(capture) = client
+            .request(Request::Capture {
+                pane: Some(pane.clone()),
+                session: Some(created.session_id.to_string()),
+                window: None,
+                format: hl_mux::model::CaptureFormat::Text,
+                trim: true,
+                unwrap: false,
+                since_revision: None,
+                lines: None,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        if String::from_utf8_lossy(&capture.decode_bytes().unwrap()).contains("INCREMENTAL_THIRD") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "missing post-resize output");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let Response::Capture(after_resize) = client
+        .request(Request::StreamPane {
+            pane: pane.clone(),
+            session: Some(created.session_id.to_string()),
+            compressed: true,
+            since_output_offset: Some(pre_resize_offset - 1),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert!(
+        !after_resize.output_delta,
+        "catch-up crossed a terminal resize"
     );
 }
 

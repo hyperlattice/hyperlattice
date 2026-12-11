@@ -1,9 +1,10 @@
 use base64::Engine as _;
 use hl_mux::client::MuxClient;
 use hl_mux::model::CaptureFormat;
-use hl_mux::server::run_server;
+use hl_mux::server::{ServerFile, run_server};
 use hl_mux::wire::{Request, Response, SpawnRequest};
 use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 fn output_spawn(
     scrollback: usize,
@@ -375,6 +376,84 @@ async fn congested_queue_round(
     (frames, queued_uncompressed, queued_wire)
 }
 
+async fn proxy_pipe(
+    mut reader: tokio::net::tcp::OwnedReadHalf,
+    mut writer: tokio::net::tcp::OwnedWriteHalf,
+    latency: Duration,
+    rate_bytes: Option<u64>,
+) {
+    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<(Instant, Vec<u8>)>();
+    tokio::spawn(async move {
+        let mut bytes = vec![0_u8; 16 * 1024];
+        loop {
+            let Ok(count) = reader.read(&mut bytes).await else {
+                break;
+            };
+            if count == 0
+                || sender
+                    .send((Instant::now(), bytes[..count].to_vec()))
+                    .is_err()
+            {
+                break;
+            }
+        }
+    });
+    let mut transferred = 0u64;
+    let started = Instant::now();
+    while let Some((read_at, bytes)) = receiver.recv().await {
+        let remaining = latency.saturating_sub(read_at.elapsed());
+        if !remaining.is_zero() {
+            tokio::time::sleep(remaining).await;
+        }
+        if writer.write_all(&bytes).await.is_err() {
+            break;
+        }
+        if let Some(rate) = rate_bytes {
+            transferred += bytes.len() as u64;
+            let target = Duration::from_secs_f64(transferred as f64 / rate as f64);
+            let elapsed = started.elapsed();
+            if target > elapsed {
+                tokio::time::sleep(target - elapsed).await;
+            }
+        }
+    }
+    let _ = writer.shutdown().await;
+}
+
+async fn install_network_proxy(root: &std::path::Path, latency: Duration, rate_bytes: Option<u64>) {
+    let file: ServerFile =
+        serde_json::from_slice(&std::fs::read(root.join("server.json")).unwrap()).unwrap();
+    let upstream = file.endpoint.strip_prefix("tcp://").unwrap().to_owned();
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((client, _)) = listener.accept().await else {
+                break;
+            };
+            let upstream = upstream.clone();
+            tokio::spawn(async move {
+                let Ok(server) = tokio::net::TcpStream::connect(upstream).await else {
+                    return;
+                };
+                let (client_read, client_write) = client.into_split();
+                let (server_read, server_write) = server.into_split();
+                tokio::spawn(proxy_pipe(client_read, server_write, latency, rate_bytes));
+                tokio::spawn(proxy_pipe(server_read, client_write, latency, rate_bytes));
+            });
+        }
+    });
+    let mut proxied = file;
+    proxied.endpoint = format!("tcp://{address}");
+    std::fs::write(
+        root.join("server.json"),
+        serde_json::to_vec_pretty(&proxied).unwrap(),
+    )
+    .unwrap();
+}
+
 #[tokio::main]
 async fn main() {
     let lines = std::env::args()
@@ -391,6 +470,23 @@ async fn main() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().to_path_buf();
     tokio::spawn(run_server(root.clone(), lines + 256));
+    let latency_ms = std::env::var("HL_STREAM_BENCH_LATENCY_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(0);
+    let rate_bytes = std::env::var("HL_STREAM_BENCH_RATE_BYTES")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|rate| *rate > 0);
+    if latency_ms > 0 || rate_bytes.is_some() {
+        for _ in 0..100 {
+            if root.join("server.json").exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        install_network_proxy(&root, Duration::from_millis(latency_ms), rate_bytes).await;
+    }
     let client = loop {
         if let Ok(client) = MuxClient::connect_root(&root, false).await {
             break client;
