@@ -374,6 +374,7 @@ async fn inspect_exit_status(
         client.request(Request::InspectPane {
             target: connection.pane.to_string(),
             session: Some(connection.session.to_string()),
+            since_revision: None,
         }),
     )
     .await
