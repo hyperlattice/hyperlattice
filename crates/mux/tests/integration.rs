@@ -156,6 +156,7 @@ async fn binary_capture_transport_preserves_large_compressed_baselines() {
             pane: pane.to_string(),
             session: Some(created.session_id.to_string()),
             compressed: true,
+            since_output_offset: None,
         })
         .await
         .unwrap()
@@ -4589,6 +4590,102 @@ async fn streamed_output_arrives_as_ordered_binary_frames() {
 }
 
 #[tokio::test]
+async fn stream_pane_since_output_offset_returns_incremental_bytes() {
+    let (_temp, client) = server_client().await;
+    let mut outputs = client.outputs();
+    let mut spawn = shell_spawn();
+    spawn.argv = vec![
+        "python3".into(),
+        "-c".into(),
+        "import sys,termios;fd=sys.stdin.fileno();attrs=termios.tcgetattr(fd);attrs[3]&=~termios.ECHO;termios.tcsetattr(fd,termios.TCSANOW,attrs);sys.stdin.read(2);sys.stdout.write('INCREMENTAL_FIRST\\n');sys.stdout.flush();sys.stdin.read(2);sys.stdout.write('INCREMENTAL_SECOND\\n');sys.stdout.flush()".into(),
+    ];
+    spawn.keep_open = true;
+    spawn.stream_output = true;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("incremental-stream".into()),
+            window_label: None,
+            spawn,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let pane_id = created.pane_ids[0].clone();
+    let pane = pane_id.to_string();
+    client.input(&pane_id, b"a\n").await.unwrap();
+    let mut expected_offset = 0u64;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        assert!(Instant::now() < deadline, "missing first streamed output");
+        let chunk = tokio::time::timeout(Duration::from_secs(1), outputs.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if chunk.pane != pane || chunk.is_empty() {
+            continue;
+        }
+        assert_eq!(chunk.offset, Some(expected_offset));
+        expected_offset += chunk.len() as u64;
+        if chunk
+            .bytes()
+            .is_some_and(|bytes| String::from_utf8_lossy(&bytes).contains("INCREMENTAL_FIRST"))
+        {
+            break;
+        }
+    }
+    client.input(&pane_id, b"b\n").await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let Response::Capture(capture) = client
+            .request(Request::Capture {
+                pane: Some(pane.clone()),
+                session: Some(created.session_id.to_string()),
+                window: None,
+                format: hl_mux::model::CaptureFormat::Text,
+                trim: true,
+                unwrap: false,
+                since_revision: None,
+                lines: None,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        if String::from_utf8_lossy(&capture.decode_bytes().unwrap()).contains("INCREMENTAL_SECOND")
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "missing second output");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let Response::Capture(catchup) = client
+        .request(Request::StreamPane {
+            pane: pane.clone(),
+            session: Some(created.session_id.to_string()),
+            compressed: true,
+            since_output_offset: Some(expected_offset),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert!(catchup.output_delta, "catchup was not incremental");
+    let bytes = catchup.decode_bytes().unwrap();
+    let text = String::from_utf8_lossy(&bytes);
+    assert!(text.contains("INCREMENTAL_SECOND"), "{text}");
+    assert!(!text.contains("INCREMENTAL_FIRST"), "{text}");
+    assert_eq!(
+        bytes.len() as u64,
+        catchup.output_offset.unwrap() - expected_offset
+    );
+}
+
+#[tokio::test]
 async fn stream_pane_resynchronizes_existing_output_then_streams_live_bytes() {
     let (_temp, client) = server_client().await;
     let Response::CreatedSession(created) = client
@@ -4640,6 +4737,7 @@ async fn stream_pane_resynchronizes_existing_output_then_streams_live_bytes() {
             pane: pane.to_string(),
             session: Some(created.session_id.to_string()),
             compressed: false,
+            since_output_offset: None,
         })
         .await
         .unwrap()
@@ -4657,6 +4755,7 @@ async fn stream_pane_resynchronizes_existing_output_then_streams_live_bytes() {
             pane: pane.to_string(),
             session: Some(created.session_id.to_string()),
             compressed: true,
+            since_output_offset: None,
         })
         .await
         .unwrap()

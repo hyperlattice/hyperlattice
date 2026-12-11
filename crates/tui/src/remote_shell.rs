@@ -1,7 +1,7 @@
 use crate::app::{Action, ActionSender};
 use crate::hosts;
 use crate::paths::Paths;
-use crate::shell_flow::ShellFlow;
+use crate::shell_flow::{IO_CHUNK_BYTES, ShellFlow};
 use crate::terminal as shell;
 use hl_mux::client::{MuxClient, OutputChunk};
 use hl_mux::model::{PaneStatus, SessionId};
@@ -242,6 +242,7 @@ async fn connect_remote(
                 pane: pane.to_string(),
                 session: Some(session.to_string()),
                 compressed: true,
+                since_output_offset: None,
             })
             .await?
         else {
@@ -330,7 +331,15 @@ async fn watch_remote(
                         }
                         let Some(mut bytes) = chunk.bytes() else {
                             if chunk.offset.is_some() {
-                                let Some(resynced) = resync_remote(pane, &client, connection, &actions).await else {
+                                let Some(resynced) = resync_remote(
+                                    pane,
+                                    &client,
+                                    connection,
+                                    &actions,
+                                    &flow,
+                                    expected_output_offset,
+                                )
+                                .await else {
                                     return WatchOutcome::Disconnected;
                                 };
                                 expected_output_offset = Some(resynced);
@@ -346,7 +355,15 @@ async fn watch_remote(
                                 if std::env::var_os("HL_DEBUG_REMOTE").is_some() {
                                     eprintln!("resync before offset={offset} expected={expected_output_offset:?}");
                                 }
-                                let Some(resynced) = resync_remote(pane, &client, connection, &actions).await else {
+                                let Some(resynced) = resync_remote(
+                                    pane,
+                                    &client,
+                                    connection,
+                                    &actions,
+                                    &flow,
+                                    expected_output_offset,
+                                )
+                                .await else {
                                     return WatchOutcome::Disconnected;
                                 };
                                 expected_output_offset = Some(resynced);
@@ -421,6 +438,8 @@ async fn resync_remote(
     client: &Arc<MuxClient>,
     connection: &RemoteConnection,
     actions: &ActionSender,
+    flow: &Arc<ShellFlow>,
+    since_output_offset: Option<u64>,
 ) -> Option<u64> {
     let _ = actions.send(Action::Terminal(shell::Msg::Connection {
         pane,
@@ -432,6 +451,7 @@ async fn resync_remote(
             pane: connection.pane.to_string(),
             session: Some(connection.session.to_string()),
             compressed: true,
+            since_output_offset,
         }),
     )
     .await
@@ -442,7 +462,20 @@ async fn resync_remote(
     };
     let bytes = baseline.decode_bytes()?;
     let output_offset = baseline.output_offset?;
-    let _ = actions.send(Action::Terminal(shell::Msg::Resync { pane, bytes }));
+    if baseline.output_delta {
+        for chunk in bytes.chunks(IO_CHUNK_BYTES) {
+            if !flow.take_async(chunk.len()).await {
+                return None;
+            }
+            let _ = actions.send(Action::Terminal(shell::Msg::Output {
+                pane,
+                bytes: bytes::Bytes::copy_from_slice(chunk),
+                len: chunk.len(),
+            }));
+        }
+    } else {
+        let _ = actions.send(Action::Terminal(shell::Msg::Resync { pane, bytes }));
+    }
     let _ = actions.send(Action::Terminal(shell::Msg::Connection {
         pane,
         connection: shell::PaneConnection::Live,
@@ -619,12 +652,20 @@ mod tests {
             while let Some(action) = received.recv().await {
                 match action {
                     Action::Terminal(shell::Msg::Output { bytes, .. }) => {
+                        let mut seen = consumer_seen.lock().unwrap();
+                        seen.1 |= String::from_utf8_lossy(&bytes).contains("REMOTE_RESYNC_DONE");
+                        drop(seen);
                         consumer_flow.finish(bytes);
                     }
                     Action::Terminal(shell::Msg::Resync { bytes, .. }) => {
                         let mut seen = consumer_seen.lock().unwrap();
-                        seen.0 = true;
                         seen.1 |= String::from_utf8_lossy(&bytes).contains("REMOTE_RESYNC_DONE");
+                    }
+                    Action::Terminal(shell::Msg::Connection {
+                        connection: shell::PaneConnection::Syncing,
+                        ..
+                    }) => {
+                        consumer_seen.lock().unwrap().0 = true;
                     }
                     _ => {}
                 }
@@ -643,8 +684,8 @@ mod tests {
         assert!(matches!(outcome, WatchOutcome::Ended));
         consumer.await.unwrap();
 
-        let (resynced, final_output) = *seen.lock().unwrap();
-        assert!(resynced, "congested stream did not resynchronize");
-        assert!(final_output, "resync baseline missed final output");
+        let (resyncing, final_output) = *seen.lock().unwrap();
+        assert!(resyncing, "congested stream did not resynchronize");
+        assert!(final_output, "stream catch-up missed final output");
     }
 }

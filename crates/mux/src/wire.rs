@@ -308,6 +308,8 @@ pub enum Request {
         session: Option<String>,
         #[serde(default)]
         compressed: bool,
+        #[serde(default)]
+        since_output_offset: Option<u64>,
     },
     SetClipboard {
         selection: String,
@@ -401,6 +403,8 @@ pub struct CaptureResult {
     pub unchanged: bool,
     #[serde(default)]
     pub output_offset: Option<u64>,
+    #[serde(default)]
+    pub output_delta: bool,
 }
 
 impl Serialize for CaptureResult {
@@ -418,7 +422,7 @@ impl Serialize for CaptureResult {
         } else {
             &self.bytes_base64
         };
-        let field_count = 7 + usize::from(self.encoding.is_some());
+        let field_count = 8 + usize::from(self.encoding.is_some());
         let mut state = serializer.serialize_struct("CaptureResult", field_count)?;
         state.serialize_field("pane", &self.pane)?;
         state.serialize_field("bytes_base64", bytes_base64)?;
@@ -430,6 +434,7 @@ impl Serialize for CaptureResult {
         state.serialize_field("revision", &self.revision)?;
         state.serialize_field("unchanged", &self.unchanged)?;
         state.serialize_field("output_offset", &self.output_offset)?;
+        state.serialize_field("output_delta", &self.output_delta)?;
         state.end()
     }
 }
