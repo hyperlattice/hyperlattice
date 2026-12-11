@@ -3661,7 +3661,7 @@ fn spawn_process_with_id(
     let handle_for_read = Arc::clone(&handle);
     let state_for_read = Arc::clone(state);
     std::thread::spawn(move || {
-        let mut bytes = vec![0_u8; 32 * 1024];
+        let mut bytes = vec![0_u8; 256 * 1024];
         loop {
             let count = match reader.read(&mut bytes) {
                 Ok(0) | Err(_) => break,

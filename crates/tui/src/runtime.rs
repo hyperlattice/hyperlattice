@@ -465,6 +465,14 @@ async fn event_loop(
         input,
     } = channels;
     let mut shells = HashMap::<shell::PaneId, ShellProcess>::new();
+    if !direct_local_shell() {
+        // Warm the local mux daemon in the background so the first shell
+        // pane opens without waiting for server autostart.
+        let root = paths.data.join("mux");
+        tokio::spawn(async move {
+            let _ = hl_mux::client::MuxClient::connect_root(&root, true).await;
+        });
+    }
     let mut redraw = true;
     let mut last_title = "Hyperlattice".to_owned();
     let mut last_draw = None::<Instant>;

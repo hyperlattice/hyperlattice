@@ -467,10 +467,19 @@ async fn watch_remote(
                         if !flow.take_async(len).await {
                             return WatchOutcome::Disconnected;
                         }
+                        // Copy into a recycled flow-control buffer so steady-state
+                        // streaming does not allocate a fresh vector per chunk; the
+                        // terminal returns the buffer through the acknowledge path.
+                        let mut buffer = flow.buffer();
+                        if buffer.len() < len {
+                            buffer.resize(len, 0);
+                        }
+                        buffer[..len].copy_from_slice(&bytes);
+                        buffer.truncate(len);
                         if actions
                             .send(Action::Terminal(shell::Msg::Output {
                                 pane,
-                                bytes: bytes.to_vec(),
+                                bytes: buffer,
                                 len,
                             }))
                             .is_err()
