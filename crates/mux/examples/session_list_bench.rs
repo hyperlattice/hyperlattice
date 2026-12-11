@@ -1,4 +1,4 @@
-use hl_mux::model::{SessionId, SessionInfo};
+use hl_mux::model::{PaneId, SessionId, SessionInfo};
 use hl_mux::wire::{Response, SessionListResult};
 use stats_alloc::{INSTRUMENTED_SYSTEM, Region};
 use std::hint::black_box;
@@ -14,6 +14,9 @@ fn session(index: usize) -> SessionInfo {
         label: Some(format!("build-session-{index}")),
         windows: 4,
         panes: 16,
+        pane_ids: (0..16)
+            .map(|pane| PaneId::from_str(&format!("pane:{index:016x}{pane:016x}")).unwrap())
+            .collect(),
     }
 }
 

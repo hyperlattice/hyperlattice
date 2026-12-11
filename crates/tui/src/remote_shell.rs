@@ -4,13 +4,13 @@ use crate::paths::Paths;
 use crate::shell_flow::{IO_CHUNK_BYTES, ShellFlow};
 use crate::terminal as shell;
 use hl_mux::client::{InputDeliveryError, MuxClient, OutputSubscription};
-use hl_mux::model::{PaneStatus, SessionId};
+use hl_mux::model::{PaneId, PaneStatus, SessionId, SessionInspection};
 use hl_mux::wire::{Request, Response, SpawnRequest};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
 
 #[derive(Clone)]
@@ -71,6 +71,28 @@ fn latency_update_needed(previous: Option<u32>, current: u32) -> bool {
     };
     let delta = previous.abs_diff(current);
     delta >= 5 && u64::from(delta) * 10 >= u64::from(previous)
+}
+
+fn remote_target_missing(error: &eyre::Report) -> bool {
+    let text = error.to_string();
+    text.contains("pane not found") || text.contains("session not found")
+}
+
+fn remote_attach_target_fatal(error: &eyre::Report) -> bool {
+    let text = error.to_string();
+    remote_target_missing(error)
+        || text.contains("specify a session")
+        || text.contains("pane target is ambiguous")
+        || text.contains("invalid remote pane target")
+}
+
+fn split_attach_host(host: &str) -> Option<(&str, &str)> {
+    let (host, session) = host.split_once('@')?;
+    (!host.is_empty() && !session.contains('@')).then_some((host, session))
+}
+
+fn endpoint_host(host: &str) -> &str {
+    split_attach_host(host).map_or(host, |(host, _)| host)
 }
 
 #[derive(Clone)]
@@ -213,6 +235,7 @@ pub(crate) struct RemoteShell {
     shared: Arc<RemoteShared>,
     task: tokio::task::JoinHandle<()>,
     kill_on_close: bool,
+    attached: bool,
 }
 
 impl RemoteShell {
@@ -241,6 +264,9 @@ impl RemoteShell {
     }
 
     pub fn kill(&self) {
+        if self.attached {
+            return;
+        }
         let Some(connection) = self.shared.connection() else {
             self.shared.request_kill();
             return;
@@ -337,7 +363,8 @@ pub(crate) fn open_remote_shell(
             }
         }
     });
-    let kill_on_close = matches!(host, ShellHost::Remote(_));
+    let attached = matches!(&host, ShellHost::Remote(name) if split_attach_host(name).is_some());
+    let kill_on_close = matches!(&host, ShellHost::Remote(_)) && !attached;
     let task_shared = Arc::clone(&shared);
     let task = tokio::spawn(remote_shell_task(
         pane,
@@ -356,6 +383,7 @@ pub(crate) fn open_remote_shell(
         shared,
         task,
         kill_on_close,
+        attached,
     }
 }
 
@@ -383,6 +411,19 @@ async fn connect_ssh_shared(endpoint: &str) -> eyre::Result<Arc<MuxClient>> {
     }
     pool.insert(endpoint.to_owned(), Arc::downgrade(&client));
     Ok(client)
+}
+
+async fn connect_host_shared(host: &crate::hosts::RemoteHost) -> eyre::Result<Arc<MuxClient>> {
+    if host.endpoint.starts_with("ssh://") {
+        return connect_ssh_shared(&host.endpoint).await;
+    }
+    Ok(Arc::new(
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            hosts::connect_remote_host(host, false),
+        )
+        .await??,
+    ))
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -435,8 +476,7 @@ async fn probe_auto_host(
     host: crate::hosts::RemoteHost,
     requirements: Vec<String>,
 ) -> AutoProbeOutcome {
-    let client =
-        tokio::time::timeout(Duration::from_secs(4), connect_ssh_shared(&host.endpoint)).await;
+    let client = tokio::time::timeout(Duration::from_secs(4), connect_host_shared(&host)).await;
     let Ok(Ok(client)) = client else {
         return AutoProbeOutcome::Unreachable;
     };
@@ -544,6 +584,89 @@ enum WatchOutcome {
     Disconnected,
 }
 
+async fn inspect_session_for_attach(
+    client: &Arc<MuxClient>,
+    target: &str,
+) -> eyre::Result<hl_mux::model::SessionInspection> {
+    let result = client
+        .request(Request::InspectSession {
+            target: target.to_owned(),
+            since_revision: None,
+        })
+        .await;
+    match result {
+        Ok(Response::Session(inspection)) => Ok(inspection),
+        Ok(_) => eyre::bail!("unexpected remote session inspection response"),
+        Err(error) if target.is_empty() && error.to_string().contains("specify a session") => {
+            if let Ok(Response::Sessions(sessions)) = client.request(Request::ListSessions).await {
+                let choices = sessions
+                    .iter()
+                    .map(|session| {
+                        format!(
+                            "{} ({})",
+                            session.id.short(),
+                            session.label.as_deref().unwrap_or("unlabeled")
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                eyre::bail!(
+                    "remote host has {} sessions; specify a session{}",
+                    sessions.len(),
+                    if choices.is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {choices}")
+                    }
+                );
+            }
+            Err(error)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn select_attach_pane(
+    inspection: &SessionInspection,
+    session_target: &str,
+) -> eyre::Result<PaneId> {
+    let mut parts = session_target.split('/');
+    let _session = parts.next().unwrap_or("");
+    let pane_target = parts.next();
+    if parts.next().is_some() {
+        eyre::bail!("invalid remote pane target; use <session>/<pane>");
+    }
+    if let Some(target) = pane_target.filter(|target| !target.is_empty()) {
+        let matches = inspection
+            .windows
+            .iter()
+            .flat_map(|window| &window.panes)
+            .filter(|pane| {
+                pane.as_str() == target || pane.short() == target || pane.suffix() == target
+            })
+            .collect::<Vec<_>>();
+        return match matches.as_slice() {
+            [pane] => Ok((*pane).clone()),
+            [] => eyre::bail!("pane not found: {target}"),
+            _ => eyre::bail!("pane target is ambiguous: {target}"),
+        };
+    }
+    if pane_target.is_some() {
+        eyre::bail!("invalid remote pane target; use <session>/<pane>");
+    }
+    let window = inspection
+        .windows
+        .iter()
+        .find(|window| window.active)
+        .or_else(|| inspection.windows.first())
+        .ok_or_else(|| eyre::eyre!("remote session has no windows"))?;
+    window
+        .focused_pane
+        .clone()
+        .or_else(|| window.panes.first().cloned())
+        .ok_or_else(|| eyre::eyre!("remote session has no panes"))
+}
+
 async fn scan_reattach(
     client: &Arc<MuxClient>,
     cwd: Option<&PathBuf>,
@@ -618,6 +741,14 @@ async fn connect_remote(
     bool,
     Option<i32>,
 )> {
+    let host_name = match host {
+        ShellHost::Local => "",
+        ShellHost::Remote(name) => endpoint_host(name),
+    };
+    let attach_session = match host {
+        ShellHost::Local => None,
+        ShellHost::Remote(name) => split_attach_host(name).map(|(_, session)| session),
+    };
     let client = match host {
         ShellHost::Local => {
             let root = paths.data.join("mux");
@@ -626,10 +757,17 @@ async fn connect_remote(
                     .await??,
             )
         }
-        ShellHost::Remote(host) => match hosts::resolve(paths, host) {
-            Ok(endpoint) => connect_ssh_shared(&endpoint).await?,
+        ShellHost::Remote(_) if attach_session.is_some() && host_name == "local" => Arc::new(
+            tokio::time::timeout(
+                CONNECT_TIMEOUT,
+                MuxClient::connect_root(&paths.data.join("mux"), true),
+            )
+            .await??,
+        ),
+        ShellHost::Remote(_) => match hosts::resolve(paths, host_name) {
+            Ok(remote) => connect_host_shared(&remote).await?,
             Err(host_error) => {
-                let Some((unified, fallback)) = crate::daemon::peer_mux_endpoints(paths, host)
+                let Some((unified, fallback)) = crate::daemon::peer_mux_endpoints(paths, host_name)
                 else {
                     return Err(host_error);
                 };
@@ -661,7 +799,16 @@ async fn connect_remote(
     } else {
         None
     };
-    let ids = reattached.as_ref().or(ids);
+    let attached = match attach_session {
+        Some(target) if ids.is_none() => {
+            let inspection =
+                inspect_session_for_attach(&client, target.split('/').next().unwrap_or("")).await?;
+            let pane = select_attach_pane(&inspection, target)?;
+            Some((inspection.session.id.clone(), pane))
+        }
+        _ => None,
+    };
+    let ids = reattached.as_ref().or(attached.as_ref()).or(ids);
     if let Some((session, pane)) = ids {
         outputs.set_pane(pane.as_str());
         if shared.applied_size() != Some((rows, cols)) {
@@ -679,8 +826,11 @@ async fn connect_remote(
             .request(Request::StreamPane {
                 pane: pane.to_string(),
                 session: Some(session.to_string()),
+                rows: None,
+                cols: None,
                 compressed: true,
                 since_output_offset: resume_output_offset,
+                after: None,
             })
             .await?
         else {
@@ -998,8 +1148,11 @@ async fn resync_remote(
     let request = connection.client.request(Request::StreamPane {
         pane: connection.pane.to_string(),
         session: Some(connection.session.to_string()),
+        rows: None,
+        cols: None,
         compressed: true,
         since_output_offset,
+        after: None,
     });
     tokio::pin!(request);
     let timeout = tokio::time::sleep(RESYNC_TIMEOUT);
@@ -1174,8 +1327,11 @@ async fn remote_shell_task(
     };
     let mut ids: Option<(SessionId, hl_mux::model::PaneId)> = None;
     let mut resume_output_offset = None;
+    let attach_mode = matches!(&host, ShellHost::Remote(name) if split_attach_host(name).is_some());
     let mut reconnect_delay = Duration::from_millis(100);
+    let mut initial_connect_delay = Duration::from_millis(500);
     let mut reported_error = false;
+    let mut attach_hinted = false;
     loop {
         if shared.closed() && !shared.kill_requested() {
             break;
@@ -1208,6 +1364,25 @@ async fn remote_shell_task(
                     if shared.closed() {
                         break;
                     }
+                    if ids.is_some() && remote_target_missing(&error) {
+                        let _ = actions.send(Action::Notify(hl_core::Notice {
+                            level: hl_core::NoticeLevel::Warning,
+                            text: format!(
+                                "Remote pane on {} no longer exists; the remote mux may have restarted",
+                                host.describe()
+                            ),
+                        }));
+                        let _ = actions.send(Action::Terminal(shell::Msg::Exited(pane, None)));
+                        break;
+                    }
+                    if ids.is_none() && attach_mode && remote_attach_target_fatal(&error) {
+                        let _ = actions.send(Action::Notify(hl_core::Notice {
+                            level: hl_core::NoticeLevel::Warning,
+                            text: format!("Could not attach on {}: {error}", host.describe()),
+                        }));
+                        let _ = actions.send(Action::Terminal(shell::Msg::Exited(pane, None)));
+                        break;
+                    }
                     let fatal = ids.is_none() && fatal_remote_setup_error(&error);
                     if ids.is_none() && !reported_error {
                         let _ = actions.send(Action::Notify(hl_core::Notice {
@@ -1230,7 +1405,9 @@ async fn remote_shell_task(
                         break;
                     }
                     if ids.is_none() {
-                        tokio::time::sleep(Duration::from_millis(500)).await;
+                        tokio::time::sleep(initial_connect_delay).await;
+                        initial_connect_delay =
+                            (initial_connect_delay * 2).min(Duration::from_secs(2));
                     } else {
                         tokio::time::sleep(reconnect_delay).await;
                         reconnect_delay = (reconnect_delay * 2).min(Duration::from_secs(2));
@@ -1251,7 +1428,8 @@ async fn remote_shell_task(
                 .await;
             break;
         }
-        reconnect_delay = Duration::from_millis(100);
+        initial_connect_delay = Duration::from_millis(500);
+        let connected_at = Instant::now();
         if ids.is_none() {
             ids = Some((connection.session.clone(), connection.pane.clone()));
         }
@@ -1266,6 +1444,13 @@ async fn remote_shell_task(
             connection: shell::PaneConnection::Live,
         }));
         shared.mark_input_live();
+        if attach_mode && !attach_hinted {
+            attach_hinted = true;
+            let _ = actions.send(Action::Notify(hl_core::Notice {
+                level: hl_core::NoticeLevel::Hint,
+                text: "Attached to a shared remote pane; closing this view detaches without stopping it".into(),
+            }));
+        }
         if let Some(status) = initial_status.and_then(|status| u32::try_from(status).ok()) {
             let _ = actions.send(Action::Terminal(shell::Msg::Exited(pane, Some(status))));
             let _ = actions.send(Action::Terminal(shell::Msg::Drained(pane)));
@@ -1285,6 +1470,12 @@ async fn remote_shell_task(
             WatchOutcome::Ended => break,
             WatchOutcome::Disconnected => {
                 shared.clear_connection(&client);
+                if connected_at.elapsed() >= Duration::from_secs(10) {
+                    reconnect_delay = Duration::from_millis(100);
+                } else {
+                    reconnect_delay = (reconnect_delay * 2).min(Duration::from_secs(2));
+                    tokio::time::sleep(reconnect_delay).await;
+                }
             }
         }
     }
@@ -1293,8 +1484,9 @@ async fn remote_shell_task(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hl_mux::model::{SessionInfo, WindowId, WindowInfo};
     use hl_mux::server::run_server;
-    use hl_mux::wire::SpawnRequest;
+    use hl_mux::wire::{CreatedSession, SpawnRequest};
 
     #[test]
     fn auto_host_scoring_prefers_less_load_then_lower_latency() {
@@ -1329,6 +1521,7 @@ mod tests {
         let status = hl_mux::wire::ServerStatus {
             version: "test".into(),
             capabilities: Vec::new(),
+            node: None,
             pid: 1,
             endpoint: "tcp://localhost".into(),
             os: "linux".into(),
@@ -1337,6 +1530,7 @@ mod tests {
             panes: 0,
             active_panes: Some(0),
             memory_bytes: None,
+            resize_policy: None,
             started: chrono::Utc::now(),
             event_journal: None,
         };
@@ -1359,6 +1553,8 @@ mod tests {
             tags: vec!["linux".into(), "gpu".into()],
             repos: vec!["hyperlattice".into()],
             engine_endpoint: None,
+            token: None,
+            tailscale: false,
         };
         assert!(static_requirements_match(
             &host,
@@ -1396,6 +1592,8 @@ mod tests {
             tags: vec!["linux".into()],
             repos: vec!["hyperlattice".into()],
             engine_endpoint: None,
+            token: None,
+            tailscale: false,
         }];
         std::fs::write(
             paths.config.join("hosts.json"),
@@ -1424,6 +1622,8 @@ mod tests {
             tags: vec!["linux".into()],
             repos: vec!["hyperlattice".into()],
             engine_endpoint: None,
+            token: None,
+            tailscale: false,
         }];
         std::fs::write(
             paths.config.join("hosts.json"),
@@ -1549,6 +1749,236 @@ mod tests {
         assert!(terminal_error.contains("hyperlattice hosts add"));
         assert_eq!(exit_status, Some(1));
         assert!(drained);
+    }
+
+    fn sleep_spawn() -> SpawnRequest {
+        SpawnRequest {
+            argv: vec!["sleep".into(), "30".into()],
+            cwd: None,
+            keep_open: true,
+            resume: false,
+            shell: None,
+            shell_none: true,
+            interactive: false,
+            env: Vec::new(),
+            label: None,
+            scrollback: Some(0),
+            rows: None,
+            cols: None,
+            stream_output: true,
+        }
+    }
+
+    async fn create_sleep_session(client: &MuxClient, label: &str) -> CreatedSession {
+        let Response::CreatedSession(created) = client
+            .request(Request::NewSession {
+                label: Some(label.into()),
+                window_label: None,
+                spawn: sleep_spawn(),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        created
+    }
+
+    #[test]
+    fn attach_pane_targets_select_exact_short_or_suffix_pane_ids() {
+        let focused = PaneId::new();
+        let other = PaneId::new();
+        let inspection = SessionInspection {
+            session: SessionInfo {
+                id: hl_mux::model::SessionId::new(),
+                label: None,
+                windows: 1,
+                panes: 2,
+                pane_ids: vec![focused.clone(), other.clone()],
+            },
+            active_window: None,
+            windows: vec![WindowInfo {
+                id: WindowId::new(),
+                label: None,
+                active: true,
+                focused_pane: Some(focused.clone()),
+                panes: vec![focused.clone(), other.clone()],
+            }],
+            panes: Vec::new(),
+        };
+        assert_eq!(select_attach_pane(&inspection, "session").unwrap(), focused);
+        assert_eq!(
+            select_attach_pane(&inspection, &format!("session/{}", other.short())).unwrap(),
+            other
+        );
+        assert_eq!(
+            select_attach_pane(&inspection, &format!("/{}", other.suffix())).unwrap(),
+            other
+        );
+        assert!(
+            select_attach_pane(&inspection, "session//extra")
+                .unwrap_err()
+                .to_string()
+                .contains("invalid remote pane target")
+        );
+    }
+
+    #[test]
+    fn recognizes_missing_remote_session_or_pane_errors() {
+        assert!(remote_target_missing(&eyre::eyre!("pane not found: p-1")));
+        assert!(remote_target_missing(&eyre::eyre!(
+            "session not found: s-1"
+        )));
+        assert!(!remote_target_missing(&eyre::eyre!(
+            "mux server disconnected"
+        )));
+    }
+
+    #[tokio::test]
+    async fn attach_existing_remote_session_detaches_without_closing_the_pane() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("mux");
+        std::fs::create_dir_all(&root).unwrap();
+        tokio::spawn(run_server(root.clone(), 4096));
+        let client = loop {
+            if let Ok(client) = MuxClient::connect_root(&root, false).await {
+                break Arc::new(client);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        let Response::CreatedSession(created) = client
+            .request(Request::NewSession {
+                label: Some("attach-test".into()),
+                window_label: None,
+                spawn: SpawnRequest {
+                    argv: vec!["sleep".into(), "30".into()],
+                    cwd: None,
+                    keep_open: true,
+                    resume: false,
+                    shell: None,
+                    shell_none: true,
+                    interactive: false,
+                    env: Vec::new(),
+                    label: None,
+                    scrollback: Some(0),
+                    rows: None,
+                    cols: None,
+                    stream_output: true,
+                },
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        let paths = Paths {
+            config: temp.path().join("config"),
+            data: temp.path().to_path_buf(),
+        };
+
+        let (actions, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let pane = shell::PaneId::from_number(1);
+        let mut remote = open_remote_shell(
+            pane,
+            ShellHost::Remote("local@".to_owned()),
+            Vec::new(),
+            None,
+            24,
+            80,
+            0,
+            actions,
+            paths,
+            8,
+            Arc::new(ShellFlow::new()),
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let Some(action) = received.recv().await else {
+                panic!("remote shell actions closed before attach");
+            };
+            if matches!(
+                action,
+                Action::Terminal(shell::Msg::Connection {
+                    connection: shell::PaneConnection::Live,
+                    ..
+                })
+            ) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "remote session did not attach"
+            );
+        }
+        remote.close();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let Response::Session(inspection) = client
+            .request(Request::InspectSession {
+                target: created.session_id.to_string(),
+                since_revision: None,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("attached session disappeared after detach");
+        };
+        assert_eq!(inspection.session.id, created.session_id);
+        assert_eq!(inspection.panes.len(), 1);
+        assert!(matches!(inspection.panes[0].status, PaneStatus::Running));
+    }
+
+    #[tokio::test]
+    async fn ambiguous_single_host_attach_exits_with_a_session_choice_error() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("mux");
+        std::fs::create_dir_all(&root).unwrap();
+        tokio::spawn(run_server(root.clone(), 4096));
+        let client = loop {
+            if let Ok(client) = MuxClient::connect_root(&root, false).await {
+                break client;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        create_sleep_session(&client, "one").await;
+        create_sleep_session(&client, "two").await;
+        let paths = Paths {
+            config: temp.path().join("config"),
+            data: temp.path().to_path_buf(),
+        };
+        let (actions, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let pane = shell::PaneId::from_number(1);
+        let task = tokio::spawn(remote_shell_task(
+            pane,
+            ShellHost::Remote("local@".into()),
+            Vec::new(),
+            None,
+            actions,
+            paths,
+            Arc::new(RemoteShared::new(24, 80)),
+            Arc::new(ShellFlow::new()),
+            0,
+        ));
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let mut saw_choice_error = false;
+        loop {
+            let Some(action) = received.recv().await else {
+                panic!("remote shell actions closed before exit");
+            };
+            if let Action::Notify(notice) = &action {
+                saw_choice_error |= notice.text.contains("specify a session")
+                    && notice.text.contains("one")
+                    && notice.text.contains("two");
+            }
+            if matches!(action, Action::Terminal(shell::Msg::Exited(id, None)) if id == pane) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "ambiguous remote attach did not exit"
+            );
+        }
+        assert!(saw_choice_error, "missing session-choice error");
+        task.await.unwrap();
     }
 
     #[tokio::test]

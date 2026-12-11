@@ -76,18 +76,41 @@ pub async fn attach_reconnecting(
     attach_inner(client, session, Some(reconnect)).await
 }
 
-async fn attach_request(client: &MuxClient, session: &str, cols: u16, rows: u16) -> Result<()> {
+async fn attach_request(client: &MuxClient, session: &str, cols: u16, rows: u16) -> Result<String> {
     let response = client
         .request(Request::Attach {
             session: session.to_owned(),
             rows: rows.saturating_sub(1).max(1),
             cols,
         })
-        .await?;
-    let Response::Attach(_) = response else {
+        .await;
+    let response = match response {
+        Err(error) if session.is_empty() && error.to_string().contains("specify a session") => {
+            if let Ok(Response::Sessions(sessions)) = client.request(Request::ListSessions).await {
+                if sessions.is_empty() {
+                    bail!("mux server has no sessions");
+                }
+                let choices = sessions
+                    .iter()
+                    .map(|session| {
+                        format!(
+                            "{} ({})",
+                            session.id.short(),
+                            session.label.as_deref().unwrap_or("unlabeled")
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                bail!("specify a session: {choices}");
+            }
+            return Err(error);
+        }
+        result => result?,
+    };
+    let Response::Attach(accepted) = response else {
         bail!("unexpected mux attach response");
     };
-    Ok(())
+    Ok(accepted.session.to_string())
 }
 
 async fn attach_inner(
@@ -101,7 +124,8 @@ async fn attach_inner(
         bail!("mux attach needs an interactive terminal");
     }
     let (mut cols, mut rows) = terminal::size()?;
-    attach_request(&client, session, cols, rows).await?;
+    let session = attach_request(&client, session, cols, rows).await?;
+    let session = session.as_str();
     let _guard = TerminalGuard::enter()?;
     let mut server_events = client.events();
     let mut snapshots = client.snapshots();
@@ -167,7 +191,7 @@ async fn attach_inner(
                 let reconnected = reconnected?;
                 client = Arc::new(reconnected);
                 match attach_request(&client, session, cols, rows).await {
-                    Ok(()) => {
+                    Ok(_) => {
                         server_events = client.events();
                         snapshots = client.snapshots();
                         latest = None;

@@ -244,7 +244,6 @@ pub async fn run(
     let (theme, theme_warnings) = Theme::load(&paths.config, prefs.theme.as_deref());
     let color_depth = terminal_color_depth();
     let (actions, mut inbox) = mpsc::unbounded_channel::<Action>();
-
     let _restore = TerminalRestore;
     let mut terminal = enter_terminal()?;
     let size = terminal.size()?;
@@ -478,6 +477,49 @@ async fn event_loop(
         engine,
         input,
     } = channels;
+    let refresh_paths = paths.clone();
+    let refresh_actions = actions.clone();
+    tokio::spawn(async move {
+        loop {
+            let _ = crate::hosts::refresh_topology_caches(&refresh_paths).await;
+            if let Ok(reports) = crate::hosts::read_host_session_cache(&refresh_paths) {
+                let now = Utc::now();
+                let mut choices = Vec::new();
+                for report in reports {
+                    let age_seconds = report
+                        .probed_at
+                        .map(|probed_at| (now - probed_at).num_seconds().max(0) as u64);
+                    for session in report.sessions {
+                        let session_id = session.id.to_string();
+                        choices.push(shell::RemoteSessionChoice {
+                            host: report.name.clone(),
+                            session: session_id.clone(),
+                            pane: None,
+                            label: session.label.clone(),
+                            panes: session.panes,
+                            age_seconds,
+                            online: report.online,
+                        });
+                        if session.panes > 1 {
+                            for pane in session.pane_ids {
+                                choices.push(shell::RemoteSessionChoice {
+                                    host: report.name.clone(),
+                                    session: session_id.clone(),
+                                    pane: Some(pane.to_string()),
+                                    label: session.label.clone(),
+                                    panes: session.panes,
+                                    age_seconds,
+                                    online: report.online,
+                                });
+                            }
+                        }
+                    }
+                }
+                let _ = refresh_actions.send(Action::Terminal(shell::Msg::RemoteSessions(choices)));
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        }
+    });
     let mut shells = HashMap::<shell::PaneId, ShellProcess>::new();
     if !direct_local_shell() {
         // Warm the local mux daemon in the background so the first shell

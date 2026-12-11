@@ -4,8 +4,9 @@ use crate::model::{
     CaptureFormat, PaneActivity, PaneStatus, ProgramState, SplitDirection, WindowLayoutPreset,
 };
 use crate::server::{
-    ListenOptions, read_server_file, run_server_with_event_journal,
-    start_detached_with_event_journal, start_detached_with_listen,
+    ListenOptions, NodeOptions, ResizePolicy, read_server_file,
+    run_server_with_node_and_event_journal, start_detached_with_listen,
+    start_detached_with_node_and_event_journal,
 };
 #[cfg(unix)]
 use crate::server::{server_executable, server_executable_is_companion};
@@ -101,7 +102,7 @@ pub enum MuxCommand {
         wait: bool,
     },
     #[command(about = "Attach this terminal to a multiplexor session")]
-    Attach { session: String },
+    Attach { session: Option<String> },
     #[command(about = "Type exact bytes into a multiplexor pane")]
     Send {
         text: Option<String>,
@@ -660,6 +661,22 @@ pub enum ServerCommand {
         event_journal_events: usize,
         #[arg(long, value_parser = crate::journal::parse_byte_size, default_value = "16MiB")]
         event_journal_bytes: usize,
+        #[arg(
+            long,
+            help = "Allow Tailscale peers on this tailnet to authenticate with whois instead of a token"
+        )]
+        tailscale_auth: bool,
+        #[arg(
+            long,
+            value_enum,
+            default_value_t = ResizePolicy::ActiveClient,
+            help = "How competing attached clients resize shared panes"
+        )]
+        resize_policy: ResizePolicy,
+        #[arg(long, help = "Human-friendly name advertised by this mux node")]
+        node_name: Option<String>,
+        #[arg(long, help = "Capability tag advertised by this mux node; repeatable")]
+        node_tag: Vec<String>,
     },
     Start {
         #[arg(long, default_value_t = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))]
@@ -670,6 +687,22 @@ pub enum ServerCommand {
         event_journal_events: usize,
         #[arg(long, value_parser = crate::journal::parse_byte_size, default_value = "16MiB")]
         event_journal_bytes: usize,
+        #[arg(
+            long,
+            help = "Allow Tailscale peers on this tailnet to authenticate with whois instead of a token"
+        )]
+        tailscale_auth: bool,
+        #[arg(
+            long,
+            value_enum,
+            default_value_t = ResizePolicy::ActiveClient,
+            help = "How competing attached clients resize shared panes"
+        )]
+        resize_policy: ResizePolicy,
+        #[arg(long, help = "Human-friendly name advertised by this mux node")]
+        node_name: Option<String>,
+        #[arg(long, help = "Capability tag advertised by this mux node; repeatable")]
+        node_tag: Vec<String>,
     },
     Status {
         #[arg(long)]
@@ -757,11 +790,24 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand, connection: ConnectionA
                 port,
                 event_journal_events,
                 event_journal_bytes,
+                tailscale_auth,
+                resize_policy,
+                node_name,
+                node_tag,
             },
     } = command
     {
         let root = server_root.unwrap_or(root);
-        let listen = ListenOptions { host, port };
+        let listen = ListenOptions {
+            host,
+            port,
+            tailscale_auth,
+            resize_policy,
+        };
+        let node = NodeOptions {
+            name: node_name,
+            tags: node_tag,
+        };
         let event_journal = crate::journal::EventJournalOptions {
             capacity_events: event_journal_events,
             capacity_bytes: event_journal_bytes,
@@ -769,7 +815,8 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand, connection: ConnectionA
         #[cfg(unix)]
         if server_executable_is_companion() {
             use std::os::unix::process::CommandExt as _;
-            let error = std::process::Command::new(server_executable())
+            let mut command = std::process::Command::new(server_executable());
+            command
                 .arg("--root")
                 .arg(&root)
                 .arg("--scrollback")
@@ -781,11 +828,28 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand, connection: ConnectionA
                 .arg("--event-journal-events")
                 .arg(event_journal.capacity_events.to_string())
                 .arg("--event-journal-bytes")
-                .arg(event_journal.capacity_bytes.to_string())
-                .exec();
+                .arg(event_journal.capacity_bytes.to_string());
+            if tailscale_auth {
+                command.arg("--tailscale-auth");
+            }
+            command.arg("--resize-policy").arg(resize_policy.as_str());
+            if let Some(name) = &node.name {
+                command.arg("--node-name").arg(name);
+            }
+            for tag in &node.tags {
+                command.arg("--node-tag").arg(tag);
+            }
+            let error = command.exec();
             return Err(error.into());
         }
-        return run_server_with_event_journal(root, scrollback, listen, event_journal).await;
+        return run_server_with_node_and_event_journal(
+            root,
+            scrollback,
+            listen,
+            node,
+            event_journal,
+        )
+        .await;
     }
     if let MuxCommand::Server {
         command:
@@ -794,12 +858,26 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand, connection: ConnectionA
                 port,
                 event_journal_events,
                 event_journal_bytes,
+                tailscale_auth,
+                resize_policy,
+                node_name,
+                node_tag,
             },
     } = command
     {
-        let pid = start_detached_with_event_journal(
+        let node = NodeOptions {
+            name: node_name,
+            tags: node_tag,
+        };
+        let pid = start_detached_with_node_and_event_journal(
             &root,
-            ListenOptions { host, port },
+            ListenOptions {
+                host,
+                port,
+                tailscale_auth,
+                resize_policy,
+            },
+            node,
             crate::journal::EventJournalOptions {
                 capacity_events: event_journal_events,
                 capacity_bytes: event_journal_bytes,
@@ -813,7 +891,15 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand, connection: ConnectionA
         command: ServerCommand::StdioProxy { host, port },
     } = command
     {
-        return run_mux_stdio_proxy(&root, ListenOptions { host, port }).await;
+        return run_mux_stdio_proxy(
+            &root,
+            ListenOptions {
+                host,
+                port,
+                ..ListenOptions::default()
+            },
+        )
+        .await;
     }
     let autostart = !matches!(
         command,
@@ -1009,7 +1095,7 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand, connection: ConnectionA
             run_or_split(&client, pane, Some(split), false, json, wait).await?;
         }
         MuxCommand::Attach { session } => {
-            run_attach_command(&root, &connection, client, &session).await?
+            run_attach_command(&root, &connection, client, &session.unwrap_or_default()).await?
         }
         MuxCommand::Send {
             text,
@@ -2787,6 +2873,13 @@ async fn server_command(
                         println!("endpoint: {}", status.endpoint);
                         println!("pid: {}", status.pid);
                         println!("version: {}", status.version);
+                        if let Some(node) = &status.node {
+                            println!("node: {} ({})", node.name, node.id.short());
+                            println!("platform: {} {}", node.os, node.arch);
+                            if !node.tags.is_empty() {
+                                println!("tags: {}", node.tags.join(","));
+                            }
+                        }
                         println!("sessions: {}", status.sessions);
                         println!("panes: {}", status.panes);
                         if let Some(bytes) = status.memory_bytes {

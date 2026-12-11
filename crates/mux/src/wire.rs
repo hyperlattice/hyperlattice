@@ -34,6 +34,7 @@ pub const FRAME_INPUT_ACK: u8 = 25;
 pub const FRAME_INPUT_V2_LZ4: u8 = 26;
 pub const FRAME_EVENT_BATCH_ZSTD: u8 = 27;
 pub const FRAME_INPUT_NACK: u8 = 28;
+pub const FRAME_STREAM_RESPONSE: u8 = 29;
 
 pub const CAPABILITY_SNAPSHOT_LZ4: &str = "snapshot-lz4";
 pub const CAPABILITY_SNAPSHOT_ZSTD: &str = "snapshot-zstd";
@@ -47,10 +48,16 @@ pub const CAPABILITY_OUTPUT_V3: &str = "output-v3";
 pub const CAPABILITY_INPUT_V2: &str = "input-v2";
 pub const CAPABILITY_INPUT_LZ4: &str = "input-lz4";
 pub const CAPABILITY_EVENT_BATCH_ZSTD: &str = "event-batch-zstd";
+pub const CAPABILITY_STREAM_RESUME: &str = "stream-resume-v1";
+pub const CAPABILITY_STREAM_BINARY: &str = "stream-binary-v1";
+pub const CAPABILITY_CONDITIONAL_SESSION_LISTS: &str = "conditional_session_lists";
+pub const CAPABILITY_STREAM_ATTACH: &str = "stream-attach-v1";
+pub const CAPABILITY_TAILSCALE_AUTH: &str = "tailscale_auth";
 
 pub const MAX_FRAME: usize = 96 * 1024 * 1024;
 pub const MAX_OUTPUT_V2_UNCOMPRESSED: usize = 1024 * 1024;
 pub const MAX_CLIPBOARD_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_OUTPUT_ZSTD_BYTES: usize = 1024 * 1024;
 pub const ZSTD_WINDOW_LOG: u32 = 14;
 
 pub fn decode_zstd_frame_with(
@@ -321,9 +328,15 @@ pub enum Request {
         pane: String,
         session: Option<String>,
         #[serde(default)]
+        rows: Option<u16>,
+        #[serde(default)]
+        cols: Option<u16>,
+        #[serde(default)]
         compressed: bool,
         #[serde(default)]
         since_output_offset: Option<u64>,
+        #[serde(default)]
+        after: Option<u64>,
     },
     SetClipboard {
         selection: String,
@@ -419,6 +432,10 @@ pub struct CaptureResult {
     pub output_offset: Option<u64>,
     #[serde(default)]
     pub output_delta: bool,
+    #[serde(default)]
+    pub available_from: Option<u64>,
+    #[serde(default)]
+    pub resumed: bool,
 }
 
 impl Serialize for CaptureResult {
@@ -436,7 +453,7 @@ impl Serialize for CaptureResult {
         } else {
             &self.bytes_base64
         };
-        let field_count = 8 + usize::from(self.encoding.is_some());
+        let field_count = 10 + usize::from(self.encoding.is_some());
         let mut state = serializer.serialize_struct("CaptureResult", field_count)?;
         state.serialize_field("pane", &self.pane)?;
         state.serialize_field("bytes_base64", bytes_base64)?;
@@ -449,6 +466,8 @@ impl Serialize for CaptureResult {
         state.serialize_field("unchanged", &self.unchanged)?;
         state.serialize_field("output_offset", &self.output_offset)?;
         state.serialize_field("output_delta", &self.output_delta)?;
+        state.serialize_field("available_from", &self.available_from)?;
+        state.serialize_field("resumed", &self.resumed)?;
         state.end()
     }
 }
@@ -456,22 +475,25 @@ impl Serialize for CaptureResult {
 impl CaptureResult {
     pub fn transport_len(&self) -> usize {
         if self.binary {
-            self.binary_bytes
-                .as_ref()
-                .map(|bytes| bytes.len() + 13)
-                .unwrap_or(13)
+            let payload_len = self.binary_bytes.as_ref().map_or(0, |bytes| bytes.len());
+            if self.output_offset.is_some() && self.available_from.is_some() {
+                return payload_len + STREAM_RESPONSE_FIXED_LEN + self.pane.as_str().len() + 5;
+            }
+            payload_len + 13
         } else {
             self.bytes_base64.len()
         }
     }
 
-    pub fn decode_bytes(&self) -> Option<Vec<u8>> {
+    pub fn decode_bytes_shared(&self) -> Option<Bytes> {
         let bytes = if let Some(bytes) = &self.binary_bytes {
-            bytes.to_vec()
+            bytes.clone()
         } else {
-            base64::engine::general_purpose::STANDARD
-                .decode(&self.bytes_base64)
-                .ok()?
+            Bytes::from(
+                base64::engine::general_purpose::STANDARD
+                    .decode(&self.bytes_base64)
+                    .ok()?,
+            )
         };
         match self.encoding.as_deref() {
             None | Some("identity") => Some(bytes),
@@ -480,11 +502,17 @@ impl CaptureResult {
                 if size > MAX_FRAME {
                     return None;
                 }
-                lz4_flex::block::decompress_size_prepended(&bytes).ok()
+                lz4_flex::block::decompress_size_prepended(&bytes)
+                    .ok()
+                    .map(Bytes::from)
             }
-            Some("zstd") => decode_zstd_frame(&bytes, MAX_FRAME),
+            Some("zstd") => decode_zstd_frame(&bytes, MAX_FRAME).map(Bytes::from),
             _ => None,
         }
+    }
+
+    pub fn decode_bytes(&self) -> Option<Vec<u8>> {
+        self.decode_bytes_shared().map(|bytes| bytes.to_vec())
     }
 }
 
@@ -498,6 +526,97 @@ pub fn encode_capture_binary(request_id: u64, bytes: &[u8]) -> Bytes {
 pub fn decode_capture_binary(payload: &Bytes) -> Option<(u64, Bytes)> {
     let request_id = u64::from_be_bytes(payload.get(..8)?.try_into().ok()?);
     Some((request_id, payload.slice(8..)))
+}
+
+const STREAM_ENCODING_IDENTITY: u8 = 0;
+const STREAM_ENCODING_ZSTD: u8 = 1;
+const STREAM_ENCODING_LZ4: u8 = 2;
+const STREAM_RESPONSE_FIXED_LEN: usize = 8 + 2 + 1 + 4 + 8 + 8 + 1 + 1 + 4;
+
+pub fn encode_stream_response(request_id: u64, result: &CaptureResult) -> Option<Frame> {
+    let pane = result.pane.as_str().as_bytes();
+    let pane_len = u16::try_from(pane.len()).ok()?;
+    let bytes = result.binary_bytes.as_ref()?;
+    let payload_len = u32::try_from(bytes.len()).ok()?;
+    let end = result.output_offset?;
+    let available_from = result.available_from?;
+    let encoding = match result.encoding.as_deref() {
+        None | Some("identity") => STREAM_ENCODING_IDENTITY,
+        Some("zstd") => STREAM_ENCODING_ZSTD,
+        Some("lz4") => STREAM_ENCODING_LZ4,
+        _ => return None,
+    };
+    let (status, exit_code) = match result.status {
+        crate::model::PaneStatus::Running => (0_u8, 0_i32),
+        crate::model::PaneStatus::Closed => (1_u8, 0_i32),
+        crate::model::PaneStatus::Exited(code) => (2_u8, code),
+    };
+    let mut payload = Vec::with_capacity(STREAM_RESPONSE_FIXED_LEN + pane.len() + bytes.len());
+    payload.extend_from_slice(&request_id.to_le_bytes());
+    payload.extend_from_slice(&pane_len.to_le_bytes());
+    payload.push(status);
+    payload.extend_from_slice(&exit_code.to_le_bytes());
+    payload.extend_from_slice(&end.to_le_bytes());
+    payload.extend_from_slice(&available_from.to_le_bytes());
+    payload.push(u8::from(result.resumed) | (u8::from(result.output_delta) << 1));
+    payload.push(encoding);
+    payload.extend_from_slice(&payload_len.to_le_bytes());
+    payload.extend_from_slice(pane);
+    payload.extend_from_slice(bytes);
+    Some(Frame {
+        kind: FRAME_STREAM_RESPONSE,
+        payload: Bytes::from(payload),
+    })
+}
+
+pub fn decode_stream_response(payload: &Bytes) -> Option<(u64, CaptureResult)> {
+    if payload.len() < STREAM_RESPONSE_FIXED_LEN {
+        return None;
+    }
+    let request_id = u64::from_le_bytes(payload[0..8].try_into().ok()?);
+    let pane_len = u16::from_le_bytes(payload[8..10].try_into().ok()?) as usize;
+    let status = payload[10];
+    let exit_code = i32::from_le_bytes(payload[11..15].try_into().ok()?);
+    let end = u64::from_le_bytes(payload[15..23].try_into().ok()?);
+    let available_from = u64::from_le_bytes(payload[23..31].try_into().ok()?);
+    let resumed = payload[31] & 1 != 0;
+    let output_delta = payload[31] & 2 != 0;
+    let encoding = match payload[32] {
+        STREAM_ENCODING_IDENTITY => None,
+        STREAM_ENCODING_ZSTD => Some("zstd".into()),
+        STREAM_ENCODING_LZ4 => Some("lz4".into()),
+        _ => return None,
+    };
+    let payload_len = u32::from_le_bytes(payload[33..37].try_into().ok()?) as usize;
+    let data_start = STREAM_RESPONSE_FIXED_LEN.checked_add(pane_len)?;
+    let data_end = data_start.checked_add(payload_len)?;
+    if payload.len() != data_end {
+        return None;
+    }
+    let pane = std::str::from_utf8(&payload[STREAM_RESPONSE_FIXED_LEN..data_start]).ok()?;
+    let status = match status {
+        0 => crate::model::PaneStatus::Running,
+        1 => crate::model::PaneStatus::Closed,
+        2 => crate::model::PaneStatus::Exited(exit_code),
+        _ => return None,
+    };
+    Some((
+        request_id,
+        CaptureResult {
+            pane: pane.parse().ok()?,
+            bytes_base64: String::new(),
+            binary: true,
+            binary_bytes: Some(payload.slice(data_start..data_end)),
+            encoding,
+            status,
+            revision: format!("stream-binary:{end}"),
+            unchanged: false,
+            output_offset: Some(end),
+            output_delta,
+            available_from: Some(available_from),
+            resumed,
+        },
+    ))
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -674,6 +793,8 @@ pub struct ServerStatus {
     pub version: String,
     #[serde(default)]
     pub capabilities: Vec<String>,
+    #[serde(default)]
+    pub node: Option<crate::model::NodeInfo>,
     pub pid: u32,
     pub endpoint: String,
     #[serde(default)]
@@ -685,6 +806,8 @@ pub struct ServerStatus {
     #[serde(default)]
     pub active_panes: Option<usize>,
     pub memory_bytes: Option<u64>,
+    #[serde(default)]
+    pub resize_policy: Option<String>,
     pub started: chrono::DateTime<chrono::Utc>,
     #[serde(default)]
     pub event_journal: Option<EventJournalStatus>,
@@ -713,6 +836,7 @@ pub struct RenameResult {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[allow(clippy::large_enum_variant)]
 pub enum Response {
     Pong,
     ServerStatus(ServerStatus),
