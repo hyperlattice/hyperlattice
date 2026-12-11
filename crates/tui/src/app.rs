@@ -2,7 +2,7 @@ use crate::clipboard::{self, Clip, ClipboardEntry};
 use crate::commands::{Command, CommandSpec, Registry};
 use crate::keymap::{Binding, KeyCombo, Keymap, When, WhenContext};
 use crate::layout::{self, Layout, LayoutInput};
-use crate::model::{Attention, Model};
+use crate::model::{Attention, HISTORY_SYNC_CHUNK, Model};
 use crate::picker::{self, Purpose, ReviewInputKind, SettingKind};
 use crate::prefs::{Prefs, PromptStashEntry};
 use crate::theme::{Role, Theme};
@@ -1019,11 +1019,13 @@ fn retarget(state: &mut AppState, target: Option<terminal::PaneId>) -> Vec<Actio
             actions.push(Action::Effect(Effect::Engine(EngineCommand::LoadHistory {
                 session,
             })));
-        } else if let Some(after) = state.model.history_cursor(session) {
+        } else if !state.model.forward_syncing(session)
+            && let Some(after) = state.model.history_cursor(session)
+        {
             actions.push(Action::Effect(Effect::Engine(EngineCommand::SyncFrom {
                 session,
                 after,
-                limit: 600,
+                limit: HISTORY_SYNC_CHUNK,
                 tool_content: true,
                 complete: state.history_complete.contains(&session),
             })));
@@ -1983,7 +1985,7 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
         follow_ups.push(Action::Effect(Effect::Engine(EngineCommand::SyncFrom {
             session,
             after,
-            limit: 600,
+            limit: HISTORY_SYNC_CHUNK,
             tool_content: true,
             complete: state.history_complete.contains(&session),
         })));
@@ -2134,11 +2136,13 @@ fn select_session(state: &mut AppState, session: SessionId) -> Vec<Action> {
         actions.push(Action::Effect(Effect::Engine(EngineCommand::LoadHistory {
             session,
         })));
-    } else if let Some(after) = state.model.history_cursor(session) {
+    } else if !state.model.forward_syncing(session)
+        && let Some(after) = state.model.history_cursor(session)
+    {
         actions.push(Action::Effect(Effect::Engine(EngineCommand::SyncFrom {
             session,
             after,
-            limit: 600,
+            limit: HISTORY_SYNC_CHUNK,
             tool_content: true,
             complete: state.history_complete.contains(&session),
         })));
@@ -5486,7 +5490,7 @@ mod tests {
             Effect::Engine(EngineCommand::SyncFrom {
                 session: requested,
                 after: hl_core::HistoryCursor { seq: 2, hash: 22 },
-                limit: 600,
+                limit: HISTORY_SYNC_CHUNK,
                 ..
             }) if *requested == session
         )));
@@ -5521,7 +5525,7 @@ mod tests {
             Effect::Engine(EngineCommand::SyncBefore {
                 session: requested,
                 before_seq: 3,
-                limit: 600,
+                limit: HISTORY_SYNC_CHUNK,
                 ..
             }) if *requested == session
         )));

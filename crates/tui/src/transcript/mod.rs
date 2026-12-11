@@ -5,7 +5,7 @@ mod render;
 use crate::app::{Action, Effect, Focus, UpdateCx, ViewCx};
 use crate::commands::{Command, CommandSpec};
 use crate::keymap::Keymap;
-use crate::model::Model;
+use crate::model::{HISTORY_SYNC_CHUNK, Model};
 use crate::picker::{self, Purpose};
 use crate::prefs::{Prefs, WorkVisibility};
 use crate::theme::{Role, Theme};
@@ -1809,7 +1809,7 @@ fn load_earlier(cx: &UpdateCx) -> Vec<Action> {
             session,
             before_seq,
             after,
-            limit: 600,
+            limit: HISTORY_SYNC_CHUNK,
             tool_content: true,
             complete: false,
         },
