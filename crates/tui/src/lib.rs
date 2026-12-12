@@ -6,6 +6,7 @@ pub mod clipboard;
 pub(crate) mod commands;
 pub(crate) mod composer;
 pub mod context_cli;
+pub mod daemon;
 pub(crate) mod dialog;
 pub mod export;
 pub(crate) mod header;

@@ -147,6 +147,57 @@ fn left_items(model: &Model, layout: &Layout, theme: &Theme, area: Rect, limit: 
             GAP,
         );
     }
+    if let Some(remote) = &model.remote_node {
+        let label = if remote.connected {
+            format!("[{}]", remote.name)
+        } else {
+            format!("[{} reconnecting]", remote.name)
+        };
+        add(
+            label,
+            if remote.connected {
+                Role::Accent
+            } else {
+                Role::Warning
+            },
+            false,
+            None,
+            GAP,
+        );
+    }
+    if !model.remote_peers.is_empty() {
+        let connected = model
+            .remote_peers
+            .values()
+            .filter(|peer| peer.connected)
+            .count();
+        let offline = model.remote_peers.len() - connected;
+        let sessions = model
+            .remote_peers
+            .values()
+            .filter(|peer| peer.connected)
+            .map(|peer| peer.sessions.len())
+            .sum::<usize>();
+        let mut label = format!("[+{connected} nodes");
+        if sessions > 0 {
+            label.push_str(&format!(" {sessions} chats"));
+        }
+        if offline > 0 {
+            label.push_str(&format!(" {offline} offline"));
+        }
+        label.push(']');
+        add(
+            label,
+            if offline == 0 {
+                Role::Accent
+            } else {
+                Role::Warning
+            },
+            false,
+            Some("settings.openNodes"),
+            GAP,
+        );
+    }
     let Some(session) = model.active_session() else {
         add("Hyperlattice".into(), Role::HeaderTitle, true, None, GAP);
         return items;
@@ -264,6 +315,69 @@ mod tests {
         assert!(render(&state).starts_with(" Chats"));
         press(&mut state, "ctrl+b");
         assert!(render(&state).starts_with(" ≡  Workspace"));
+    }
+
+    #[test]
+    fn the_header_shows_remote_node_connection_state() {
+        let mut state = booted(120, 30);
+        let node = hl_core::NodeId::from_u128(42);
+        update(
+            &mut state,
+            Action::Engine(hl_core::EngineEvent::RemoteNode {
+                node,
+                name: "earth".into(),
+                connected: true,
+            }),
+        );
+        let header = render(&state).lines().next().unwrap().to_owned();
+        assert!(header.contains("[earth]"), "{header}");
+        update(
+            &mut state,
+            Action::Engine(hl_core::EngineEvent::RemoteNode {
+                node,
+                name: "earth".into(),
+                connected: false,
+            }),
+        );
+        let header = render(&state).lines().next().unwrap().to_owned();
+        assert!(header.contains("[earth reconnecting]"), "{header}");
+    }
+
+    #[test]
+    fn the_header_summarizes_federated_peer_nodes() {
+        let mut state = booted(140, 30);
+        let summary = |index| hl_core::NodeSessionSummary {
+            session: hl_core::SessionId::from_u128(index),
+            project: hl_core::ProjectId::from_u128(10),
+            project_name: "hyperlattice".into(),
+            title: format!("remote chat {index}"),
+            status: hl_core::SessionStatus::Idle,
+            updated_at: chrono::Utc::now(),
+        };
+        update(
+            &mut state,
+            Action::Engine(hl_core::EngineEvent::PeerNode {
+                node: hl_core::NodeId::from_u128(1),
+                name: "earth".into(),
+                connected: true,
+                sessions: vec![summary(1), summary(2), summary(3)],
+                capabilities: None,
+                load: None,
+            }),
+        );
+        update(
+            &mut state,
+            Action::Engine(hl_core::EngineEvent::PeerNode {
+                node: hl_core::NodeId::from_u128(2),
+                name: "mars".into(),
+                connected: false,
+                sessions: vec![],
+                capabilities: None,
+                load: None,
+            }),
+        );
+        let header = render(&state).lines().next().unwrap().to_owned();
+        assert!(header.contains("[+1 nodes 3 chats 1 offline]"), "{header}");
     }
 
     #[test]

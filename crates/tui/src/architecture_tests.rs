@@ -122,6 +122,7 @@ fn pure_ui_modules_do_not_perform_io() {
             "clipboard.rs",
             "context_cli.rs",
             "context_cli/commands.rs",
+            "daemon.rs",
             "export.rs",
             "headless.rs",
             "hosts.rs",

@@ -143,24 +143,18 @@ pub fn render(report: &SetupReport) -> String {
         line(&mut out, account.signed_in, &name, &account.detail);
     }
     out.push('\n');
-    if report.tools.iter().any(|tool| !tool.found) {
-        out.push_str("Next: install any missing agent CLIs with the commands above, then rerun `hyperlattice setup`.\n");
-    }
-    let signed_in = report
-        .accounts
-        .iter()
-        .filter(|account| account.signed_in)
-        .count();
-    if signed_in == 0 {
-        out.push_str(
-            "Next: connect at least one account, then start Hyperlattice with `hyperlattice`.\n",
-        );
-    } else if signed_in < report.accounts.len() {
-        out.push_str(
-            "Ready: start Hyperlattice with `hyperlattice`. You can connect more accounts later with `/accounts`.\n",
-        );
+    if ready(report) {
+        out.push_str("Ready: start Hyperlattice with `hyperlattice`. You can connect more accounts later with `/accounts`.\n");
+    } else if let Some(account) = report.accounts.iter().find(|account| account.signed_in) {
+        let launcher = match account.provider {
+            ProviderId::Claude => "npx (included with Node.js) or claude-agent-acp",
+            provider => provider.slug(),
+        };
+        out.push_str(&format!("Next: install {launcher} to use your signed-in {} account, then rerun `hyperlattice setup`.\n", account.provider.name()));
+    } else if report.tools.iter().any(|tool| tool.found) {
+        out.push_str("Next: run `hyperlattice setup` to connect at least one account using an installed agent CLI.\n");
     } else {
-        out.push_str("Ready: start Hyperlattice with `hyperlattice`.\n");
+        out.push_str("Next: install one agent CLI above, then rerun `hyperlattice setup` to connect at least one account.\n");
     }
     out
 }
@@ -276,7 +270,7 @@ pub fn run_with_report(
         })
         .collect();
     if choices.is_empty() {
-        if pause_before_launch && report.tools.iter().any(|tool| !tool.found) {
+        if pause_before_launch && !ready(&report) && report.tools.iter().any(|tool| !tool.found) {
             print!("Install an agent CLI above, then press Enter to open Hyperlattice: ");
             io::Write::flush(&mut stdout())?;
             let mut answer = String::new();
@@ -403,6 +397,15 @@ fn strict_result(report: &SetupReport, strict: bool) -> io::Result<()> {
     if !strict {
         return Ok(());
     }
+    if !ready(report) {
+        return Err(io::Error::other(
+            "no signed-in agent account has its CLI installed",
+        ));
+    }
+    Ok(())
+}
+
+fn ready(report: &SetupReport) -> bool {
     let found = |name: &str| {
         report
             .tools
@@ -410,7 +413,7 @@ fn strict_result(report: &SetupReport, strict: bool) -> io::Result<()> {
             .chain(&report.support)
             .any(|tool| tool.name == name && tool.found)
     };
-    let ready = report.accounts.iter().any(|account| {
+    report.accounts.iter().any(|account| {
         account.signed_in
             && match account.provider {
                 ProviderId::Codex | ProviderId::Devin | ProviderId::Cursor => {
@@ -418,13 +421,7 @@ fn strict_result(report: &SetupReport, strict: bool) -> io::Result<()> {
                 }
                 ProviderId::Claude => found("claude-agent-acp") || found("npx"),
             }
-    });
-    if !ready {
-        return Err(io::Error::other(
-            "no signed-in agent account has its CLI installed",
-        ));
-    }
-    Ok(())
+    })
 }
 
 fn line(out: &mut String, ok: bool, name: &str, detail: &str) {
@@ -766,6 +763,8 @@ exit 0
                 detail: "signed in".into(),
             }],
         };
+        assert!(render(&report).contains("Ready:"));
+        assert!(!render(&report).contains("Next:"));
         assert!(strict_result(&report, true).is_ok());
     }
 
@@ -789,7 +788,10 @@ exit 0
             accounts: vec![account.clone()],
         };
         assert!(strict_result(&report, true).is_err());
+        assert!(render(&report).contains("install npx"));
+        assert!(!render(&report).contains("Ready:"));
         report.support[0].found = true;
+        assert!(render(&report).contains("Ready:"));
         assert!(strict_result(&report, true).is_ok());
         report.support[0].found = false;
         report.support[1].found = true;

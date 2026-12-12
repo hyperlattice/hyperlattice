@@ -27,6 +27,7 @@ fn pane(index: usize) -> PaneInfo {
         ],
         title: Some(format!("worker {index} — running tests")),
         input_locked: false,
+        output_subscribers: 0,
         activity: PaneActivity::Unknown,
         program_records: Vec::new(),
     }

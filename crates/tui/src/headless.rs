@@ -1,5 +1,5 @@
 use crate::prefs::Prefs;
-use eyre::{Result, bail};
+use eyre::{Result, bail, eyre};
 use hl_core::{
     AccountId, AgentEvent, Attachment, Capabilities, EngineCommand, EngineEvent, Notice,
     NoticeLevel, PermissionKind, ProjectId, SessionId, SessionSetting, SessionStatus, StopReason,
@@ -36,6 +36,7 @@ pub struct ExecOptions {
     pub output_last_message: Option<PathBuf>,
     pub json: bool,
     pub prefs_path: PathBuf,
+    pub remote_repository: Option<String>,
 }
 
 fn image_mime(data: &[u8]) -> Option<&'static str> {
@@ -204,17 +205,54 @@ pub async fn run(engine: EngineHandle, options: ExecOptions) -> Result<i32> {
     )
 }
 
+fn remote_project_root(
+    snapshot: &hl_core::Snapshot,
+    cwd: &std::path::Path,
+    repository: Option<&str>,
+) -> Option<PathBuf> {
+    let wanted = repository?.trim();
+    if wanted.is_empty() {
+        return None;
+    }
+    let matches: Vec<_> = snapshot
+        .projects
+        .iter()
+        .filter(|project| project.name == wanted || project.id.to_string() == wanted)
+        .collect();
+    match matches.as_slice() {
+        [project] => return Some(project.root.clone()),
+        [] => return None,
+        _ => {}
+    }
+    matches
+        .into_iter()
+        .find(|project| project.root == cwd)
+        .map(|project| project.root.clone())
+}
+
 async fn execute(
     mut engine: EngineHandle,
-    options: ExecOptions,
+    mut options: ExecOptions,
     outcome: &mut Outcome,
 ) -> Result<i32> {
-    let snapshot = match timeout(Duration::from_secs(30), engine.events.recv()).await {
-        Ok(Some(EngineEvent::Snapshot(snapshot))) => snapshot,
-        Ok(Some(_)) => bail!("engine sent an unexpected startup event"),
-        Ok(None) => bail!("engine stopped before startup completed"),
-        Err(_) => bail!("engine startup timed out"),
-    };
+    let snapshot = timeout(Duration::from_secs(30), async {
+        loop {
+            match engine.events.recv().await {
+                Some(EngineEvent::Snapshot(snapshot)) => return Ok(snapshot),
+                Some(_) => {}
+                None => bail!("engine stopped before startup completed"),
+            }
+        }
+    })
+    .await
+    .map_err(|_| eyre!("engine startup timed out"))??;
+    if let Some(root) = remote_project_root(
+        &snapshot,
+        &options.cwd,
+        options.remote_repository.as_deref(),
+    ) {
+        options.cwd = root;
+    }
     let wanted = options
         .account
         .as_deref()
@@ -715,6 +753,75 @@ fn permission_mode(capabilities: Option<&Capabilities>, requested: Permission) -
 #[cfg(test)]
 mod tests {
     use super::{account_matches, image_mime, load_attachments};
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn remote_project_root_uses_a_unique_matching_project() {
+        let project = hl_core::Project {
+            id: hl_core::ProjectId::from_u128(90),
+            root: PathBuf::from("/remote/website"),
+            name: "website".into(),
+        };
+        let snapshot = hl_core::Snapshot {
+            projects: vec![project.clone()],
+            ..hl_core::Snapshot::default()
+        };
+        assert_eq!(
+            super::remote_project_root(&snapshot, Path::new("/local/website"), Some("website")),
+            Some(PathBuf::from("/remote/website"))
+        );
+        assert_eq!(
+            super::remote_project_root(&snapshot, Path::new("/local/website"), Some("missing")),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn execute_ignores_remote_metadata_before_the_snapshot() {
+        let (commands, _commands_inbox) = tokio::sync::mpsc::unbounded_channel();
+        let (events_out, events) = tokio::sync::mpsc::unbounded_channel();
+        events_out
+            .send(hl_core::EngineEvent::RemoteNode {
+                node: hl_core::NodeId::from_u128(1),
+                name: "earth".into(),
+                connected: true,
+            })
+            .unwrap();
+        events_out
+            .send(hl_core::EngineEvent::Snapshot(hl_core::Snapshot::default()))
+            .unwrap();
+        drop(events_out);
+        let mut outcome = super::Outcome::default();
+        let error = super::execute(
+            hl_engine::EngineHandle { commands, events },
+            super::ExecOptions {
+                cwd: PathBuf::from("."),
+                prompt: "test".into(),
+                attachments: Vec::new(),
+                session: None,
+                last: false,
+                fork: None,
+                worktree: false,
+                branch: None,
+                account: None,
+                model: None,
+                effort: None,
+                permission: super::Permission::Auto,
+                timeout_seconds: Some(1),
+                output_last_message: None,
+                json: true,
+                prefs_path: PathBuf::from("prefs.json"),
+                remote_repository: None,
+            },
+            &mut outcome,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            !error.to_string().contains("startup"),
+            "unexpected error: {error}"
+        );
+    }
 
     #[test]
     fn account_matches_accepts_canonical_ids() {

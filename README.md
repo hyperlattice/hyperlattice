@@ -4,13 +4,13 @@ Hyperlattice puts your Codex, Claude Code, Devin, and Cursor chats in one termin
 
 ## Install
 
-Clone the repository and install with Rust 1.95 or newer.
+Install with Rust 1.95 or newer.
 
 ```sh
-git clone https://github.com/hyperlattice/hyperlattice.git
-cd hyperlattice
-cargo install --locked --path crates/tui
+cargo install --locked --git https://github.com/hyperlattice/hyperlattice.git hyperlattice
 ```
+
+From an existing clone, run `cargo install --locked --path crates/tui` instead.
 
 The installers fetch GitHub release archives with `gh` and verify their checksums. The shell installer can build from source if an archive is unavailable.
 
@@ -78,6 +78,18 @@ hyperlattice orchestrate init --name refactor --goal "Split the storage migratio
 hyperlattice orchestrate spawn schema --prompt "Update the schema" --worktree --owns 'crates/core/**'
 hyperlattice orchestrate read schema --tail 20
 ```
+
+## Distributed engine daemon
+
+Run the engine as a daemon to keep chats going across clients and machines. Clients reconnect without losing events, and `/handoff <node>` moves an idle chat to another node.
+
+```sh
+hyperlattice daemon start
+hyperlattice daemon connect --node builder
+hyperlattice daemon place --provider codex
+```
+
+Use `hyperlattice daemon --help` to see commands for peers, discovery, and handoff.
 
 ## Terminal multiplexor
 
