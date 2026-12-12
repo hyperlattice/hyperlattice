@@ -14,9 +14,12 @@ base64.workspace = true
 bincode.workspace = true
 chrono.workspace = true
 dirs.workspace = true
+eyre.workspace = true
 form_urlencoded.workspace = true
 futures-util.workspace = true
 hl-core.workspace = true
+hl-transport.workspace = true
+lz4_flex.workspace = true
 memchr.workspace = true
 open.workspace = true
 rayon.workspace = true
@@ -32,7 +35,12 @@ tokio.workspace = true
 tokio-tungstenite.workspace = true
 toml.workspace = true
 uuid.workspace = true
+xxhash-rust.workspace = true
+zstd.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 sha1.workspace = true
 unicode-normalization.workspace = true
+
+[dev-dependencies]
+stats_alloc = "0.1"

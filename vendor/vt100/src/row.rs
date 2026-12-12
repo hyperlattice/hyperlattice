@@ -725,6 +725,32 @@ impl Row {
         self.write_ascii_run(col, &[c], attrs) == 1
     }
 
+    pub(crate) fn overwrite_ascii_row(&mut self, bytes: &[u8]) -> bool {
+        let cols = usize::from(self.cols());
+        if bytes.len() != cols {
+            return false;
+        }
+        let width = self.cols();
+        let old_storage = std::mem::replace(&mut self.storage, RowStorage::Fresh(width));
+        self.storage = match old_storage {
+            RowStorage::Plain(mut row) => {
+                row.copy_from_slice(bytes);
+                RowStorage::Plain(row)
+            }
+            RowStorage::StyledPlain { bytes: row, .. }
+            | RowStorage::SpannedPlain { bytes: row, .. } => {
+                let mut row = row.into_vec();
+                row.copy_from_slice(bytes);
+                RowStorage::Plain(row)
+            }
+            _ => RowStorage::Plain(bytes.to_vec()),
+        };
+        self.dirty = false;
+        self.fresh_len = self.cols();
+        self.plain = true;
+        true
+    }
+
     pub(crate) fn write_ascii_run(
         &mut self,
         col: u16,

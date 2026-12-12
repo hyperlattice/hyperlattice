@@ -3,7 +3,8 @@ use crate::agent::{
     AgentEvent, McpServerStatus, PlanDecision, RevertScope, ReviewTarget, SessionGoal, TokenUsage,
 };
 use crate::capabilities::Capabilities;
-use crate::ids::{AccountId, ProjectId, RequestId, SessionId};
+use crate::distributed::{NodeCapabilities, NodeLoad, NodeSessionSummary};
+use crate::ids::{AccountId, NodeId, ProjectId, RequestId, SessionId};
 use crate::orchestration::ContextUpdate;
 use crate::session::{Project, SessionConfig, SessionMeta, SessionStatus};
 use crate::usage::{TokenSpend, UsageState};
@@ -64,6 +65,14 @@ pub enum EngineCommand {
         title: String,
         cwd: PathBuf,
         events: Vec<AgentEvent>,
+        #[serde(default)]
+        native_id: Option<String>,
+        #[serde(default)]
+        resume_context: bool,
+    },
+    HandoffSession {
+        session: SessionId,
+        node: String,
     },
     RevertSession {
         session: SessionId,
@@ -167,6 +176,21 @@ pub enum EngineCommand {
     LoadHistory {
         session: SessionId,
     },
+    SyncFrom {
+        session: SessionId,
+        after: HistoryCursor,
+        limit: u32,
+        tool_content: bool,
+        complete: bool,
+    },
+    SyncBefore {
+        session: SessionId,
+        before_seq: u64,
+        after: HistoryCursor,
+        limit: u32,
+        tool_content: bool,
+        complete: bool,
+    },
     LoadHistoryComplete {
         session: SessionId,
     },
@@ -235,6 +259,22 @@ pub enum Attachment {
     File(PathBuf),
 }
 
+fn default_history_reset() -> bool {
+    true
+}
+
+/// A position in a session's immutable history event chain.
+///
+/// `seq` counts durable events. Presentation-only terminal events inferred at
+/// the current end of history are not counted until a later user turn makes
+/// them durable. `hash` is the chain hash of the event at `seq` and detects
+/// rewritten prefixes before a delta is served.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoryCursor {
+    pub seq: u64,
+    pub hash: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HistorySearchHit {
     pub session: SessionId,
@@ -299,6 +339,20 @@ pub enum EngineEvent {
         events: Vec<AgentEvent>,
         #[serde(default)]
         complete: bool,
+        #[serde(default)]
+        base_seq: u64,
+        #[serde(default)]
+        next_seq: u64,
+        #[serde(default)]
+        cursor_hash: u64,
+        #[serde(default = "default_history_reset")]
+        reset: bool,
+        /// Whether the final event is a presentation-only inferred turn ending
+        /// rather than a durable event counted by `next_seq`.
+        #[serde(default)]
+        speculative_tail: bool,
+        #[serde(default)]
+        has_more: bool,
     },
     HistoryError {
         session: SessionId,
@@ -335,6 +389,21 @@ pub enum EngineEvent {
     TokenSpendComplete,
     ContextUpdated(ContextUpdate),
     Notice(Notice),
+    RemoteNode {
+        node: NodeId,
+        name: String,
+        connected: bool,
+    },
+    PeerNode {
+        node: NodeId,
+        name: String,
+        connected: bool,
+        sessions: Vec<NodeSessionSummary>,
+        #[serde(default)]
+        capabilities: Option<NodeCapabilities>,
+        #[serde(default)]
+        load: Option<NodeLoad>,
+    },
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

@@ -2,6 +2,7 @@ pub mod account;
 pub mod agent;
 pub mod capabilities;
 mod codec;
+pub mod distributed;
 pub mod ids;
 pub mod orchestration;
 pub mod orchestration_codec;
@@ -23,8 +24,13 @@ pub use agent::{
     fold_search_text, folded_search_range, original_span_for_folded_match,
 };
 pub use capabilities::{Capabilities, ModeInfo, ModelInfo, SlashCommand};
+pub use distributed::{
+    GlobalPaneId, GlobalSessionId, NodeCapabilities, NodeLoad, NodeSessionSummary, NodeStatus,
+    PlacementConstraints, PtyResizePolicy, place_node, placement_score,
+};
 pub use ids::{
-    AccountId, OrchestrationRunId, ProjectId, RequestId, SessionId, ToolCallId, WorkerId,
+    AccountId, NodeId, NodeName, OrchestrationRunId, ProjectId, RequestId, SessionId, ToolCallId,
+    WorkerId,
 };
 pub use orchestration::{
     CloudProvider, ContextEntry, ContextEntrySummary, ContextScope, ContextUpdate,
@@ -65,8 +71,8 @@ pub use orchestration_update_codec::{
     scan_context_update_journal_lz4,
 };
 pub use protocol::{
-    Attachment, EngineCommand, EngineEvent, HistorySearchHit, NativeLaunch, Notice, NoticeLevel,
-    PromptCommand, SessionSetting, Snapshot,
+    Attachment, EngineCommand, EngineEvent, HistoryCursor, HistorySearchHit, NativeLaunch, Notice,
+    NoticeLevel, PromptCommand, SessionSetting, Snapshot,
 };
 pub use session::{Project, SessionConfig, SessionMeta, SessionStatus};
 pub use usage::{TokenSpend, UsageState, UsageWindow};

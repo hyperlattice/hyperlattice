@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/core", "crates/engine", "crates/mux", "crates/tui"]
+members = ["crates/core", "crates/engine", "crates/mux", "crates/transport", "crates/tui"]
 
 [workspace.package]
 version = "0.1.0"
@@ -19,6 +19,7 @@ hashbrown = "0.17"
 hl-core = { path = "crates/core" }
 hl-engine = { path = "crates/engine" }
 hl-mux = { path = "crates/mux" }
+hl-transport = { path = "crates/transport" }
 
 agent-client-protocol = { version = "5.7", features = ["unstable_protocol_v2", "unstable_session_status"] }
 arboard = "3.7"
@@ -48,7 +49,7 @@ ratatui = { version = "0.30", default-features = false, features = ["crossterm",
 ratatui-textarea = "0.9"
 rpassword = "7.5"
 rusqlite = { version = "0.43", default-features = false, features = ["bundled", "cache"] }
-rustix = { version = "1.1", features = ["event", "fs", "process"] }
+rustix = { version = "1.1", features = ["event", "fs", "pipe", "process"] }
 serde = { version = "1", features = ["derive", "rc"] }
 schemars = { version = "1.2", features = ["chrono04", "uuid1"] }
 serde_json = "1"
@@ -58,14 +59,16 @@ shell-words = "1.1"
 similar = "3"
 sonic-rs = "0.5"
 tempfile = "3"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "process", "io-util", "fs", "net", "signal"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "process", "io-util", "io-std", "fs", "net", "signal"] }
 tokio-tungstenite = { version = "0.28", default-features = false, features = ["connect", "rustls-tls-native-roots"] }
 toml = "1.2"
 unicode-normalization = "0.1"
 unicode-segmentation = "1"
 unicode-width = "0.2"
 uuid = { version = "1", features = ["v4", "v5", "serde"] }
+xxhash-rust = { version = "0.8", features = ["xxh3", "xxh64"] }
 vt100 = "0.16"
+zstd = "0.14"
 
 [profile.dev.package."*"]
 opt-level = 1

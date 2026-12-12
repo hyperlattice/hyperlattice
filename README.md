@@ -79,6 +79,18 @@ hyperlattice orchestrate spawn schema --prompt "Update the schema" --worktree --
 hyperlattice orchestrate read schema --tail 20
 ```
 
+## Distributed engine daemon
+
+Run the engine as a daemon to keep chats going across clients and machines. Clients reconnect without losing events, and `/handoff <node>` moves an idle chat to another node.
+
+```sh
+hyperlattice daemon start
+hyperlattice daemon connect --node builder
+hyperlattice daemon place --provider codex
+```
+
+Use `hyperlattice daemon --help` to see commands for peers, discovery, and handoff.
+
 ## Terminal multiplexor
 
 The mux server keeps terminal programs running after you detach. Create a session, run a command in a split, and attach to it from another terminal.
