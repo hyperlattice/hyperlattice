@@ -558,7 +558,6 @@ enum AutoProbeOutcome {
 struct AutoProbeStatus {
     os: String,
     arch: String,
-    sessions: usize,
     panes: usize,
     active_panes: Option<usize>,
 }
@@ -568,7 +567,6 @@ impl From<hl_mux::wire::ServerStatus> for AutoProbeStatus {
         Self {
             os: status.os,
             arch: status.arch,
-            sessions: status.sessions,
             panes: status.panes,
             active_panes: status.active_panes,
         }
@@ -580,7 +578,6 @@ impl From<hl_mux::wire::NodeStatus> for AutoProbeStatus {
         Self {
             os: status.os,
             arch: status.arch,
-            sessions: status.sessions,
             panes: status.panes,
             active_panes: status.active_panes,
         }
@@ -618,7 +615,7 @@ async fn probe_auto_host(
         .declared
         .as_ref()
         .and_then(|declared| declared.max_concurrency)
-        .is_some_and(|max| status.sessions >= max)
+        .is_some_and(|max| status.active_panes.unwrap_or(status.panes) >= max)
     {
         return AutoProbeOutcome::AtCapacity;
     }
